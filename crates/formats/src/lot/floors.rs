@@ -300,6 +300,15 @@ pub fn floor_mask_key(lot_id: u64) -> Tgi {
     }
 }
 
+/// Identifies the lot's basement sector mask, ordered from level -1 down.
+pub fn basement_mask_key(lot_id: u64) -> Tgi {
+    Tgi {
+        type_id: 0xB125_533A,
+        group: 0x002E_2C5C,
+        instance: lot_id,
+    }
+}
+
 /// Identifies the per-sector floor patterns of an ordinary lot.
 pub fn floor_pattern_key(lot_id: u64) -> Tgi {
     Tgi {
@@ -393,6 +402,17 @@ impl<'a> FloorMask<'a> {
         let (dimensions, cells) = grid_header(bytes, "lot floor mask")?;
         if grid_length(dimensions, 1) != Some(cells.len()) {
             return Err(Error::Invalid("lot floor mask size"));
+        }
+        Ok(Self { dimensions, cells })
+    }
+
+    /// Basement masks use the same tile encoding, with zero layers permitted.
+    pub fn parse_basement(bytes: &'a [u8]) -> Result<Self, Error> {
+        let (dimensions, cells) = grid_header(bytes, "lot basement mask")?;
+        let [width, depth, layers] = dimensions;
+        let header_only = width != 0 && depth != 0 && layers == 0 && cells.is_empty();
+        if !header_only && grid_length(dimensions, 1) != Some(cells.len()) {
+            return Err(Error::Invalid("lot basement mask size"));
         }
         Ok(Self { dimensions, cells })
     }
@@ -496,6 +516,29 @@ mod floor_tests {
     }
 
     #[test]
+    fn basement_masks_allow_no_layers_but_still_check_grid_size() {
+        let empty = grid([2, 3, 0], &[]);
+        let mask = FloorMask::parse_basement(&empty).unwrap();
+        assert_eq!(mask.dimensions(), [2, 3, 0]);
+        assert_eq!(mask.sectors([0, 0], 0), None);
+        assert!(FloorMask::parse(&empty).is_err());
+        for bad in [
+            grid([0, 3, 0], &[]),
+            grid([2, 0, 0], &[]),
+            grid([2, 3, 0], &[1]),
+            grid([2, 3, 1], &[0; 5]),
+            grid([u32::MAX; 3], &[]),
+        ] {
+            assert!(FloorMask::parse_basement(&bad).is_err());
+        }
+
+        let bytes = grid([2, 3, 1], &[0, 1, 0, 0xf2, 0, 0]);
+        let mask = FloorMask::parse_basement(&bytes).unwrap();
+        assert_eq!(mask.sectors([0, 1], 0), Some(1));
+        assert_eq!(mask.sectors([1, 0], 0), Some(2));
+    }
+
+    #[test]
     fn floor_patterns_index_tiles_with_vertex_strides() {
         let mut cells = vec![0_u8; 2 * 2 * 8];
         // Vertex grid 2×2, tile (1, 0): cell (1 * 2 + 0) * 8, sector 2.
@@ -511,6 +554,7 @@ mod floor_tests {
         #[test]
         fn floor_grids_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..96)) {
             let _ = FloorMask::parse(&bytes);
+            let _ = FloorMask::parse_basement(&bytes);
             let _ = FloorPatterns::parse(&bytes);
         }
     }

@@ -16,6 +16,7 @@ const FOOTPRINT_COMPONENT: u32 = 0xc807_312a;
 const LIGHTING_COMPONENT: u32 = 0xda6c_50fd;
 const PHYSICS_COMPONENT: u32 = 0x1a8f_eb14;
 const SIM_COMPONENT: u32 = 0x2270_6efa;
+const STEERING_COMPONENT: u32 = 0x61bd_317c;
 /// Component tag for an object's native SACS animation owner.
 pub const SACS_COMPONENT: u32 = 0x3ae9_a8e7;
 
@@ -130,8 +131,12 @@ pub struct Placement<'a> {
     pub transform: Option<PlacementTransform>,
     /// Saved Location component, when present.
     pub location: Option<PlacementLocation>,
+    /// Lot-local yaw in radians, saved only by Location version four.
+    pub location_angle: Option<f32>,
     /// Physics component's persisted line-of-sight visibility; version zero defaults to true.
     pub physics_visible_for_los: Option<bool>,
+    /// First word of the Steering payload. Kind 1 participates in slot avoidance.
+    pub steering_kind: Option<u32>,
     /// Saved dimmer from the version 2 Lighting component.
     pub lighting_dimmer: Option<f32>,
     /// Lot key ordinal of the Lighting component's resource.
@@ -330,12 +335,14 @@ impl<'a> Placements<'a> {
             let mut reader = Reader::new(components, "lot object components");
             let mut transform = None;
             let mut location = None;
+            let mut location_angle = None;
             let mut physics_visible_for_los = None;
             let mut lighting_dimmer = None;
             let mut lighting_ref = None;
             let mut lighting_color = None;
             let mut plants = None;
             let mut slots_ref = None;
+            let mut steering_kind = None;
             let mut texture_recipes = Vec::new();
             let mut model_preset = None;
             let mut model_material = None;
@@ -410,6 +417,9 @@ impl<'a> Placements<'a> {
                         physics_visible_for_los = Some(true);
                         Ok(())
                     }
+                    (STEERING_COMPONENT, 1 | 2 | 6) => {
+                        read_steering(&mut reader, version).map(|kind| steering_kind = Some(kind))
+                    }
                     (PHYSICS_COMPONENT, 1) => reader
                         .array()
                         .map(|[value]| {
@@ -435,7 +445,10 @@ impl<'a> Placements<'a> {
                         })
                         .map_err(Error::from),
                     (LOCATION_COMPONENT, 3 | 4) => {
-                        read_location(&mut reader, version).map(|value| location = Some(value))
+                        read_location(&mut reader, version).map(|(value, angle)| {
+                            location = Some(value);
+                            location_angle = angle;
+                        })
                     }
                     (0xc602_cd31, 0) => {
                         read_plant_group(&mut reader, keys).map(|value| plants = value)
@@ -456,12 +469,14 @@ impl<'a> Placements<'a> {
                 prefix,
                 transform,
                 location,
+                location_angle,
                 physics_visible_for_los,
                 lighting_dimmer,
                 lighting_ref,
                 lighting_color,
                 plants,
                 slots_ref,
+                steering_kind,
                 texture_recipes,
                 model_preset,
                 model_material,
@@ -702,16 +717,23 @@ fn read_footprint(reader: &mut Reader<'_>) -> Result<PlacementFootprint, Error> 
     })
 }
 
-fn read_location(reader: &mut Reader<'_>, version: u16) -> Result<PlacementLocation, Error> {
+fn read_location(
+    reader: &mut Reader<'_>,
+    version: u16,
+) -> Result<(PlacementLocation, Option<f32>), Error> {
     let location = PlacementLocation {
         flags: u32::from_le_bytes(reader.array()?),
         x: f32::from_le_bytes(reader.array()?),
         z: f32::from_le_bytes(reader.array()?),
         level: i32::from_le_bytes(reader.array()?),
     };
-    // The trailing float fields are retained in Placement::record_bytes.
-    reader.take(if version == 4 { 8 } else { 4 })?;
-    Ok(location)
+    reader.take(4)?;
+    let angle = if version == 4 {
+        Some(f32::from_le_bytes(reader.array()?))
+    } else {
+        None
+    };
+    Ok((location, angle))
 }
 
 /// `0x94EBC0`: each row holds `columns` words the loader discards and then
@@ -735,6 +757,20 @@ fn read_sacs(reader: &mut Reader<'_>) -> Result<Vec<i32>, Error> {
         .collect()
 }
 
+fn read_steering(reader: &mut Reader<'_>, version: u16) -> Result<u32, Error> {
+    let kind = u32::from_le_bytes(reader.array()?);
+    if version == 6 {
+        reader.skip(8)?;
+    }
+    if version >= 2 && reader.array::<1>()?[0] != 0 {
+        reader.skip(28)?;
+    }
+    if version == 6 {
+        reader.skip(12)?;
+    }
+    Ok(kind)
+}
+
 fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<(), Error> {
     let trailing = match (hash, version) {
         (0x3fc4_0859, 2) => 0,
@@ -746,16 +782,6 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
             reader.skip(6)?;
             table(reader, 68, "lot object tree instances")?;
             0
-        }
-        (0x61bd_317c, 1) => 4,
-        (0x61bd_317c, 2) => {
-            reader.skip(4)?;
-            usize::from(reader.array::<1>()?[0] != 0) * 28
-        }
-        (0x61bd_317c, 6) => {
-            reader.skip(12)?;
-            let has_pose = reader.array::<1>()?[0] != 0;
-            12 + usize::from(has_pose) * 28
         }
         _ => return Err(Error::Invalid("unsupported lot object component")),
     };
@@ -812,8 +838,6 @@ fn read_model<'a>(
 mod tests {
     use super::*;
     use proptest::prelude::*;
-
-    const STEERING_COMPONENT: u32 = 0x61bd_317c;
 
     fn record(id: u64, components: &[u32]) -> Vec<u8> {
         let mut bytes = id.to_le_bytes().to_vec();
@@ -935,6 +959,8 @@ mod tests {
                 .read_records(&keys, |row| found.push(row))
                 .unwrap();
             let location = found[0].location.unwrap();
+            assert_eq!(found[0].location_angle, (version == 4).then_some(0.001));
+            assert_eq!(found[1].location_angle, None);
             assert_eq!(
                 (location.flags, location.x, location.z, location.level),
                 (32, 12.5, -6.25, -2)
@@ -950,7 +976,8 @@ mod tests {
     fn reads_saved_script_links_and_both_steering_pose_shapes() {
         let id = 0xaabb_ccdd_1122_3344;
         let mut first = record(id, &[STEERING_COMPONENT, SCRIPT_COMPONENT]);
-        first.extend([0; 12]);
+        first.extend(1u32.to_le_bytes());
+        first.extend([0; 8]);
         first.push(1);
         first.extend([0; 40]);
         let name = b"Fixture.SimpleObject";
@@ -981,6 +1008,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].prefix.id, id);
         assert_eq!(found[0].record_bytes, first);
+        assert_eq!(found[0].steering_kind, Some(1));
         assert_eq!(
             found[0].script,
             Some(PlacementScript {
@@ -992,6 +1020,7 @@ mod tests {
         );
         assert_eq!(found[1].prefix.id, id + 1);
         assert_eq!(found[1].record_bytes, second);
+        assert_eq!(found[1].steering_kind, Some(0));
         assert_eq!(found[1].script, None);
     }
 
@@ -1042,16 +1071,19 @@ mod tests {
     }
 
     #[test]
-    fn skips_saved_steering_with_or_without_a_pose() {
-        for (flag, length) in [(0, 25), (1, 53)] {
+    fn reads_saved_steering_with_or_without_a_pose() {
+        for (version, flag, length) in [(1, 0, 4), (2, 0, 5), (2, 1, 33), (6, 0, 25), (6, 1, 53)] {
             let mut data = vec![0; length + 1];
-            data[12] = flag;
+            data[..4].copy_from_slice(&3u32.to_le_bytes());
+            if version >= 2 {
+                data[if version == 6 { 12 } else { 4 }] = flag;
+            }
             data[length] = 0xa7;
             let mut reader = Reader::new(&data, "saved steering");
-            skip_component(&mut reader, 0x61bd_317c, 6).unwrap();
+            assert_eq!(read_steering(&mut reader, version).unwrap(), 3);
             assert_eq!(reader.remaining(), [0xa7]);
             let mut truncated = Reader::new(&data[..length - 1], "saved steering");
-            assert!(skip_component(&mut truncated, 0x61bd_317c, 6).is_err());
+            assert!(read_steering(&mut truncated, version).is_err());
         }
     }
 
@@ -1176,7 +1208,9 @@ mod tests {
             transform: None,
             plants: None,
             slots_ref: None,
+            steering_kind: None,
             location: None,
+            location_angle: None,
             physics_visible_for_los: None,
             lighting_dimmer: None,
             lighting_ref: None,

@@ -148,7 +148,7 @@ fn find_with(
     };
     let mut search = TsRouteSearch {
         world,
-        random: NativeRandom::new(1),
+        random: &mut NativeRandom::new(1),
     };
     search.find_goals(&request)
 }
@@ -242,7 +242,7 @@ fn point_starts_take_the_point_level() {
     };
     let mut search = TsRouteSearch {
         world: &world,
-        random: NativeRandom::new(1),
+        random: &mut NativeRandom::new(1),
     };
     assert_eq!(search.start_level(None, [0.0, 12.0, 0.0]), Ok(1));
     assert_eq!(search.start_level(Some(5), [0.0; 3]), Err(Unsupported));
@@ -306,7 +306,7 @@ fn failure_details_follow_the_path_status() {
 }
 
 #[test]
-fn dynamic_adjustments_with_a_target_are_unsupported() {
+fn dynamic_adjustments_require_locations_when_the_goal_has_a_target() {
     let world = World {
         reject_beyond: f32::INFINITY,
     };
@@ -326,4 +326,25 @@ fn dynamic_adjustments_with_a_target_are_unsupported() {
         find_with(&goal(vec![radial(1.0, 1.0)]), &world, adjust),
         Ok(GoalSearch::Found { .. })
     ));
+}
+
+#[test]
+fn adjustments_take_the_first_nonzero_radial_or_slot_owner() {
+    let mut slots = radial(1.0, 1.0);
+    slots.shape = DestinationShape::SlotArray {
+        object_fields: [11, 23],
+        slot_type: 0,
+        flag: false,
+        slots: vec![],
+    };
+    let mut radial_target = radial(1.0, 1.0);
+    if let DestinationShape::Radial { target_id, .. } = &mut radial_target.shape {
+        *target_id = 37;
+    }
+    let mut destinations = goal(vec![radial(1.0, 1.0), slots, radial_target]);
+    assert_eq!(goal_adjustment::target(&destinations), Some(23));
+    destinations.destinations.swap(1, 2);
+    assert_eq!(goal_adjustment::target(&destinations), Some(37));
+    destinations.destinations.truncate(1);
+    assert_eq!(goal_adjustment::target(&destinations), None);
 }

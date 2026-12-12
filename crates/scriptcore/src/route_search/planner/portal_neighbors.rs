@@ -1,14 +1,13 @@
-//! Neighbors of a portal-graph node (`0x63DF60`).
+//! Neighbors of a portal graph node.
 //!
-//! The planner world keeps a table of areas (`+0x90`, 0x44-byte records).
-//! An area lists its portals (`+0x04..+0x08`, pointers) and, per portal, a
-//! group of internal links (`+0x34`, 16-byte vectors of 8-byte entries whose
-//! first `u16` is another portal index of the same area). A portal object
-//! knows the two areas it joins (`+0x48`, `+0x4A`).
+//! The area table (`+0x90`) has 0x44-byte records with portal pointers
+//! (`+0x04..+0x08`) and per-portal link groups (`+0x34`). Each group is a
+//! 16-byte vector of 8-byte entries. The first `u16` of an entry indexes a
+//! portal in the same area. A portal stores the two areas it joins at `+0x48`
+//! and `+0x4A`.
 //!
-//! [`neighbors`] walks that data through [`PortalAreas`]; the connectivity
-//! refresh `0x63D2F0` and the link resolution `0x633FA0` stay behind the
-//! trait. The candidate test `0x6264E0` is [`shared_ends`].
+//! [`neighbors`] uses [`PortalAreas`] to refresh connectivity and resolve point
+//! links, and [`shared_ends`] to filter candidates.
 
 use super::portal_cost::{shared_ends, PortalTable};
 use super::portal_search::{NodePoint, PortalContext, GOAL_PORTAL, START_PORTAL};
@@ -18,10 +17,10 @@ const NONE: u16 = 0xFFFF;
 /// A link of the context that is not resolved yet.
 const UNRESOLVED: u16 = 0xFFFE;
 
-/// The area data `0x63DF60` reads.
+/// Area data needed for portal neighbor enumeration.
 pub(crate) trait PortalAreas: PortalTable {
-    /// `0x63D2F0(world, area)` with the search context as `this`: refresh
-    /// the connectivity of the area. Its answer is not used here.
+    /// Refresh this area's connectivity in the search context. The walk ignores
+    /// the return value.
     fn refresh_area(&self, context: &PortalContext, area: u16);
     /// Number of area records, `(+0x94 − +0x90) / 0x44`.
     fn area_count(&self) -> usize;
@@ -31,8 +30,8 @@ pub(crate) trait PortalAreas: PortalTable {
     fn links(&self, area: u16, portal: u16) -> Vec<u16>;
     /// Number of portal pointers of an area, `(+0x08 − +0x04) / 4`.
     fn portal_count(&self, area: u16) -> usize;
-    /// `0x633FA0(job, world, area, point, 0)`: the portal of `area` a start
-    /// or goal point connects to, `0xFFFF` for none.
+    /// Find the portal connected to a start or goal point in this area with
+    /// flag 0, or `0xFFFF` for none.
     fn find_link(&self, context: &PortalContext, area: u16, point: NodePoint) -> u16;
 }
 
@@ -40,22 +39,19 @@ fn node(area: u16, portal: u16) -> u32 {
     (u32::from(area) << 16) | u32::from(portal)
 }
 
-/// `0x63DF60`: append the neighbors of `of` to `out`; returns how many were
-/// appended. Candidates marked "checked" below are dropped when `check` is
-/// set and their portal shares its ends ([`shared_ends`], `0x6264E0`).
+/// Append neighbors of `of` to `out` and return the number appended. When
+/// `check` is set, local candidates with [`shared_ends`] are skipped.
 ///
-/// * Start node (`0xFFFE`): the linked portal (resolved through
-///   `find_link` while the context holds `0xFFFE`; none — nothing), checked,
-///   then every link of its group, checked.
-/// * Portal node of the goal area: the goal link is resolved the same way;
-///   when it equals the portal, or the portal's group is exactly one entry
-///   equal to it, the goal node (`0xFFFF`) is appended unchecked.
-/// * Portal node: with exactly one link, that link (checked) and then every
-///   link of the linked portal's group except the node itself (checked);
-///   with more links, every link of its own group except itself (checked).
-///   Finally the same portal in the other area it joins — every index of
-///   that area holding the same portal object, unchecked. (TS3W reads the
-///   portal pointer without a null test; a missing portal ends the walk.)
+/// For the start node (`0xFFFE`), resolve the link with `find_link` while it
+/// holds `0xFFFE`. With no link, append nothing. Otherwise check the linked
+/// portal and every link in its group. In the goal area, resolve the goal link
+/// the same way. Append the goal (`0xFFFF`) unchecked if its link equals this
+/// portal or is its group's only link.
+///
+/// For a single-link group, check that link and then its group's links except
+/// the original portal. For larger groups, check all other links in the
+/// original group. Finally append every index of the same portal object in the
+/// opposite area without checking. A missing portal ends the walk.
 pub(crate) fn neighbors<A: PortalAreas>(
     areas: &A,
     context: &mut PortalContext,

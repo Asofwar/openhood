@@ -1,37 +1,50 @@
-//! The routing point classification of a lot: `0x6320D0` (the level space
-//! `LotRouting+0x74[level − +0x40]`), `0x664B10` (the cell of the level
-//! mask tree under the point, through `0x663900` and the cell cache
-//! `0x6645D0`/`0x61C2C0`) and `0x66B600`/`0x66B090` (the class of the point
-//! from the geometry shapes of the cell, by shape type through
-//! `0x667DB0`/`0x6681E0`/`0x668C40` and the shape vtables).
-//!
-//! Not ported yet: every query answers [`Unsupported`]. The callers
-//! (`0x633750`, `0x6338A0`, `0x6339F0`) go through [`point_class`] so the
-//! port lands in one place. The Russian specification is the
-//! "Классификация точки" section of `docs/scriptcore/RouteSearch.md`.
+//! Lot-local endpoint checks, specified in docs/scriptcore/RouteGeometry.md.
 
+use super::planner::{
+    point_check::{open_class, PointClass},
+    portal_search::NodePoint,
+    portal_state::PortalCheckCache,
+    quadtree::CellWorld,
+};
 use super::world_portals::LotPortals;
 use crate::route_plan::Unsupported;
 
-/// `0x6320D0` then `0x66B600` with the query object of `0x633750`: the
-/// class byte (`+0x20` of the query) of a lot-local point on `level`;
-/// `None` when the lot has no level space or cell there.
-pub(crate) fn point_class(
-    _lot: &LotPortals,
-    _x: f32,
-    _z: f32,
-    _level: i32,
-) -> Result<Option<i8>, Unsupported> {
-    Err(Unsupported)
+impl PointClass for LotPortals {
+    fn point_class(
+        &self,
+        lot: u64,
+        point: NodePoint,
+        cache: &PortalCheckCache,
+    ) -> Result<Option<i8>, Unsupported> {
+        if lot != self.connectivity.lot_id {
+            return Ok(None);
+        }
+        let geometry = self.geometry.as_ref().ok_or(Unsupported)?;
+        Ok(geometry.endpoint(point, cache)?.map(|cell| cell.class))
+    }
 }
 
-/// `0x633750`: the point is open when its class, compared unsigned, is
-/// below 2 or equals 13; without a level space or cell it is closed.
+/// Class of a lot destination point without a route filter.
+pub(crate) fn point_class(
+    lot: &LotPortals,
+    x: f32,
+    z: f32,
+    level: i32,
+) -> Result<Option<i8>, Unsupported> {
+    let geometry = lot.geometry.as_ref().ok_or(Unsupported)?;
+    let mut cache = PortalCheckCache::new(None);
+    cache.flags = 0x10000;
+    Ok(geometry
+        .cell(NodePoint { x, z, level }, &cache)?
+        .map(|cell| cell.class))
+}
+
+/// A lot destination must have an open cell on the specified floor.
 pub(crate) fn point_open(
     lot: &LotPortals,
     x: f32,
     z: f32,
     level: i32,
 ) -> Result<bool, Unsupported> {
-    Ok(point_class(lot, x, z, level)?.is_some_and(|class| matches!(class, 0 | 1 | 13)))
+    Ok(point_class(lot, x, z, level)?.is_some_and(open_class))
 }

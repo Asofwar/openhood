@@ -13,10 +13,13 @@ pub mod managers;
 mod placements;
 /// Ponds dug on ordinary lots.
 pub mod ponds;
+/// Curved pool edges on a saved lot.
+pub mod pools;
 pub mod room_grid;
 pub mod rooms;
 mod slots;
 mod stairs;
+pub mod world_collision;
 pub mod world_ground;
 pub mod world_mesh;
 pub mod world_roads;
@@ -205,6 +208,8 @@ pub struct Roof {
     pub material_refs: [u16; 2],
     /// Default roof height parameter, as stored.
     pub default_height: f32,
+    /// Direction of the ordinary gable ridge when both sides have equal length.
+    pub square_ridge_x: bool,
     pub pieces: Vec<RoofPiece>,
 }
 
@@ -220,27 +225,27 @@ pub struct RoofPiece {
     pub height: f32,
 }
 
-/// Reads version-four and version-six roof definitions with 34-byte pieces.
+/// Reads versions four through six of roof definitions with 34-byte pieces.
 pub fn parse_roof(bytes: &[u8]) -> Result<Roof, Error> {
     const PIECE_SIZE: usize = 34;
     let mut reader = Reader::new(bytes, "roof definition");
     let version = reader.word()?;
-    let header_tail = match version {
-        4 => 5,
-        6 => 10,
-        _ => {
-            return Err(Error::Version {
-                kind: "roof",
-                version,
-            });
-        }
-    };
+    if !(4..=6).contains(&version) {
+        return Err(Error::Version {
+            kind: "roof",
+            version,
+        });
+    }
     let material_refs = [
         u16::from_le_bytes(reader.array()?),
         u16::from_le_bytes(reader.array()?),
     ];
     let default_height = roof_float(&mut reader)?;
-    reader.skip(header_tail)?;
+    reader.skip(if version >= 5 { 8 } else { 4 })?;
+    let square_ridge_x = reader.array::<1>()?[0] != 0;
+    if version == 6 && reader.array::<1>()?[0] != 0 {
+        reader.skip(6)?;
+    }
     let count = reader.count()?;
     if count.checked_mul(PIECE_SIZE) != Some(reader.remaining().len()) {
         return Err(Error::Invalid("roof piece table length"));
@@ -266,6 +271,7 @@ pub fn parse_roof(bytes: &[u8]) -> Result<Roof, Error> {
     Ok(Roof {
         material_refs,
         default_height,
+        square_ridge_x,
         pieces,
     })
 }

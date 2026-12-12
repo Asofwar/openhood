@@ -36,7 +36,7 @@ pub(crate) mod secondary {
 }
 
 impl RouteOptions {
-    /// `0x81C880`: true when the selected bank shares a bit with `mask`.
+    /// Whether the selected bank shares any bit with `mask`.
     pub(crate) fn has(self, mask: u64, secondary: bool) -> bool {
         let bank = if secondary {
             self.secondary
@@ -54,9 +54,8 @@ impl RouteOptions {
         self.has(mask, true)
     }
 
-    /// Path type that `0x7606E0` writes to `Route+0x3C` before it asks the
-    /// destinations for candidates. The first matching option wins; with
-    /// none of them the route keeps its previous value.
+    /// Select `Route+0x3C` before generating candidates. The first matching
+    /// option wins. With no match the previous path type is retained.
     pub(crate) fn path_type(self, previous: u32) -> u32 {
         [
             (primary::ROUTE_AS_FLIER, false, 0x800),

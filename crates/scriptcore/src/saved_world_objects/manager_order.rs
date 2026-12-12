@@ -22,6 +22,22 @@ pub(super) struct Order {
 
 /// Lot construction publishes OnLotAdded. Placement loading is a separate pass.
 pub(super) fn read(package: &Package) -> Result<Order> {
+    traverse(package, true)
+}
+
+/// Layers reached from the root managers. The independent global layer
+/// and ordinary lots have no world footprints in the water pass.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn world_layers(package: &Package) -> Result<HashSet<u64>> {
+    let order = traverse(package, false)?;
+    let mut layers: HashSet<_> = order.placements.into_iter().collect();
+    for lot in order.lot_added {
+        layers.remove(&lot);
+    }
+    Ok(layers)
+}
+
+fn traverse(package: &Package, include_global: bool) -> Result<Order> {
     let mut index = HashMap::new();
     for entry in package.entries().iter().filter(|e| {
         e.tgi == ROOT_LIST || e.tgi == GLOBAL_LAYER || (e.tgi.type_id == LAYER && e.tgi.group == 0)
@@ -74,7 +90,7 @@ pub(super) fn read(package: &Package) -> Result<Order> {
         Finish(u64),
     }
     let mut pending = Vec::new();
-    if let Some(entry) = index.get(&GLOBAL_LAYER) {
+    if let Some(entry) = index.get(&GLOBAL_LAYER).filter(|_| include_global) {
         let bytes = package.read(entry)?;
         let id = u64::from_le_bytes(
             bytes
@@ -156,6 +172,13 @@ mod tests {
             )?;
         }
         Ok(Package::from_bytes(writer.finish()?)?)
+    }
+
+    #[test]
+    fn water_obstacles_only_come_from_root_layers_and_their_nested_layers() -> Result<()> {
+        assert_eq!(world_layers(&hierarchy(7)?)?, HashSet::from([30, 80]));
+        assert!(world_layers(&hierarchy(30)?).is_err());
+        Ok(())
     }
 
     #[test]

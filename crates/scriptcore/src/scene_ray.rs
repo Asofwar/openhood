@@ -9,6 +9,8 @@
 
 #![cfg_attr(not(native_stubs), allow(dead_code))]
 
+pub(crate) mod roofs;
+
 /// Length of the ray from the eye, in metres.
 pub(crate) const RAY_LENGTH: f32 = 1000.;
 /// Eye movement below which the last result is kept.
@@ -33,6 +35,17 @@ impl Ray {
             direction: offset.map(|v| v / norm),
             length: RAY_LENGTH,
         })
+    }
+
+    fn in_frame(self, (origin, heading): ([f32; 3], f32)) -> Self {
+        let (sin, cos) = heading.sin_cos();
+        // Inverse of the lot frame: world = origin + (cos·x + sin·z, y, −sin·x + cos·z).
+        let to_local = |[x, y, z]: [f32; 3]| [cos * x - sin * z, y, sin * x + cos * z];
+        Self {
+            origin: to_local(std::array::from_fn(|i| self.origin[i] - origin[i])),
+            direction: to_local(self.direction),
+            length: self.length,
+        }
     }
 
     pub(crate) fn at(&self, t: f32) -> [f32; 3] {
@@ -148,15 +161,7 @@ pub(crate) fn terrain_hit(ray: Ray, terrain: &impl Terrain) -> Option<f32> {
 /// meeting at its centre; a triangle counts only where the lot has a floor
 /// on that part and level.
 pub(crate) fn lot_hit(ray: Ray, lot: &impl FloorLot) -> Option<f32> {
-    let (origin, heading) = lot.frame();
-    let (sin, cos) = heading.sin_cos();
-    // Inverse of the lot frame: world = origin + (cos·x + sin·z, y, −sin·x + cos·z).
-    let to_local = |[x, y, z]: [f32; 3]| [cos * x - sin * z, y, sin * x + cos * z];
-    let local = Ray {
-        origin: to_local(std::array::from_fn(|i| ray.origin[i] - origin[i])),
-        direction: to_local(ray.direction),
-        length: ray.length,
-    };
+    let local = ray.in_frame(lot.frame());
     let [width, depth] = lot.dimensions();
     let [low, high] = lot.levels();
     let mut nearest: Option<f32> = None;
@@ -328,20 +333,14 @@ fn triangle_hit(ray: Ray, [a, b, c]: [[f32; 3]; 3]) -> Option<f32> {
     (0. ..=ray.length).contains(&t).then_some(t)
 }
 
-/// Unit grid cells crossed by a 2D segment from `start` along `step` (per
-/// unit of `length`), in order, clipped to `0..cells`.
-fn grid_cells(start: [f32; 2], step: [f32; 2], length: f32, cells: [i32; 2]) -> Vec<[i32; 2]> {
-    let mut out = Vec::new();
-    if cells[0] <= 0 || cells[1] <= 0 || !start.iter().chain(&step).all(|v| v.is_finite()) {
-        return out;
-    }
-    // Clip the segment to the grid rectangle.
+/// Parameters where a segment enters and leaves a rectangle at the origin.
+fn clip(start: [f32; 2], step: [f32; 2], length: f32, extent: [f32; 2]) -> Option<(f32, f32)> {
     let (mut t0, mut t1) = (0f32, length);
     for axis in 0..2 {
-        let (lo, hi) = (0., cells[axis] as f32);
+        let (lo, hi) = (0., extent[axis]);
         if step[axis].abs() < 1e-12 {
             if !(lo..=hi).contains(&start[axis]) {
-                return out;
+                return None;
             }
             continue;
         }
@@ -353,8 +352,21 @@ fn grid_cells(start: [f32; 2], step: [f32; 2], length: f32, cells: [i32; 2]) -> 
         t1 = t1.min(a.max(b));
     }
     if t0 > t1 {
+        return None;
+    }
+    Some((t0, t1))
+}
+
+/// Unit grid cells crossed by a 2D segment from `start` along `step` (per
+/// unit of `length`), in order, clipped to `0..cells`.
+fn grid_cells(start: [f32; 2], step: [f32; 2], length: f32, cells: [i32; 2]) -> Vec<[i32; 2]> {
+    let mut out = Vec::new();
+    if cells[0] <= 0 || cells[1] <= 0 || !start.iter().chain(&step).all(|v| v.is_finite()) {
         return out;
     }
+    let Some((t0, t1)) = clip(start, step, length, cells.map(|v| v as f32)) else {
+        return out;
+    };
     let clamp = |value: f32, axis: usize| (value.floor() as i32).clamp(0, cells[axis] - 1);
     let entry = [start[0] + step[0] * t0, start[1] + step[1] * t0];
     let mut cell = [clamp(entry[0], 0), clamp(entry[1], 1)];

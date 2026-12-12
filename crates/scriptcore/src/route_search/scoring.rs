@@ -1,10 +1,10 @@
-//! Destination score functions (`0x74F760`, `0x74F8E0`) and the random
-//! generator that the seventh function draws from (`0x4FA990`..`0x4FAA70`).
+//! Score radial destinations and supply random values for the seventh score
+//! function.
 
 /// Number of score function weights a destination carries (`Destination+0x0C..+0x28`).
 pub(crate) const SCORE_FUNCTIONS: usize = 7;
 
-/// `0x1004138`.
+/// One complete turn in radians.
 pub(crate) const TWO_PI: f32 = 6.283_185_5;
 
 /// Squared 3D distance in the lane order of the native dot product
@@ -25,13 +25,13 @@ fn select(test: f32, if_negative: f32, otherwise: f32) -> f32 {
     }
 }
 
-/// `clamp(value, 0, 1)` exactly as `0x74C720` and `0x74F650` compute it.
+/// Apply `clamp(value, 0, 1)` for distance and radius scores.
 fn unit_clamp(value: f32) -> f32 {
     let low = select(-0.0 - value, value, 0.0);
     select(1.0 - low, 1.0, low)
 }
 
-/// Distance functor with vtables `0x1004168` (`near`) and `0x100416C` (far).
+/// Shared distance parameters for the `near` and `far` scores.
 #[derive(Clone, Copy, Debug)]
 struct Falloff {
     center: [f32; 3],
@@ -39,7 +39,7 @@ struct Falloff {
 }
 
 impl Falloff {
-    /// `0x74C720`: one for the center, falling to zero at the radius.
+    /// Score one at the center, falling to zero at the radius.
     fn near(&self, point: [f32; 3]) -> f64 {
         let squared = distance_squared(point, self.center);
         if 0.0 >= self.radius_squared {
@@ -48,13 +48,13 @@ impl Falloff {
         1.0 - f64::from(unit_clamp(squared / self.radius_squared))
     }
 
-    /// `0x74C800`: `1 - near`.
+    /// Complement the proximity score with `1 - near`.
     fn far(&self, point: [f32; 3]) -> f64 {
         1.0 - self.near(point)
     }
 }
 
-/// Preferred-radius functor at `0x11D4130`, set by `0x74F2E0`, read by `0x74F650`.
+/// Inner and outer falloff around the preferred radius.
 #[derive(Clone, Copy, Debug)]
 struct Band {
     center: [f32; 3],
@@ -107,8 +107,7 @@ pub(crate) struct RadialScoreInput {
     pub(crate) weights: [f32; SCORE_FUNCTIONS],
 }
 
-/// The functor state that `0x74F760` stores in globals before a radial
-/// destination generates candidates.
+/// Scoring state prepared once before a radial destination emits candidates.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RadialScore {
     weights: [f32; SCORE_FUNCTIONS],
@@ -120,8 +119,8 @@ pub(crate) struct RadialScore {
 }
 
 impl RadialScore {
-    /// `0x74F760`: prepares the functors from the start and the destination
-    /// and returns them with the number of positive weights.
+    /// Derive the scoring functions from the start and destination and count
+    /// positive weights.
     pub(crate) fn prepare(start: [f32; 3], input: &RadialScoreInput) -> (Self, u32) {
         let distance = distance_squared(input.center, start).sqrt();
         // `comiss max, min; jb`: an unordered pair also keeps the minimum.
@@ -153,12 +152,10 @@ impl RadialScore {
         (score, positive)
     }
 
-    /// `0x74F8E0`: weighted sum of the seven score functions.
-    ///
-    /// Functions 0–3 compare against the start and the center, 4 contributes
-    /// nothing, 5 prefers the preferred radius and 6 draws a random number.
-    /// A destination whose maximum radius is negative or equals its minimum
-    /// scores each positive weight as one.
+    /// Sum the seven weighted scores. Functions 0–3 compare distances to the
+    /// start and center. Function 4 contributes nothing, 5 favors the preferred
+    /// radius and 6 draws a random value. If the maximum radius is negative or
+    /// equals the minimum, each positive weight gets a score of one.
     pub(crate) fn evaluate(&self, point: [f32; 3], random: &mut NativeRandom) -> f64 {
         let mut total = 0.0_f32;
         for (index, &weight) in self.weights.iter().enumerate() {
@@ -187,11 +184,11 @@ impl RadialScore {
     }
 }
 
-/// The Mersenne Twister at `0x11D41B8` that score function 6 reads.
+/// Mersenne Twister for score function 6.
 ///
-/// TS3W seeds it once, on the first draw, with `rdtsc | 1`
-/// (`0x4FAAA0(-1)` -> `0x4FA990`), so its candidate order is not
-/// reproducible between runs. OpenHood passes the seed explicitly.
+/// The original generator treats `-1` as a request to seed once from
+/// `rdtsc | 1` on the first draw, so candidate order varies between runs.
+/// OpenHood takes an explicit seed.
 #[derive(Clone)]
 pub(crate) struct NativeRandom {
     state: [u32; 624],
@@ -200,7 +197,7 @@ pub(crate) struct NativeRandom {
 }
 
 impl NativeRandom {
-    /// `0x4FA990`: Knuth's 69069 fill of the state, then a reload.
+    /// Fill the state with Knuth's 69069 multiplier, then reload it.
     pub(crate) fn new(seed: u32) -> Self {
         let mut state = [0_u32; 624];
         let mut x = seed | 1;
@@ -218,7 +215,7 @@ impl NativeRandom {
         random
     }
 
-    /// `0x4FA8B0`.
+    /// Twist the state and reset the output cursor.
     fn reload(&mut self) {
         const N: usize = 624;
         const M: usize = 397;
@@ -234,7 +231,7 @@ impl NativeRandom {
         self.left = N as i32;
     }
 
-    /// `0x4FA9F0`.
+    /// Temper the next word, reloading the state as needed.
     pub(crate) fn next_u32(&mut self) -> u32 {
         self.left -= 1;
         if self.left < 0 {
@@ -249,7 +246,7 @@ impl NativeRandom {
         value ^ (value >> 18)
     }
 
-    /// `0x4FAA70`: `signed * 2^-32 + 0.5`, with `1.0` folded to `0.0`.
+    /// Map the signed word to `signed * 2^-32 + 0.5` and fold `1.0` to `0.0`.
     pub(crate) fn unit(&mut self) -> f64 {
         let value = f64::from(self.next_u32() as i32) * 2.328_306_436_538_696_3e-10 + 0.5;
         if value >= 1.0 {

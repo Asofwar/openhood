@@ -1,0 +1,583 @@
+//! Search resources and optional per-slot diagnostics for one mounted save.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    io::Write,
+};
+
+use oh_dbpf::Package;
+
+use super::{follower_pose, ground_height, terrain_type_at, Reader, SavedPayload};
+use crate::{
+    route_plan::{Unsupported, RESULT_SIZE},
+    route_search::{
+        goal_adjustment::GoalLocation,
+        scoring::NativeRandom,
+        world::{RouteFilter, SavedSearchWorld, SearchCache},
+        world_callbacks::{PortalCalls, PortalQuery},
+        world_candidate::WorldSources,
+        SearchWorld, TsRouteSearch,
+    },
+    saved_routes::{replan_unavailable, SavedRoute},
+};
+
+type Outcome = Result<[u8; RESULT_SIZE], Unsupported>;
+
+/// Tracing must never wait for a reader while recording a native call.
+/// With route tracing enabled include the live animation graph identities.
+pub(crate) fn route_start_argument(handle: u32, spec: [u8; 16]) -> serde_json::Value {
+    use serde_json::json;
+    let mut data = json!({"spec": spec});
+    let Ok(readers) = super::READERS.try_lock() else {
+        return data;
+    };
+    let Some(reader) = readers.active.as_ref().filter(|r| r.routes.trace.is_some()) else {
+        return data;
+    };
+    let Some(SavedPayload::Route(route)) = reader
+        .object_handles
+        .get(&handle)
+        .and_then(|&slot| reader.payloads.get(slot)?.as_ref())
+    else {
+        return data;
+    };
+    let Ok(route) = route.try_borrow() else {
+        return data;
+    };
+    let guid = route.follower();
+    data["follower"] = json!(format!("{guid:016X}"));
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h))
+    else {
+        return data;
+    };
+    data["steering"] = json!(object.spatial.steering);
+    data["steering_kind"] = json!(object.spatial.steering_kind);
+    data["sacs"] = json!(object.sacs);
+    if let Some((rig, controllers)) = reader.animation_rigs.get(&guid) {
+        data["rig"] = json!(format!("{:016X}", rig.instance));
+        data["controllers"] = json!(controllers);
+    }
+    data["camera"] = json!(reader.applied_camera.is_some());
+    let ordinals = reader.sacs_drivers.get(&guid);
+    data["driver_slots"] = json!(ordinals);
+    let drivers = ordinals
+        .into_iter()
+        .flatten()
+        .filter_map(|&index| {
+            let SavedPayload::Driver(driver) = reader
+                .payloads
+                .get(usize::try_from(index).ok()?)?
+                .as_ref()?
+            else {
+                return None;
+            };
+            let (key, actors) = driver.route_trace_key();
+            Some(json!({"slot": index, "graph": format!("{:016X}",key.instance), "actors": actors}))
+        })
+        .collect::<Vec<_>>();
+    data["drivers"] = json!(drivers);
+    data
+}
+
+pub(super) struct State {
+    pub(super) cache: SearchCache,
+    random: RefCell<NativeRandom>,
+    goal_locations: RefCell<BTreeMap<usize, GoalLocation>>,
+    completed: u64,
+    trace: Option<Trace>,
+}
+
+impl State {
+    pub(super) fn new() -> Self {
+        let seed = crate::random::configured_seed().unwrap_or_else(crate::random::clock_seed);
+        Self {
+            cache: SearchCache::default(),
+            random: RefCell::new(NativeRandom::new(seed)),
+            goal_locations: RefCell::default(),
+            completed: 0,
+            trace: Trace::new(std::env::var("OPENHOOD_ROUTE_TRACE").as_deref().ok()),
+        }
+    }
+}
+
+struct Attempt {
+    outcome: Outcome,
+    stage: &'static str,
+    plan_trace: String,
+}
+
+impl Attempt {
+    fn unavailable(stage: &'static str) -> Self {
+        Self {
+            outcome: Err(Unsupported),
+            stage,
+            plan_trace: String::new(),
+        }
+    }
+
+    fn status(&self) -> u32 {
+        let bytes = self.outcome.unwrap_or_else(|_| replan_unavailable());
+        u32::from_le_bytes(*bytes.first_chunk().unwrap())
+    }
+}
+
+fn search(
+    reader: &Reader,
+    package: Option<&Package>,
+    filter: RouteFilter,
+    goal: Option<usize>,
+    random: &mut NativeRandom,
+    calls: Option<&PortalCalls>,
+    run: impl FnOnce(&mut TsRouteSearch<'_, SavedSearchWorld<'_>>) -> Outcome,
+) -> Attempt {
+    let Some(package) = package else {
+        return Attempt::unavailable("world.package");
+    };
+    if reader.routing.is_none() {
+        return Attempt::unavailable("world.routing");
+    }
+    // These closures must never acquire READERS again.
+    let ground = |x, z| ground_height(reader, package, x, z);
+    let surface = |x, z| terrain_type_at(reader, Some(package), x, z, 0).map(|kind| kind as u32);
+    let sources = WorldSources {
+        surface: Some(&surface),
+        ..WorldSources::default()
+    };
+    let Some(mut world) = SavedSearchWorld::from_routing(
+        reader,
+        package,
+        &reader.routes.cache,
+        &ground,
+        sources,
+        filter,
+        calls,
+    ) else {
+        return Attempt::unavailable("world.lots");
+    };
+    if world.world_failure().is_err() {
+        return Attempt::unavailable(world.last_stage());
+    }
+    if let Some(ordinal) = goal {
+        world
+            .adjustment
+            .replace(reader.routes.goal_locations.borrow().get(&ordinal).cloned());
+    }
+    world.plan_trace = reader.routes.trace.as_ref().map(|_| RefCell::default());
+    let outcome = run(&mut TsRouteSearch {
+        world: &world,
+        random,
+    });
+    let stage = world.last_stage();
+    // Probes and interrupted callback passes only observe committed edits.
+    if calls.is_some_and(PortalCalls::finished) {
+        if let (Some(ordinal), Some(value)) = (goal, world.adjustment.into_inner()) {
+            reader
+                .routes
+                .goal_locations
+                .borrow_mut()
+                .insert(ordinal, value);
+        }
+    }
+    let plan_trace = world
+        .plan_trace
+        .map(RefCell::into_inner)
+        .unwrap_or_default();
+    Attempt {
+        outcome,
+        stage,
+        plan_trace,
+    }
+}
+
+fn replan(
+    reader: &Reader,
+    package: Option<&Package>,
+    handle: u32,
+    entry: &'static str,
+    position: Option<[f32; 3]>,
+    calls: &PortalCalls,
+) -> Outcome {
+    let slot = reader.object_handles.get(&handle).copied();
+    let route = slot.and_then(|slot| reader.payloads.get(slot)?.as_ref());
+    let Some(SavedPayload::Route(route)) = route else {
+        if reader.routes.trace.is_some() {
+            let _ = writeln!(std::io::stderr(), "ROUTE_CALL entry={entry} handle={handle:08X} slot=unknown status=2 unsupported=true stage=handle");
+        }
+        return Err(Unsupported);
+    };
+    let mut route = route.try_borrow_mut().map_err(|_| Unsupported)?;
+    let follower = follower_pose(&reader.world, &reader.dynamic, route.follower());
+    let previous = route.snapshot();
+    let mut random = reader.routes.random.borrow().clone();
+    let mut attempt = search(
+        reader,
+        package,
+        route.filter_copy(),
+        route.goal_ordinal(),
+        &mut random,
+        Some(calls),
+        |search| match position {
+            Some(start) => route.replan_from_position(start, follower, search),
+            None => route.replan(follower, search),
+        },
+    );
+    if calls.finished() {
+        *reader.routes.random.borrow_mut() = random;
+    } else {
+        route.restore(previous);
+        if calls.pending().is_some() {
+            return Err(Unsupported);
+        }
+        attempt = Attempt::unavailable("plan.portal-lock");
+    }
+    if let (Some(trace), Some(slot)) = (&reader.routes.trace, slot) {
+        trace.record(slot, &attempt);
+        let _ = writeln!(std::io::stderr(),
+            "ROUTE_CALL entry={entry} handle={handle:08X} slot={slot} status={} unsupported={} stage={}{}",
+            attempt.status(), attempt.outcome.is_err(), attempt.stage, attempt.plan_trace);
+    }
+    attempt.outcome
+}
+
+pub(super) fn registered(handle: u32, position: Option<[f32; 3]>) -> [u8; RESULT_SIZE] {
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let entry = if position.is_some() {
+        "Route_ReplanFromPosition"
+    } else {
+        "Route_Replan"
+    };
+    dispatch(
+        entry,
+        |reader, calls| replan(reader, package.as_deref(), handle, entry, position, calls),
+        crate::route_lock_bridge::portal_locked,
+    )
+}
+
+/// Resolve one managed event at a time with READERS released. Each pass
+/// starts from the same route, random stream and job timestamp. If managed
+/// code unloaded this world or started another plan, its changes win.
+fn dispatch(
+    entry: &'static str,
+    mut run: impl FnMut(&Reader, &PortalCalls) -> Outcome,
+    mut invoke: impl FnMut(PortalQuery) -> Result<u32, Unsupported>,
+) -> [u8; RESULT_SIZE] {
+    let mut calls = PortalCalls::new(crate::random::clock_seed());
+    let mut owner = None;
+    loop {
+        let Ok(mut readers) = super::READERS.lock() else {
+            return replan_unavailable();
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return replan_unavailable();
+        };
+        let current = (reader.handle, reader.routes.completed);
+        if owner.is_some_and(|id| id != current) {
+            if owner.is_some_and(|(id, _)| id == reader.handle) {
+                super::record_unimplemented_in(reader, entry);
+            }
+            return replan_unavailable();
+        }
+        owner = Some(current);
+        let result = run(reader, &calls);
+        if let Some(query) = calls.pending() {
+            drop(readers);
+            calls.resume(query, invoke(query));
+            continue;
+        }
+        reader.routes.completed = reader.routes.completed.wrapping_add(1);
+        if calls.finished() {
+            if let Some(routing) = &mut reader.routing {
+                for lot in calls.disabled() {
+                    routing.set_portal_lock(lot, false);
+                }
+            }
+            if let Ok(bytes) = result {
+                return bytes;
+            }
+        }
+        super::record_unimplemented_in(reader, entry);
+        return replan_unavailable();
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    calls: usize,
+    unsupported: usize,
+    last_status: u32,
+    last_stage: &'static str,
+}
+
+struct Trace {
+    probe: bool,
+    reported: Cell<bool>,
+    slots: RefCell<BTreeMap<usize, Counts>>,
+}
+
+impl Trace {
+    fn new(mode: Option<&str>) -> Option<Self> {
+        let probe = match mode? {
+            "1" => false,
+            "probe" => true,
+            _ => return None,
+        };
+        Some(Self {
+            probe,
+            reported: Cell::new(false),
+            slots: RefCell::default(),
+        })
+    }
+
+    fn record(&self, slot: usize, attempt: &Attempt) {
+        let mut slots = self.slots.borrow_mut();
+        let counts = slots.entry(slot).or_default();
+        counts.calls += 1;
+        counts.unsupported += usize::from(attempt.outcome.is_err());
+        counts.last_status = attempt.status();
+        counts.last_stage = attempt.stage;
+    }
+
+    fn write_slot(&self, out: &mut dyn Write, slot: usize, route: &SavedRoute) -> bool {
+        let slots = self.slots.borrow();
+        let _ = write!(
+            out,
+            "ROUTE_SLOT slot={slot} goal={:?} follower={:016X} ",
+            route.goal_ordinal(),
+            route.follower()
+        );
+        let _ = route.write_search_inputs(out);
+        if let Some(counts) = slots.get(&slot) {
+            let _ = writeln!(
+                out,
+                "calls={} unsupported={} last_status={} stage={}",
+                counts.calls, counts.unsupported, counts.last_status, counts.last_stage
+            );
+            false
+        } else {
+            let _ = writeln!(out, "calls=0 unsupported=0 stage=not-requested");
+            self.probe
+        }
+    }
+}
+
+/// Report before a blocked activation or, on a normal run, at reader release.
+/// Uncalled slots can be tested without touching the real route or RNG stream.
+pub(super) fn summarize(reader: &Reader) {
+    let Some(trace) = &reader.routes.trace else {
+        return;
+    };
+    if trace.reported.replace(true) {
+        return;
+    }
+    let package = if trace.probe {
+        crate::save_resource_scope::active_package().ok().flatten()
+    } else {
+        None
+    };
+    for (slot, payload) in reader.payloads.iter().enumerate() {
+        let Some(SavedPayload::Route(route)) = payload else {
+            continue;
+        };
+        let route = route.borrow();
+        if !trace.write_slot(&mut std::io::stderr().lock(), slot, &route) {
+            continue;
+        }
+        let follower = follower_pose(&reader.world, &reader.dynamic, route.follower());
+        let mut random = reader.routes.random.borrow().clone();
+        let attempt = search(
+            reader,
+            package.as_deref(),
+            route.filter_copy(),
+            route.goal_ordinal(),
+            &mut random,
+            None,
+            |search| route.probe(follower, search),
+        );
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_PROBE slot={slot} status={} unsupported={} stage={}{}",
+            attempt.status(),
+            attempt.outcome.is_err(),
+            attempt.stage,
+            attempt.plan_trace
+        );
+    }
+}
+
+#[cfg(test)]
+mod direct_test;
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// Uses the existing exclusive reader test; a second mount cannot run concurrently.
+    pub(crate) fn check_mounted_search(reader: &mut Reader, handle: u32, target: u64) {
+        use oh_formats::save_native::route::{Destination, DestinationShape, RouteGoal};
+        let package = crate::route_search::world_lot::tests::lot_package(0.0, [0, 0]);
+        let goal = RouteGoal {
+            destination_version: 4,
+            destinations: vec![Destination {
+                tag: 3,
+                weight: 1.0,
+                score_function_weights: vec![],
+                shape: DestinationShape::Lot { lot_id: 1234 },
+            }],
+            trailing_word: 0,
+            trailing_objects: [0; 2],
+            trailing_values: Vec::new(),
+        };
+        let slot = reader.object_handles[&handle];
+        let route = crate::saved_routes::tests::fixture(Some(goal.into()));
+        let previous = reader.payloads[slot].replace(SavedPayload::Route(Box::new(route).into()));
+        let input = Some([3.0; 3]);
+        let entry = "Route_ReplanFromPosition";
+        let calls = PortalCalls::new(23);
+        assert_eq!(
+            replan(reader, None, handle, entry, input, &calls),
+            Err(Unsupported)
+        );
+        assert_eq!(
+            replan(reader, Some(&package), handle, entry, input, &calls),
+            Err(Unsupported)
+        );
+        reader.routing = Some(crate::saved_world_routing::routing_fixture(7, false));
+        // A lot not present in this world is a supported rejection, not a planner failure.
+        let bytes = replan(reader, Some(&package), handle, entry, input, &calls).unwrap();
+        assert_eq!(bytes, crate::route_plan::result_with_status(10));
+        let bytes = replan(reader, Some(&package), handle, "Route_Replan", None, &calls).unwrap();
+        assert_eq!(bytes, crate::route_plan::result_with_status(5));
+        assert_eq!(
+            replan(reader, Some(&package), u32::MAX, entry, input, &calls),
+            Err(Unsupported)
+        );
+        let goal = RouteGoal {
+            destination_version: 4,
+            destinations: Vec::new(),
+            trailing_word: 0,
+            trailing_objects: [7, 0],
+            trailing_values: vec![],
+        };
+        let original = GoalLocation::from_goal(&goal);
+        let moved = GoalLocation::from_goal(&RouteGoal {
+            destination_version: 4,
+            destinations: Vec::new(),
+            trailing_word: 0,
+            trailing_objects: [99, 0],
+            trailing_values: vec![f32::from_bits(u32::MAX)],
+        });
+        let check = |calls: Option<&PortalCalls>, expected: &GoalLocation| {
+            let result = search(
+                reader,
+                Some(&package),
+                RouteFilter::default(),
+                Some(17),
+                &mut NativeRandom::new(1),
+                calls,
+                |search| {
+                    assert_eq!(&search.world.goal_location(&goal, None)?, expected);
+                    assert_eq!(search.world.goal_location(&goal, Some(target))?, moved);
+                    assert_eq!(search.world.goal_location(&goal, Some(u64::MAX))?, moved);
+                    Ok(crate::route_plan::result_with_status(10))
+                },
+            );
+            assert!(result.outcome.is_ok());
+        };
+        check(None, &original);
+        let pending = PortalCalls::new(1);
+        let _ = pending.query(PortalQuery {
+            lot: 99,
+            router: 4,
+            owner: 7,
+            from: 1,
+            to: 2,
+            initially_locked: true,
+        });
+        check(Some(&pending), &original);
+        check(Some(&calls), &original);
+        check(None, &moved);
+        reader.routes.goal_locations.get_mut().remove(&17);
+        super::direct_test::check(reader);
+        reader.routing = None;
+        reader.payloads[slot] = previous;
+    }
+
+    /// Uses the active reader from the exclusive mount test.
+    pub(crate) fn check_reentrant_portal_event(handle: u32) {
+        let query = PortalQuery {
+            lot: 6,
+            router: 2,
+            owner: 17,
+            from: 11,
+            to: 9,
+            initially_locked: true,
+        };
+        let reverse = PortalQuery {
+            from: query.to,
+            to: query.from,
+            ..query
+        };
+        let mut seen = Vec::new();
+        let mut timestamps = Vec::new();
+        let result = dispatch(
+            "Route_Replan",
+            |_, calls| {
+                timestamps.push(calls.timestamp);
+                assert_eq!(calls.query(query)?, 1);
+                assert_eq!(calls.query(reverse)?, 3);
+                Ok(crate::route_plan::result_with_status(16))
+            },
+            |request| {
+                // Managed code may immediately issue another native route read.
+                assert!(super::super::READERS.try_lock().is_ok());
+                assert_eq!(
+                    super::super::with_route(handle, |route| route.meta_type()),
+                    Some(0)
+                );
+                seen.push(request);
+                Ok(if request == query { 1 } else { 3 })
+            },
+        );
+        assert_eq!(seen, [query, reverse]);
+        assert_eq!(timestamps, [timestamps[0]; 3]);
+        assert_eq!(result, crate::route_plan::result_with_status(16));
+    }
+
+    #[test]
+    fn diagnostics_distinguish_native_rejections_from_unsupported_calls_and_probes() {
+        let route = crate::saved_routes::tests::fixture(None);
+        let mut out = Vec::new();
+        assert!(Trace::new(None).is_none());
+        let normal = Trace::new(Some("1")).unwrap();
+        assert!(!normal.write_slot(&mut out, 2, &route));
+        let trace = Trace::new(Some("probe")).unwrap();
+        for slot in [3, 7] {
+            trace.record(
+                slot,
+                &Attempt {
+                    outcome: Ok(replan_unavailable()),
+                    stage: "start.level",
+                    plan_trace: String::new(),
+                },
+            );
+        }
+        trace.record(7, &Attempt::unavailable("goal.filter"));
+        out.clear();
+        let pending: Vec<_> = (0..19)
+            .filter(|&slot| trace.write_slot(&mut out, slot, &route))
+            .collect();
+        assert_eq!(pending.len(), 17);
+        assert!(!pending.contains(&3) && !pending.contains(&7));
+        let report = String::from_utf8(out).unwrap();
+        let rows: Vec<_> = report.lines().collect();
+        assert_eq!(rows.len(), 19);
+        assert!(rows[2].contains("options=0000000000000010,0000000000000080 path_type=00000000"));
+        assert!(rows[2].contains("stage=not-requested"));
+        assert!(rows[3].contains("calls=1 unsupported=0 last_status=2"));
+        assert!(rows[7].contains("calls=2 unsupported=1 last_status=2 stage=goal.filter"));
+    }
+}

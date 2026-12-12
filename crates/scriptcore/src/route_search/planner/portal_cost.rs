@@ -1,16 +1,15 @@
-//! Edge cost of the portal graph (`0x634500`) and the portal data it reads:
-//! portal ends by path type (`0x64E910`), the path type permission mask
-//! (`0x624180`) and the point distance (`0x624810`).
+//! Portal graph edge costs, endpoint selection by path type, permission masks
+//! and point distances.
 
 use super::portal_search::{NodePoint, PortalContext, GOAL_PORTAL, START_PORTAL};
 
-/// `0xFEB5B0`: the cost of a closed edge.
+/// Cost marking an edge closed.
 const CLOSED: f64 = 1.0e6;
-/// `0xFEB5B4`: penalty when a portal state is 3.
+/// Penalty for portal state 3.
 const PENALTY: f32 = 500.0;
-/// `0xFB2F6C`: factor of the portal cost when a cost key is given.
+/// Factor applied when the nonzero cost key differs from the owner.
 const KEYED_FACTOR: f32 = 4.0;
-/// `0xFBBFF0`: weight of the squared level difference.
+/// Weight of the squared level difference.
 const LEVEL_WEIGHT: f64 = 9.0;
 
 /// A path-type variant of the portal ends (0x38-byte records of
@@ -30,10 +29,19 @@ pub(crate) struct PortalObject {
     pub(crate) id: u64,
     /// `+0x08`/`+0x0C`: compared with the cost key.
     pub(crate) owner: u64,
+    /// Serial number used to identify this portal's navigation footprints.
+    pub(crate) number: u32,
     /// `+0x14` (first side) and `+0x20` (second side).
     pub(crate) ends: [NodePoint; 2],
     /// `+0x2C`
     pub(crate) cost: f32,
+    /// Metadata published on an entry node of a planned route.
+    pub(crate) extra: u32,
+    pub(crate) other_extra: u32,
+    pub(crate) tag: u16,
+    /// Packed world-routing vertex key and world coordinates of a boundary exit.
+    pub(crate) waypoint: u32,
+    pub(crate) waypoint_position: [f32; 2],
     /// `+0x48`, `+0x4A`: the two areas the portal joins.
     pub(crate) sides: [u16; 2],
     /// `+0x58`: bit 0 — entry only from the first side, bit 1 — both ends
@@ -53,11 +61,11 @@ impl PortalObject {
         self.flags & 2 != 0
     }
 
-    /// `0x64E910(job, side, second)`: the end of the portal for the job's
-    /// path type. Without a job, or when the default ends serve the type,
-    /// the default end of the side; otherwise the first variant that serves
-    /// it (`side`: second ? `+0x24` : `+0x00`; other side: second ?
-    /// `+0x0C` : `+0x18`), falling back to the default end.
+    /// Choose the side's default end if no path type is supplied or the
+    /// defaults cover it. Otherwise use the first matching variant, falling
+    /// back to the default. For `side`, `second` selects `+0x24` when true or
+    /// `+0x00` when false. On the opposite side it selects `+0x0C` or `+0x18`
+    /// respectively.
     pub(crate) fn end(&self, path_type: Option<u32>, side: bool, second: bool) -> NodePoint {
         let fallback = self.ends[usize::from(!side)];
         let Some(path_type) = path_type else {
@@ -80,11 +88,9 @@ impl PortalObject {
     }
 }
 
-/// `0x624180`: the permission bit of a path type.
-///
-/// Bits 12–13 and 20–21 of the type go to bits 7–8 and 9–10 of the mask;
-/// the family (`type & 0xCF00`) and the member (`type & 0x7F`) select one
-/// more bit.
+/// Build the permission mask. Type bits 12–13 and 20–21 become mask bits 7–8
+/// and 9–10. The family (`type & 0xCF00`) and member (`type & 0x7F`) select an
+/// additional bit.
 pub(crate) fn path_type_mask(path_type: u32) -> u64 {
     let base = (((path_type >> 20) & 3) << 9) | (((path_type >> 12) & 3) << 7);
     let member = path_type & 0x7F;
@@ -137,8 +143,7 @@ pub(crate) fn path_type_mask(path_type: u32) -> u64 {
     (u64::from(high) << 32) | u64::from(base | low)
 }
 
-/// `0x624810`: `sqrt(dx² + dz² + 9·dlevel²)` from `b` to `a` on the x87
-/// stack.
+/// Distance from `b` to `a` in x87 precision, `sqrt(dx² + dz² + 9·dlevel²)`.
 pub(crate) fn distance(a: NodePoint, b: NodePoint) -> f64 {
     let level = f64::from(a.level.wrapping_sub(b.level));
     let dz = f64::from(a.z) - f64::from(b.z);
@@ -154,22 +159,22 @@ pub(crate) trait PortalTable {
     fn portal(&self, area: u16, index: u16) -> Option<&PortalObject>;
 }
 
-/// `0x6264E0(world, node)`: bit 1 of the flags of the node's portal; false
-/// for reserved low halves and missing portals.
+/// Test portal flag bit 1. Reserved low halves and missing portals return
+/// false.
 pub(crate) fn shared_ends<W: PortalTable>(world: &W, node: u32) -> bool {
     lookup(world, node).is_some_and(PortalObject::shared_ends)
 }
 
-/// The world data `0x634500` reads besides the portal objects.
+/// World queries required for portal edge costs.
 pub(crate) trait PortalCostWorld: PortalTable {
     /// Path type at `+0x00` of the plan parameters (`cache+0x40`); `None`
     /// when there are none.
     fn path_type(&self) -> Option<u32>;
-    /// `0x64F2C0(cache, second)`: the state of a portal for the route.
-    /// 1 closes it, 3 adds the penalty.
+    /// Route-specific state for the requested portal direction. State 1 closes
+    /// the portal and 3 adds a penalty.
     fn portal_state(&self, portal: &PortalObject, second: bool) -> u32;
-    /// `0x6338A0(cache, lot id, point)` with the search context: false
-    /// closes the edge.
+    /// Test the endpoint in this search context. A closed point closes the
+    /// edge.
     fn point_open(&self, context: &PortalContext, point: NodePoint) -> bool;
 }
 
@@ -180,23 +185,20 @@ fn lookup<W: PortalTable>(world: &W, node: u32) -> Option<&PortalObject> {
     world.portal((node >> 16) as u16, (node & 0xFFFF) as u16)
 }
 
-/// `0x634500(cache, world, from, to, key)`: the x87 cost of the edge
-/// `from -> to`. Costs of `1e6` close the edge.
+/// Cost of the edge from `from` to `to` in x87 precision. Costs at or above
+/// `1e6` close the edge.
 ///
-/// * Both nodes name the same portal object: crossing it. Entering from the
-///   second side of a one-way portal, or a state 1 on the side entered from
-///   or left to (first side only), closes the edge; so does
-///   [`PortalCostWorld::point_open`] false for the entry end, and for the
-///   exit end unless the portal shares its ends. The cost is `1` when the
-///   key matches the portal owner, `cost·4 + penalty` with another non-zero
-///   key, `cost + penalty` with a zero key; the penalty is 500 when either
-///   state is 3.
-/// * Different portals: the distance between the exit end of the first and
-///   the entry end of the second, plus the penalty of their states.
-/// * From the start point to a portal and from a portal to the goal point:
-///   the distance to that point plus the penalty.
-/// * Anything else costs 0. (Two reserved or unknown nodes would make TS3W
-///   dereference a null portal; neighbors never produce such an edge.)
+/// Crossing the same portal from side two is forbidden for a one-way portal.
+/// State 1 on entry from or exit to side one also closes the edge.
+/// [`PortalCostWorld::point_open`] must pass at entry and, unless the ends are
+/// shared, at exit. A nonzero key matching the owner gives cost 1. Otherwise
+/// use `cost·4 + penalty` for a nonzero key or `cost + penalty` for zero.
+/// Either direction in state 3 adds a single penalty of 500.
+///
+/// Between different portals, add the penalty to the distance from the first
+/// exit to the second entry. Edges from the start or to the goal use the
+/// corresponding point and portal end. Other cases cost 0. Neighbor enumeration
+/// never connects two reserved or unknown nodes.
 pub(crate) fn edge_cost<W: PortalCostWorld>(
     world: &W,
     context: &PortalContext,
@@ -208,7 +210,7 @@ pub(crate) fn edge_cost<W: PortalCostWorld>(
     let to_area = (to >> 16) as u16;
     let path_type = world.path_type();
     let state = |portal: &PortalObject, second: bool| world.portal_state(portal, second);
-    // `0x64F570` is asked lazily: the second state only when the first is not 3.
+    // Query the second state only when the first is not 3.
     let penalty = |first: (&PortalObject, bool), second: Option<(&PortalObject, bool)>| {
         let hit = state(first.0, first.1) == 3
             || second.is_some_and(|(portal, side)| state(portal, side) == 3);
@@ -320,6 +322,7 @@ mod tests {
                 ],
                 mask: 0x800_0000,
             }],
+            ..PortalObject::default()
         }
     }
 

@@ -1,18 +1,13 @@
-//! The shared goal candidate test `0x759B20` and the goal lot restriction
-//! (`0x74CA60`, `0x74CB80`).
+//! Radial goal checks and lot restrictions.
 //!
-//! Every radial goal point (`0x75B610`) and the zero-length candidate
-//! (`0x75AFA0`) pass through [`check`]. It compares the candidate with the
-//! destination's reference point (the possibly rotated center with the
-//! destination level), applies the option driven rules for pools, platforms,
-//! levels, bridges, boats, footprints, line of sight and the physics raycast,
-//! and answers whether the candidate is rejected and which score factor it
-//! carries. On the way it may record a blocking object in the generation
-//! result (`+0x20`), which `0x751FF0` reports when no candidate is accepted.
+//! [`check`] compares each ring point and the zero-length candidate to the
+//! destination center after any rotation, using the destination level. It
+//! applies the pool, platform, level, bridge, water, footprint and visibility
+//! rules in order. The result carries a rejection flag and a score factor. If
+//! no point is accepted, generation may also report the blocking object
+//! recorded at `+0x20`.
 //!
-//! The control flow is a port of the native function; every query of the
-//! world goes through [`CandidateWorld`], whose methods name the TS3W function
-//! they stand for. The Russian specification is
+//! [`CandidateWorld`] supplies world queries. See
 //! `docs/scriptcore/RouteSearch.md`.
 
 use crate::route_plan::Unsupported;
@@ -23,24 +18,22 @@ use super::{
     radial::RadialWorld,
 };
 
-/// `0x106E33C`: score factor of a goal on another level and radius of the
-/// footprint query of the candidate test.
+/// Score factor for another level and radius of the nearby footprint query.
 const OTHER_LEVEL_SCORE: f32 = 0.1;
-/// `0x1010960`: score factor of a goal next to a dynamic footprint.
+/// Score factor for a goal near a dynamic footprint.
 const FOOTPRINT_SCORE: f32 = 0.001;
-/// `0xFEC6DC`: radius of the footprint coverage test.
+/// Radius of the footprint coverage test.
 const COVER_RADIUS: f32 = 0.123;
-/// `0x106D6CC`: half size of the occupancy square at the goal.
+/// Half the side of the occupancy square at the goal.
 const CELL_MARGIN: f32 = 0.01;
-/// `0x118353C`, `0x1183538`: water margins of a boat goal (`EndAsBoat`) for
-/// the path types of [`is_shallow_boat_path`] and for the others. Both are
-/// data words that no code writes.
+/// Fixed `EndAsBoat` water margins for [`is_shallow_boat_path`] and other
+/// paths, respectively.
 const BOAT_MARGIN: [f32; 2] = [1.5, 0.75];
-/// `0x100464C`, `0x1004648`: water margins of a deep water goal for path
-/// types with any of the bits `0x70` and without.
+/// Deep water margins for path types with any of the `0x70` bits set and for
+/// those with none.
 const DEEP_MARGIN: [f32; 2] = [1.39, 0.977];
 /// Object flags (`+0xD0`) that make an object occupy the goal square.
-const OCCUPYING_OBJECT: u32 = 0x5_0000;
+pub(super) const OCCUPYING_OBJECT: u32 = 0x5_0000;
 
 /// Option bits read here that `options` does not name yet.
 mod bits {
@@ -64,7 +57,7 @@ mod bits {
     pub(super) const DESTINATION_MUST_BE_ON_LAND: u64 = 0x100;
 }
 
-/// Outcome of the shared candidate test `0x759B20`.
+/// Rejection and score adjustment for a candidate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CandidateCheck {
     /// The candidate goes to the rejected list.
@@ -73,14 +66,13 @@ pub(crate) struct CandidateCheck {
     pub(crate) score: f32,
 }
 
-/// The goal lot restriction `0x74CA60` builds from the goal (`goal+0x20`):
-/// the goal's lot (`+0x38`, saved as the first trailing object) and its room
-/// list (`+0x20`, saved as the trailing values).
+/// Restrictions from `goal+0x20`. The first trailing object identifies the lot
+/// (`+0x38`) and the trailing values list its rooms (`+0x20`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LotRestriction {
     /// `+8`: the goal names a lot.
     pub(crate) active: bool,
-    /// `+4`: that lot (`0xC62D40`), `None` when it is not loaded.
+    /// Resolved lot (`+4`), or `None` when it is not loaded.
     pub(crate) lot: Option<u64>,
     /// `+9`: the lot is loaded and the room list is not empty.
     pub(crate) rooms_active: bool,
@@ -91,8 +83,8 @@ pub(crate) struct LotRestriction {
 }
 
 impl LotRestriction {
-    /// `0x74CA60`. TS3W also requires the world (`[0x11ECBC4]`) for a lot
-    /// lookup; OpenHood always has one while it searches.
+    /// Resolve the lot in the loaded world and enable the applicable room
+    /// restriction.
     pub(crate) fn new<W: CandidateWorld + ?Sized>(
         world: &W,
         lot_id: u64,
@@ -114,8 +106,8 @@ impl LotRestriction {
         })
     }
 
-    /// `0x74CB80`: the point lies on the goal's lot and in one of its rooms.
-    /// Levels outside `-4..=12` never pass.
+    /// Check the lot and room restrictions. Levels outside `-4..=12` never
+    /// pass.
     pub(crate) fn admits<W: CandidateWorld + ?Sized>(
         &self,
         world: &W,
@@ -132,8 +124,8 @@ impl LotRestriction {
             return Ok(false);
         }
         match (self.rooms_active, self.lot) {
-            // `0x74BCF0` with a lot and a non-empty list: the room of the
-            // point, sign-extended, must be listed.
+            // When rooms are listed for a loaded lot, compare the sign-extended
+            // room number.
             (true, Some(lot)) => {
                 let room = world.lot_room(lot, point.level, point, self.room_kind)?;
                 let room = i32::from(room as i16);
@@ -151,12 +143,12 @@ pub(crate) struct CandidateContext<'a> {
     pub(crate) path_type: u32,
     /// Option banks of the route filter.
     pub(crate) options: RouteOptions,
-    /// Owners the filter ignores (`+0x38`, `0x81C970`).
+    /// Owners ignored by the filter (`+0x38`).
     pub(crate) ignored: &'a [u64],
     /// Goal `+0x40` (saved as the second trailing object): the object the
     /// goal belongs to; its footprints never block.
     pub(crate) goal_owner: u64,
-    /// The goal lot restriction (`0x74CA60`).
+    /// Lot and room restrictions of the goal.
     pub(crate) restriction: &'a LotRestriction,
     /// Destination `+0x50`: target object of the raycast.
     pub(crate) target: u64,
@@ -172,12 +164,12 @@ pub(crate) struct CandidateContext<'a> {
 /// return. Every method defaults to [`Unsupported`], so a world answers only
 /// what it really implements.
 pub(crate) trait CandidateWorld: RadialWorld {
-    /// `0xC62D40(id, 0)`: the loaded lot with this id.
+    /// Look up a loaded lot by ID with lookup flag 0.
     fn lot_by_id(&self, _lot_id: u64) -> Result<Option<u64>, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x74BC60(lot, level, point, kind)` for a lot: region id (`0xB499D0`
-    /// over `lot+0x298`, `kind`, 1) of the lot-local point (`0xAB88A0`).
+    /// Region of the lot-local point on the specified level, using `lot+0x298`,
+    /// `kind` and flag 1.
     fn lot_room(
         &self,
         _lot: u64,
@@ -187,62 +179,65 @@ pub(crate) trait CandidateWorld: RadialWorld {
     ) -> Result<u16, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x6243D0`/`0xAB1F00`: `lot+0x408 == 1 && lot+0x40C == 0x50`.
+    /// Whether the lot satisfies `lot+0x408 == 1 && lot+0x40C == 0x50`.
     fn special_lot(&self, _lot: u64) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xB01390(lot, point, null, 1)` for a lot: the lot-local tile of the
-    /// point lies inside the lot and `0xB01060(lot, tile, 1)` holds.
+    /// Check that the local floor tile is inside the lot and in a pool (pool
+    /// query with no output tile and flag 1).
     fn lot_tile_test(&self, _lot: u64, _point: &RoutePoint) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xB06A10(lot, x, z, level)` for a lot (platform test).
+    /// Test for a platform at the given world coordinates and level.
     fn on_platform(&self, _lot: u64, _x: f32, _z: f32, _level: i32) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xB499D0(lot+0x298, 0xADD7A0(lot, point), 3, 1)`: platform id.
+    /// Platform ID from `lot+0x298` using the nearest floor tile, definition 3
+    /// and flag 1.
     fn platform_id(&self, _lot: u64, _point: &RoutePoint) -> Result<u16, Unsupported> {
         Err(Unsupported)
     }
-    /// `[world+0x5C] != 0`: the layer `0xB793F0` searches exists.
+    /// Whether the bridge layer exists (`[world+0x5C] != 0`).
     fn bridge_layer(&self) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xB793F0(x, z, 1, 0, null, null, 0)` on `[world+0x5C]`.
+    /// Test for a deck in `[world+0x5C]` at X/Z with arguments
+    /// `1, 0, null, null, 0`.
     fn bridge_at(&self, _x: f32, _z: f32) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xC6A250(x, z, level, 1, 0, 0, 0, 0, 1)` rounded to `f32`.
+    /// Ground height for X/Z and level with flags `1, 0, 0, 0, 0, 1`, rounded
+    /// to `f32`.
     fn terrain_height(&self, _x: f32, _z: f32, _level: i32) -> Result<f32, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x66DA10(world, x, z)` on the grid `0x829C00(host)+0x14`.
+    /// Check for deep water at X/Z on the planner's grid (`+0x14`).
     fn deep_water_at(&self, _x: f32, _z: f32) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x66D850(world, x, y, z)` on the same grid: cell index.
+    /// Cell index of the world position on the same water grid.
     fn deep_water_cell(&self, _x: f32, _y: f32, _z: f32) -> Result<u32, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x66DD20(0, cell, path_type, 0)` on the same grid.
+    /// Test water-grid passage with arguments `(0, cell, path_type, 0)`.
     fn deep_water_cell_open(&self, _cell: u32, _path_type: u32) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xC60E70(x, z, 0)`: the water body under the point and its surface
-    /// height (`+0x218`), `None` without one.
+    /// Surface height (`+0x218`) of the first pond under the point with bridge
+    /// exclusion 0, or `None`.
     fn pond_level_at(&self, _x: f32, _z: f32) -> Result<Option<f32>, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x8292D0() != 0`: the routing host exists.
+    /// Whether a routing host exists (handle `!= 0`).
     fn routing_host_present(&self) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x829BC0(host) != 0`: the lot routing world exists.
+    /// Whether the host has a lot routing world (handle `!= 0`).
     fn lot_routing_present(&self) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x627540(&(x, z, level), filter, owner, path_type)` on the lot routing
-    /// world; `ignored` is the filter list `0x81C970` reads.
+    /// Test a world obstacle at X/Z and level for this owner and path type.
+    /// `ignored` lists owners excluded by the filter.
     fn route_obstacle_at(
         &self,
         _position: (f32, f32, i32),
@@ -252,9 +247,8 @@ pub(crate) trait CandidateWorld: RadialWorld {
     ) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x82EDB0(point, radius, &list, 0, path_type)` on the routing host:
-    /// footprints around the point, `None` when the query fails. Null
-    /// entries are left out.
+    /// Query nearby footprints with the supplied radius, flag 0 and path type.
+    /// A failed query gives `None`. Skip null entries.
     fn footprints_near(
         &self,
         _point: &RoutePoint,
@@ -263,9 +257,8 @@ pub(crate) trait CandidateWorld: RadialWorld {
     ) -> Result<Option<Vec<u64>>, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x82F0B0(from, &to, &list, 1, path_type, 0.0001)` on the routing
-    /// host: footprints between the points, `None` when the query fails.
-    /// Null entries are left out.
+    /// Query footprints along the segment with flag 1, the path type and radius
+    /// 0.0001. A failed query gives `None`. Skip null entries.
     fn footprints_between(
         &self,
         _from: &RoutePoint,
@@ -298,8 +291,8 @@ pub(crate) trait CandidateWorld: RadialWorld {
     fn footprint_owner_5c(&self, _footprint: u64) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x620CA0(owner vslot 8(&buffer, 0))`.
-    fn footprint_owner_620ca0(&self, _footprint: u64) -> Result<bool, Unsupported> {
+    /// Whether the owner's class from vslot 8 for group 0 allows passage.
+    fn footprint_owner_traversable(&self, _footprint: u64) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
     /// Owner object vslot `0xD4(x, z, radius, 0)` with a lot-local point.
@@ -329,12 +322,12 @@ pub(crate) trait CandidateWorld: RadialWorld {
     ) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xAB88A0(lot, point)`: the point in lot-local coordinates.
+    /// Transform the world point to lot-local coordinates.
     fn lot_local(&self, _lot: u64, _point: [f32; 4]) -> Result<[f32; 4], Unsupported> {
         Err(Unsupported)
     }
-    /// `0x789DD0(&from, target, 0, ignored, &hit)`: true when the ray is
-    /// clear, else the hit object (zero when none).
+    /// Cast toward the target with flag 0 and the ignore list. Return true for
+    /// a clear ray, otherwise the hit object (zero if unknown).
     fn physics_raycast(
         &self,
         _from: [f32; 4],
@@ -343,13 +336,12 @@ pub(crate) trait CandidateWorld: RadialWorld {
     ) -> Result<(bool, u64), Unsupported> {
         Err(Unsupported)
     }
-    /// `0xADD7A0(lot, point, &cell)` with the cell starting at `(-1, -1, 0)`:
-    /// the first two lanes of the cell.
+    /// First two coordinates of the nearest tile, starting with `(-1, -1, 0)`.
     fn lot_cell(&self, _lot: u64, _point: &RoutePoint) -> Result<[f32; 2], Unsupported> {
         Err(Unsupported)
     }
-    /// `0xAC8E80(lot, &polygon, level, &ids, 0, 0)`, then `0xB01770(id)` of
-    /// every id: the flags `+0xD0` of the objects that exist, in list order.
+    /// Query the polygon at the given level with flags `0, 0`. Return `+0xD0`
+    /// flags of existing objects. Only occupying categories matter.
     fn lot_object_flags(
         &self,
         _lot: u64,
@@ -360,7 +352,7 @@ pub(crate) trait CandidateWorld: RadialWorld {
     }
 }
 
-/// `0x55DA60(path_type & 0xCF00)`: water path types (boats and swimmers).
+/// Boat and swimmer families selected by `path_type & 0xCF00`.
 pub(crate) fn is_water_path(masked: u32) -> bool {
     matches!(
         masked,
@@ -368,14 +360,13 @@ pub(crate) fn is_water_path(masked: u32) -> bool {
     )
 }
 
-/// `0x624150(path_type & 0xCF00)`.
+/// Shallow boat families selected by `path_type & 0xCF00`.
 pub(crate) fn is_shallow_boat_path(masked: u32) -> bool {
     matches!(masked, 0x4100 | 0x4200 | 0x4300)
 }
 
-/// `0x624100(room, level)`: connectivity node of a room; rooms above zero are
-/// offset by `0x10`, room zero is the level node `level + 4`, negative rooms
-/// have none (`0xFFFF`).
+/// Connectivity node for the room. Positive IDs add `0x10`, room zero uses
+/// `level + 4`, negative rooms have no node (`0xFFFF`).
 pub(crate) fn room_node(room: u16, level: i32) -> u16 {
     let signed = room as i16;
     if signed > 0 {
@@ -393,11 +384,9 @@ enum Footprint {
     Reject,
 }
 
-/// `0x759B20`: tests `candidate` against `reference` (the destination
-/// center with the destination level, weight 1).
-///
-/// `recorded` is the object field of the generation result (`+0x20`); the
-/// test may set it to a blocking object or clear it.
+/// Compare `candidate` with `reference`, the destination center at the
+/// destination level with weight 1. The test may set or clear the generation
+/// result's blocking object (`recorded` at `+0x20`).
 pub(crate) fn check<W: CandidateWorld + ?Sized>(
     world: &W,
     context: &CandidateContext<'_>,
@@ -424,7 +413,8 @@ struct Check<'a, W: CandidateWorld + ?Sized> {
     candidate: &'a RoutePoint,
     recorded: &'a mut u64,
     score: f32,
-    /// The first argument; `0x75A5E0` may overwrite it.
+    /// Initial path type. A boat destination can replace it for footprint
+    /// checks.
     path_type: u32,
 }
 
@@ -478,7 +468,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         let reference = self.reference;
         let candidate = self.candidate;
 
-        // `0x759B44`: goals that leave a pool.
+        // Check whether the goal leaves the reference pool.
         if candidate.level > reference.level {
             let lot = lot_under(world, reference);
             if !self.primary(primary::ALLOW_GOALS_TO_LEAVE_POOLS) {
@@ -497,7 +487,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             }
         }
 
-        // `0x759C26`: the reference platform.
+        // Exclude the reference platform when requested.
         if self.primary(bits::DISALLOW_GOALS_ON_THIS_PLATFORM) {
             let lot = lot_under(world, reference);
             if self.platform(lot, reference)? && self.platform(lot, candidate)? {
@@ -517,12 +507,12 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             }
         }
 
-        // `0x759E28`: one level only.
+        // Keep the candidate on the reference level.
         if self.primary(bits::CONSTRAIN_GOALS_TO_SINGLE_LEVEL) && self.single_level()? {
             return self.result(true);
         }
 
-        // `0x759FA5`: a penalty for another level or platform state.
+        // Penalize a different level or platform state.
         if self.primary(bits::PENALIZE_GOALS_ON_DIFFERENT_LEVELS) {
             if candidate.level != reference.level {
                 self.score = OTHER_LEVEL_SCORE;
@@ -536,7 +526,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             }
         }
 
-        // `0x75A0A4`: both points on the layer, or neither.
+        // Both points must agree on bridge coverage.
         if world.bridge_layer()? {
             let at_reference = world.bridge_at(reference.position[0], reference.position[2])?;
             let at_candidate = world.bridge_at(candidate.position[0], candidate.position[2])?;
@@ -545,7 +535,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             }
         }
 
-        // `0x75A122`: water and boats.
+        // Use the masked family for water and boat rules.
         let masked = self.path_type & 0xCF00;
         let water_path = is_water_path(masked);
         let mut underwater = false;
@@ -553,7 +543,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             return self.result(rejected);
         }
 
-        // `0x75A59C`: footprints around the goal.
+        // Check nearby footprints before testing the sight line.
         if self.primary(bits::CHECK_FOR_FOOTPRINTS_NEAR_GOALS) {
             if self.secondary(bits::END_AS_BOAT) && !water_path {
                 self.path_type = 0xE00;
@@ -571,7 +561,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             }
         }
 
-        // `0x75A996`: footprints on the way from the reference.
+        // Test the segment from the reference to the goal.
         if self.primary(bits::DO_LINE_OF_SIGHT_CHECK_USER_OVERRIDE) {
             let mut end = *candidate;
             end.level = reference.level;
@@ -586,7 +576,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             }
         }
 
-        // `0x75AB93`: the physics raycast to the target.
+        // Cast a physics ray toward the target.
         if self.primary(bits::FORCE_PHYSICS_BASED_RAYCAST)
             && self.context.restriction.admits(world, candidate)?
         {
@@ -603,7 +593,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             }
         }
 
-        // `0x75ACBC`: objects that occupy the goal square on the reference lot.
+        // Check occupancy of the goal square on the reference lot.
         let Some(lot) = lot_under(world, reference) else {
             return self.result(false);
         };
@@ -621,7 +611,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         self.result(occupied)
     }
 
-    /// `0x759E40`..`0x759FA5`: true rejects.
+    /// Return true if the one-level restriction rejects the candidate.
     fn single_level(&self) -> Result<bool, Unsupported> {
         let world = self.world;
         let reference = self.reference;
@@ -642,7 +632,8 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
                 && self.special(lot_candidate)?
                 && lot_reference.is_none());
         if !one_level {
-            // `0x759EE9`.
+            // Leaving a special lot at level zero is forbidden even when both
+            // levels match.
             if reference_level == 0
                 && candidate_level == 0
                 && lot_reference.is_some()
@@ -655,7 +646,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
                 return Ok(true);
             }
         }
-        // `0x759F12`: the platform state seen from the reference lot.
+        // Resolve both platform states on the reference lot.
         let on_candidate = self.platform(lot_reference, candidate)?;
         let on_reference = self.platform(lot_reference, reference)?;
         Ok(on_candidate != on_reference
@@ -663,7 +654,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             && !self.primary(bits::ALLOW_GOALS_TO_LEAVE_PLATFORMS))
     }
 
-    /// `0x75A122`..`0x75A59C`; `Some(true)` rejects, `None` goes on.
+    /// Water checks return `Some(true)` for rejection and `None` to continue.
     fn water(
         &self,
         masked: u32,
@@ -681,8 +672,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         if !boat && !water_path {
             return Ok(None);
         }
-        // TS3W rejects here without a world (`[0x11ECBC4]`); OpenHood always
-        // has one while it searches.
+        // The water check needs a world. Searches run with one loaded.
         let lot_reference = lot_under(world, self.reference);
         // The first floor of a special lot counts as covered by water.
         let mut covered =
@@ -733,7 +723,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
                 return Ok(None);
             }
         }
-        // `0x75A4E6`: boat goals off the lots must not hit a route obstacle.
+        // Off-lot boat goals must be clear of routing obstacles.
         if (deep_water || end_as_boat)
             && lot_under(world, candidate).is_none()
             && world.lot_routing_present()?
@@ -749,7 +739,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         Ok(None)
     }
 
-    /// One entry of the footprint loop `0x75A672`.
+    /// Evaluate one footprint near the goal.
     fn near_footprint(
         &mut self,
         footprint: u64,
@@ -771,7 +761,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
                     return Ok(Footprint::Skip);
                 }
                 if world.footprint_owner_c0(footprint)? {
-                    if world.footprint_owner_620ca0(footprint)? {
+                    if world.footprint_owner_traversable(footprint)? {
                         return Ok(Footprint::Skip);
                     }
                     let Some(lot) = lot_under(world, candidate) else {
@@ -785,7 +775,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
                         return Ok(Footprint::Reject);
                     }
                 } else if world.footprint_owner_5c(footprint)?
-                    && !world.footprint_owner_620ca0(footprint)?
+                    && !world.footprint_owner_traversable(footprint)?
                 {
                     return Ok(Footprint::Reject);
                 }
@@ -803,7 +793,7 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         }
     }
 
-    /// One entry of the line of sight loop `0x75AA40`.
+    /// Evaluate one footprint on the sight line.
     fn sight_footprint(
         &mut self,
         footprint: u64,
@@ -822,8 +812,8 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         }
     }
 
-    /// `0x75A8C0`/`0x75AAE7`: a blocking footprint passes only for water
-    /// paths above water, and then clears the recorded object.
+    /// Blocking footprints can pass only for water routes above water. Passing
+    /// clears the recorded blocker.
     fn blocking(
         &mut self,
         footprint: u64,

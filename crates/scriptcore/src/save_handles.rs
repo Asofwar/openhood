@@ -15,7 +15,9 @@ use oh_world::native_objects::{
 };
 
 use crate::{
-    resources, save_resource_scope,
+    resources,
+    route_search::height::foundation::fountain_at,
+    save_resource_scope,
     save_slot::IndexedSaveSlot,
     save_stream::SaveStream,
     save_stream_bridge,
@@ -24,6 +26,7 @@ use crate::{
     saved_native_reader::{SavedNativeReader, SavedPlacedLocation},
     saved_world_objects::{self, deferred_scripts, resource_substitutions, SavedWorldObjects},
     saved_world_routing::SavedWorldRouting,
+    scene_ray::{roofs::Roof as RoofPiece, WallBox},
     world_load::index_lots,
 };
 
@@ -248,6 +251,17 @@ fn read_saved_objects(id: u32) -> Result<()> {
     };
     let mount = save_resource_scope::mount_saved_world(package, world_identity, sky_times)?;
     save_resource_scope::set_file_name(slot.active_world_file_name());
+    if let Some(staged) = &native_reader {
+        if let Err(error) = staged
+            .reader
+            .initialize_grid(slot.active_world(), world_identity)
+        {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Saved water routing unavailable: {error:#}"
+            );
+        }
+    }
     {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
         // The stream and mount retain their data throughout managed reentry.
@@ -830,172 +844,6 @@ pub(super) fn lot_terrain_height(
     })
 }
 
-/// A cell of the deck foundation layer with a mask of its sectors
-/// (`1 << k` for sector `k`), as TS3W keeps it in bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FoundationCell {
-    x: i8,
-    z: i8,
-    level: i8,
-    mask: u8,
-}
-
-/// `0xB066E0`: whether a fountain lies at a lot-local point. A point on a
-/// lattice vertex asks the four tiles around it, one on a tile edge the
-/// sector on each side, the tile centre all four sectors and any other
-/// point the sector it lies in.
-fn fountain_at(
-    layer: &lot::floors::DeckFoundationLayer<'_>,
-    levels: [i32; 2],
-    [x, z]: [f32; 2],
-    level: i32,
-    kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
-) -> Result<bool> {
-    const EPSILON: f32 = 1.0 / 65536.0;
-    let near = |value: f32| (-value).max(value) <= EPSILON;
-    let byte = |value: f32| value.round_ties_even() as i32 as u8 as i8;
-    let level = level as u8 as i8;
-    let [floor_x, floor_z] = [x.floor(), z.floor()];
-    let [fraction_x, fraction_z] = [x - floor_x, z - floor_z];
-    let mut check = |cell, any| foundation_cell_is_fountain(layer, levels, cell, any, kind);
-    match (near(fraction_x), near(fraction_z)) {
-        (true, true) => {
-            let [vx, vz] = [byte(x), byte(z)];
-            for (dx, dz, mask) in [(-1, -1, 6), (0, -1, 3), (0, 0, 9), (-1, 0, 12)] {
-                let cell = FoundationCell {
-                    x: vx.wrapping_add(dx),
-                    z: vz.wrapping_add(dz),
-                    level,
-                    mask,
-                };
-                if check(cell, false)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        (on_x, _) if on_x || near(fraction_z) => {
-            let half_up = |value: f32| (f64::from(value) + 0.5).floor() as f32;
-            // `0x784A10`: the tile edge through the point, from its lower end.
-            let (start, end) = if on_x {
-                let [ex, ez] = [half_up(x), floor_z];
-                ([ex, ez], [ex, ez + 1.0])
-            } else {
-                let [ex, ez] = [floor_x, half_up(z)];
-                ([ex, ez], [ex + 1.0, ez])
-            };
-            let start = start.map(byte);
-            let end = end.map(byte);
-            for (a, b) in [(start, end), (end, start)] {
-                if check(edge_side(a, b, level), false)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        _ => {
-            let tile = [floor_x, floor_z].map(|value| value as i32 as u8 as i8);
-            if near(fraction_x - 0.5) && near(fraction_z - 0.5) {
-                let cell = FoundationCell {
-                    x: tile[0],
-                    z: tile[1],
-                    level,
-                    mask: 0xF,
-                };
-                return check(cell, true);
-            }
-            // `0xAF9580`: the quarter of the tile split by its diagonals.
-            let mask = if fraction_x > fraction_z {
-                if 1.0 - fraction_x > fraction_z {
-                    1
-                } else {
-                    2
-                }
-            } else if 1.0 - fraction_x > fraction_z {
-                8
-            } else {
-                4
-            };
-            let cell = FoundationCell {
-                x: tile[0],
-                z: tile[1],
-                level,
-                mask,
-            };
-            check(cell, false)
-        }
-    }
-}
-
-/// `0xC47310`: the tile sector left of a unit edge from `a` to `b`.
-fn edge_side([x0, z0]: [i8; 2], [x1, z1]: [i8; 2], level: i8) -> FoundationCell {
-    let [x0, z0, x1, z1] = [x0, z0, x1, z1].map(i32::from);
-    let ([x, z], sector) = if x0 == x1 {
-        if z1 > z0 {
-            ([x0 - 1, z0], 1)
-        } else {
-            ([x0, z1], 3)
-        }
-    } else if x1 > x0 {
-        ([x0, z0], 0)
-    } else {
-        ([x1, z0 - 1], 2)
-    };
-    FoundationCell {
-        x: x as u8 as i8,
-        z: z as u8 as i8,
-        level,
-        mask: 1 << sector,
-    }
-}
-
-/// `0xB00720`: whether the masked sectors of a cell name a fountain
-/// product. `0xAB7ED0` takes the products of the masked sectors in order;
-/// an empty sector or a product of another kind (`0xB04190`) gives none,
-/// unless `any` is set, which keeps the product found so far instead.
-fn foundation_cell_is_fountain(
-    layer: &lot::floors::DeckFoundationLayer<'_>,
-    [lowest, highest]: [i32; 2],
-    cell: FoundationCell,
-    any: bool,
-    kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
-) -> Result<bool> {
-    let level = i32::from(cell.level);
-    if !(lowest..=highest).contains(&level) {
-        return Ok(false);
-    }
-    let Some(products) = layer.products(
-        [i32::from(cell.x), i32::from(cell.z)],
-        u32::try_from(level - lowest)?,
-    ) else {
-        return Ok(false);
-    };
-    let mut found = -1;
-    for (sector, &product) in products.iter().enumerate() {
-        if cell.mask & (1 << sector) == 0 {
-            continue;
-        }
-        if product == -1 && !any {
-            return Ok(false);
-        }
-        if found != -1 {
-            let same = found == product
-                || (product != -1 && {
-                    let [a, b] = [kind(found)?, kind(product)?];
-                    a.is_some() && a == b
-                });
-            if !same {
-                if any {
-                    break;
-                }
-                return Ok(false);
-            }
-        }
-        found = product;
-    }
-    Ok(found != -1 && kind(found)? == Some(oh_formats::catalog_foundation::FOUNTAIN))
-}
-
 /// Classifies a point that the routing places on an ordinary saved lot, as
 /// `World_GetTerrainTypeImpl` does (`0x789890`). On level 0 the lot floor
 /// decides first whether the point lies below the sea and the world ponds
@@ -1198,14 +1046,6 @@ pub(super) fn lot_location_on_lot(
     Ok((local.map(|value| value.floor() as i32), level, room))
 }
 
-/// Resource that fills a lot's `CurvedPoolManager` (`Lot+0x2C4`) when the lot
-/// loads (`0xAD5082` → `0xACE4A0` → `0xAC79E0` → `0xA5A3A0`).
-const CURVED_POOLS_TYPE: u32 = 0x0611_B0E7;
-
-/// Level search boundary when the lot has no water surface grid or the point
-/// lies outside it (`0xFC1478`).
-const NO_WATER_BOUNDARY: f32 = -10_000.0;
-
 /// `World_GetLotLocationAtFloorImpl` (`0x7850F0`) on an ordinary saved lot:
 /// the tile, the level `0xAB78B0` picks with its floor test on, and the room.
 ///
@@ -1262,111 +1102,25 @@ fn lot_point_level(
     definition: i32,
     floor_test: bool,
 ) -> Result<([f32; 2], i32, Option<i16>)> {
-    use lot::{floors, rooms};
+    use crate::route_search::world_lot::LotView;
 
+    let view = LotView::read(package, lot_id).context("missing lot description")?;
+    let point = view.local(position);
+    let level = view
+        .floor_level_checked(point, floor_test)
+        .map_err(|_| anyhow::anyhow!("cannot determine the lot floor at the position"))?;
+    let bytes = read_lot_resource(package, lot::rooms::definition_key(lot_id, definition))?;
+    let grid = lot::rooms::parse(&bytes)?;
+    let dimensions = view
+        .grid_dimensions()
+        .map_err(|_| anyhow::anyhow!("invalid LDES dimensions"))?;
     ensure!(
-        !package
-            .entries()
-            .iter()
-            .any(|entry| entry.tgi.type_id == CURVED_POOLS_TYPE && entry.tgi.instance == lot_id),
-        "curved pools on the lot are not supported"
-    );
-    let read = |key| read_lot_resource(package, key);
-    let bytes = read(Tgi {
-        type_id: types::LDES,
-        group: 0,
-        instance: lot_id,
-    })?;
-    let desc = lot::parse_description(&bytes)?;
-    let diving_lot = (desc.class, desc.subtype) == (1, Some(0x50));
-    let frame = NativeGroupFrame {
-        origin: desc.origin,
-        heading: desc.heading,
-    };
-    let footprint = SavedLotFootprint {
-        frame,
-        dimensions: desc.dimensions,
-        level_range: desc.level_range,
-    };
-    let [x, z] = footprint.local_position(position);
-    let y = position[1] - desc.origin[1];
-    let [width, depth] = desc.dimensions;
-    let [lowest, highest] = desc.level_range;
-    let levels = u32::try_from(i64::from(highest) - i64::from(lowest) + 1)?;
-    let height_bytes = read(floors::height_grid_key(lot_id))?;
-    let heights = floors::HeightGrid::parse(&height_bytes)?;
-    ensure!(
-        heights.dimensions() == [width + 1, depth + 1, levels],
-        "lot elevation grid does not match LDES"
-    );
-    let inside = (0.0..=width as f32).contains(&x) && (0.0..=depth as f32).contains(&z);
-    let water = package
-        .entries()
-        .iter()
-        .find(|entry| entry.tgi == floors::terrain_grid_key(lot_id));
-    let boundary = match water {
-        Some(entry) if !diving_lot && inside => {
-            let water_bytes = package.read(entry)?;
-            let grid = floors::TerrainGrid::parse(&water_bytes)?;
-            ensure!(
-                grid.dimensions() == [width + 1, depth + 1],
-                "lot water surface grid does not match LDES"
-            );
-            let height = grid
-                .height([x, z])
-                .context("missing water surface height at position")?;
-            (height + f64::from(FLOOR_SNAP)) as f32
-        }
-        _ => NO_WATER_BOUNDARY,
-    };
-    let mask_bytes = read(floors::floor_mask_key(lot_id))?;
-    let mask = floors::FloorMask::parse(&mask_bytes)?;
-    let pattern_bytes = read(floors::floor_pattern_key(lot_id))?;
-    let patterns = floors::FloorPatterns::parse(&pattern_bytes)?;
-    // `cvttss2si`, kept as the signed byte of the tile coordinate.
-    let tile = [x as i32 as i8 as i32, z as i32 as i8 as i32];
-    let on_grid = (0..width as i32).contains(&tile[0]) && (0..depth as i32).contains(&tile[1]);
-    let floor_present = |level: i32, layer: u32| -> Result<bool> {
-        if level == 0 {
-            ensure!(!desc.houseboat, "houseboat floor test is not supported");
-            if !on_grid {
-                return Ok(true);
-            }
-            return Ok(mask.sectors(tile, layer).unwrap_or(0) != 0);
-        }
-        if !on_grid {
-            return Ok(false);
-        }
-        let patterned = (0..4).any(|sector| {
-            patterns
-                .pattern(tile, layer, sector)
-                .is_some_and(|p| p != 0)
-        });
-        Ok(patterned && mask.sectors(tile, layer).unwrap_or(0) != 0)
-    };
-    let limit = f64::from(y) + f64::from(FLOOR_SNAP);
-    let mut chosen = lowest;
-    for layer in (0..levels).rev() {
-        let level = lowest + i32::try_from(layer)?;
-        let floor = heights
-            .height([x, z], layer)
-            .context("missing floor height at position")?;
-        if limit <= floor || (level > 0 && y <= boundary) {
-            continue;
-        }
-        if !floor_test || (diving_lot && level <= 1) || floor_present(level, layer)? {
-            chosen = level;
-            break;
-        }
-    }
-    let bytes = read(rooms::definition_key(lot_id, definition))?;
-    let grid = rooms::parse(&bytes)?;
-    ensure!(
-        grid.dimensions() == [width, depth, levels],
+        grid.dimensions() == dimensions,
         "room grid does not match LDES"
     );
-    let room = grid.room([x, z], u32::try_from(chosen - lowest)?);
-    Ok(([x, z], chosen, room))
+    let layer = view.layer(level).context("selected level outside lot")?;
+    let local = [point.x, point.z];
+    Ok((local, level, grid.room(local, layer)))
 }
 
 /// `World_GetRoomIdImpl` (`0x785210`): the room of a definition at the corner
@@ -1723,10 +1477,17 @@ impl PuddleLot {
     /// wall graph the physics reads whose catalog product is a colliding
     /// wall (fences are other products). `modes` caches the height rule
     /// per catalog key, `None` for products that are no such wall.
-    pub(super) fn wall_boxes(
+    pub(super) fn wall_boxes(&self, modes: &mut HashMap<Tgi, Option<u32>>) -> Result<Vec<WallBox>> {
+        Ok(self.building_surfaces(modes, false)?.0)
+    }
+
+    /// Route rays intersect the roof itself. The sound focus only needs
+    /// optional roof heights for the walls below.
+    pub(super) fn building_surfaces(
         &self,
         modes: &mut HashMap<Tgi, Option<u32>>,
-    ) -> Result<Vec<crate::scene_ray::WallBox>> {
+        require_roofs: bool,
+    ) -> Result<(Vec<WallBox>, Vec<RoofPiece>)> {
         use crate::lot_walls::{wall_box, WallSegment};
         use oh_formats::catalog_wall;
 
@@ -1766,7 +1527,15 @@ impl PuddleLot {
                 (wall.field_8c == 0 && wall.flags & WALL_COLLIDES != 0).then_some(wall.shape)
             })
         };
-        let source = WallSource::new(self);
+        let roofs = WallSource::roofs(self, &keys);
+        let source = WallSource {
+            lot: self,
+            roofs: if require_roofs {
+                roofs?
+            } else {
+                roofs.unwrap_or_default()
+            },
+        };
         let mut boxes = Vec::new();
         for edge in &graph.edges {
             let Some(mode) = attributes
@@ -1784,7 +1553,7 @@ impl PuddleLot {
             };
             boxes.extend(wall_box(segment, &source));
         }
-        Ok(boxes)
+        Ok((boxes, source.roofs))
     }
 }
 
@@ -1806,30 +1575,23 @@ const ROOF_PRODUCT: u32 = 0x91ed_bd3e;
 struct WallSource<'a> {
     lot: &'a PuddleLot,
     /// Each roof piece with its level and the floor at its start corner.
-    roofs: Vec<(i32, crate::roof_surface::RoofShape, f32)>,
+    roofs: Vec<RoofPiece>,
 }
 
-impl<'a> WallSource<'a> {
-    /// Reads the lot's roof pieces and their catalog kinds; pieces whose
-    /// kind is unknown are left out.
-    fn new(lot: &'a PuddleLot) -> Self {
-        let roofs = Self::roofs(lot).unwrap_or_default();
-        Self { lot, roofs }
-    }
-
-    fn roofs(lot: &PuddleLot) -> Result<Vec<(i32, crate::roof_surface::RoofShape, f32)>> {
-        let key = |type_id| Tgi {
-            type_id,
+impl WallSource<'_> {
+    /// Keep unknown products and missing elevations for the uncertainty
+    /// test on a ray crossing that piece.
+    fn roofs(lot: &PuddleLot, keys: &lot::KeyTable<'_>) -> Result<Vec<RoofPiece>> {
+        let key = Tgi {
+            type_id: types::LOT_ROOF,
             group: 0,
             instance: lot.lot_id,
         };
         let package = &*lot.package;
-        let Ok(roof) = read_lot_resource(package, key(types::LOT_ROOF)) else {
+        let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) else {
             return Ok(Vec::new());
         };
-        let roof = lot::parse_roof(&roof)?;
-        let keys = read_lot_resource(package, key(types::LOT_KEYS))?;
-        let keys = lot::parse_key_table(&keys)?;
+        let roof = lot::parse_roof(&package.read(entry)?)?;
         let mut kinds: HashMap<u16, Option<u32>> = HashMap::new();
         let mut roofs = Vec::new();
         for piece in &roof.pieces {
@@ -1843,21 +1605,22 @@ impl<'a> WallSource<'a> {
                     .flatten()
                     .map(|(kind, _)| kind)
             });
-            let Some(kind) = kind else {
-                continue;
-            };
             let level = piece.floors[0];
             let corner = piece.start.map(f32::floor);
-            let Some(base) = lot.wall_floor(level, corner) else {
-                continue;
-            };
+            let base = lot.wall_floor(level, corner);
             let shape = crate::roof_surface::RoofShape {
-                kind,
+                kind: kind.unwrap_or(0),
+                square_ridge_x: roof.square_ridge_x,
                 start: piece.start,
                 end: piece.end,
                 rise: piece.height,
             };
-            roofs.push((level, shape, base));
+            roofs.push(RoofPiece {
+                id: piece.id,
+                level,
+                shape,
+                base,
+            });
         }
         Ok(roofs)
     }
@@ -1878,8 +1641,9 @@ impl crate::lot_walls::WallFloors for WallSource<'_> {
         }
         let size = self.lot.dimensions.map(|axis| axis as f32);
         let mut highest: Option<f32> = None;
-        for (_, shape, base) in self.roofs.iter().filter(|(on, ..)| *on == level) {
-            match surface(*shape, *base, size, point) {
+        for piece in self.roofs.iter().filter(|piece| piece.level == level) {
+            let Some(base) = piece.base else { continue };
+            match surface(piece.shape, base, size, point) {
                 Surface::Outside => {}
                 Surface::At(height) => {
                     highest = Some(highest.map_or(height, |top| top.max(height)));
@@ -2861,16 +2625,17 @@ fn stage_native_world(
         );
     }
     let native_payloads = slot.active_world_native_payloads()?;
-    let routing = native_payloads
-        .as_ref()
-        .and_then(|_| match SavedWorldRouting::open(slot) {
-            Ok(routing) => Some(routing),
-            Err(error) => {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "Saved world routing unavailable: {error:#}"
-                );
-                None
+    let routing =
+        native_payloads.as_ref().and_then(|_| {
+            match SavedWorldRouting::open_for_objects(slot, &saved.objects) {
+                Ok(routing) => Some(routing),
+                Err(error) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "Saved world routing unavailable: {error:#}"
+                    );
+                    None
+                }
             }
         });
     if let Some(routing) = &routing {
@@ -3199,12 +2964,8 @@ mod tests {
             .unwrap();
         writer.add(patterns_key, &patterns, false).unwrap();
         if curved_pools {
-            let key = Tgi {
-                type_id: CURVED_POOLS_TYPE,
-                group: 0,
-                instance: 0x77,
-            };
-            writer.add(key, &[0; 4], false).unwrap();
+            let key = lot::pools::resource_key(0x77);
+            writer.add(key, &[1, 0, 0, 0, 0, 0, 0, 0], false).unwrap();
         }
         oh_dbpf::Package::from_bytes(writer.finish().unwrap()).unwrap()
     }
@@ -3225,8 +2986,8 @@ mod tests {
                 .1,
             1
         );
-        // Curved pools may lower the level; their geometry is not modelled.
-        assert!(locate(&floored_lot(true, true)).is_err());
+        // An empty boundary table is common even on lots without a pool.
+        assert_eq!(locate(&floored_lot(true, true)).unwrap(), ([0, 0], 1, 0));
     }
 
     /// A copy of `terrain_lot` whose level 0 tile (0, 0) has fountain

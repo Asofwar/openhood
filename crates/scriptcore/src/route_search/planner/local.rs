@@ -1,17 +1,12 @@
-//! The local grid planner `0x620560` and its caller `0x671930`.
+//! Local jump point search on a byte grid.
 //!
-//! `0x620560` is a jump point search over a byte grid: cells are `y·width +
-//! x`, a non-zero byte is open. A second byte grid (the "special" grid) marks
-//! cells whose passage costs `scale` instead of 1 and that end jumps. The
-//! open list is an MSVC binary heap of `(cell, f)` pairs, `g` and the parent
-//! live in a hash map, a byte vector closes cells.
+//! Cell `y·width + x` is open when its byte is nonzero. A second grid marks
+//! special cells that end jumps and use cost factor `scale` instead of 1. An
+//! MSVC-style binary heap orders open `(cell, f)` pairs. A hash map holds `g`
+//! and parents, and a byte vector marks closed cells.
 //!
-//! Helpers: `0x61F7E0` (direction between cells), `0x61F750`/`0x61F890`
-//! (neighbor cell), `0x61F9A0`/`0x61F9E0` (cell tests), `0x61FA10` (forced
-//! directions), `0x61FE10` (jump), `0x61FFA0` (step cost), `0x620120`
-//! (heuristic), the heap `0x61F830`/`0x6EB480`/`0x620280`/`0x620490`/
-//! `0x6201C0`. The cost object of `0x671930` (vtable `0xFEF3A8`) is
-//! [`EndpointCost`]; its segment cost `0x66E2A0` stays behind
+//! Neighbor directions, forced turns, jumps and the heuristic operate on these
+//! grids. [`EndpointCost`] delegates costs near the start and goal to
 //! [`SegmentCost`].
 
 use std::collections::HashMap;
@@ -21,7 +16,8 @@ use super::portal_cost::path_type_mask;
 /// A cell of the local grid as `(x, y)`.
 pub(crate) type Cell = (u32, u32);
 
-/// `0x61FA10`/`0x61FFA0` hooks: the object `a9` of `0x620560`.
+/// Hooks for forced directions and step cost, passed as argument 9 of the cell
+/// search.
 pub(crate) trait LocalCost {
     /// vslot `0x00`: the step `from -> to` uses [`LocalCost::cost`].
     fn applies(&self, from: Cell, to: Cell) -> bool;
@@ -31,13 +27,13 @@ pub(crate) trait LocalCost {
     fn cost(&self, from: Cell, to: Cell, scale: f32) -> f64;
 }
 
-/// `0x66E2A0(grid, a1, context, from x, from y, to x, to y)`: the world cost
-/// of a straight segment, called by the cost object of `0x671930`.
+/// World cost of a straight segment between two coordinate pairs using the grid
+/// and route context.
 pub(crate) trait SegmentCost {
     fn segment_cost(&self, from: [f32; 2], to: [f32; 2]) -> f64;
 }
 
-/// The cost object of `0x671930` (`0x66DBE0`, vtable `0xFEF3A8`).
+/// Use exact segment costs near the requested start and goal.
 pub(crate) struct EndpointCost<'a, S: SegmentCost> {
     pub(crate) segments: &'a S,
     /// `+0x10`, `+0x14`
@@ -66,12 +62,12 @@ impl<S: SegmentCost> EndpointCost<'_, S> {
 }
 
 impl<S: SegmentCost> LocalCost for EndpointCost<'_, S> {
-    /// `0x66DCB0`
+    /// Apply the override only when both cells are near an endpoint.
     fn applies(&self, from: Cell, to: Cell) -> bool {
         self.forced(from) && self.forced(to)
     }
 
-    /// `0x66DC50`: within 3 cells (both axes, signed) of the start or goal.
+    /// Within 3 cells of either endpoint on both axes using signed differences.
     fn forced(&self, cell: Cell) -> bool {
         // `cdq` absolute values: `i32::MIN` stays negative and passes.
         let near = |end: Cell| {
@@ -81,7 +77,7 @@ impl<S: SegmentCost> LocalCost for EndpointCost<'_, S> {
         near(self.start) || near(self.goal)
     }
 
-    /// `0x66F430`: the scale is not used.
+    /// The world segment cost ignores the grid scale.
     fn cost(&self, from: Cell, to: Cell, _: f32) -> f64 {
         let from = self.point(from, self.start, self.start_position);
         let to = self.point(to, self.goal, self.goal_position);
@@ -117,7 +113,7 @@ impl Grids<'_> {
         (index % self.width, index / self.width)
     }
 
-    /// `0x61F9E0`
+    /// Whether the cell is inside the grid and has a nonzero open byte.
     fn is_open(&self, cell: Cell) -> bool {
         self.inside(cell) && Self::byte(self.open, self.index(cell)) != 0
     }
@@ -126,7 +122,7 @@ impl Grids<'_> {
         self.inside(cell) && Self::byte(self.special, self.index(cell)) != 0
     }
 
-    /// `0x61F9A0`: open and not special.
+    /// Whether the cell is open and has no special flag.
     fn is_plain(&self, cell: Cell) -> bool {
         self.inside(cell)
             && Self::byte(self.open, self.index(cell)) != 0
@@ -134,9 +130,9 @@ impl Grids<'_> {
     }
 }
 
-/// `0x61F890`: the neighbor of a cell in a direction (no bounds check).
-/// Direction 0 is `y - 1`, then clockwise in steps of 45° (`2` is `x + 1`,
-/// `4` is `y + 1`, `6` is `x - 1`).
+/// Step to a neighbor without checking bounds. Direction 0 is `y - 1`,
+/// increasing clockwise by 45° (`2` is `x + 1`, `4` is `y + 1`, `6` is
+/// `x - 1`).
 pub(crate) fn step(cell: Cell, direction: u32) -> Cell {
     let (x, y) = cell;
     match direction & 7 {
@@ -151,7 +147,7 @@ pub(crate) fn step(cell: Cell, direction: u32) -> Cell {
     }
 }
 
-/// `0x61F750`: the neighbor of a cell index; rows wrap.
+/// Step by linear cell index, allowing row wrap.
 fn step_index(width: u32, cell: u32, direction: u32) -> u32 {
     match direction & 7 {
         0 => cell.wrapping_sub(width),
@@ -165,7 +161,7 @@ fn step_index(width: u32, cell: u32, direction: u32) -> u32 {
     }
 }
 
-/// `0x61F7E0`: direction from `from` to `to`, `0xFF` for the same cell.
+/// Direction from `from` to `to`, or `0xFF` for the same cell.
 pub(crate) fn direction(from: Cell, to: Cell) -> u8 {
     use std::cmp::Ordering::{Equal, Greater, Less};
     match (from.0.cmp(&to.0), from.1.cmp(&to.1)) {
@@ -185,8 +181,8 @@ fn bit(direction: u8) -> u8 {
     1 << (direction & 7)
 }
 
-/// `0x61FA10`: directions forced open at `cell` when arriving in
-/// `direction` (`0xFF` — none).
+/// Directions forced open when entering `cell` in `direction`. An arrival of
+/// `0xFF` forces none.
 fn forced<C: LocalCost + ?Sized>(
     grids: &Grids<'_>,
     cell: Cell,
@@ -238,10 +234,8 @@ fn forced<C: LocalCost + ?Sized>(
     mask
 }
 
-/// `0x61FE10`: jump from `cell` in `direction`; `None` is `-1`.
-///
-/// The native function calls itself for the continuation in the same
-/// direction as its last action; that tail call is a loop here.
+/// Jump from `cell` in `direction`. `None` represents -1. Continuing in the
+/// same direction uses a loop in place of tail recursion.
 fn jump<C: LocalCost + ?Sized>(
     grids: &Grids<'_>,
     goal: u32,
@@ -280,7 +274,7 @@ fn jump<C: LocalCost + ?Sized>(
     }
 }
 
-/// `0x620120`: the heuristic `max(|dx|, |dy|)` between two cells.
+/// Chebyshev distance `max(|dx|, |dy|)` between the cells.
 fn heuristic(width: u32, from: u32, to: u32) -> f32 {
     let (ax, ay) = (from % width, from / width);
     let (bx, by) = (to % width, to / width);
@@ -294,7 +288,7 @@ fn heuristic(width: u32, from: u32, to: u32) -> f32 {
     }
 }
 
-/// `0x61FFA0`: the x87 cost of a step between two cells.
+/// Step cost between two cells in x87 precision.
 fn step_cost<C: LocalCost + ?Sized>(
     grids: &Grids<'_>,
     from: u32,
@@ -324,10 +318,11 @@ fn step_cost<C: LocalCost + ?Sized>(
 }
 
 /// The open list: an MSVC heap of `(cell, f)` with the smallest `f` on top.
-struct Heap(Vec<(u32, f32)>);
+#[derive(Default)]
+pub(super) struct Heap(Vec<(u32, f32)>);
 
 impl Heap {
-    /// `0x61F830` (`_Push_heap`).
+    /// Move the value up while its parent has a strictly higher cost.
     fn sift_up(&mut self, mut hole: usize, top: usize, value: (u32, f32)) {
         while hole > top {
             let parent = (hole - 1) / 2;
@@ -341,7 +336,7 @@ impl Heap {
         self.0[hole] = value;
     }
 
-    /// `0x6EB480` (`_Adjust_heap`).
+    /// Move the hole toward the smaller child, then sift the value up.
     fn adjust(&mut self, top: usize, bottom: usize, mut hole: usize, value: (u32, f32)) {
         let mut child = 2 * hole + 2;
         while child < bottom {
@@ -359,14 +354,21 @@ impl Heap {
         self.sift_up(hole, top, value);
     }
 
-    /// `0x620490`
-    fn push(&mut self, value: (u32, f32)) {
+    /// Append a cell and restore heap order.
+    pub(super) fn push(&mut self, value: (u32, f32)) {
         self.0.push(value);
         let hole = self.0.len() - 1;
         self.sift_up(hole, 0, value);
     }
 
-    /// `0x620280`
+    /// Remove the lowest-cost entry, preserving the heap's order for ties.
+    pub(super) fn next(&mut self) -> Option<u32> {
+        let key = self.0.first()?.0;
+        self.pop();
+        Some(key)
+    }
+
+    /// Remove the root and restore order with the last element.
     fn pop(&mut self) {
         let last = self.0.len() - 1;
         let value = self.0[last];
@@ -375,7 +377,7 @@ impl Heap {
         self.0.pop();
     }
 
-    /// `0x6201C0`: move entry `index` to the end and push it back.
+    /// Move entry `index` to the end and push it back.
     fn reheap(&mut self, index: usize) {
         let last = self.0.len() - 1;
         let value = self.0[last];
@@ -399,10 +401,9 @@ const NEW_ENTRY: Entry = Entry {
     parent: NO_PARENT,
 };
 
-/// `0x620560(open, special, width, height, scale, start, goal, out, cost)`.
-///
-/// On success `out` holds the jump points from start to goal. A start or
-/// goal outside the grid answers false and leaves `out` alone; an exhausted
+/// Search from start to goal with the open and special grids, dimensions, scale
+/// and cost hooks. On success `out` holds the ordered jump points. An endpoint
+/// outside the grid leaves `out` untouched and returns false. Exhausting the
 /// search clears it.
 pub(crate) fn plan_cells<C: LocalCost + ?Sized>(
     grids: &Grids<'_>,
@@ -500,7 +501,8 @@ pub(crate) fn plan_cells<C: LocalCost + ?Sized>(
     false
 }
 
-/// The lot grid object of `0x671930`.
+/// Region and layer data for the local cell search.
+#[derive(Default)]
 pub(crate) struct LotGrid<'a> {
     /// `+0x04`: width for cell indices of the caller.
     pub(crate) cell_width: u32,
@@ -513,13 +515,13 @@ pub(crate) struct LotGrid<'a> {
     pub(crate) width: u32,
     pub(crate) height: u32,
     /// `+0x7B0`: open grids by layer (16-byte records, `+0x00` the data).
-    pub(crate) layers: &'a [&'a [u8]],
-    /// `+0x7C0`: special grids by path class (`0x66D6E0`).
-    pub(crate) classes: &'a [&'a [u8]],
+    pub(crate) layers: &'a [Vec<u8>],
+    /// Special grids by path class (`+0x7C0`).
+    pub(crate) classes: &'a [Vec<u8>],
 }
 
-/// `0x1158610`: the nine 64-bit masks of `0x66D6E0` (low, high).
-const CLASS_MASKS: [(u32, u32); 9] = [
+/// Nine 64-bit path class masks stored as low and high halves.
+pub(super) const CLASS_MASKS: [(u32, u32); 9] = [
     (0, 0x804),
     (0, 0x8),
     (0, 0x10),
@@ -531,8 +533,8 @@ const CLASS_MASKS: [(u32, u32); 9] = [
     (0, 0x2),
 ];
 
-/// `0x66D6E0`: path class of a path type, `1 + ` the first mask that covers
-/// the permission mask of the type, 0 for none (and for type 0).
+/// Return `1 + index` for the first mask covering the path type's permissions.
+/// Type 0 and unmatched types give class 0.
 pub(crate) fn path_class(path_type: u32) -> usize {
     for (index, &(low, high)) in CLASS_MASKS.iter().enumerate() {
         if low & high != u32::MAX && path_type == 0 {
@@ -547,10 +549,9 @@ pub(crate) fn path_class(path_type: u32) -> usize {
     0
 }
 
-/// `0x671930(a1, context, start, start x, start z, goal, goal x, goal z,
-/// out)`: the local path between two cells of a lot grid as cell indices.
-///
-/// `segments` stands for `0x66E2A0` with the grid, `a1` and the context.
+/// Find a local path as cell indices using the start and goal cells and their
+/// exact X/Z positions. `segments` evaluates world costs using the grid, search
+/// parameters and context.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_lot<S: SegmentCost>(
     grid: &LotGrid<'_>,
@@ -583,7 +584,7 @@ pub(crate) fn plan_lot<S: SegmentCost>(
     let goal_cell = (goal % grid.cell_width, goal / grid.cell_width);
     while layer > 0 {
         let row = grid.width.wrapping_mul(start_cell.1);
-        let data = grid.layers.get(layer).copied().unwrap_or(&[]);
+        let data = grid.layers.get(layer).map_or(&[][..], Vec::as_slice);
         let index = row.wrapping_add(start_cell.0) as usize;
         if data.get(index).copied().unwrap_or(0) != 0 {
             break;
@@ -598,8 +599,8 @@ pub(crate) fn plan_lot<S: SegmentCost>(
         goal_position,
     };
     let grids = Grids {
-        open: grid.layers.get(layer).copied().unwrap_or(&[]),
-        special: grid.classes.get(class).copied().unwrap_or(&[]),
+        open: grid.layers.get(layer).map_or(&[][..], Vec::as_slice),
+        special: grid.classes.get(class).map_or(&[][..], Vec::as_slice),
         width: grid.width,
         height: grid.height,
     };
@@ -796,8 +797,6 @@ mod tests {
 
     #[test]
     fn lot_plans_check_regions_and_return_cells() {
-        let layer0 = [1u8; 8];
-        let layer1 = [0u8; 8];
         let regions = [1, 0, 1, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 0, 1, 0];
         let grid = LotGrid {
             cell_width: 4,
@@ -805,8 +804,8 @@ mod tests {
             regions: &regions,
             width: 4,
             height: 2,
-            layers: &[&layer0, &layer1],
-            classes: &[&[0u8; 8]],
+            layers: &[vec![1; 8], vec![0; 8]],
+            classes: &[vec![0; 8]],
         };
         let mut out = vec![99];
         // Cell 4 is in region 2.

@@ -37,6 +37,32 @@ fn reads_model_link_without_decoding_the_material_preset() {
     let bytes = keyed_resource(0x21, body, &[OBJK]);
     assert!(objd::parse(&bytes).is_err());
     assert_eq!(objd::model_link(&bytes), Ok(Some(OBJK)));
+    assert_eq!(objd::routing(&bytes), Ok(objd::Routing::default()));
+}
+
+#[test]
+fn reads_route_flags_in_both_placement_layouts() {
+    for version in [0x19, 0x21] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        let flags = placed_catalog_fields(&mut body, version, 0x4000, 1);
+        let expected = objd::Routing {
+            object_flags: 1 << 25,
+            secondary_flags: if version < 0x1a { 0 } else { 1 << 19 },
+            wall_placement: 0x4000,
+            movement_flags: 0x80,
+            build_categories: 0x50000,
+        };
+        body[flags..flags + 4].copy_from_slice(&expected.object_flags.to_le_bytes());
+        if version >= 0x1a {
+            body[flags + 4..flags + 8].copy_from_slice(&expected.secondary_flags.to_le_bytes());
+        }
+        let movement = flags + if version < 0x1a { 8 } else { 12 };
+        body[movement..movement + 4].copy_from_slice(&expected.movement_flags.to_le_bytes());
+        let categories = body.len() - if version < 0x1c { 12 } else { 4 };
+        body[categories..categories + 4].copy_from_slice(&expected.build_categories.to_le_bytes());
+        let bytes = keyed_resource(version, body, &[OBJK]);
+        assert_eq!(objd::routing(&bytes), Ok(expected));
+    }
 }
 
 #[test]
@@ -109,6 +135,34 @@ fn bit_17_of_the_secondary_flags_marks_a_greenhouse() {
         let bytes = keyed_resource(version, body, &[OBJK]);
         assert_eq!(objd::catalog_marks_greenhouse(&bytes).unwrap(), expected);
         assert_eq!(objd::catalog_blocks_snow(&bytes).unwrap(), flags == 1 << 13);
+    }
+}
+
+#[test]
+fn water_routing_reads_the_first_subcategory_mask_after_both_categories() {
+    for version in [0x19, 0x1a, 0x1c, 0x21] {
+        for (flags, mask, expected) in [
+            (0_u32, 0_u64, false),
+            (1, 0, true),
+            (1 << 23 | 1, 0, false),
+            (1, 1 << 5, false),
+            (1, 1 << 6, false),
+            (1, 1 << 9, false),
+            (1, 1 << 16, false),
+            (1, 1 << 37 | 1 << 8, true),
+        ] {
+            let mut body = 0u32.to_le_bytes().to_vec();
+            let pos = placed_catalog_fields(&mut body, version, 0, 1);
+            body[pos..pos + 4].copy_from_slice(&flags.to_le_bytes());
+            let first = body.len() - 28;
+            body[first..first + 8].copy_from_slice(&mask.to_le_bytes());
+            body[first + 8..].fill(0xff);
+            if version < 0x1c {
+                body.truncate(first + 20);
+            }
+            let bytes = keyed_resource(version, body, &[OBJK]);
+            assert_eq!(objd::catalog_blocks_water(&bytes).unwrap(), expected);
+        }
     }
 }
 

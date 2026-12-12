@@ -35,6 +35,8 @@ pub struct Object {
     pub secondary_flags: u32,
     pub function_categories: u32,
     pub room_categories: u32,
+    /// First 64-bit mask after the room and function categories.
+    pub first_subcategories: u64,
     pub build_categories: u32,
     pub model_link: Option<Tgi>,
     /// Building surface affected when the object leaves or reaches a spatial configuration.
@@ -50,6 +52,8 @@ pub struct Object {
     /// Wall placement word: the fourth u32 from the end of the placement block after the
     /// OBJK index (word 1 of 5 before version `0x1A`, word 2 of 6 from it).
     pub wall_placement: u32,
+    /// Movement flags immediately following the wall placement word.
+    pub movement_flags: u32,
     /// The last of the 64-bit masks before the build categories, which the
     /// lot placement test reads with the word after the extended keys.
     pub placement_masks: u64,
@@ -103,6 +107,28 @@ pub fn parse(data: &[u8]) -> Result<Object, Error> {
     parse_catalog(data, true)
 }
 
+/// Recorded OBJD words used by route queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Routing {
+    pub object_flags: u32,
+    pub secondary_flags: u32,
+    pub wall_placement: u32,
+    pub movement_flags: u32,
+    pub build_categories: u32,
+}
+
+/// Reads route constraints without decoding the object's material presets.
+pub fn routing(data: &[u8]) -> Result<Routing, Error> {
+    let object = parse_catalog(data, false)?;
+    Ok(Routing {
+        object_flags: object.object_flags,
+        secondary_flags: object.secondary_flags,
+        wall_placement: object.wall_placement,
+        movement_flags: object.movement_flags,
+        build_categories: object.build_categories,
+    })
+}
+
 /// Reads an OBJD's indexed model link without decoding its material presets.
 pub fn model_link(data: &[u8]) -> Result<Option<Tgi>, Error> {
     Ok(parse_catalog(data, false)?.model_link)
@@ -132,6 +158,15 @@ pub fn catalog_blocks_snow(data: &[u8]) -> Result<bool, Error> {
 /// bit 17 of the secondary flags (`0xB01FC0`).
 pub fn catalog_marks_greenhouse(data: &[u8]) -> Result<bool, Error> {
     Ok(parse_catalog(data, false)?.secondary_flags & (1 << 17) != 0)
+}
+
+/// Whether a world object's footprint can close water routing cells.
+pub fn catalog_blocks_water(data: &[u8]) -> Result<bool, Error> {
+    const EXCLUDED: u64 = (1 << 5) | (1 << 6) | (1 << 9) | (1 << 16);
+    let object = parse_catalog(data, false)?;
+    Ok(object.object_flags != 0
+        && object.object_flags & (1 << 23) == 0
+        && object.first_subcategories & EXCLUDED == 0)
 }
 
 fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
@@ -179,6 +214,8 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     };
     let wall_placement =
         u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 16 + i]));
+    let movement_flags =
+        u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 12 + i]));
     let cutouts = usize::from(body.byte()?);
     let wall_cutouts = body
         .take(cutouts * 24)?
@@ -206,7 +243,10 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     let ambience = body.word()?;
     let room_categories = body.word()?;
     let function_categories = body.word()?;
-    body.skip(if version >= 0x1c { 16 } else { 8 })?;
+    let first_subcategories = body.long()?;
+    if version >= 0x1c {
+        body.skip(8)?;
+    }
     let placement_masks = u64::from(body.word()?) | u64::from(body.word()?) << 32;
     let build_categories = body.word()?;
     let mut plants = keys
@@ -225,6 +265,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         secondary_flags,
         function_categories,
         room_categories,
+        first_subcategories,
         build_categories,
         model_link,
         cutout: if cutouts > 0 {
@@ -239,6 +280,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         materials,
         wall_cutouts,
         wall_placement,
+        movement_flags,
         placement_masks,
     })
 }

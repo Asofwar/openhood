@@ -1,0 +1,379 @@
+//! World-space route obstacles. See `docs/scriptcore/RouteWorldBlockers.md`.
+
+use std::collections::HashSet;
+
+use super::{job::PlanParams, portal_cost::path_type_mask};
+use crate::{
+    route_plan::Unsupported,
+    routing_obstacles::{outline_contains, outline_within_radius},
+};
+
+mod contour;
+mod registration;
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+type Point = [f32; 2];
+type Bounds = [f32; 4];
+
+const BUCKET: f32 = 256.0;
+
+fn water_only(mask: u64) -> bool {
+    mask != 0 && mask & 0xffff_f020_3fff_f87f == 0
+}
+
+/// Owner of a direct shape, also used by its references.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShapeOwner {
+    Object,
+    Sim,
+    Other,
+}
+
+struct Blocker {
+    lot: u64,
+    source: u64,
+    key: u64,
+    mask: u64,
+    subject: u64,
+    owner_kind: ShapeOwner,
+    bounds: Bounds,
+    contours: Vec<Vec<Point>>,
+}
+
+impl Blocker {
+    fn owner(&self) -> u64 {
+        if self.mask == u64::MAX {
+            self.key
+        } else {
+            !self.key
+        }
+    }
+
+    fn applies(&self, follower: u64, path_type: u32, required: u64) -> bool {
+        self.owner() != follower
+            && (self.subject == 0 || self.subject == follower)
+            && (self.mask == u64::MAX || path_type != 0)
+            && self.mask & required == required
+    }
+
+    fn overlaps(&self, [x, z, far_x, far_z]: Bounds) -> bool {
+        let [left, top, right, bottom] = self.bounds;
+        far_x >= left && x < right && far_z >= top && z < bottom
+    }
+
+    fn intersects(&self, from: Point, to: Point) -> bool {
+        if !self.overlaps([
+            from[0].min(to[0]),
+            from[1].min(to[1]),
+            from[0].max(to[0]),
+            from[1].max(to[1]),
+        ]) {
+            return false;
+        }
+        let inside = |p| {
+            self.contours
+                .iter()
+                .any(|outline| outline_contains(outline, p))
+        };
+        inside(from)
+            || (from != to
+                && (inside(to)
+                    || self
+                        .contours
+                        .iter()
+                        .any(|outline| contour::crosses(outline, from, to))))
+    }
+}
+
+/// Footprints extending beyond a lot, indexed independently of the routing tiles.
+pub(crate) struct WorldBlockers {
+    extents: Bounds,
+    width: usize,
+    buckets: Vec<Vec<usize>>,
+    entries: Vec<Blocker>,
+    stale: HashSet<u64>,
+}
+
+struct Query<'a> {
+    from: Point,
+    to: Point,
+    follower: u64,
+    path_type: u32,
+    ignored: &'a [u64],
+    /// None for a single point, otherwise whether this is a water segment.
+    water: Option<bool>,
+}
+
+impl WorldBlockers {
+    /// The caller validates the world size against the loaded terrain.
+    pub(crate) fn new(extents: Bounds) -> Result<Self, Unsupported> {
+        let [x, z, far_x, far_z] = extents;
+        let count = |size: f32| ((size + BUCKET - 1.0) / BUCKET) as usize;
+        let width = count(far_x - x);
+        let height = count(far_z - z);
+        let len = width.checked_mul(height).ok_or(Unsupported)?;
+        if len == 0 || len > i32::MAX as usize || !extents.into_iter().all(f32::is_finite) {
+            return Err(Unsupported);
+        }
+        Ok(Self {
+            extents,
+            width,
+            buckets: vec![Vec::new(); len],
+            entries: Vec::new(),
+            stale: HashSet::new(),
+        })
+    }
+
+    /// A full-mask object blocks every cell of its expanded bounds once.
+    pub(crate) fn shore_bounds(&self, source: Option<u64>) -> impl Iterator<Item = Bounds> + '_ {
+        self.entries
+            .iter()
+            .filter(move |entry| {
+                entry.owner_kind == ShapeOwner::Object
+                    && entry.mask == u64::MAX
+                    && (source.is_none() || source == Some(entry.source))
+            })
+            .map(|entry| entry.bounds)
+    }
+
+    /// Removal visits every stored bucket copy without querying shape type.
+    pub(crate) fn released_bounds(&self, source: u64) -> impl Iterator<Item = Bounds> + '_ {
+        self.entries
+            .iter()
+            .filter(move |entry| {
+                entry.source == source
+                    && entry.owner_kind != ShapeOwner::Sim
+                    && entry.subject == 0
+                    && entry.mask == u64::MAX
+            })
+            .flat_map(|entry| self.covered(entry.bounds).map(|_| entry.bounds))
+    }
+
+    /// Each occupied bucket registers the outline with the world grid.
+    pub(crate) fn outlines(&self) -> impl Iterator<Item = (u64, u64, u64, &[Point])> {
+        self.outlines_for(None)
+    }
+
+    pub(crate) fn outlines_for(
+        &self,
+        source: Option<u64>,
+    ) -> impl Iterator<Item = (u64, u64, u64, &[Point])> {
+        self.entries
+            .iter()
+            .filter(move |entry| source.is_none() || source == Some(entry.source))
+            .flat_map(|entry| {
+                self.covered(entry.bounds).flat_map(move |_| {
+                    entry
+                        .contours
+                        .iter()
+                        .map(move |outline| (entry.lot, entry.key, entry.mask, outline.as_slice()))
+                })
+            })
+    }
+
+    /// All entries from one direct shape have to leave both spatial indices,
+    /// even references whose query key is the complement of the owner.
+    pub(crate) fn invalidate(&mut self, source: u64, mut clear: impl FnMut(u64, u64, u64)) {
+        self.stale.insert(source);
+        let previous = self.entries.len();
+        self.entries.retain(|entry| {
+            if entry.source == source {
+                clear(entry.lot, entry.key, entry.mask);
+                false
+            } else {
+                true
+            }
+        });
+        if self.entries.len() != previous {
+            self.buckets.iter_mut().for_each(Vec::clear);
+            for (id, entry) in self.entries.iter().enumerate() {
+                for bucket in self.covered(entry.bounds) {
+                    self.buckets[bucket].push(id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolved(&mut self, source: u64) {
+        self.stale.remove(&source);
+    }
+
+    fn require_known(&self, follower: u64, ignored: &[u64]) -> Result<(), Unsupported> {
+        if self
+            .stale
+            .iter()
+            .any(|&id| id != follower && !ignored.contains(&id))
+        {
+            return Err(Unsupported);
+        }
+        Ok(())
+    }
+
+    /// Sorted, unique owners within the query radius and their source lots.
+    pub(crate) fn point_overlaps(
+        &self,
+        point: Point,
+        radius: f32,
+        check_contour: bool,
+        follower: u64,
+        path_type: u32,
+        above_sea: impl Fn(Point) -> Result<bool, Unsupported>,
+    ) -> Result<Vec<(u64, u64)>, Unsupported> {
+        self.require_known(follower, &[])?;
+        let [x, z] = point;
+        let bounds = [x - radius, z - radius, x + radius, z + radius];
+        if radius < 0.0 || !bounds.into_iter().all(f32::is_finite) {
+            return Err(Unsupported);
+        }
+        let height = self.buckets.len() / self.width;
+        let cell = |value: f32, width: usize| ((value / BUCKET) as usize).min(width - 1);
+        let columns = cell(bounds[0], self.width)..=cell(bounds[2], self.width);
+        let rows = cell(bounds[1], height)..=cell(bounds[3], height);
+        let mut hits = Vec::new();
+        let required = path_type_mask(path_type);
+        for row in rows {
+            for col in columns.clone() {
+                for &id in &self.buckets[row * self.width + col] {
+                    let entry = &self.entries[id];
+                    if (follower != 0 && !entry.applies(follower, path_type, required))
+                        || (water_only(entry.mask) && above_sea(point)?)
+                        || !entry.overlaps(bounds)
+                    {
+                        continue;
+                    }
+                    if !check_contour
+                        || entry
+                            .contours
+                            .iter()
+                            .any(|outline| outline_within_radius(outline, point, radius))
+                    {
+                        hits.push((entry.lot, entry.owner()));
+                    }
+                }
+            }
+        }
+        hits.sort_unstable_by_key(|&(lot, owner)| (owner, lot));
+        hits.dedup_by_key(|entry| entry.1);
+        Ok(hits)
+    }
+
+    pub(crate) fn point_blocked(
+        &self,
+        point: Point,
+        ignored: &[u64],
+        follower: u64,
+        path_type: u32,
+        above_sea: impl Fn(Point) -> Result<bool, Unsupported>,
+    ) -> Result<bool, Unsupported> {
+        self.blocked(
+            Query {
+                from: point,
+                to: point,
+                ignored,
+                follower,
+                path_type,
+                water: None,
+            },
+            above_sea,
+        )
+    }
+
+    pub(crate) fn segment_blocked(
+        &self,
+        from: Point,
+        to: Point,
+        params: &PlanParams,
+        water: bool,
+        ignored: &[u64],
+        above_sea: impl Fn(Point) -> Result<bool, Unsupported>,
+    ) -> Result<bool, Unsupported> {
+        self.blocked(
+            Query {
+                from,
+                to,
+                ignored,
+                follower: params.follower,
+                path_type: params.path_type,
+                water: Some(water),
+            },
+            above_sea,
+        )
+    }
+
+    fn blocked(
+        &self,
+        query: Query<'_>,
+        above_sea: impl Fn(Point) -> Result<bool, Unsupported>,
+    ) -> Result<bool, Unsupported> {
+        let Query {
+            from,
+            to,
+            follower,
+            path_type,
+            ignored,
+            water,
+        } = query;
+        if !from.into_iter().chain(to).all(f32::is_finite) {
+            return Err(Unsupported);
+        }
+        self.require_known(follower, ignored)?;
+        let required = path_type_mask(path_type);
+        for index in self.covered([from[0], from[1], to[0], to[1]]) {
+            for &id in &self.buckets[index] {
+                let entry = &self.entries[id];
+                let owner = entry.owner();
+                if !entry.applies(follower, path_type, required) {
+                    continue;
+                }
+                if water.is_none() && ignored.contains(&owner) {
+                    continue;
+                }
+                if water_only(entry.mask)
+                    && (above_sea(from)? || (water.is_some() && above_sea(to)?))
+                {
+                    continue;
+                }
+                if let Some(on_water) = water {
+                    if (on_water && entry.owner_kind == ShapeOwner::Sim) || ignored.contains(&owner)
+                    {
+                        continue;
+                    }
+                }
+                if entry.intersects(from, to) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn covered(&self, [x, z, end_x, end_z]: Bounds) -> impl Iterator<Item = usize> {
+        let width = self.width;
+        let len = self.buckets.len();
+        let span = |a: f32, b: f32, last: usize| {
+            let [a, b] = [a, b].map(|value| (value / BUCKET) as i32 as u32 as usize);
+            a.min(b)..=a.max(b).min(last)
+        };
+        let columns = span(x, end_x, len - 1);
+        span(z, end_z, (len - 1) / width).flat_map(move |row| {
+            columns
+                .clone()
+                .map(move |col| col + row * width)
+                .take_while(move |&i| i < len)
+        })
+    }
+
+    fn insert(&mut self, entry: Blocker) {
+        let [x, z, far_x, far_z] = self.extents;
+        let [left, top, right, bottom] = entry.bounds;
+        if left < x || top < z || right >= far_x || bottom >= far_z {
+            return;
+        }
+        for index in self.covered(entry.bounds) {
+            self.buckets[index].push(self.entries.len());
+        }
+        self.entries.push(entry);
+    }
+}

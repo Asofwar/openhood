@@ -1,0 +1,263 @@
+use super::{at, CellWorld, Fixture, PlanParams, PortalCheckCache};
+use crate::route_plan::Unsupported;
+use crate::route_search::planner::tunnels::{TunnelFootprint, EDGE, LOCK, TUNNEL};
+
+fn tunnel() -> TunnelFootprint {
+    TunnelFootprint {
+        id: 501,
+        lot_id: 73,
+        kind: TUNNEL,
+        level: -1,
+        cost: 2.0,
+        class: 0,
+        polygon: [[0.0, 0.0], [0.04, 0.0], [0.04, 0.04], [0.0, 0.04]],
+    }
+}
+
+#[test]
+fn adding_a_tunnel_refines_the_last_eighth_into_sixty_four_cells() {
+    let g = Fixture::default().geometry();
+    let mut cache = PortalCheckCache::new(Some(PlanParams::default()));
+    let probe = |x, cache: &PortalCheckCache| g.cell(at(x, 0.03), cache).unwrap().unwrap();
+    let unchanged = probe(0.04, &cache);
+    assert_eq!((unchanged.class, unchanged.size), (12, 8.0));
+    cache.footprints.push(tunnel());
+    let quarter = probe(0.01, &cache);
+    assert_eq!(
+        (quarter.class, quarter.cost, quarter.size),
+        (0, 2.0, 0.03125)
+    );
+    assert!(quarter.tunnel);
+    let fringe = probe(0.04, &cache);
+    assert_eq!((fringe.class, fringe.size), (0, 0.015625));
+    assert_eq!(probe(0.046875, &cache).class, 12);
+    assert!(!probe(-0.0001, &cache).tunnel);
+    cache.flags = 1 << 19;
+    assert_eq!(probe(0.04, &cache).class, 12);
+    cache.flags = 0;
+    cache.footprints[0].class = 8;
+    let locked = probe(0.04, &cache);
+    assert_eq!(locked.class, 8);
+    assert_eq!(g.obstacles(locked, &cache).unwrap(), [(19, 501, 73)]);
+    cache.footprints.clear();
+    assert_eq!(probe(0.04, &cache), unchanged);
+}
+
+#[test]
+fn insertion_keeps_prior_whole_leaf_masks_and_filters_locks_by_intersection() {
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 10, 0, 1.0, 0);
+    let wall = f.shape(3, 5, 9, 1.0, 0);
+    f.leaf(0x00ff_fff8, &[(floor, u64::MAX), (wall, u64::MAX)]);
+    let g = f.geometry();
+    let mut cache = PortalCheckCache::default();
+    cache.footprints.push(tunnel());
+    cache.footprints.push(TunnelFootprint {
+        id: 502,
+        kind: LOCK,
+        polygon: [[0.03125, 0.0], [0.05, 0.0], [0.05, 0.04], [0.03125, 0.04]],
+        ..tunnel()
+    });
+    let before = g.cell(at(0.02, 0.02), &cache).unwrap().unwrap();
+    let after = g.cell(at(0.04, 0.02), &cache).unwrap().unwrap();
+    assert_eq!((before.class, before.tunnel, before.lock), (0, true, false));
+    assert_eq!((after.class, after.tunnel, after.lock), (0, true, true));
+    assert_eq!(g.cell(at(6.0, 0.02), &cache).unwrap().unwrap().class, 9);
+    assert_eq!(g.obstacles(before, &cache).unwrap(), [(5, 102, 73)]);
+    cache.ignored.push(501);
+    assert_eq!(g.cell(at(0.02, 0.02), &cache).unwrap().unwrap().class, 9);
+}
+
+#[test]
+fn relocating_an_exit_replaces_the_saved_mask_without_marking_a_tunnel() {
+    let mut fixture = Fixture::default();
+    let saved = fixture.shape(3, 18, 0, 1.0, 0xA00);
+    fixture.leaf(0, &[(saved, 1)]);
+    let geometry = fixture.geometry();
+    let mut cache = PortalCheckCache::new(Some(PlanParams::default()));
+    cache.flags = 1 << 19;
+    let sample = |point, cache: &PortalCheckCache| geometry.cell(point, cache).unwrap().unwrap();
+    let old = at(-0.5, -0.5);
+    let new = at(0.01, 0.01);
+    assert_eq!(sample(old, &cache).class, 0);
+    cache.removed_footprints.push(101);
+    cache.footprints.push(TunnelFootprint {
+        id: 101,
+        kind: EDGE,
+        cost: 1.0,
+        ..tunnel()
+    });
+    assert_eq!(sample(old, &cache).class, 12);
+    let exit = sample(new, &cache);
+    assert_eq!((exit.class, exit.cost), (0, 1.0));
+    assert!(!exit.tunnel && !exit.lock);
+}
+
+#[test]
+fn existing_owner_reuses_the_saved_mask_until_removed() {
+    let mut f = Fixture::default();
+    let saved = f.shape(3, 19, 8, 2.0, 0xA00);
+    f.leaf(0, &[(saved, 1)]);
+    let g = f.geometry();
+    let mut cache = PortalCheckCache::default();
+    cache.footprints.push(TunnelFootprint {
+        id: 101,
+        ..tunnel()
+    });
+    let old = at(-0.5, -0.5);
+    assert_eq!(g.cell(old, &cache).unwrap().unwrap().class, 0);
+    cache.footprints[0].class = 8;
+    assert_eq!(g.cell(old, &cache).unwrap().unwrap().class, 8);
+    cache.footprints.clear();
+    cache.removed_footprints.push(101);
+    let cleared = g.cell(old, &cache).unwrap().unwrap();
+    assert_eq!((cleared.class, cleared.size), (12, 8.0));
+    cache.footprints.push(TunnelFootprint {
+        id: 101,
+        ..tunnel()
+    });
+    assert_eq!(g.cell(old, &cache).unwrap().unwrap().class, 12);
+    assert_eq!(g.cell(at(0.01, 0.01), &cache).unwrap().unwrap().class, 0);
+}
+
+fn object_lot() -> super::LotGeometry {
+    let mut f = Fixture::default();
+    let ground = f.shape(7, 10, 0, 1.0, 0);
+    let object = f.shape(4, 1, 1, 4.0, 0);
+    // Replace its zero group count before the type-specific two-byte tail.
+    let count = f.shapes.len() - 6;
+    let mut group = Vec::new();
+    super::words(&mut group, [1, 0, 0, 0, 0, 0]);
+    group.push(1);
+    f.shapes.splice(count..count + 4, group);
+    let proxy = f.proxy(2, u64::MAX, true);
+    f.leaf(
+        0x00ff_fff8,
+        &[(ground, u64::MAX), (object, u64::MAX), (proxy, u64::MAX)],
+    );
+    f.geometry()
+}
+
+#[test]
+fn slot_checks_see_the_rebuilt_contour_through_both_the_shape_and_its_proxy() {
+    use crate::route_search::{world::SavedSearchWorld, world_lot::tests::lot_package};
+    use oh_world::native_objects::NativeObjects;
+
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| None).unwrap();
+    let mut lot = Fixture::default().lot();
+    let mut changed = object_lot();
+    let square = vec![[1.0, 1.0], [1.5, 1.0], [1.5, 1.5], [1.0, 1.5]];
+    changed
+        .update(
+            &Default::default(),
+            &Default::default(),
+            &[(2, vec![square.clone()])].into(),
+        )
+        .unwrap();
+    lot.geometry = Some(changed);
+    world.portals = vec![(0x77, lot)].into();
+    for index in [2, 3] {
+        let handle = world.footprint_handle(0x77, index).unwrap();
+        assert_eq!(
+            world.route_shape(handle).unwrap().groups[0].contours[0],
+            square
+        );
+    }
+    let handle = world.footprint_handle(0x77, 2).unwrap();
+    assert_eq!(
+        world.route_shape_intersects(handle, 0, [0.5, 1.25], [1.75, 1.25], 0.0),
+        Ok(true)
+    );
+
+    let mut stale = object_lot();
+    stale
+        .update(&Default::default(), &[102].into(), &Default::default())
+        .unwrap();
+    let mut lot = Fixture::default().lot();
+    lot.geometry = Some(stale);
+    world.portals = vec![(0x77, lot)].into();
+    for index in [2, 3] {
+        let handle = world.footprint_handle(0x77, index).unwrap();
+        assert_eq!(world.route_shape(handle), Err(Unsupported));
+    }
+}
+
+#[test]
+fn removing_an_owner_also_removes_proxies_without_changing_the_saved_tree() {
+    let lot = object_lot();
+    let mut changed = lot.clone();
+    let cache = PortalCheckCache::default();
+    changed
+        .update(&[102].into(), &Default::default(), &Default::default())
+        .unwrap();
+    let point = at(0.04, 0.04);
+    assert_eq!(lot.cell(point, &cache).unwrap().unwrap().class, 8);
+    assert_eq!(changed.cell(point, &cache).unwrap().unwrap().class, 0);
+    assert_eq!(changed.entries(-1).unwrap().len(), 1);
+    assert!(changed.footprint(102, -1).unwrap().is_none());
+}
+
+#[test]
+fn replaced_groups_rebuild_proxy_masks_and_keep_cloned_lots_independent() {
+    let lot = object_lot();
+    let mut updated = lot.clone();
+    let mut cache = PortalCheckCache::default();
+    cache.footprints.push(tunnel());
+    let point = at(1.02, 1.02);
+    assert_eq!(lot.cell(point, &cache).unwrap().unwrap().class, 8);
+    let polygon = vec![[1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [1.0, 1.05]];
+    updated
+        .update(
+            &Default::default(),
+            &Default::default(),
+            &[(2, vec![polygon.clone()])].into(),
+        )
+        .unwrap();
+    let active = updated.cell(point, &cache).unwrap().unwrap();
+    assert_eq!(active.class, 8);
+    assert_eq!(
+        updated.obstacles(active, &cache).unwrap(),
+        [(1, 102, 73), (1, !102, 73)]
+    );
+    assert_eq!(
+        updated.cell(at(3.0, 2.0), &cache).unwrap().unwrap().class,
+        0
+    );
+    assert_eq!(lot.cell(at(3.0, 2.0), &cache).unwrap().unwrap().class, 8);
+    assert_eq!(
+        updated.footprint(102, -1).unwrap().unwrap().groups[0].contours,
+        [polygon]
+    );
+}
+
+#[test]
+fn unavailable_outline_and_empty_outline_have_different_meanings() {
+    let lot = object_lot();
+    let mut stale = lot.clone();
+    stale
+        .update(&Default::default(), &[102].into(), &Default::default())
+        .unwrap();
+    assert_eq!(
+        stale.cell(at(1.0, 1.0), &PortalCheckCache::default()),
+        Err(Unsupported)
+    );
+    assert_eq!(stale.footprint(102, -1), Err(Unsupported));
+    let mut empty = lot.clone();
+    empty
+        .update(
+            &Default::default(),
+            &Default::default(),
+            &[(2, vec![])].into(),
+        )
+        .unwrap();
+    assert_eq!(
+        empty
+            .cell(at(1.0, 1.0), &PortalCheckCache::default())
+            .unwrap()
+            .unwrap()
+            .class,
+        0
+    );
+}

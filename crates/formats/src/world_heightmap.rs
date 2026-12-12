@@ -81,6 +81,33 @@ impl WorldHeightmap {
         self.spacing
     }
 
+    /// Height on the terrain triangle used to build the water routing grid.
+    /// Both far edges lack a complete tile and return `None`.
+    pub fn routing_height(&self, x: f32, z: f32) -> Option<f32> {
+        let inverse_step = self.spacing.recip();
+        let locate = |coordinate: f32, count: usize| {
+            let tile = (f64::from(coordinate) * f64::from(inverse_step)).floor();
+            (tile >= 0.0 && tile < (count - 1) as f64)
+                .then_some((tile as usize, coordinate - tile as f32 * self.spacing))
+        };
+        let [width, depth] = self.dimensions;
+        let (column, dx) = locate(x, width)?;
+        let (row, dz) = locate(z, depth)?;
+        let i = row * width + column;
+        let sample = |offset| f32::from(self.samples[i + offset]);
+        let near = sample(0);
+        let far = sample(width + 1);
+        let (rise_x, rise_z) = if dz >= dx {
+            let left = sample(width);
+            (far - left, left - near)
+        } else {
+            let right = sample(1);
+            (right - near, far - right)
+        };
+        let rise = rise_x * self.height_scale * dx + rise_z * self.height_scale * dz;
+        Some(near * self.height_scale + rise * inverse_step)
+    }
+
     /// Interpolates ground Y from the stored elevations. Returns `None` outside the grid.
     pub fn sample_height(&self, x: f32, z: f32) -> Option<f32> {
         let x = f64::from(x) / f64::from(self.spacing);
@@ -135,6 +162,26 @@ mod tests {
         assert_eq!(terrain.sample_height(-0.01, 0.0), None);
         assert_eq!(terrain.sample_height(0.0, 1.01), None);
         assert_eq!(terrain.sample_height(f32::NAN, 0.0), None);
+    }
+
+    #[test]
+    fn routing_uses_the_triangle_on_each_side_of_the_rising_diagonal() {
+        let terrain = WorldHeightmap::parse(&fixture()).unwrap();
+        // The first tile has heights (0, 1) and (3, 6) with a half-metre step.
+        assert_eq!(terrain.routing_height(0.25, 0.25), Some(3.0));
+        assert_eq!(terrain.routing_height(0.375, 0.125), Some(2.0));
+        assert_eq!(terrain.routing_height(0.125, 0.375), Some(3.0));
+        assert_eq!(terrain.routing_height(0.0, 0.5), Some(3.0));
+        assert_eq!(terrain.routing_height(0.0, 0.0), Some(0.0));
+        for (x, z) in [
+            (0.5, 0.0),
+            (0.0, 1.0),
+            (-0.01, 0.0),
+            (f32::NAN, 0.25),
+            (0.25, f32::INFINITY),
+        ] {
+            assert_eq!(terrain.routing_height(x, z), None);
+        }
     }
 
     #[test]

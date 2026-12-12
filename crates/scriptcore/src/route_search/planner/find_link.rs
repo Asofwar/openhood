@@ -1,26 +1,25 @@
-//! The portal a point connects to inside an area (`0x633FA0`,
-//! "Routing/FindConnectivityComponent").
+//! Find the portal component reachable from a point within an area.
 
 use super::connectivity::{LotConnectivity, PortalGoal};
 use super::portal_search::NodePoint;
-use super::portal_state::{PlanParams, PortalCheckCache};
+use super::portal_state::{PlanParams, PortalCheckCache, PORTAL_SEARCH};
 use crate::route_plan::Unsupported;
 
 /// No portal.
 const NONE: u16 = 0xFFFF;
 
-/// The cell search `0x633FA0` delegates to.
+/// Cell search used to choose a component for a point.
 pub(crate) trait ComponentSearch {
-    /// `0x632E40(cache, lot, area, nearest, size, records, path, &index, 0,
-    /// flag)` with a fresh "Routing/Path" object (`0x64E5C0`): the cell A*
-    /// from `nearest` to the goal records. `Some(index)` — the index it
-    /// writes — when it answers 0; `None` for any other answer.
+    /// The cell search starts at the query point. The nearest portal
+    /// sets the initial focus, independent of the start cell.
+    /// `Some(index)` — the index it writes — when it answers 0; `None` for
+    /// any other answer.
     #[allow(clippy::too_many_arguments)]
     fn find_component(
         &self,
         cache: &mut PortalCheckCache,
-        lot: u64,
-        area: u16,
+        lot: &LotConnectivity,
+        point: NodePoint,
         nearest: NodePoint,
         size: f32,
         records: &[PortalGoal],
@@ -36,19 +35,15 @@ fn planar(a: NodePoint, b: NodePoint) -> f32 {
     dx * dx + dz * dz
 }
 
-/// `0x633FA0(params, lot, area, point, flag)`: the root portal of the
-/// component of `area` that `point` reaches, `0xFFFF` for none.
+/// Return the root portal reachable from `point` in `area`. An invalid area or
+/// empty component list gives `0xFFFF`. A single component always has root 0.
 ///
-/// * Area outside the table or no components — `0xFFFF`; one component —
-///   0 (the root of the only component is always portal 0).
-/// * Otherwise each component gets a goal record: the member end
-///   ([`LotConnectivity::area_end`]) nearest to the point in the plane —
-///   the root first, then its link group, a later end replacing only a
-///   strictly smaller distance — weight 1, index = component number, size =
-///   members + 1. The nearest record overall (first wins ties) gives the
-///   start point and size of the search.
-/// * The search ([`ComponentSearch::find_component`]) runs with a check
-///   cache over `params`; its index selects the component root.
+/// For each component, choose the nearest [`LotConnectivity::area_end`] in the
+/// plane, checking the root before its members. Keep the first on ties. Give
+/// the goal weight 1, the component index and a size of one plus the member
+/// count. The nearest goal overall supplies the focus and size for
+/// [`ComponentSearch::find_component`] with a cache built from `params`. The
+/// resulting index selects the root, or `0xFFFF` if no component is reached.
 pub(crate) fn find_link<W: ComponentSearch>(
     world: &W,
     params: Option<PlanParams>,
@@ -67,6 +62,8 @@ pub(crate) fn find_link<W: ComponentSearch>(
         _ => {}
     }
     let mut cache = PortalCheckCache::new(params);
+    cache.flags = PORTAL_SEARCH;
+    lot.seed_geometry(&mut cache);
     // TS3W reads invalid memory for a missing portal or group; OpenHood
     // takes the zero point and an empty group.
     let end = |portal: u16| {
@@ -112,7 +109,7 @@ pub(crate) fn find_link<W: ComponentSearch>(
         }
     }
     let found = world.find_component(
-        &mut cache, lot.lot_id, area, best_point, best_size, &records, flag,
+        &mut cache, lot, point, best_point, best_size, &records, flag,
     )?;
     // An index past the components reads past the vector in TS3W.
     Ok(found.map_or(NONE, |index| components.get(index).copied().unwrap_or(NONE)))
@@ -126,7 +123,7 @@ mod tests {
     use super::super::portal_cost::PortalObject;
     use super::*;
 
-    type Call = (u64, u16, NodePoint, f32, Vec<PortalGoal>, bool);
+    type Call = (u64, NodePoint, NodePoint, f32, Vec<PortalGoal>, bool);
 
     struct Search {
         answer: Option<usize>,
@@ -137,17 +134,23 @@ mod tests {
         fn find_component(
             &self,
             cache: &mut PortalCheckCache,
-            lot: u64,
-            area: u16,
+            lot: &LotConnectivity,
+            point: NodePoint,
             nearest: NodePoint,
             size: f32,
             records: &[PortalGoal],
             flag: bool,
         ) -> Result<Option<usize>, Unsupported> {
             assert_eq!(cache.params.map(|p| p.router), Some(3));
-            self.calls
-                .borrow_mut()
-                .push((lot, area, nearest, size, records.to_vec(), flag));
+            assert_eq!(cache.flags, 0x1_0000);
+            self.calls.borrow_mut().push((
+                lot.lot_id,
+                point,
+                nearest,
+                size,
+                records.to_vec(),
+                flag,
+            ));
             Ok(self.answer)
         }
     }
@@ -175,11 +178,11 @@ mod tests {
         area.portals = xs
             .iter()
             .map(|&x| {
-                Some(PortalObject {
+                Some(std::sync::Arc::new(PortalObject {
                     ends: [at(x, 0.0), at(99.0, 99.0)],
                     sides: [0, 1],
                     ..PortalObject::default()
-                })
+                }))
             })
             .collect();
         area.components = vec![0, 3];
@@ -212,8 +215,8 @@ mod tests {
             3
         );
         let calls = search.calls.borrow();
-        let (lot_id, area, nearest, size, records, flag) = &calls[0];
-        assert_eq!((*lot_id, *area, *flag), (11, 0, true));
+        let (lot_id, point, nearest, size, records, flag) = &calls[0];
+        assert_eq!((*lot_id, *point, *flag), (11, at(3.0, 0.0), true));
         // Component 0: portal 1 at x 4 (distance 1); component 1: portal 3
         // at x −1 (distance 16).
         assert_eq!(records[0].point, at(4.0, 0.0));
@@ -266,7 +269,7 @@ mod tests {
         );
         assert_eq!(search.calls.borrow()[0].4[0].point, at(4.0, 0.0));
         // Equal component distances: the first component stays the start.
-        lot.areas[0].portals[3].as_mut().unwrap().ends[0] = at(6.0, 0.0);
+        std::sync::Arc::make_mut(lot.areas[0].portals[3].as_mut().unwrap()).ends[0] = at(6.0, 0.0);
         find_link(&search, params(), &lot, 0, at(5.0, 0.0), false).unwrap();
         assert_eq!(search.calls.borrow()[1].3, 3.0);
     }

@@ -6,7 +6,6 @@ use super::{finite_float, Error};
 pub const RSLT_TYPE: u32 = 0xd304_4521;
 
 const SLOT_MATRIX_SIZE: usize = 48;
-const SLOT_OFFSET_SIZE: usize = 28;
 const SLOT_TABLE: &str = "RSLT slot table";
 const SLOT_MATRIX: &str = "RSLT slot matrix";
 
@@ -21,7 +20,8 @@ pub struct StaticSlot {
     pub flags: Option<u32>,
     /// The three rows of the local affine matrix. The last column is translation.
     pub matrix: [[f32; 4]; 3],
-    position_offset: bool,
+    /// Optional translation XYZ followed by Euler angles XYZ in radians.
+    pub offset: Option<[f32; 6]>,
 }
 
 /// Parsed slot rows from an RSLT v4 resource.
@@ -33,10 +33,22 @@ pub struct SlotTable {
     pub containment: Vec<StaticSlot>,
     /// The effect slots in serialized order.
     pub effects: Vec<StaticSlot>,
-    has_other_slots: bool,
+    other_names: Vec<u32>,
 }
 
 impl SlotTable {
+    /// Whether the component can change the enabled flag of this static name.
+    pub fn contains_name(&self, name: u32) -> bool {
+        name != 0
+            && (self
+                .routing
+                .iter()
+                .chain(&self.containment)
+                .chain(&self.effects)
+                .any(|slot| slot.name_hash == name)
+                || self.other_names.contains(&name))
+    }
+
     /// Resolves a static attachment using the runtime's routing-before-containment lookup.
     ///
     /// Rows requiring slot offsets or live floor geometry remain unsupported.
@@ -49,12 +61,12 @@ impl SlotTable {
             .iter()
             .chain(&self.containment)
             .find(|slot| slot.name_hash == name)?;
-        (!slot.position_offset && slot.flags.unwrap_or(0) & 0x0080_0000 == 0).then_some(slot.matrix)
+        (slot.offset.is_none() && slot.flags.unwrap_or(0) & 0x0080_0000 == 0).then_some(slot.matrix)
     }
 
     /// Searches the decoded attachment slot categories in native lookup order.
     ///
-    /// An undecoded category may still contain a slot absent from the parsed rows.
+    /// Names found only in the last two tables lack an attachment frame.
     pub fn attachment_slot(&self, name: u32) -> Result<Option<&StaticSlot>, Error> {
         if name == 0 {
             return Ok(None);
@@ -66,10 +78,10 @@ impl SlotTable {
             .chain(&self.effects)
             .find(|slot| slot.name_hash == name);
         match slot {
-            Some(slot) if slot.position_offset || slot.flags.unwrap_or(0) & 0x4080_0000 != 0 => {
+            Some(slot) if slot.offset.is_some() || slot.flags.unwrap_or(0) & 0x4080_0000 != 0 => {
                 Err(Error::Invalid("unsupported attachment slot adjustment"))
             }
-            None if self.has_other_slots => {
+            None if self.other_names.contains(&name) => {
                 Err(Error::Invalid("undecoded attachment slot category"))
             }
             _ => Ok(slot),
@@ -91,7 +103,7 @@ pub fn parse_containment_slot_names(input: &[u8]) -> Result<Vec<u32>, Error> {
         .collect())
 }
 
-/// Reads the routing, containment and effect rows from the sole RSLT v4 block.
+/// Reads the routing, containment and effect rows and other names from one RSLT v4 block.
 pub fn parse_slot_table(input: &[u8]) -> Result<SlotTable, Error> {
     let resource = rcol::parse(input)?;
     let mut blocks = resource
@@ -116,21 +128,34 @@ pub fn parse_slot_table(input: &[u8]) -> Result<SlotTable, Error> {
     let effect_count = reader.count()?;
     let first_other_count = reader.count()?;
     let second_other_count = reader.count()?;
-    let routing = read_rows(&mut reader, routing_count, false)?;
-    let containment = read_rows(&mut reader, containment_count, true)?;
-    let effects = read_rows(&mut reader, effect_count, false)?;
+    let routing = read_rows(&mut reader, routing_count, Layout::Common)?;
+    let containment = read_rows(&mut reader, containment_count, Layout::Containment)?;
+    let effects = read_rows(&mut reader, effect_count, Layout::Common)?;
+    let first = read_rows(&mut reader, first_other_count, Layout::Common)?;
+    let second = read_rows(&mut reader, second_other_count, Layout::ExtraPair)?;
+    let other_names = first
+        .into_iter()
+        .chain(second)
+        .map(|slot| slot.name_hash)
+        .collect();
     Ok(SlotTable {
         routing,
         containment,
         effects,
-        has_other_slots: first_other_count != 0 || second_other_count != 0,
+        other_names,
     })
+}
+
+enum Layout {
+    Common,
+    Containment,
+    ExtraPair,
 }
 
 fn read_rows(
     reader: &mut Reader<'_>,
     count: usize,
-    is_containment: bool,
+    layout: Layout,
 ) -> Result<Vec<StaticSlot>, Error> {
     if count == 0 {
         return Ok(Vec::new());
@@ -141,12 +166,15 @@ fn read_rows(
         .ok_or(Error::Truncated(SLOT_TABLE))?;
     let mut names = Reader::new(reader.take(words_size)?, SLOT_TABLE);
     let mut bones = Reader::new(reader.take(words_size)?, SLOT_TABLE);
-    let mut flags = if is_containment {
+    let mut flags = if matches!(layout, Layout::Containment) {
         Some(Reader::new(reader.take(words_size)?, SLOT_TABLE))
     } else {
         None
     };
     let mut matrices = Reader::new(reader.take(matrices_size)?, SLOT_MATRIX);
+    if matches!(layout, Layout::ExtraPair) {
+        reader.skip(count.checked_mul(8).ok_or(Error::Truncated(SLOT_TABLE))?)?;
+    }
     let offsets = reader.count()?;
     let mut slots = Vec::new();
     slots
@@ -162,7 +190,7 @@ fn read_rows(
             bone_hash: bones.word()?,
             flags: flags.as_mut().map(Reader::word).transpose()?,
             matrix,
-            position_offset: false,
+            offset: None,
         });
     }
     for _ in 0..offsets {
@@ -170,8 +198,11 @@ fn read_rows(
         let slot = slots
             .get_mut(index)
             .ok_or(Error::Invalid("RSLT slot offset index"))?;
-        reader.skip(SLOT_OFFSET_SIZE - 4)?;
-        slot.position_offset = true;
+        let mut offset = [0.; 6];
+        for value in &mut offset {
+            *value = finite_float(reader, "RSLT slot adjustment")?;
+        }
+        slot.offset = Some(offset);
     }
     Ok(slots)
 }
@@ -238,14 +269,14 @@ mod tests {
                     bone_hash: 21,
                     flags: None,
                     matrix: FIRST_MATRIX,
-                    position_offset: false,
+                    offset: None,
                 },
                 StaticSlot {
                     name_hash: 5,
                     bone_hash: 0,
                     flags: None,
                     matrix: SECOND_MATRIX,
-                    position_offset: true,
+                    offset: Some([0.; 6]),
                 },
             ],
         );
@@ -307,8 +338,39 @@ mod tests {
         assert_eq!(slot.matrix, SECOND_MATRIX);
         assert!(slots.attachment_slot(FX_SLOT + 1).unwrap().is_none());
         chunk[20..24].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse_slot_table(&rcol(&chunk)).is_err());
+        chunk.extend_from_slice(&(FX_SLOT + 1).to_le_bytes());
+        chunk.extend_from_slice(&[0; 4 + 48 + 4]);
         let slots = parse_slot_table(&rcol(&chunk)).unwrap();
         assert!(slots.attachment_slot(FX_SLOT + 1).is_err());
+        assert_eq!(slots.attachment_slot(FX_SLOT + 2).unwrap(), None);
+        assert!(slots.contains_name(FX_SLOT + 1));
+        assert!(!slots.contains_name(0));
+    }
+
+    #[test]
+    fn reads_the_final_table_and_keeps_the_last_adjustment() {
+        let mut chunk = b"RSLT".to_vec();
+        for word in [4u32, 0, 0, 0, 0, 1, 23, 7] {
+            chunk.extend_from_slice(&word.to_le_bytes());
+        }
+        chunk.extend_from_slice(&[0; 48 + 8]);
+        chunk.extend_from_slice(&2u32.to_le_bytes());
+        chunk.extend_from_slice(&[0; 28 + 4]);
+        let values = [0.1f32, -0.2, 0.3, 1.0, 2.0, 3.0];
+        for value in values {
+            chunk.extend_from_slice(&value.to_le_bytes());
+        }
+        assert!(parse_slot_table(&rcol(&chunk)).unwrap().contains_name(23));
+        // The same payload as routing, without the final table's two extra floats.
+        chunk[8..12].copy_from_slice(&1u32.to_le_bytes());
+        chunk[24..28].copy_from_slice(&0u32.to_le_bytes());
+        chunk.drain(84..92);
+        let slots = parse_routing_slots(&rcol(&chunk)).unwrap();
+        assert_eq!(slots[0].offset, Some(values));
+        let end = chunk.len();
+        chunk[end - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_slot_table(&rcol(&chunk)).is_err());
     }
 
     #[test]
@@ -352,10 +414,11 @@ mod tests {
         fn handles_arbitrary_routing_payloads(
             containers in 0u32..16,
             routing_slots in 0u32..16,
+            remaining in proptest::array::uniform3(0u32..8),
             payload in proptest::collection::vec(any::<u8>(), 0..2048),
         ) {
             let mut chunk = b"RSLT".to_vec();
-            for word in [4u32, routing_slots, containers, 0, 0, 0] {
+            for word in [4u32, routing_slots, containers].into_iter().chain(remaining) {
                 chunk.extend_from_slice(&word.to_le_bytes());
             }
             chunk.extend_from_slice(&payload);

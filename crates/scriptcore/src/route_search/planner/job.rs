@@ -1,10 +1,8 @@
-//! The routing job `0x81B2A0`: plan parameters, start and goal records, the
-//! choice of the goal, the plan flags, the plan `0x661B50` and the subpaths.
+//! Routing job setup, goal selection, plan flags and subpath assembly.
 //!
-//! The plan itself (`0x661B50` -> `0x65E0D0`), the split into subpath records
-//! (`0x81A340`), the filling of one subpath (`0x819680`, `0x819E10`, vslots
-//! `0x148`/`0x144`) and the closing vslots of the last subpath stay behind
-//! [`JobWorld`]. Everything the job decides on its own is here.
+//! [`JobWorld`] plans a route, splits it into records, fills each subpath
+//! including its end position and orientation (vslots `0x148` and `0x144`), and
+//! finishes the final subpath.
 
 use crate::route_plan::Unsupported;
 
@@ -12,13 +10,13 @@ use super::super::options::RouteOptions;
 use super::path::{PathObstacle, RoutingPath};
 use super::{JobResult, RoutingJob};
 
-/// `0x1021240`: `f32::MAX`, the initial best goal distance.
+/// Initial best goal distance (`f32::MAX`).
 const NO_DISTANCE: f32 = f32::MAX;
-/// `0x106C770`: two goals farther apart in squared distance are not tied.
+/// Maximum difference in squared distances for a goal tie.
 const TIE_DISTANCE: f32 = 0.05;
-/// `0x102119C`: height of a start record.
+/// Initial height of a start record.
 const START_HEIGHT: f32 = -999.0;
-/// Seed of the job generator `+0xD0` in deterministic mode (`0x588780`).
+/// Seed of the job generator (`+0xD0`) in deterministic mode.
 const DETERMINISTIC_SEED: u32 = 0x539;
 
 /// Subpath status `+0x94` values the job writes.
@@ -31,8 +29,8 @@ pub(crate) mod status {
     pub(crate) const NO_GOALS: u32 = 6;
 }
 
-/// The plan parameters on the job stack (`+0xB8`), argument 1 of `0x661B50`;
-/// the portal searches read the path type `+0x00` of the same record.
+/// Plan parameters on the job stack (`+0xB8`), passed as argument 1 of the path
+/// search. Portal searches read the path type at `+0x00`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PlanParams {
     /// `+0x00`: job `+0xC0` after the option translation.
@@ -49,7 +47,7 @@ pub(crate) struct PlanParams {
     // owns both here.
 }
 
-/// A start record of «Routing/RoutingJob/startPts» (`0x6563E0`, 0x20 bytes).
+/// One 0x20-byte start record of the routing job.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct StartRecord {
     pub(crate) x: f32,
@@ -65,7 +63,7 @@ pub(crate) struct StartRecord {
     pub(crate) index: u32,
 }
 
-/// A goal record of «Routing/RoutingJob/goalPts» (`0x62A8B0`, 0x1C bytes).
+/// One 0x1C-byte goal record of the routing job.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct GoalRecord {
     pub(crate) x: f32,
@@ -78,7 +76,7 @@ pub(crate) struct GoalRecord {
     pub(crate) weight: f32,
 }
 
-/// Two coordinates and a level (`0x61BA00` copies them).
+/// A copied point contains two coordinates and a level.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PlanPoint {
     pub(crate) x: f32,
@@ -86,7 +84,7 @@ pub(crate) struct PlanPoint {
     pub(crate) level: i32,
 }
 
-/// The arguments of `0x661B50` besides the output pointers.
+/// Path search arguments excluding output pointers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PlanCall<'a> {
     pub(crate) params: &'a PlanParams,
@@ -102,7 +100,7 @@ pub(crate) struct PlanCall<'a> {
     pub(crate) mode: u32,
 }
 
-/// What `0x661B50` writes besides its status.
+/// Outputs written alongside the path search status.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PlanOutput {
     /// Argument 6 set, argument 12 null: the first pass.
@@ -111,71 +109,71 @@ pub(crate) enum PlanOutput {
     Obstacles,
 }
 
-/// Answer of `0x661B50`.
+/// Result of a path search attempt.
 #[derive(Debug)]
 pub(crate) struct PlanAnswer<P> {
     /// 0 is success.
     pub(crate) status: u32,
     /// The plan object (argument 6) of the first pass.
     pub(crate) plan: Option<P>,
-    /// The obstacle object (argument 12) of the obstacle pass, `0x64E550`
-    /// records read with `0x64E570`.
+    /// Obstacle records from argument 12 of the obstacle pass.
     pub(crate) obstacles: Option<Vec<PathObstacle>>,
 }
 
-/// A subpath record of «Routing/SubPaths» (0x40 bytes, `0x81A340`,
-/// `0x819B20`, `0x81A180`).
+/// One 0x40-byte record from splitting the plan into subpaths.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SubPathRecord {
     /// `+0x00`: end (exclusive) of the run of plan nodes.
     pub(crate) end: usize,
-    // `+0x08` is not copied by `0x81A180`.
+    // Subpath assembly skips `+0x08`.
     /// `+0x10`: hash copied to the subpath `+0xB0`.
     pub(crate) hash: u32,
     /// `+0x18`, `+0x1C`: copied to the subpath `+0xB8`, `+0xBC`.
     pub(crate) fields: [u32; 2],
     /// `+0x20`: copied to the subpath `+0xC0`.
     pub(crate) vector: [f32; 4],
-    /// `+0x30`: when clear the value of `0x819680` is replaced by 0.
+    /// A clear `+0x30` replaces the final extension length with 0.
     pub(crate) keep_value: bool,
 }
 
 /// Why the job stopped before planning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JobReadiness {
-    /// `0x8292D0` returned null.
+    /// The routing host is unavailable.
     NoWorld,
-    /// No planner `+0x14`, no planner data `0x829C00` or `0x5169B0()+0x64`
-    /// is null (exit `0x81C7E1`).
+    /// The planner (`+0x14`), its data or a required environment field
+    /// (`+0x64`) is missing.
     NoPlanner,
     Ready,
 }
 
 /// The world as the routing job sees it.
 pub(crate) trait JobWorld {
-    /// The plan object of `0x661B50` (argument 6).
+    /// Plan output of the path search (argument 6).
     type Plan;
 
-    /// `0x8292D0`, `0x829C00` and `0x5169B0`.
+    /// Check the routing host, planner data and required environment.
     fn readiness(&self) -> Result<JobReadiness, Unsupported>;
-    /// `0xC68990`: the lot whose grid contains the point.
+    /// Find the lot whose grid contains the point.
     fn lot_at(&self, x: f32, z: f32) -> Result<Option<u64>, Unsupported>;
-    /// `0xB01390(lot, position, null, 1)`: the point lies in a pool of the lot.
+    /// Check for a pool under the position with no output tile and flag 1.
     fn lot_point_in_pool(&self, lot: u64, position: [f32; 4]) -> Result<bool, Unsupported>;
-    /// `Lot+0x408 == 1 && Lot+0x40C == 0x50` (`0x6243D0`).
+    /// Check `Lot+0x408 == 1 && Lot+0x40C == 0x50`.
     fn lot_is_special(&self, lot: u64) -> Result<bool, Unsupported>;
     /// Planner data `+0x14` is set.
     fn has_routing_grid(&self) -> Result<bool, Unsupported>;
-    /// `0x66DA10(planner, x, z)` on planner data `+0x14`.
+    /// Test for deep water under X/Z using the planner grid at `+0x14`.
     fn routing_grid_contains(&self, x: f32, z: f32) -> Result<bool, Unsupported>;
-    /// `0xC6A540(x, z, 0, 0, 1, 0, 0, 0, 0, 0, 1)`: the x87 surface height.
+    /// Surface height in x87 precision with arguments
+    /// `(x, z, 0, 0, 1, 0, 0, 0, 0, 0, 1)`.
     fn surface_height(&self, x: f32, z: f32) -> Result<f64, Unsupported>;
-    /// `0x588780`: the global deterministic byte `0x11CDBC5`.
+    /// Whether the global deterministic mode is enabled.
     fn deterministic(&self) -> bool;
-    /// `rdtsc` of `0x4FA800(-1)` when the job is built.
+    /// Timestamp counter used when constructing the job with seed -1.
     fn timestamp(&self) -> u32;
-    /// `0x661B50(params, starts, goal, weight, goals, out, start index, goal
-    /// index, flags, 0, mode, obstacles)`; the indices are written in place.
+    /// Plan with the parameters, starts, selected goal and weight, goal list,
+    /// plan output, start and goal indices, flags, 0, mode and obstacle output.
+    /// Both indices are updated in place.
     fn plan_path(
         &self,
         call: &PlanCall<'_>,
@@ -183,27 +181,27 @@ pub(crate) trait JobWorld {
         goal_index: &mut usize,
         output: PlanOutput,
     ) -> Result<PlanAnswer<Self::Plan>, Unsupported>;
-    /// `0x81A340(job, plan, out)`: the subpath records of a plan.
+    /// Split the plan into subpath records.
     fn split_subpaths(
         &self,
         job: &RoutingJob<'_>,
         params: &PlanParams,
-        plan: &Self::Plan,
+        plan: &mut Self::Plan,
     ) -> Result<Vec<SubPathRecord>, Unsupported>;
     /// Plan `+0x08`: where the first run of nodes starts.
     fn first_node(&self, plan: &Self::Plan) -> usize;
     /// Plan `+0x0C`: the end of the plan nodes, the run end of the single
     /// record that replaces the split.
     fn node_end(&self, plan: &Self::Plan) -> usize;
-    /// One record of the subpath loop after the order check: `0x819680`
-    /// (its x87 value replaced by 0 without [`SubPathRecord::keep_value`]),
-    /// `0x819E10` (false fails the job with status 2), then vslot `0x148`
-    /// with the node `end - 1` and, for a non-zero horizontal direction from
-    /// `0x819680`, `0x860460` and vslot `0x144`.
+    /// Fill one ordered record. Use 0 for the x87 extension length unless
+    /// [`SubPathRecord::keep_value`] is set. Failure gives job status 2. Set
+    /// the endpoint from node `end - 1` via vslot `0x148`. For a nonzero
+    /// horizontal direction set its rotation via vslot `0x144`.
     fn fill_subpath(
         &self,
         job: &RoutingJob<'_>,
         plan: &Self::Plan,
+        previous: usize,
         record: &SubPathRecord,
         goal_index: usize,
         path: &mut RoutingPath,
@@ -214,13 +212,13 @@ pub(crate) trait JobWorld {
     fn close_route(&self, path: &mut RoutingPath) -> Result<(), Unsupported>;
 }
 
-/// The job generator `+0xD0` (`0x4FA800`, `0x4FA840`).
+/// Generator used to break goal ties (`+0xD0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct JobRandom(pub(crate) u32);
 
 impl JobRandom {
-    /// `0x4FA840(n)`: `x = x·0x41C64E6D + 0x3039` over 64 bits, keep the low
-    /// word; bits 16..48 of the sum scale `n`.
+    /// Compute `x = x·0x41C64E6D + 0x3039` in 64 bits and keep the low 32 bits.
+    /// Bits 16..48 of the sum scale `n`.
     pub(crate) fn below(&mut self, n: u32) -> u32 {
         let wide = u64::from(self.0) * 0x41C6_4E6D + 0x3039;
         self.0 = wide as u32;
@@ -229,7 +227,7 @@ impl JobRandom {
     }
 }
 
-/// The routing job `0x81B2A0`.
+/// Run the routing job and assemble its subpaths or obstacle report.
 pub(crate) fn run<W: JobWorld>(world: &W, job: &RoutingJob<'_>) -> Result<JobResult, Unsupported> {
     let mut result = JobResult {
         subpaths: vec![RoutingPath {
@@ -414,8 +412,8 @@ pub(crate) fn run<W: JobWorld>(world: &W, job: &RoutingJob<'_>) -> Result<JobRes
     )?;
     let mut failure = answer.status;
     if failure == 0 {
-        let plan = answer.plan.ok_or(Unsupported)?;
-        let mut records = world.split_subpaths(job, &params, &plan)?;
+        let mut plan = answer.plan.ok_or(Unsupported)?;
+        let mut records = world.split_subpaths(job, &params, &mut plan)?;
         if !options.primary(0x20_0000) {
             if records.len() > 1 {
                 failure = 5;
@@ -451,7 +449,7 @@ pub(crate) fn run<W: JobWorld>(world: &W, job: &RoutingJob<'_>) -> Result<JobRes
                 failure = 2;
                 break;
             }
-            if !world.fill_subpath(job, &plan, record, result.goal_index, path)? {
+            if !world.fill_subpath(job, &plan, previous, record, result.goal_index, path)? {
                 failure = 2;
                 break;
             }
@@ -516,8 +514,8 @@ fn surface_flag<W: JobWorld>(
     Ok(true)
 }
 
-/// The plan flags (argument 9 of `0x661B50`) and mode (argument 11); also
-/// sets the parameter bytes `+0x24` and `+0x25`.
+/// Set plan flags (argument 9), mode (argument 11) and parameter bytes `+0x24`
+/// and `+0x25`.
 pub(crate) fn plan_flags(
     options: RouteOptions,
     path_type: u32,

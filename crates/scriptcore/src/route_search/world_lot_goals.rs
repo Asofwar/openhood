@@ -1,14 +1,18 @@
-//! `0x63D880`: the goal points of a lot destination, taken between the
-//! lot's boundary portals. The Russian specification is the "Точки цели
-//! участка 0x63D880" section of `docs/scriptcore/RouteSearch.md`.
+//! Generate lot destination points between successive boundary portals. See
+//! “Точки цели участка” in `docs/scriptcore/RouteSearch.md`.
 
-use super::{goal_lot::LotGoalPoints, world_portals::LotPortals, world_space::point_open};
+use super::{
+    goal_lot::LotGoalPoints,
+    world_lot::{LotPoint, LotView},
+    world_portals::LotPortals,
+    world_space::point_open,
+};
 use crate::route_plan::Unsupported;
 
-/// `0xF9A5AC`
+/// Scale the sum of two coordinates to their midpoint.
 const HALF: f32 = 0.5;
 
-/// `0x62EB40`: a lot-local point in world X/Z through the lot-to-world rows,
+/// Transform a lot-local point to world X/Z, computing
 /// `((0·r1 + x·r0) + z·r2) + 1·r3` lane by lane in `f32`.
 pub(crate) fn lot_to_world(rows: &[f32; 16], x: f32, z: f32) -> [f32; 2] {
     let lane = |column: usize| {
@@ -19,32 +23,41 @@ pub(crate) fn lot_to_world(rows: &[f32; 16], x: f32, z: f32) -> [f32; 2] {
     [lane(0), lane(2)]
 }
 
-/// `0x63D880(lot, out, entrance, on_land)` after the lot checks
-/// (`0x628A90`, `0xC62D40`): `special` is `0xAB1F00`, the level the
-/// midpoints are tested on.
+fn submerged(
+    view: &LotView,
+    sea_level: f32,
+    x: f32,
+    z: f32,
+    level: i32,
+) -> Result<bool, Unsupported> {
+    let floor = view.floor(LotPoint { x, y: 0.0, z }, level)? as f32;
+    Ok(sea_level - view.origin[1] > floor)
+}
+
+/// Test boundary midpoints on the lot's ground level.
 ///
-/// The lot area's portals with bit 1 of `+0x58` are collected in table
-/// order; the one at the area index `LotRouting+0x14` marks the entrance.
-/// Each collected portal gives the midpoint of its first end (`+0x14`) and
-/// the previous collected portal's (the last one's for the first), kept
-/// when `0x633750` finds it open and, with `on_land`, when the terrain
-/// under it is not below the water. Kept points go to world X/Z.
-/// `Ok(None)` when no portal is collected (TS3W answers 0 then).
-///
-/// The water test `0xA8DF80` needs the routing surface height `0xC6A540`
-/// and answers [`Unsupported`].
+/// Collect the lot area's portals with bit 1 of `+0x58` set, in table order.
+/// The area index at `LotRouting+0x14` marks the entrance. Pair each portal's
+/// first end (`+0x14`) with the previous one, wrapping from first to last. Keep
+/// open midpoints and, when `land_only` supplies a water height, exclude
+/// submerged points. Convert the results to world X/Z. If the list of portals
+/// is empty, `Ok(None)` corresponds to the original result 0.
 pub(crate) fn goal_points(
     lot: &LotPortals,
-    special: bool,
-    on_land: bool,
+    view: &LotView,
+    land_only: Option<f32>,
 ) -> Result<Option<LotGoalPoints>, Unsupported> {
     if !lot.area_current(lot.lot_area) {
-        // `0x63D2F0` would rebuild the tables or the area's links.
+        // The portal tables or area links need rebuilding before this query.
         return Err(Unsupported);
     }
     let mut collected = Vec::new();
     let mut entrance = None;
-    for (index, portal) in lot.area_portals(lot.lot_area).enumerate() {
+    let Some(area) = lot.connectivity.areas.get(usize::from(lot.lot_area)) else {
+        return Ok(None);
+    };
+    for (index, portal) in area.portals.iter().enumerate() {
+        let Some(portal) = portal else { continue };
         if !portal.shared_ends() {
             continue;
         }
@@ -56,7 +69,7 @@ pub(crate) fn goal_points(
     let Some(&last) = collected.last() else {
         return Ok(None);
     };
-    let level = i32::from(special);
+    let level = i32::from(view.special);
     let mut previous = last;
     let mut points = Vec::new();
     let mut entrance_point = None;
@@ -67,8 +80,10 @@ pub(crate) fn goal_points(
         if !point_open(lot, x, z, level)? {
             continue;
         }
-        if on_land {
-            return Err(Unsupported);
+        if let Some(water) = land_only {
+            if submerged(view, water, x, z, level)? {
+                continue;
+            }
         }
         points.push(lot_to_world(&lot.local_to_world, x, z));
         if entrance == Some(index) {
@@ -84,6 +99,18 @@ pub(crate) fn goal_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route_search::world_lot::tests::lot_package;
+
+    #[test]
+    fn land_filter_compares_water_with_the_local_floor_at_the_requested_level() {
+        let package = lot_package(2.0, [0, 0]);
+        let view = LotView::read(&package, 0x77).unwrap();
+        assert_eq!(view.origin[1], 5.0);
+        assert_eq!(submerged(&view, 7.0, 1.0, 1.0, 0), Ok(false));
+        assert_eq!(submerged(&view, 7.1, 1.0, 1.0, 0), Ok(true));
+        assert_eq!(submerged(&view, 7.1, 1.0, 1.0, 1), Ok(false));
+        assert_eq!(submerged(&view, 7.0, 0.0, 0.0, 0), Ok(true));
+    }
 
     #[test]
     fn lot_points_go_through_the_lot_rows() {
@@ -100,6 +127,8 @@ mod tests {
     #[test]
     fn stale_tables_are_unsupported() {
         let lot = LotPortals::default();
-        assert_eq!(goal_points(&lot, false, false), Err(Unsupported));
+        let package = lot_package(0.0, [0, 0]);
+        let view = LotView::read(&package, 0x77).unwrap();
+        assert_eq!(goal_points(&lot, &view, None), Err(Unsupported));
     }
 }

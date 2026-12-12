@@ -20,34 +20,35 @@ use oh_formats::{lot, types};
 
 use crate::route_plan::Unsupported;
 
-/// `0x1182EE4`: tolerance added to heights before level comparisons.
+mod pools;
+
+/// Height tolerance applied before comparing levels.
 const FLOOR_SNAP: f32 = 0.075;
-/// `0xFC1478`: water boundary without a water grid or off the lot.
+/// Water boundary outside the lot or without a water grid.
 const NO_WATER_BOUNDARY: f32 = -10_000.0;
-/// The curved-pool resource that alone fills `Lot/CurvedPoolManager`.
-const CURVED_POOLS_TYPE: u32 = 0x0611_B0E7;
 
 /// One saved lot as the level queries see it.
 pub(crate) struct LotView {
     pub(crate) id: u64,
-    origin: [f32; 3],
-    sin: f32,
-    cos: f32,
-    width: u32,
-    depth: u32,
+    pub(super) origin: [f32; 3],
+    pub(super) sin: f32,
+    pub(super) cos: f32,
+    pub(super) width: u32,
+    pub(super) depth: u32,
     lowest: i32,
     highest: i32,
     /// `+0x408 == 1 && +0x40C == 0x50`.
     pub(crate) special: bool,
     /// `+0x4B0`, LDES version 58+ tail byte 9.
-    submerged: bool,
-    houseboat: bool,
-    curved_pools: bool,
+    pub(crate) submerged: bool,
+    pub(crate) houseboat: bool,
+    curved_pools: Result<pools::Curves, Unsupported>,
     heights: Option<Vec<u8>>,
-    water: Option<Vec<u8>>,
+    water: Result<Option<Vec<u8>>, Unsupported>,
     mask: Option<Vec<u8>>,
+    basement: Result<Option<Vec<u8>>, Unsupported>,
     patterns: Option<Vec<u8>>,
-    rooms: Option<Vec<u8>>,
+    pub(super) deck: super::height::foundation::Deck,
 }
 
 /// A lot-local point: X and Z in lot space, Y above the lot origin.
@@ -59,11 +60,31 @@ pub(crate) struct LotPoint {
 }
 
 fn resource(package: &Package, key: Tgi) -> Option<Vec<u8>> {
-    let entry = package.entries().iter().find(|entry| entry.tgi == key)?;
-    package.read(entry).ok().map(|bytes| bytes.into_owned())
+    read_resource(package, key).ok().flatten()
+}
+
+fn read_resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsupported> {
+    let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) else {
+        return Ok(None);
+    };
+    let bytes = package.read(entry).map_err(|_| Unsupported)?;
+    Ok(Some(bytes.into_owned()))
 }
 
 impl LotView {
+    /// Lot dimensions along its local X and Z axes.
+    pub(super) fn dimensions(&self) -> [f32; 2] {
+        [self.width as i32 as f32, self.depth as i32 as f32]
+    }
+
+    /// Convert a local position to world X/Z, including points outside the lot.
+    pub(super) fn world_xz(&self, [x, z]: [f32; 2]) -> [f32; 2] {
+        [
+            self.origin[0] + (self.sin * z + self.cos * x),
+            self.origin[2] + (-self.sin * x + self.cos * z),
+        ]
+    }
+
     /// Reads the lot's description and grids; `None` without a readable LDES.
     pub(crate) fn read(package: &Package, id: u64) -> Option<Self> {
         let ldes = resource(
@@ -90,20 +111,23 @@ impl LotView {
             special: (desc.class, desc.subtype) == (1, Some(0x50)),
             submerged,
             houseboat: desc.houseboat,
-            curved_pools: package
-                .entries()
-                .iter()
-                .any(|entry| entry.tgi.type_id == CURVED_POOLS_TYPE && entry.tgi.instance == id),
+            curved_pools: pools::Curves::read(package, id, desc.version),
             heights: resource(package, lot::floors::height_grid_key(id)),
-            water: resource(package, lot::floors::terrain_grid_key(id)),
+            water: read_resource(package, lot::floors::terrain_grid_key(id)),
             mask: resource(package, lot::floors::floor_mask_key(id)),
+            basement: read_resource(package, lot::floors::basement_mask_key(id)),
             patterns: resource(package, lot::floors::floor_pattern_key(id)),
-            rooms: resource(package, lot::rooms::resource_key(id)),
+            deck: super::height::foundation::Deck::read(
+                package,
+                id,
+                desc.dimensions,
+                desc.level_range,
+            ),
         })
     }
 
-    /// `0xAB8540`/`0xAB88A0`: world X/Z (and Y) in lot space,
-    /// `x' = −sin·dz + cos·dx`, `z' = sin·dx + cos·dz`.
+    /// Transform world X, Y and Z to lot space with `x' = −sin·dz + cos·dx` and
+    /// `z' = sin·dx + cos·dz`.
     pub(crate) fn local(&self, position: [f32; 3]) -> LotPoint {
         let dx = position[0] - self.origin[0];
         let dz = position[2] - self.origin[2];
@@ -114,54 +138,191 @@ impl LotView {
         }
     }
 
-    /// The closed bounds `0 <= x <= width`, `0 <= z <= depth` that
-    /// `0xC68990`, `0xB01390` and `0xB01060` test.
+    /// Moves a world point inside the lot's rotated bounds by the given margin.
+    pub(crate) fn inset_world_xz(&self, [x, z]: [f32; 2], margin: f32) -> [f32; 2] {
+        let local = self.local([x, 0.0, z]);
+        let inset = |mut value: f32, size: u32| {
+            if value < margin {
+                value = margin;
+            }
+            let end = size as i32 as f32 - margin;
+            if value > end {
+                end
+            } else {
+                value
+            }
+        };
+        let x = inset(local.x, self.width);
+        let z = inset(local.z, self.depth);
+        [
+            self.origin[0] + (self.sin * z + self.cos * x),
+            self.origin[2] + (-self.sin * x + self.cos * z),
+        ]
+    }
+
+    /// World XZ of the four unpadded lot corners in boundary traversal order.
+    pub(crate) fn corners(&self) -> [[f32; 2]; 4] {
+        let w = self.width as i32 as f32;
+        let d = self.depth as i32 as f32;
+        [[0., 0.], [0., d], [w, d], [w, 0.]].map(|[x, z]| {
+            [
+                self.origin[0] + (self.sin * z + self.cos * x),
+                self.origin[2] + (-self.sin * x + self.cos * z),
+            ]
+        })
+    }
+
+    /// Test the closed bounds `0 <= x <= width` and `0 <= z <= depth`.
     pub(crate) fn contains(&self, point: LotPoint) -> bool {
         let width = self.width as i32 as f32;
         let depth = self.depth as i32 as f32;
         point.x >= 0.0 && width >= point.x && point.z >= 0.0 && depth >= point.z
     }
 
-    fn layer(&self, level: i32) -> Option<u32> {
+    pub(crate) fn grid_dimensions(&self) -> Result<[u32; 3], Unsupported> {
+        let levels = self
+            .layer(self.highest)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Unsupported)?;
+        Ok([self.width, self.depth, levels])
+    }
+
+    pub(crate) fn layer(&self, level: i32) -> Option<u32> {
         if level > self.highest {
             return None;
         }
         u32::try_from(level.checked_sub(self.lowest)?).ok()
     }
 
-    /// `0xA8DF80`: floor height of a level at the point, in x87 precision.
-    fn floor(&self, point: LotPoint, level: i32) -> Result<f64, Unsupported> {
+    /// Interpolate the floor height at this point and level in x87 precision.
+    pub(super) fn floor(&self, point: LotPoint, level: i32) -> Result<f64, Unsupported> {
         let bytes = self.heights.as_deref().ok_or(Unsupported)?;
         let grid = lot::floors::HeightGrid::parse(bytes).map_err(|_| Unsupported)?;
-        let levels = self.layer(self.highest).ok_or(Unsupported)? + 1;
-        if grid.dimensions() != [self.width + 1, self.depth + 1, levels] {
+        let [width, depth, levels] = self.grid_dimensions()?;
+        if grid.dimensions()
+            != [
+                width.checked_add(1).ok_or(Unsupported)?,
+                depth.checked_add(1).ok_or(Unsupported)?,
+                levels,
+            ]
+        {
             return Err(Unsupported);
         }
-        grid.height([point.x, point.z], self.layer(level).ok_or(Unsupported)?)
-            .ok_or(Unsupported)
+        let available = level.clamp(self.lowest, self.highest);
+        let base = grid
+            .height(
+                [point.x, point.z],
+                self.layer(available).ok_or(Unsupported)?,
+            )
+            .ok_or(Unsupported)?;
+        Ok(base + 3.0 * (f64::from(level) - f64::from(available)))
     }
 
-    /// Water boundary of the level searches: the water grid (`0xAEC0A0`)
-    /// plus 0.075 inside the lot, else −10000.
-    fn water_boundary(&self, point: LotPoint) -> Result<f32, Unsupported> {
-        let Some(bytes) = self.water.as_deref() else {
-            return Ok(NO_WATER_BOUNDARY);
-        };
+    /// World height with one rounding after adding the lot's origin.
+    fn sample_floor(
+        &self,
+        mut point: LotPoint,
+        level: i32,
+        exact: bool,
+    ) -> Result<Option<f32>, Unsupported> {
+        if !exact {
+            let inward = |v: f32, extent: u32| {
+                if v < 0. {
+                    v + 0.01
+                } else if v > extent as f32 {
+                    v - 0.01
+                } else {
+                    v
+                }
+            };
+            point.x = inward(point.x, self.width);
+            point.z = inward(point.z, self.depth);
+        }
         if !self.contains(point) {
-            return Ok(NO_WATER_BOUNDARY);
+            return Ok(None);
         }
-        let grid = lot::floors::TerrainGrid::parse(bytes).map_err(|_| Unsupported)?;
-        if grid.dimensions() != [self.width + 1, self.depth + 1] {
-            return Err(Unsupported);
-        }
-        let height = grid.height([point.x, point.z]).ok_or(Unsupported)?;
-        Ok((height + f64::from(FLOOR_SNAP)) as f32)
+        Ok(Some(
+            (self.floor(point, level)? + f64::from(self.origin[1])) as f32,
+        ))
     }
 
-    /// `0xAB78B0` with its floor test off (`0xADD800`): from the highest
-    /// level down, the first whose floor lies below `y + 0.075` and, above
-    /// level 0, whose water boundary lies below `y`; else the lowest.
+    pub(super) fn floor_at(
+        &self,
+        point: LotPoint,
+        level: i32,
+        exact: bool,
+    ) -> Result<f32, Unsupported> {
+        Ok(self
+            .sample_floor(point, level, exact)?
+            .unwrap_or(super::height::NO_HEIGHT))
+    }
+
+    /// Ground query for a lot, including the lift over fountain sectors.
+    pub(crate) fn routing_floor(
+        &self,
+        point: LotPoint,
+        level: i32,
+        exact: bool,
+    ) -> Result<f32, Unsupported> {
+        let Some(floor) = self.sample_floor(point, level, exact)? else {
+            return Ok(super::height::NO_HEIGHT);
+        };
+        if self.fountain(point, level)? {
+            Ok(floor + 0.1875)
+        } else {
+            Ok(floor)
+        }
+    }
+
+    pub(super) fn water_at(&self, point: LotPoint) -> Result<Option<f64>, Unsupported> {
+        if !self.contains(point) {
+            return Ok(None);
+        }
+        let Some(bytes) = self.water.as_ref().map_err(|_| Unsupported)?.as_deref() else {
+            return Ok(None);
+        };
+        let grid = lot::floors::TerrainGrid::parse(bytes).map_err(|_| Unsupported)?;
+        if grid.dimensions()
+            != [
+                self.width.checked_add(1).ok_or(Unsupported)?,
+                self.depth.checked_add(1).ok_or(Unsupported)?,
+            ]
+        {
+            return Err(Unsupported);
+        }
+        grid.height([point.x, point.z]).map(Some).ok_or(Unsupported)
+    }
+
+    /// Water boundary of the level searches, in the lot's local frame.
+    fn water_boundary(&self, point: LotPoint) -> Result<f32, Unsupported> {
+        Ok(self.water_at(point)?.map_or(NO_WATER_BOUNDARY, |height| {
+            (height + f64::from(FLOOR_SNAP)) as f32
+        }))
+    }
+
+    /// World height of lot water, with no level snap tolerance.
+    pub(super) fn water_height(&self, point: LotPoint) -> Result<f64, Unsupported> {
+        Ok(self
+            .water_at(point)?
+            .map_or(f64::from(super::height::NO_HEIGHT), |height| {
+                height + f64::from(self.origin[1])
+            }))
+    }
+
+    /// Scan from the highest level down without the extra floor test. Select
+    /// the first floor below `y + 0.075`. Above level 0 the water boundary must
+    /// also lie below `y`. Fall back to the lowest level.
     pub(crate) fn floor_level(&self, point: LotPoint) -> Result<i32, Unsupported> {
+        self.floor_level_checked(point, false)
+    }
+
+    /// Footprint probes can require a solid floor without a curved pool
+    /// above it. Diving lots bypass that requirement up to level one.
+    pub(crate) fn floor_level_checked(
+        &self,
+        point: LotPoint,
+        floor_test: bool,
+    ) -> Result<i32, Unsupported> {
         let boundary = if self.special {
             NO_WATER_BOUNDARY
         } else {
@@ -173,17 +334,24 @@ impl LotView {
             if !(limit > floor) || (level > 0 && !(point.y > boundary)) {
                 continue;
             }
+            if floor_test
+                && !(self.special && level <= 1)
+                && (!self.floor_present(point, level)?
+                    || self.curved_pool(point, level.wrapping_add(1))?)
+            {
+                continue;
+            }
             return Ok(level);
         }
         Ok(self.lowest)
     }
 
-    /// `0xAB74C0`: the level nearest the point. A level whose floor lies
-    /// below `y` (and, above level 0, whose water boundary lies below `y`)
-    /// answers itself when `y` is at most halfway to the floor above, else the
-    /// level above. With `floor_test` (`0xADD7A0`) the answer needs a floor
-    /// tile (`0xA8FBE0`), and the level above must not hold a curved pool
-    /// (`0xAD0A50`); a refused answer continues the search downwards.
+    /// Find the nearest level. Scan down to a floor at or below `y`. Above
+    /// level 0, require the water boundary to lie below `y`. At level 0, use
+    /// the higher of the floor and the water boundary as the base. Choose this
+    /// level up to the midpoint to the next floor, then the level above. With
+    /// `floor_test`, require a floor tile and reject an upper choice containing
+    /// a curved pool. Keep scanning downward on rejection.
     pub(crate) fn nearest_level(
         &self,
         point: LotPoint,
@@ -211,7 +379,9 @@ impl LotView {
             // `comiss middle, y; jb`: taken below or unordered.
             if !(middle >= point.y) {
                 let above = level + 1;
-                if !floor_test || (self.floor_present(point, above)? && !self.curved_pool()?) {
+                if !floor_test
+                    || (self.floor_present(point, above)? && !self.curved_pool(point, above)?)
+                {
                     return Ok(above);
                 }
             } else if !floor_test || self.floor_present(point, level)? {
@@ -222,18 +392,10 @@ impl LotView {
         Ok(self.lowest)
     }
 
-    /// `0xAD0A50`: only the curved-pool resource fills the manager.
-    fn curved_pool(&self) -> Result<bool, Unsupported> {
-        if self.curved_pools {
-            Err(Unsupported)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// `0xA8FBE0(tile, 0xF, 1)`: on level 0 a set floor-mask sector or any
-    /// tile off the grid; above it a sector with a pattern and a set mask.
-    fn floor_present(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+    /// Test sectors with `(tile, 0xF, 1)`. Level 0 accepts any set mask sector
+    /// or an off-grid tile. Other levels require both a pattern and a nonempty
+    /// floor mask.
+    pub(super) fn floor_present(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
         // `cvttss2si`, kept as the signed byte of the tile coordinate.
         let tile = [point.x as i32 as i8 as i32, point.z as i32 as i8 as i32];
         let on_grid =
@@ -265,52 +427,80 @@ impl LotView {
         Ok(patterned && sectors != 0)
     }
 
-    /// `0xB01060(lot, (x, z, level), n)`: the point lies in a pool. Outside the
-    /// bounds or the levels the answer is false; otherwise the tile's room on
-    /// `level` must be a pool (`0xAD1B90` -> `0xAD06B0`, room types 3 or 6).
-    /// Room types are not modeled, so only a tile whose four sectors all lie
-    /// in the exterior room 0 answers (false).
+    /// The catalog product kind shared by every sector at the foundation level.
+    pub(crate) fn foundation_kind(
+        &self,
+        tile: [i32; 2],
+        level: i32,
+    ) -> Result<Option<u32>, Unsupported> {
+        self.deck.material(tile, level)
+    }
+
+    pub(super) fn fountain(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+        self.deck.fountain([point.x, point.z], level)
+    }
+
+    pub(super) fn raised_water(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+        if !self.contains(point) {
+            return Ok(false);
+        }
+        self.deck
+            .raised_water([point.x, point.z], level, |tile, mask| {
+                self.pool_shape_at(tile, level, mask)
+            })
+    }
+
+    /// A full pool foundation one level below the pool surface.
     pub(crate) fn in_pool(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
         if !self.contains(point) || level < self.lowest || level > self.highest {
             return Ok(false);
         }
-        // `0xAF9770` floors X and Z into bytes; `0xAD06B0` reads them signed.
-        let tile = [
-            point.x.floor() as i32 as i8 as i32,
-            point.z.floor() as i32 as i8 as i32,
-        ];
+        let tile = [point.x.floor() as i32, point.z.floor() as i32];
+        let mask = super::height::foundation::sector_mask([point.x.fract(), point.z.fract()]);
+        Ok(matches!(self.foundation_kind(tile, level)?, Some(3 | 6))
+            && self.pool_shape_at(tile, level, mask)?)
+    }
+
+    /// Basement layers run downwards from -1. The query accepts any sector
+    /// of the tile, regardless of the point's position inside it.
+    pub(crate) fn basement_tile(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+        let level = i32::from(level as i8);
+        if level >= 0 || level < self.lowest || level > self.highest {
+            return Ok(false);
+        }
+        let tile = [point.x, point.z].map(|coord| {
+            // Tile coordinates keep the signed low byte of the rounded-down
+            // integer. An x87 integer overflow leaves zero before the sign correction.
+            if (i32::MIN as f32..i32::MAX as f32).contains(&coord) {
+                i32::from(coord.floor() as i32 as i8)
+            } else {
+                -i32::from(coord.is_sign_negative())
+            }
+        });
         if !(0..self.width as i32).contains(&tile[0]) || !(0..self.depth as i32).contains(&tile[1])
         {
             return Ok(false);
         }
-        let bytes = self.rooms.as_deref().ok_or(Unsupported)?;
-        let rooms = lot::rooms::parse(bytes).map_err(|_| Unsupported)?;
-        let layer = self.layer(level).ok_or(Unsupported)?;
-        let exterior = (0..4).all(|sector| {
-            rooms
-                .room_in_sector(tile, layer, sector)
-                .is_some_and(|room| room == 0)
-        });
-        if exterior {
-            Ok(false)
-        } else {
-            Err(Unsupported)
+        // A missing resource creates an empty basement in the lot loader.
+        let Some(bytes) = self.basement.as_ref().map_err(|_| Unsupported)? else {
+            return Ok(false);
+        };
+        let mask = lot::floors::FloorMask::parse_basement(bytes).map_err(|_| Unsupported)?;
+        let [width, depth, layers] = mask.dimensions();
+        let layer = (-1 - level) as u32;
+        if layer >= layers {
+            return Ok(false);
         }
+        if [width, depth] != [self.width, self.depth] {
+            return Err(Unsupported);
+        }
+        mask.sectors(tile, layer)
+            .map(|bits| bits != 0)
+            .ok_or(Unsupported)
     }
 
-    /// `0xB015B0` for the levels the searches ask about: a level of 0 or
-    /// above is never a basement tile (`0xAB8410`); below 0 the basement
-    /// grid (`Lot+0x2A8`) is not modeled.
-    pub(crate) fn basement_tile(&self, level: i32) -> Result<bool, Unsupported> {
-        if level >= 0 {
-            Ok(false)
-        } else {
-            Err(Unsupported)
-        }
-    }
-
-    /// `0xB01390(lot, p, null, 1)`: inside the bounds, the floor level of
-    /// `0xADD800` lies in a pool one level up (`0xB01060`).
+    /// Inside the lot, test the floor cell for a pool with no output tile and
+    /// flag 1.
     pub(crate) fn point_in_pool(&self, position: [f32; 3]) -> Result<bool, Unsupported> {
         let point = self.local(position);
         if !self.contains(point) {
@@ -320,9 +510,8 @@ impl LotView {
         self.in_pool(point, level)
     }
 
-    /// `0x74BE50` past the lot lookup: the floor level when the point lies
-    /// in a pool (`0xB01390` -> `0xADD800`), else the nearest level without
-    /// the floor test (`0xADD740`).
+    /// Use the floor level in a pool. Elsewhere choose the nearest level
+    /// without the floor test.
     pub(crate) fn point_level(&self, position: [f32; 3]) -> Result<i32, Unsupported> {
         let point = self.local(position);
         if self.contains(point) {
@@ -334,6 +523,9 @@ impl LotView {
         self.nearest_level(point, false)
     }
 }
+
+#[cfg(test)]
+mod basement_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -423,6 +615,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn inset_uses_the_rotated_lot_axes_and_its_own_origin() {
+        let mut lot = view(0.0, [0, 0]);
+        lot.origin = [10.0, 5.0, 20.0];
+        lot.sin = 1.0;
+        lot.cos = 0.0;
+        lot.depth = 4;
+        assert_eq!(lot.inset_world_xz([9.0, 16.0], 0.05), [10.05, 18.05]);
+        assert_eq!(lot.inset_world_xz([15.0, 21.0], 0.05), [13.95, 19.95]);
+        assert_eq!(lot.inset_world_xz([12.0, 19.0], 0.05), [12.0, 19.0]);
+    }
+
+    #[test]
+    fn lot_corners_walk_the_depth_edge_first_before_turning_across_width() {
+        let mut lot = view(0., [0; 2]);
+        lot.width = 3;
+        lot.depth = 6;
+        lot.origin = [4., 5., 20.];
+        assert_eq!(lot.corners(), [[4., 20.], [4., 26.], [7., 26.], [7., 20.]]);
+        lot.sin = 1.;
+        lot.cos = 0.;
+        assert_eq!(
+            lot.corners(),
+            [[4., 20.], [10., 20.], [10., 17.], [4., 17.]]
+        );
+    }
+
+    #[test]
     fn levels_follow_the_floors_and_the_halfway_rule() {
         let lot = view(0.0, [0, 0]);
         // Origin Y is 5: floors at 5 (level 0) and 8 (level 1).
@@ -440,6 +659,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn checked_floor_skips_an_empty_tile_except_on_a_diving_lot() {
+        let mut lot = view(0.0, [0, 0]);
+        let empty = lot.local([1.5, 8.0, 1.5]);
+        let covered = lot.local([0.5, 8.0, 0.5]);
+        assert_eq!(lot.floor_level(empty), Ok(1));
+        assert_eq!(lot.floor_level_checked(covered, true), Ok(1));
+        assert_eq!(lot.floor_level_checked(empty, true), Ok(0));
+        lot.special = true;
+        assert_eq!(lot.floor_level_checked(empty, true), Ok(1));
+    }
+
+    #[test]
     fn the_floor_test_needs_a_floor_tile() {
         let lot = view(0.0, [0, 0]);
         // Tile (0, 0) of level 1 has a pattern and a mask; tile (1, 1) not.
@@ -450,12 +681,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pools_are_known_only_off_rooms() {
+    fn a_room_number_does_not_make_a_pool_without_a_foundation() {
         let open = view(0.0, [0, 0]);
         assert_eq!(open.point_in_pool([0.5, 5.0, 0.5]), Ok(false));
         assert_eq!(open.point_level([0.5, 5.0, 0.5]), Ok(0));
         let room = view(0.0, [4, 0]);
-        assert_eq!(room.point_in_pool([0.5, 5.0, 0.5]), Err(Unsupported));
+        assert_eq!(room.point_in_pool([0.5, 5.0, 0.5]), Ok(false));
         // Off the room the answer stays exact.
         assert_eq!(room.point_in_pool([1.5, 5.0, 1.5]), Ok(false));
         // Outside the bounds there is no pool and no floor level.

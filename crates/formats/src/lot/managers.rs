@@ -1,6 +1,31 @@
-//! Native world manager lists (0x90620000) and layer descriptors (0x03D86EA4).
+//! Native world manager lists, layer descriptors and lot platform owners.
 
 use super::{skip_utf16, Error, Reader};
+
+/// Resource keyed by a lot instance, group zero.
+pub const PLATFORMS_TYPE: u32 = 0x0a29_d05f;
+
+/// Platform manager version 1, retaining owner IDs in serialized order.
+pub fn platform_owners(bytes: &[u8]) -> Result<Vec<u64>, Error> {
+    let mut reader = Reader::new(bytes, "platform manager");
+    let version = reader.word()?;
+    if version != 1 {
+        return Err(Error::Version {
+            kind: "platform manager",
+            version,
+        });
+    }
+    let count = reader.count()?;
+    if count.checked_mul(14) != Some(reader.remaining().len()) {
+        return Err(Error::Invalid("platform manager length"));
+    }
+    (0..count)
+        .map(|_| {
+            reader.skip(6)?;
+            Ok(u64::from_le_bytes(reader.array()?))
+        })
+        .collect()
+}
 
 /// Native object manager referenced by a world or layer, in serialized order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +92,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn platform_rows_keep_wide_guids_and_reject_incomplete_payloads() {
+        let owners = [0x1234_5678_90ab_cdefu64, 1234];
+        let mut bytes = [1u32, 2].map(u32::to_le_bytes).concat();
+        for owner in owners {
+            bytes.extend([0xa5; 6]);
+            bytes.extend(owner.to_le_bytes());
+        }
+        assert_eq!(platform_owners(&bytes).unwrap(), owners);
+        for end in 0..bytes.len() {
+            assert!(platform_owners(&bytes[..end]).is_err());
+        }
+        bytes[0] = 2;
+        assert!(matches!(
+            platform_owners(&bytes),
+            Err(Error::Version { .. })
+        ));
+    }
+
+    #[test]
     fn reads_narrow_ids_and_rejects_incomplete_lists() {
         let mut root = [1u32, 0, 1, u32::MAX, 2].map(u32::to_le_bytes).concat();
         assert_eq!(roots(&root).unwrap(), [Manager::Layer(u32::MAX.into())]);
@@ -84,6 +128,7 @@ mod tests {
         fn arbitrary_manager_tables_are_bounded(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..512)) {
             let _ = roots(&bytes);
             let _ = children(&bytes);
+            let _ = platform_owners(&bytes);
         }
     }
 }

@@ -299,6 +299,16 @@ impl SavedDriver {
         u32::try_from(self.parameters.len()).unwrap_or(u32::MAX)
     }
 
+    /// The current graph and actor bindings for a route diagnostic.
+    #[cfg(native_stubs)]
+    pub(crate) fn route_trace_key(&self) -> (Tgi, &BTreeMap<u32, u64>) {
+        let key = match &self.source {
+            DriverSource::Saved(saved) => saved.graph,
+            DriverSource::Runtime { key, .. } => *key,
+        };
+        (key, &self.bindings)
+    }
+
     /// Records the three-field filter key and its persistence for the event dispatcher.
     pub(crate) fn update_event_filter(
         &mut self,

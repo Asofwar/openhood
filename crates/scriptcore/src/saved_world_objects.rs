@@ -11,7 +11,15 @@ use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 
 pub(crate) mod deferred_scripts;
 mod manager_order;
+#[cfg(native_stubs)]
+pub(crate) use manager_order::world_layers;
 pub(crate) mod resource_substitutions;
+
+/// Manager traversal in world order, including the global layer last.
+/// Filtering to lot IDs keeps the insertion order of the lot grid.
+pub(crate) fn placement_order(package: &Package) -> Result<Vec<u64>> {
+    Ok(manager_order::read(package)?.placements)
+}
 
 const OBJN: u32 = 0x4D1A_5589;
 const LOT_KEYS: u32 = 0x05ED_1226;
@@ -360,7 +368,9 @@ fn join_placement(
             physics_visible_for_los: placement.physics_visible_for_los,
             sim: prefix.components.contains(&SIM),
             steering: prefix.components.contains(&STEERING),
+            steering_kind: placement.steering_kind.unwrap_or_default(),
             footprint: prefix.components.contains(&FOOTPRINT),
+            slots: placement.slots_ref.is_some(),
             model: prefix.components.contains(&MODEL),
             effect: prefix.components.contains(&EFFECT),
             tree: prefix.components.contains(&TREE),
@@ -408,6 +418,8 @@ fn join_placement(
         footprint: placement.footprint.and_then(|footprint| {
             let key = |ordinal| resolve_key(keys, ordinal).ok();
             Some(crate::footprints::SavedFootprint {
+                registered: footprint.flags & 1 != 0,
+                angle: placement.location_angle,
                 resources: [key(footprint.primary_ref)?, key(footprint.secondary_ref)?],
                 states: [footprint.primary_states, footprint.secondary_states],
             })
@@ -625,8 +637,11 @@ mod tests {
         let physics_true = (0x1a8f_eb14, 1, &[0x80][..]);
         let legacy_physics = (0x1a8f_eb14, 0, &[][..]);
         let sacs = (0x3ae9_a8e7, 0x101, &[0, 0, 0, 0][..]);
-        let steering = (0x61bd_317c, 6, &[0; 25][..]);
+        let mut steering_body = [0; 25];
+        steering_body[0] = 1;
+        let steering = (0x61bd_317c, 6, &steering_body[..]);
         let footprint = (0xc807_312a, 3, &[0; 18][..]);
+        let empty_slots = (0x2ef1_e401, 0, &[1, 0][..]);
         let mut light_body = [0; 18];
         light_body[2..6].copy_from_slice(&1.5f32.to_le_bytes());
         let audio = (0x3fc4_0859, 2, &[][..]);
@@ -641,6 +656,7 @@ mod tests {
             (&[][..], (false, false, false, false)),
             (&[model, visual][..], (false, false, false, false)),
             (&[shown][..], (false, false, false, false)),
+            (&[empty_slots][..], (false, false, false, false)),
             (&[sim][..], (true, false, false, false)),
             (&[physics][..], (false, true, false, false)),
             (&[physics_true][..], (false, true, false, false)),
@@ -681,6 +697,11 @@ mod tests {
                 components.contains(&shown) || !has_visual_state
             );
             assert_eq!(object.spatial.footprint, components.contains(&footprint));
+            assert_eq!(object.spatial.slots, components.contains(&empty_slots));
+            assert_eq!(
+                object.spatial.steering_kind,
+                u32::from(components.contains(&steering))
+            );
             assert_eq!(
                 object.lighting_dimmer,
                 components.contains(&lighting).then_some(1.5)

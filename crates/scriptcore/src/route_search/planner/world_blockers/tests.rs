@@ -1,0 +1,395 @@
+use super::*;
+
+fn square(x: f32, z: f32, size: f32) -> Vec<Point> {
+    vec![[x, z], [x + size, z], [x + size, z + size], [x, z + size]]
+}
+
+fn example() -> Blocker {
+    Blocker {
+        key: 17,
+        source: 17,
+        lot: 5,
+        mask: u64::MAX,
+        owner_kind: ShapeOwner::Object,
+        subject: 0,
+        contours: vec![square(254.0, 20.0, 4.0)],
+        bounds: [254.0, 20.0, 258.0, 24.0],
+    }
+}
+
+fn registry(entry: Blocker) -> WorldBlockers {
+    let mut world = WorldBlockers::new([0., 0., 512., 512.]).unwrap();
+    world.insert(entry);
+    world
+}
+
+fn unknown(_: Point) -> Result<bool, Unsupported> {
+    Err(Unsupported)
+}
+
+#[test]
+fn half_open_bounds_and_unpadded_containment() {
+    let world = registry(example());
+    let check = |p| world.point_blocked(p, &[], 7, 0, unknown).unwrap();
+    assert!(check([254., 20.]));
+    assert!(check([256., 22.]));
+    assert!(!check([258., 22.]));
+    assert!(!check([256., 24.]));
+    assert!(!check([253.9999, 22.]));
+    assert!(!check([256., 19.9999]));
+    assert_eq!(world.outlines().count(), 2);
+}
+
+#[test]
+fn segment_crosses_closing_edge_or_contains_an_endpoint() {
+    let world = registry(example());
+    let check = |a, b| {
+        world
+            .segment_blocked(a, b, &PlanParams::default(), false, &[], unknown)
+            .unwrap()
+    };
+    assert!(check([240., 21.], [400., 21.]));
+    assert!(check([400., 21.], [240., 21.]));
+    assert!(check([250., 22.], [254., 22.]));
+    assert!(check([257., 21.], [257., 21.]));
+    assert!(!check([258., 21.], [258., 21.]));
+    assert!(!check([240., 20.], [300., 40.]));
+    assert!(contour::crosses(&square(0., 0., 4.), [-2., 2.], [2., 2.]));
+}
+
+#[test]
+fn parallel_tolerance_is_absolute_and_edge_ends_count() {
+    let vertical = [[0., 0.], [0., 1.]];
+    assert!(contour::crosses(&vertical, [-0.005, 0.], [0.005, 0.]));
+    assert!(!contour::crosses(&vertical, [-0.004, 0.], [0.004, 0.]));
+    assert!(!contour::crosses(&vertical, [0., -1.], [0., 2.]));
+}
+
+#[test]
+fn owner_subject_permissions_and_water_are_independent_filters() {
+    let point = [255., 21.];
+    let world = registry(Blocker {
+        key: !17,
+        mask: 5,
+        subject: 9,
+        owner_kind: ShapeOwner::Sim,
+        ..example()
+    });
+    let check = |follower, path_type, ignored: &[u64]| {
+        world
+            .point_blocked(point, ignored, follower, path_type, unknown)
+            .unwrap()
+    };
+    assert!(check(9, 0x105, &[]));
+    assert!(check(9, 0x101, &[]));
+    assert!(!check(9, 0x103, &[]));
+    assert!(!check(9, 0, &[]));
+    assert!(!check(17, 0x105, &[]));
+    assert!(!check(3, 0x105, &[]));
+    assert!(!check(9, 0x105, &[17]));
+    let params = PlanParams {
+        follower: 9,
+        path_type: 0x105,
+        ..Default::default()
+    };
+    assert_eq!(
+        world.segment_blocked(point, point, &params, true, &[], unknown),
+        Ok(false)
+    );
+    assert_eq!(
+        world.segment_blocked(point, point, &params, false, &[], unknown),
+        Ok(true)
+    );
+    assert_eq!(
+        world.segment_blocked(point, point, &params, false, &[17], unknown),
+        Ok(false)
+    );
+    let all = registry(example());
+    assert_eq!(all.point_blocked(point, &[], 17, 0, unknown), Ok(false));
+}
+
+#[test]
+fn water_permissions_require_submerged_endpoints_in_the_visited_buckets() {
+    let world = registry(Blocker {
+        key: !17,
+        mask: 0x80,
+        ..example()
+    });
+    let params = PlanParams {
+        path_type: 0x1000,
+        follower: 7,
+        ..Default::default()
+    };
+    let a = [255., 21.];
+    let b = [280., 21.];
+    assert_eq!(
+        world.point_blocked(a, &[], 7, 0x1000, unknown),
+        Err(Unsupported)
+    );
+    assert_eq!(world.point_blocked(a, &[17], 7, 0x1000, unknown), Ok(false));
+    assert_eq!(
+        world.point_blocked([255., 257.], &[], 7, 0x1000, unknown),
+        Ok(false)
+    );
+    assert_eq!(
+        world.segment_blocked(a, b, &params, false, &[17], unknown),
+        Err(Unsupported)
+    );
+    assert_eq!(
+        world.segment_blocked(a, b, &params, false, &[], |p| Ok(p == b)),
+        Ok(false)
+    );
+    assert_eq!(
+        world.segment_blocked(a, b, &params, false, &[], |_| Ok(false)),
+        Ok(true)
+    );
+}
+
+#[test]
+fn expansion_is_outward_in_both_windings_and_starts_at_the_last_corner() {
+    for reverse in [false, true] {
+        let mut outline = square(20., 20., 4.);
+        if reverse {
+            outline.reverse();
+        }
+        let mut expected = square(19.75, 19.75, 4.5);
+        if reverse {
+            expected.reverse();
+        }
+        expected.rotate_right(1);
+        contour::expand(&mut outline, 0.25).unwrap();
+        assert_eq!(outline, expected);
+    }
+}
+
+#[test]
+fn world_rectangle_is_half_open_and_registration_repeats_at_bucket_edges() {
+    let outside = registry(Blocker {
+        bounds: [511., 0., 512., 1.],
+        ..example()
+    });
+    assert_eq!(outside.outlines().count(), 0);
+    let at_edge = registry(Blocker {
+        bounds: [255., 255., 256., 256.],
+        ..example()
+    });
+    assert_eq!(at_edge.outlines().count(), 4);
+    assert!(WorldBlockers::new([1., 1., 1., 2.]).is_err());
+}
+
+/// A two-metre lot translated by [30, 40]. The only object's footprint
+/// starts 20 cm inside the lot. Its proxy can reach past the left edge.
+pub(crate) fn placement_data(mask: u64) -> Vec<u8> {
+    let mut data = vec![0; 16 + 223];
+    for (at, word) in [(0, 5_u32), (4, 2), (12, 223), (20, 5)] {
+        data[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for (matrix, sign) in [(16 + 43, -1.), (16 + 107, 1.)] {
+        for (index, value) in [
+            (0, 1_f32),
+            (5, 1.),
+            (10, 1.),
+            (12, sign * 30.),
+            (14, sign * 40.),
+            (15, 1.),
+        ] {
+            let at = matrix + index * 4;
+            data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let words = [
+        11_u32,
+        2,
+        1,
+        4,
+        5,
+        0,
+        17,
+        0,
+        1_f32.to_bits(),
+        1,
+        2,
+        0,
+        0x0600_0000,
+        1,
+        1,
+        4,
+    ];
+    let mut geometry: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    for [x, z] in square(0.2, 0.3, 1.) {
+        geometry.extend(x.to_le_bytes());
+        geometry.extend(z.to_le_bytes());
+    }
+    geometry.extend(
+        [0.2_f32, 0.3, 1.2, 1.3]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    geometry.extend([1, 0, 0]);
+    geometry.extend(
+        [2_u32, 1, 1, 0.25_f32.to_bits()]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    geometry.extend(mask.to_le_bytes());
+    geometry.push(0);
+    let level = [1_u32, 0, 1, 0, 0, 1, 1, 0, 0];
+    data.extend((4 + 4 * level.len() as u32).to_le_bytes());
+    data.extend((geometry.len() as u32).to_le_bytes());
+    data.extend(level.into_iter().flat_map(u32::to_le_bytes));
+    data.extend(geometry);
+    data.extend([0; 8]);
+    data
+}
+
+fn placement(
+    mask: u64,
+) -> (
+    oh_formats::lot_routing::LotPlacement,
+    oh_formats::lot_routing::Geometry,
+) {
+    let data = placement_data(mask);
+    let lot = oh_formats::lot_routing::parse(&data).unwrap();
+    (lot.placement(), lot.geometry().unwrap())
+}
+
+#[test]
+fn active_proxy_brings_a_local_shape_into_the_world() {
+    let mut world = WorldBlockers::new([0., 0., 512., 512.]).unwrap();
+    let (lot, geometry) = placement(u64::MAX);
+    world
+        .add_lot_shape(lot, [2, 2], &geometry, 1, ShapeOwner::Object, None)
+        .unwrap();
+    assert_eq!(world.outlines().count(), 0);
+
+    let (lot, geometry) = placement(0x80);
+    world
+        .add_lot_shape(lot, [2, 2], &geometry, 1, ShapeOwner::Object, None)
+        .unwrap();
+    let marks: Vec<_> = world
+        .outlines()
+        .map(|(lot, key, mask, _)| (lot, key, mask))
+        .collect();
+    assert_eq!(marks, [(5, 17, u64::MAX), (5, !17, 0x80)]);
+    assert_eq!(
+        world.point_blocked([30., 40.2], &[], 0, 0, unknown),
+        Ok(true)
+    );
+    assert_eq!(
+        world.point_blocked([0.5, 0.5], &[], 0, 0, unknown),
+        Ok(false)
+    );
+    assert_eq!(
+        world.point_blocked([30., 40.2], &[17], 0, 0x1000, unknown),
+        Ok(false)
+    );
+}
+
+#[test]
+fn shoreline_addition_counts_the_registration_but_removal_visits_each_bucket() {
+    let world = registry(example());
+    assert_eq!(
+        world.shore_bounds(None).collect::<Vec<_>>(),
+        [example().bounds]
+    );
+    assert_eq!(world.shore_bounds(Some(7)).count(), 0);
+    assert_eq!(world.released_bounds(7).count(), 0);
+    assert_eq!(world.released_bounds(17).count(), 2);
+    assert_eq!(
+        registry(Blocker {
+            subject: 7,
+            ..example()
+        })
+        .released_bounds(17)
+        .count(),
+        0
+    );
+}
+
+#[test]
+fn shoreline_registration_checks_the_resolved_object_and_full_mask() {
+    let (lot, geometry) = placement(0x80);
+    for (owner, additions, removals) in [
+        (ShapeOwner::Object, 1, 1),
+        (ShapeOwner::Sim, 0, 0),
+        (ShapeOwner::Other, 0, 1),
+    ] {
+        let mut world = WorldBlockers::new([0., 0., 512., 512.]).unwrap();
+        world
+            .add_lot_shape(lot, [2, 2], &geometry, 1, owner, None)
+            .unwrap();
+        assert_eq!(world.outlines().count(), 2);
+        assert_eq!(world.shore_bounds(Some(17)).count(), additions);
+        assert_eq!(world.released_bounds(17).count(), removals);
+    }
+}
+
+#[test]
+fn rebuilt_contours_replace_the_cached_bounds() {
+    let mut world = WorldBlockers::new([0., 0., 512., 512.]).unwrap();
+    let (lot, geometry) = placement(u64::MAX);
+    for (x, count) in [(-0.01, 0), (-0.011, 1)] {
+        let outline = [square(x, 0.3, 1.)];
+        world
+            .add_lot_shape(
+                lot,
+                [2, 2],
+                &geometry,
+                1,
+                ShapeOwner::Object,
+                Some(&outline),
+            )
+            .unwrap();
+        assert_eq!(world.outlines().count(), count);
+    }
+}
+
+#[test]
+fn radius_collects_sorted_distinct_owners_across_buckets() {
+    let mut world = registry(example());
+    world.insert(Blocker {
+        key: !3,
+        source: 3,
+        mask: 1,
+        subject: 7,
+        ..example()
+    });
+    let check = |point, radius, contour, follower| {
+        world
+            .point_overlaps(point, radius, contour, follower, 0x101, unknown)
+            .unwrap()
+    };
+    assert_eq!(check([256., 20.], 0.25, true, 7), [(5, 3), (5, 17)]);
+    assert_eq!(check([256., 20.], 0.25, true, 9), [(5, 17)]);
+    assert_eq!(check([256., 20.], 0.25, true, 0), [(5, 3), (5, 17)]);
+    assert_eq!(check([253.75, 20.], 0.25, true, 9), [(5, 17)]);
+    assert!(check([253.75, 19.75], 0.25, true, 9).is_empty());
+    assert_eq!(check([253.75, 19.75], 0.25, false, 9), [(5, 17)]);
+}
+
+#[test]
+fn changing_an_owner_retires_its_proxies_and_keeps_other_bucket_indices_valid() {
+    let mut world = registry(example());
+    world.insert(Blocker {
+        key: !17,
+        mask: 1,
+        ..example()
+    });
+    world.insert(Blocker {
+        key: 23,
+        source: 23,
+        ..example()
+    });
+    let mut removed = Vec::new();
+    world.invalidate(17, |lot, key, mask| removed.push((lot, key, mask)));
+    assert_eq!(removed, [(5, 17, u64::MAX), (5, !17, 1)]);
+    assert_eq!(world.outlines().count(), 2);
+    let check = |ignored: &[u64]| world.point_blocked([256., 22.], ignored, 7, 0, unknown);
+    assert_eq!(check(&[]), Err(Unsupported));
+    assert_eq!(check(&[17]), Ok(true));
+    world.resolved(17);
+    assert_eq!(
+        world.point_blocked([256., 22.], &[23], 7, 0, unknown),
+        Ok(false)
+    );
+}

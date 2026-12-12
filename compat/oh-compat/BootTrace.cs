@@ -387,6 +387,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the saved query lookup.");
             if (EnableSavedQueryCountLookup(Marshal.GetFunctionPointerForDelegate(savedQueryCountLookup)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved query count lookup.");
+            RouteLockBridge.EnablePortalLocked();
             if (EnableObjectFactory(Marshal.GetFunctionPointerForDelegate(createObjectProxy),
                 Marshal.GetFunctionPointerForDelegate(removeObjectProxy)) != 1)
                 throw new InvalidOperationException("Unable to initialize the object factory.");
@@ -1422,7 +1423,7 @@ namespace OpenHood.Compat
                     {
                         if (!scope.Proxies.ContainsKey(guid) || !scope.RemovedSaved.Add(guid))
                             return 0;
-                        // A published object leaves the registry when it is destroyed (0x938CA0).
+                        // A published object leaves the registry when it is destroyed.
                         if (scope.Promoted != null && scope.Promoted.ContainsKey(guid))
                         {
                             var snapshot = new Dictionary<ulong, object>(scope.Promoted);

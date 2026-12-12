@@ -1,49 +1,36 @@
-//! The TS3W path planner `0x82C6E0` and the pieces of it that are ported.
+//! Route planner shared by the saved-world adapter and the search tests.
 //!
-//! `0x7606E0` calls `0x82C6E0` on the planner world (`0x8292D0`) with the
-//! subpath list `+0xE0`, the starts, the accepted goals, the path type, the
-//! route filter and the follower. The planner builds a routing job
-//! (`0x819D50`), runs it (`0x81B2A0`) and destroys it (`0x819AE0`).
+//! [`plan_route`] converts accepted candidates to a [`RoutingJob`]. [`plan`]
+//! refreshes the lots and dispatches the job through [`PlannerWorld`].
+//! [`job::run`] chooses endpoints, requests a path and fills the resulting
+//! subpaths. Their final statuses determine the route length and failure
+//! details returned to the replan frame.
 //!
-//! Ported here:
-//!
-//! * [`plan`] — the frame of `0x82C6E0`, [`plan_route`] — the frame with the
-//!   route length `0x74FEF0` and the failure details `0x752620`, as
-//!   `SearchWorld::plan` answers;
-//! * [`job`] — the routing job `0x81B2A0` over [`job::JobWorld`] (the plan
-//!   `0x661B50` and the subpath filling stay behind it);
-//! * [`path`] — subpath finalization `0x81EEB0`, route length `0x74FEF0`;
-//! * [`open_list`] — the bucketed open list of the planner searches;
-//! * [`portal_search`] — portal A* `0x63E340`, flood `0x63EC40`,
-//!   heuristic `0x6274D0` and node positions `0x626540`;
-//! * [`portal_neighbors`] — the neighbor walk `0x63DF60` over area data;
-//! * [`portal_cost`] — the edge cost `0x634500`, portal ends `0x64E910`,
-//!   path type permissions `0x624180` and distance `0x624810`;
-//! * [`connectivity`] — the lot connectivity object `0x62AA60`, the area
-//!   table resize `0x6234D0`, area connectivity `0x63D2F0` and its cell test
-//!   `0x6339F0`;
-//! * [`find_link`] — the portal a point connects to, `0x633FA0`;
-//! * [`portal_state`] — portal locks and permissions `0x64F2C0` with the
-//!   portal check cache;
-//! * [`point_check`] — the point check `0x6338A0`.
-//!
-//! The Russian specification is the section "Планировщик пути" of
-//! `docs/scriptcore/RouteSearch.md`.
+//! See `docs/scriptcore/SavedRoutePlanner.md` for the data sources and
+//! `docs/scriptcore/RouteSearch.md` for the planner algorithms.
 
-// Nothing drives the planner until a world implements the job.
-#![allow(dead_code)]
-
+pub(crate) mod components;
 pub(crate) mod connectivity;
 pub(crate) mod find_link;
 pub(crate) mod job;
 pub(crate) mod local;
+pub(crate) mod lot_entry;
 pub(crate) mod open_list;
 pub(crate) mod path;
 pub(crate) mod point_check;
 pub(crate) mod portal_cost;
+pub(crate) mod portal_graph;
 pub(crate) mod portal_neighbors;
 pub(crate) mod portal_search;
 pub(crate) mod portal_state;
+pub(crate) mod portal_walk;
+pub(crate) mod postprocess;
+pub(crate) mod quadtree;
+pub(crate) mod settings;
+pub(crate) mod streets;
+pub(crate) mod tunnels;
+pub(crate) mod world_blockers;
+pub(crate) mod world_grid;
 
 #[cfg(test)]
 mod job_tests;
@@ -56,7 +43,7 @@ use super::point::RoutePoint;
 use super::{plan_failure, PathBlocker};
 use path::RoutingPath;
 
-/// The arguments of `0x82C6E0` that become the routing job (`0x819D50`).
+/// Path planning inputs used to build a routing job.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RoutingJob<'a> {
     /// Job `+0x18`, copied from argument 2 (64-byte records).
@@ -65,8 +52,8 @@ pub(crate) struct RoutingJob<'a> {
     pub(crate) goals: &'a [RoutePoint],
     /// Job `+0xC0`, argument 4 (route `+0x3C`).
     pub(crate) path_type: u32,
-    /// Job `+0x40`: the route filter `+0x158` copied by `0x81D440`;
-    /// here its two option banks.
+    /// Option banks of the route filter (`+0x158`) copied into the job
+    /// (`+0x40`).
     pub(crate) options: [u64; 2],
     /// Job `+0xC8`/`+0xCC`, arguments 9 and 10.
     pub(crate) follower: u64,
@@ -82,24 +69,20 @@ pub(crate) struct JobResult {
     pub(crate) goal_index: usize,
 }
 
-/// The planner world `0x8292D0` as the frame of `0x82C6E0` sees it.
-///
-/// Methods take `&self` like the other search worlds; a world that keeps
-/// state uses interior mutability.
+/// World operations used to set up and run a route plan. Implementations with
+/// state use interior mutability because queries take `&self`.
 pub(crate) trait PlannerWorld {
     /// World bytes `+0x97E` and `+0x976` both set: the planner answers
     /// false without locking or planning.
     fn planning_suspended(&self) -> bool;
-    /// `0x82C420`: when the planner flag `+0x10E` is set, rebuild every lot
-    /// of the world list (`0xC68960`) that `0x631A60` reports changed
-    /// (`0x82B590`), then clear the flag. Also copies world `+0x97D` to
-    /// planner `+0x88`.
+    /// If planner flag `+0x10E` is set, rebuild changed lots in world list
+    /// order and clear the flag. Copy world `+0x97D` to planner `+0x88`.
     fn refresh_lots(&self) -> Result<(), Unsupported>;
-    /// `0x819D50` -> `0x81B2A0` -> `0x819AE0`: run the routing job; a world
-    /// with [`job::JobWorld`] answers with [`job::run`].
+    /// Construct, execute and release a routing job. Implementations of
+    /// [`job::JobWorld`] can use [`job::run`].
     fn run_job(&self, job: &RoutingJob<'_>) -> Result<JobResult, Unsupported>;
-    /// `0x74A8F0(x, z, level, 1, level >= 0)`: height of a blocker that
-    /// `0x752620` reports.
+    /// Height of the reported blocker queried with
+    /// `(x, z, level, 1, level >= 0)`.
     fn blocker_height(
         &self,
         x: f32,
@@ -109,7 +92,7 @@ pub(crate) trait PlannerWorld {
     ) -> Result<f32, Unsupported>;
 }
 
-/// Answer of `0x82C6E0`.
+/// Planner outcome for the routing job.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PlannerOutput {
     /// Return value.
@@ -119,10 +102,8 @@ pub(crate) struct PlannerOutput {
     pub(crate) job: Option<JobResult>,
 }
 
-/// `0x82C6E0`: the planner frame.
-///
-/// `run` is argument 5 (always 1 from `0x7606E0`); without it the planner
-/// only refreshes the lots under the world lock (`+0x918`).
+/// Refresh lots under the world lock (`+0x918`) and execute the job if `run`
+/// (argument 5) is set. Replanning always passes 1.
 pub(crate) fn plan<W: PlannerWorld>(
     world: &W,
     job: &RoutingJob<'_>,
@@ -142,12 +123,10 @@ pub(crate) fn plan<W: PlannerWorld>(
     })
 }
 
-/// `SearchWorld::plan` over the TS3W planner: the frame `0x82C6E0` with the
-/// starts and the accepted goals, then the route length `0x74FEF0` and the
-/// failure details `0x752620` of the first subpath.
-///
-/// The frame returns before running a job only for suspended planning;
-/// `0x7606E0` never asks with empty starts or goals.
+/// Implement `SearchWorld::plan` for the starts and accepted goals. Compute the
+/// total route length and derive failure details from the first subpath.
+/// Replanning supplies nonempty inputs, so only suspended planning skips the
+/// job.
 pub(crate) fn plan_route<W: PlannerWorld>(
     world: &W,
     request: &SearchRequest<'_>,
@@ -238,8 +217,8 @@ pub(crate) fn plan_route<W: PlannerWorld>(
         planned: output.planned,
         start_index: result.start_index,
         candidate_index: result.goal_index,
-        subpaths: result.subpaths.iter().map(RoutingPath::points).collect(),
         length: path::route_length(&result.subpaths),
+        subpaths: result.subpaths,
         failure,
     })
 }

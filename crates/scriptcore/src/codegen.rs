@@ -645,6 +645,14 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64")],
                 "i8::from(crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::Houseboat) != 0)",
             ),
+            ("ScriptCore.Slots", "Slots_EnableSlotImpl") => (
+                Scalar("u8"), &[Scalar("u64"), Scalar("u32"), Scalar("i32")],
+                "crate::saved_native_reader::enable_slot(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Slots", "Slots_IsSlotEnabledImpl") => (
+                Scalar("u8"), &[Scalar("u64"), Scalar("u32")],
+                "crate::saved_native_reader::slot_enabled(_arg0, _arg1)",
+            ),
             ("ScriptCore.Slots", "Slots_GetParentIdImpl") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::saved_native_reader::parent_id(_arg0)",
@@ -680,7 +688,7 @@ fn native_forwarder(
             ("ScriptCore.RouteManager", "RouteManager_AddPortal") => (
                 Scalar("u32"),
                 &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("f32"), Scalar("u32"), Scalar("i32"), Scalar("u64")],
-                "crate::saved_native_reader::add_portal(_arg0, crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0), _arg3)",
+                "crate::saved_native_reader::add_portal(_arg0, crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0), _arg3, _arg4, _arg5, _arg6)",
             ),
             ("ScriptCore.RouteManager", "RouteManager_DestroyPortalHandle") => (
                 Void, &[Scalar("u32")],
@@ -1810,6 +1818,15 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                 .zip(&import.row.arguments)
                 .enumerate()
                 .map(|(index, (kind, argument))| {
+                    if index == 1
+                        && *kind == AbiKind::Aggregate(16)
+                        && import.arguments.first() == Some(&AbiKind::Scalar("u32"))
+                        && import.row.class == "ScriptCore.Route"
+                        && import.row.entry_point == "Route_BeginFollowingRouteAnimationSpec"
+                    {
+                        return "crate::saved_native_reader::route_start_argument(_arg0, _arg1.0)"
+                            .to_owned();
+                    }
                     if *kind == AbiKind::Aggregate(12)
                         && matches!(
                             (
@@ -3081,6 +3098,27 @@ mod tests {
     }
 
     #[test]
+    fn traces_the_animation_spec_of_a_single_route_follower() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Route_BeginFollowingRouteAnimationSpec",
+            "i8",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Route");
+        declaration["arguments"] = json!([
+            {"name":"route", "kind":"u32"},
+            {"name":"spec", "kind":"aggregate:16"},
+            {"name":"flags", "kind":"u32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("route_start_argument(_arg0, _arg1.0)"));
+    }
+
+    #[test]
     fn binds_the_replan_from_position_dest_point_and_stop_of_saved_routes() {
         for (entry, ret, arguments, call) in [
             (
@@ -3388,6 +3426,38 @@ mod tests {
         declaration["arguments"] = json!([]);
         let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
         assert!(generated.rust_source.contains("\n    6\n}"));
+    }
+
+    #[test]
+    fn binds_slot_availability_to_the_native_component() {
+        for (entry_point, body, write) in [
+            (
+                "Slots_EnableSlotImpl",
+                "enable_slot(_arg0, _arg1, _arg2)",
+                true,
+            ),
+            (
+                "Slots_IsSlotEnabledImpl",
+                "slot_enabled(_arg0, _arg1)",
+                false,
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry_point, "u8");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Slots");
+            let mut args = vec![
+                json!({"name": "guid", "kind": "u64"}),
+                json!({"name": "slot", "kind": "u32"}),
+            ];
+            if write {
+                args.push(json!({"name": "enabled", "kind": "i32"}));
+            }
+            declaration["arguments"] = json!(args);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated
+                .rust_source
+                .contains(&format!("crate::saved_native_reader::{body}")));
+        }
     }
 
     #[test]

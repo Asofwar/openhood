@@ -1,26 +1,26 @@
-//! Lot connectivity of the TS3W planner: the per-lot object built by
-//! `0x62AA60`, its area table (resized by `0x6234D0`) and the lazy
-//! connectivity of an area (`0x63D2F0`). The cell test `0x6339F0` and the
-//! tunnel footprints `0x63CB90` stay behind [`ConnectivityWorld`].
+//! Per-lot connectivity, area tables and lazy component updates.
 //!
-//! An area lists its portals; `0x63D2F0` groups the portals of an area into
-//! components that reach each other through the quadtree cells. The first
-//! portal of each component is its root: the root's link group lists every
-//! other member, each member's group lists only the root. The portal
-//! neighbor walk (`portal_neighbors`, `0x63DF60`) reads exactly that shape.
+//! [`ConnectivityWorld`] supplies tunnel footprints and quadtree reachability.
+//! Within an area the first portal in each connected component becomes the
+//! root. Its link group lists the other members, and each member links only to
+//! the root. The neighbor walk in `portal_neighbors` relies on this layout.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use super::portal_cost::{PortalObject, PortalTable};
 use super::portal_search::NodePoint;
-use super::portal_state::PortalCheckCache;
+use super::portal_state::{PortalCheckCache, PORTAL_SEARCH};
+use super::tunnels::TunnelFootprint;
 use crate::route_plan::Unsupported;
 
-/// `0x6234D0`/`0x63D2F0` cap the portal count of an area at `0xFFFE`.
+/// An area holds at most `0xFFFE` portals.
 const MAX_PORTALS: usize = 0xFFFE;
 
-/// An 8-byte entry of a link group ("Routing/PathPlan/PortalTransitions"):
-/// the other portal and a weight (always 1.0 from `0x63D2F0`).
+/// An 8-byte transition record identifies the other portal and its weight.
+/// Rebuilt links have weight 1.0.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PortalLink {
     pub(crate) portal: u16,
@@ -28,15 +28,14 @@ pub(crate) struct PortalLink {
 }
 
 /// A 0x44-byte area record of the table `+0x90`.
-///
-/// `+0x14..+0x20` ("Routing/PathPlan/InternalPortals") is not read by the
-/// ported functions and is not modelled.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Area {
     /// `+0x00`: the connectivity is computed.
     pub(crate) connected: bool,
     /// `+0x04..+0x0C` ("Routing/PathPlan/Portals"): portal pointers.
-    pub(crate) portals: Vec<Option<PortalObject>>,
+    pub(crate) portals: Vec<Option<Arc<PortalObject>>>,
+    /// Internal portals join two points within this area.
+    pub(crate) internal: Vec<Arc<PortalObject>>,
     /// `+0x24..+0x2C` ("…/ConnectivityComponents"): root portal of each
     /// component.
     pub(crate) components: Vec<u16>,
@@ -44,20 +43,34 @@ pub(crate) struct Area {
     pub(crate) links: Vec<Vec<PortalLink>>,
 }
 
-/// The lot connectivity object (`0x62AA60`, "Routing/PathPlanner/…").
-///
-/// Only the fields the ported functions use are modelled; the constructor
-/// also sets `+0x08`, `+0x14`, `+0x18` and `+0x1C` to −1, the portal lists
-/// `+0x44` (mPortalList), `+0x54` (mPortalsToAdd), `+0x64`
-/// (mPortalsToRemove), two hash tables `+0x124` (LotEdgeWaypointIndices) and
-/// `+0x144` (LotEdgeFlags) and reserves five quadtree slots.
+/// Connectivity data for one lot. Construction initializes `+0x08`, `+0x14`,
+/// `+0x18` and `+0x1C` to −1, sets up portal lists at `+0x44` (current),
+/// `+0x54` (pending additions) and `+0x64` (pending removals), and reserves
+/// five quadtree slots. Edge waypoint indices and flags use tables at `+0x124`
+/// and `+0x144`. Only fields needed by the planner are modelled here.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LotConnectivity {
     /// `+0x00`/`+0x04`
     pub(crate) lot_id: u64,
+    /// Total number of internal portals.
+    pub(crate) internal_count: u32,
+    /// Number of links between the lot's exterior area and the world.
+    pub(crate) edge_count: u32,
+    /// World network keys to exit indices, followed by per-edge flags.
+    pub(crate) edge_waypoints: BTreeMap<u32, u8>,
+    pub(crate) edge_flags: BTreeMap<u32, u32>,
+    /// The local exit masks supersede the saved street access bits.
+    pub(crate) exits_refreshed: bool,
+    /// Entrance among the exterior portals, or -1 if no entrance was selected.
+    pub(crate) main_entrance: i32,
     /// `+0x40`: level of the first quadtree (−1).
     pub(crate) base_level: i32,
-    /// `+0x8C`: the portal tunnel footprints (`0x63CB90`) are built.
+    /// The lot-wide order can differ from the serialized object table order.
+    pub(crate) portal_list: Vec<Arc<PortalObject>>,
+    /// Rebuilt footprints override the saved quadtree geometry by ID.
+    pub(crate) footprints: Vec<TunnelFootprint>,
+    pub(crate) removed_footprints: Vec<u64>,
+    /// Whether portal tunnel footprints have been built (`+0x8C`).
     pub(crate) tunnels_built: bool,
     /// `+0x8D` (0) and `+0x8E` (1); meaning not established.
     pub(crate) flags_8d: [bool; 2],
@@ -80,11 +93,20 @@ const IDENTITY: [[f32; 4]; 4] = [
 ];
 
 impl Default for LotConnectivity {
-    /// `0x62AA60`.
+    /// Initialize an empty lot with identity transforms and no computed links.
     fn default() -> Self {
         Self {
             lot_id: 0,
+            internal_count: 0,
+            edge_count: 0,
+            edge_waypoints: BTreeMap::new(),
+            edge_flags: BTreeMap::new(),
+            exits_refreshed: false,
+            main_entrance: -1,
             base_level: -1,
+            portal_list: Vec::new(),
+            footprints: Vec::new(),
+            removed_footprints: Vec::new(),
             tunnels_built: false,
             flags_8d: [false, true],
             lock_callbacks: false,
@@ -96,16 +118,22 @@ impl Default for LotConnectivity {
 }
 
 impl LotConnectivity {
-    /// `0x6234D0(n)`: grow the area table with empty records or truncate
-    /// it to `n`.
+    /// Apply the lot's changes to a fresh search cache.
+    pub(crate) fn seed_geometry(&self, cache: &mut PortalCheckCache) {
+        cache.footprints.clone_from(&self.footprints);
+        cache
+            .removed_footprints
+            .clone_from(&self.removed_footprints);
+    }
+
+    /// Grow the area table with empty records or truncate it to `n`.
     pub(crate) fn resize_areas(&mut self, n: usize) {
         self.areas.resize_with(n, Area::default);
     }
 
-    /// The end of `portal` seen from `area`, as `0x63D2F0` and `0x633FA0`
-    /// pick it: the first end (`+0x14`) when the portal's first area is
-    /// `area`, or when `area` is [`Self::shared_area`] and bit 1 of the
-    /// portal flags is set; the second end (`+0x20`) otherwise.
+    /// Pick the portal end for connectivity and point queries. Use the first
+    /// end (`+0x14`) in the portal's first area or in [`Self::shared_area`]
+    /// with flag bit 1 set. Otherwise use the second end (`+0x20`).
     pub(crate) fn area_end(&self, portal: &PortalObject, area: u16) -> NodePoint {
         let shared = area == self.shared_area && portal.shared_ends();
         if portal.sides[0] == area || shared {
@@ -149,7 +177,7 @@ impl PortalTable for LotConnectivity {
             .get(usize::from(area))?
             .portals
             .get(usize::from(index))?
-            .as_ref()
+            .as_deref()
     }
 }
 
@@ -159,28 +187,29 @@ impl PortalTable for LotConnectivity {
 pub(crate) struct PortalGoal {
     /// `+0x00..+0x08`
     pub(crate) point: NodePoint,
-    /// `+0x0C`: 0 from `0x63D2F0`, 1 from `0x633FA0`.
+    /// Weight (`+0x0C`) is 0 for area refresh and 1 for point lookup.
     pub(crate) weight: f32,
     /// `+0x10`: always 0.
     pub(crate) extra: f32,
-    /// `+0x14`: portal index (`0x63D2F0`) or component index (`0x633FA0`).
+    /// Portal index for area refresh or component index for point lookup
+    /// (`+0x14`).
     pub(crate) index: u32,
-    /// `+0x18`: 0, or the component size (`0x633FA0`).
+    /// Size (`+0x18`) is 0 for area refresh or the component size for point
+    /// lookup.
     pub(crate) size: f32,
 }
 
-/// The planner (`this` of `0x63D2F0`) as the area connectivity sees it.
+/// Planner operations needed to refresh an area's connectivity.
 pub(crate) trait ConnectivityWorld {
-    /// `0x63CB90(lot)`: build the portal tunnel footprints; sets
-    /// [`LotConnectivity::tunnels_built`] on success.
+    /// Build tunnel footprints and set [`LotConnectivity::tunnels_built`] on
+    /// success.
     fn build_tunnels(&self, lot: &mut LotConnectivity) -> Result<bool, Unsupported>;
-    /// `0x61E320(release)` on the cell A* object `+0xBC`, when there is
-    /// one: called with 0 before and 1 after the component loop.
+    /// Reset the cell search (`+0xBC`) when present. Pass 0 before the
+    /// component loop and 1 after it.
     fn reset_cell_search(&self, release: bool);
-    /// `0x6339F0(cache, lot, start, records, out)` ("Routing/connected"):
-    /// which records the start record reaches through the quadtree cells.
-    /// `Some` with the reached record indices (`+0x14`, ascending) when it
-    /// answers true.
+    /// Flood the lot's quadtree cells from `start`. On success return the
+    /// reached positions in `records` in ascending order. During area refresh
+    /// these positions coincide with the portal indices (`+0x14`).
     fn connected(
         &self,
         cache: &mut PortalCheckCache,
@@ -190,22 +219,19 @@ pub(crate) trait ConnectivityWorld {
     ) -> Result<Option<BTreeSet<u32>>, Unsupported>;
 }
 
-/// `0x63D2F0(lot, area)`: compute the connectivity of an area once.
+/// Compute connectivity once per area.
 ///
-/// 1. Tunnels not built and `0x63CB90` fails — false.
-/// 2. Area outside the table — false; already connected — true.
-/// 3. A check cache without plan parameters is built. An area with no link
-///    groups at all is only marked connected.
-/// 4. Otherwise, for at most `0xFFFE` portals, a goal record per portal
-///    (its [`LotConnectivity::area_end`], index = portal number); the
-///    components are cleared and the link groups reset to one empty group
-///    per portal.
-/// 5. Each portal whose group is still empty becomes a component root;
-///    unless it is the last portal, [`ConnectivityWorld::connected`] from its record to all
-///    records links it with every reached portal of a higher number (the
-///    reached set in ascending order): the member is appended to the
-///    root's group and the root to the member's group, weight 1.
-/// 6. The area is marked connected; the answer is true.
+/// If missing tunnels cannot be built or the area is outside the table, return
+/// false. A ready area succeeds immediately. An area without link groups only
+/// needs the ready flag.
+///
+/// Otherwise use a check cache without plan parameters. For up to `0xFFFE`
+/// portals make one goal per [`LotConnectivity::area_end`], indexed by portal
+/// number. Clear the components and reset each portal's link group. Each portal
+/// whose group is still empty becomes a root. Except for the last portal, call
+/// [`ConnectivityWorld::connected`] from its goal to all goals. In ascending
+/// order link each reached higher-numbered member to the root in both
+/// directions with weight 1. Mark the area connected on success.
 pub(crate) fn refresh_area<W: ConnectivityWorld>(
     world: &W,
     lot: &mut LotConnectivity,
@@ -221,11 +247,13 @@ pub(crate) fn refresh_area<W: ConnectivityWorld>(
     if record.connected {
         return Ok(true);
     }
-    let mut cache = PortalCheckCache::new(None);
     if record.links.is_empty() {
         lot.areas[index].connected = true;
         return Ok(true);
     }
+    let mut cache = PortalCheckCache::new(None);
+    cache.flags = PORTAL_SEARCH | (1 << 20);
+    lot.seed_geometry(&mut cache);
     world.reset_cell_search(false);
     let count = record.portals.len().min(MAX_PORTALS);
     let goals: Vec<PortalGoal> = (0..count)
@@ -250,8 +278,13 @@ pub(crate) fn refresh_area<W: ConnectivityWorld>(
         if count - root <= 1 {
             continue;
         }
-        let Some(reached) = world.connected(&mut cache, lot_id, &goals[root], &goals)? else {
-            continue;
+        let reached = match world.connected(&mut cache, lot_id, &goals[root], &goals) {
+            Ok(Some(reached)) => reached,
+            Ok(None) => continue,
+            Err(error) => {
+                world.reset_cell_search(true);
+                return Err(error);
+            }
         };
         for member in reached {
             let member = member as usize;
@@ -295,6 +328,7 @@ mod tests {
     /// cells refuse to be start or goal.
     #[derive(Default)]
     struct World {
+        fail: bool,
         components: Vec<HashSet<i32>>,
         closed: HashSet<i32>,
         no_tree: HashSet<i32>,
@@ -325,8 +359,12 @@ mod tests {
             records: &[PortalGoal],
         ) -> Result<Option<BTreeSet<u32>>, Unsupported> {
             assert!(cache.params.is_none());
+            assert_eq!(cache.flags, 0x11_0000);
             assert_eq!(lot, 9);
             self.searches.set(self.searches.get() + 1);
+            if self.fail {
+                return Err(Unsupported);
+            }
             if !self.open(start.point.x) {
                 return Ok(None);
             }
@@ -344,12 +382,12 @@ mod tests {
         }
     }
 
-    fn portal(x: f32, sides: [u16; 2]) -> Option<PortalObject> {
-        Some(PortalObject {
+    fn portal(x: f32, sides: [u16; 2]) -> Option<Arc<PortalObject>> {
+        Some(Arc::new(PortalObject {
             ends: [point(x), point(x + 100.0)],
             sides,
             ..PortalObject::default()
-        })
+        }))
     }
 
     /// Area 1 with five portals at x = 0..4 seen from their first side.
@@ -389,7 +427,7 @@ mod tests {
     #[test]
     fn ends_follow_the_area_and_the_shared_area() {
         let mut lot = LotConnectivity::default();
-        let mut p = portal(1.0, [3, 4]).unwrap();
+        let mut p = Arc::unwrap_or_clone(portal(1.0, [3, 4]).unwrap());
         assert_eq!(lot.area_end(&p, 3), point(1.0));
         assert_eq!(lot.area_end(&p, 4), point(101.0));
         p.flags = 2;
@@ -450,6 +488,19 @@ mod tests {
         assert_eq!(lot.areas[1].links[0], [link(2), link(4)]);
         assert!(lot.areas[1].links[1].is_empty());
         assert!(lot.areas[1].links[3].is_empty());
+    }
+
+    #[test]
+    fn releases_cell_search_after_unsupported_geometry() {
+        let world = World {
+            tunnels: true,
+            fail: true,
+            ..World::default()
+        };
+        let mut lot = lot();
+        assert_eq!(refresh_area(&world, &mut lot, 1), Err(Unsupported));
+        assert!(!lot.areas[1].connected);
+        assert_eq!(*world.resets.borrow(), [false, true]);
     }
 
     #[test]

@@ -1,18 +1,15 @@
-//! Candidate generation of a radial range destination (`0x75BE60`).
+//! Generate candidates for a radial destination.
 //!
-//! The destination emits rings of points between its minimum and maximum
-//! radius (`0x75B610`) and, when the start already lies inside its range,
-//! the start itself as a zero-length candidate (`0x75AFA0`). Every world
-//! query goes through [`RadialWorld`] and every candidate through the
-//! caller's candidate test (`0x759B20`, see `candidate`); the arithmetic
-//! below follows the native operation order, with x87 chains evaluated in
-//! `f64`.
+//! Sample rings between the minimum and maximum radii. If the start meets the
+//! range and cone conditions, also consider a zero-length route.
+//! [`RadialWorld`] supplies the world data. The caller tests each candidate
+//! through the `candidate` module.
 //!
-//! APPROXIMATE: x87 chains assume the 53-bit precision control MSVC sets;
-//! `fsin`/`fcos` and the CRT `atan2`/`acos` are taken from Rust `f64`
-//! functions, which agree with them after rounding to `f32` except in rare
-//! last-bit cases; normalizations start from an exact reciprocal square root
-//! instead of the `rsqrtps` estimate (see [`normalize`]).
+//! The arithmetic preserves operation order. Using `f64` for x87 chains assumes
+//! MSVC's 53-bit precision setting. Rust's `f64` trigonometry approximates
+//! `fsin`, `fcos` and the CRT `atan2` and `acos`. Rare cases can differ in the
+//! last bit after rounding to `f32`. On SSE targets [`normalize`] uses the
+//! processor's reciprocal square root estimate.
 
 use crate::route_plan::Unsupported;
 
@@ -23,15 +20,15 @@ use super::{
     scoring::{NativeRandom, RadialScore, RadialScoreInput, TWO_PI},
 };
 
-/// `0x100412C`, the angle and radius equality tolerance.
+/// Tolerance for comparing angles and radii.
 const ANGLE_EPSILON: f32 = 1.525_878_9e-5;
-/// `0x1010960`, the range tolerance of the zero-length candidate.
+/// Range tolerance for accepting the start itself.
 const RANGE_EPSILON: f32 = 0.001;
-/// `0x10F5B10`, the weight factor of the zero-length candidate.
+/// Weight multiplier for a zero-length route.
 const DEGENERATE_WEIGHT: f32 = 100.0;
-/// `0xFC13C0`, `1 / 2π`.
+/// Convert radians to turns with `1 / 2π`.
 const INVERSE_TWO_PI: f32 = 0.159_154_94;
-/// `0x1004134`.
+/// Half a turn in radians.
 const PI: f32 = std::f32::consts::PI;
 
 /// A radial range destination as the native object holds it (`+0x2C..+0x70`).
@@ -61,14 +58,14 @@ pub(crate) struct RadialDestination {
     pub(crate) spacing: f32,
 }
 
-/// Lot-local level probe of one ring point (`0xADD7A0`, `0xB015B0`, `0xB01060`).
+/// Lot-local level and tile tests for a ring point.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LotProbe {
-    /// The level `0xADD7A0` derives for the point.
+    /// Nearest level that passes the floor test.
     pub(crate) level: i32,
-    /// `0xB015B0`: the point's tile lies on the lot grid within its levels.
+    /// Whether the nearest tile has a basement sector on the lot grid.
     pub(crate) on_grid: bool,
-    /// `0xB01060(.., 1)`: the tile one level up exists.
+    /// Whether the pool test with flag 1 finds a pool at the point.
     pub(crate) level_above: bool,
     /// The lot's `+0x408 == 1 && +0x40C == 0x50` kind.
     pub(crate) special_kind: bool,
@@ -76,28 +73,27 @@ pub(crate) struct LotProbe {
 
 /// World queries the radial generator makes.
 pub(crate) trait RadialWorld {
-    /// `0x935770(0x11E9158)`, `0x958EE0`: rotation quaternion (`x, y, z, w`)
-    /// and position of an object, `None` without the transform component.
+    /// Object rotation quaternion `(x, y, z, w)` and position, or `None`
+    /// without a transform component.
     fn object_transform(&self, object: u64) -> Option<([f32; 4], [f32; 4])>;
-    /// `0x939560`: whether the object exists.
+    /// Whether the object exists.
     fn object_exists(&self, object: u64) -> bool;
-    /// `0x74BF10`: level of an existing object.
+    /// Level of an existing object.
     fn object_level(&self, object: u64) -> i32;
-    /// `0x74BE50`: level of a world point.
+    /// Level at a world position.
     fn point_level(&self, position: [f32; 4]) -> i32;
-    /// `0xC68990`: the lot whose grid contains the point, as an opaque key.
+    /// Opaque key of the lot whose grid contains the point.
     fn lot_at(&self, x: f32, z: f32) -> Option<u64>;
     /// Level probe of a point on a lot.
     fn lot_probe(&self, lot: u64, position: [f32; 4]) -> LotProbe;
-    /// `0x829470`: routing surface height; zero without a routing host.
+    /// Routing surface height, or zero without a routing host.
     fn routing_height(&self, x: f32, z: f32, level: i32, flag_a: bool, flag_b: bool) -> f32;
-    /// `0xC61670`: the world water height, `-100` without water.
+    /// World water height, or `-100` without water.
     fn water_height(&self) -> f32;
 }
 
-/// The candidate test `0x759B20` as the generator calls it: the reference
-/// point (the destination center with the destination level and weight
-/// one) and the candidate.
+/// Test the candidate against a reference point at the destination center with
+/// the destination level and unit weight.
 pub(crate) type CandidateTest<'a> =
     dyn FnMut(&RoutePoint, &RoutePoint) -> Result<CandidateCheck, Unsupported> + 'a;
 
@@ -108,8 +104,8 @@ pub(crate) struct Candidates {
     pub(crate) rejected: Vec<RoutePoint>,
 }
 
-/// Rotation of `vector` by the unit quaternion `q` in the lane order of
-/// `0x75BE60`: `v + 2 q×(q×v + w v)`.
+/// Rotate `v` by the unit quaternion `q` in the generator's lane order, using
+/// `v + 2 q×(q×v + w v)`.
 fn rotate(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
     let cross = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] {
         // `a.zxyx * b.yzxx - a.yzxx * b.zxyx`, as the shuffles 0x12 and 9 pair them.
@@ -125,15 +121,39 @@ fn rotate(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|lane| second[lane] * 2.0 + v[lane])
 }
 
-/// Horizontal vector normalized the way the generator does it: two Newton
-/// steps from the reciprocal square root estimate.
-///
-/// APPROXIMATE: `rsqrtps` is a hardware estimate whose low bits differ
-/// between CPUs, so TS3W itself is CPU-dependent in the last bit here.
-/// OpenHood starts from the correctly rounded reciprocal square root.
-fn normalize(vector: [f32; 4]) -> [f32; 4] {
+/// Isolate the processor-dependent seed used by both the radial generator
+/// and the slot visibility ray. The low bit can survive both refinements.
+#[allow(unsafe_code)]
+mod rsqrt {
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse"
+    ))]
+    pub(super) fn estimate(value: f32) -> f32 {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::{_mm_cvtss_f32, _mm_rsqrt_ps, _mm_set1_ps};
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ps, _mm_set1_ps};
+
+        // SAFETY: This function is built only for targets with SSE enabled.
+        // All three intrinsics operate on values and access no raw memory.
+        unsafe { _mm_cvtss_f32(_mm_rsqrt_ps(_mm_set1_ps(value))) }
+    }
+
+    // APPROXIMATE: no SSE estimate is available on this target.
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse"
+    )))]
+    pub(super) fn estimate(value: f32) -> f32 {
+        1.0 / value.sqrt()
+    }
+}
+
+/// Normalize XYZ with two Newton steps and scale the fourth lane identically.
+pub(super) fn normalize(vector: [f32; 4]) -> [f32; 4] {
     let length_squared = vector[2] * vector[2] + vector[1] * vector[1] + vector[0] * vector[0];
-    let mut estimate = 1.0 / length_squared.sqrt();
+    let mut estimate = rsqrt::estimate(length_squared);
     for _ in 0..2 {
         estimate = (1.0 - estimate * estimate * length_squared) * (estimate * 0.5) + estimate;
     }
@@ -173,7 +193,7 @@ struct Generator<'a, 'b, W: RadialWorld> {
     out: Candidates,
 }
 
-/// `0x75BE60`: candidates of a radial range destination for `start`.
+/// Generate radial candidates relative to `start`.
 pub(crate) fn generate<W: RadialWorld>(
     destination: &RadialDestination,
     options: RouteOptions,
@@ -252,7 +272,7 @@ pub(crate) fn generate<W: RadialWorld>(
 }
 
 impl<W: RadialWorld> Generator<'_, '_, W> {
-    /// `0x75B610`: the points of one ring arc.
+    /// Sample one arc of a ring.
     fn ring(
         &mut self,
         center: [f32; 4],
@@ -295,7 +315,7 @@ impl<W: RadialWorld> Generator<'_, '_, W> {
         Ok(())
     }
 
-    /// Height and level of a ring point (`0x75B8A4`..`0x75BBC6`).
+    /// Determine a ring point's height and level.
     fn resolve_height(&self, position: [f32; 4], center: [f32; 4], level: i32) -> (f32, i32) {
         let world = self.world;
         let [x, _, z, _] = position;
@@ -326,7 +346,7 @@ impl<W: RadialWorld> Generator<'_, '_, W> {
         (height, 0)
     }
 
-    /// Facing preference of a candidate (`0x75BBCB`).
+    /// Choose the candidate's facing direction.
     fn facing(&self, position: [f32; 4], center: [f32; 4]) -> [f32; 4] {
         let direction = match self.destination.facing {
             1 => horizontal(sub(center, position)),
@@ -340,7 +360,8 @@ impl<W: RadialWorld> Generator<'_, '_, W> {
         }
     }
 
-    /// The shared tail: candidate test, weight and list (`0x75BD53`).
+    /// Test the candidate, apply its weight and append it to the appropriate
+    /// list.
     fn finish(
         &mut self,
         mut candidate: RoutePoint,
@@ -372,7 +393,8 @@ impl<W: RadialWorld> Generator<'_, '_, W> {
         Ok(())
     }
 
-    /// `0x75AFA0`: the start itself when it already satisfies the range and cone.
+    /// Consider the start itself when it satisfies the range and cone
+    /// conditions.
     fn degenerate(
         &mut self,
         start: &RoutePoint,
@@ -435,7 +457,7 @@ impl<W: RadialWorld> Generator<'_, '_, W> {
     }
 }
 
-/// The cone test of `0x75B222`..`0x75B485`.
+/// Test whether the direction from the center falls inside the cone.
 fn within_cone(axis: [f32; 4], side: [f32; 4], cone_angle: f32) -> bool {
     let dot = axis[2] * side[2] + axis[1] * side[1] + axis[0] * side[0];
     // `maxps`/`minps`: a NaN product becomes -1, which `clamp` would not do.
@@ -468,6 +490,22 @@ fn within_cone(axis: [f32; 4], side: [f32; 4], cone_angle: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_ray_uses_the_processor_estimate_even_after_two_refinements() {
+        // For this vector the coarse SSE seeds all converge to the same
+        // float, one ULP above the result starting from 1 / sqrt.
+        let unit = normalize([0.0625, 0.0, 15.3125, 0.0]);
+        let expected = if cfg!(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse"
+        )) {
+            [0x3b85_beef, 0, 0x3f7f_ff75, 0]
+        } else {
+            [0x3b85_beee, 0, 0x3f7f_ff74, 0]
+        };
+        assert_eq!(unit.map(f32::to_bits), expected);
+    }
 
     /// A flat world without lots: height 5, no objects.
     struct Flat {

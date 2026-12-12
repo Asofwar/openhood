@@ -183,18 +183,30 @@ const MAX_PASSES: usize = 4096;
 /// a door or a window, restarts it just beyond.
 pub(super) fn can_see(
     world: &mut impl SightWorld,
-    mut eye: [f32; 3],
+    eye: [f32; 3],
     target: u64,
     target_center: [f32; 3],
     ignored: &[u64],
     pass_through: bool,
 ) -> Result<bool, Unsupported> {
+    cast_to_object(world, eye, target, target_center, ignored, pass_through).map(|(seen, _)| seen)
+}
+
+/// Route goals also report the record that prevented reaching the target.
+pub(super) fn cast_to_object(
+    world: &mut impl SightWorld,
+    mut eye: [f32; 3],
+    target: u64,
+    target_center: [f32; 3],
+    ignored: &[u64],
+    pass_through: bool,
+) -> Result<(bool, u64), Unsupported> {
     for _ in 0..MAX_PASSES {
         let Some(hit) = world.cast(eye, target_center)? else {
-            return Ok(false);
+            return Ok((false, 0));
         };
         if hit.guid == target {
-            return Ok(true);
+            return Ok((true, 0));
         }
         let step_from_hit = |eye: &mut [f32; 3]| {
             let rest: [f32; 3] = std::array::from_fn(|axis| target_center[axis] - hit.point[axis]);
@@ -208,7 +220,7 @@ pub(super) fn can_see(
         };
         if ignored.contains(&hit.guid) {
             if step_from_hit(&mut eye) {
-                return Ok(true);
+                return Ok((true, 0));
             }
             continue;
         }
@@ -221,13 +233,13 @@ pub(super) fn can_see(
         };
         match passage {
             Some(Some(next)) => eye = next,
-            Some(None) => return Ok(false),
+            Some(None) => return Ok((false, hit.guid)),
             None => {
                 if hit.flags & 0x2 == 0 || !hit.floor_shape || !world.open_floor(hit.point)? {
-                    return Ok(false);
+                    return Ok((false, hit.guid));
                 }
                 if step_from_hit(&mut eye) {
-                    return Ok(true);
+                    return Ok((true, 0));
                 }
             }
         }
@@ -561,6 +573,25 @@ mod tests {
             floor: false,
             eyes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_route_records_only_an_obstacle_that_stops_the_ray() {
+        let mut scene = scripted(vec![hit(7, [0.0, 0.0, 1.0], 0), hit(8, [0.0, 0.0, 1.5], 0)]);
+        let target = [0., 0., 2.];
+        assert_eq!(
+            cast_to_object(&mut scene, [0.; 3], 9, target, &[7], false),
+            Ok((false, 8))
+        );
+        assert_eq!(
+            cast_to_object(&mut scripted(vec![None]), [0.; 3], 9, target, &[], false),
+            Ok((false, 0))
+        );
+        let mut seen = scripted(vec![hit(9, [0.0, 0.0, 1.0], 0)]);
+        assert_eq!(
+            cast_to_object(&mut seen, [0.; 3], 9, target, &[], false),
+            Ok((true, 0))
+        );
     }
 
     #[test]

@@ -1,56 +1,50 @@
-//! TS3W 1.67.2 route search behind the replan frame of `route_plan`.
+//! Route search for the replan frame in `route_plan`.
 //!
-//! `route_plan` ports the replan core `0x7606E0` and asks [`RouteSearch`]
-//! for three things: the start level (`0x74BE50`), the goal candidates
-//! (`0x751FF0` -> `0x74FCC0` -> `0x75C2D0`) and the path (`0x82C6E0`, failure
-//! details `0x752620`). [`TsRouteSearch`] answers them as TS3W does for the
-//! parts that are ported and returns [`Unsupported`] for every part that is
-//! not, so a caller never sees an approximated answer:
+//! [`TsRouteSearch`] obtains the start level, generates and filters goal
+//! candidates, then asks [`SearchWorld`] to plan the route. A mounted
+//! [`world::SavedSearchWorld`] supplies native objects, terrain, portal and
+//! street data. A missing service propagates [`Unsupported`] to the caller.
 //!
-//! * ported: radial range destinations (`0x75BE60`, `0x75B610`, `0x75AFA0`),
-//!   their score functions and random source (`0x74F760`, `0x74F8E0`,
-//!   `0x4FAA70`), point, lot and slot array destinations (`0x759560`,
-//!   `0x74FB00`, `0x7596E0`), the candidate test `0x759B20` with the goal
-//!   lot restriction (`0x74CA60`, `0x74CB80`), the collection and fallback
-//!   of `0x751FF0`, the goal flags `0x74FCC0`, the goal filter `0x75C2D0`
-//!   with the room connectivity test `0x63F490`, the option tests
-//!   (`0x81C880`) and the failure mapping of `0x752620`;
-//! * behind [`SearchWorld`] and its supertraits: the planner `0x82C6E0`,
-//!   the portal search `0x63EC40`, the level of a follower (`0x74BFB0`) and
-//!   the world queries, answered over the saved world by
-//!   [`world::SavedSearchWorld`] where OpenHood has the data;
-//! * unsupported outright: the dynamic object adjustments of `0x7606E0`
-//!   (`MakeDynamicObjectAdjustments` with a destination target) and the
-//!   blocker answer of `0x751FF0` when no candidate is accepted and a
-//!   destination recorded an object with a transform.
-//!
-//! The Russian specification is `docs/scriptcore/RouteSearch.md`.
+//! See `docs/scriptcore/RouteSearch.md` for the search algorithms and
+//! `docs/scriptcore/SavedRoutePlanner.md` for the saved-world adapters.
 
-// Nothing outside the tests drives the search until a world view exists.
+// Some planner queries are only used by specific world adapters.
 #![allow(dead_code)]
 
 pub(crate) mod candidate;
 pub(crate) mod filter;
+pub(crate) mod geometry;
+pub(crate) mod goal_adjustment;
 pub(crate) mod goal_lot;
 pub(crate) mod goal_point;
 pub(crate) mod goal_slot;
+pub(crate) mod height;
 pub(crate) mod options;
 pub(crate) mod planner;
 pub(crate) mod point;
+pub(crate) mod portal_edits;
 pub(crate) mod radial;
 pub(crate) mod scoring;
 pub(crate) mod world;
+pub(crate) mod world_callbacks;
 pub(crate) mod world_candidate;
 pub(crate) mod world_filter;
+#[cfg(native_stubs)]
+mod world_job;
 pub(crate) mod world_lot;
 pub(crate) mod world_lot_goals;
+#[cfg(native_stubs)]
+mod world_path;
+mod world_portal_area;
+mod world_portal_sync;
 pub(crate) mod world_portals;
+pub(crate) mod world_slots;
 pub(crate) mod world_space;
 
 #[cfg(test)]
 mod mock;
 
-use oh_formats::save_native::route::DestinationShape;
+use oh_formats::save_native::route::{DestinationShape, RouteGoal};
 
 use crate::route_plan::{
     GoalCandidate, GoalSearch, PathPlan, PlanFailure, RejectedCandidate, RouteSearch,
@@ -58,6 +52,7 @@ use crate::route_plan::{
 };
 use candidate::{CandidateContext, LotRestriction};
 use filter::FilterWorld;
+use goal_adjustment::GoalLocation;
 use goal_lot::LotGoalPoints;
 use goal_slot::{SlotGoalCheck, SlotGoalVerdict};
 use options::{primary, RouteOptions};
@@ -65,7 +60,7 @@ use point::RoutePoint;
 use radial::{Candidates, RadialDestination};
 use scoring::NativeRandom;
 
-/// Goal candidates after the filter `0x75C2D0`.
+/// Goal candidates after filtering.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct FilteredGoals {
     pub(crate) accepted: Vec<RoutePoint>,
@@ -77,20 +72,35 @@ pub(crate) struct FilteredGoals {
 /// The generator queries [`radial::RadialWorld`], the candidate test
 /// [`candidate::CandidateWorld`], the goal filter [`FilterWorld`].
 pub(crate) trait SearchWorld: FilterWorld {
-    /// `0x74BFB0`: level of the follower object.
+    /// Last search operation reached, for the saved-route trace.
+    fn stage(&self, _name: &'static str) {}
+    /// Candidate generation sees the existing goal. The final filter can
+    /// follow the first destination target to its current lot and room.
+    fn goal_location(
+        &self,
+        goal: &RouteGoal,
+        target: Option<u64>,
+    ) -> Result<GoalLocation, Unsupported> {
+        if target.is_some() {
+            return Err(Unsupported);
+        }
+        Ok(GoalLocation::from_goal(goal))
+    }
+    /// Level of the follower object.
     fn follower_level(&self, follower: u64) -> Result<i32, Unsupported>;
-    /// `0x82C6E0` with the failure details of `0x752620`.
+    /// Plan the path and include failure details from the resulting subpaths.
     fn plan(
         &self,
         request: &SearchRequest<'_>,
         accepted: &[GoalCandidate],
     ) -> Result<PathPlan, Unsupported>;
-    /// Reports, once, that an infallible [`RadialWorld`] query could not
+    /// Reports, once, that an infallible [`radial::RadialWorld`] query could not
     /// answer as TS3W does since the last call.
     fn world_failure(&self) -> Result<(), Unsupported> {
         Ok(())
     }
-    /// `0xB01390(lot, position, null, 1)`: the point lies in a pool of the lot.
+    /// Check for a pool under the point on this lot with no output tile and
+    /// flag 1.
     fn lot_point_in_pool(&self, _lot: u64, _position: [f32; 4]) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
@@ -98,8 +108,9 @@ pub(crate) trait SearchWorld: FilterWorld {
     fn lot_is_special(&self, _lot: u64) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xC62D40`, `0x8292D0`, `0x829C00` and `0x63D880(lot, .., on_land)`:
-    /// the goal points of a lot, `None` without the lot or its graph.
+    /// Query the lot graph for goals with the `on_land` restriction. A known
+    /// absence of the lot or graph gives `None`. If the graph cannot be read
+    /// from a save, report `Unsupported`.
     fn lot_goal_points(
         &self,
         _lot: u64,
@@ -107,16 +118,16 @@ pub(crate) trait SearchWorld: FilterWorld {
     ) -> Result<Option<LotGoalPoints>, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x935770(0x11E9114)`: the object has the slot component.
+    /// Whether the target object has a slot component.
     fn has_slots(&self, _object: u64) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x951420` and slot vslot `0x14`: the object-space matrix of a slot,
-    /// `None` without the slot or with its flag bit 0.
+    /// Read a slot's object-space matrix via vslot `0x14`. Missing slots and
+    /// those with flag bit 0 set give `None`.
     fn slot_matrix(&self, _object: u64, _slot: u32) -> Result<Option<[[f32; 4]; 4]>, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x76F0A0(point, object, slot_type, 0)`.
+    /// Snap the point to the object's portal for `slot_type` with flag 0.
     fn snap_slot_point(
         &self,
         _point: [f32; 4],
@@ -125,7 +136,7 @@ pub(crate) trait SearchWorld: FilterWorld {
     ) -> Result<[f32; 4], Unsupported> {
         Err(Unsupported)
     }
-    /// `0x831530`: the slot test.
+    /// Check whether the slot goal is obstructed.
     fn check_slot_goal(&self, _check: &SlotGoalCheck) -> Result<SlotGoalVerdict, Unsupported> {
         Err(Unsupported)
     }
@@ -134,8 +145,8 @@ pub(crate) trait SearchWorld: FilterWorld {
 /// The TS3W search over a world view.
 pub(crate) struct TsRouteSearch<'a, W: SearchWorld> {
     pub(crate) world: &'a W,
-    /// The generator at `0x11D41B8`; TS3W seeds it from `rdtsc`.
-    pub(crate) random: NativeRandom,
+    /// Shared generator seeded from `rdtsc` in TS3W.
+    pub(crate) random: &'a mut NativeRandom,
 }
 
 /// The first start as a route point.
@@ -157,13 +168,10 @@ fn first_start(request: &SearchRequest<'_>) -> Result<RoutePoint, Unsupported> {
 }
 
 impl<W: SearchWorld> TsRouteSearch<'_, W> {
-    /// `0x751FF0`: candidates of every destination, in goal order, and the
-    /// object the candidate test recorded in the result (`+0x20`).
-    ///
-    /// The destination vslot `+0x10` appends to the shared accepted and
-    /// rejected lists and answers whether its accepted list is non-empty.
-    /// With no accepted candidate and no object recorded in the result the
-    /// answer is status 2.
+    /// Generate candidates in destination order and return the recorded blocker
+    /// (`+0x20`). Each destination (vslot `+0x10`) appends to the accepted and
+    /// rejected lists and reports whether it has accepted points. No accepted
+    /// point and no blocker gives status 2.
     fn generate(&mut self, request: &SearchRequest<'_>) -> Result<(Candidates, u64), Unsupported> {
         let start = first_start(request)?;
         let options = RouteOptions {
@@ -171,27 +179,20 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
             secondary: request.options[1],
         };
         let goal = request.goal;
-        let rooms = goal
-            .trailing_values
-            .iter()
-            .map(|value| value.to_bits() as i32)
-            .collect();
-        let restriction = LotRestriction::new(
-            self.world,
-            goal.trailing_objects[0],
-            rooms,
-            goal.trailing_word,
-        )?;
+        self.world.stage("goal.restriction");
+        let restriction = self
+            .world
+            .goal_location(goal, None)?
+            .restriction(self.world, goal.trailing_word)?;
         let mut recorded = 0;
         let mut out = Candidates::default();
-        // The last blocker a slot array destination recorded (`+0x20`).
-        let mut blocker = None;
         for destination in &request.goal.destinations {
             match &destination.shape {
                 DestinationShape::Point {
                     position,
                     direction,
                 } => {
+                    self.world.stage("goal.point");
                     let point = goal_point::PointDestination {
                         tag: destination.tag,
                         weight: destination.weight,
@@ -202,6 +203,7 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
                         .push(goal_point::generate(&point, options, self.world)?);
                 }
                 DestinationShape::Lot { lot_id } => {
+                    self.world.stage("goal.lot");
                     out.accepted
                         .extend(goal_lot::generate(*lot_id, options, self.world)?);
                 }
@@ -211,6 +213,7 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
                     flag,
                     slots,
                 } => {
+                    self.world.stage("goal.slots");
                     let slots = goal_slot::SlotDestination {
                         tag: destination.tag,
                         weight: destination.weight,
@@ -224,7 +227,9 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
                         goal_slot::generate(&slots, request.path_type, options, self.world)?;
                     out.accepted.extend(candidates.accepted);
                     out.rejected.extend(candidates.rejected);
-                    blocker = candidates.blocker.or(blocker);
+                    if out.accepted.is_empty() {
+                        recorded = candidates.blocker.unwrap_or(recorded);
+                    }
                 }
                 DestinationShape::Radial { .. } => {
                     let context = Radial {
@@ -239,16 +244,13 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
             }
             self.world.world_failure()?;
         }
-        // With no accepted candidate a recorded blocker becomes status 0x10
-        // with blocker type 3 at its position, which the frame cannot carry.
-        if out.accepted.is_empty() && blocker.is_some() {
-            return Err(Unsupported);
+        if !out.accepted.is_empty() {
+            recorded = 0;
         }
         Ok((out, recorded))
     }
 
-    /// `0x75BE60` for one radial range destination, every candidate through
-    /// the candidate test `0x759B20`.
+    /// Generate one radial range and check every point against its reference.
     fn radial(
         &mut self,
         request: &SearchRequest<'_>,
@@ -271,11 +273,13 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
         else {
             return Err(Unsupported);
         };
+        self.world.stage("goal.radial.weights");
         let score_weights: [f32; 7] = destination
             .score_function_weights
             .as_slice()
             .try_into()
             .map_err(|_| Unsupported)?;
+        self.world.stage("goal.radial");
         let radial = RadialDestination {
             weight: destination.weight,
             score_weights,
@@ -300,6 +304,7 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
         };
         let world = self.world;
         let mut check = |reference: &RoutePoint, point: &RoutePoint| {
+            world.stage("goal.candidate");
             candidate::check(world, &candidate_context, reference, point, recorded)
         };
         radial::generate(
@@ -307,7 +312,7 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
             context.options,
             context.start,
             world,
-            &mut self.random,
+            self.random,
             &mut check,
         )
     }
@@ -326,6 +331,7 @@ impl<W: SearchWorld> RouteSearch for TsRouteSearch<'_, W> {
         follower: Option<u64>,
         position: [f32; 3],
     ) -> Result<i32, Unsupported> {
+        self.world.stage("start.level");
         match follower {
             Some(follower) => self.world.follower_level(follower),
             None => {
@@ -340,24 +346,18 @@ impl<W: SearchWorld> RouteSearch for TsRouteSearch<'_, W> {
 
     fn find_goals(&mut self, request: &SearchRequest<'_>) -> Result<GoalSearch, Unsupported> {
         let (generated, recorded) = self.generate(request)?;
-        // `0x751FF0` answers status 0x10 with the recorded object as the
-        // blocker, which `GoalSearch` cannot carry.
-        if generated.accepted.is_empty()
-            && recorded != 0
-            && self.world.object_transform(recorded).is_some()
-        {
-            return Err(Unsupported);
+        if recorded != 0 {
+            self.world.stage("goal.blocker");
+            let pose = self.world.object_transform(recorded);
+            self.world.world_failure()?;
+            if let Some((_, [x, y, z, _])) = pose {
+                return Ok(GoalSearch::Blocked {
+                    object: recorded,
+                    position: [x, y, z],
+                });
+            }
         }
-        // `0x7606E0` adjusts the goal lot and rooms to the targets of the
-        // destinations (`0x74FDB0`); not ported.
-        if request.options[0] & primary::MAKE_DYNAMIC_OBJECT_ADJUSTMENTS != 0
-            && request.goal.destinations.iter().any(|destination| {
-                matches!(destination.shape, DestinationShape::Radial { target_id, .. } if target_id != 0)
-            })
-        {
-            return Err(Unsupported);
-        }
-        // `0x7606E0` swaps in the rejected list when nothing was accepted.
+        // Use rejected points as fallback candidates if none were accepted.
         let (candidates, alternate_start) = if !generated.accepted.is_empty() {
             (generated.accepted, false)
         } else if !generated.rejected.is_empty() {
@@ -365,9 +365,21 @@ impl<W: SearchWorld> RouteSearch for TsRouteSearch<'_, W> {
         } else {
             return Ok(GoalSearch::Rejected { status: 10 });
         };
+        let target = if request.options[0] & primary::MAKE_DYNAMIC_OBJECT_ADJUSTMENTS != 0 {
+            goal_adjustment::target(request.goal)
+        } else {
+            None
+        };
+        if target.is_some() {
+            self.world.stage("goal.dynamic");
+        }
+        let location = self.world.goal_location(request.goal, target)?;
         let start = first_start(request)?;
         let flags = filter::goal_flags(request.goal, &start);
-        let filtered = filter::filter_goals(self.world, request, flags, &start, &candidates)?;
+        self.world.stage("goal.filter");
+        let filtered =
+            filter::filter_goals(self.world, request, flags, &start, &candidates, location)?;
+        self.world.world_failure()?;
         Ok(GoalSearch::Found {
             generated: u32::try_from(candidates.len()).unwrap_or(u32::MAX),
             accepted: filtered
@@ -398,7 +410,10 @@ impl<W: SearchWorld> RouteSearch for TsRouteSearch<'_, W> {
         request: &SearchRequest<'_>,
         accepted: &[GoalCandidate],
     ) -> Result<PathPlan, Unsupported> {
-        self.world.plan(request, accepted)
+        self.world.stage("plan");
+        let plan = self.world.plan(request, accepted)?;
+        self.world.world_failure()?;
+        Ok(plan)
     }
 }
 
@@ -414,11 +429,10 @@ pub(crate) struct PathBlocker {
     pub(crate) level: i32,
 }
 
-/// `0x752620`: result status and blocker of a failed plan from the status of
-/// the representative subpath (vslot `0x20`) and its blocking records.
-///
-/// `height` is `0x74A8F0(x, z, level, 1, level >= 0)`; the first record whose
-/// kind is known decides the blocker, records of the follower are skipped.
+/// Derive failure status and blocker from the representative subpath's status
+/// (vslot `0x20`) and blocking records. Skip the follower's records and take
+/// the first recognized kind. Query `height` with
+/// `(x, z, level, 1, level >= 0)`.
 pub(crate) fn plan_failure(
     path_status: u32,
     follower: u64,
