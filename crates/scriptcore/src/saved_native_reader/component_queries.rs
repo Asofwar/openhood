@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use oh_dbpf::Tgi;
+use oh_world::native_objects::NativeGroupFrame;
 
 use super::{record_unimplemented, saved_point_lot, READERS};
 use crate::saved_world_objects::SavedWorldObject;
@@ -401,6 +402,144 @@ pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<String> {
     })
 }
 
+/// Which descriptor value a lot query returns.
+#[derive(Clone, Copy)]
+pub(crate) enum LotKindQuery {
+    ResidentialSubtype,
+    CommercialSubtype,
+    BuildBuyEnabled,
+    Houseboat,
+}
+
+/// Answers the lot class queries as TS3W does (`0x785500`, `0x785580`,
+/// `0x7880E0`, `0x788880`): a subtype only for a lot of that class (0
+/// residential, 1 commercial), and for an unknown lot 0, except that build and
+/// buy count as enabled there.
+pub(crate) fn lot_kind(lot: u64, query: LotKindQuery) -> u32 {
+    let entry = match query {
+        LotKindQuery::ResidentialSubtype => "World_GetResidentialLotSubType",
+        LotKindQuery::CommercialSubtype => "World_GetCommercialLotSubType",
+        LotKindQuery::BuildBuyEnabled => "World_GetLotBuildBuyEnabledFlag",
+        LotKindQuery::Houseboat => "World_IsHouseboatLotImpl",
+    };
+    let known = READERS
+        .lock()
+        .ok()
+        .and_then(|readers| {
+            readers
+                .active
+                .as_ref()
+                .map(|reader| reader.lot_ids.contains(&lot))
+        })
+        .unwrap_or(false);
+    if !known {
+        return u32::from(matches!(query, LotKindQuery::BuildBuyEnabled));
+    }
+    let kind = crate::save_resource_scope::active_package()
+        .ok()
+        .flatten()
+        .and_then(|package| crate::save_handles::lot_kind(&package, lot).ok());
+    let Some(kind) = kind else {
+        record_unimplemented(entry);
+        return 0;
+    };
+    match query {
+        LotKindQuery::ResidentialSubtype if kind.class == 0 => kind.subtype,
+        LotKindQuery::CommercialSubtype if kind.class == 1 => kind.subtype,
+        LotKindQuery::ResidentialSubtype | LotKindQuery::CommercialSubtype => 0,
+        LotKindQuery::BuildBuyEnabled => u32::from(kind.build_buy_enabled),
+        LotKindQuery::Houseboat => u32::from(kind.houseboat),
+    }
+}
+
+/// The frame of a known lot; `None` for an unknown lot, `Some(None)` when its
+/// descriptor cannot be read.
+fn known_lot_frame(lot: u64) -> Option<Option<(NativeGroupFrame, [u32; 2])>> {
+    let known = READERS
+        .lock()
+        .ok()?
+        .active
+        .as_ref()
+        .is_some_and(|reader| reader.lot_ids.contains(&lot));
+    known.then(|| {
+        crate::save_resource_scope::active_package()
+            .ok()
+            .flatten()
+            .and_then(|package| crate::save_handles::lot_frame(&package, lot).ok())
+    })
+}
+
+/// Lot-local X/Z to world X/Z as `0xAB2FD0` turns them: sine and cosine of
+/// the heading rounded to `f32`, then `origin + (c·x + s·z, c·z − s·x)`.
+#[cfg(native_stubs)]
+fn lot_to_world(frame: NativeGroupFrame, [x, z]: [f32; 2]) -> [f32; 2] {
+    let heading = f64::from(frame.heading);
+    let (s, c) = (heading.sin() as f32, heading.cos() as f32);
+    [
+        frame.origin[0] + (s * z + c * x),
+        frame.origin[2] + (-s * x + c * z),
+    ]
+}
+
+/// `World_LotGetCornersImpl` (`0x78A7A0`): the lot's four world corners in the
+/// order its local points (0, 0), (0, depth), (width, depth), (width, 0) give
+/// them (`0xAB4680`), each at the terrain height there (`0xC6A250` with lots,
+/// without objects). An unknown lot gives zeros. Returned as `LotCorners`,
+/// four `Vector3`.
+#[cfg(native_stubs)]
+pub(crate) fn lot_corners(lot: u64) -> [u8; 48] {
+    let mut bytes = [0; 48];
+    let Some(frame) = known_lot_frame(lot) else {
+        return bytes;
+    };
+    let Some((frame, [width, depth])) = frame else {
+        record_unimplemented("World_LotGetCornersImpl");
+        return bytes;
+    };
+    let (width, depth) = (width as f32, depth as f32);
+    let local = [[0.0, 0.0], [0.0, depth], [width, depth], [width, 0.0]];
+    for (corner, out) in local.into_iter().zip(bytes.chunks_exact_mut(12)) {
+        let [x, z] = lot_to_world(frame, corner);
+        let y = super::terrain_height(x, z, false);
+        for (value, out) in [x, y, z].into_iter().zip(out.chunks_exact_mut(4)) {
+            out.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// `World_LotGetWorldToLotTransformImpl` (`0x786A90`): the inverse of the
+/// lot's rotation about Y by its heading and translation to its origin, as a
+/// row-vector `Matrix44`; an unknown lot gives the identity.
+pub(crate) fn world_to_lot_transform(lot: u64) -> [u8; 64] {
+    let mut rows = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    match known_lot_frame(lot) {
+        None => {}
+        Some(None) => record_unimplemented("World_LotGetWorldToLotTransformImpl"),
+        Some(Some((frame, _))) => {
+            let heading = f64::from(frame.heading);
+            let (s, c) = (heading.sin() as f32, heading.cos() as f32);
+            let [x, y, z] = frame.origin;
+            rows = [
+                [c, 0.0, s, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-s, 0.0, c, 0.0],
+                [-(c * x - s * z), -y, -(s * x + c * z), 1.0],
+            ];
+        }
+    }
+    let mut bytes = [0; 64];
+    for (value, out) in rows.into_iter().flatten().zip(bytes.chunks_exact_mut(4)) {
+        out.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
 /// Looks a key up in the game's locale; `None` when the tables cannot be loaded.
 fn localized(key: u64) -> Option<Option<String>> {
     static STRINGS: OnceLock<Option<oh_assets::catalog::Localization>> = OnceLock::new();
@@ -428,6 +567,18 @@ pub(crate) fn lot_text_string(lot: u64, text: LotText) -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn lot_points_turn_by_the_heading_about_the_origin() {
+        let frame = |heading| NativeGroupFrame {
+            origin: [10.0, 2.0, -15.0],
+            heading,
+        };
+        assert_eq!(lot_to_world(frame(0.0), [1.0, 2.0]), [11.0, -13.0]);
+        let [x, z] = lot_to_world(frame(std::f32::consts::FRAC_PI_2), [1.0, 2.0]);
+        assert!((x - 12.0).abs() < 1e-5 && (z + 16.0).abs() < 1e-5);
+    }
 
     #[test]
     fn only_the_roof_flag_puts_an_object_on_a_roof() {

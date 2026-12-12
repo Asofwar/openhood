@@ -761,6 +761,56 @@ pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 
     Ok(floor + desc.origin[1])
 }
 
+/// Terrain height of a world point on an ordinary saved lot, as `0xC6A250`
+/// measures it there: the level-0 floor (`0xAB8EE0`), lifted by `0.1875` at a
+/// fountain (`0xB06A10`). `None` when a room near the point is not the lot
+/// exterior, since room types are not modelled.
+pub(super) fn lot_terrain_height(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    [x, z]: [f32; 2],
+) -> Result<Option<f32>> {
+    use lot::rooms;
+
+    let height = lot_ground(package, lot_id, [x, z])?;
+    let ldes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let desc = lot::parse_description(&ldes)?;
+    let footprint = SavedLotFootprint {
+        frame: NativeGroupFrame {
+            origin: desc.origin,
+            heading: desc.heading,
+        },
+        dimensions: desc.dimensions,
+        level_range: desc.level_range,
+    };
+    let local = footprint.local_position([x, 0., z]);
+    let room_bytes = read_lot_resource(package, rooms::resource_key(lot_id))?;
+    let room_grid = rooms::parse(&room_bytes)?;
+    let layer = u32::try_from(-desc.level_range[0])?;
+    let [width, depth] = desc.dimensions;
+    let cell = [
+        (local[0].floor() as i64).clamp(0, i64::from(width) - 1) as i32,
+        (local[1].floor() as i64).clamp(0, i64::from(depth) - 1) as i32,
+    ];
+    let exterior = (-1..=1)
+        .flat_map(|dx| (-1..=1).map(move |dz| [cell[0] + dx, cell[1] + dz]))
+        .all(|cell| {
+            (0..4).all(|sector| {
+                room_grid
+                    .room_in_sector(cell, layer, sector)
+                    .map_or(true, |room| room == 0)
+            })
+        });
+    Ok(exterior.then_some(height))
+}
+
 /// Classifies a point that the routing places on an ordinary saved lot, as
 /// `World_GetTerrainTypeImpl` does (`0x789890`). On level 0 the lot floor
 /// decides first whether the point lies below the sea and the world ponds
@@ -1448,6 +1498,55 @@ pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[
         },
     )?;
     Ok(lot::parse_description(&bytes)?.text_keys)
+}
+
+/// Class, subtype and mode flags of a saved lot, as TS3W loads them from its descriptor.
+pub(super) struct LotKind {
+    pub(super) class: u32,
+    pub(super) subtype: u32,
+    pub(super) build_buy_enabled: bool,
+    pub(super) houseboat: bool,
+}
+
+/// Origin, heading and grid size of a saved lot, from its descriptor.
+pub(super) fn lot_frame(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+) -> Result<(NativeGroupFrame, [u32; 2])> {
+    let bytes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let desc = lot::parse_description(&bytes)?;
+    Ok((
+        NativeGroupFrame {
+            origin: desc.origin,
+            heading: desc.heading,
+        },
+        desc.dimensions,
+    ))
+}
+
+pub(super) fn lot_kind(package: &oh_dbpf::Package, lot_id: u64) -> Result<LotKind> {
+    let bytes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    let desc = lot::parse_description(&bytes)?;
+    Ok(LotKind {
+        class: desc.class,
+        subtype: desc.subtype.unwrap_or(0),
+        build_buy_enabled: desc.build_buy_enabled,
+        houseboat: desc.houseboat,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2363,7 +2462,8 @@ mod tests {
         for _ in 0..3 {
             ldes.extend(0_u32.to_le_bytes());
         }
-        ldes.extend([0; 20]);
+        // Class, subtype, valuation fields and the version 69 lot flags.
+        ldes.extend([0; 35]);
         let grid = |header: &[u32], values: Vec<u8>| {
             let mut bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
             bytes.extend(values);
@@ -2424,6 +2524,15 @@ mod tests {
                 .unwrap();
         }
         oh_dbpf::Package::from_bytes(writer.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn lot_terrain_height_is_the_level_zero_floor_away_from_rooms() {
+        let height =
+            |room| lot_terrain_height(&terrain_lot(-0.5, None, room, 0), 0x77, [1.0, 1.0]).unwrap();
+        assert_eq!(height(0), Some(4.5));
+        // A room near the point may be a fountain, whose type is not modelled.
+        assert_eq!(height(1), None);
     }
 
     #[test]

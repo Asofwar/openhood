@@ -552,6 +552,34 @@ fn native_forwarder(
                 Pointer, &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::AddressKey)",
             ),
+            ("ScriptCore.World", "World_GetTerrainHeightImpl") => (
+                Scalar("f32"), &[Scalar("f32"), Scalar("f32"), Scalar("i8")],
+                "crate::saved_native_reader::terrain_height(_arg0, _arg1, _arg2 != 0)",
+            ),
+            ("ScriptCore.World", "World_LotGetCornersImpl") => (
+                AbiKind::Aggregate(48), &[Scalar("u64")],
+                "NativeAggregate48(crate::saved_native_reader::component_queries::lot_corners(_arg0))",
+            ),
+            ("ScriptCore.World", "World_LotGetWorldToLotTransformImpl") => (
+                AbiKind::Aggregate(64), &[Scalar("u64")],
+                "NativeAggregate64(crate::saved_native_reader::component_queries::world_to_lot_transform(_arg0))",
+            ),
+            ("ScriptCore.World", "World_GetResidentialLotSubType") => (
+                Scalar("u32"), &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::ResidentialSubtype)",
+            ),
+            ("ScriptCore.World", "World_GetCommercialLotSubType") => (
+                Scalar("u32"), &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::CommercialSubtype)",
+            ),
+            ("ScriptCore.World", "World_GetLotBuildBuyEnabledFlag") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::BuildBuyEnabled) != 0)",
+            ),
+            ("ScriptCore.World", "World_IsHouseboatLotImpl") => (
+                Scalar("i8"), &[Scalar("u64")],
+                "i8::from(crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::Houseboat) != 0)",
+            ),
             ("ScriptCore.Slots", "Slots_GetParentIdImpl") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::saved_native_reader::parent_id(_arg0)",
@@ -1807,6 +1835,55 @@ mod tests {
                 "ptr",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "LotText::AddressKey)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_LotGetCornersImpl",
+                "aggregate:48",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "NativeAggregate48(crate::saved_native_reader::component_queries::lot_corners(_arg0))",
+            ),
+            (
+                "ScriptCore.World",
+                "World_LotGetWorldToLotTransformImpl",
+                "aggregate:64",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "world_to_lot_transform(_arg0))",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetTerrainHeightImpl",
+                "f32",
+                json!([{"name": "x", "kind": "f32"}, {"name": "z", "kind": "f32"}, {"name": "objects", "kind": "i8"}]),
+                "terrain_height(_arg0, _arg1, _arg2 != 0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetResidentialLotSubType",
+                "u32",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotKindQuery::ResidentialSubtype)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetCommercialLotSubType",
+                "u32",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotKindQuery::CommercialSubtype)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotBuildBuyEnabledFlag",
+                "i8",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotKindQuery::BuildBuyEnabled) != 0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsHouseboatLotImpl",
+                "i8",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "LotKindQuery::Houseboat) != 0)",
             ),
         ];
         for (class, entry, result, arguments, body) in cases {

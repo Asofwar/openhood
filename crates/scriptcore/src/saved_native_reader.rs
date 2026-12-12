@@ -2095,6 +2095,48 @@ pub(crate) fn terrain_type(x: f32, z: f32, level: i32) -> i32 {
     })
 }
 
+/// `World_GetTerrainHeightImpl` (`0x786200` → `0xC6A250`) for level 0 with
+/// lots: the floor of the lot under the point, else the world heightmap, and
+/// -100 outside the world. The `include_objects` branch (`0xB793F0`) is not
+/// modelled.
+#[cfg(native_stubs)]
+pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
+    let measure = || -> Option<f32> {
+        if include_objects {
+            return None;
+        }
+        let package = crate::save_resource_scope::active_package().ok()?;
+        let readers = READERS.lock().ok()?;
+        let reader = readers.active.as_ref()?;
+        let routing = reader.routing.as_ref()?;
+        let lot = manager_for_position(
+            reader.global_object_group,
+            &reader.lot_ids,
+            Some(routing),
+            0,
+            [x, 0., z],
+        )?;
+        if lot != reader.global_object_group {
+            let height = crate::save_handles::lot_terrain_height(package.as_deref()?, lot, [x, z])
+                .ok()??;
+            // `0xC6A3C5`: a floor at the outside-world height counts as no floor.
+            if (height - OUTSIDE_WORLD_HEIGHT).abs() > 1.0 / 65536.0 {
+                return Some(height);
+            }
+        }
+        Some(
+            routing
+                .heightmap
+                .sample_height(x, z)
+                .unwrap_or(OUTSIDE_WORLD_HEIGHT),
+        )
+    };
+    measure().unwrap_or_else(|| {
+        record_unimplemented("World_GetTerrainHeightImpl");
+        OUTSIDE_WORLD_HEIGHT
+    })
+}
+
 #[cfg(native_stubs)]
 const TERRAIN_WORLD: i32 = 1;
 #[cfg(any(native_stubs, test))]

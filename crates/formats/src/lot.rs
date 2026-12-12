@@ -78,7 +78,12 @@ pub struct Description<'a> {
     /// not clamped to `level_range`.
     pub display_level: i32,
     pub class: u32,
+    /// Residential or commercial subtype, as TS3W keeps it: a lot saved before
+    /// version 62 with a residential subtype above 4 is a houseboat of subtype 0.
     pub subtype: Option<u32>,
+    /// Whether build and buy modes are allowed on the lot (true before version 34).
+    pub build_buy_enabled: bool,
+    pub houseboat: bool,
     /// Localization keys of the lot name, description and street address, in that order.
     pub text_keys: [String; 3],
     /// Version-specific bytes after the common valuation fields.
@@ -126,12 +131,25 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         read_utf16(&mut reader)?,
     ];
     let class = reader.word()?;
-    let subtype = if version >= 43 {
+    let mut subtype = if version >= 35 {
         Some(reader.word()?)
     } else {
         None
     };
     reader.skip(12)?;
+    let tail = reader.remaining();
+    let mut flags = Reader::new(tail, "LDES lot flags");
+    let build_buy_enabled = version < 34 || flags.take(1)?[0] != 0;
+    flags.skip(if version >= 43 { 8 } else { 0 })?;
+    flags.skip(usize::from(version >= 58) + if version >= 60 { 4 } else { 0 })?;
+    let houseboat = if version >= 62 {
+        flags.take(1)?[0] != 0
+    } else if class == 0 && subtype.is_some_and(|value| value > 4) {
+        subtype = Some(0);
+        true
+    } else {
+        false
+    };
     Ok(Description {
         version,
         origin: [x, y, z],
@@ -141,8 +159,10 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         display_level,
         class,
         subtype,
+        build_buy_enabled,
+        houseboat,
         text_keys,
-        tail: reader.remaining(),
+        tail,
     })
 }
 

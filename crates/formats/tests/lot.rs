@@ -103,12 +103,25 @@ fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
         assert_eq!(lot.heading, 1.);
         assert_eq!(lot.display_level, 3);
         assert_eq!(lot.class, 1);
-        assert_eq!(lot.subtype, (version >= 43).then_some(9));
-        assert_eq!(lot.tail, [7, 8]);
+        assert_eq!(lot.subtype, (version >= 35).then_some(9));
+        assert_eq!(lot.build_buy_enabled, version < 34);
+        assert_eq!(lot.houseboat, version >= 62);
+        assert!(lot.tail.ends_with(&[7, 8]));
         assert_eq!(lot.text_keys, ["N", "", "A"]);
         for end in 0..bytes.len() - 2 {
             assert!(lot::parse_description(&bytes[..end]).is_err());
         }
+    }
+}
+
+#[test]
+fn old_residential_lots_past_subtype_four_are_houseboats() {
+    for (class, subtype, houseboat, kept) in [(0, 9, true, 0), (0, 4, false, 4), (1, 9, false, 9)] {
+        let mut bytes = descriptor_with(45, class, subtype);
+        let lot = lot::parse_description(&bytes).unwrap();
+        assert_eq!((lot.houseboat, lot.subtype), (houseboat, Some(kept)));
+        bytes.truncate(bytes.len() - 2);
+        assert!(lot::parse_description(&bytes).is_ok());
     }
 }
 
@@ -461,6 +474,10 @@ fn reads_saved_aurora_skies_lot_placements() -> Result<(), Box<dyn std::error::E
 }
 
 fn descriptor(version: u16) -> Vec<u8> {
+    descriptor_with(version, 1, 9)
+}
+
+fn descriptor_with(version: u16, class: u32, subtype: u32) -> Vec<u8> {
     let mut bytes = version.to_le_bytes().to_vec();
     bytes.extend([0; 24]);
     words(&mut bytes, &[2]);
@@ -478,11 +495,26 @@ fn descriptor(version: u16) -> Vec<u8> {
     bytes.extend([b'N', 0]);
     words(&mut bytes, &[0, 1]);
     bytes.extend([b'A', 0]);
-    words(&mut bytes, &[1]);
-    if version >= 43 {
-        words(&mut bytes, &[9]);
+    words(&mut bytes, &[class]);
+    if version >= 35 {
+        words(&mut bytes, &[subtype]);
     }
     bytes.extend([0; 12]);
+    if version >= 34 {
+        bytes.push(0); // Build and buy disabled.
+    }
+    if version >= 43 {
+        bytes.extend([0; 8]);
+    }
+    if version >= 58 {
+        bytes.push(0);
+    }
+    if version >= 60 {
+        bytes.extend([0; 4]);
+    }
+    if version >= 62 {
+        bytes.push(1); // Houseboat.
+    }
     bytes.extend([7, 8]);
     bytes
 }
