@@ -220,14 +220,37 @@ pub extern "system" fn oh_task_dispatch(through: u64) -> u64 {
             return TICK_ERROR;
         }
         let runtime = &tasks().runtime;
+        let Ok(now) = runtime.now() else {
+            return TICK_ERROR;
+        };
+        // TS3W runs `PendingAdds` at the start of every simulator tick, before
+        // the tick's tasks (`0xD81CF5`).
+        let step = |tick: u64| {
+            if tick != now {
+                simulator_step();
+            }
+        };
         let dispatched = match TICK_PUBLISHER.get() {
-            Some(publish) => runtime.dispatch_with_tick(through, |tick| publish(tick) == 1),
-            None => runtime.dispatch(through),
+            Some(publish) => runtime.dispatch_with_tick(through, |tick| {
+                step(tick);
+                publish(tick) == 1
+            }),
+            None => runtime.dispatch_with_tick(through, |tick| {
+                step(tick);
+                true
+            }),
         };
         dispatched
             .map(Option::unwrap_or_default)
             .unwrap_or(TICK_ERROR)
     })
+}
+
+/// Moves the objects created since the last step into the saved world's
+/// published table. Must not call the scheduler: dispatch holds its lock.
+fn simulator_step() {
+    #[cfg(native_stubs)]
+    crate::simulator_table::step();
 }
 
 /// Makes legacy tasks that yielded in the previous pass ready at the current tick.
@@ -239,6 +262,10 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
         let pass = tasks().runtime.begin_pass();
         if pass.is_ok() {
             crate::saved_native_reader::process_sound_completions();
+        }
+        if pass.is_ok() {
+            // A simulator update also starts with `PendingAdds` (`0xD818FF`).
+            simulator_step();
         }
         status(pass.map(|()| true))
     })
