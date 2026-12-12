@@ -93,18 +93,31 @@ pub fn accepts_shown_level(level: i32, lowest: i32, highest: i32) -> bool {
 /// Target detail of a room (`0x69E710`).
 ///
 /// `sunny` is the room flag `+0x18`: room 0 or a room in `mSunnyRoomIDs`.
+/// Only a room of an active solver whose own class is 0 (the shown level,
+/// or a sunny room from level 0 up to it) goes past detail 0, up to the
+/// global detail; every other room stops at detail 0.
 pub fn target_detail(level: i32, shown: i32, sunny: bool, active: bool, global: u32) -> u32 {
-    let target = if level > shown || (sunny && level < 0) {
+    if active && detail_class(level, shown, sunny) == 0 {
+        global
+    } else {
+        0
+    }
+}
+
+/// Global detail level of the game: 2, as the setting that would lower it
+/// to 1 is never written.
+pub const GLOBAL_DETAIL: u32 = 2;
+
+/// The class a room falls in by its level: 2 above the shown level (and a
+/// sunny room below ground), 1 an ordinary room below the shown level,
+/// else 0.
+fn detail_class(level: i32, shown: i32, sunny: bool) -> u32 {
+    if level > shown || (sunny && level < 0) {
         2
     } else if level < shown && !sunny {
         1
     } else {
         0
-    };
-    if active && target == 0 {
-        global
-    } else {
-        target
     }
 }
 
@@ -3048,14 +3061,20 @@ mod tests {
     }
 
     #[test]
-    fn target_detail_follows_0x69e710() {
-        assert_eq!(target_detail(1, 0, false, false, 0), 2);
-        assert_eq!(target_detail(-1, 0, true, false, 0), 2);
-        assert_eq!(target_detail(-1, 0, false, false, 0), 1);
-        assert_eq!(target_detail(0, 0, false, false, 0), 0);
-        assert_eq!(target_detail(0, 1, true, false, 0), 0);
-        assert_eq!(target_detail(0, 0, false, true, 2), 2);
-        assert_eq!(target_detail(1, 0, false, true, 0), 2);
+    fn only_shown_rooms_of_an_active_solver_go_past_detail_0() {
+        assert_eq!(target_detail(1, 0, false, false, 2), 0);
+        assert_eq!(target_detail(-1, 0, true, false, 2), 0);
+        assert_eq!(target_detail(-1, 0, false, false, 2), 0);
+        assert_eq!(target_detail(0, 0, false, false, 2), 0);
+        assert_eq!(target_detail(0, 0, false, true, GLOBAL_DETAIL), 2);
+        assert_eq!(target_detail(0, 1, true, true, GLOBAL_DETAIL), 2);
+        assert_eq!(target_detail(1, 0, false, true, GLOBAL_DETAIL), 0);
+        assert_eq!(target_detail(-1, 0, false, true, GLOBAL_DETAIL), 0);
+        assert_eq!(target_detail(-1, 0, true, true, GLOBAL_DETAIL), 0);
+        assert_eq!(detail_class(1, 0, false), 2);
+        assert_eq!(detail_class(-1, 0, true), 2);
+        assert_eq!(detail_class(-1, 0, false), 1);
+        assert_eq!(detail_class(0, 1, true), 0);
     }
 
     #[test]

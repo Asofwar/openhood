@@ -101,6 +101,9 @@ pub struct InstalledLot {
 
 pub(super) struct CatalogParts {
     pub lowest_level: i32,
+    /// Level the lot was shown at when saved, as stored. The lot renderer
+    /// starts at this level.
+    pub display_level: i32,
     pub instance: u64,
     pub heading: f32,
     pub origin: [f32; 3],
@@ -325,6 +328,7 @@ pub(super) fn read_lot_with_ground_context(
         issues,
         catalog: CatalogParts {
             lowest_level: descriptor.level_range[0],
+            display_level: descriptor.display_level,
             instance: key.instance,
             heading: descriptor.heading,
             origin: descriptor.origin,
@@ -1152,6 +1156,7 @@ mod tests {
     #[test]
     #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
     fn saved_lot_room_lighting_finishes() -> Result<()> {
+        use oh_world::lot_lighting::GLOBAL_DETAIL;
         use oh_world::lot_lighting_job::{LotLightingJob, FRAME_BUDGET};
         let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD")
             .context("set OPENHOOD_SAVED_LOT_NHD to the Aurora Skies NHD")?;
@@ -1191,7 +1196,9 @@ mod tests {
                 level.clusters.len(),
             );
         }
-        let mut job = LotLightingJob::new(levels, &sunny, 0, false, 0);
+        let shown = lot.catalog.display_level;
+        let levels_count = levels.len();
+        let mut job = LotLightingJob::new(levels, &sunny, shown, true, GLOBAL_DETAIL);
         let start = std::time::Instant::now();
         let mut frames = 0;
         while job.readiness() != Status::Complete {
@@ -1200,8 +1207,21 @@ mod tests {
             assert!(frames < 1000, "room lighting never finished");
         }
         eprintln!(
-            "room lighting complete after {frames} frames, {:?}",
+            "room lighting complete after {frames} frames, {:?} (shown level {shown})",
             start.elapsed()
+        );
+        let maps = (0..levels_count)
+            .filter_map(|level| job.basis_maps(level))
+            .collect::<Vec<_>>();
+        let lit = maps
+            .iter()
+            .flat_map(|maps| maps.iter())
+            .flatten()
+            .filter(|&&texel| texel != 0 && texel != 0xFF00_0000)
+            .count();
+        eprintln!(
+            "directional maps: {} solvers, {lit} texels with light",
+            maps.len()
         );
         Ok(())
     }
