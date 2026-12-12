@@ -27,6 +27,7 @@ pub(super) mod paint_mip;
 pub(super) mod roads;
 mod roof_grid;
 pub(super) mod roofs;
+mod room_lights;
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;
@@ -100,6 +101,9 @@ pub struct InstalledLot {
 
 pub(super) struct CatalogParts {
     pub lowest_level: i32,
+    /// Level the lot was shown at when saved, as stored. The lot renderer
+    /// starts at this level.
+    pub display_level: i32,
     pub instance: u64,
     pub heading: f32,
     pub origin: [f32; 3],
@@ -298,7 +302,14 @@ pub(super) fn read_lot_with_ground_context(
         &wall_labels,
         (&heights, descriptor.level_range[0]),
     ) {
-        Ok(rooms) => Some(rooms),
+        Ok(mut rooms) => {
+            let frame = room_lights::world_to_lot(descriptor.origin, descriptor.heading);
+            let lit = std::mem::take(&mut object_recipes.lit);
+            rooms
+                .lighting
+                .set_lights(room_lights::read(&package, lit, frame));
+            Some(rooms)
+        }
         Err(error) => {
             issues.push(format!("World lot rooms: {error:#}"));
             None
@@ -317,6 +328,7 @@ pub(super) fn read_lot_with_ground_context(
         issues,
         catalog: CatalogParts {
             lowest_level: descriptor.level_range[0],
+            display_level: descriptor.display_level,
             instance: key.instance,
             heading: descriptor.heading,
             origin: descriptor.origin,
@@ -753,6 +765,8 @@ pub(super) struct ObjectAppearance {
     pub diffuse: BTreeMap<u32, Tgi>,
     pub plant_models: BTreeMap<u32, Tgi>,
     pub recipes: BTreeMap<Tgi, Recipe>,
+    /// Objects with a Lighting component, in stream order.
+    lit: Vec<room_lights::LitPlacement>,
 }
 
 fn read_objects(
@@ -834,6 +848,24 @@ fn read_objects(
                 recipes.recipes.entry(key).or_insert(recipe);
                 recipes.diffuse.insert(index, key);
             }
+        }
+        if let (Some(lite), Some(transform)) = (
+            placement
+                .lighting_ref
+                .and_then(|ordinal| keys.keys.get(&ordinal))
+                .copied(),
+            placement.transform.as_ref(),
+        ) {
+            recipes.lit.push(room_lights::LitPlacement {
+                lite,
+                position: transform.position,
+                rotation: transform.rotation,
+                level: placement.location.map(|location| location.level),
+                dimmer: placement.lighting_dimmer.unwrap_or(1.0),
+                color: placement.lighting_color,
+                visible: !matches!(placement.visual_state_flags, Some(f) if f & 1 == 0),
+                attached: transform.parent.is_some(),
+            });
         }
         let Some(model) = keys
             .keys
@@ -1124,6 +1156,7 @@ mod tests {
     #[test]
     #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
     fn saved_lot_room_lighting_finishes() -> Result<()> {
+        use oh_world::lot_lighting::GLOBAL_DETAIL;
         use oh_world::lot_lighting_job::{LotLightingJob, FRAME_BUDGET};
         let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD")
             .context("set OPENHOOD_SAVED_LOT_NHD to the Aurora Skies NHD")?;
@@ -1149,11 +1182,23 @@ mod tests {
             .context("rooms")?
             .lighting
             .finish(vfs.as_ref(), roofs.as_deref());
-        eprintln!("room lighting wall issues: {}", issues.len());
+        eprintln!("room lighting issues: {}", issues.len());
         for issue in &issues {
             eprintln!("{issue}");
         }
-        let mut job = LotLightingJob::new(levels, &sunny, 0, false, 0);
+        for level in &levels {
+            eprintln!(
+                "level {}: {} lights in {} rooms, {} occluders in {} rooms",
+                level.level,
+                level.lights.values().map(Vec::len).sum::<usize>(),
+                level.lights.len(),
+                level.occluders.len(),
+                level.clusters.len(),
+            );
+        }
+        let shown = lot.catalog.display_level;
+        let levels_count = levels.len();
+        let mut job = LotLightingJob::new(levels, &sunny, shown, true, GLOBAL_DETAIL);
         let start = std::time::Instant::now();
         let mut frames = 0;
         while job.readiness() != Status::Complete {
@@ -1162,8 +1207,21 @@ mod tests {
             assert!(frames < 1000, "room lighting never finished");
         }
         eprintln!(
-            "room lighting complete after {frames} frames, {:?}",
+            "room lighting complete after {frames} frames, {:?} (shown level {shown})",
             start.elapsed()
+        );
+        let maps = (0..levels_count)
+            .filter_map(|level| job.basis_maps(level))
+            .collect::<Vec<_>>();
+        let lit = maps
+            .iter()
+            .flat_map(|maps| maps.iter())
+            .flatten()
+            .filter(|&&texel| texel != 0 && texel != 0xFF00_0000)
+            .count();
+        eprintln!(
+            "directional maps: {} solvers, {lit} texels with light",
+            maps.len()
         );
         Ok(())
     }

@@ -93,18 +93,31 @@ pub fn accepts_shown_level(level: i32, lowest: i32, highest: i32) -> bool {
 /// Target detail of a room (`0x69E710`).
 ///
 /// `sunny` is the room flag `+0x18`: room 0 or a room in `mSunnyRoomIDs`.
+/// Only a room of an active solver whose own class is 0 (the shown level,
+/// or a sunny room from level 0 up to it) goes past detail 0, up to the
+/// global detail; every other room stops at detail 0.
 pub fn target_detail(level: i32, shown: i32, sunny: bool, active: bool, global: u32) -> u32 {
-    let target = if level > shown || (sunny && level < 0) {
+    if active && detail_class(level, shown, sunny) == 0 {
+        global
+    } else {
+        0
+    }
+}
+
+/// Global detail level of the game: 2, as the setting that would lower it
+/// to 1 is never written.
+pub const GLOBAL_DETAIL: u32 = 2;
+
+/// The class a room falls in by its level: 2 above the shown level (and a
+/// sunny room below ground), 1 an ordinary room below the shown level,
+/// else 0.
+fn detail_class(level: i32, shown: i32, sunny: bool) -> u32 {
+    if level > shown || (sunny && level < 0) {
         2
     } else if level < shown && !sunny {
         1
     } else {
         0
-    };
-    if active && target == 0 {
-        global
-    } else {
-        target
     }
 }
 
@@ -225,30 +238,14 @@ impl Light {
     /// `Spot` evaluate `0x6BFFB0` with its cone term `0x6BDA10`.
     pub fn spot(self, p: V3, n: V3, wrap: f32, cone: SpotCone) -> V3 {
         let (unit, d2, cos) = self.toward(p, n, wrap);
-        let v = scale(unit, -1.0);
-        let t = ((dot(cone.axis, v) - cone.outer_cos) * cone.inverse_width).clamp(0.0, 1.0);
+        let t = cone.edge(scale(unit, -1.0));
         scale(self.color, self.scalar(cos, d2) * t)
     }
 
     /// `ShadedLamp` evaluate `0x6BE1C0` with its shade term `0x6BC940`.
     pub fn shaded_lamp(self, p: V3, n: V3, wrap: f32, shade: LampShade) -> V3 {
         let (unit, d2, cos) = self.toward(p, n, wrap);
-        let v = scale(unit, -1.0);
-        let down = scale(shade.up, -1.0);
-        let a = (dot(shade.up, v) - shade.up_cos) * SHADE_SLOPE;
-        let b = (dot(down, v) - shade.down_cos) * SHADE_SLOPE;
-        let tint = if a >= 1.0 || b >= 1.0 {
-            [1.0; 3]
-        } else if a <= 0.0 && b <= 0.0 {
-            shade.color
-        } else {
-            let m = if a > 0.0 { a } else { b };
-            [
-                shade.color[0] * (1.0 - m) + m,
-                shade.color[1] * (1.0 - m) + m,
-                shade.color[2] * (1.0 - m) + m,
-            ]
-        };
+        let tint = shade.tint(scale(unit, -1.0), 1.0);
         let value = self.scalar(cos, d2);
         [
             self.color[0] * tint[0] * value,
@@ -266,6 +263,14 @@ impl Light {
 
     /// `Tube` evaluate `0x6BFA70` with its nearest vector `0x6BD100`.
     pub fn tube(self, p: V3, n: V3, wrap: f32, tube: TubeAxis) -> V3 {
+        let (unit, value) = self.tube_nearest(p, tube);
+        let cos = (dot(unit, n) * (1.0 - wrap) + wrap).max(0.0);
+        scale(self.color, value * cos)
+    }
+
+    /// The tube's unit vector from its nearest point towards `p`, negated,
+    /// and its scalar without a cosine term.
+    fn tube_nearest(self, p: V3, tube: TubeAxis) -> (V3, f32) {
         let a = self.position;
         let e = sub(tube.end, a);
         let w = sub(p, a);
@@ -280,14 +285,21 @@ impl Light {
         let u2 = dot(u, u);
         let r = rsqrt(u2, 2);
         let distance = if u2 == 0.0 { 0.0 } else { r * u2 };
-        let unit = scale(u, -r);
-        let cos = (dot(unit, n) * (1.0 - wrap) + wrap).max(0.0);
-        let value = self.unlit_scalar(distance);
-        scale(self.color, value * cos)
+        (scale(u, -r), self.unlit_scalar(distance))
     }
 
     /// `RectArea` (`0x6BFBA0`) or `DiscArea` (`0x6BFDC0`) evaluate.
     pub fn area(self, p: V3, area: AreaShape) -> V3 {
+        let diff = self.area_offset(p, area);
+        let d2 = dot(diff, diff);
+        let value = self.unlit_scalar(d2.sqrt());
+        let facing = (diff[2] * rsqrt(d2, 2)).clamp(0.0, 1.0);
+        scale(self.color, value * facing)
+    }
+
+    /// Offset from the nearest point of the light's surface to `p`, in the
+    /// light's axes.
+    fn area_offset(self, p: V3, area: AreaShape) -> V3 {
         let v = sub(self.position, p);
         let q = [dot(area.x, v), dot(area.y, v), dot(area.normal, v)];
         let c = match area.extent {
@@ -309,11 +321,7 @@ impl Light {
                 }
             }
         };
-        let diff = sub(q, c);
-        let d2 = dot(diff, diff);
-        let value = self.unlit_scalar(d2.sqrt());
-        let facing = (diff[2] * rsqrt(d2, 2)).clamp(0.0, 1.0);
-        scale(self.color, value * facing)
+        sub(q, c)
     }
 }
 
@@ -685,6 +693,66 @@ pub struct RoomLight {
     pub light: Light,
     /// Kind-specific fields.
     pub shape: LightShape,
+    /// Fields besides the evaluate ones.
+    pub state: LightState,
+}
+
+/// The parts of a light's state that the room list, the room scale and the
+/// directional maps read besides the room evaluate fields.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightState {
+    /// Kind of the `LITE` record, 3 to 11.
+    pub kind: u32,
+    /// Colour before the dimmer (`+0xF0`). Windows keep white here and
+    /// their record colour as the transmission tint.
+    pub raw_color: V3,
+    /// `+0x20`, 1 unless something rescales the light.
+    pub extra: f32,
+    /// `+0x100 & 0x20`: the light emits.
+    pub on: bool,
+}
+
+impl LightState {
+    /// The state of a light that emits `raw_color` with no rescale.
+    pub fn new(kind: u32, raw_color: V3, on: bool) -> Self {
+        Self {
+            kind,
+            raw_color,
+            extra: 1.0,
+            on,
+        }
+    }
+
+    /// `+0xE0`: the raw colour times the dimmer while the light emits,
+    /// zero otherwise.
+    pub fn color(&self, dimmer: f32) -> V3 {
+        if self.on {
+            scale(self.raw_color, dimmer)
+        } else {
+            [0.0; 3]
+        }
+    }
+}
+
+/// Lighting settings `+0x150`, third lane: `1.2 · 3.5`, the light scale of
+/// the directional maps.
+pub const BASIS_LIGHT_SCALE: f32 = 4.200_000_3;
+/// Lighting settings `+0x2E0`: the output scale of the directional maps.
+pub const BASIS_OUTPUT_SCALE: f32 = 0.05;
+/// Window sun weight in the directional maps.
+pub const BASIS_WINDOW_SUN: f32 = 0.1;
+/// Window sky weight in the directional maps.
+pub const BASIS_WINDOW_SKY: f32 = 0.25;
+/// Lighting settings `+0x1A8`: the window term of the room scale.
+pub const WINDOW_RESCALE: f32 = 0.1;
+/// Nominal intensity of a rectangle window without a sun shaft.
+pub const WINDOW_NOMINAL: f32 = 3.0;
+/// One third as the solver stores it.
+const THIRD: f32 = 0.333_333_34;
+
+/// `(c.z + c.y) + c.x`.
+fn channel_sum(c: V3) -> f32 {
+    (c[2] + c[1]) + c[0]
 }
 
 impl RoomLight {
@@ -709,6 +777,106 @@ impl RoomLight {
             LightShape::Tube(tube) => l.tube(p, n, wrap, tube),
             LightShape::Area(area) => l.area(p, area),
             LightShape::Window(window, open) => window.evaluate(p, n, wrap, open),
+        }
+    }
+
+    /// The light's nominal intensity, which bounds the room scale: point
+    /// lights at unit distance and full facing times their mean colour,
+    /// tube and area lights 1, windows their sun colour.
+    pub fn nominal_intensity(&self) -> f32 {
+        let l = self.light;
+        match self.shape {
+            LightShape::BareBulb | LightShape::Spot(_) | LightShape::ShadedLamp(_) => {
+                let a = rcp(ATTENUATION * 1.0);
+                let s = LIGHT_SCALE * ((l.intensity * l.gain) * a);
+                let s = if s > LIGHT_LIMIT { LIGHT_LIMIT } else { s };
+                let mean = channel_sum(scale(l.color, 1.0)) * THIRD;
+                mean * s
+            }
+            LightShape::Tube(_) | LightShape::Area(_) => 1.0,
+            LightShape::Window(window, _) => {
+                if window.circle || window.shaft > 0.0001 {
+                    let sun = scale(scale(window.sun.color, SUN_SHAFT_SCALE), 1.0);
+                    channel_sum(sun) * THIRD * WINDOW_RESCALE
+                } else {
+                    WINDOW_NOMINAL
+                }
+            }
+        }
+    }
+
+    /// The light's colour at `q` for the directional maps: no surface
+    /// normal, no light threshold and no occluders. Point and area lights
+    /// take the extra scale and the map light scale and skip the
+    /// [`LIGHT_LIMIT`] bound; a bare bulb uses its colour before the
+    /// dimmer. Everything ends scaled by both map scales.
+    pub fn basis_color(&self, q: V3) -> V3 {
+        let l = self.light;
+        let out = BASIS_LIGHT_SCALE * BASIS_OUTPUT_SCALE;
+        let finish = |c: V3| scale(c, out);
+        let point = |d2: f32| {
+            let a = rcp(ATTENUATION * d2);
+            let s = BASIS_LIGHT_SCALE * (LIGHT_SCALE * ((l.intensity * l.gain) * a));
+            s * self.state.extra
+        };
+        match self.shape {
+            LightShape::BareBulb | LightShape::Spot(_) | LightShape::ShadedLamp(_) => {
+                if !self.state.on {
+                    return [0.0; 3];
+                }
+                let d = sub(l.position, q);
+                let d2 = dot(d, d);
+                let v = scale(scale(d, rsqrt(d2, 1)), -1.0);
+                let color = match self.shape {
+                    LightShape::Spot(cone) => scale(l.color, cone.edge(v)),
+                    LightShape::ShadedLamp(shade) => {
+                        let t = shade.tint(v, shade.strength);
+                        [l.color[0] * t[0], l.color[1] * t[1], l.color[2] * t[2]]
+                    }
+                    _ => self.state.raw_color,
+                };
+                finish(scale(color, point(d2)))
+            }
+            LightShape::Tube(tube) => {
+                if !self.state.on {
+                    return [0.0; 3];
+                }
+                let (_, value) = l.tube_nearest(q, tube);
+                let t = scale(l.color, value);
+                finish(scale(t, l.gain))
+            }
+            LightShape::Area(area) => {
+                if !self.state.on {
+                    return [0.0; 3];
+                }
+                let diff = l.area_offset(q, area);
+                let d2 = dot(diff, diff);
+                let facing = (diff[2] * rsqrt(d2, 2)).clamp(0.0, 1.0);
+                finish(scale(scale(l.color, facing), point(d2)))
+            }
+            LightShape::Window(window, open) => {
+                if !window.enabled || (window.circle && open) {
+                    return [0.0; 3];
+                }
+                let (_, f) = window.frame(q);
+                if open {
+                    let w = scale(window.room_term(f), self.state.extra);
+                    return finish(scale(w, window.gain));
+                }
+                let (sun, k) = window.sun_shaft(f);
+                let sky = window.sky_term(f);
+                let (sun, sky) = if window.circle {
+                    (sun, sky)
+                } else {
+                    (scale(sun, BASIS_WINDOW_SUN), scale(sky, BASIS_WINDOW_SKY))
+                };
+                let mix = [
+                    (sun[0] - sky[0]) * k + sky[0],
+                    (sun[1] - sky[1]) * k + sky[1],
+                    (sun[2] - sky[2]) * k + sky[2],
+                ];
+                finish(scale(mix, window.gain))
+            }
         }
     }
 }
@@ -2366,6 +2534,8 @@ pub enum ObjectOccluder {
         corner: V3,
         /// Sizes `+0xC0`, `+0xC4`.
         sizes: [f32; 2],
+        /// Slab thickness `+0x10`.
+        thickness: f32,
     },
     /// `Lighting/3DDiscOccluder`.
     Disc {
@@ -2381,6 +2551,8 @@ pub enum ObjectOccluder {
         missed: [V3; 2],
         /// Normal as the record gives it, normalised (`+0x60`).
         local_normal: V3,
+        /// Slab thickness `+0x10`.
+        thickness: f32,
     },
 }
 
@@ -2492,6 +2664,7 @@ impl ObjectOccluder {
             missed: [missed(p1), missed(p2)],
             corner: transform(m, corner),
             sizes: [su, sv],
+            thickness,
         }
     }
 
@@ -2524,6 +2697,7 @@ impl ObjectOccluder {
             radius_squared,
             missed: [add(c, edge), add(edge, p2)],
             local_normal,
+            thickness,
         }
     }
 }
@@ -2575,6 +2749,90 @@ impl ObjectOccluder {
             }
         }
     }
+}
+
+impl ObjectOccluder {
+    /// Points whose cells the occluder marks for the near-light pass, in
+    /// the frame of the occluder, and whether a disc's helper axis was not
+    /// determined (its normal is equally far along x and z; the game then
+    /// reads undefined values, here the x axis is used).
+    ///
+    /// A rectangle gives its corner and the corner moved along one and both
+    /// unit axes, so the marks cover one square metre from the corner
+    /// whatever the size; a slab adds the same points moved across its
+    /// thickness. A disc gives four points on its rim along two directions
+    /// built from its normal.
+    pub fn marker_points(&self) -> (Vec<V3>, bool) {
+        match *self {
+            Self::Rect {
+                corner,
+                axes,
+                normal,
+                thickness,
+                ..
+            } => {
+                let base = [
+                    corner,
+                    add(corner, axes[0]),
+                    add(corner, axes[1]),
+                    add(add(corner, axes[0]), axes[1]),
+                ];
+                let mut points = base.to_vec();
+                if thickness != 0.0 {
+                    let lift = scale(normal, thickness);
+                    points.extend(base.map(|p| add(p, lift)));
+                }
+                (points, false)
+            }
+            Self::Disc {
+                points,
+                normal: n,
+                radius_squared,
+                ..
+            } => {
+                let c = points[0];
+                let r = radius_squared.sqrt();
+                let (a, z) = (n[0].abs(), n[2].abs());
+                // The fourth lane of the normal is zero in lot space.
+                let (helper, undetermined) = if z > a && z > 0.0 {
+                    ([1.0, 0.0, 0.0], false)
+                } else if a > 0.0 && a > z {
+                    ([0.0, 1.0, 0.0], false)
+                } else {
+                    ([1.0, 0.0, 0.0], true)
+                };
+                let cross = |p: V3, q: V3| {
+                    [
+                        p[1] * q[2] - p[2] * q[1],
+                        p[2] * q[0] - p[0] * q[2],
+                        p[0] * q[1] - p[1] * q[0],
+                    ]
+                };
+                let w1 = cross(helper, n);
+                let w2 = cross(w1, n);
+                let (e1, e2) = (scale(w1, r), scale(w2, r));
+                (
+                    vec![add(c, e1), sub(c, e1), add(c, e2), sub(c, e2)],
+                    undetermined,
+                )
+            }
+        }
+    }
+}
+
+/// Cell rectangle `[x0, z0, x1, z1]` of marker points already in solver
+/// cells: each coordinate truncates towards zero, and the bounds compare as
+/// unsigned values starting from `[80, 80, 0, 0]`, so a negative
+/// coordinate leaves the low bound alone and pushes the high bound past
+/// any lot.
+pub fn marker_rect(points: &[V3]) -> [u32; 4] {
+    let mut r = [80u32, 80, 0, 0];
+    for p in points {
+        let x = p[0] as i64 as u32;
+        let z = p[2] as i64 as u32;
+        r = [r[0].min(x), r[1].min(z), r[2].max(x), r[3].max(z)];
+    }
+    r
 }
 
 /// Smoothing passes over a finished level-2 lightmap (`0x1158B1C`).
@@ -2752,6 +3010,39 @@ pub struct LampShade {
     pub down_cos: f32,
     /// Shade colour `+0x150`.
     pub color: V3,
+    /// `+0x178`, the record's word at byte 0x30: the shade colour scale
+    /// the directional maps use (the room evaluate uses 1).
+    pub strength: f32,
+}
+
+impl LampShade {
+    /// Tint for the direction `v` from the lamp to the point, with the
+    /// shade colour scaled by `s`.
+    fn tint(self, v: V3, s: f32) -> V3 {
+        let down = scale(self.up, -1.0);
+        let a = (dot(self.up, v) - self.up_cos) * SHADE_SLOPE;
+        let b = (dot(down, v) - self.down_cos) * SHADE_SLOPE;
+        let shade = scale(self.color, s);
+        if a >= 1.0 || b >= 1.0 {
+            [1.0; 3]
+        } else if a <= 0.0 && b <= 0.0 {
+            shade
+        } else {
+            let m = if a > 0.0 { a } else { b };
+            [
+                shade[0] * (1.0 - m) + m,
+                shade[1] * (1.0 - m) + m,
+                shade[2] * (1.0 - m) + m,
+            ]
+        }
+    }
+}
+
+impl SpotCone {
+    /// Soft cone edge for the direction `v` from the spot to the point.
+    fn edge(self, v: V3) -> f32 {
+        ((dot(self.axis, v) - self.outer_cos) * self.inverse_width).clamp(0.0, 1.0)
+    }
 }
 
 #[cfg(test)]
@@ -2770,14 +3061,20 @@ mod tests {
     }
 
     #[test]
-    fn target_detail_follows_0x69e710() {
-        assert_eq!(target_detail(1, 0, false, false, 0), 2);
-        assert_eq!(target_detail(-1, 0, true, false, 0), 2);
-        assert_eq!(target_detail(-1, 0, false, false, 0), 1);
-        assert_eq!(target_detail(0, 0, false, false, 0), 0);
-        assert_eq!(target_detail(0, 1, true, false, 0), 0);
-        assert_eq!(target_detail(0, 0, false, true, 2), 2);
-        assert_eq!(target_detail(1, 0, false, true, 0), 2);
+    fn only_shown_rooms_of_an_active_solver_go_past_detail_0() {
+        assert_eq!(target_detail(1, 0, false, false, 2), 0);
+        assert_eq!(target_detail(-1, 0, true, false, 2), 0);
+        assert_eq!(target_detail(-1, 0, false, false, 2), 0);
+        assert_eq!(target_detail(0, 0, false, false, 2), 0);
+        assert_eq!(target_detail(0, 0, false, true, GLOBAL_DETAIL), 2);
+        assert_eq!(target_detail(0, 1, true, true, GLOBAL_DETAIL), 2);
+        assert_eq!(target_detail(1, 0, false, true, GLOBAL_DETAIL), 0);
+        assert_eq!(target_detail(-1, 0, false, true, GLOBAL_DETAIL), 0);
+        assert_eq!(target_detail(-1, 0, true, true, GLOBAL_DETAIL), 0);
+        assert_eq!(detail_class(1, 0, false), 2);
+        assert_eq!(detail_class(-1, 0, true), 2);
+        assert_eq!(detail_class(-1, 0, false), 1);
+        assert_eq!(detail_class(0, 1, true), 0);
     }
 
     #[test]
@@ -2875,6 +3172,7 @@ mod tests {
             up_cos: 0.9,
             down_cos: 0.7,
             color: [0.5; 3],
+            strength: 1.0,
         };
         assert_eq!(light.shaded_lamp([0.0; 3], up, 0.0, shade), bulb);
         let side = light.shaded_lamp([2.0, 2.0, 0.0], [-1.0, 0.0, 0.0], 0.0, shade);
@@ -3210,6 +3508,7 @@ mod tests {
             missed: [[100.0; 3]; 2],
             corner: [0.0; 3],
             sizes: [2.0; 2],
+            thickness: 0.0,
         };
         let down = |x: f32| rect.transmission([x, 2.0, 0.0], [x, -2.0, 0.0]);
         assert_eq!(down(0.0), 0.0);
@@ -3226,6 +3525,7 @@ mod tests {
             missed: [[100.0; 3]; 2],
             corner: [0.0; 3],
             sizes: [2.0; 2],
+            thickness: -0.5,
         };
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -2.0, 0.0]), 0.0);
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -0.25, 0.0]), 0.0);
@@ -3240,6 +3540,7 @@ mod tests {
             radius_squared: 1.0,
             missed: [[100.0; 3]; 2],
             local_normal: [0.0, 1.0, 0.0],
+            thickness: 0.0,
         };
         let down = |x: f32| disc.transmission([x, 2.0, 0.0], [x, -2.0, 0.0]);
         assert_eq!(down(0.0), 0.0);
@@ -3252,10 +3553,91 @@ mod tests {
             radius_squared: 1.0,
             missed: [[100.0; 3]; 2],
             local_normal: [0.0, 1.0, 0.0],
+            thickness: -1.0,
         };
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -2.0, 0.0]), 0.0);
         assert_eq!(slab.transmission([0.0, 2.0, 0.0], [0.0, -0.5, 0.0]), 0.0);
     }
+    #[test]
+    fn light_constants_keep_their_stored_bits() {
+        assert_eq!(BASIS_LIGHT_SCALE.to_bits(), 0x4086_6667);
+        assert_eq!(BASIS_OUTPUT_SCALE.to_bits(), 0x3D4C_CCCD);
+        assert_eq!(THIRD.to_bits(), 0x3EAA_AAAB);
+        assert_eq!(
+            (BASIS_LIGHT_SCALE * BASIS_OUTPUT_SCALE).to_bits(),
+            0x3E57_0A3F
+        );
+    }
+
+    fn bulb(color: V3, on: bool) -> RoomLight {
+        let state = LightState::new(3, color, on);
+        RoomLight {
+            light: Light {
+                position: [0.0, 2.0, 0.0],
+                intensity: 10.0,
+                gain: 2.0,
+                color: state.color(2.0),
+            },
+            shape: LightShape::BareBulb,
+            state,
+        }
+    }
+
+    #[test]
+    fn nominal_intensities_bound_the_room_scale() {
+        let light = bulb([0.3, 0.6, 0.9], true);
+        // 10 · 2 · 0.075 = 1.5, below the limit; colour after the dimmer.
+        let expected = (((1.8f32 + 1.2) + 0.6) * THIRD) * 1.5;
+        assert_eq!(light.nominal_intensity(), expected);
+        let mut bright = light;
+        bright.light.intensity = 100.0;
+        assert_eq!(
+            bright.nominal_intensity(),
+            ((1.8f32 + 1.2) + 0.6) * THIRD * 2.0
+        );
+        let mut tube = light;
+        tube.shape = LightShape::Tube(TubeAxis {
+            end: [1.0, 2.0, 0.0],
+            length: 1.0,
+        });
+        assert_eq!(tube.nominal_intensity(), 1.0);
+    }
+
+    #[test]
+    fn basis_colours_skip_the_limit_and_use_the_raw_bulb_colour() {
+        let light = bulb([0.5, 0.5, 0.5], true);
+        let c = light.basis_color([0.0; 3]);
+        // d² = 4: 10 · 2 / 4 · 0.075 · 4.2 · 0.21.
+        let s = BASIS_LIGHT_SCALE * (LIGHT_SCALE * ((10.0 * 2.0) * rcp(4.0)));
+        let expected = 0.5 * s * (BASIS_LIGHT_SCALE * BASIS_OUTPUT_SCALE);
+        assert_eq!(c, [expected; 3]);
+        assert_eq!(bulb([0.5; 3], false).basis_color([0.0; 3]), [0.0; 3]);
+    }
+
+    #[test]
+    fn occluders_mark_cells_from_their_corner_or_rim() {
+        let m = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]];
+        let rect = ObjectOccluder::rect(
+            [2.5, 1.0, 3.5],
+            [0.0, 1.0, 0.0],
+            [0.25, 0.0, 0.0],
+            [0.0, 0.0, 0.25],
+            0.0,
+            m,
+        );
+        let (points, _) = rect.marker_points();
+        assert_eq!(points.len(), 4);
+        assert_eq!(marker_rect(&points), [2, 3, 3, 4]);
+        let tilted = ObjectOccluder::disc([5.0, 1.0, 5.0], [0.0, 0.0, 1.0], 1.0, 0.0, m);
+        let (points, undetermined) = tilted.marker_points();
+        assert!(!undetermined);
+        // Rim points along -y and -x around the centre.
+        assert_eq!(marker_rect(&points), [4, 5, 6, 5]);
+        let flat = ObjectOccluder::disc([5.0, 1.0, 5.0], [0.0, 1.0, 0.0], 1.0, 0.0, m);
+        assert!(flat.marker_points().1);
+        assert_eq!(marker_rect(&[[-1.0, 0.0, 2.0]]), [80, 2, u32::MAX, 2]);
+    }
+
     #[test]
     fn lite_occluders_move_into_lot_space() {
         let m = [
@@ -3568,6 +3950,7 @@ mod tests {
                 color: [1.0, 0.5, 0.25],
             },
             shape: LightShape::BareBulb,
+            state: LightState::new(3, [1.0, 0.5, 0.25], true),
         }];
         let room = RoomPass {
             lights: &lights,
