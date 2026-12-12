@@ -50,6 +50,12 @@ impl StructurePart {
     pub fn lowered(&self) -> bool {
         self.stub
     }
+
+    /// Level whose floor covers this wall-cap range from above, if any. The range is
+    /// hidden whenever that floor is drawn.
+    pub fn under_floor(&self) -> Option<u32> {
+        self.under
+    }
 }
 
 /// Height of the lowered walls shown in [`BuildingView::WallsDown`], in meters.

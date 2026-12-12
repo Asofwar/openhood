@@ -110,7 +110,8 @@ fn camera_hides_near_walls_and_keeps_far_walls_and_floors() -> anyhow::Result<()
         building
             .parts()
             .iter()
-            .filter(|part| !part.lowered())
+            // Every floor is drawn in the exterior view, so caps under a floor stay hidden.
+            .filter(|part| !part.lowered() && part.under_floor().is_none())
             .count()
     );
     assert!(building
