@@ -263,6 +263,8 @@ namespace OpenHood.Compat
         {
             Stage("mount installed resources for managed lookups");
             ResourceBridge.Enable();
+            Stage("bind script window events");
+            UiEventBridge.Enable();
             Stage("bind managed task registration");
             ManagedTaskBridge.EnableLegacyRegistration();
 

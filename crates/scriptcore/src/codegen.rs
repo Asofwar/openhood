@@ -1175,7 +1175,37 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_LoadLayoutAndAddToWindowByIDImpl") => (
             Scalar("u32"),
             &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
-            "crate::windows::load_layout(_arg0, _arg1, _arg2)",
+            "crate::windows::load_layout_by_id(_arg0, _arg1, _arg2, _arg3)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_LoadLayoutImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_layout_detached(_arg0, _arg1, _arg2)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_LoadLayoutAndAddToWindowImpl") => (
+            Scalar("u32"),
+            &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::load_layout_into(_arg0, _arg1, _arg2, _arg3)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_IsWindowAttachedImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32")],
+            "i8::from(crate::windows::is_window_attached(_arg0))",
+        ),
+        ("ScriptCore.UIManager", "UIManager_RegisterCustomControlFactoryImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("i32")],
+            "crate::windows::register_custom_control_factory(_arg0, _arg1 != 0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_RegisterEventImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::register_event(_arg0, _arg1);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DeRegisterEventImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::deregister_event(_arg0, _arg1);",
         ),
         ("ScriptCore.UIManager", "UIManager_GetWindowByExportIDImpl") => (
             Scalar("u32"),
@@ -1965,6 +1995,62 @@ mod tests {
                     {"name": "v", "kind": "u32"}
                 ]),
                 "crate::windows::set_uint32_property(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "UIManager_LoadLayoutAndAddToWindowByIDImpl",
+                "u32",
+                json!([
+                    {"name": "instance", "kind": "u64"},
+                    {"name": "group", "kind": "u32"},
+                    {"name": "type", "kind": "u32"},
+                    {"name": "id", "kind": "u32"}
+                ]),
+                "crate::windows::load_layout_by_id(_arg0, _arg1, _arg2, _arg3)",
+            ),
+            (
+                "UIManager_LoadLayoutImpl",
+                "u32",
+                json!([
+                    {"name": "instance", "kind": "u64"},
+                    {"name": "group", "kind": "u32"},
+                    {"name": "type", "kind": "u32"}
+                ]),
+                "crate::windows::load_layout_detached(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "UIManager_LoadLayoutAndAddToWindowImpl",
+                "u32",
+                json!([
+                    {"name": "instance", "kind": "u64"},
+                    {"name": "group", "kind": "u32"},
+                    {"name": "type", "kind": "u32"},
+                    {"name": "h", "kind": "u32"}
+                ]),
+                "crate::windows::load_layout_into(_arg0, _arg1, _arg2, _arg3)",
+            ),
+            (
+                "UIManager_IsWindowAttachedImpl",
+                "i8",
+                json!([{"name": "h", "kind": "u32"}]),
+                "i8::from(crate::windows::is_window_attached(_arg0))",
+            ),
+            (
+                "UIManager_RegisterCustomControlFactoryImpl",
+                "void",
+                json!([{"name": "id", "kind": "u32"}, {"name": "b", "kind": "i32"}]),
+                "crate::windows::register_custom_control_factory(_arg0, _arg1 != 0);",
+            ),
+            (
+                "UIManager_RegisterEventImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}, {"name": "e", "kind": "u32"}]),
+                "crate::windows::register_event(_arg0, _arg1);",
+            ),
+            (
+                "UIManager_DeRegisterEventImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}, {"name": "e", "kind": "u32"}]),
+                "crate::windows::deregister_event(_arg0, _arg1);",
             ),
             (
                 "UIManager_GetCursorPositionImpl",
