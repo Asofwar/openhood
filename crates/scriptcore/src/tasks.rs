@@ -406,22 +406,32 @@ const SCENE_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 
 /// `GameUtils_WaitForSceneReadiness` (`0xEC1C10`): the waiter registers on
 /// the next message pass (`0xB577AA16`, `0xEC1860`); the renderer then polls
-/// it (`0x6F3E90`) until no matching scene node is building (`0x6F3DC0`) or
-/// its deadline passes. Either way the task receives `true` (`0xEC1940`).
+/// it (`0x6F3E90`) until no scene node of the masked types is building
+/// (`0x6F3DC0`) or its deadline passes. Either way the task receives `true`
+/// (`0xEC1940`). A Sim node stops building once its model is assembled.
 #[no_mangle]
-pub extern "system" fn oh_task_wait_scene_readiness(pending_nodes: u32) -> i8 {
+pub extern "system" fn oh_task_wait_scene_readiness(mask: u32) -> i8 {
+    use std::io::Write;
     crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_scene_readiness", || {
-        vec![pending_nodes.into()]
+        vec![mask.into()]
     });
     if suspend(RunningTask::yield_until_next_pass) != 1 {
         return -1;
     }
-    let deadline = std::time::Instant::now() + SCENE_READINESS_TIMEOUT;
+    let registered = std::time::Instant::now();
+    let deadline = registered + SCENE_READINESS_TIMEOUT;
     loop {
         if suspend(RunningTask::yield_until_next_pass) != 1 {
             return -1;
         }
-        if pending_nodes == 0 || std::time::Instant::now() >= deadline {
+        let building = crate::sim_models::building(mask);
+        let now = std::time::Instant::now();
+        if building == 0 || now >= deadline {
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "BOOT_STAGE\tScene readiness for mask {mask:08X} after {} ms ({building} nodes building)",
+                now.duration_since(registered).as_millis()
+            );
             return 1;
         }
     }

@@ -223,6 +223,15 @@ pub fn load(vfs: &Vfs, preset: Tgi) -> Result<GameCharacter> {
     let bytes = read(vfs, outfit_key)?;
     let outfit =
         sim_presets::parse_simo(&bytes).with_context(|| format!("read outfit {outfit_key}"))?;
+    from_outfit(vfs, outfit_key, outfit)
+}
+
+/// Resolves an outfit read elsewhere, such as from a saved world, against the installed parts.
+pub fn from_outfit(
+    vfs: &Vfs,
+    outfit_key: Tgi,
+    outfit: sim_presets::Outfit,
+) -> Result<GameCharacter> {
     let mut geometry_aliases = BTreeMap::new();
     let mut parts = Vec::new();
     let mut materials: BTreeMap<Tgi, Vec<Complate>> = BTreeMap::new();

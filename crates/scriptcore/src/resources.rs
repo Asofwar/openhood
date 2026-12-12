@@ -130,6 +130,28 @@ pub(super) fn player_vfs() -> Result<&'static Vfs> {
     Ok(PLAYER.get_or_init(|| vfs))
 }
 
+/// Opens a separate owned index of the player's packages, for a worker pool
+/// that needs its own [`Vfs`]. It reuses the shared index cache.
+pub(crate) fn open_player_vfs() -> Result<Vfs> {
+    // The shared mount writes the index cache first; this one then only reads it.
+    player_vfs()?;
+    let game = configured_path("OPENHOOD_GAME_DIR")?;
+    let cache = configured_path("OPENHOOD_BOOT_SCRATCH")?.join("player-index");
+    mount_player_vfs(&game, None, &cache)
+}
+
+/// Reads a saved outfit from the mounted world, or from the player's packages.
+pub(crate) fn saved_outfit_bytes(key: Tgi) -> Option<Vec<u8>> {
+    match save_resource_scope::with_resource(&key, |bytes| Ok(bytes.to_vec())) {
+        Ok(Some(bytes)) => Some(bytes),
+        Ok(None) => player_vfs().ok().and_then(|vfs| {
+            let entry = vfs.get(&key)?;
+            vfs.read(&entry).ok().map(Cow::into_owned)
+        }),
+        Err(_) => None,
+    }
+}
+
 fn mount_player_vfs(
     game: &std::path::Path,
     user: Option<&std::path::Path>,

@@ -3020,6 +3020,22 @@ fn stage_native_world(
             })
             .collect(),
     )?;
+    // Each Sim component requests its outfit model as the world loads (`0x9509D0`).
+    crate::sim_models::start(
+        handles.handle(),
+        saved
+            .objects
+            .iter()
+            .filter(|object| object.sim_component)
+            .map(|object| crate::sim_models::SavedSim {
+                guid: object.guid,
+                outfit: object.sim_outfit,
+                bytes: object
+                    .sim_outfit
+                    .and_then(crate::resources::saved_outfit_bytes),
+            })
+            .collect(),
+    );
     handles.set_footprints(
         saved
             .objects

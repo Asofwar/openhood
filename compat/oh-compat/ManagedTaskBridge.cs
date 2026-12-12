@@ -411,12 +411,10 @@ namespace OpenHood.Compat
         /// <summary>Delivers scene readiness for the masked objects to the original waiting task.</summary>
         public static void WaitForSceneReadiness(uint mask, Delegate callback)
         {
-            const uint SimMask = 0x00200000;
             ulong id = CurrentTask();
             // TS3W waits for scene nodes of the masked types whose model is still building.
-            // OpenHood builds no Sim models, so every restored Sim stays in that state.
-            uint pending = mask == uint.MaxValue || (mask & SimMask) != 0 ? BootTrace.SavedSimObjects() : 0;
-            int result = Native.WaitSceneReadiness(pending);
+            // The native side polls the assembly of the saved Sim models on every pass.
+            int result = Native.WaitSceneReadiness(mask);
             if (result == -1)
                 throw new TaskCancelled();
             if (result != 1)
@@ -675,7 +673,7 @@ namespace OpenHood.Compat
             internal static extern sbyte WaitTimedSavedFrame(ulong lotId, float worldSeconds);
 
             [DllImport(Module, EntryPoint = "oh_task_wait_scene_readiness", ExactSpelling = true)]
-            internal static extern sbyte WaitSceneReadiness(uint pendingNodes);
+            internal static extern sbyte WaitSceneReadiness(uint mask);
 
             [DllImport(Module, EntryPoint = "oh_task_wait_detailed_lots", ExactSpelling = true)]
             internal static extern sbyte WaitDetailedLots(ulong lotId, uint flags);

@@ -678,6 +678,7 @@ impl SavedNativeReader {
 
 impl Drop for SavedNativeReader {
     fn drop(&mut self) {
+        crate::sim_models::clear(self.handle);
         let mut readers = READERS.lock().unwrap_or_else(PoisonError::into_inner);
         if readers
             .active
@@ -2024,6 +2025,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.footprints.remove(&guid);
     reader.components.remove(&guid);
+    crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);
     reader.reset_requests.remove(&guid);
     reader.unmanaged.remove(&guid);
