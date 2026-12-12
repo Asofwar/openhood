@@ -290,14 +290,14 @@ enum LayoutProc {
     ///
     /// `class` is the layout `clsid`: each effect's class id (slot `0x14`
     /// of its interface at `+4`, for example `0x522590` for `Fade`) returns
-    /// it. `time` is `Time` (`0x4F2B0000`, field `+0x18` of the base effect
-    /// table `0xFBADD0`), which the base constructor (`0x5179E0`) sets to 0.
+    /// it. `fields` are the effect's property fields (`effect_schema`), as
+    /// the constructors set them and the layout overrides them.
     Effect {
         moves: bool,
         listed: bool,
         handle: Option<u32>,
         class: u32,
-        time: f32,
+        fields: EffectFields,
     },
     /// `ScrollWindow` (`0x034DEC59`, constructor `0x7EC7D0`), which
     /// `UIManager_SetupScrollbarsImpl` adds: the modes of the scroll bars
@@ -319,6 +319,152 @@ const LAYOUT_VALUE_PROPERTY: u32 = 0x0f3d_0000;
 const LAYOUT_DIMENSIONS_PROPERTY: u32 = 0x0f3d_0001;
 /// An effect's `Time`, which `EffectBase.Duration` reads.
 const EFFECT_TIME_PROPERTY: u32 = 0x4f2b_0000;
+
+/// A property field of an effect in its table type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EffectValue {
+    /// Type 11.
+    Float(f32),
+    /// Type 9.
+    Word(u32),
+    /// Type 2, one byte.
+    Bool(bool),
+    /// Type 17, two floats.
+    Point([f32; 2]),
+    /// A field behind its own accessors (`Rotate`'s axis), which OpenHood
+    /// does not model.
+    Accessor,
+}
+
+impl EffectValue {
+    /// A layout value for a field of this type; `None` when it does not
+    /// parse or the field is not modelled.
+    fn parse(self, text: &str) -> Option<Self> {
+        Some(match self {
+            Self::Float(_) => Self::Float(text.parse().ok()?),
+            Self::Word(_) => Self::Word(
+                number(text.as_bytes()).or_else(|| text.parse::<i32>().ok().map(|v| v as u32))?,
+            ),
+            Self::Bool(_) => Self::Bool(match text {
+                "true" => true,
+                "false" => false,
+                _ => return None,
+            }),
+            Self::Point(_) => {
+                let values: Option<Vec<f32>> = text
+                    .split(',')
+                    .map(|part| part.trim().parse().ok())
+                    .collect();
+                Self::Point(<[f32; 2]>::try_from(values?).ok()?)
+            }
+            Self::Accessor => return None,
+        })
+    }
+}
+
+/// The fields of the `BiState` effect base (descriptor `0xFBAEB4`, class
+/// `0x4F2B639E`) with the values of its constructor (`0x5179E0`): `Time`
+/// (`+0x18`), `Delay` (`+0x1C`), `EndTime` (`+0x28`), the trigger (`+0x2C`,
+/// 1), the interpolation (`+0x30`), the ease times (`+0x34`, `+0x38`),
+/// `Damping` (`+0x3C`, 0.1), the flags `0x4F2B0006` (`+0x61`) and
+/// `0x4F2B0007` (`+0x5C`), and `GroupID` (`+0x68`).
+const EFFECT_BASE_FIELDS: [(u32, EffectValue); 11] = [
+    (EFFECT_TIME_PROPERTY, EffectValue::Float(0.0)),
+    (0x4f2b_0008, EffectValue::Float(0.0)),
+    (0x4f2b_0009, EffectValue::Float(0.0)),
+    (0x4f2b_0001, EffectValue::Word(1)),
+    (0x4f2b_0002, EffectValue::Word(0)),
+    (0x4f2b_0003, EffectValue::Float(0.0)),
+    (0x4f2b_0004, EffectValue::Float(0.0)),
+    (0x4f2b_0005, EffectValue::Float(0.1)),
+    (0x4f2b_0006, EffectValue::Bool(false)),
+    (0x4f2b_0007, EffectValue::Word(0)),
+    (0x4f2b_000a, EffectValue::Word(0)),
+];
+
+/// The fields a `BiState` effect class adds, with its constructor values.
+fn effect_own_fields(class: u32) -> &'static [(u32, EffectValue)] {
+    match class {
+        // `Fade` (`0xFBC7F0`, `0x5224D0`).
+        0x6f2b_6d2c => &[
+            (0x2a6d_0000, EffectValue::Float(1.0)),
+            (0x2a6d_0001, EffectValue::Float(0.0)),
+        ],
+        // `Modulate` (`0x101BAC4`, `0x7E4030`).
+        0xa03b_e1de => &[
+            (0xa03b_e100, EffectValue::Word(u32::MAX)),
+            (0xa03b_e101, EffectValue::Word(u32::MAX)),
+        ],
+        // `GlowModulate` (`0xFBDFE0`, `0x534880`).
+        0x2f8b_bb4d => &[
+            (0x4f2c_0000, EffectValue::Word(u32::MAX)),
+            (0x4f2c_0001, EffectValue::Word(u32::MAX)),
+        ],
+        // `Glide` (`0xFBC9B4`, `0x523610`): `Offset`.
+        0xcf2b_2ad4 => &[(0x4f2c_0000, EffectValue::Point([0.0; 2]))],
+        // `Inflate` (`0xFBD83C`, `0x532B00`): `Scale`.
+        0x4f3d_af02 => &[(0x4f2c_0000, EffectValue::Float(1.0))],
+        // `Rotate` (`0xFBE6CC`, `0x535B10`): `Angle` (`+0x90`) and the axis.
+        0xcf2b_2ad5 => &[
+            (0x4f2c_0103, EffectValue::Float(45.0)),
+            (0x4f2c_0100, EffectValue::Accessor),
+            (0x4f2c_0101, EffectValue::Accessor),
+            (0x4f2c_0102, EffectValue::Accessor),
+        ],
+        _ => &[],
+    }
+}
+
+/// Whether the class derives from the `BiState` effect base. `StaticRotate`
+/// (`0x037D7402`) does not, and OpenHood keeps no fields for it.
+fn bistate_effect(class: u32) -> bool {
+    !effect_own_fields(class).is_empty()
+}
+
+/// The table order `0x5118B0` searches: the base entry first, then the
+/// class's own entries.
+fn effect_schema(class: u32) -> impl Iterator<Item = &'static (u32, EffectValue)> {
+    let base: &[_] = if bistate_effect(class) {
+        &EFFECT_BASE_FIELDS
+    } else {
+        &[]
+    };
+    base.iter().chain(effect_own_fields(class))
+}
+
+/// The property fields of one effect object, in `effect_schema` order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EffectFields([EffectValue; 15]);
+
+impl EffectFields {
+    fn new(class: u32) -> Self {
+        let mut values = [EffectValue::Accessor; 15];
+        for (slot, (_, value)) in values.iter_mut().zip(effect_schema(class)) {
+            *slot = *value;
+        }
+        Self(values)
+    }
+
+    fn position(class: u32, property: u32) -> Option<usize> {
+        effect_schema(class).position(|(id, _)| *id == property)
+    }
+
+    fn get(&self, class: u32, property: u32) -> Option<EffectValue> {
+        Some(self.0[Self::position(class, property)?])
+    }
+
+    /// Writes a value of the field's own type.
+    fn set(&mut self, class: u32, property: u32, value: EffectValue) -> bool {
+        let Some(position) = Self::position(class, property) else {
+            return false;
+        };
+        if std::mem::discriminant(&self.0[position]) != std::mem::discriminant(&value) {
+            return false;
+        }
+        self.0[position] = value;
+        true
+    }
+}
 
 impl LayoutProc {
     fn new(class: Option<u32>) -> Self {
@@ -347,7 +493,7 @@ impl LayoutProc {
             listed,
             handle: None,
             class,
-            time: 0.0,
+            fields: EffectFields::new(class),
         }
     }
 
@@ -362,16 +508,25 @@ impl LayoutProc {
                     listed,
                     handle,
                     class,
-                    ..
+                    mut fields,
                 },
-                EFFECT_TIME_PROPERTY,
-            ) => text.parse().map_or(Self::Other, |time| Self::Effect {
-                moves,
-                listed,
-                handle,
-                class,
-                time,
-            }),
+                _,
+            ) => {
+                // The layout reader skips a property the class table lacks.
+                let Some(old) = fields.get(class, property) else {
+                    return self;
+                };
+                match old.parse(text) {
+                    Some(value) if fields.set(class, property, value) => Self::Effect {
+                        moves,
+                        listed,
+                        handle,
+                        class,
+                        fields,
+                    },
+                    _ => Self::Other,
+                }
+            }
             (Self::Simple(_), LAYOUT_VALUE_PROPERTY) => {
                 text.parse().map_or(Self::Other, Self::Simple)
             }
@@ -636,8 +791,18 @@ struct WindowRegistry {
     next_hook: u32,
     hooks: BTreeMap<u32, (u32, bool)>,
     /// Effects that `UIManager_EffectListGenericImpl` registered in the
-    /// handle table: class id and `Time`.
-    effects: BTreeMap<u32, (u32, f32)>,
+    /// handle table.
+    effects: BTreeMap<u32, EffectHandle>,
+}
+
+/// A handle table entry of an effect (`0x76AA60`): the window whose
+/// procedure list holds the effect, its position there, and the count of
+/// registrations that `UIManager_DestroyEffectImpl` has not yet removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EffectHandle {
+    window: u32,
+    position: usize,
+    references: u32,
 }
 
 impl WindowRegistry {
@@ -959,6 +1124,29 @@ impl WindowRegistry {
         children.insert(position, handle);
         self.windows.get_mut(&parent)?.children = children;
         Some(())
+    }
+
+    /// The class and fields of the effect a live effect handle names.
+    fn effect(&self, handle: u32) -> Option<(u32, EffectFields)> {
+        let entry = self.effects.get(&handle)?;
+        match self.windows.get(&entry.window)?.layouts.get(entry.position)? {
+            LayoutProc::Effect { class, fields, .. } => Some((*class, *fields)),
+            _ => None,
+        }
+    }
+
+    /// The fields of the effect a live effect handle names, for writing.
+    fn effect_mut(&mut self, handle: u32) -> Option<(u32, &mut EffectFields)> {
+        let entry = *self.effects.get(&handle)?;
+        match self
+            .windows
+            .get_mut(&entry.window)?
+            .layouts
+            .get_mut(entry.position)?
+        {
+            LayoutProc::Effect { class, fields, .. } => Some((*class, fields)),
+            _ => None,
+        }
     }
 
     fn allocate(&mut self) -> Option<u32> {
@@ -1785,7 +1973,11 @@ pub(crate) fn class_id(handle: u32) -> u32 {
 
 fn class_id_with(registry: &WindowRegistry, handle: u32) -> u32 {
     registry.windows.get(&handle).map_or_else(
-        || registry.effects.get(&handle).map_or(0, |&(class, _)| class),
+        || {
+            registry
+                .effect(handle)
+                .map_or(0, |(class, _)| class)
+        },
         |window| window.class,
     )
 }
@@ -2465,8 +2657,11 @@ const EFFECT_LIST_COUNT: u32 = 5;
 /// answer `0x8F2B630B` or `BiState`'s `0x8239C2F`. Operation 5 returns the
 /// count, operation 3 the handle of the effect at `index` (handle table
 /// slot `0xC8`, prefix `0x30`) or 0 past the end, and operations above 5
-/// return 0. Adding, removing and finding an effect (0, 1, 2, 4) are not
-/// modelled, nor a list with a procedure OpenHood does not know.
+/// return 0. Operation 3 adds a reference to the effect (slot 0) and
+/// registers it; an effect that already has a handle keeps it and its
+/// registration count goes up (`0x76AB85`). Adding, removing and finding an
+/// effect (0, 1, 2, 4) are not modelled, nor a list with a procedure
+/// OpenHood does not know.
 fn effect_list_with(
     registry: &mut WindowRegistry,
     handle: u32,
@@ -2500,16 +2695,12 @@ fn effect_list_with(
     else {
         return Some(0);
     };
-    let LayoutProc::Effect {
-        handle: known,
-        class,
-        time,
-        ..
-    } = window.layouts[position]
-    else {
+    let LayoutProc::Effect { handle: known, .. } = window.layouts[position] else {
         return Some(0);
     };
     if let Some(known) = known {
+        let entry = registry.effects.get_mut(&known)?;
+        entry.references = entry.references.checked_add(1)?;
         return Some(known as i32);
     }
     let effect = registry.allocate()?;
@@ -2518,7 +2709,14 @@ fn effect_list_with(
     {
         *handle = Some(effect);
     }
-    registry.effects.insert(effect, (class, time));
+    registry.effects.insert(
+        effect,
+        EffectHandle {
+            window: handle,
+            position,
+            references: 1,
+        },
+    );
     Some(effect as i32)
 }
 
