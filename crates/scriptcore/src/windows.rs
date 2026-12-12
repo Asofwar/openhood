@@ -2138,11 +2138,19 @@ pub(crate) fn uint32_property(handle: u32, property: u32) -> Option<u32> {
     if handle == MAIN_WINDOW {
         return None;
     }
-    let windows = lock(&WINDOWS);
-    let window = windows.windows.get(&handle)?;
+    uint32_field(&lock(&WINDOWS), handle, property)
+}
+
+fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option<u32> {
+    let window = registry.windows.get(&handle)?;
     match property {
         FLAGS_PROPERTY => Some(window.flags),
         ID_PROPERTY => Some(window.id),
+        // The three custom proxy classes have `CustomControlID` as a plain
+        // unsigned field (`0x100E2C4`, `0x100E58C`, `0x100E860`).
+        CUSTOM_CONTROL_ID_PROPERTY if CUSTOM_PROXY_CLASSES.contains(&window.class) => {
+            Some(window.custom)
+        }
         _ => window.properties.get(&property)?.word(),
     }
 }
@@ -2932,6 +2940,27 @@ mod tests {
         center_layout(0.5, [5.0, 0.0, 5.0, 9.0], &mut area);
         assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(moved(LayoutProc::Other, [0.0; 4]), None);
+    }
+
+    #[test]
+    fn custom_proxies_answer_their_custom_control_id() {
+        let mut registry = WindowRegistry::new();
+        let (proxy, _) = registry.create(CUSTOM_PROXY_CLASSES[1]).unwrap();
+        let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
+        assert_eq!(
+            uint32_field(&registry, proxy, CUSTOM_CONTROL_ID_PROPERTY),
+            Some(0)
+        );
+        registry.set_layout_property(proxy, CUSTOM_CONTROL_ID_PROPERTY, 0x0396_1f14);
+        registry.set_layout_property(plain, CUSTOM_CONTROL_ID_PROPERTY, 0x0396_1f14);
+        assert_eq!(
+            uint32_field(&registry, proxy, CUSTOM_CONTROL_ID_PROPERTY),
+            Some(0x0396_1f14)
+        );
+        assert_eq!(
+            uint32_field(&registry, plain, CUSTOM_CONTROL_ID_PROPERTY),
+            None
+        );
     }
 
     #[test]
