@@ -40,9 +40,10 @@ impl StructurePart {
 
 /// Height of the lowered walls shown in [`BuildingView::WallsDown`], in meters.
 ///
-/// Provisional: the value is not read from game data and still has to be matched
-/// against a walls-down capture of the original client.
-pub const WALLS_DOWN_HEIGHT: f32 = 0.25;
+/// Matched by eye against walls-down captures of the original client (Monotone,
+/// 2026-12-12): the lowered wall measured 0.12-0.2 m against a counter (about 0.9 m)
+/// and a chair seat (about 0.45 m) at the same depth. Not read from game data.
+pub const WALLS_DOWN_HEIGHT: f32 = 0.15;
 
 /// Shows the full building or opens a particular level by its authored ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
