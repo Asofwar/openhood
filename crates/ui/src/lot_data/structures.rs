@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use glam::{Vec2, Vec3};
@@ -138,8 +138,25 @@ impl Structures {
             .iter()
             .map(|part| Some(slots[&part.material]))
             .collect();
-        let materials =
-            renderer.upload_images(device, queue, &images.into_values().collect::<Vec<_>>());
+        // Gables sample the lot's distance-model atlas, which stores its colors without
+        // sRGB encoding like the other baked lot atlases.
+        let baked: BTreeSet<_> = self
+            .parts
+            .iter()
+            .filter(|part| part.kind == StructureKind::Gable)
+            .map(|part| part.material)
+            .collect();
+        let images: Vec<_> = images
+            .iter()
+            .map(|(id, image)| {
+                if baked.contains(id) {
+                    renderer.upload_baked_lot_image(device, queue, image)
+                } else {
+                    renderer.upload_image(device, queue, image)
+                }
+            })
+            .collect();
+        let materials = renderer.bind_images(&images);
         let mut gpu = renderer.upload(device, &self.mesh, &materials, &assignments)?;
         let lighting: Vec<_> = self.parts.iter().map(|part| part.lighting).collect();
         renderer.set_mesh_part_lighting(device, &mut gpu, &lighting)?;
@@ -208,7 +225,11 @@ impl Structures {
                     RoofVisibility::Always => true,
                     RoofVisibility::ExteriorOnly | RoofVisibility::Hidden => selected.is_none(),
                 };
-                return shown.then_some(index);
+                // Outer and inner gable copies share a plane; show the one facing the eye.
+                let facing = part.facing.is_none_or(|(origin, normal, front)| {
+                    ((eye - origin).dot(normal) >= 0.) == front
+                });
+                return (shown && facing).then_some(index);
             }
             // Only walls have lowered copies; floors are shared by every view.
             if part.kind == StructureKind::Wall && part.stub != walls_down {
@@ -294,6 +315,9 @@ pub(super) struct RoofWalls {
     pub roof_id: u32,
     pub material: u32,
     pub faces: Vec<RoofWallFace>,
+    /// Point on the end plane, its outward normal, and whether these faces are the outer
+    /// copy. Each copy is drawn only while the eye is on its side of the plane.
+    pub facing: Option<(Vec2, Vec2, bool)>,
 }
 
 #[derive(Default)]
@@ -601,7 +625,7 @@ pub(super) fn prepare_structures_with_details(
                     level: roof.level,
                     material: walls.material,
                     cut_plane: None,
-                    facing: None,
+                    facing: walls.facing,
                     stub: false,
                     lighting: PartLighting::Exterior,
                 },
@@ -924,6 +948,7 @@ mod tests {
                 [[6., 3.12, 4.], [6., 3.12, 14.], [6., 4.37, 9.]],
                 [[0.; 2]; 3],
             )],
+            facing: None,
         }];
         let structures = prepare_structures_with_details(
             &lot,
@@ -955,6 +980,55 @@ mod tests {
         );
         assert!(kinds(BuildingView::Cutaway(1), RoofVisibility::ExteriorOnly)?.is_empty());
         assert!(kinds(BuildingView::WallsDown(1), RoofVisibility::Hidden)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn gable_copies_are_each_drawn_only_from_their_own_side() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let roof = &lot.roofs[0];
+        // The end plane is x = 6 and its outside is toward -x. The outer copy is wound
+        // to face -x and the inner copy is the same triangle wound the other way.
+        let outer = [[6., 3.12, 4.], [6., 3.12, 14.], [6., 4.37, 9.]];
+        let inner = [outer[1], outer[0], outer[2]];
+        let gable = |positions, front| RoofWalls {
+            roof_id: roof.id,
+            material: roof.material,
+            faces: vec![(positions, [[0.; 2]; 3])],
+            facing: Some((Vec2::new(6., 4.), Vec2::NEG_X, front)),
+        };
+        let structures = prepare_structures_with_details(
+            &lot,
+            &[gable(outer, true), gable(inner, false)],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &RoomSurfaces::default(),
+            &BTreeMap::new(),
+            None,
+        )?
+        .unwrap();
+        let mesh = structures.mesh();
+        for (eye, expected_normal_x) in [([0., 30., 9.], -1.), ([10., 30., 9.], 1.)] {
+            let mut visible = Vec::new();
+            structures.visible_parts(
+                eye,
+                BuildingView::Exterior,
+                RoofVisibility::Hidden,
+                &mut visible,
+            )?;
+            let gables: Vec<_> = visible
+                .into_iter()
+                .filter(|&index| structures.parts[index].kind == StructureKind::Gable)
+                .collect();
+            assert_eq!(gables.len(), 1, "exactly one copy from {eye:?}");
+            let range = mesh.parts[gables[0]].clone();
+            for &index in &mesh.triangles[range.start as usize..range.end as usize] {
+                let vertex = &mesh.vertices[index as usize];
+                // The visible copy's winding normal points at the eye.
+                assert_eq!(vertex.normal, [expected_normal_x, 0., 0.]);
+                assert!((eye[0] - vertex.position[0]) * vertex.normal[0] > 0.);
+            }
+        }
         Ok(())
     }
 
