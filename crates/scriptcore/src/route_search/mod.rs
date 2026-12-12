@@ -174,6 +174,8 @@ impl<W: SearchWorld> RouteSearch for TsRouteSearch<'_, W> {
                 .map(|point| GoalCandidate {
                     position: point.xyz(),
                     direction: [point.facing[0], point.facing[1], point.facing[2]],
+                    weight: point.weight,
+                    level: point.level,
                     slot_hash: point.slot_hash,
                     tag: point.tag,
                 })
