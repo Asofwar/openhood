@@ -44,6 +44,28 @@ type Pose = ([f32; 4], [f32; 4]);
 #[derive(Default)]
 pub(crate) struct SearchCache(OnceLock<Option<SavedLots>>);
 
+#[cfg(native_stubs)]
+impl SearchCache {
+    /// Use the standard room definition also used to mount saved objects.
+    pub(crate) fn movement_location(
+        &self,
+        lot: u64,
+        position: [f32; 3],
+    ) -> Result<([f32; 2], i32, Option<i16>), Unsupported> {
+        let data = self.0.get().and_then(Option::as_ref).ok_or(Unsupported)?;
+        let view = data.lots.iter().find(|l| l.id == lot).ok_or(Unsupported)?;
+        let local = view.local(position);
+        let level = view.floor_level_checked(local, false)?;
+        let point = [local.x, local.z];
+        let grids = data.grids.iter().find(|g| g.id == lot).ok_or(Unsupported)?;
+        let room = grids
+            .room_grid(0)
+            .ok()
+            .and_then(|rooms| rooms.room(point, view.layer(level)?));
+        Ok((point, level, room))
+    }
+}
+
 struct SavedLots {
     lots: Arc<[LotView]>,
     cells: Arc<OnceLock<super::height::LotCells>>,

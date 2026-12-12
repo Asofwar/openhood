@@ -11,6 +11,8 @@ mod polygons;
 #[cfg(native_stubs)]
 mod setup;
 mod shore;
+#[cfg(native_stubs)]
+pub(crate) use polygons::inside as point_inside;
 pub(crate) use polygons::{bounds, overlap};
 #[cfg(test)]
 mod tests;

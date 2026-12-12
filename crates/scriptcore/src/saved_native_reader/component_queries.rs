@@ -128,14 +128,22 @@ impl SavedComponents {
         }
     }
 
-    pub(super) fn set_route_body(&mut self, simple: bool) {
-        if let Some(tracks) = self
-            .animation
+    fn scuba_tracks(&mut self) -> Option<&mut AnimationTracks> {
+        self.animation
             .as_mut()
             .filter(|tracks| tracks.flags & SCUBA != 0)
-        {
+    }
+
+    pub(super) fn set_route_body(&mut self, simple: bool) {
+        if let Some(tracks) = self.scuba_tracks() {
             tracks.flags |= SCUBA_ROUTE;
             tracks.set_flag(SCUBA_NON_SIMPLE_BODY, !simple);
+        }
+    }
+
+    pub(super) fn clear_route_body(&mut self) {
+        if let Some(tracks) = self.scuba_tracks() {
+            tracks.flags &= !(SCUBA_ROUTE | SCUBA_NON_SIMPLE_BODY);
         }
     }
 
@@ -852,6 +860,24 @@ mod tests {
         assert_eq!(object.animation_flags(), Some(initial | (3 << 19)));
         assert!(object.has_pose());
         assert!(object.animation.unwrap().has(5));
+    }
+
+    #[test]
+    fn route_stop_reads_the_current_scuba_flag_before_clearing_both_body_bits() {
+        let mut object = SavedComponents::default();
+        object.clear_route_body();
+        assert_eq!(object.animation_flags(), None);
+        let mut tracks = AnimationTracks::default();
+        tracks.force_discontinuous_on_parenting(false);
+        object.animation = Some(tracks);
+        object.set_scuba(true);
+        object.set_route_body(false);
+        object.set_scuba(false);
+        object.clear_route_body();
+        assert_eq!(object.animation_flags(), Some(8 | (1 << 17) | (6 << 19)));
+        object.set_scuba(true);
+        object.clear_route_body();
+        assert_eq!(object.animation_flags(), Some(8 | (1 << 17) | (1 << 19)));
     }
 
     #[test]

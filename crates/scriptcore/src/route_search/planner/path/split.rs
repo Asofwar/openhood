@@ -5,7 +5,7 @@ use super::super::{
     job::{PlanParams, SubPathRecord},
     RoutingJob,
 };
-use super::{PathPlan, PathWorld, PlanNode, Unsupported};
+use super::{PathPlan, PathWorld, PlanNode, RoutingPath, Unsupported};
 use crate::route_search::options::RouteOptions;
 
 const WALK: u32 = 0xC660_0B67;
@@ -15,6 +15,26 @@ const SAIL: u32 = 0x8D43_950A;
 const APPROACH: u32 = 0x5066_0D52;
 const TRANSITION: u32 = 0x443F_45CE;
 const SPECIAL: u32 = 0xE15C_AFC5;
+const SWIM: u32 = 0x9A00_B7CC;
+const SURFACE: u32 = 0xE99B_65D5;
+const EXTRA_WATER: u32 = 0x89A9_F6D7;
+
+impl RoutingPath {
+    /// Whether the controller can continue without breaking this movement
+    /// chain. The relation between movement types is directional.
+    pub(crate) fn continues_to(&self, next: &Self) -> bool {
+        match (self.hash, next.hash) {
+            (SAIL, target) => target == SAIL,
+            (_, SAIL | ROAD | ALT_ROAD)
+            | (APPROACH | SURFACE, WALK | APPROACH)
+            | (WALK, SPECIAL | SURFACE | EXTRA_WATER)
+            | (SPECIAL, WALK | SPECIAL | APPROACH)
+            | (SWIM, APPROACH)
+            | (EXTRA_WATER, WALK) => false,
+            _ => true,
+        }
+    }
+}
 
 fn record(hash: u32, end: usize, keep_value: bool) -> SubPathRecord {
     SubPathRecord {
@@ -83,9 +103,9 @@ fn approach(
 
 fn water_run(n: &PlanNode, swim: bool, sail_allowed: bool, extra: bool) -> Option<(u16, u32)> {
     match n.kind {
-        0 | 6 if swim && n.flags & 0x100 != 0 => Some((0x100, 0x9A00_B7CC)),
-        0 | 6 | 13 if (swim || sail_allowed) && n.flags & 0x80 != 0 => Some((0x80, 0xE99B_65D5)),
-        0 | 6 if extra && n.flags & 0x200 != 0 => Some((0x200, 0x89A9_F6D7)),
+        0 | 6 if swim && n.flags & 0x100 != 0 => Some((0x100, SWIM)),
+        0 | 6 | 13 if (swim || sail_allowed) && n.flags & 0x80 != 0 => Some((0x80, SURFACE)),
+        0 | 6 if extra && n.flags & 0x200 != 0 => Some((0x200, EXTRA_WATER)),
         _ => None,
     }
 }

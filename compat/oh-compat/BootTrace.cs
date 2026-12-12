@@ -456,7 +456,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the saved query lookup.");
             if (EnableSavedQueryCountLookup(Marshal.GetFunctionPointerForDelegate(savedQueryCountLookup)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved query count lookup.");
-            RouteLockBridge.EnablePortalLocked();
+            RouteLockBridge.EnableCallbacks();
             if (EnableObjectFactory(Marshal.GetFunctionPointerForDelegate(createObjectProxy),
                 Marshal.GetFunctionPointerForDelegate(removeObjectProxy)) != 1)
                 throw new InvalidOperationException("Unable to initialize the object factory.");

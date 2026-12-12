@@ -24,6 +24,9 @@ pub enum Error {
 #[derive(Debug)]
 pub struct Key<T> {
     pub frame: u16,
+    /// Original sign and interpolation flags. Bit 7 suppresses the transition
+    /// to this key when sampling root motion.
+    pub flags: u16,
     pub value: T,
 }
 
@@ -61,6 +64,18 @@ pub fn name(data: &[u8]) -> Result<&str, Error> {
 
 /// Decodes the version 2 pose and scalar channels from a CLIP resource.
 pub fn parse(data: &[u8]) -> Result<Clip<'_>, Error> {
+    parse_channels(data, false)
+}
+
+/// Read only the special channels that move the actor. This target is
+/// independent of the root joint of a particular skeleton. A stationary
+/// clip still has a duration, even when no motion channels are enabled.
+pub fn parse_root_motion(data: &[u8]) -> Result<Clip<'_>, Error> {
+    parse_channels(data, true)
+}
+
+fn parse_channels(data: &[u8], root_only: bool) -> Result<Clip<'_>, Error> {
+    const ROOT_MOTION: u32 = 0x2af0_a8ae;
     let section = section(data)?;
     let name = section_name(section)?;
     let seconds_per_frame = float(section, 16, "frame duration")?;
@@ -78,10 +93,14 @@ pub fn parse(data: &[u8]) -> Result<Clip<'_>, Error> {
         return Err(Error::Invalid("channel directory range"));
     }
     let frames_start = payload + floats.len();
-    let mut channels = Vec::with_capacity(count);
+    let motion = root_only && word(data, 28, "clip flags")? & 2 != 0;
+    let mut channels = Vec::with_capacity(if root_only { 2 } else { count });
     let mut channel_ranges = BTreeMap::new();
     for rule in rules.chunks_exact(20) {
         let joint = word(rule, 4, "channel target")?;
+        if root_only && (!motion || joint != ROOT_MOTION) {
+            continue;
+        }
         let encoding = half(rule, 18, "channel encoding")?;
         let count = half(rule, 16, "key count")? as usize;
         let values = match (encoding, count) {
@@ -135,6 +154,13 @@ fn decode_channel(
     scale: f32,
 ) -> Result<Values, Error> {
     let decode = |signs: u16, index: usize, value: f32| {
+        let value = match signs & 0x70 {
+            _ if encoding == 0x0705 => value,
+            flags if flags & 0x10 != 0 => 0.,
+            flags if flags & 0x20 != 0 => 1.,
+            0x40 => f32::from(index == 3),
+            _ => value,
+        };
         let signed = if signs & (1 << index) == 0 {
             value
         } else {
@@ -151,6 +177,11 @@ fn decode_channel(
         0x0103 => Ok(Values::Translation(keys(bytes, stride, |frame, signs| {
             let mut values = [0.; 3];
             for (i, value) in values.iter_mut().enumerate() {
+                if signs & 0x70 != 0 {
+                    // Constant vectors do not reference the indexed table.
+                    *value = decode(signs, i, 0.)?;
+                    continue;
+                }
                 let index = half(frame, 4 + i * 2, "indexed component")?;
                 let component = float(floats, usize::from(index) * 4, "indexed component")
                     .map_err(|error| match error {
@@ -165,7 +196,7 @@ fn decode_channel(
             let packed = word(frame, 4, "packed translation")?;
             let mut values = [0.; 3];
             for (i, value) in values.iter_mut().enumerate() {
-                let component = ((packed >> (i * 10)) & 1023) as f32 / 1023.;
+                let component = ((packed >> (i * 10)) & 1023) as f32 * (1. / 1023.);
                 *value = decode(signs, i, component)?;
             }
             Ok(values)
@@ -174,7 +205,7 @@ fn decode_channel(
             let mut values = [0.; 4];
             for (i, value) in values.iter_mut().enumerate() {
                 let component =
-                    f32::from(half(frame, 4 + i * 2, "packed rotation")? & 4095) / 4095.;
+                    f32::from(half(frame, 4 + i * 2, "packed rotation")? & 4095) * (1. / 4095.);
                 *value = decode(signs, i, component)?;
             }
             Ok(values)
@@ -203,6 +234,7 @@ fn keys<T>(
             let signs = half(bytes, 2, "key signs")?;
             Ok(Key {
                 frame,
+                flags: signs,
                 value: decode(bytes, signs)?,
             })
         })

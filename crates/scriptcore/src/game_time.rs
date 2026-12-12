@@ -1,3 +1,4 @@
+use oh_scripthost::task_runtime::TaskRuntime;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -11,6 +12,8 @@ struct LiveClock {
     last_frame: Instant,
     horizon: u64,
     pending_seconds: f32,
+    // None while a callback can reenter the bridge, or after a failed delivery.
+    routed_through: Option<u64>,
 }
 
 struct GameTime {
@@ -38,8 +41,17 @@ impl GameTime {
             last_frame: now,
             horizon,
             pending_seconds: 0.0,
+            routed_through: Some(horizon),
         });
         true
+    }
+
+    fn next_live_frame(&mut self, now: Instant) -> Option<u64> {
+        let live = self.live.as_ref()?;
+        if live.routed_through != Some(live.horizon) {
+            return None;
+        }
+        self.next_frame(now)
     }
 
     fn next_frame(&mut self, now: Instant) -> Option<u64> {
@@ -67,6 +79,55 @@ impl GameTime {
 }
 
 static GAME_TIME: Mutex<GameTime> = Mutex::new(GameTime::new());
+
+#[cfg(native_stubs)]
+pub(crate) fn dispatch_routes(runtime: &TaskRuntime) -> bool {
+    dispatch_interval(
+        &GAME_TIME,
+        runtime,
+        crate::saved_native_reader::advance_routes,
+    )
+}
+
+// Steering receives the whole frame interval once, before the frame's tasks.
+fn dispatch_interval(
+    clock: &Mutex<GameTime>,
+    runtime: &TaskRuntime,
+    advance: impl FnOnce(u64, f32) -> bool,
+) -> bool {
+    let Ok(now) = runtime.now() else {
+        return false;
+    };
+    let state = || clock.lock().unwrap_or_else(PoisonError::into_inner);
+    let end = {
+        let mut time = state();
+        let Some(live) = time.live.as_mut() else {
+            return true;
+        };
+        if live.routed_through != Some(now) {
+            return false;
+        }
+        if live.horizon == now {
+            return true;
+        }
+        live.routed_through = None;
+        live.horizon
+    };
+
+    // The managed listener can read the clock, register a worker or wake a task.
+    if !advance(end, (end - now) as f32 * TICK_SECONDS) {
+        return false;
+    }
+    let mut time = state();
+    let Some(live) = time.live.as_mut() else {
+        return false;
+    };
+    if live.horizon != end || live.routed_through.is_some() {
+        return false;
+    }
+    live.routed_through = Some(end);
+    true
+}
 
 fn state() -> MutexGuard<'static, GameTime> {
     GAME_TIME.lock().unwrap_or_else(PoisonError::into_inner)
@@ -107,7 +168,7 @@ pub extern "system" fn oh_saved_clock_start(horizon: u64) -> i32 {
 /// Samples one live frame against elapsed real time, or returns a failure sentinel.
 #[no_mangle]
 pub extern "system" fn oh_saved_clock_next_frame() -> u64 {
-    state().next_frame(Instant::now()).unwrap_or(u64::MAX)
+    state().next_live_frame(Instant::now()).unwrap_or(u64::MAX)
 }
 
 /// Releases a live clock at workload or scene shutdown.
@@ -119,7 +180,168 @@ pub extern "system" fn oh_saved_clock_stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_scripthost::scheduler::FirstPermit;
     use std::time::Duration;
+
+    #[test]
+    fn a_second_frame_cannot_overwrite_a_pending_interval() {
+        let mut time = GameTime::new();
+        let start = Instant::now();
+        assert!(time.start(100, start));
+        assert_eq!(
+            time.next_live_frame(start + Duration::from_millis(105)),
+            Some(103)
+        );
+        assert_eq!(
+            time.next_live_frame(start + Duration::from_millis(213)),
+            None
+        );
+    }
+
+    #[test]
+    fn one_interval_precedes_the_workers_and_events_can_wake_parked_tasks() {
+        let start = Instant::now();
+        let tick = u64::from(u32::MAX) + 1;
+        let runtime = TaskRuntime::new(tick);
+        let sleeping = runtime.register_worker(7, FirstPermit::Waiting).unwrap();
+        let due = runtime.register_worker(9, FirstPermit::Waiting).unwrap();
+        assert!(runtime.resume_after(9, 2).unwrap());
+        let clock = Mutex::new(GameTime::new());
+        let mut calls = Vec::new();
+        assert!(clock.lock().unwrap().start(tick, start));
+        let end = clock
+            .lock()
+            .unwrap()
+            .next_live_frame(start + Duration::from_millis(105))
+            .unwrap();
+        assert_eq!(end, tick + 3);
+        runtime.begin_pass().unwrap();
+        assert!(dispatch_interval(&clock, &runtime, |horizon, seconds| {
+            calls.push((horizon, seconds));
+            assert_eq!(runtime.now().unwrap(), tick);
+            assert_eq!(clock.try_lock().unwrap().next_live_frame(start), None);
+            assert!(!dispatch_interval(&clock, &runtime, |_, _| panic!(
+                "recursive movement"
+            )));
+            runtime.wake(7).unwrap()
+        }));
+        assert_eq!(calls, [(tick + 3, 0.10000001)]);
+        assert_eq!(runtime.dispatch(end).unwrap(), Some(7));
+        assert_eq!(runtime.now().unwrap(), tick);
+        sleeping
+            .wait_for_start()
+            .unwrap()
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(runtime.dispatch(end).unwrap(), Some(9));
+        assert_eq!(runtime.now().unwrap(), tick + 2);
+        due.wait_for_start().unwrap().unwrap().finish().unwrap();
+        assert_eq!(runtime.dispatch(end).unwrap(), None);
+        assert!(dispatch_interval(&clock, &runtime, |_, _| panic!(
+            "duplicate movement"
+        )));
+    }
+
+    #[test]
+    fn only_live_elapsed_ticks_move_routes_including_capped_backlog() {
+        let clock = Mutex::new(GameTime::new());
+        let runtime = TaskRuntime::new(5);
+        let start = Instant::now();
+        let mut intervals = Vec::new();
+        let mut deliver = || {
+            assert!(dispatch_interval(&clock, &runtime, |end, seconds| {
+                intervals.push((end, seconds));
+                true
+            }));
+        };
+        deliver();
+        assert!(clock.lock().unwrap().start(5, start));
+        for (ms, scale, paused, expected) in [
+            (12, 1.0, false, 5),
+            (42, 1.0, false, 6),
+            (72, 1.0, true, 6),
+            (102, 0.0, false, 6),
+            (250, 10.0, false, 16),
+            (250, 10.0, false, 26),
+            (250, 10.0, false, 26),
+        ] {
+            {
+                let mut time = clock.lock().unwrap();
+                time.scale = scale;
+                time.paused = paused;
+                assert_eq!(
+                    time.next_live_frame(start + Duration::from_millis(ms)),
+                    Some(expected)
+                );
+            }
+            deliver();
+            assert_eq!(runtime.dispatch(expected).unwrap(), None);
+        }
+        clock.lock().unwrap().live = None;
+        deliver();
+        assert_eq!(
+            intervals,
+            [(6, 0.033333335), (16, 0.33333334), (26, 0.33333334)]
+        );
+    }
+
+    #[test]
+    fn out_of_sync_or_failed_route_steps_do_not_replay_events() {
+        let mut time = GameTime::new();
+        let start = Instant::now();
+        assert!(time.start(100, start));
+        assert_eq!(
+            time.next_live_frame(start + Duration::from_millis(40)),
+            Some(101)
+        );
+        let clock = Mutex::new(time);
+        let runtime = TaskRuntime::new(99);
+        assert!(!dispatch_interval(&clock, &runtime, |_, _| panic!(
+            "clock mismatch"
+        )));
+        assert_eq!(runtime.dispatch(100).unwrap(), None);
+        let mut calls = 0;
+        assert!(!dispatch_interval(&clock, &runtime, |_, _| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 1);
+        assert!(!dispatch_interval(&clock, &runtime, |_, _| panic!(
+            "replayed after failure"
+        )));
+        assert_eq!(
+            clock
+                .lock()
+                .unwrap()
+                .next_live_frame(start + Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn only_reachable_ticks_are_delivered_and_a_restarted_clock_survives_the_callback() {
+        let last_tick = i64::MAX as u64;
+        let start = Instant::now();
+        let mut time = GameTime::new();
+        assert!(time.start(last_tick - 2, start));
+        assert_eq!(
+            time.next_live_frame(start + Duration::from_secs(1)),
+            Some(last_tick)
+        );
+        let clock = Mutex::new(time);
+        let runtime = TaskRuntime::new(last_tick - 2);
+        assert!(!dispatch_interval(&clock, &runtime, |end, seconds| {
+            assert_eq!((end, seconds), (last_tick, 0.06666667));
+            let mut time = clock.try_lock().unwrap();
+            time.live = None;
+            time.start(last_tick, start)
+        }));
+        assert_eq!(
+            clock.lock().unwrap().next_live_frame(start),
+            Some(last_tick)
+        );
+    }
 
     #[test]
     fn native_controls_keep_scale_speed_level_and_pause_independent() {

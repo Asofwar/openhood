@@ -163,6 +163,7 @@ struct SpeciesRow {
     rig: Option<Tgi>,
     rect: Option<[f32; 4]>,
     steering: Option<[f32; 3]>,
+    sides: Option<[f32; 4]>,
 }
 
 /// A named resource can end in an explicit hexadecimal hash after the last underscore.
@@ -238,12 +239,18 @@ impl DynamicAvoidanceDefinitions {
                 };
                 let [forward, backward, width] = [40, 44, 48].map(number);
                 let steering = [24, 0, 20].map(number);
+                let sides = [4, 8, 12, 16].map(number);
                 rows.insert(
                     key,
-                    (rig_key(name), [width, forward, width, -backward], steering),
+                    (
+                        rig_key(name),
+                        [width, forward, width, -backward],
+                        steering,
+                        sides,
+                    ),
                 );
             })?;
-            for (key, (rig, rect, steering)) in rows {
+            for (key, (rig, rect, steering, sides)) in rows {
                 definitions
                     .entry(key)
                     .and_modify(|previous: &mut SpeciesRow| {
@@ -252,11 +259,13 @@ impl DynamicAvoidanceDefinitions {
                         }
                         merge(&mut previous.rect, rect);
                         merge(&mut previous.steering, steering);
+                        merge(&mut previous.sides, sides);
                     })
                     .or_insert(SpeciesRow {
                         rig,
                         rect: Some(rect),
                         steering: Some(steering),
+                        sides: Some(sides),
                     });
             }
         }
@@ -292,6 +301,13 @@ impl DynamicAvoidanceDefinitions {
     pub fn steering(&self, flags: u32) -> Option<[f32; 3]> {
         self.selected(flags)
             .map_or(Some([0., 0., 0.12]), |row| row.steering)
+    }
+
+    /// Body extents along local +X, +Z, -X and -Z before any expansion.
+    /// Returns `None` when mounted definitions disagree on these extents.
+    pub fn sides(&self, flags: u32) -> Option<[f32; 4]> {
+        self.selected(flags)
+            .map_or(Some([DEFAULT_SIDE; 4]), |row| row.sides)
     }
 }
 
@@ -392,6 +408,19 @@ mod tests {
         let shape = species_box(&bytes, 0x520).unwrap().unwrap();
         assert_eq!(shape.centre, [0.0, 0.5, 0.0]);
         assert_eq!(shape.half, [0.25, 0.5, 0.25]);
+    }
+
+    #[test]
+    fn obstacle_sides_use_the_original_offsets_and_conflict_independently() {
+        let a = fixture(&[(0x520, [0.111, 0.222, 1.5, 0.002, 2.])]);
+        let b = fixture(&[(0x520, [0.110, 0.222, 1.5, 0.002, 2.])]);
+        let table = DynamicAvoidanceDefinitions::read([a.as_slice()]).unwrap();
+        assert_eq!(table.sides(0x520), Some([0.111, 0.222, 1.5, 0.002]));
+        assert_eq!(table.sides(0x420), Some([0.25; 4]));
+        let mixed = DynamicAvoidanceDefinitions::read([a.as_slice(), &b]).unwrap();
+        assert_eq!(mixed.sides(0x520), None);
+        assert!(mixed.steering(0x520).is_some());
+        assert!(mixed.rect(0x520).is_some());
     }
 
     #[test]

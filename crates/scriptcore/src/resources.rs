@@ -222,6 +222,16 @@ pub(crate) fn steering_dimensions(flags: u32) -> Result<Option<[f32; 3]>> {
         .transpose()
 }
 
+/// Four original distances to an idle agent's sides, in its local frame.
+#[cfg(native_stubs)]
+pub(crate) fn steering_sides(flags: u32) -> Result<[f32; 4]> {
+    XML_RESOURCES
+        .get()
+        .and_then(routing_dimensions)
+        .and_then(|definitions| definitions.sides(flags))
+        .context("unresolved steering body extents")
+}
+
 /// Reads the installed CAS definitions once and returns the Steam Rect ABI bytes.
 pub(crate) fn dynamic_avoidance_rect(flags: u32) -> [u8; 16] {
     let Some(resources) = XML_RESOURCES.get() else {
@@ -502,7 +512,8 @@ pub(crate) fn read_saved_lot(lot_key: Tgi) -> Result<()> {
     .context("saved lot location is absent from the mounted world")
 }
 
-fn product_flags(is_installed: impl Fn(&str) -> bool) -> u32 {
+/// Product mask for the base game and the packs present in an installation.
+pub(super) fn product_flags(is_installed: impl Fn(&str) -> bool) -> u32 {
     PRODUCT_PACKS
         .iter()
         .enumerate()

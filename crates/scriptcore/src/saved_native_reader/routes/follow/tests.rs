@@ -61,10 +61,30 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     );
     assert!(active(reader, slot));
 
+    // Assign a path with an interior corner to the next controller.
+    let Some(SavedPayload::Route(current)) = &mut reader.payloads[slot] else {
+        unreachable!()
+    };
+    let (plan, _) = current.get_mut().prepare_start(spec);
+    let mut path = segment();
+    path.nodes.push(PathNode {
+        point: [1., 0., 0., 1.],
+        start_distance: 2.,
+        ..Default::default()
+    });
+    plan.subpaths = Arc::from([path]);
+    plan.end = Some(RouteEnd {
+        position: [1., 0., 0.],
+        forward: None,
+    });
+
     // A new start consumes no pending stop from the replaced body.
     assert_eq!(start(reader, alias, [0; 16], 0), Ok(true));
     assert_eq!(reader.routes.followers[&guid].stop.mode, None);
     assert_eq!(reader.routes.followers[&guid].flags, 0);
+    assert_eq!(segment_before(reader, handle, None, 1., false), 0);
+    assert_eq!(segment_before(reader, handle, None, 1., true), 1);
+    assert_eq!(reader.routes.followers[&guid].paths[0].nodes[1].segment, 1);
     // Replanning can clear the caller's points while Steering still owns
     // its path. A stop still reaches that body through the follower GUID.
     let Some(SavedPayload::Route(current)) = &mut reader.payloads[slot] else {
@@ -74,6 +94,8 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     plan.subpaths = Arc::default();
     plan.following = None;
     plan.end = None;
+    assert_eq!(segment_before(reader, alias, None, 1., true), 0);
+    assert_eq!(reader.routes.followers[&guid].paths[0].nodes[1].segment, 1);
     assert_eq!(start(reader, alias, spec, 0), Ok(false));
     assert!(stop(reader, handle, -1));
     assert_eq!(reader.routes.followers[&guid].stop.mode, Some(-1));

@@ -33,6 +33,8 @@ mod layer3;
 /// Confirmed lot descriptor fields and wall or floor compositor references.
 /// Authored object lights from LITE scenegraph chunks.
 pub mod lights;
+/// Motion controller and movement style records from LocomotionConfig XML.
+pub mod locomotion;
 pub mod lot;
 /// Lot placement and boundary portal decoding.
 pub mod lot_routing;

@@ -10,6 +10,7 @@ use super::job::{
 };
 use super::{streets::Components, world_grid::WorldGrid};
 
+pub(crate) mod advance;
 mod approach;
 mod assemble;
 mod connect;

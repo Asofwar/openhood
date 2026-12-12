@@ -1,7 +1,7 @@
 //! Start a single follower on a completed route, or queue a stop on its
 //! Steering component. The component owns the path it is currently using.
 
-use std::sync::Arc;
+use std::{io::Write, sync::Arc};
 
 use super::super::{route_animation, Reader, SavedPayload, READERS};
 use crate::{
@@ -12,8 +12,18 @@ use crate::{
 const BEGIN: &str = "Route_BeginFollowingRouteAnimationSpec";
 const EPSILON: f32 = 1.0 / 65536.0;
 
+mod advance;
+mod motion;
+mod placement;
+
+pub(in crate::saved_native_reader) use advance::TravelClock;
+pub(crate) use advance::{advance_routes, set_travel_interval};
+
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+pub(in crate::saved_native_reader) use advance::tests::check_mounted_motion;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Body {
@@ -39,6 +49,10 @@ impl Body {
 }
 
 pub(in crate::saved_native_reader) struct Follower {
+    slot: usize,
+    run: u64,
+    motion: motion::Motion,
+    segments: advance::Segments,
     paths: Arc<[RoutingPath]>,
     index: usize,
     body: Body,
@@ -140,10 +154,10 @@ fn start(
     spec: [u8; 16],
     flags: u32,
 ) -> Result<bool, Unsupported> {
-    let Some(SavedPayload::Route(route)) = reader
-        .object_handles
-        .get(&handle)
-        .and_then(|&slot| reader.payloads.get(slot)?.as_ref())
+    let Some(&slot) = reader.object_handles.get(&handle) else {
+        return Ok(false);
+    };
+    let Some(SavedPayload::Route(route)) = reader.payloads.get(slot).and_then(Option::as_ref)
     else {
         return Ok(false);
     };
@@ -160,7 +174,9 @@ fn start(
     let Some(end) = plan.end else {
         return Ok(false);
     };
-    let index = plan.following.unwrap_or(0);
+    let Some(index) = plan.current_index() else {
+        return Ok(false);
+    };
     if !object.spatial.steering
         || !plan
             .subpaths
@@ -174,6 +190,10 @@ fn start(
     // Only Sim bodies switch with visibility. Vehicles do not depend on the camera.
     let animated = kind == 1 && super::super::camera::steering_visible(reader, guid)?;
     let body = Body::select(kind, animated);
+    if body == Body::Paddleboat {
+        // This controller follows a separate predicted trajectory.
+        return Err(Unsupported);
+    }
     let previous = reader.routes.followers.get(&guid);
     let mut animation = previous.map(|f| f.animation.clone()).unwrap_or_default();
     // Apply the argument once to the prior body, then to the new one with
@@ -196,13 +216,23 @@ fn start(
         body == Body::Simple,
         Some(options),
     )?;
+    let mut motion = motion::Motion::new(body, &animation, options);
+    motion.setup(reader, guid)?;
+    let progress = plan.progress.get(index).copied().unwrap_or_default();
+    motion.resume_at(progress.distance);
+    motion.cursor = progress.cursor;
     let terminal = Arc::make_mut(&mut plan.subpaths)
         .last_mut()
         .ok_or(Unsupported)?;
     align_end(terminal, end, |at| ground_height(reader, at))?;
     plan.following = Some(index);
     plan.active = true;
+    reader.routes.run_id = reader.routes.run_id.wrapping_add(1);
     let follower = Follower {
+        run: reader.routes.run_id,
+        slot,
+        motion,
+        segments: advance::Segments::new(progress.announced, progress.completed_segment),
         paths: Arc::clone(&plan.subpaths),
         index,
         body,
@@ -224,7 +254,20 @@ pub(crate) fn start_route(handle: u32, spec: [u8; 16], flags: u32) -> bool {
     let Some(reader) = readers.active.as_mut() else {
         return false;
     };
-    match start(reader, handle, spec, flags) {
+    let result = start(reader, handle, spec, flags);
+    if reader.routes.trace.is_some() {
+        let slot = reader
+            .object_handles
+            .get(&handle)
+            .map_or_else(|| "unknown".to_owned(), ToString::to_string);
+        let _ =
+            writeln!(
+            std::io::stderr(),
+            "ROUTE_BEGIN handle={handle:08X} slot={slot} started={} unsupported={} followers={}",
+            matches!(result, Ok(true)), result.is_err(), reader.routes.followers.len()
+        );
+    }
+    match result {
         Ok(started) => started,
         Err(Unsupported) => {
             super::super::record_unimplemented_in(reader, BEGIN);
@@ -262,6 +305,97 @@ fn stop(reader: &mut Reader, handle: u32, mode: i32) -> bool {
     }
     reader.routes.followers.remove(&guid);
     route.stop_following(None, mode)
+}
+
+fn update_path<T>(
+    reader: &mut Reader,
+    handle: u32,
+    query: impl FnOnce(&mut crate::saved_routes::SavedRoute) -> T,
+) -> Option<T> {
+    let &slot = reader.object_handles.get(&handle)?;
+    let SavedPayload::Route(route) = reader.payloads.get_mut(slot)?.as_mut()? else {
+        return None;
+    };
+    let route = route.get_mut();
+    // Queries share the controller's preferred edge at a turn. A controller
+    // holding a previous plan must retain its own list and cursor.
+    let current = route.plan_state();
+    let active = reader
+        .routes
+        .followers
+        .get_mut(&route.follower())
+        .filter(|actor| actor.slot == slot && Arc::ptr_eq(&actor.paths, &current.subpaths));
+    let result = query(route);
+    if let Some(actor) = active {
+        let plan = route.plan_state();
+        actor.paths = Arc::clone(&plan.subpaths);
+        actor.motion.cursor = plan
+            .progress
+            .get(actor.index)
+            .copied()
+            .unwrap_or_default()
+            .cursor;
+    }
+    Some(result)
+}
+
+fn segment_before(
+    reader: &mut Reader,
+    handle: u32,
+    begin: Option<u32>,
+    distance: f32,
+    create: bool,
+) -> u32 {
+    update_path(reader, handle, |route| {
+        route.segment_before(begin, distance, create)
+    })
+    .unwrap_or(0)
+}
+
+pub(crate) fn create_segment_before_route_end(handle: u32, distance: f32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(reader) = readers.active.as_mut() {
+        update_path(reader, handle, |route| {
+            route.create_segment_before_route_end(distance)
+        });
+    }
+}
+
+pub(crate) fn route_sample(
+    handle: u32,
+    distance: f32,
+    whole: bool,
+) -> Option<crate::route_search::planner::path::advance::Pose> {
+    let mut readers = READERS.lock().ok()?;
+    let reader = readers.active.as_mut()?;
+    match update_path(reader, handle, |route| route.sample_at(distance, whole))? {
+        Ok(sample) => sample,
+        Err(Unsupported) => {
+            let name = if whole {
+                "Route_GetPointAtDistanceOnRoute"
+            } else {
+                "Route_GetPointAtDistanceOnPathway"
+            };
+            super::super::record_unimplemented_in(reader, name);
+            None
+        }
+    }
+}
+
+pub(crate) fn route_segment_before(
+    handle: u32,
+    begin: Option<u32>,
+    distance: f32,
+    create: bool,
+) -> u32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    readers.active.as_mut().map_or(0, |reader| {
+        segment_before(reader, handle, begin, distance, create)
+    })
 }
 
 pub(crate) fn stop_route(handle: u32, mode: i32) -> bool {

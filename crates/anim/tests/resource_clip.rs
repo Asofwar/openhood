@@ -25,10 +25,12 @@ fn samples_resource_channels_on_joint_hashes_and_preserves_missing_channels() {
                 values: Values::Translation(vec![
                     Key {
                         frame: 0,
+                        flags: 0,
                         value: [0., 0., 3.],
                     },
                     Key {
                         frame: 4,
+                        flags: 0,
                         value: [4., 0., 3.],
                     },
                 ]),
@@ -37,6 +39,7 @@ fn samples_resource_channels_on_joint_hashes_and_preserves_missing_channels() {
                 joint: 42,
                 values: Values::Rotation(vec![Key {
                     frame: 0,
+                    flags: 0,
                     value: [0., 0., 0., 0.99],
                 }]),
             },
@@ -44,6 +47,7 @@ fn samples_resource_channels_on_joint_hashes_and_preserves_missing_channels() {
                 joint: 77,
                 values: Values::Translation(vec![Key {
                     frame: 0,
+                    flags: 0,
                     value: [9., 9., 9.],
                 }]),
             },

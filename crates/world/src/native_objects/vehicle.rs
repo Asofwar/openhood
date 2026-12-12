@@ -22,6 +22,8 @@ pub struct VehicleRouteSettings {
     pub acceleration: f32,
     /// Opacity conflict priority for this Steering component.
     pub fade_priority: u32,
+    /// Whether the scripts mark this vehicle as a player object.
+    pub is_player_object: bool,
     /// Driving events passed to the locomotion body.
     pub audio: RouteSoundSpec,
 }
@@ -30,6 +32,7 @@ static DEFAULT_SETTINGS: VehicleRouteSettings = VehicleRouteSettings {
     speed: 5.0,
     acceleration: 5.0,
     fade_priority: 0,
+    is_player_object: false,
     audio: RouteSoundSpec {
         start_loop: Vec::new(),
         stop: Vec::new(),
@@ -44,6 +47,8 @@ pub enum VehicleRouteUpdate {
     Acceleration(f32),
     /// Changes the fade priority.
     FadePriority(u32),
+    /// Sets or clears the player flag on the Steering agent.
+    PlayerObject(bool),
     /// Changes the pair of driving event names without starting playback.
     Sound(RouteSoundSpec),
 }
@@ -75,6 +80,7 @@ impl NativeObjects {
             VehicleRouteUpdate::Speed(value) => settings.speed = value,
             VehicleRouteUpdate::Acceleration(value) => settings.acceleration = value,
             VehicleRouteUpdate::FadePriority(value) => settings.fade_priority = value,
+            VehicleRouteUpdate::PlayerObject(value) => settings.is_player_object = value,
             VehicleRouteUpdate::Sound(value) => settings.audio = value,
         }
     }

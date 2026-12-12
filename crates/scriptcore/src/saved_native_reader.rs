@@ -278,7 +278,11 @@ mod route_animation;
 mod routes;
 #[cfg(native_stubs)]
 pub(crate) use routes::{
-    follow::{start_route, stop_route},
+    follow::{
+        advance_routes, create_segment_before_route_end, route_sample, route_segment_before,
+        set_travel_interval, start_route, stop_route,
+    },
+    obstruction::{route_destination_obstruction, route_point_obstruction, route_sim_obstruction},
     route_start_argument,
 };
 #[cfg(any(native_stubs, test))]
@@ -1765,9 +1769,15 @@ pub(super) fn object_slot_pose(
 #[cfg(native_stubs)]
 pub(super) fn object_time_controller_source(
     guid: u64,
-) -> Option<(u32, crate::time_controller::ClockSource)> {
+) -> Option<(u32, crate::time_controller::RigSource)> {
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
+    Some((reader.handle, rig_source(reader, guid)?))
+}
+
+/// Vehicle setup already holds the reader lock while binding the body.
+#[cfg(native_stubs)]
+fn rig_source(reader: &Reader, guid: u64) -> Option<crate::time_controller::RigSource> {
     let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
     let binding = reader
         .visual_bindings
@@ -1785,9 +1795,11 @@ pub(super) fn object_time_controller_source(
         .get(&guid)
         .map(|&(rig, _)| rig)
         .filter(|_| !reader.dynamic.contains_key(&guid));
-    Some((
-        reader.handle,
-        crate::time_controller::ClockSource::new(rig, object.visual, object.catalog, binding),
+    Some(crate::time_controller::RigSource::new(
+        rig,
+        object.visual,
+        object.catalog,
+        binding,
     ))
 }
 
@@ -2115,6 +2127,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     }
     queue_removal(reader, guid);
     reader.routes.followers.remove(&guid);
+    reader.routes.intervals.remove(&guid);
     #[cfg(native_stubs)]
     reader.sounds.remove_owner(guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
@@ -2222,6 +2235,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
         release_sacs_drivers(reader, guid);
     }
     reader.routes.followers.remove(&guid);
+    reader.routes.intervals.remove(&guid);
     reader.sounds.remove_owner(guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.remove(&guid);
@@ -4894,6 +4908,32 @@ pub(crate) fn set_saved_sim_flags(flags: HashMap<u64, Option<u32>>) {
     }
 }
 
+/// Read the staged age, gender and species without reacquiring the reader lock.
+#[cfg(native_stubs)]
+pub(crate) fn steering_flags(guid: u64) -> Result<u32, crate::route_plan::Unsupported> {
+    let saved = SAVED_SIM_FLAGS
+        .lock()
+        .map_err(|_| crate::route_plan::Unsupported)?;
+    Ok(saved
+        .as_ref()
+        .and_then(|all| all.get(&guid).copied().flatten())
+        .unwrap_or_default())
+}
+
+/// Humans and agents without an outfit use a fixed distance check.
+#[cfg(native_stubs)]
+pub(crate) fn steering_sides(
+    guid: u64,
+) -> Result<Option<[f32; 4]>, crate::route_plan::Unsupported> {
+    let flags = steering_flags(guid)?;
+    if oh_formats::species_definitions::is_human(flags) {
+        return Ok(None);
+    }
+    crate::resources::steering_sides(flags)
+        .map(Some)
+        .map_err(|_| crate::route_plan::Unsupported)
+}
+
 /// The CAS flags (age, gender and species) a SIMO outfit names.
 #[cfg(native_stubs)]
 pub(crate) fn outfit_flags(bytes: &[u8]) -> Option<u32> {
@@ -6791,6 +6831,7 @@ mod tests {
             let mut readers = READERS.lock().unwrap();
             routes::tests::check_mounted_search(readers.active.as_mut().unwrap(), route, guid);
             drop(readers);
+            routes::follow::check_mounted_motion(route, guid);
             routes::tests::check_reentrant_portal_event(route);
         }
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));

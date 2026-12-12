@@ -1,0 +1,247 @@
+//! End-to-end root movement of a locomotion cycle. See docs/scriptcore/ClipSpeed.md.
+
+use std::f32::consts::{PI, TAU};
+
+use oh_dbpf::Tgi;
+use oh_formats::{
+    clip::{self, Clip, Key, Values},
+    types,
+};
+use oh_world::native_objects::{rotate_vector, NativeTransform};
+
+use crate::{
+    estimates::{inverse_sqrt, reciprocal},
+    route_plan::Unsupported,
+};
+
+#[cfg(test)]
+mod tests;
+
+type Point = [f32; 3];
+type Rotation = [f32; 4];
+const IDENTITY: Rotation = [0., 0., 0., 1.];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Motion {
+    /// Controller distance in metres, rounded to the nearest centimetre.
+    pub(super) distance: f32,
+    /// Signed controller turn, quantized to whole degrees, stored in radians.
+    pub(super) angle: f32,
+    /// Metres per second from the unrounded length.
+    pub(super) speed: f32,
+}
+
+pub(super) fn motion(clip: Tgi, mirror: bool) -> Result<Motion, Unsupported> {
+    if clip.type_id != types::CLIP {
+        return Err(Unsupported);
+    }
+    let bytes = crate::object_factory::catalog_resource(clip)
+        .map_err(|_| Unsupported)?
+        .ok_or(Unsupported)?;
+    motion_from_bytes(&bytes, mirror)
+}
+
+pub(super) fn motion_from_bytes(bytes: &[u8], mirror: bool) -> Result<Motion, Unsupported> {
+    evaluate(
+        &clip::parse_root_motion(bytes).map_err(|_| Unsupported)?,
+        mirror,
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    index: u32,
+    fraction: f32,
+}
+
+impl Frame {
+    fn at(time: f32, step: f32) -> Self {
+        let step = f64::from(step);
+        let rate = (1. / step + 0.5).floor();
+        let index = (f64::from(time) * rate) as u32;
+        let fraction = ((f64::from(time) - f64::from(index) * step) * rate).clamp(0., 1.);
+        Self {
+            index,
+            fraction: fraction as f32,
+        }
+    }
+
+    // A sparse channel holds its preceding key. Only a key on the next
+    // integer frame can participate in the transition.
+    fn pair<T: Copy>(self, keys: &[Key<T>]) -> Result<(T, T), Unsupported> {
+        let index = keys
+            .partition_point(|key| u32::from(key.frame) <= self.index)
+            .saturating_sub(1);
+        let first = keys.get(index).ok_or(Unsupported)?;
+        let second = keys
+            .get(index + 1)
+            .filter(|key| {
+                u32::from(key.frame) <= self.index.saturating_add(1) && key.flags & 0x80 == 0
+            })
+            .unwrap_or(first);
+        Ok((first.value, second.value))
+    }
+
+    fn translation(self, keys: &[Key<Point>]) -> Result<Point, Unsupported> {
+        let (a, b) = self.pair(keys)?;
+        Ok(std::array::from_fn(|i| {
+            (b[i] - a[i]) * self.fraction + a[i]
+        }))
+    }
+
+    fn rotation(self, keys: &[Key<Rotation>]) -> Result<Rotation, Unsupported> {
+        let (mut a, b) = self.pair(keys)?;
+        let mut cosine = dot(a, b);
+        if cosine < 0. {
+            a = a.map(|v| -v);
+            cosine = -cosine;
+        }
+        if cosine > f64::from(5f32.to_radians()).cos() as f32 {
+            return unit(
+                std::array::from_fn(|i| (b[i] - a[i]) * self.fraction + a[i]),
+                2,
+            );
+        }
+        if self.fraction == 0. {
+            return Ok(a);
+        }
+        let arc = f64::from(cosine).acos() as f32;
+        let weight = |t: f32| f64::from(t * arc).sin() as f32 / f64::from(arc).sin() as f32;
+        let (left, right) = (weight(1. - self.fraction), weight(self.fraction));
+        Ok(std::array::from_fn(|i| left * a[i] + right * b[i]))
+    }
+}
+
+fn dot(a: Rotation, b: Rotation) -> f32 {
+    (a[3] * b[3] + a[1] * b[1]) + (a[2] * b[2] + a[0] * b[0])
+}
+
+fn unit(q: Rotation, steps: u8) -> Result<Rotation, Unsupported> {
+    let squared = dot(q, q);
+    if squared <= 0. || !squared.is_finite() {
+        return Err(Unsupported);
+    }
+    let scale = inverse_sqrt(squared, steps);
+    Ok(q.map(|v| v * scale))
+}
+
+fn conjugate([x, y, z, w]: Rotation) -> Rotation {
+    [-x, -y, -z, w]
+}
+
+fn squared_length([x, y, z]: Point) -> f32 {
+    (z * z + y * y) + x * x
+}
+
+fn evaluate(clip: &Clip<'_>, mirror: bool) -> Result<Motion, Unsupported> {
+    let duration = (f32::from(clip.frame_count) - 1.) * clip.seconds_per_frame;
+    if !duration.is_finite() {
+        return Err(Unsupported);
+    }
+    if duration <= 0. {
+        return Ok(Motion {
+            speed: 1.,
+            ..Motion::default()
+        });
+    }
+    let beginning = Frame::default();
+    let end = Frame::at(duration, clip.seconds_per_frame);
+    let mut orientation = IDENTITY;
+    let mut start = NativeTransform {
+        position: [0.; 3],
+        rotation: IDENTITY,
+        parent: None,
+    };
+    let mut finish = start;
+    for channel in &clip.channels {
+        match &channel.values {
+            Values::Translation(keys) => {
+                start.position = beginning.translation(keys)?;
+                finish.position = end.translation(keys)?;
+            }
+            Values::Rotation(keys) => {
+                orientation = keys.first().ok_or(Unsupported)?.value;
+                start.rotation = beginning.rotation(keys)?;
+                finish.rotation = end.rotation(keys)?;
+            }
+            Values::Unkeyed(0x010b | 0x0211) => {}
+            Values::Unkeyed(_) | Values::Scalar(_) => return Err(Unsupported),
+        }
+    }
+
+    // The frame-zero inverse and the sampled initial pose are calculated
+    // separately. Cancelling them algebraically changes the rounded result.
+    let origin = unit(orientation, 1)?;
+    let inverse = reciprocal(dot(origin, origin));
+    let rotation = conjugate(origin).map(|v| v * inverse);
+    let reference = NativeTransform {
+        position: rotate_vector(rotation, start.position).map(|v| -v),
+        rotation,
+        parent: None,
+    };
+    let scale = reciprocal(1.);
+    let relative = |mut pose: NativeTransform| {
+        pose.position = pose.position.map(|v| v * scale);
+        reference.compose_child(pose)
+    };
+    let start = relative(start);
+    let finish = relative(finish);
+    let mut movement = NativeTransform {
+        position: [0.; 3],
+        rotation: conjugate(start.rotation),
+        parent: None,
+    }
+    .compose_child(NativeTransform {
+        position: std::array::from_fn(|i| finish.position[i] - start.position[i]),
+        ..finish
+    });
+    if mirror {
+        movement.position[0] = -movement.position[0];
+        movement.rotation[1] = -movement.rotation[1];
+        movement.rotation[2] = -movement.rotation[2];
+    }
+    let length = squared_length(movement.position).sqrt();
+    let speed = length / duration;
+    let angle = turn(movement.rotation);
+    if !speed.is_finite() || !angle.is_finite() {
+        return Err(Unsupported);
+    }
+    let centimetres = (f64::from(length) * 100. + 0.5).floor();
+    Ok(Motion {
+        distance: (centimetres * f64::from(0.01f32)) as f32,
+        angle,
+        speed,
+    })
+}
+
+/// Compare the initial forward axis with the final horizontal heading.
+/// Preserve the direction around the half-turn and the order of rounding.
+fn turn(rotation: Rotation) -> f32 {
+    let forward = [0., 0., 1.];
+    let mut heading = rotate_vector(rotation, forward);
+    heading[1] = 0.;
+    let normalize = |v: Point, steps| {
+        let gain = inverse_sqrt(squared_length(v), steps);
+        v.map(|x| x * gain)
+    };
+    let to = normalize(normalize(heading, 2), 1);
+    let from = normalize(forward, 1);
+    let cosine = (to[2] * from[2]).clamp(-1., 1.);
+    let absolute = f64::from(cosine).acos() as f32;
+    let radians = if from[2] * to[0] < 0. {
+        TAU - absolute
+    } else {
+        absolute
+    };
+    let turns = f64::from(radians) * f64::from(1. / TAU);
+    let mut fraction = turns as f32 - turns.floor() as f32;
+    if fraction > 0.5 {
+        fraction -= 1.;
+    }
+    let mut angle = fraction * TAU;
+    if angle > PI {
+        angle -= TAU;
+    }
+    let degrees = (f64::from(angle.clamp(-PI, PI).to_degrees()) + 0.5).floor() as f32;
+    degrees.to_radians().clamp(-PI, PI)
+}

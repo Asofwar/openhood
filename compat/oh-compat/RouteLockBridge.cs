@@ -6,10 +6,18 @@ using Mono.Cecil.Cil;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Marshals counted route lock keys and dispatches portal access checks.</summary>
+    /// <summary>Marshals counted lock keys and dispatches routing and portal events.</summary>
     public static class RouteLockBridge
     {
         private delegate uint PortalListener(ulong lot, ulong router, ulong owner, short from, short to, bool locked);
+        private delegate bool RouteListener(ulong router, ulong source, uint kind,
+            float x, float y, float z, float sx, float sy, float sz, float dx, float dy, float dz,
+            float travelled, float remaining, uint data, uint data2);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int RouteDispatch(ulong router, ulong source, uint kind,
+            float x, float y, float z, float sx, float sy, float sz, float dx, float dy, float dz,
+            float travelled, float remaining, uint data, uint data2);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int PortalQuery(ulong lot, ulong router, ulong owner, ushort from, ushort to,
@@ -17,25 +25,55 @@ namespace OpenHood.Compat
 
         private static readonly PortalQuery portalQuery = QueryPortalLocked;
         private static volatile PortalListener portalListener;
+        private static readonly RouteDispatch routeDispatch = DispatchRouteEvent;
+        private static volatile RouteListener routeListener;
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_portal_locked", ExactSpelling = true)]
         private static extern int EnableNative(IntPtr callback);
 
-        internal static void EnablePortalLocked()
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_route_event", ExactSpelling = true)]
+        private static extern int EnableRouteEvent(IntPtr callback);
+
+        internal static void EnableCallbacks()
         {
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(portalQuery)) != 1)
                 throw new InvalidOperationException("Unable to initialize the portal lock callback.");
+            if (EnableRouteEvent(Marshal.GetFunctionPointerForDelegate(routeDispatch)) != 1)
+                throw new InvalidOperationException("Unable to initialize the routing callback.");
         }
 
-        /// <summary>Accepts the current invocation list for WorldEvent.OnPortalLocked only.</summary>
-        public static bool TryRegisterPortalLocked(uint eventId, Delegate handler)
+        /// <summary>Accepts the current invocation list for OnRoutingEvent and OnPortalLocked.</summary>
+        public static bool TryRegisterRouteCallback(uint eventId, Delegate handler)
         {
-            if (eventId != 59)
-                return false;
             // Bind Invoke on the combined delegate so all listeners run, including instance methods.
-            portalListener = handler == null ? null : (PortalListener)Delegate.CreateDelegate(
-                typeof(PortalListener), handler, handler.GetType().GetMethod("Invoke"));
+            if (eventId == 57)
+                routeListener = handler == null ? null : (RouteListener)Delegate.CreateDelegate(
+                    typeof(RouteListener), handler, handler.GetType().GetMethod("Invoke"));
+            else if (eventId == 59)
+                portalListener = handler == null ? null : (PortalListener)Delegate.CreateDelegate(
+                    typeof(PortalListener), handler, handler.GetType().GetMethod("Invoke"));
+            else
+                return false;
             return true;
+        }
+
+        private static int DispatchRouteEvent(ulong router, ulong source, uint kind,
+            float x, float y, float z, float sx, float sy, float sz, float dx, float dy, float dz,
+            float travelled, float remaining, uint data, uint data2)
+        {
+            var listener = routeListener;
+            if (listener == null)
+                return -1;
+            try
+            {
+                return listener(router, source, kind, x, y, z, sx, sy, sz, dx, dy, dz,
+                    travelled, remaining, data, data2) ? 1 : 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Routing event " + kind + " failed for " + router + ": " + error);
+                return -1;
+            }
         }
 
         private static int QueryPortalLocked(ulong lot, ulong router, ulong owner, ushort from, ushort to,
@@ -87,11 +125,11 @@ namespace OpenHood.Compat
                 "Route_SetLockKeys", "SetRouteLockKeys");
             bool footprint = Redirect(module, "ScriptCore.RouteManager", "FootprintSetLockKeys",
                 "RouteManager_FootprintSetLockKeys", "SetFootprintLockKeys");
-            bool portal = RedirectPortalRegistration(module);
-            return route || footprint || portal;
+            bool callbacks = RedirectRouteRegistration(module);
+            return route || footprint || callbacks;
         }
 
-        private static bool RedirectPortalRegistration(ModuleDefinition module)
+        private static bool RedirectRouteRegistration(ModuleDefinition module)
         {
             const string entry = "World_RegisterCallbackDelegateImpl";
             var world = module.GetType("ScriptCore.World");
@@ -117,7 +155,7 @@ namespace OpenHood.Compat
                 || import.Parameters[1].ParameterType.FullName != "System.Delegate")
                 return false;
 
-            var bridge = module.ImportReference(typeof(RouteLockBridge).GetMethod("TryRegisterPortalLocked"));
+            var bridge = module.ImportReference(typeof(RouteLockBridge).GetMethod("TryRegisterRouteCallback"));
             var first = body[0];
             var il = wrapper.Body.GetILProcessor();
             il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
