@@ -1,0 +1,345 @@
+//! Synthetic lot-manager snapshots exercise both lookup paths.
+
+use super::*;
+
+fn member(guid: u64, parent: Option<u64>) -> NativeObjectState {
+    let mut object = placed(guid, [0.5, 0.0, 0.5], Default::default(), parent);
+    object.group = LOTS[0];
+    object
+}
+
+fn at(room: Option<i16>) -> SavedPlacedLocation {
+    SavedPlacedLocation {
+        lot: LOTS[0],
+        level: 0,
+        room,
+    }
+}
+
+fn check(lot: u64, room: i32, expected: &[u64], uncertain: &[u64]) {
+    for lookup in [lot_candidates_reference, lot_candidates_cached] {
+        let result = QueryCandidates::from_reader(|reader, candidates| {
+            lookup(reader, lot, room, candidates)
+        })
+        .unwrap();
+        assert_eq!(result.confirmed, expected, "lot {lot}, room {room}");
+        assert_eq!(result.uncertain, uncertain, "lot {lot}, room {room}");
+    }
+}
+
+#[test]
+fn local_members_use_exact_room_and_share_the_root_placement() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let objects = NativeObjects::from_saved([
+        member(1, None),
+        member(2, None),
+        member(3, Some(1)),
+        member(4, Some(3)),
+        member(5, None),
+        member(6, None),
+    ])
+    .unwrap();
+    let _reader = mount(
+        objects,
+        HashMap::from([
+            (1, at(Some(15))),
+            (2, at(Some(16))),
+            (3, at(Some(3))),
+            (5, at(Some(0))),
+            (6, at(None)),
+        ]),
+    );
+    check(LOTS[0], 15, &[1, 3, 4], &[6]);
+    check(LOTS[0], 16, &[2], &[6]);
+    check(LOTS[0], 0, &[5], &[6]);
+    check(LOTS[0], 65_551, &[], &[6]);
+    check(LOTS[0], -1, &[1, 2, 3, 4, 5, 6], &[]);
+    check(GLOBAL, -1, &[], &[]);
+    check(0, -1, &[], &[]);
+    check(u64::MAX, -1, &[], &[]);
+}
+
+#[test]
+fn a_local_slot_member_uses_its_manager_even_when_the_root_is_on_another_lot() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = placed(1, [0.5, 0.0, 0.5], Default::default(), None);
+    let world = NativeObjects::from_saved([root, member(2, Some(1))]).unwrap();
+    let location = SavedPlacedLocation {
+        lot: LOTS[1],
+        level: 2,
+        room: Some(15),
+    };
+    let _reader = mount(world, HashMap::from([(1, location)]));
+    check(LOTS[0], 15, &[2], &[]);
+    check(LOTS[1], 15, &[], &[]);
+    check(LOTS[1], -1, &[1], &[]);
+}
+
+#[test]
+fn local_and_global_room_predicates_differ_and_lot_members_come_first() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let global = |guid| placed(guid, [0.5, 0.0, 0.5], Default::default(), None);
+    let objects = NativeObjects::from_saved([
+        global(1),
+        member(2, None),
+        global(3),
+        member(4, None),
+        global(5),
+        member(6, None),
+    ])
+    .unwrap();
+    let _reader = mount(
+        objects,
+        HashMap::from([
+            (1, at(Some(0))),
+            (2, at(Some(0))),
+            (3, at(Some(1))),
+            (4, at(Some(1))),
+            (5, at(Some(15))),
+            (6, at(Some(15))),
+        ]),
+    );
+    check(LOTS[0], -1, &[2, 4, 6, 1, 3, 5], &[]);
+    check(LOTS[0], 0, &[2, 3, 5], &[]);
+    check(LOTS[0], 1, &[4, 3], &[]);
+    check(LOTS[0], 15, &[6], &[]);
+}
+
+#[test]
+fn manager_join_and_removal_invalidate_cached_membership_even_for_inventory() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut item = inventory(9);
+    item.location.as_mut().unwrap().flags = 2;
+    let world = NativeObjects::from_saved([item, member(1, None)]).unwrap();
+    let _reader = mount(world, HashMap::from([(1, at(Some(15)))]));
+    check(LOTS[0], 15, &[1], &[]);
+    move_object_to_manager(9, LOTS[0]);
+    check(LOTS[0], -1, &[1, 9], &[]);
+    check(LOTS[0], 15, &[1], &[]);
+    remove_object_from_manager(1);
+    check(LOTS[0], -1, &[9], &[]);
+}
+
+fn inventory(guid: u64) -> NativeObjectState {
+    let mut object = placed(guid, DETACHED_POSITION, Default::default(), None);
+    object.location = Some(NativeLocation {
+        x: 0.0,
+        z: 0.0,
+        level: i32::MAX,
+        flags: 0,
+    });
+    object
+}
+
+#[test]
+fn returning_inventory_leaves_the_lot_roster_and_clears_the_location_lot() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world =
+        NativeObjects::from_saved([inventory(7), inventory(8), inventory(9), member(1, None)])
+            .unwrap();
+    let _reader = mount(world, HashMap::from([(1, at(Some(15)))]));
+    let globals = || {
+        let readers = READERS.lock().unwrap();
+        lot_roster::global_members(readers.active.as_ref().unwrap())
+    };
+    assert_eq!(globals(), [7, 8, 9]);
+    move_object_to_manager(9, LOTS[0]);
+    move_object_to_manager(7, LOTS[0]);
+    assert_eq!(globals(), [8]);
+    check(LOTS[0], -1, &[1, 9, 7], &[]);
+    check(LOTS[0], 15, &[1], &[]);
+    move_object_to_manager(9, GLOBAL);
+    assert_eq!(object_manager_id(9), GLOBAL);
+    assert_eq!(object_location(9), Some((0, i32::MAX, -1)));
+    check(LOTS[0], -1, &[1, 7], &[]);
+    check(LOTS[0], 15, &[1], &[]);
+    move_object_to_manager(7, GLOBAL);
+    move_object_to_manager(9, GLOBAL);
+    assert_eq!(globals(), [8, 9, 7]);
+    check(LOTS[0], -1, &[1], &[]);
+    move_object_to_manager(9, LOTS[1]);
+    assert_eq!(object_manager_id(9), LOTS[1]);
+    assert_eq!(globals(), [8, 7]);
+    check(LOTS[1], -1, &[9], &[]);
+    check(LOTS[1], 15, &[], &[]);
+    remove_object_from_manager(9);
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        assert!(!lot_roster::return_to_global(reader, 9));
+        assert!(!lot_roster::return_to_global(reader, 1));
+    }
+    assert_eq!(globals(), [8, 7]);
+    check(LOTS[1], -1, &[], &[]);
+}
+
+#[test]
+fn inventory_queries_apply_the_room_and_live_table_to_each_manager_in_order() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved([
+        inventory(10),
+        inventory(11),
+        inventory(12),
+        inventory(13),
+        inventory(14),
+        placed(20, [0.5, 0.0, 0.5], Default::default(), None),
+        member(1, None),
+        member(2, None),
+        member(3, None),
+    ])
+    .unwrap();
+    let reader = mount(
+        world,
+        HashMap::from([
+            (1, at(Some(15))),
+            (2, at(Some(16))),
+            (3, at(Some(15))),
+            (20, at(Some(15))),
+        ]),
+    );
+    for id in [13, 11, 12, 10, 14] {
+        move_object_to_manager(id, LOTS[0]);
+    }
+    let mut tables =
+        SimulatorTables::after_pending_adds(reader.handle(), &[1, 2, 10, 11, 13, 20]).unwrap();
+    tables.destroy(11);
+    tables.add_created(3).unwrap();
+    tables.add_created(12).unwrap();
+    crate::simulator_table::install(tables);
+    let answers = |room, kind| {
+        let candidates = lot_query_candidates(LOTS[0], room, kind).unwrap();
+        assert!(candidates.uncertain.is_empty());
+        candidates.confirmed
+    };
+    assert_eq!(answers(-1, LotQuery::Count), [1, 2, 13, 10, 20]);
+    assert_eq!(answers(-1, LotQuery::Collect), [1, 2, 3, 13, 12, 10, 20]);
+    assert_eq!(answers(15, LotQuery::Count), [1]);
+    assert_eq!(answers(15, LotQuery::Collect), [1, 3]);
+    // No callback is needed when a room has no published candidates.
+    let mut token = 0_u8;
+    assert_eq!(
+        count_on_lot(std::ptr::from_mut(&mut token).cast(), LOTS[0], 17),
+        0
+    );
+}
+
+#[test]
+fn counts_check_live_publication_after_the_roster_is_cached() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved([
+        member(1, None),
+        member(2, None),
+        member(3, None),
+        member(4, None),
+    ])
+    .unwrap();
+    let reader = mount(
+        world,
+        HashMap::from([
+            (1, at(Some(15))),
+            (2, at(Some(15))),
+            (3, at(None)),
+            (4, at(None)),
+        ]),
+    );
+    let handle = reader.handle();
+    let before = lot_query_candidates(LOTS[0], 15, LotQuery::Count).unwrap();
+    assert!(before.confirmed.is_empty() && before.uncertain.is_empty());
+    let mut tables = SimulatorTables::after_pending_adds(handle, &[1, 3]).unwrap();
+    tables.add_created(2).unwrap();
+    crate::simulator_table::install(tables);
+    let result = |kind| {
+        let items = lot_query_candidates(LOTS[0], 15, kind).unwrap();
+        (items.confirmed, items.uncertain)
+    };
+    assert_eq!(result(LotQuery::Count), (vec![1], vec![3]));
+    assert_eq!(result(LotQuery::Collect), (vec![1, 2], vec![3]));
+    crate::simulator_table::with(handle, |tables| {
+        tables.destroy(1);
+        tables.destroy(3);
+    })
+    .unwrap();
+    assert_eq!(result(LotQuery::Count), (vec![], vec![]));
+    assert_eq!(result(LotQuery::Collect), (vec![2], vec![]));
+    crate::simulator_table::install(SimulatorTables::after_pending_adds(handle, &[2]).unwrap());
+    assert_eq!(result(LotQuery::Count), (vec![2], vec![]));
+}
+
+#[test]
+fn created_objects_follow_manager_join_order_and_current_room() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut first = member(1, None);
+    first.managed_record = None;
+    let mut second = member(2, None);
+    second.managed_record = None;
+    let world = NativeObjects::from_saved([first, second, member(3, None)]).unwrap();
+    let _reader = mount(
+        world,
+        HashMap::from([(1, at(Some(15))), (2, at(Some(15))), (3, at(Some(16)))]),
+    );
+    {
+        let mut registry = READERS.lock().unwrap();
+        let reader = registry.active.as_mut().unwrap();
+        for (id, order) in [(1, 2), (2, 1)] {
+            reader.dynamic.insert(
+                id,
+                DynamicObject {
+                    manager: Some(LOTS[0]),
+                    manager_order: order,
+                    published: true,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    check(LOTS[0], -1, &[3, 2, 1], &[]);
+    check(LOTS[0], 15, &[2, 1], &[]);
+    {
+        let mut registry = READERS.lock().unwrap();
+        let reader = registry.active.as_mut().unwrap();
+        reader.locations.insert(2, at(Some(16)));
+        reader.query_revision += 1;
+    }
+    check(LOTS[0], 15, &[1], &[]);
+    check(LOTS[0], 16, &[3, 2], &[]);
+}
+
+#[test]
+fn a_detached_root_gives_its_slot_children_a_known_out_of_world_location() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut root = placed(7, DETACHED_POSITION, Default::default(), None);
+    root.location = Some(NativeLocation {
+        flags: 0,
+        x: 0.0,
+        z: 0.0,
+        level: i32::MAX,
+    });
+    let objects = NativeObjects::from_saved([
+        root,
+        member(8, Some(7)),
+        placed(9, [1.0, 2.0, 3.0], Default::default(), Some(7)),
+    ])
+    .unwrap();
+    let _reader = mount(objects, HashMap::new());
+    check(LOTS[0], -1, &[8], &[]);
+    check(LOTS[0], 0, &[], &[]);
+    check(LOTS[0], 15, &[], &[]);
+}

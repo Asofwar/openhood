@@ -120,6 +120,21 @@ pub(super) fn saved_position(
         if destination != existing {
             return None;
         }
+        // Equal XYZ skip the Transform write, but Location still selects a
+        // manager. An unplaced inventory item already has the off-lot local
+        // coordinates, level and flags. Only its lot ID and membership change.
+        if destination == global
+            && current.position == requested
+            && !state.spatial.steering
+            && location.is_some_and(super::unplaced_location)
+            && !reader
+                .world
+                .children(guid)
+                .any(|child| child.location.is_some())
+            && super::lot_roster::return_to_global(reader, guid)
+        {
+            return Some(());
+        }
         if destination == global && !detach_in_world_group(reader, guid) {
             return None;
         }

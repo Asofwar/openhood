@@ -202,7 +202,8 @@ pub(crate) struct Reader {
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
     #[cfg(native_stubs)]
-    inventory_managers: HashMap<u64, u64>,
+    // Inventory GUID to the destination manager and the order it joined.
+    inventory_managers: HashMap<u64, (u64, u64)>,
     /// Objects whose scripts asked the simulator for a reset.
     #[cfg(native_stubs)]
     reset_requests: BTreeSet<u64>,
@@ -278,6 +279,12 @@ mod line_of_sight;
 pub(crate) mod lot_focus;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod lot_queries;
+#[cfg(native_stubs)]
+mod lot_roster;
+#[cfg(all(native_stubs, test))]
+use lot_roster::{lot_candidates_cached, lot_candidates_reference};
+#[cfg(native_stubs)]
+use lot_roster::{lot_query_candidates, LotCache, LotQuery};
 #[cfg(any(native_stubs, test))]
 mod motion;
 #[cfg(native_stubs)]
@@ -2812,7 +2819,7 @@ fn manager_of_object(reader: &Reader, guid: u64) -> Option<u64> {
     if let Some(dynamic) = reader.dynamic.get(&guid) {
         return Some(dynamic.manager.unwrap_or(0));
     }
-    if let Some(&manager) = reader.inventory_managers.get(&guid) {
+    if let Some(&(manager, _)) = reader.inventory_managers.get(&guid) {
         return Some(manager);
     }
     let group = reader.world.get(reader.world.handle_for_guid(guid)?)?.group;
@@ -2848,7 +2855,10 @@ pub(crate) fn move_object_to_manager(guid: u64, destination: u64) {
         })
         && !reader.locations.contains_key(&guid)
     {
-        reader.inventory_managers.insert(guid, destination);
+        lot_roster::transfer_inventory(reader, guid, destination);
+        return;
+    }
+    if destination == reader.global_object_group && lot_roster::return_to_global(reader, guid) {
         return;
     }
     let count = reader
@@ -3070,6 +3080,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
         }
     }
     reader.unmanaged.insert(guid, false);
+    reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 
 /// An object outside its manager at a frame boundary still lacks the
@@ -4139,7 +4150,11 @@ impl Reader {
         }
         if unplaced_location(location) {
             #[cfg(native_stubs)]
-            let lot = self.inventory_managers.get(&guid).copied().unwrap_or(0);
+            let lot = self
+                .inventory_managers
+                .get(&guid)
+                .filter(|&&(manager, _)| manager != self.global_object_group)
+                .map_or(0, |&(lot, _)| lot);
             #[cfg(not(native_stubs))]
             let lot = 0;
             return Some((lot, location.level, -1));
@@ -4976,20 +4991,31 @@ impl QueryCandidates {
     }
 
     fn result<T>(
-        mut self,
+        self,
         type_token: *mut c_void,
         entry_point: &'static str,
         lookup: Option<QueryCallback<T>>,
         empty: T,
     ) -> T {
+        self.result_with_status(type_token, entry_point, lookup, empty)
+            .0
+    }
+
+    fn result_with_status<T>(
+        mut self,
+        type_token: *mut c_void,
+        entry_point: &'static str,
+        lookup: Option<QueryCallback<T>>,
+        empty: T,
+    ) -> (T, i32) {
         let confirmed = self.confirmed.len();
         self.confirmed.append(&mut self.uncertain);
         if self.confirmed.is_empty() {
-            return empty;
+            return (empty, 0);
         }
         if self.confirmed.len() > (i32::MAX as usize) / std::mem::size_of::<u64>() {
             record_unimplemented(entry_point);
-            return empty;
+            return (empty, -1);
         }
         let confirmed = confirmed as i32;
         let mut status = -1;
@@ -5005,132 +5031,23 @@ impl QueryCandidates {
         if status != 0 {
             record_unimplemented(entry_point);
         }
-        result
+        (result, status)
     }
 }
 
+/// A slot child copies the root Location after loading or moving.
 #[cfg(native_stubs)]
-fn lot_query_candidates(lot: u64, room: i32) -> Option<QueryCandidates> {
-    QueryCandidates::from_reader(|reader, candidates| match query_cache_mode() {
-        QueryCacheMode::Off => lot_candidates_reference(reader, lot, room, candidates),
-        QueryCacheMode::On => lot_candidates_cached(reader, lot, room, candidates),
-        QueryCacheMode::Check => {
-            let mut reference = candidates.clone();
-            lot_candidates_reference(reader, lot, room, &mut reference);
-            lot_candidates_cached(reader, lot, room, candidates);
-            check_cached("lot query", candidates, reference);
-        }
-    })
-}
-
-/// The lot roster walk over every object, kept as the reference for the
-/// cached path.
-#[cfg(native_stubs)]
-fn lot_candidates_reference(
-    reader: &Reader,
-    lot: u64,
-    room: i32,
-    candidates: &mut QueryCandidates,
-) {
-    if lot == reader.global_object_group || !reader.lot_ids.contains(&lot) {
-        return;
-    }
-    for object in reader
-        .world
-        .iter()
-        .filter(|object| object.managed_record.is_some())
-    {
-        if object.group == lot {
-            if room == -1 {
-                candidates.confirmed.push(object.guid);
-            } else {
-                candidates.uncertain.push(object.guid);
-            }
-        } else if object.group == reader.global_object_group && object.location.is_some() {
-            // The global pass keeps the object when `(room == Location.room) as i32`
-            // equals the requested room, so only rooms -1, 0 and 1 can match.
-            match placed_location(reader, object) {
-                _ if !(-1..=1).contains(&room) => (),
-                Some(placed) if placed.lot != lot => (),
-                Some(_) if room == -1 => candidates.confirmed.push(object.guid),
-                Some(SavedPlacedLocation {
-                    room: Some(saved), ..
-                }) => {
-                    if global_room_matches(i32::from(*saved), room) {
-                        candidates.confirmed.push(object.guid);
-                    }
-                }
-                None if excluded_from_lot(reader, object, lot) => (),
-                _ => candidates.uncertain.push(object.guid),
-            }
-        }
-    }
-}
-
-/// The lot roster walk over the cached per-lot lists: the same objects in
-/// the same order as [`lot_candidates_reference`].
-#[cfg(native_stubs)]
-fn lot_candidates_cached(reader: &Reader, lot: u64, room: i32, candidates: &mut QueryCandidates) {
-    if lot == reader.global_object_group || !reader.lot_ids.contains(&lot) {
-        return;
-    }
-    with_query_cache(reader, |cache| {
-        let lots = cache.lots(reader);
-        let members = lots.by_group.get(&lot).map_or(&[][..], Vec::as_slice);
-        for index in query_index::merge_ascending(members, &lots.global) {
-            let (guid, entry) = lots.entries[index as usize];
-            match entry {
-                LotEntry::Member => {
-                    if room == -1 {
-                        candidates.confirmed.push(guid);
-                    } else {
-                        candidates.uncertain.push(guid);
-                    }
-                }
-                LotEntry::Global { placed, exclusion } => match placed {
-                    _ if !(-1..=1).contains(&room) => (),
-                    Some((placed_lot, _)) if placed_lot != lot => (),
-                    Some(_) if room == -1 => candidates.confirmed.push(guid),
-                    Some((_, Some(saved))) => {
-                        if global_room_matches(i32::from(saved), room) {
-                            candidates.confirmed.push(guid);
-                        }
-                    }
-                    None if exclusion.excludes(lot) => (),
-                    _ => candidates.uncertain.push(guid),
-                },
-            }
-        }
-    });
-}
-
-/// The placed Location a lot query reads for a global object. An object
-/// in a slot copies the lot, level and room of the root of its parent
-/// chain whenever it or its root moves, and the end of the world load sends
-/// every object that update after its root, so a slot child answers as its
-/// root does. Other objects read their own.
-#[cfg(native_stubs)]
-fn placed_location<'r>(
+fn location_root<'r>(
     reader: &'r Reader,
-    object: &NativeObjectState,
-) -> Option<&'r SavedPlacedLocation> {
-    let mut parent = object.transform.and_then(|t| t.parent).map(|p| p.guid);
-    if parent.is_none() {
-        return reader.locations.get(&object.guid);
-    }
-    let mut root = object.guid;
+    mut object: &'r NativeObjectState,
+) -> Option<&'r NativeObjectState> {
     for _ in 0..reader.world.len() {
-        let Some(current) = parent else {
-            return reader.locations.get(&root);
+        let Some(parent) = object.transform.and_then(|t| t.parent) else {
+            return Some(object);
         };
-        root = current;
-        parent = reader
+        object = reader
             .world
-            .handle_for_guid(current)
-            .and_then(|handle| reader.world.get(handle))
-            .and_then(|ancestor| ancestor.transform)
-            .and_then(|t| t.parent)
-            .map(|p| p.guid);
+            .get(reader.world.handle_for_guid(parent.guid)?)?;
     }
     // A chain longer than the world is a cycle: no root to copy from.
     None
@@ -5175,20 +5092,9 @@ impl LotExclusion {
 
 #[cfg(native_stubs)]
 fn lot_exclusion(reader: &Reader, object: &NativeObjectState) -> LotExclusion {
-    let mut root = object;
-    for _ in 0..reader.world.len() {
-        let Some(parent) = root.transform.and_then(|transform| transform.parent) else {
-            break;
-        };
-        let Some(next) = reader
-            .world
-            .handle_for_guid(parent.guid)
-            .and_then(|handle| reader.world.get(handle))
-        else {
-            return LotExclusion::No;
-        };
-        root = next;
-    }
+    let Some(root) = location_root(reader, object) else {
+        return LotExclusion::No;
+    };
     let Some(routing) = reader.routing.as_ref() else {
         return LotExclusion::No;
     };
@@ -5244,27 +5150,14 @@ fn off_lot_root(
     })
 }
 
-/// `Query_GetGlobalObjects` (`0x749DD0`): the objects of a type that the
-/// global object manager holds, in its list order.
+/// Query the current global object manager in its list order.
 #[cfg(native_stubs)]
 pub(crate) fn query_global(type_token: *mut c_void) -> *mut c_void {
     if type_token.is_null() {
         return std::ptr::null_mut();
     }
     QueryCandidates::from_reader(|reader, candidates| {
-        let global = reader.global_object_group;
-        let saved = reader.world.iter().filter(|object| {
-            object.group == global
-                && object.managed_record.is_some()
-                && !reader.dynamic.contains_key(&object.guid)
-                && !reader.inventory_managers.contains_key(&object.guid)
-        });
-        let added = reader
-            .dynamic
-            .iter()
-            .filter(|(_, dynamic)| dynamic.manager == Some(global))
-            .map(|(&guid, dynamic)| (dynamic.manager_order, guid));
-        candidates.confirmed = manager_list(saved.map(|object| object.guid), added);
+        candidates.confirmed = lot_roster::global_members(reader);
     })
     .map_or(std::ptr::null_mut(), |candidates| {
         candidates.result(
@@ -5276,10 +5169,7 @@ pub(crate) fn query_global(type_token: *mut c_void) -> *mut c_void {
     })
 }
 
-/// A manager's object list (`Lot+0x14`): the objects loaded into it in saved
-/// order, then later additions in the order they joined. Adding appends
-/// (`0xAA8FB0`) and removing keeps the order of the rest (`0xC70150`,
-/// `0x5C0970`).
+/// The manager keeps saved objects in order and appends later joins.
 #[cfg(any(native_stubs, test))]
 fn manager_list(
     saved: impl Iterator<Item = u64>,
@@ -5298,7 +5188,7 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
     if type_token.is_null() {
         return std::ptr::null_mut();
     }
-    lot_query_candidates(lot, room).map_or(std::ptr::null_mut(), |candidates| {
+    lot_query_candidates(lot, room, LotQuery::Collect).map_or(std::ptr::null_mut(), |candidates| {
         candidates.result(
             type_token,
             "Query_GetObjectsOnLot",
@@ -5394,19 +5284,38 @@ pub(crate) fn count_all(type_token: *mut c_void) -> u32 {
     })
 }
 
-/// Counts targets selected by the same lot roster and type filtering as the array query.
+/// Count the published members of both manager lists that match the requested type.
 #[cfg(native_stubs)]
 pub(crate) fn count_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> u32 {
     if type_token.is_null() {
         return 0;
     }
-    lot_query_candidates(lot, room).map_or(0, |candidates| {
-        candidates.result(
+    lot_query_candidates(lot, room, LotQuery::Count).map_or(0, |candidates| {
+        let confirmed = candidates.confirmed.len();
+        let uncertain = candidates.uncertain.len();
+        let (matched, status) = candidates.result_with_status(
             type_token,
             "Query_CountObjectsOnLot",
             QUERY_COUNT_LOOKUP.get().copied(),
             0,
-        )
+        );
+        if query_cache_mode() == QueryCacheMode::Check {
+            crate::record_native_call(
+                "OpenHoodQueryBridge",
+                "oh_count_objects_on_lot_result",
+                || {
+                    vec![serde_json::json!({
+                        "lot": lot,
+                        "room": room,
+                        "confirmed": confirmed,
+                        "uncertain": uncertain,
+                        "matched": matched,
+                        "status": status,
+                    })]
+                },
+            );
+        }
+        matched
     })
 }
 
@@ -5731,61 +5640,6 @@ impl RangeCache {
     fn evaluate(&self, index: usize, center: [f32; 3], radius: f32) -> RangeMatch {
         let (range, node) = self.records[index].answer(center, radius);
         (self.guids[index], range, self.visible[index], node)
-    }
-}
-
-/// An object the lot roster walk can report, in world order.
-#[cfg(native_stubs)]
-#[derive(Clone, Copy, Debug)]
-enum LotEntry {
-    /// Held by a lot manager: listed for its own lot.
-    Member,
-    /// Held by the global manager with a Location.
-    Global {
-        placed: Option<(u64, Option<i16>)>,
-        exclusion: LotExclusion,
-    },
-}
-
-#[cfg(native_stubs)]
-struct LotCache {
-    entries: Vec<(u64, LotEntry)>,
-    by_group: HashMap<u64, Vec<u32>>,
-    global: Vec<u32>,
-}
-
-#[cfg(native_stubs)]
-impl LotCache {
-    fn new(reader: &Reader) -> Self {
-        let mut cache = Self {
-            entries: Vec::new(),
-            by_group: HashMap::new(),
-            global: Vec::new(),
-        };
-        for object in reader
-            .world
-            .iter()
-            .filter(|object| object.managed_record.is_some())
-        {
-            let index = cache.entries.len() as u32;
-            if object.group != reader.global_object_group {
-                cache.entries.push((object.guid, LotEntry::Member));
-                cache.by_group.entry(object.group).or_default().push(index);
-            } else if object.location.is_some() {
-                let placed =
-                    placed_location(reader, object).map(|placed| (placed.lot, placed.room));
-                let exclusion = if placed.is_none() {
-                    lot_exclusion(reader, object)
-                } else {
-                    LotExclusion::No
-                };
-                cache
-                    .entries
-                    .push((object.guid, LotEntry::Global { placed, exclusion }));
-                cache.global.push(index);
-            }
-        }
-        cache
     }
 }
 
@@ -6296,6 +6150,7 @@ mod tests {
             let inventory = NativeObjectState {
                 guid: guid + 4,
                 group: 59,
+                destination_frame: Some(Default::default()),
                 managed_record: Some(12),
                 location: Some(unplaced),
                 transform: Some(oh_world::native_objects::NativeTransform {
@@ -6683,6 +6538,26 @@ mod tests {
             assert!(!replacement
                 .unsupported_calls()?
                 .contains_key("World_MoveObjectToObjectManager"));
+            // Identical XYZ still refresh Location after an inventory manager change.
+            set_object_position(book, DETACHED_POSITION);
+            assert_eq!(object_manager_id(book), 59);
+            assert_eq!(object_location(book), Some((0, i32::MAX, -1)));
+            assert_eq!(with_object(book, |state| state.transform), Some(object.1));
+            let revisions = || {
+                let readers = READERS.lock().unwrap();
+                let reader = readers.active.as_ref().unwrap();
+                (
+                    reader.manager_adds,
+                    reader.query_revision,
+                    reader.world.revision(),
+                )
+            };
+            let after_return = revisions();
+            set_object_position(book, DETACHED_POSITION);
+            assert_eq!(revisions(), after_return);
+            assert!(!replacement
+                .unsupported_calls()?
+                .contains_key("Objects_SetPosition"));
         }
 
         let route = load_object(replacement_handle, 0);
@@ -7108,6 +6983,7 @@ mod tests {
 /// Differential tests of the cached query paths against the reference walk.
 #[cfg(all(test, native_stubs))]
 mod query_cache_tests {
+    mod lot;
     use super::*;
     use oh_world::native_objects::{NativeObjectState, NativeSpatialComponents, NativeTransform};
 
@@ -7285,7 +7161,7 @@ mod query_cache_tests {
             );
         }
         for lot in [LOTS[0], LOTS[1], GLOBAL, 1234] {
-            for room in [-1, 0, 1, 2] {
+            for room in [-1, 0, 1, 2, 15, -2, 65_551] {
                 let reference = QueryCandidates::from_reader(|reader, candidates| {
                     lot_candidates_reference(reader, lot, room, candidates)
                 })
