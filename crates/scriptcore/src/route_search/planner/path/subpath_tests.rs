@@ -91,7 +91,11 @@ fn repeated_points_keep_their_flags_and_look_past_the_run() {
     assert_eq!(out.nodes[2].start_distance, length);
     assert_eq!(out.nodes[2].length, extension);
     assert_eq!(out.length, length + extension);
-    assert_eq!(out.rotation, [0.0, 0.0, 0.0, 1.0]);
+    // The horizontal tangent is normalized twice more for the quaternion.
+    // Even on +Z its scalar can land on the f32 immediately below one.
+    let [x, y, z, w] = out.rotation;
+    assert_eq!([x, y, z], [0.; 3]);
+    assert!(w == 1. || w.to_bits() == 1_f32.to_bits() - 1, "w = {w}");
     let no_extension = build(
         &input,
         1,
