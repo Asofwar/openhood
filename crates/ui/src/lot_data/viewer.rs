@@ -405,6 +405,7 @@ pub struct OpenLot {
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
     wall_geometry: LotDetailStatus,
+    lot_lighting: Option<oh_world::lot_lighting_job::LotLightingJob>,
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
@@ -626,6 +627,7 @@ fn prepare_open_lot(
     let mut wall_cutaways = BTreeMap::new();
     let mut wall_heights = BTreeMap::new();
     let mut wall_geometry = LotDetailStatus::Unknown;
+    let mut lot_lighting = None;
     let mut on_wall = BTreeSet::new();
     let installed_settings = installed_parts
         .as_ref()
@@ -667,6 +669,12 @@ fn prepare_open_lot(
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
         if let Some(rooms) = parts.rooms {
             rooms.assign(&mut lot);
+            let (levels, sunny) = rooms.lighting;
+            // The renderer shows level 0 (`0xAE6F0A`); the solver is not the
+            // active one and the global detail `0x1158B00` is not read yet.
+            lot_lighting = Some(oh_world::lot_lighting_job::LotLightingJob::new(
+                levels, &sunny, 0, false, 0,
+            ));
             wall_cutaways = rooms.wall_cutaways;
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
@@ -1317,6 +1325,7 @@ fn prepare_open_lot(
         world_terrain_shadow,
         structures,
         wall_geometry,
+        lot_lighting,
         objects,
         assets,
         object_gpu,
@@ -1822,7 +1831,17 @@ impl OpenLot {
 
     /// Reports whether the selected lot's room lighting has been built.
     pub fn lot_lighting_readiness(&self) -> LotDetailStatus {
-        LotDetailStatus::Unknown
+        self.lot_lighting
+            .as_ref()
+            .map_or(LotDetailStatus::Unknown, |job| job.readiness())
+    }
+
+    /// Runs one frame of the room lighting job (`0xADB8F0`) with the
+    /// ordinary game's frame budget.
+    pub fn advance_lot_lighting(&mut self) {
+        if let Some(job) = &mut self.lot_lighting {
+            job.frame(oh_world::lot_lighting_job::FRAME_BUDGET);
+        }
     }
 
     /// Reports whether the installed lot's wall chunks were prepared and uploaded.

@@ -149,7 +149,7 @@ pub const LIGHT_LIMIT: f32 = 2.0;
 /// `0x11D11A0`: slope of a shaded lamp's shade edge.
 pub const SHADE_SLOPE: f32 = 5.0;
 
-type V3 = [f32; 3];
+pub(crate) type V3 = [f32; 3];
 
 fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -1008,7 +1008,7 @@ pub fn wall_edge_key(kind: u32, a: [i32; 2], b: [i32; 2]) -> u32 {
 }
 
 /// Strip sizes of `Lighting/WallTexelPool` by detail (`0xFF36DC`, `0xFF36E8`).
-const POOL_SIZES: [[u32; 2]; 3] = [[256, 128], [512, 256], [1024, 512]];
+pub const POOL_SIZES: [[u32; 2]; 3] = [[256, 128], [512, 256], [1024, 512]];
 
 /// `Lighting/WallTexelPool` (`0x6A90E0`, `0x6AC4F0`): wall texels of one
 /// detail, shared by every room of the level, in strips one wall high
@@ -2222,7 +2222,7 @@ impl ObjectOccluder {
 }
 
 /// `(x·r0 + y·r1) + z·r2`: a direction in lot space.
-fn rotate(m: [V3; 4], v: V3) -> V3 {
+pub(crate) fn rotate(m: [V3; 4], v: V3) -> V3 {
     add(add(scale(m[0], v[0]), scale(m[1], v[1])), scale(m[2], v[2]))
 }
 

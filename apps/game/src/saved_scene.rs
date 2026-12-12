@@ -529,6 +529,7 @@ impl SavedSceneRenderer {
             _ => Vec::new(),
         };
         lot.set_clock_poses(&poses);
+        lot.advance_lot_lighting();
         let camera = lot.start.view(self.target.size)?;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let particle_pass = match live {

@@ -290,7 +290,13 @@ pub(super) fn read_lot_with_ground_context(
     for object in &mut spec.objects {
         object.position[1] -= floor_origin;
     }
-    let rooms = match rooms::read(&package, key, &mut spec, &wall_labels) {
+    let rooms = match rooms::read(
+        &package,
+        key,
+        &mut spec,
+        &wall_labels,
+        (&heights, descriptor.level_range[0]),
+    ) {
         Ok(rooms) => Some(rooms),
         Err(error) => {
             issues.push(format!("World lot rooms: {error:#}"));
@@ -1111,6 +1117,32 @@ mod tests {
             lot.catalog.ground_floors,
         );
         assert_eq!(finishes.floors[&id].elevations, Some([0.75; 4]));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
+    fn saved_lot_room_lighting_finishes() -> Result<()> {
+        use oh_world::lot_lighting_job::{LotLightingJob, FRAME_BUDGET};
+        let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD")
+            .context("set OPENHOOD_SAVED_LOT_NHD to the Aurora Skies NHD")?;
+        let lot = read_lot(
+            Path::new(&world),
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let (levels, sunny) = lot.catalog.rooms.context("rooms")?.lighting;
+        let mut job = LotLightingJob::new(levels, &sunny, 0, false, 0);
+        let start = std::time::Instant::now();
+        let mut frames = 0;
+        while job.readiness() != Status::Complete {
+            job.frame(FRAME_BUDGET);
+            frames += 1;
+            assert!(frames < 1000, "room lighting never finished");
+        }
+        eprintln!(
+            "room lighting complete after {frames} frames, {:?}",
+            start.elapsed()
+        );
         Ok(())
     }
 

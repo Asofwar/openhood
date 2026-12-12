@@ -10,6 +10,7 @@ pub mod lot;
 pub mod lot_detail;
 /// Room lighting readiness of detailed lots.
 pub mod lot_lighting;
+pub mod lot_lighting_job;
 /// Native entities restored from saved world object groups.
 pub mod native_objects;
 /// Authored neighborhood cells and stable lot placement.
