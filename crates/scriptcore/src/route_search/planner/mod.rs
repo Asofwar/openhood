@@ -17,7 +17,14 @@
 //!   heuristic `0x6274D0` and node positions `0x626540`;
 //! * [`portal_neighbors`] — the neighbor walk `0x63DF60` over area data;
 //! * [`portal_cost`] — the edge cost `0x634500`, portal ends `0x64E910`,
-//!   path type permissions `0x624180` and distance `0x624810`.
+//!   path type permissions `0x624180` and distance `0x624810`;
+//! * [`connectivity`] — the lot connectivity object `0x62AA60`, the area
+//!   table resize `0x6234D0`, area connectivity `0x63D2F0` and its cell test
+//!   `0x6339F0`;
+//! * [`find_link`] — the portal a point connects to, `0x633FA0`;
+//! * [`portal_state`] — portal locks and permissions `0x64F2C0` with the
+//!   portal check cache;
+//! * [`point_check`] — the point check `0x6338A0`.
 //!
 //! The Russian specification is the section "Планировщик пути" of
 //! `docs/scriptcore/RouteSearch.md`.
@@ -25,11 +32,15 @@
 // Nothing drives the planner until the job is ported.
 #![allow(dead_code)]
 
+pub(crate) mod connectivity;
+pub(crate) mod find_link;
 pub(crate) mod open_list;
 pub(crate) mod path;
+pub(crate) mod point_check;
 pub(crate) mod portal_cost;
 pub(crate) mod portal_neighbors;
 pub(crate) mod portal_search;
+pub(crate) mod portal_state;
 
 #[cfg(test)]
 mod tests;
