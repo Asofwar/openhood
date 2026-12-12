@@ -4131,7 +4131,7 @@ fn lot_query_candidates(lot: u64, room: i32) -> Option<QueryCandidates> {
                             candidates.confirmed.push(object.guid);
                         }
                     }
-                    None if outside_every_lot(reader, object) => (),
+                    None if excluded_from_lot(reader, object, lot) => (),
                     _ => candidates.uncertain.push(object.guid),
                 }
             }
@@ -4139,14 +4139,16 @@ fn lot_query_candidates(lot: u64, room: i32) -> Option<QueryCandidates> {
     })
 }
 
-/// A global object that is not a sim keeps the lot of its Location at 0 or
-/// at the global manager: the global manager answers kind 2 (`0xC8AF30`), and
-/// only a lot manager (`0xAB4630`) or a discouragement footprint (`0x834370`)
-/// writes a lot (`0xC8ADD0`). A sim whose Location was reset off every lot
-/// (`0xC896E0`, level `INT_MAX`) reloads with lot 0 as well. OpenHood relies
-/// on that only when the root stands outside the padded bounds of every lot.
+/// The lot field of a Location (`+0x8`) is not loaded and starts at 0. TS3W
+/// writes it when the object moves (`0xC8AC70`): an attached object copies the
+/// lot of its root (`0xC8A5E0`), any other takes the lot under its X/Z
+/// (`0xC8A8A0`, `0xC68990`) or 0 off every lot. A manager change
+/// (`0xC8AF30` → `0xC8ADD0`) gives 0 for the global manager. So a global
+/// object can hold only 0 or the lot of its root, and a root outside the
+/// padded bounds of every lot leaves 0. A sim's root counts only after its
+/// Location was reset off every lot (`0xC896E0`, level `INT_MAX`).
 #[cfg(native_stubs)]
-fn outside_every_lot(reader: &Reader, object: &NativeObjectState) -> bool {
+fn excluded_from_lot(reader: &Reader, object: &NativeObjectState, lot: u64) -> bool {
     let mut root = object;
     for _ in 0..reader.world.len() {
         let Some(parent) = root.transform.and_then(|transform| transform.parent) else {
@@ -4164,12 +4166,14 @@ fn outside_every_lot(reader: &Reader, object: &NativeObjectState) -> bool {
     let Some(routing) = reader.routing.as_ref() else {
         return false;
     };
-    off_lot_root(
+    let attached = root
+        .transform
+        .and_then(|transform| transform.parent)
+        .is_some();
+    if off_lot_root(
         root.spatial.sim,
         root.location,
-        root.transform
-            .and_then(|transform| transform.parent)
-            .is_some(),
+        attached,
         reader.world.world_pose(root.guid).map(|pose| pose.position),
         |position| {
             routing
@@ -4177,7 +4181,16 @@ fn outside_every_lot(reader: &Reader, object: &NativeObjectState) -> bool {
                 .iter()
                 .any(|lot| lot.contains_world_xz(position))
         },
-    )
+    ) {
+        return true;
+    }
+    // The root's restored lot is the only other value the child can hold.
+    !attached
+        && root.guid != object.guid
+        && reader
+            .locations
+            .get(&root.guid)
+            .is_some_and(|placed| placed.lot != lot)
 }
 
 /// The room filter of the global manager pass (`0x749ADA`).
