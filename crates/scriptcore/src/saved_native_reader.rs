@@ -2915,7 +2915,7 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
         crate::object_audio::Source::Resident(voice) => {
             voice.declare(&mut reader.sounds, Some(owner), handle);
             if let Some(sim) = sim_voice {
-                voice.declare_creature(&mut reader.sounds, owner, handle, sim.flags);
+                voice.declare_sim(&mut reader.sounds, owner, handle, sim);
             }
             let clip = voice.next_clip();
             // A play its probability refuses completes without a voice.

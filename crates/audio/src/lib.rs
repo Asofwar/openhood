@@ -13,6 +13,7 @@ mod pan;
 mod pcm;
 mod resident;
 mod spatial;
+mod stretch;
 mod synth;
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
