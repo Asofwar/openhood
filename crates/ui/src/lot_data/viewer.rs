@@ -7,7 +7,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use oh_assets::AssetServer;
-use oh_dbpf::{Package, Tgi};
+use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
     preview::{
@@ -76,6 +76,8 @@ struct SeaSurface {
 #[derive(Clone, Copy)]
 struct NeighborhoodSource<'a> {
     world: &'a Path,
+    /// The world a save overrides; it holds the distance models the save leaves out.
+    base_world: Option<&'a Path>,
     instance: u64,
     origin: [f32; 3],
     heading: f32,
@@ -630,6 +632,9 @@ fn prepare_open_lot(
                 }
             }
         });
+    let base_world = installed_parts
+        .as_ref()
+        .and_then(|parts| parts.base_world.clone());
     if let Some(parts) = installed_parts {
         installed_lot_instance = Some(parts.instance);
         world_heading = Some(parts.heading);
@@ -1014,10 +1019,10 @@ fn prepare_open_lot(
         .zip(installed_lot_instance)
     {
         let load = || -> Result<_> {
-            let package = Package::open(path)?;
-            let model = lot_context::selected_model(&package, instance)?;
+            let sources = lot_context::DistanceSources::open(path, base_world.as_deref())?;
+            let model = lot_context::selected_model(sources.for_lot(instance), instance)?;
             let plan = plan_lot_models(
-                &package,
+                &sources,
                 vec![model],
                 textures,
                 context_budget,
@@ -1085,6 +1090,7 @@ fn prepare_open_lot(
         {
             let source = NeighborhoodSource {
                 world,
+                base_world: base_world.as_deref(),
                 instance,
                 origin,
                 heading,
@@ -1517,8 +1523,9 @@ fn plan_neighborhood_lods(
     complete: bool,
     issues: &mut Vec<String>,
 ) -> Result<NeighborhoodPlan> {
+    let sources = lot_context::DistanceSources::open(source.world, source.base_world)?;
     let context = lot_context::read(
-        source.world,
+        &sources,
         source.instance,
         source.origin,
         source.heading,
@@ -1528,9 +1535,8 @@ fn plan_neighborhood_lods(
         ensure!(context.issues.is_empty(), "{}", context.issues.join("; "));
     }
     issues.extend(context.issues);
-    let package = Package::open(source.world)?;
     plan_lot_models(
-        &package,
+        &sources,
         context.models,
         textures,
         remaining,
@@ -1540,7 +1546,7 @@ fn plan_neighborhood_lods(
 }
 
 fn plan_lot_models(
-    package: &Package,
+    sources: &lot_context::DistanceSources,
     models: Vec<lot_context::ContextModel>,
     textures: TextureOptions,
     mut remaining: usize,
@@ -1554,6 +1560,7 @@ fn plan_lot_models(
     // The atlas is part of the same saved model, even if the VFS has an override.
     for model in models {
         let lot_instance = model.instance;
+        let package = sources.for_lot(lot_instance);
         let result = (|| -> Result<_> {
             let mut prepared = model.mesh;
             ensure!(
@@ -2500,12 +2507,12 @@ mod camera_tests {
     fn saved_lot_exterior_uses_its_own_mesh_and_atlas() -> Result<()> {
         let path =
             std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
-        let package = Package::open(Path::new(&path))?;
+        let sources = lot_context::DistanceSources::open(Path::new(&path), None)?;
         let key: Tgi = "00B2D882:00B0C507:AE66005049690AF0".parse()?;
-        let model = lot_context::selected_model(&package, key.instance)?;
+        let model = lot_context::selected_model(sources.for_lot(key.instance), key.instance)?;
         let mut issues = Vec::new();
         let plan = plan_lot_models(
-            &package,
+            &sources,
             vec![model],
             TextureOptions {
                 bc: false,

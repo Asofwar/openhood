@@ -9,7 +9,7 @@ use oh_formats::{lot, objd, rcol, texture, types};
 use oh_vfs::Vfs;
 use oh_world::lot::{AssetKey, Axis, GridRect, LotSpec, MaterialSpec, RoofShape, RoofSpec};
 
-use super::{grid_point, resource};
+use super::{grid_point, lot_context::DistanceSources, resource};
 use crate::lot_data::structures::{RoofWallFace, RoofWalls};
 
 const DISTANCE_MODEL_GROUP: u32 = 0x00b0_c507;
@@ -24,6 +24,7 @@ pub(crate) struct RoofResources {
     keys: BTreeMap<u16, Tgi>,
     instance: u64,
     world: PathBuf,
+    base_world: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -33,7 +34,12 @@ pub(crate) struct Gables {
     pub atlas: Option<(Tgi, Vec<u8>)>,
 }
 
-pub(crate) fn read(package: &Package, world: &Path, key: Tgi) -> Result<RoofResources> {
+pub(crate) fn read(
+    package: &Package,
+    world: &Path,
+    base_world: Option<&Path>,
+    key: Tgi,
+) -> Result<RoofResources> {
     let roof = lot::parse_roof(&resource(
         package,
         lot::companion_key(key, types::LOT_ROOF),
@@ -45,6 +51,7 @@ pub(crate) fn read(package: &Package, world: &Path, key: Tgi) -> Result<RoofReso
         keys,
         instance: key.instance,
         world: world.to_path_buf(),
+        base_world: base_world.map(Path::to_path_buf),
     })
 }
 
@@ -95,16 +102,16 @@ impl RoofResources {
             type_id: types::MODL,
             ..atlas
         };
-        let package =
-            Package::open(&self.world).with_context(|| format!("open {}", self.world.display()))?;
-        let bytes = resource(&package, model_key)?;
+        let sources = DistanceSources::open(&self.world, self.base_world.as_deref())?;
+        let package = sources.for_lot(self.instance);
+        let bytes = resource(package, model_key)?;
         let model = rcol::parse(&bytes)?;
         let lod = model
             .lods()?
             .into_iter()
             .next()
             .context("missing lot distance LOD")?;
-        let mesh = model.decode_lod(&lod, |key| resource(&package, key).ok())?;
+        let mesh = model.decode_lod(&lod, |key| resource(package, key).ok())?;
         let mut used = vec![false; edges.len()];
         let mut walls = Vec::new();
         let material = world.materials.len() as u32;
@@ -156,7 +163,7 @@ impl RoofResources {
         let atlas = if walls.is_empty() {
             None
         } else {
-            let data = resource(&package, atlas)?.into_owned();
+            let data = resource(package, atlas)?.into_owned();
             world.materials.push(MaterialSpec {
                 id: material,
                 color: [128, 128, 128, 255],
