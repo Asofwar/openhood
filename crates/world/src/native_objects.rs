@@ -363,9 +363,21 @@ pub struct NativeObjects {
     world_poses: Vec<Option<NativeWorldPose>>,
     dynamic: BTreeMap<u32, DynamicObject>,
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
+    /// Grows on every mutating call, so callers can cache derived data.
+    revision: u64,
 }
 
 impl NativeObjects {
+    /// A counter that grows on every call that may change the registry.
+    /// Derived data computed at one revision stays valid while it is the same.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Validates a complete set of persisted placements, then materializes their native entities.
     pub fn from_saved(objects: impl IntoIterator<Item = NativeObjectState>) -> Result<Self> {
         Self::from_saved_with_slots(objects, [])
@@ -412,6 +424,7 @@ impl NativeObjects {
             world_poses,
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
+            revision: 0,
         })
     }
 
@@ -419,6 +432,7 @@ impl NativeObjects {
     ///
     /// Existing saved placements and their cached world poses remain unchanged.
     pub fn insert_dynamic(&mut self, object: NativeObjectState) -> Result<u32> {
+        self.bump_revision();
         ensure!(
             object.guid != 0 && !self.by_guid.contains_key(&object.guid),
             "invalid or duplicate dynamic object GUID"
@@ -451,6 +465,7 @@ impl NativeObjects {
         group: u64,
         transform: Option<NativeTransform>,
     ) -> bool {
+        self.bump_revision();
         let Some(object) = self.dynamic.get_mut(&handle) else {
             return false;
         };
@@ -479,6 +494,7 @@ impl NativeObjects {
 
     /// Removes an object inserted dynamically. Saved and stale handles are rejected.
     pub fn remove_dynamic(&mut self, handle: u32) -> bool {
+        self.bump_revision();
         let Some(object) = self.dynamic.get(&handle) else {
             return false;
         };
@@ -498,6 +514,7 @@ impl NativeObjects {
     ///
     /// A parent with attached children requires the caller's detach path.
     pub fn remove_saved_leaf(&mut self, handle: u32) -> bool {
+        self.bump_revision();
         let Some(index) = handle
             .checked_sub(self.first_handle)
             .map(|index| index as usize)
@@ -560,6 +577,7 @@ impl NativeObjects {
 
     /// Returns whether a routing geometry update may be observable, including first allocation.
     pub fn change_footprint_lock(&mut self, guid: u64, change: FootprintLockChange<'_>) -> bool {
+        self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -692,6 +710,7 @@ impl NativeObjects {
 
     /// Updates Physics ray visibility. An existing object without Physics is already invisible.
     pub fn set_visible_for_los(&mut self, owner: u64, visible: bool) -> bool {
+        self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -721,6 +740,7 @@ impl NativeObjects {
 
     /// Stores the value before delivering the native dimmer notification, even when it is unchanged.
     pub fn set_light_dimmer(&mut self, owner: u64, value: f32) {
+        self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -741,6 +761,7 @@ impl NativeObjects {
     /// and reports whether the change message is sent. An already set colour
     /// within 2^-16 per channel is left as it is.
     pub fn set_light_color(&mut self, owner: u64, color: [f32; 3]) -> bool {
+        self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -787,6 +808,7 @@ impl NativeObjects {
         &mut self,
         mut observer: impl FnMut(u64, f32) + Send + Sync + 'static,
     ) {
+        self.bump_revision();
         self.world
             .add_observer(move |trigger: Trigger<LightDimmerChanged>| {
                 observer(trigger.event().owner, trigger.event().value);
@@ -798,6 +820,7 @@ impl NativeObjects {
     ///
     /// Returns whether the request was accepted.
     pub fn set_drop_shadow(&mut self, guid: u64, enabled: bool) -> bool {
+        self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -831,6 +854,7 @@ impl NativeObjects {
         kind: DynamicFootprintKind,
         vertices: &[[f32; 3]],
     ) -> bool {
+        self.bump_revision();
         if vertices.len() < 3 || vertices.iter().flatten().any(|value| !value.is_finite()) {
             return false;
         }
@@ -869,6 +893,7 @@ impl NativeObjects {
         owner: u64,
         kind: DynamicFootprintKind,
     ) -> Option<bool> {
+        self.bump_revision();
         let entity = self.dynamic_footprint_owner(owner, kind)?;
         let Some(mut footprints) = self.world.get_mut::<DynamicFootprints>(entity) else {
             return Some(false);
@@ -911,6 +936,7 @@ impl NativeObjects {
 
     /// Replaces the diagnostic label of the object's native Steering component.
     pub fn set_steering_debug_identifier(&mut self, guid: u64, identifier: Vec<u8>) {
+        self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -938,6 +964,7 @@ impl NativeObjects {
 
     /// Records the lot-local coordinates and floor computed for a live, detached object.
     pub fn set_dynamic_location(&mut self, handle: u32, local: [f32; 2], level: i32) -> bool {
+        self.bump_revision();
         let Some(dynamic) = self.dynamic.get(&handle) else {
             return false;
         };
@@ -954,6 +981,7 @@ impl NativeObjects {
 
     /// Sets bits in the Location flags of a dynamic object that has a Location.
     pub fn set_dynamic_location_flags(&mut self, handle: u32, bits: u32) -> bool {
+        self.bump_revision();
         let Some(dynamic) = self.dynamic.get(&handle) else {
             return false;
         };
@@ -969,6 +997,7 @@ impl NativeObjects {
 
     /// Moves the detached Transform of an already materialized dynamic object in world space.
     pub fn set_dynamic_position(&mut self, handle: u32, position: [f32; 3]) -> bool {
+        self.bump_revision();
         let Some(dynamic) = self.dynamic.get_mut(&handle) else {
             return false;
         };
@@ -1009,6 +1038,7 @@ impl NativeObjects {
     /// sign of `w`) is not a change. The stored quaternion is the one given.
     /// Returns whether the object accepted the call and whether it turned.
     pub fn set_dynamic_rotation(&mut self, handle: u32, rotation: [f32; 4]) -> Option<bool> {
+        self.bump_revision();
         let dynamic = self.dynamic.get_mut(&handle)?;
         let mut state = self.world.get_mut::<NativeObjectState>(dynamic.entity)?;
         let mut transform = state.world_transform()?;

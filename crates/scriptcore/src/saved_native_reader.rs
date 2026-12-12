@@ -199,6 +199,13 @@ struct Reader {
     #[cfg(native_stubs)]
     tool: u32,
     lot_ids: BTreeSet<u64>,
+    /// Grows whenever saved Locations or spatial shapes change; with the
+    /// world revision it keys [`Reader::query_cache`].
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    query_revision: u64,
+    /// Query records derived from the world, rebuilt after any change.
+    #[cfg(native_stubs)]
+    query_cache: std::cell::RefCell<QueryCache>,
     #[cfg(native_stubs)]
     spatial_shapes: HashMap<u64, SavedSpatialShape>,
     #[cfg(native_stubs)]
@@ -235,6 +242,8 @@ pub(crate) mod footprints;
 mod line_of_sight;
 #[cfg(any(native_stubs, test))]
 mod physics_bodies;
+#[cfg(any(native_stubs, test))]
+mod query_index;
 #[cfg(any(native_stubs, test))]
 mod sight;
 #[cfg(native_stubs)]
@@ -526,6 +535,9 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             tool: 0x12E,
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
+            query_revision: 0,
+            #[cfg(native_stubs)]
+            query_cache: Default::default(),
             #[cfg(native_stubs)]
             spatial_shapes: HashMap::new(),
             #[cfg(native_stubs)]
@@ -1905,6 +1917,7 @@ pub(super) fn rollback_object(object: StagedObject) {
                 reader.time_controllers.remove(&object.guid);
                 #[cfg(native_stubs)]
                 reader.footprints.remove(&object.guid);
+                reader.query_revision = reader.query_revision.wrapping_add(1);
                 reader.locations.remove(&object.guid);
                 reader.dynamic.remove(&object.guid);
             }
@@ -1928,6 +1941,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     #[cfg(native_stubs)]
     reader.sounds.remove_owner(guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
+    reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.footprints.remove(&guid);
@@ -2030,10 +2044,12 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
         release_sacs_drivers(reader, guid);
     }
     reader.sounds.remove_owner(guid);
+    reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.remove(&guid);
     reader.inventory_managers.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.visual_bindings.remove(&guid);
+    reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.spatial_shapes.remove(&guid);
     reader.spatial_guids.retain(|candidate| *candidate != guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
@@ -4170,6 +4186,7 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
         {
             return false;
         }
+        reader.query_revision = reader.query_revision.wrapping_add(1);
         reader.locations.insert(guid, placed);
         true
     });
@@ -4250,6 +4267,7 @@ fn move_onto_lot(
         dynamic.manager = Some(lot);
         dynamic.manager_order = order;
     }
+    reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.insert(
         guid,
         SavedPlacedLocation {
@@ -4685,6 +4703,7 @@ fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
     {
         return 0;
     }
+    reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.spatial_shapes.insert(guid, shape);
     1
 }
@@ -4796,41 +4815,97 @@ impl QueryCandidates {
 
 #[cfg(native_stubs)]
 fn lot_query_candidates(lot: u64, room: i32) -> Option<QueryCandidates> {
-    QueryCandidates::from_reader(|reader, candidates| {
-        if lot == reader.global_object_group || !reader.lot_ids.contains(&lot) {
-            return;
-        }
-        for object in reader
-            .world
-            .iter()
-            .filter(|object| object.managed_record.is_some())
-        {
-            if object.group == lot {
-                if room == -1 {
-                    candidates.confirmed.push(object.guid);
-                } else {
-                    candidates.uncertain.push(object.guid);
-                }
-            } else if object.group == reader.global_object_group && object.location.is_some() {
-                // `0x749ADA` keeps the object when `(room == Location.room) as i32`
-                // equals the requested room, so only rooms -1, 0 and 1 can match.
-                match reader.locations.get(&object.guid) {
-                    _ if !(-1..=1).contains(&room) => (),
-                    Some(placed) if placed.lot != lot => (),
-                    Some(_) if room == -1 => candidates.confirmed.push(object.guid),
-                    Some(SavedPlacedLocation {
-                        room: Some(saved), ..
-                    }) => {
-                        if global_room_matches(i32::from(*saved), room) {
-                            candidates.confirmed.push(object.guid);
-                        }
-                    }
-                    None if excluded_from_lot(reader, object, lot) => (),
-                    _ => candidates.uncertain.push(object.guid),
-                }
-            }
+    QueryCandidates::from_reader(|reader, candidates| match query_cache_mode() {
+        QueryCacheMode::Off => lot_candidates_reference(reader, lot, room, candidates),
+        QueryCacheMode::On => lot_candidates_cached(reader, lot, room, candidates),
+        QueryCacheMode::Check => {
+            let mut reference = candidates.clone();
+            lot_candidates_reference(reader, lot, room, &mut reference);
+            lot_candidates_cached(reader, lot, room, candidates);
+            check_cached("lot query", candidates, reference);
         }
     })
+}
+
+/// The lot roster walk over every object, kept as the reference for the
+/// cached path.
+#[cfg(native_stubs)]
+fn lot_candidates_reference(
+    reader: &Reader,
+    lot: u64,
+    room: i32,
+    candidates: &mut QueryCandidates,
+) {
+    if lot == reader.global_object_group || !reader.lot_ids.contains(&lot) {
+        return;
+    }
+    for object in reader
+        .world
+        .iter()
+        .filter(|object| object.managed_record.is_some())
+    {
+        if object.group == lot {
+            if room == -1 {
+                candidates.confirmed.push(object.guid);
+            } else {
+                candidates.uncertain.push(object.guid);
+            }
+        } else if object.group == reader.global_object_group && object.location.is_some() {
+            // `0x749ADA` keeps the object when `(room == Location.room) as i32`
+            // equals the requested room, so only rooms -1, 0 and 1 can match.
+            match reader.locations.get(&object.guid) {
+                _ if !(-1..=1).contains(&room) => (),
+                Some(placed) if placed.lot != lot => (),
+                Some(_) if room == -1 => candidates.confirmed.push(object.guid),
+                Some(SavedPlacedLocation {
+                    room: Some(saved), ..
+                }) => {
+                    if global_room_matches(i32::from(*saved), room) {
+                        candidates.confirmed.push(object.guid);
+                    }
+                }
+                None if excluded_from_lot(reader, object, lot) => (),
+                _ => candidates.uncertain.push(object.guid),
+            }
+        }
+    }
+}
+
+/// The lot roster walk over the cached per-lot lists: the same objects in
+/// the same order as [`lot_candidates_reference`].
+#[cfg(native_stubs)]
+fn lot_candidates_cached(reader: &Reader, lot: u64, room: i32, candidates: &mut QueryCandidates) {
+    if lot == reader.global_object_group || !reader.lot_ids.contains(&lot) {
+        return;
+    }
+    with_query_cache(reader, |cache| {
+        let lots = cache.lots(reader);
+        let members = lots.by_group.get(&lot).map_or(&[][..], Vec::as_slice);
+        for index in query_index::merge_ascending(members, &lots.global) {
+            let (guid, entry) = lots.entries[index as usize];
+            match entry {
+                LotEntry::Member => {
+                    if room == -1 {
+                        candidates.confirmed.push(guid);
+                    } else {
+                        candidates.uncertain.push(guid);
+                    }
+                }
+                LotEntry::Global { placed, exclusion } => match placed {
+                    _ if !(-1..=1).contains(&room) => (),
+                    Some((placed_lot, _)) if placed_lot != lot => (),
+                    Some(_) if room == -1 => candidates.confirmed.push(guid),
+                    Some((_, Some(saved))) => {
+                        if global_room_matches(i32::from(saved), room) {
+                            candidates.confirmed.push(guid);
+                        }
+                    }
+                    None if exclusion.excludes(lot) => (),
+                    _ => candidates.uncertain.push(guid),
+                },
+            }
+        }
+    });
 }
 
 /// The lot field of a Location (`+0x8`) is not loaded and starts at 0. TS3W
@@ -4843,6 +4918,35 @@ fn lot_query_candidates(lot: u64, room: i32) -> Option<QueryCandidates> {
 /// Location was reset off every lot (`0xC896E0`, level `INT_MAX`).
 #[cfg(native_stubs)]
 fn excluded_from_lot(reader: &Reader, object: &NativeObjectState, lot: u64) -> bool {
+    lot_exclusion(reader, object).excludes(lot)
+}
+
+/// Which lots a global object without a restored Location is known not to
+/// stand on, as [`excluded_from_lot`] decides it for each lot.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LotExclusion {
+    /// Not excluded from any lot.
+    No,
+    /// Excluded from every lot.
+    Yes,
+    /// Excluded from every lot but this one.
+    UnlessLot(u64),
+}
+
+#[cfg(native_stubs)]
+impl LotExclusion {
+    fn excludes(self, lot: u64) -> bool {
+        match self {
+            Self::No => false,
+            Self::Yes => true,
+            Self::UnlessLot(only) => only != lot,
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+fn lot_exclusion(reader: &Reader, object: &NativeObjectState) -> LotExclusion {
     let mut root = object;
     for _ in 0..reader.world.len() {
         let Some(parent) = root.transform.and_then(|transform| transform.parent) else {
@@ -4853,12 +4957,12 @@ fn excluded_from_lot(reader: &Reader, object: &NativeObjectState, lot: u64) -> b
             .handle_for_guid(parent.guid)
             .and_then(|handle| reader.world.get(handle))
         else {
-            return false;
+            return LotExclusion::No;
         };
         root = next;
     }
     let Some(routing) = reader.routing.as_ref() else {
-        return false;
+        return LotExclusion::No;
     };
     let attached = root
         .transform
@@ -4876,15 +4980,18 @@ fn excluded_from_lot(reader: &Reader, object: &NativeObjectState, lot: u64) -> b
                 .any(|lot| lot.contains_world_xz(position))
         },
     ) {
-        return true;
+        return LotExclusion::Yes;
     }
     // The root's restored lot is the only other value the child can hold.
-    !attached
-        && root.guid != object.guid
-        && reader
-            .locations
-            .get(&root.guid)
-            .is_some_and(|placed| placed.lot != lot)
+    if attached || root.guid == object.guid {
+        return LotExclusion::No;
+    }
+    reader
+        .locations
+        .get(&root.guid)
+        .map_or(LotExclusion::No, |placed| {
+            LotExclusion::UnlessLot(placed.lot)
+        })
 }
 
 /// The room filter of the global manager pass (`0x749ADA`).
@@ -5090,88 +5197,15 @@ pub(crate) fn query_in_range(
         record_unimplemented(ENTRY);
         return std::ptr::null_mut();
     }
-    QueryCandidates::from_reader(|reader, candidates| {
-        candidates.add_range_matches(reader.spatial_guids.iter().map(|&guid| {
-            let query_visible = reader
-                .world
-                .handle_for_guid(guid)
-                .and_then(|handle| reader.world.get(handle))
-                .is_some_and(|object| object.spatial.query_visible);
-            let shaped = reader
-                .spatial_shapes
-                .get(&guid)
-                .zip(reader.world.world_pose(guid));
-            if shaped.is_none() {
-                // A model box enters the index when its object joins the
-                // group on load, in the same order as a Sim capsule.
-                if let Some((box_center, bound)) = sight::model_box_record(reader, guid) {
-                    let Some(node) = index_node(box_center, bound) else {
-                        return (guid, Some(false), query_visible, None);
-                    };
-                    let group = reader
-                        .world
-                        .handle_for_guid(guid)
-                        .and_then(|handle| reader.world.get(handle))
-                        .map(|object| object.group);
-                    let range = centre_in_range(box_center, center, radius);
-                    return (guid, range, query_visible, group.map(|group| (node, group)));
-                }
-                let range = sight::unshaped_in_range(reader, guid, center, radius);
-                return (guid, range, query_visible, None);
-            }
-            let outside_index = shaped.is_some_and(|(shape, pose)| {
-                let center = human_shape_center(pose.position, pose.up);
-                matches!(shape, SavedSpatialShape::Human)
-                    && center.into_iter().all(f32::is_finite)
-                    && index_node(center, HUMAN_BOUNDING_RADIUS).is_none()
-            });
-            if outside_index {
-                // The index never holds a shape outside its cube, so no query finds it.
-                return (guid, Some(false), query_visible, None);
-            }
-            let range = shaped.and_then(|(shape, pose)| {
-                let capsule = human_in_range(pose.position, pose.up, center, radius);
-                match shape {
-                    SavedSpatialShape::Human => capsule,
-                    // An unbound native Sim link can still choose the default capsule.
-                    SavedSpatialShape::LittleDog(local) => {
-                        let body = box_in_range(pose.transform_point(*local), center, radius);
-                        (body == capsule).then_some(body).flatten()
-                    }
-                }
-            });
-            let node = reader
-                .spatial_shapes
-                .get(&guid)
-                .filter(|shape| matches!(shape, SavedSpatialShape::Human))
-                .zip(reader.world.world_pose(guid))
-                .and_then(|(_, pose)| {
-                    let center = human_shape_center(pose.position, pose.up);
-                    index_node(center, HUMAN_BOUNDING_RADIUS)
-                })
-                .zip(
-                    reader
-                        .world
-                        .handle_for_guid(guid)
-                        .and_then(|handle| reader.world.get(handle))
-                        .map(|object| object.group),
-                );
-            (guid, range, query_visible, node)
-        }));
-        // An object created after load enters the index when it joins a
-        // group and moves with its transform setters, which the reader does
-        // not track. One that may be in range leaves the answer unsupported.
-        let mut joined: Vec<u64> = reader
-            .dynamic
-            .iter()
-            .filter(|(guid, dynamic)| {
-                dynamic.manager.is_some() && !reader.spatial_guids.contains(guid)
-            })
-            .map(|(&guid, _)| guid)
-            .filter(|&guid| sight::unshaped_in_range(reader, guid, center, radius).is_none())
-            .collect();
-        joined.sort_unstable();
-        candidates.uncertain.extend(joined);
+    QueryCandidates::from_reader(|reader, candidates| match query_cache_mode() {
+        QueryCacheMode::Off => range_candidates_reference(reader, center, radius, candidates),
+        QueryCacheMode::On => range_candidates_cached(reader, center, radius, candidates),
+        QueryCacheMode::Check => {
+            let mut reference = candidates.clone();
+            range_candidates_reference(reader, center, radius, &mut reference);
+            range_candidates_cached(reader, center, radius, candidates);
+            check_cached("range query", candidates, reference);
+        }
     })
     .map_or(std::ptr::null_mut(), |candidates| {
         candidates.result(
@@ -5181,6 +5215,420 @@ pub(crate) fn query_in_range(
             std::ptr::null_mut(),
         )
     })
+}
+
+/// The range query over every spatial record, kept as the reference for
+/// the cached path.
+#[cfg(native_stubs)]
+fn range_candidates_reference(
+    reader: &Reader,
+    center: [f32; 3],
+    radius: f32,
+    candidates: &mut QueryCandidates,
+) {
+    candidates.add_range_matches(reader.spatial_guids.iter().map(|&guid| {
+        let query_visible = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle))
+            .is_some_and(|object| object.spatial.query_visible);
+        let shaped = reader
+            .spatial_shapes
+            .get(&guid)
+            .zip(reader.world.world_pose(guid));
+        if shaped.is_none() {
+            // A model box enters the index when its object joins the
+            // group on load, in the same order as a Sim capsule.
+            if let Some((box_center, bound)) = sight::model_box_record(reader, guid) {
+                let Some(node) = index_node(box_center, bound) else {
+                    return (guid, Some(false), query_visible, None);
+                };
+                let group = reader
+                    .world
+                    .handle_for_guid(guid)
+                    .and_then(|handle| reader.world.get(handle))
+                    .map(|object| object.group);
+                let range = centre_in_range(box_center, center, radius);
+                return (guid, range, query_visible, group.map(|group| (node, group)));
+            }
+            let range = sight::unshaped_in_range(reader, guid, center, radius);
+            return (guid, range, query_visible, None);
+        }
+        let outside_index = shaped.is_some_and(|(shape, pose)| {
+            let center = human_shape_center(pose.position, pose.up);
+            matches!(shape, SavedSpatialShape::Human)
+                && center.into_iter().all(f32::is_finite)
+                && index_node(center, HUMAN_BOUNDING_RADIUS).is_none()
+        });
+        if outside_index {
+            // The index never holds a shape outside its cube, so no query finds it.
+            return (guid, Some(false), query_visible, None);
+        }
+        let range = shaped.and_then(|(shape, pose)| {
+            let capsule = human_in_range(pose.position, pose.up, center, radius);
+            match shape {
+                SavedSpatialShape::Human => capsule,
+                // An unbound native Sim link can still choose the default capsule.
+                SavedSpatialShape::LittleDog(local) => {
+                    let body = box_in_range(pose.transform_point(*local), center, radius);
+                    (body == capsule).then_some(body).flatten()
+                }
+            }
+        });
+        let node = reader
+            .spatial_shapes
+            .get(&guid)
+            .filter(|shape| matches!(shape, SavedSpatialShape::Human))
+            .zip(reader.world.world_pose(guid))
+            .and_then(|(_, pose)| {
+                let center = human_shape_center(pose.position, pose.up);
+                index_node(center, HUMAN_BOUNDING_RADIUS)
+            })
+            .zip(
+                reader
+                    .world
+                    .handle_for_guid(guid)
+                    .and_then(|handle| reader.world.get(handle))
+                    .map(|object| object.group),
+            );
+        (guid, range, query_visible, node)
+    }));
+    // An object created after load enters the index when it joins a
+    // group and moves with its transform setters, which the reader does
+    // not track. One that may be in range leaves the answer unsupported.
+    let mut joined: Vec<u64> = reader
+        .dynamic
+        .iter()
+        .filter(|(guid, dynamic)| dynamic.manager.is_some() && !reader.spatial_guids.contains(guid))
+        .map(|(&guid, _)| guid)
+        .filter(|&guid| sight::unshaped_in_range(reader, guid, center, radius).is_none())
+        .collect();
+    joined.sort_unstable();
+    candidates.uncertain.extend(joined);
+}
+
+/// The range query over the cached records the spatial grid keeps for the
+/// query sphere. Every record it leaves out is out of range, which the
+/// reference drops anyway, so the candidates are the same.
+#[cfg(native_stubs)]
+fn range_candidates_cached(
+    reader: &Reader,
+    center: [f32; 3],
+    radius: f32,
+    candidates: &mut QueryCandidates,
+) {
+    with_query_cache(reader, |cache| {
+        let range = cache.range(reader);
+        let evaluate = |index: usize| range.evaluate(index, center, radius);
+        match range.grid.candidates(center, radius) {
+            Some(indices) => {
+                candidates.add_range_matches(indices.into_iter().map(|i| evaluate(i as usize)))
+            }
+            None => candidates.add_range_matches((0..range.records.len()).map(evaluate)),
+        }
+        // Objects created after load, as in the reference.
+        let mut joined: Vec<u64> = reader
+            .dynamic
+            .iter()
+            .filter(|(guid, dynamic)| dynamic.manager.is_some() && !range.spatial.contains(*guid))
+            .map(|(&guid, _)| guid)
+            .filter(|&guid| sight::unshaped_in_range(reader, guid, center, radius).is_none())
+            .collect();
+        joined.sort_unstable();
+        candidates.uncertain.extend(joined);
+    });
+}
+
+/// Whether the query paths use the record cache: `OPENHOOD_QUERY_CACHE`
+/// `off` (or `0`) walks every object as before, `check` runs both and
+/// reports any difference, anything else uses the cache.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryCacheMode {
+    Off,
+    On,
+    Check,
+}
+
+#[cfg(native_stubs)]
+fn query_cache_mode() -> QueryCacheMode {
+    static MODE: OnceLock<QueryCacheMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("OPENHOOD_QUERY_CACHE").as_deref() {
+        Ok("off" | "0") => QueryCacheMode::Off,
+        Ok("check") => QueryCacheMode::Check,
+        _ => QueryCacheMode::On,
+    })
+}
+
+/// Keeps the reference answer when the cached one differs, and says so.
+#[cfg(native_stubs)]
+fn check_cached(what: &str, cached: &mut QueryCandidates, reference: QueryCandidates) {
+    if cached.confirmed != reference.confirmed || cached.uncertain != reference.uncertain {
+        eprintln!(
+            "query cache mismatch in {what}: cached {} confirmed / {} uncertain, reference {} / {}",
+            cached.confirmed.len(),
+            cached.uncertain.len(),
+            reference.confirmed.len(),
+            reference.uncertain.len(),
+        );
+        *cached = reference;
+    }
+}
+
+/// Derived query data of the active reader, valid for one pair of world
+/// and reader revisions.
+#[cfg(native_stubs)]
+#[derive(Default)]
+struct QueryCache {
+    key: Option<(u64, u64)>,
+    range: Option<RangeCache>,
+    lots: Option<LotCache>,
+}
+
+#[cfg(native_stubs)]
+fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) -> R {
+    let mut cache = reader.query_cache.borrow_mut();
+    let key = (reader.world.revision(), reader.query_revision);
+    if cache.key != Some(key) {
+        *cache = QueryCache {
+            key: Some(key),
+            ..QueryCache::default()
+        };
+    }
+    f(&mut cache)
+}
+
+#[cfg(native_stubs)]
+impl QueryCache {
+    fn range(&mut self, reader: &Reader) -> &RangeCache {
+        self.range.get_or_insert_with(|| RangeCache::new(reader))
+    }
+
+    fn lots(&mut self, reader: &Reader) -> &LotCache {
+        self.lots.get_or_insert_with(|| LotCache::new(reader))
+    }
+}
+
+/// What a spatial record answers to a range query, with everything that
+/// does not depend on the query worked out once.
+#[cfg(native_stubs)]
+#[derive(Clone, Debug)]
+enum RangeRecord {
+    /// Never in range: no index record, or one the index cannot hold.
+    Never,
+    /// A model box record entered on load.
+    ModelBox {
+        centre: [f32; 3],
+        node: IndexNode,
+        group: Option<u64>,
+    },
+    /// No restored shape and no model box.
+    Unshaped(sight::UnshapedReach),
+    /// A restored Sim capsule.
+    Human {
+        position: [f32; 3],
+        up: [f32; 3],
+        node: Option<(IndexNode, u64)>,
+    },
+    /// A restored little dog: its body box centre and the default capsule.
+    LittleDog {
+        position: [f32; 3],
+        up: [f32; 3],
+        body: [f32; 3],
+    },
+}
+
+#[cfg(native_stubs)]
+impl RangeRecord {
+    /// Builds the record the reference range query measures for `guid`.
+    fn new(reader: &Reader, guid: u64) -> Self {
+        let group = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle))
+            .map(|object| object.group);
+        let shaped = reader
+            .spatial_shapes
+            .get(&guid)
+            .zip(reader.world.world_pose(guid));
+        let Some((shape, pose)) = shaped else {
+            if let Some((centre, bound)) = sight::model_box_record(reader, guid) {
+                return match index_node(centre, bound) {
+                    Some(node) => Self::ModelBox {
+                        centre,
+                        node,
+                        group,
+                    },
+                    None => Self::Never,
+                };
+            }
+            return Self::Unshaped(sight::unshaped_reach(reader, guid));
+        };
+        match shape {
+            SavedSpatialShape::Human => {
+                let centre = human_shape_center(pose.position, pose.up);
+                let node = index_node(centre, HUMAN_BOUNDING_RADIUS);
+                if centre.into_iter().all(f32::is_finite) && node.is_none() {
+                    // The index never holds a shape outside its cube.
+                    return Self::Never;
+                }
+                Self::Human {
+                    position: pose.position,
+                    up: pose.up,
+                    node: node.zip(group),
+                }
+            }
+            SavedSpatialShape::LittleDog(local) => Self::LittleDog {
+                position: pose.position,
+                up: pose.up,
+                body: pose.transform_point(*local),
+            },
+        }
+    }
+
+    /// The answer for one query, as the reference computes it.
+    fn answer(&self, center: [f32; 3], radius: f32) -> (Option<bool>, Option<(IndexNode, u64)>) {
+        match self {
+            Self::Never => (Some(false), None),
+            Self::ModelBox {
+                centre,
+                node,
+                group,
+            } => (
+                centre_in_range(*centre, center, radius),
+                group.map(|group| (node.clone(), group)),
+            ),
+            Self::Unshaped(reach) => (reach.in_range(center, radius), None),
+            Self::Human { position, up, node } => {
+                (human_in_range(*position, *up, center, radius), node.clone())
+            }
+            Self::LittleDog { position, up, body } => {
+                let capsule = human_in_range(*position, *up, center, radius);
+                let body = box_in_range(*body, center, radius);
+                ((body == capsule).then_some(body).flatten(), None)
+            }
+        }
+    }
+
+    /// Where the record can answer anything but "out of range".
+    fn reach(&self) -> query_index::Reach {
+        use query_index::Reach;
+        match self {
+            Self::Never => Reach::Never,
+            Self::ModelBox { centre, .. } => Reach::Sphere {
+                centre: *centre,
+                extra: 0.0,
+            },
+            Self::Unshaped(reach) => reach.reach(),
+            Self::Human { position, up, .. } => Reach::Sphere {
+                centre: human_shape_center(*position, *up),
+                extra: HUMAN_HALF_HEIGHT,
+            },
+            Self::LittleDog { .. } => Reach::Always,
+        }
+    }
+}
+
+/// The range records of the saved spatial objects in index order.
+#[cfg(native_stubs)]
+struct RangeCache {
+    guids: Vec<u64>,
+    visible: Vec<bool>,
+    records: Vec<RangeRecord>,
+    grid: query_index::SpatialGrid,
+    spatial: HashSet<u64>,
+}
+
+#[cfg(native_stubs)]
+impl RangeCache {
+    fn new(reader: &Reader) -> Self {
+        let guids = reader.spatial_guids.clone();
+        let visible = guids
+            .iter()
+            .map(|&guid| {
+                reader
+                    .world
+                    .handle_for_guid(guid)
+                    .and_then(|handle| reader.world.get(handle))
+                    .is_some_and(|object| object.spatial.query_visible)
+            })
+            .collect();
+        let records: Vec<_> = guids
+            .iter()
+            .map(|&guid| RangeRecord::new(reader, guid))
+            .collect();
+        let grid = query_index::SpatialGrid::new(records.iter().map(RangeRecord::reach));
+        let spatial = guids.iter().copied().collect();
+        Self {
+            guids,
+            visible,
+            records,
+            grid,
+            spatial,
+        }
+    }
+
+    fn evaluate(&self, index: usize, center: [f32; 3], radius: f32) -> RangeMatch {
+        let (range, node) = self.records[index].answer(center, radius);
+        (self.guids[index], range, self.visible[index], node)
+    }
+}
+
+/// An object the lot roster walk can report, in world order.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug)]
+enum LotEntry {
+    /// Held by a lot manager: listed for its own lot.
+    Member,
+    /// Held by the global manager with a Location.
+    Global {
+        placed: Option<(u64, Option<i16>)>,
+        exclusion: LotExclusion,
+    },
+}
+
+#[cfg(native_stubs)]
+struct LotCache {
+    entries: Vec<(u64, LotEntry)>,
+    by_group: HashMap<u64, Vec<u32>>,
+    global: Vec<u32>,
+}
+
+#[cfg(native_stubs)]
+impl LotCache {
+    fn new(reader: &Reader) -> Self {
+        let mut cache = Self {
+            entries: Vec::new(),
+            by_group: HashMap::new(),
+            global: Vec::new(),
+        };
+        for object in reader
+            .world
+            .iter()
+            .filter(|object| object.managed_record.is_some())
+        {
+            let index = cache.entries.len() as u32;
+            if object.group != reader.global_object_group {
+                cache.entries.push((object.guid, LotEntry::Member));
+                cache.by_group.entry(object.group).or_default().push(index);
+            } else if object.location.is_some() {
+                let placed = reader
+                    .locations
+                    .get(&object.guid)
+                    .map(|placed| (placed.lot, placed.room));
+                let exclusion = if placed.is_none() {
+                    lot_exclusion(reader, object)
+                } else {
+                    LotExclusion::No
+                };
+                cache
+                    .entries
+                    .push((object.guid, LotEntry::Global { placed, exclusion }));
+                cache.global.push(index);
+            }
+        }
+        cache
+    }
 }
 
 /// Whether a record centre lies within the radius, left open where float
@@ -6296,5 +6744,331 @@ mod tests {
     fn a_manager_lists_loaded_objects_then_additions_in_join_order() {
         let list = manager_list([5, 3].into_iter(), [(2, 40), (1, 90)].into_iter());
         assert_eq!(list, [5, 3, 90, 40]);
+    }
+}
+
+/// Differential tests of the cached query paths against the reference walk.
+#[cfg(all(test, native_stubs))]
+mod query_cache_tests {
+    use super::*;
+    use oh_world::native_objects::{NativeObjectState, NativeSpatialComponents, NativeTransform};
+
+    const GLOBAL: u64 = 57;
+    const LOTS: [u64; 2] = [99, 98];
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+
+        fn float(&mut self, low: f32, high: f32) -> f32 {
+            low + (high - low) * (self.next() as f32 / u32::MAX as f32)
+        }
+    }
+
+    /// Kinds of objects the world holds, by guid.
+    struct Fixture {
+        sims: Vec<u64>,
+        dogs: Vec<u64>,
+        objects: Vec<u64>,
+    }
+
+    fn world(
+        rng: &mut Lcg,
+        count: usize,
+        span: f32,
+    ) -> (NativeObjects, Fixture, HashMap<u64, SavedPlacedLocation>) {
+        let mut states = Vec::new();
+        let mut fixture = Fixture {
+            sims: Vec::new(),
+            dogs: Vec::new(),
+            objects: Vec::new(),
+        };
+        let mut locations = HashMap::new();
+        let origin = 700.0;
+        for index in 0..count {
+            let guid = 0x1000 + index as u64;
+            let kind = rng.next() % 8;
+            let group = match rng.next() % 4 {
+                0 => LOTS[0],
+                1 => LOTS[1],
+                _ => GLOBAL,
+            };
+            let position = [
+                rng.float(origin, origin + span),
+                rng.float(0.0, 20.0),
+                rng.float(origin, origin + span),
+            ];
+            let transform = (kind != 7).then_some(NativeTransform {
+                position,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                parent: None,
+            });
+            let sim = kind == 1 || kind == 2;
+            let location = (rng.next() % 3 != 0).then_some(NativeLocation {
+                flags: 0,
+                x: 1.0,
+                z: 1.0,
+                level: 0,
+            });
+            if group == GLOBAL && location.is_some() && rng.next() % 2 == 0 {
+                locations.insert(
+                    guid,
+                    SavedPlacedLocation {
+                        lot: LOTS[(rng.next() % 2) as usize],
+                        level: 0,
+                        room: (rng.next() % 2 == 0).then_some((rng.next() % 3) as i16),
+                    },
+                );
+            }
+            states.push(NativeObjectState {
+                guid,
+                group,
+                group_origin: [0.0; 3],
+                group_heading: 0.0,
+                destination_frame: None,
+                spatial: NativeSpatialComponents {
+                    physics_visible_for_los: (rng.next() % 10 != 0).then_some(true),
+                    sim,
+                    model: kind == 3 || kind == 4,
+                    steering: kind == 4,
+                    query_visible: rng.next() % 5 != 0,
+                    ..Default::default()
+                },
+                lighting_dimmer: None,
+                sacs: false,
+                audio: false,
+                catalog: None,
+                preset: None,
+                visual: (kind == 3 || kind == 4).then_some(Tgi {
+                    type_id: 0x736884F1,
+                    group: 0,
+                    instance: 0,
+                }),
+                slot_resource: None,
+                managed_record: (rng.next() % 12 != 0).then_some(index as u32),
+                transform,
+                location,
+            });
+            match kind {
+                1 => fixture.sims.push(guid),
+                2 => fixture.dogs.push(guid),
+                _ => fixture.objects.push(guid),
+            }
+        }
+        (
+            NativeObjects::from_saved(states).expect("synthetic world"),
+            fixture,
+            locations,
+        )
+    }
+
+    fn mount(
+        world: NativeObjects,
+        locations: HashMap<u64, SavedPlacedLocation>,
+    ) -> SavedNativeReader {
+        let lots = LOTS
+            .iter()
+            .map(|&id| SavedLotBinding {
+                id,
+                editable: 1,
+                reserved: 0,
+            })
+            .collect::<Vec<_>>();
+        let mut world = Some(world);
+        let mut locations = Some(locations);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            // Other tests mount the one reader slot too; wait for it.
+            let busy = READERS.lock().is_ok_and(|readers| readers.active.is_some());
+            if !busy {
+                return SavedNativeReader::mount(
+                    world.take().unwrap(),
+                    [],
+                    Vec::new(),
+                    GLOBAL,
+                    lots,
+                    locations.take().unwrap(),
+                    None,
+                )
+                .expect("mount synthetic world");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader slot stayed busy"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn compare(rng: &mut Lcg, span: f32, queries: usize) {
+        for _ in 0..queries {
+            let center = [
+                rng.float(650.0, 750.0 + span),
+                rng.float(-5.0, 25.0),
+                rng.float(650.0, 750.0 + span),
+            ];
+            let radius = match rng.next() % 4 {
+                0 => 0.0,
+                1 => rng.float(0.0, 8.0),
+                2 => rng.float(0.0, 60.0),
+                _ => rng.float(0.0, 2000.0),
+            };
+            let reference = QueryCandidates::from_reader(|reader, candidates| {
+                range_candidates_reference(reader, center, radius, candidates)
+            })
+            .expect("reader");
+            let cached = QueryCandidates::from_reader(|reader, candidates| {
+                range_candidates_cached(reader, center, radius, candidates)
+            })
+            .expect("reader");
+            assert_eq!(
+                cached.confirmed, reference.confirmed,
+                "{center:?} r {radius}"
+            );
+            assert_eq!(
+                cached.uncertain, reference.uncertain,
+                "{center:?} r {radius}"
+            );
+        }
+        for lot in [LOTS[0], LOTS[1], GLOBAL, 1234] {
+            for room in [-1, 0, 1, 2] {
+                let reference = QueryCandidates::from_reader(|reader, candidates| {
+                    lot_candidates_reference(reader, lot, room, candidates)
+                })
+                .expect("reader");
+                let cached = QueryCandidates::from_reader(|reader, candidates| {
+                    lot_candidates_cached(reader, lot, room, candidates)
+                })
+                .expect("reader");
+                assert_eq!(
+                    cached.confirmed, reference.confirmed,
+                    "lot {lot} room {room}"
+                );
+                assert_eq!(
+                    cached.uncertain, reference.uncertain,
+                    "lot {lot} room {room}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_queries_answer_like_the_full_walk_before_and_after_changes() {
+        let mut rng = Lcg(11);
+        let span = 300.0;
+        let (world, fixture, locations) = world(&mut rng, 1500, span);
+        let reader = mount(world, locations);
+        for &guid in &fixture.sims {
+            set_human_spatial(guid);
+        }
+        for &guid in &fixture.dogs {
+            set_spatial_shape(guid, SavedSpatialShape::LittleDog([0.0, 0.3, 0.25]));
+        }
+        compare(&mut rng, span, 300);
+        // The cache is kept between queries while nothing changes.
+        let key = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .query_cache
+            .borrow()
+            .key;
+        compare(&mut rng, span, 20);
+        let same = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .query_cache
+            .borrow()
+            .key;
+        assert_eq!(key, same);
+        // Changes: a shape restored later, a removed Location, hidden
+        // physics, and an object created after load.
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let guid = fixture.objects[3];
+            reader.query_revision = reader.query_revision.wrapping_add(1);
+            reader.locations.remove(&guid);
+            reader.world.set_visible_for_los(fixture.objects[5], false);
+        }
+        if let Some(&guid) = fixture.objects.get(7) {
+            set_human_spatial(guid);
+        }
+        compare(&mut rng, span, 200);
+        drop(reader);
+    }
+
+    /// Times the range query on a world the size of a saved neighbourhood.
+    #[test]
+    #[ignore = "timing only"]
+    fn cached_range_queries_are_faster() {
+        let mut rng = Lcg(5);
+        let span = 1500.0;
+        let (world, fixture, locations) = world(&mut rng, 14_000, span);
+        let reader = mount(world, locations);
+        for &guid in &fixture.sims {
+            set_human_spatial(guid);
+        }
+        let queries: Vec<([f32; 3], f32)> = (0..840)
+            .map(|_| {
+                (
+                    [
+                        rng.float(700.0, 700.0 + span),
+                        10.0,
+                        rng.float(700.0, 700.0 + span),
+                    ],
+                    8.0,
+                )
+            })
+            .collect();
+        let time = |cached: bool| {
+            let start = std::time::Instant::now();
+            for &(center, radius) in &queries {
+                QueryCandidates::from_reader(|reader, candidates| {
+                    if cached {
+                        range_candidates_cached(reader, center, radius, candidates)
+                    } else {
+                        range_candidates_reference(reader, center, radius, candidates)
+                    }
+                })
+                .expect("reader");
+            }
+            start.elapsed()
+        };
+        let reference = time(false);
+        let cached = time(true);
+        let lots = |cached: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..600 {
+                QueryCandidates::from_reader(|reader, candidates| {
+                    if cached {
+                        lot_candidates_cached(reader, LOTS[0], -1, candidates)
+                    } else {
+                        lot_candidates_reference(reader, LOTS[0], -1, candidates)
+                    }
+                })
+                .expect("reader");
+            }
+            start.elapsed()
+        };
+        let lot_reference = lots(false);
+        let lot_cached = lots(true);
+        eprintln!(
+            "840 range queries: reference {reference:?}, cached {cached:?}; \
+             600 lot queries: reference {lot_reference:?}, cached {lot_cached:?}"
+        );
+        drop(reader);
     }
 }

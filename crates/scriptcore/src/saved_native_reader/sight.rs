@@ -33,6 +33,39 @@ pub(super) fn clears_range(point: [f32; 3], query: [f32; 3], radius: f32, extra:
     distance > limit * limit
 }
 
+/// What `Query_GetObjectsInRange` can answer for an object without a
+/// restored Sim shape and without a model box record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UnshapedReach {
+    /// The object or its pose is unknown: the answer stays open.
+    Unknown,
+    /// The object has no body: never in range.
+    Absent,
+    /// Out of range whenever the query clears `extra` past the point.
+    Point([f32; 3], f32),
+}
+
+impl UnshapedReach {
+    /// `Some(false)` when out of range, `None` when it may be in range.
+    pub(crate) fn in_range(self, query: [f32; 3], radius: f32) -> Option<bool> {
+        match self {
+            Self::Unknown => None,
+            Self::Absent => Some(false),
+            Self::Point(point, extra) => clears_range(point, query, radius, extra).then_some(false),
+        }
+    }
+
+    /// The reach sphere the query index files the object under.
+    pub(crate) fn reach(self) -> super::query_index::Reach {
+        use super::query_index::Reach;
+        match self {
+            Self::Unknown => Reach::Always,
+            Self::Absent => Reach::Never,
+            Self::Point(centre, extra) => Reach::Sphere { centre, extra },
+        }
+    }
+}
+
 /// Squared distance from a point to the segment.
 pub(super) fn segment_distance_squared(segment: [[f32; 3]; 2], point: [f32; 3]) -> f32 {
     let [start, end] = segment;
@@ -311,11 +344,23 @@ mod bridge {
         query: [f32; 3],
         radius: f32,
     ) -> Option<bool> {
-        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        let state = state(reader, guid)?;
-        let reach = |point: [f32; 3], extra: f32| clears_range(point, query, radius, extra);
+        unshaped_reach(reader, guid).in_range(query, radius)
+    }
+
+    /// The body [`unshaped_in_range`] measures, independent of the query.
+    pub(crate) fn unshaped_reach(reader: &Reader, guid: u64) -> UnshapedReach {
+        let Some(object) = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle))
+        else {
+            return UnshapedReach::Unknown;
+        };
+        let Some(state) = state(reader, guid) else {
+            return UnshapedReach::Unknown;
+        };
         if object.spatial.sim || reader.spatial_shapes.contains_key(&guid) {
-            return reach(state.position, UNSHAPED_REACH).then_some(false);
+            return UnshapedReach::Point(state.position, UNSHAPED_REACH);
         }
         let Some(bounds) = reader
             .world
@@ -323,15 +368,15 @@ mod bridge {
             .or(object.visual)
             .and_then(model_bounds)
         else {
-            return reach(state.position, UNSHAPED_REACH).then_some(false);
+            return UnshapedReach::Point(state.position, UNSHAPED_REACH);
         };
         let source = BodySource::Model {
             bounds,
             steering: false,
         };
         match body(source, state) {
-            Some(item) => reach(item.center, 0.0).then_some(false),
-            None => Some(false),
+            Some(item) => UnshapedReach::Point(item.center, 0.0),
+            None => UnshapedReach::Absent,
         }
     }
 
@@ -416,7 +461,7 @@ mod bridge {
 }
 
 #[cfg(native_stubs)]
-pub(crate) use bridge::{can_see_object, model_box_record, unshaped_in_range};
+pub(crate) use bridge::{can_see_object, model_box_record, unshaped_in_range, unshaped_reach};
 
 #[cfg(test)]
 mod tests {
