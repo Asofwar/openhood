@@ -8,6 +8,8 @@ struct VertexOutput {
     @location(5) far_light_weight: f32,
     @location(6) terrain_fog: f32,
     @location(7) terrain_water_depth: f32,
+    // Room light of an object inside a room (RGB) and a nonzero flag in W.
+    @location(8) @interpolate(flat) interior_light: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view_projection: mat4x4<f32>;
@@ -33,6 +35,7 @@ fn transform_vertex(
         0.0,
         0.0,
         0.0,
+        vec4(0.0),
     );
 }
 
@@ -40,8 +43,11 @@ fn transform_vertex(
 fn vertex(
     @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+    @location(10) interior_light: vec4<f32>,
 ) -> VertexOutput {
-    return transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    output.interior_light = interior_light;
+    return output;
 }
 
 @vertex
@@ -49,9 +55,9 @@ fn billboard_vertex(
     @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
     @location(5) primary_uv: vec4<f32>, @location(6) secondary_uv: vec4<f32>,
-    @location(7) billboard: vec2<f32>,
+    @location(7) billboard: vec2<f32>, @location(10) interior_light: vec4<f32>,
 ) -> VertexOutput {
-    return transform_vertex(
+    var output = transform_vertex(
         position,
         normal,
         position_scale,
@@ -60,6 +66,8 @@ fn billboard_vertex(
         mix(secondary_uv.xy, secondary_uv.zw, uv),
         billboard,
     );
+    output.interior_light = interior_light;
+    return output;
 }
 
 @fragment
