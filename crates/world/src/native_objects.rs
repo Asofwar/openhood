@@ -1501,6 +1501,23 @@ mod tests {
     }
 
     #[test]
+    fn scene_entry_expires_with_the_original_entity() -> Result<()> {
+        use appearance::Appearance;
+        let mut world = NativeObjects::from_saved([object(1, None)])?;
+        assert!(!world.queue_model_scene_entry(1));
+        let appearance = Appearance::from_catalog(true, true);
+        world.restore_appearance(1, appearance);
+        assert!(world.queue_model_scene_entry(1));
+        let handle = world.handle_for_guid(1).unwrap();
+        assert!(world.remove_saved_leaf(handle));
+        world.insert_dynamic(object(1, None))?;
+        world.restore_appearance(1, appearance);
+        world.advance_material_blends(0.);
+        assert_eq!(world.model_draw_state(1).unwrap().revision, 0);
+        Ok(())
+    }
+
+    #[test]
     fn scene_pump_delivers_city_hall_blend_and_publishes_dirty_weight() -> Result<()> {
         use appearance::{Appearance, Command};
         let guid = 0x2a9e0050b9d0a980;
@@ -1629,6 +1646,18 @@ mod tests {
                 target_argb: 0x80ff_ffff,
             })
         );
+        // A new model cannot use the old LOD's triangles or material table.
+        let new_key = Tgi {
+            type_id: 0x0166_1233,
+            ..tex
+        };
+        assert_eq!(world.set_model_source(guid, new_key, None), Some(true));
+        assert!(world.catalog_bindings(guid).is_none());
+        assert!(!world.can_bind_material(guid, 7, |_| true));
+        let draw = world.model_draw_state(guid).unwrap();
+        assert!(draw.bound_materials.is_empty());
+        assert!(draw.bound_geometry.is_empty());
+        assert!(draw.opacity.is_some());
         Ok(())
     }
 
