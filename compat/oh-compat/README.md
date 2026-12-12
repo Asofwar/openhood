@@ -57,6 +57,24 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 
 Результаты сборки лежат в `$shimOut`. В репозиторий входят только исходники и синтетические тесты.
 
+### Восстановление задач с нативным планировщиком
+
+Для отдельной проверки `SavedTaskResume.Tests.cs` требуется [библиотека с нативными привязками](../../docs/script-host.md#нативные-импорты-и-проверка-s04).
+После её сборки продолжите в той же сессии PowerShell. Mono ищет библиотеку
+по имени импорта `OpenHoodTaskBridge` рядом с тестовой сборкой.
+
+```powershell
+if (-not $env:OPENHOOD_NATIVE_LIBRARY -or -not (Test-Path -LiteralPath $env:OPENHOOD_NATIVE_LIBRARY -PathType Leaf)) {
+    throw 'Set OPENHOOD_NATIVE_LIBRARY to the built oh_scriptcore.dll'
+}
+Copy-Item -LiteralPath $env:OPENHOOD_NATIVE_LIBRARY -Destination (Join-Path $shimOut 'OpenHoodTaskBridge.dll')
+$fixture = (Resolve-Path -LiteralPath 'compat/oh-compat/SavedTaskResume.Tests.cs').Path
+rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $fixture
+if ($LASTEXITCODE -ne 0) { throw 'SavedTaskResume test compilation failed' }
+rtk proxy $mono $test
+if ($LASTEXITCODE -ne 0) { throw 'SavedTaskResume test failed' }
+```
+
 ## Время сохранённой сцены
 
 Для кадра активной семьи мост читает `SimClock.CurrentTicks` после прохода планировщика. Этот getter включает стартовое время мира, счётчик симулятора и поправку календаря. Обработчик времени суток в 1.67.2 берёт целый остаток от деления на 54 000 и умножает его на 1,6 для получения секунд игровых суток.

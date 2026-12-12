@@ -16,6 +16,7 @@ namespace OpenHood.Compat
         private static int continued;
         private static int accepted;
         private static int rejected;
+        private static long nextCheck = long.MaxValue;
         private static readonly List<string> rejections = new List<string>();
 
         private sealed class Resume
@@ -56,7 +57,7 @@ namespace OpenHood.Compat
             get { return Volatile.Read(ref rejected); }
         }
 
-        /// <summary>The reason each rejected stack starts from its entry, with its GUID.</summary>
+        /// <summary>The reason for each rejected stack, with its GUID.</summary>
         internal static string[] Rejections()
         {
             lock (rejections)
@@ -81,9 +82,7 @@ namespace OpenHood.Compat
                 Interlocked.Increment(ref rejected);
                 lock (rejections)
                     rejections.Add(id.ToString("X16") + " " + reason);
-                // A running worker waits for its restore; it wakes and takes the stock reset.
-                if (loader != 0)
-                    StartFresh(id);
+                // The original loader wakes a waiting proxy when restoration returns false.
                 return false;
             }
 
@@ -99,9 +98,15 @@ namespace OpenHood.Compat
                 bool scheduled = false;
                 try
                 {
-                    scheduled = parked || ScheduleResume(id, (uint)remaining) == 1;
+                    int status = parked ? 1 : ScheduleResume(id, (uint)remaining);
+                    if (status < 0 || (loader == 0 && status != 1))
+                        throw new InvalidOperationException("Cannot arm the restored timer for " + id.ToString("X16") + ".");
+                    scheduled = status == 1;
                     if (scheduled)
+                    {
                         Interlocked.Increment(ref accepted);
+                        Volatile.Write(ref nextCheck, 0);
+                    }
                     return scheduled;
                 }
                 finally
@@ -112,17 +117,7 @@ namespace OpenHood.Compat
             }
         }
 
-        /// <summary>Runs a committed stack, or the default action of a worker without one.</summary>
-        public static void RunInitial(ulong id, Action start)
-        {
-            var resume = Take(id, null);
-            if (resume == null)
-                start();
-            else
-                resume.Stack.Run();
-        }
-
-        /// <summary>Continues a committed stack in place of the reset that follows a restore request.</summary>
+        /// <summary>Continues the stack committed to this worker and its original proxy.</summary>
         public static bool RunCommitted(object proxy)
         {
             var resume = Take(ManagedTaskBridge.CurrentTask(), proxy);
@@ -130,12 +125,6 @@ namespace OpenHood.Compat
                 return false;
             resume.Stack.Run();
             return true;
-        }
-
-        /// <summary>Queues a worker whose saved stack was rejected to start from its entry.</summary>
-        internal static bool StartFresh(ulong id)
-        {
-            return ScheduleResume(id, 0) == 1;
         }
 
         internal static bool IsScheduled(ulong id)
@@ -147,7 +136,41 @@ namespace OpenHood.Compat
         internal static void Discard(ulong id)
         {
             lock (pending)
-                pending.Remove(id);
+                if (pending.Remove(id))
+                    Volatile.Write(ref nextCheck, 0);
+        }
+
+        /// <summary>Checks a fully drained live pass. Partial activation passes may still have ready workers.</summary>
+        internal static string CheckThrough(long through)
+        {
+            // Most frames have neither a changed stack nor a deadline to check.
+            if (through < Volatile.Read(ref nextCheck))
+                return null;
+            lock (pending)
+            {
+                long next = long.MaxValue;
+                int parked = 0;
+                foreach (var pair in pending)
+                {
+                    long deadline = pair.Value.Deadline;
+                    if (deadline < 0)
+                        ++parked;
+                    else if (deadline <= through)
+                        throw MissedDeadline(pair.Key, deadline, through);
+                    else
+                        next = Math.Min(next, deadline);
+                }
+                Volatile.Write(ref nextCheck, next);
+                return "saved task continuations at tick " + through + " (" + continued + "/" + accepted
+                    + " entered, " + (pending.Count - parked) + " on timers, " + parked + " awaiting wake, "
+                    + (accepted - continued - pending.Count) + " retired before entry)";
+            }
+        }
+
+        private static InvalidOperationException MissedDeadline(ulong id, long deadline, long tick)
+        {
+            return new InvalidOperationException("Saved task " + id.ToString("X16")
+                + " missed its deadline " + deadline + " at tick " + tick + ".");
         }
 
         private static Resume Take(ulong id, object proxy)
@@ -156,11 +179,15 @@ namespace OpenHood.Compat
             {
                 Resume resume;
                 if (id == 0 || !pending.TryGetValue(id, out resume)
-                    || (proxy != null && !ReferenceEquals(resume.Proxy, proxy)))
+                    || !ReferenceEquals(resume.Proxy, proxy))
                     return null;
+                // The scheduler can replace a timer with an earlier explicit wake.
+                long tick = ManagedTaskBridge.Now();
+                if (resume.Deadline >= 0 && tick > resume.Deadline)
+                    throw MissedDeadline(id, resume.Deadline, tick);
                 pending.Remove(id);
-                if (resume.Deadline < 0 || ManagedTaskBridge.Now() == resume.Deadline)
-                    Interlocked.Increment(ref continued);
+                Interlocked.Increment(ref continued);
+                Volatile.Write(ref nextCheck, 0);
                 return resume;
             }
         }

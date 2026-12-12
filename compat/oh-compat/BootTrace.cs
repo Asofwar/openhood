@@ -515,6 +515,9 @@ namespace OpenHood.Compat
                 {
                     Volatile.Write(ref scope.Prepared, false);
                     Stage("entered original InWorld live state with the restored active household");
+                    if (SavedTaskResume.Accepted != 0)
+                        Stage("saved task continuations during activation (" + SavedTaskResume.Continued + "/"
+                            + SavedTaskResume.Accepted + " entered)");
                     Stage(ManagedTaskBridge.PassProfile());
                     return true;
                 }
@@ -981,13 +984,15 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("An empty saved stack unexpectedly restored.");
                 return;
             }
-            var type = proxy.GetType();
-            var simulate = (Action)Delegate.CreateDelegate(typeof(Action), proxy,
-                type.GetMethod("Simulate", Type.EmptyTypes));
-            Thread worker = ManagedTaskBridge.RestoreBeforeFirstPermit(id,
-                () => SavedTaskResume.RunInitial(id, simulate),
-                () => (bool)restore.Invoke(null, new object[] { id })
-                    && ReadField(proxy, "mSavedTaskContext") == null);
+            Thread worker = ManagedTaskBridge.RestoreBeforeFirstPermit(id, proxy, () =>
+            {
+                bool restored = (bool)restore.Invoke(null, new object[] { id });
+                if (ReadField(proxy, "mSavedTaskContext") != null)
+                    throw new InvalidOperationException("RestoreObjectStack left the context on the proxy.");
+                return restored;
+            });
+            if (worker == null)
+                return;
             lock (scope.Workers)
                 scope.Workers.Add(id, worker);
         }
@@ -1047,7 +1052,7 @@ namespace OpenHood.Compat
             if (!SavedTaskResume.Enabled)
                 return;
             Stage("restored saved task stacks (" + SavedTaskResume.Accepted + " accepted, "
-                + SavedTaskResume.Rejected + " started from their entry)");
+                + SavedTaskResume.Rejected + " rejected by the bridge)");
             foreach (string reason in SavedTaskResume.Rejections())
                 Stage("saved task stack rejected: " + reason);
         }
@@ -1174,6 +1179,8 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("The saved proxy is not a runnable task: " + execution + ".");
 
                 RestoreInitialStack(scope, restore, entry.Key, proxy);
+                if (!SavedTaskResume.IsScheduled(entry.Key))
+                    throw new InvalidOperationException("The scoped saved stack was not restored: " + entry.Key.ToString("X16") + ".");
             }
             Stage("restored scoped object stacks before first dispatch (" + promoted.Count + ")");
             PublishSavedProxies(scope, promoted);
@@ -1198,7 +1205,7 @@ namespace OpenHood.Compat
                 if (SavedTaskResume.Continued == expected && HasPendingSavedSacs() == 0)
                 {
                     Stage(ManagedTaskBridge.PassProfile());
-                    Stage("entered saved stack continuations on their deadlines (" + expected + ")");
+                    Stage("entered saved stack continuations by their deadlines (" + expected + ")");
                     return;
                 }
             }
@@ -1901,7 +1908,7 @@ namespace OpenHood.Compat
             ResourceBridge.CheckFailures();
         }
 
-        private static void Stage(string name)
+        internal static void Stage(string name)
         {
             Console.Out.WriteLine("BOOT_STAGE\t" + name);
             Console.Out.Flush();
