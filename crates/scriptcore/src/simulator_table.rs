@@ -14,7 +14,7 @@
 //! them in that order and skips GUIDs queued for removal (`+0xC04`).
 
 use oh_scripthost::scheduler::{CreatedWorker, Execution};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
 /// The table starts with one static bucket and grows to two on first use.
@@ -149,19 +149,22 @@ pub(crate) fn iteration_order(inserted: &[u64]) -> Option<Vec<u64>> {
 /// The published (`+0x1660`) and pending (`+0x1680`) tables of the saved
 /// world's simulator from its first `PendingAdds` on, with the removal
 /// list (`+0xBFC`).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct SimulatorTables {
-    reader: u32,
+    // Standalone tasks may already be running before a world is installed.
+    reader: Option<u32>,
     published: ObjectTable,
     pending: ObjectTable,
+    standalone: BTreeSet<u64>,
     removals: Vec<u64>,
     initial: Vec<u64>,
     execution: [ObjectTable; 3],
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum PublicationError {
+pub(super) enum PublicationError {
     MissingWorkerObject,
+    DuplicateTask,
     TableFull,
 }
 
@@ -179,18 +182,31 @@ impl SimulatorTables {
         }
         pending.clear();
         Some(Self {
-            reader,
+            reader: Some(reader),
             published,
             pending,
-            removals: Vec::new(),
             initial: moved.to_vec(),
-            execution: Default::default(),
+            ..Self::default()
         })
     }
 
     /// Immediate creation with flag 1 adds the script object only to the pending table.
     pub(crate) fn add_created(&mut self, guid: u64) -> Option<()> {
+        if self.standalone.contains(&guid) {
+            return None;
+        }
         self.pending.insert(guid).map(drop)
+    }
+
+    /// Record AddObject at the call site so collisions with catalog objects
+    /// follow the actual insertion order in the shared pending table.
+    fn add_standalone(&mut self, id: u64) -> Result<(), PublicationError> {
+        if self.contains(id) {
+            return Err(PublicationError::DuplicateTask);
+        }
+        self.pending.insert(id).ok_or(PublicationError::TableFull)?;
+        self.standalone.insert(id);
+        Ok(())
     }
 
     /// Queues a GUID from either table for removal, preserving duplicate requests.
@@ -206,10 +222,14 @@ impl SimulatorTables {
         let mut moved = std::mem::take(&mut self.initial);
         if self.pending.size > 0 {
             for guid in self.pending.iter() {
-                self.published.insert(guid)?;
+                // ITask has a managed proxy but no world object for Queries.
+                if !self.standalone.contains(&guid) {
+                    self.published.insert(guid)?;
+                }
                 moved.push(guid);
             }
             self.pending.clear();
+            self.standalone.clear();
         }
         for guid in std::mem::take(&mut self.removals) {
             self.pending.erase(guid);
@@ -226,7 +246,21 @@ impl SimulatorTables {
     ) -> Result<Vec<u64>, PublicationError> {
         // Check the complete batch before moving any objects. A cancelled
         // creation must not consume another worker's first publication.
+        let mut additions = Vec::new();
         for (&id, worker) in workers {
+            if let Some(sequence) = worker.standalone_order {
+                if self.contains(id) {
+                    return Err(PublicationError::DuplicateTask);
+                }
+                // An installed world can replace the startup tables between
+                // registration and publication. Carry live Task entries over.
+                if !self.standalone.contains(&id)
+                    && (!worker.published || !self.execution[2].contains(id))
+                {
+                    additions.push((sequence, id));
+                }
+                continue;
+            }
             let present = if worker.published {
                 self.published.contains(id) && self.execution.iter().any(|table| table.contains(id))
             } else {
@@ -236,6 +270,10 @@ impl SimulatorTables {
             if !present || self.removed(id) {
                 return Err(PublicationError::MissingWorkerObject);
             }
+        }
+        additions.sort_unstable();
+        for (_, id) in additions {
+            self.add_standalone(id)?;
         }
         let moved = self.step().ok_or(PublicationError::TableFull)?;
         if workers.is_empty() {
@@ -253,7 +291,10 @@ impl SimulatorTables {
             let stale: Vec<_> = table
                 .iter()
                 .filter(|id| {
-                    !workers.get(id).is_some_and(|w| w.published) || !self.published.contains(*id)
+                    !workers.get(id).is_some_and(|w| {
+                        w.published
+                            && (w.standalone_order.is_some() || self.published.contains(*id))
+                    })
                 })
                 .collect();
             for id in stale {
@@ -264,7 +305,9 @@ impl SimulatorTables {
             let Some(worker) = workers.get(&id) else {
                 continue;
             };
-            if !self.published.contains(id) || worker.published {
+            if worker.standalone_order.is_none()
+                && (!self.published.contains(id) || worker.published)
+            {
                 continue;
             }
             let index = match worker.execution {
@@ -286,7 +329,8 @@ impl SimulatorTables {
     /// Resolve one roster entry without allocating a snapshot of the world.
     /// Array queries also see pending additions, while counts only use published objects.
     pub(crate) fn queryable(&self, guid: u64, include_pending: bool) -> bool {
-        (self.published.contains(guid) || (include_pending && self.pending.contains(guid)))
+        (self.published.contains(guid)
+            || (include_pending && self.pending.contains(guid) && !self.standalone.contains(&guid)))
             && !self.removed(guid)
     }
 
@@ -295,7 +339,7 @@ impl SimulatorTables {
         self.published
             .iter()
             .chain(self.pending.iter())
-            .filter(|&guid| !self.removed(guid))
+            .filter(|&guid| !self.standalone.contains(&guid) && !self.removed(guid))
             .collect()
     }
 
@@ -308,7 +352,8 @@ impl SimulatorTables {
     }
 
     pub(crate) fn contains(&self, guid: u64) -> bool {
-        self.published.contains(guid) || self.pending.contains(guid)
+        self.published.contains(guid)
+            || (self.pending.contains(guid) && !self.standalone.contains(&guid))
     }
 }
 
@@ -317,12 +362,20 @@ impl SimulatorTables {
 /// or the reader registry while holding it.
 static TABLES: Mutex<Option<SimulatorTables>> = Mutex::new(None);
 
+pub(super) fn add_standalone(id: u64) -> Result<(), PublicationError> {
+    TABLES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(SimulatorTables::default)
+        .add_standalone(id)
+}
+
 /// Applies `f` to the tables of `reader`, if they exist.
 pub(crate) fn with<T>(reader: u32, f: impl FnOnce(&mut SimulatorTables) -> T) -> Option<T> {
     let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
     tables
         .as_mut()
-        .filter(|tables| tables.reader == reader)
+        .filter(|tables| tables.reader == Some(reader))
         .map(f)
 }
 
@@ -336,7 +389,7 @@ pub(crate) fn release(reader: u32) {
     let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
     if tables
         .as_ref()
-        .is_some_and(|tables| tables.reader == reader)
+        .is_some_and(|tables| tables.reader == Some(reader))
     {
         *tables = None;
     }
@@ -347,9 +400,10 @@ pub(crate) fn release(reader: u32) {
 /// and the queries report their order as unknown.
 pub(crate) fn step(workers: &BTreeMap<u64, CreatedWorker>) -> Option<Vec<u64>> {
     let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(current) = tables.as_mut() else {
-        return workers.is_empty().then(Vec::new);
-    };
+    if tables.is_none() && workers.is_empty() {
+        return Some(Vec::new());
+    }
+    let current = tables.get_or_insert_with(SimulatorTables::default);
     let result = current.publish_created(workers);
     if result == Err(PublicationError::TableFull) {
         *tables = None;
@@ -364,6 +418,65 @@ mod tests {
         scheduler::{FirstPermit, ScheduleError},
         task_runtime::TaskRuntime,
     };
+
+    #[test]
+    fn a_standalone_task_and_catalog_task_collide_in_both_tables() {
+        let mut tables = SimulatorTables::after_pending_adds(1, &[]).unwrap();
+        tables.add_standalone(3).unwrap();
+        tables.add_created(1).unwrap();
+        assert_eq!(
+            tables.add_standalone(1),
+            Err(PublicationError::DuplicateTask)
+        );
+        assert!(!tables.queryable(3, true));
+        assert_eq!(tables.all_objects(), [1]);
+        let task = |standalone_order| CreatedWorker {
+            execution: Execution::Task,
+            published: false,
+            standalone_order,
+        };
+        let workers = BTreeMap::from([(1, task(None)), (3, task(Some(0)))]);
+        assert_eq!(tables.publish_created(&workers).unwrap(), [3, 1]);
+        assert_eq!(tables.published_objects(), [1]);
+    }
+
+    #[test]
+    fn standalone_tasks_join_the_task_table_without_changing_world_queries() {
+        let runtime = TaskRuntime::new(31);
+        let mut tables = SimulatorTables::after_pending_adds(1, &[99]).unwrap();
+        let first = runtime.register_worker(13, FirstPermit::NextPass).unwrap();
+        let second = runtime.register_worker(2, FirstPermit::NextPass).unwrap();
+        let physical = runtime
+            .register_worker(11, FirstPermit::Created(Execution::Task))
+            .unwrap();
+        tables.add_created(11).unwrap();
+        let retired = runtime.register_worker(8, FirstPermit::NextPass).unwrap();
+        assert!(runtime.cancel(8).unwrap());
+        assert!(retired.wait_for_start().unwrap().is_none());
+        assert_eq!(runtime.dispatch(31).unwrap(), None);
+        runtime.begin_pass().unwrap();
+        runtime
+            .publish_created(|w| tables.publish_created(w).ok())
+            .unwrap();
+        assert_eq!(runtime.dispatch(31).unwrap(), Some(11));
+        physical
+            .wait_for_start()
+            .unwrap()
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(runtime.dispatch(31).unwrap(), Some(2));
+        // A pass budget can expire before an already eligible task gets its turn.
+        second.wait_for_start().unwrap().unwrap().finish().unwrap();
+        runtime.begin_pass().unwrap();
+        runtime
+            .publish_created(|w| tables.publish_created(w).ok())
+            .unwrap();
+        assert_eq!(runtime.dispatch(31).unwrap(), Some(13));
+        first.wait_for_start().unwrap().unwrap().finish().unwrap();
+        assert_eq!(runtime.dispatch(31).unwrap(), None);
+        assert_eq!(tables.all_objects(), [11, 99]);
+    }
 
     #[test]
     fn a_lost_creation_does_not_consume_its_siblings_publication() {
@@ -408,6 +521,7 @@ mod tests {
         let worker = |execution| CreatedWorker {
             execution,
             published: false,
+            standalone_order: None,
         };
         let mut workers = BTreeMap::from([
             (11, worker(Execution::Threaded)),

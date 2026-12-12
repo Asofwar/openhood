@@ -9,11 +9,12 @@ mod images;
 pub(crate) mod map_tags;
 mod text;
 mod thumbnails;
+mod tick;
 
 use custom::CustomProperty;
 pub(crate) use effects::{
-    advance_ui_frame, destroy_effect, effect_list, invalidate, new_effect, reset_effect,
-    set_float_property, set_vector2_float_from, trigger_effect, vector2_float_into,
+    destroy_effect, effect_list, invalidate, new_effect, reset_effect, set_float_property,
+    set_vector2_float_from, trigger_effect, vector2_float_into,
 };
 use effects::{EffectFields, EffectId, Effects};
 pub(crate) use image_frame::{image_layers, visit_image_bytes};
@@ -54,6 +55,8 @@ const CHILDREN_PROPERTY: u32 = 0xeec1_b00b;
 /// The custom control id of a layout proxy window (`+0x254` in
 /// `Sims3CustomWindow`, descriptor `0x100E288`).
 const CUSTOM_CONTROL_ID_PROPERTY: u32 = 0x03aa_2000;
+/// The independent control flags word. The managed DisposeOnDetach bit starts set.
+const CUSTOM_CONTROL_FLAGS_PROPERTY: u32 = 0x03aa_2001;
 /// `WinProcs`: window procedures, among them the anchoring layouts.
 const PROCEDURES_PROPERTY: u32 = 0xeec1_b00c;
 /// `Area` (`+0x50`), relative to the parent.
@@ -165,6 +168,12 @@ type ScriptEventSink =
 
 static SCRIPT_EVENTS: OnceLock<ScriptEventSink> = OnceLock::new();
 
+/// One pass per timed UI frame, including frames with a paused game clock.
+pub(crate) fn advance_ui_frame() {
+    tick::process();
+    effects::advance_ui_frame();
+}
+
 /// Roots the managed bridge that forwards window events to
 /// `Sims3.UI.UIManager.ProcessEventCallback`. TS3W posts these events only
 /// while its script UI object (`0x11D6988`) exists; the headless host
@@ -229,6 +238,7 @@ struct Window {
     children: Vec<u32>,
     /// Event types of the script window procedure (`0x742460`).
     events: BTreeSet<u32>,
+    tick_slot: Option<u64>,
     /// Script properties of a factory window (`+0x258`): property id to
     /// value type and the getter and setter delegates (`0x7E2FB0`).
     custom_properties: BTreeMap<u32, CustomProperty>,
@@ -574,7 +584,7 @@ impl Window {
         // `Dialog` (`0x521C60`) does the same (`+0x254`) and sets flag 4.
         let dirty = matches!(
             class,
-            BUTTON_CLASS | 0x03aa_4138 | GRID_CLASS | SCROLLBAR_CLASS | DIALOG_CLASS
+            BUTTON_CLASS | 0x03aa_4138 | GRID_CLASS | SCROLLBAR_CLASS | DIALOG_CLASS | 0x03aa_4148
         );
         let properties = if class == SCROLLBAR_CLASS {
             SCROLLBAR_DEFAULTS
@@ -592,7 +602,11 @@ impl Window {
             id: 0,
             flags: NEW_WINDOW_FLAGS
                 | if dirty { BUTTON_STATE_FLAG } else { 0 }
-                | if class == DIALOG_CLASS { 4 } else { 0 },
+                | if matches!(class, DIALOG_CLASS | 0x03aa_4148) {
+                    4
+                } else {
+                    0
+                },
             class,
             icon_button: false,
             custom: 0,
@@ -603,6 +617,7 @@ impl Window {
             script_refs: 0,
             children: Vec::new(),
             events: BTreeSet::new(),
+            tick_slot: None,
             custom_properties: BTreeMap::new(),
             pending_properties: Vec::new(),
             properties,
@@ -636,6 +651,7 @@ impl Layout {
 }
 
 struct WindowRegistry {
+    scene_draw: SceneDraw,
     next: u32,
     layouts: BTreeMap<u32, Layout>,
     windows: BTreeMap<u32, Window>,
@@ -651,6 +667,7 @@ struct WindowRegistry {
     /// hook is active.
     next_hook: u32,
     hooks: BTreeMap<u32, (u32, bool)>,
+    ticks: tick::TickList,
     effects: Effects,
     map_tags: Option<map_tags::Manager>,
     anchors: BTreeMap<u32, map_tags::Anchors>,
@@ -666,6 +683,10 @@ impl WindowRegistry {
         let mut main = Window::new(WINDOW_CLASS);
         main.attached = true;
         Self {
+            scene_draw: SceneDraw {
+                visible: true,
+                next: None,
+            },
             next: MAIN_WINDOW + 1,
             layouts: BTreeMap::new(),
             windows: BTreeMap::from([(MAIN_WINDOW, main)]),
@@ -674,6 +695,7 @@ impl WindowRegistry {
             cursors: BTreeMap::new(),
             next_hook: 1,
             hooks: BTreeMap::new(),
+            ticks: tick::TickList::default(),
             effects: Effects::default(),
             map_tags: None,
             anchors: BTreeMap::new(),
@@ -1085,6 +1107,7 @@ impl WindowRegistry {
                 continue;
             }
             if let Some(mut window) = self.windows.remove(&handle) {
+                self.ticks.remove(&window);
                 self.release_anchor(handle);
                 self.release_window_effects(handle, &window);
                 self.release_window_drawables(&mut window);
@@ -1228,6 +1251,7 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
             window.events.contains(&AREA_CHANGE_MESSAGE),
         );
         registry.place(handle);
+        registry.sync_tick(handle);
         state
     };
     if area_change {
@@ -2883,16 +2907,16 @@ pub(crate) fn register_custom_control_delegates(
 /// attached window sends it an attach message (`0x515900`), which reaches
 /// no script handler: the script adds the handler after this call returns.
 pub(crate) fn register_event(handle: u32, kind: u32) {
-    if let Some(window) = lock(&WINDOWS).windows.get_mut(&handle) {
-        window.events.insert(kind);
-    }
+    lock(&WINDOWS).set_registration(handle, kind, true);
 }
 
 /// `UIManager_DeRegisterEventImpl` (`0x77B1A0`).
 pub(crate) fn deregister_event(handle: u32, kind: u32) {
-    if let Some(window) = lock(&WINDOWS).windows.get_mut(&handle) {
-        window.events.remove(&kind);
-    }
+    lock(&WINDOWS).set_registration(handle, kind, false);
+}
+
+pub(crate) fn deregister_all_events(handle: u32) {
+    lock(&WINDOWS).deregister_all_events(handle);
 }
 
 /// `UIManager_GetUInt32PropertyImpl` (`0x77B3C0`) reads the first four
@@ -2925,6 +2949,14 @@ fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option
         // unsigned field (`0x100E2C4`, `0x100E58C`, `0x100E860`).
         CUSTOM_CONTROL_ID_PROPERTY if CUSTOM_PROXY_CLASSES.contains(&window.class) => {
             Some(window.custom)
+        }
+        CUSTOM_CONTROL_FLAGS_PROPERTY
+            if window.factory || CUSTOM_PROXY_CLASSES.contains(&window.class) =>
+        {
+            window
+                .properties
+                .get(&property)
+                .map_or(Some(1), PropertyValue::word)
         }
         _ => window.properties.get(&property)?.word(),
     }
@@ -3023,8 +3055,8 @@ enum FieldKind {
 enum Owner {
     /// `0x77EA70`: refresh (`0x514340`).
     Window,
-    /// `0x539350` -> `0x5241D0`: flag 8 once (`+0x258`), then refresh.
-    Grid,
+    /// Buttons, dialogs and grids mark the layout dirty once, then refresh.
+    DirtyLayout,
     /// `0x539350` -> `0x535C10`: a changed target goes through `0x535D30`,
     /// then flag 8 once (`0x536470`) and refresh.
     Scrollbar,
@@ -3038,11 +3070,17 @@ fn plain_field(window: &Window, property: u32) -> Option<(Owner, FieldKind)> {
             (Owner::Window, Word)
         }
         DRAW_STATE_PROPERTY => (Owner::Window, Signed),
+        CUSTOM_CONTROL_FLAGS_PROPERTY if window.factory || window.class == 0x03aa_4128 => {
+            (Owner::Window, Word)
+        }
+        CUSTOM_CONTROL_FLAGS_PROPERTY if matches!(window.class, 0x03aa_4138 | 0x03aa_4148) => {
+            (Owner::DirtyLayout, Word)
+        }
         0x6f43_fccd if family == Family::Text => (Owner::Window, Word),
         0xeec2_b000 | 0xeec2_b009 | 0xeec2_b00a | 0xeec2_b00b if family == Family::Grid => {
-            (Owner::Grid, Word)
+            (Owner::DirtyLayout, Word)
         }
-        0xeec2_b00e | 0xeec2_b00f if family == Family::Grid => (Owner::Grid, Signed),
+        0xeec2_b00e | 0xeec2_b00f if family == Family::Grid => (Owner::DirtyLayout, Signed),
         SCROLLBAR_ORIENTATION | SCROLLBAR_FLAGS if family == Family::Scrollbar => {
             (Owner::Scrollbar, Word)
         }
@@ -3056,7 +3094,7 @@ fn plain_field(window: &Window, property: u32) -> Option<(Owner, FieldKind)> {
 fn field_changed(window: &mut Window, handle: u32, owner: Owner, sent: &mut Vec<UiEvent>) -> bool {
     match owner {
         Owner::Window => {}
-        Owner::Grid => first_change_flag(window, handle, sent),
+        Owner::DirtyLayout => first_change_flag(window, handle, sent),
         Owner::Scrollbar => {
             let target = scrollbar_field(window, SCROLLBAR_TARGET);
             if target != window.scroll_target && !scroll_to(window, target) {
@@ -3125,6 +3163,13 @@ fn deliver(
 ) {
     if scroll_layout_unmodelled(&registry, &sent) {
         crate::saved_native_reader::record_initialization_stub("UIManager_SetupScrollbarsImpl");
+    }
+    if sent.iter().any(|event| {
+        event.kind == ATTACHED_FOLLOW_UP_MESSAGE
+            && event.argument == 1
+            && (event.second ^ event.third) as u32 & BUTTON_STATE_FLAG != 0
+    }) {
+        registry.sync_tick(handle);
     }
     registry.react_to_effect_messages(handle, &sent);
     let sent: Vec<_> = sent
@@ -3336,7 +3381,7 @@ fn set_grid_rect(
         .properties
         .insert(property, PropertyValue::Rect(rect));
     let mut sent = Vec::new();
-    field_changed(window, handle, Owner::Grid, &mut sent);
+    field_changed(window, handle, Owner::DirtyLayout, &mut sent);
     deliver(registry, events, handle, sent);
     true
 }
@@ -3556,6 +3601,33 @@ pub(crate) fn load_layout_into(instance: u64, group: u32, type_id: u32, parent: 
 /// The scene window's id and custom control id (`0x7EC0F0` stores the
 /// latter at `+0x254`).
 const SCENE_WINDOW_ID: u32 = 0x034b_248b;
+/// Scene draw commands are consumed at the render boundary. A command
+/// during an active submission cannot alter the frame already being drawn.
+struct SceneDraw {
+    visible: bool,
+    next: Option<bool>,
+}
+
+impl SceneDraw {
+    fn begin(&mut self) -> bool {
+        if let Some(enabled) = self.next.take() {
+            self.visible = enabled;
+        }
+        self.visible
+    }
+}
+
+pub(crate) fn enable_scene_draw(enabled: bool) {
+    lock(&WINDOWS).scene_draw.next = Some(enabled);
+}
+
+/// Consume pending renderer messages once per saved scene frame.
+#[allow(unsafe_code)] // Unique versioned symbol for the saved-renderer DLL boundary.
+#[no_mangle]
+pub extern "system" fn oh_scene_draw_begin_v1() -> i32 {
+    i32::from(lock(&WINDOWS).scene_draw.begin())
+}
+
 const SCENE_CUSTOM_CONTROL: u32 = 0x0423_6c67;
 
 /// `GameUtils_InitSceneWindowImpl` (`0xEC1600`) with the display mode's
@@ -4165,6 +4237,68 @@ mod tests {
             combo_box_generic_with(&mut registry, combo, COMBO_ADD, Some("y".into())),
             Some(1)
         );
+    }
+
+    #[test]
+    fn custom_control_flags_preserve_the_dispose_bit_and_refresh_the_owner() {
+        const FLAGS: u32 = 0x03aa_2001;
+        const FACTORY: u32 = 0x0aa0_0001;
+        let mut registry = WindowRegistry::new();
+        registry.factories.insert(FACTORY);
+        let plain = registry.create(WINDOW_CLASS).unwrap().0;
+        let windows = Mutex::new(registry);
+        let posted = RefCell::new(Vec::new());
+        let events = |event| posted.borrow_mut().push(event);
+        assert_eq!(uint32_field(&lock(&windows), plain, FLAGS), None);
+        assert!(!set_uint32_with(&windows, &events, plain, FLAGS, 1));
+
+        for class in CUSTOM_PROXY_CLASSES.into_iter().chain([FACTORY]) {
+            let handle = lock(&windows).create(class).unwrap().0;
+            assert_eq!(uint32_field(&lock(&windows), handle, FLAGS), Some(1));
+            let dirty = matches!(class, 0x03aa_4138 | 0x03aa_4148);
+            {
+                let mut registry = lock(&windows);
+                let window = registry.windows.get_mut(&handle).unwrap();
+                assert_eq!(window.loaded_state, dirty);
+                custom::read_field(window, FLAGS, &PropertyValue::Unsigned(0x8000_0001));
+                assert_eq!(uint32_field(&registry, handle, FLAGS), Some(0x8000_0001));
+            }
+            assert!(set_uint32_with(
+                &windows,
+                &events,
+                handle,
+                FLAGS,
+                0x8000_0000
+            ));
+            assert_eq!(
+                uint32_field(&lock(&windows), handle, FLAGS),
+                Some(0x8000_0000)
+            );
+            assert!(posted.borrow().is_empty());
+            {
+                let mut registry = lock(&windows);
+                let window = registry.windows.get_mut(&handle).unwrap();
+                window.loaded_state = false;
+                window.flags = NEW_WINDOW_FLAGS;
+                window.attached = true;
+                window.events.insert(ATTACHED_FOLLOW_UP_MESSAGE);
+            }
+            for _ in 0..2 {
+                assert!(set_uint32_with(&windows, &events, handle, FLAGS, 0));
+            }
+            let refresh = window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, -1);
+            let mut expected = Vec::new();
+            if dirty {
+                expected.push(UiEvent {
+                    second: NEW_WINDOW_FLAGS as i32,
+                    third: (NEW_WINDOW_FLAGS | 8) as i32,
+                    ..window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, 1)
+                });
+            }
+            expected.extend([refresh, refresh]);
+            assert_eq!(posted.take(), expected);
+            assert_eq!(uint32_field(&lock(&windows), handle, FLAGS), Some(0));
+        }
     }
 
     #[test]
@@ -5038,6 +5172,24 @@ mod tests {
         assert!(set(SCROLLBAR_TARGET, 30));
         assert!(set(SCROLLBAR_ARROW, 0));
         assert!(!set(SCROLLBAR_TARGET, 31));
+    }
+
+    #[test]
+    fn scene_presentation_changes_at_the_frame_boundary_without_hiding_the_hud() {
+        let mut registry = WindowRegistry::new();
+        let scene = &mut registry.scene_draw;
+        assert!(scene.begin());
+        scene.next = Some(false);
+        assert!(scene.visible);
+        assert!(!scene.begin());
+        assert!(!scene.begin());
+        scene.next = Some(true);
+        assert!(!scene.visible);
+        assert!(scene.begin());
+        scene.next = Some(false);
+        scene.next = Some(true);
+        assert!(scene.begin());
+        assert!(registry.windows[&MAIN_WINDOW].attached);
     }
 
     #[test]

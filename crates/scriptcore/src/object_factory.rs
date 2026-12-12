@@ -97,6 +97,15 @@ pub unsafe extern "system" fn oh_object_create(
 }
 
 pub(crate) fn destroy(guid: u64) {
+    // A standalone ITask has no native object in the saved world.
+    match crate::tasks::remove_legacy_proxy(guid) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(()) => {
+            reader::record_unimplemented("Simulator_DestroyObjectImpl");
+            return;
+        }
+    }
     // Standalone Swarm objects have native Effect and Transform but no ScriptProxy.
     let removed = match reader::destroy_dynamic(guid) {
         Some(remove_proxy) => Ok(Some(remove_proxy)),
