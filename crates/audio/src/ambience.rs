@@ -91,21 +91,31 @@ pub struct Ambience {
 impl Ambience {
     /// Layers start switched on, with no inputs set.
     pub fn new(layers: Vec<Layer>, seed: u32) -> Self {
-        Self {
-            layers: layers
-                .into_iter()
-                .map(|layer| State {
-                    enabled: true,
-                    polyphony: layer.polyphony.min(MAX_LAYER_VOICES),
-                    timer: 0.,
-                    voices: Vec::new(),
-                    candidates: Vec::new(),
-                    layer,
-                })
-                .collect(),
+        let mut ambience = Self {
+            layers: Vec::new(),
             inputs: HashMap::new(),
             random: seed | 1,
-        }
+        };
+        ambience.add_layers(layers);
+        ambience
+    }
+
+    /// Append layers, switched on, after the existing ones.
+    pub fn add_layers(&mut self, layers: Vec<Layer>) {
+        self.layers.extend(layers.into_iter().map(|layer| State {
+            enabled: true,
+            polyphony: layer.polyphony.min(MAX_LAYER_VOICES),
+            timer: 0.,
+            voices: Vec::new(),
+            candidates: Vec::new(),
+            layer,
+        }));
+    }
+
+    /// Stop every layer's sounds and remove the layers; inputs stay.
+    pub fn remove_layers(&mut self, host: &mut impl AmbienceHost) {
+        self.stop_all(host);
+        self.layers.clear();
     }
 
     /// Set a game input, such as `timeofday` in hours.

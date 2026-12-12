@@ -197,3 +197,23 @@ fn finished_sounds_free_their_layer_slots() {
     ambience.release_finished(|handle| handle != 2);
     assert_eq!(ambience.voices(0), [1, 3]);
 }
+
+#[test]
+fn layers_arrive_with_the_world_init_and_leave_with_its_shutdown() {
+    // Mounted before `Audio_InitWorldImpl`: no layer runs.
+    let mut ambience = Ambience::new(Vec::new(), 1);
+    let mut host = Host::default();
+    ambience.update(5., [0.; 3], &[], &mut host);
+    assert!(host.started.is_empty() && !ambience.enabled(0));
+
+    ambience.add_layers(vec![global(0., 1, Vec::new())]);
+    ambience.update(1., [0.; 3], &[], &mut host);
+    assert_eq!(ambience.voices(0), [1]);
+
+    // `Audio_ShutdownWorldImpl` stops the voices and removes the layers.
+    ambience.remove_layers(&mut host);
+    assert_eq!(host.stopped, [1]);
+    assert!(!ambience.enabled(0));
+    ambience.update(1., [0.; 3], &[], &mut host);
+    assert_eq!(host.started.len(), 1);
+}

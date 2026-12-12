@@ -1,5 +1,6 @@
-//! World ambient layers of the mounted save: built when the world mounts,
-//! updated with the sound clock from the world clock, the weather settings, the lunar
+//! World ambient layers of the mounted save: prepared when the world
+//! mounts, filled by `Audio_InitWorldImpl`, emptied by
+//! `Audio_ShutdownWorldImpl`, updated with the sound clock from the world clock, the weather settings, the lunar
 //! cycle, the listener probes and the tree emitters of the placed objects.
 
 use std::{collections::HashMap, sync::Arc};
@@ -29,6 +30,11 @@ const SIZE_ROOMS: i32 = 1;
 /// The ambience of the mounted world and the state its inputs keep.
 pub(crate) struct World {
     ambience: Ambience,
+    /// The list name and pack suffixes `Audio_InitWorldImpl` reads layers with.
+    layer_world: Option<String>,
+    suffixes: Vec<&'static str>,
+    /// `+0x128` of the layer manager: set by `0x8632D0`, cleared by `0x862C00`.
+    initialized: bool,
     probes: Probes,
     curves: ListenerCurves,
     /// The saved world, for room and level lookups on lots.
@@ -46,21 +52,19 @@ pub(crate) struct World {
     scene: Option<Scene>,
 }
 
-/// Build the layers of the active world. `world` is the stem of the world
-/// file; `moon_day` and `world_mode` come from its saved world state. Missing content
-/// leaves the world without layers.
+/// Prepare the ambience of the active world without layers: the layer
+/// manager reads them only when the scripts call `Audio_InitWorldImpl`.
+/// `world` is the stem of the world file; `moon_day` and `world_mode` come
+/// from its saved world state.
 pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32) {
     let flags = crate::resources::installed_product_flags();
-    let suffixes: Vec<&str> = [(PETS, "_pets"), (SEASONS, "_seasons")]
+    let suffixes: Vec<&'static str> = [(PETS, "_pets"), (SEASONS, "_seasons")]
         .into_iter()
         .filter(|(bit, _)| flags & bit != 0)
         .map(|(_, suffix)| suffix)
         .collect();
     let name = world.map(oh_formats::audio_layers::layer_world_name);
     let vfs = crate::resources::player_vfs().ok();
-    let layers = vfs
-        .and_then(|vfs| crate::object_audio::ambient_layers(vfs, name.as_deref(), &suffixes).ok())
-        .unwrap_or_default();
     let curves = vfs
         .and_then(|vfs| crate::object_audio::listener_curves(vfs).ok())
         .unwrap_or_default();
@@ -78,7 +82,10 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
         if let Some(reader) = readers.active.as_mut() {
             reader.ambient_sources.clear();
             reader.ambience = Some(World {
-                ambience: Ambience::new(layers, 1),
+                ambience: Ambience::new(Vec::new(), 1),
+                layer_world: name,
+                suffixes,
+                initialized: false,
                 probes: Probes::new(water, pond),
                 curves,
                 package,
@@ -91,6 +98,56 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
             });
         }
     }
+}
+
+/// `Audio_InitWorldImpl` (`0x8650B0` → `0x8632D0`): reads the world's
+/// layer list and creates its layers. A layer already present stays, so
+/// a repeated call adds nothing. Missing content leaves no layers; the
+/// import still answers true.
+pub(crate) fn init_world() -> i8 {
+    let request = READERS.lock().ok().and_then(|readers| {
+        let world = readers.active.as_ref()?.ambience.as_ref()?;
+        (!world.initialized).then(|| (world.layer_world.clone(), world.suffixes.clone()))
+    });
+    let Some((name, suffixes)) = request else {
+        return 1;
+    };
+    let layers = crate::resources::player_vfs()
+        .ok()
+        .and_then(|vfs| crate::object_audio::ambient_layers(vfs, name.as_deref(), &suffixes).ok())
+        .unwrap_or_default();
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(world) = readers
+            .active
+            .as_mut()
+            .and_then(|reader| reader.ambience.as_mut())
+            .filter(|world| !world.initialized)
+        {
+            world.ambience.add_layers(layers);
+            world.initialized = true;
+        }
+    }
+    1
+}
+
+/// `Audio_ShutdownWorldImpl` (`0x865110` → `0x862C00`): stops every
+/// layer's voices and removes the layers until the next `InitWorld`.
+pub(crate) fn shutdown_world() {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(world) = reader.ambience.as_mut() else {
+        return;
+    };
+    let mut host = Voices {
+        sounds: &mut reader.sounds,
+        sources: &mut reader.ambient_sources,
+    };
+    world.ambience.remove_layers(&mut host);
+    world.initialized = false;
 }
 
 /// One layer update of `seconds` after the sound clock advanced.

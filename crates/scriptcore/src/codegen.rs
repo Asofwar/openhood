@@ -1001,6 +1001,12 @@ fn native_forwarder(
             ("ScriptCore.VisualEffect", "Swarm_HasEffectStarted") => (
                 Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::swarm::has_started(_arg0)",
             ),
+            ("ScriptCore.Audio", "Audio_InitWorldImpl") => (
+                Scalar("i8"), &[], "crate::saved_native_reader::ambience::init_world()",
+            ),
+            ("ScriptCore.Audio", "Audio_ShutdownWorldImpl") => (
+                Void, &[], "crate::saved_native_reader::ambience::shutdown_world()",
+            ),
             ("ScriptCore.Audio", "Audio_StartObjectSoundImpl") => (
                 Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("i32")],
                 "unsafe { crate::native::start_object_sound(_arg0, _arg1, u32::from(_arg2 != 0), \"Audio_StartObjectSoundImpl\") }",
@@ -1993,6 +1999,20 @@ mod tests {
                 "ptr",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "lot_save_file_name(_arg0).cast_mut().cast()",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_InitWorldImpl",
+                "i8",
+                json!([]),
+                "ambience::init_world()",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_ShutdownWorldImpl",
+                "void",
+                json!([]),
+                "ambience::shutdown_world()",
             ),
             (
                 "ScriptCore.Queries",
