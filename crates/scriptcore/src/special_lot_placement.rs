@@ -417,6 +417,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with the installed object catalog"]
+    fn installed_mailbox_and_trash_can_reduce_to_the_room_check() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use oh_formats::{objd, types};
+
+        let root = std::path::PathBuf::from(std::env::var("OPENHOOD_GAME_DIR")?);
+        let game = oh_vfs::GameInstall::discover(&root)?;
+        let vfs = oh_vfs::Vfs::new(game.sources().to_vec())?;
+        let mut checked = 0;
+        for resource in vfs.iter_type(types::OBJD) {
+            let Ok(object) = objd::parse(&vfs.read(&resource)?) else {
+                continue;
+            };
+            let wanted = ["MailboxColonial", "TrashcanOutdoor"];
+            let Some(name) = [object.internal_name.as_str(), object.instance_name.as_str()]
+                .into_iter()
+                .find(|name| wanted.contains(name))
+            else {
+                continue;
+            };
+            let objk = object
+                .model_link
+                .filter(|key| key.type_id == types::OBJK)
+                .context("OBJK link")?;
+            let objk = vfs.read(&vfs.get(&objk).context("OBJK")?)?;
+            let profile = CatalogPlacement {
+                object_flags: object.object_flags,
+                secondary_flags: object.secondary_flags,
+                wall_placement: object.wall_placement,
+                wall_cutouts: object.wall_cutouts.len(),
+                build_categories: object.build_categories,
+                placement_masks: object.placement_masks,
+                footprint: objd::objk_has_component(&objk, 0xC807_312A)?,
+            };
+            println!("{name} {:?}: {profile:x?}", resource.tgi());
+            assert!(profile.only_rooms_matter(), "{name}");
+            checked += 1;
+        }
+        assert!(checked >= 2, "{checked}");
+        Ok(())
+    }
+
+    #[test]
     fn facings_are_eighths_of_a_turn() {
         assert_eq!(facing_angle(0), 0.);
         assert!((facing_angle(2) - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
