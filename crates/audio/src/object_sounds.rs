@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
+use crate::effects::{Effects, VoiceEffects};
 use crate::{
     pan::{fold_to_stereo, rechannel, RampedGains},
     resident::Voice,
@@ -47,6 +48,11 @@ impl Default for Polyphony {
 }
 
 struct Sound {
+    /// Effect settings waiting for the voice; taken when it first sounds.
+    effect_settings: Option<VoiceEffects>,
+    effects: Effects,
+    /// The event's own pitch ratio (`pitch`).
+    event_pitch: f32,
     owner: Option<u64>,
     effect_position: Option<[f32; 3]>,
     spatial: Option<Spatial>,
@@ -223,6 +229,7 @@ struct Tail {
     voice: Voice,
     gains: crate::pan::Gains,
     filters: [DistanceFilters; 6],
+    effects: Effects,
 }
 
 /// A game input mapped through a curve onto the gain of a voice (an event
@@ -372,6 +379,9 @@ impl ObjectSounds {
             envelope: Envelope::default(),
             stopping: false,
             mix: Mix::default(),
+            effect_settings: None,
+            effects: Effects::default(),
+            event_pitch: 1.,
         });
         handle
     }
@@ -408,6 +418,9 @@ impl ObjectSounds {
             envelope: Envelope::default(),
             stopping: false,
             mix: Mix::default(),
+            effect_settings: None,
+            effects: Effects::default(),
+            event_pitch: 1.,
         });
         handle
     }
@@ -441,6 +454,9 @@ impl ObjectSounds {
             envelope: Envelope::default(),
             stopping: false,
             mix: Mix::default(),
+            effect_settings: None,
+            effects: Effects::default(),
+            event_pitch: 1.,
         });
         handle
     }
@@ -525,6 +541,9 @@ impl ObjectSounds {
             envelope: Envelope::default(),
             stopping: false,
             mix: Mix::default(),
+            effect_settings: None,
+            effects: Effects::default(),
+            event_pitch: 1.,
         });
         Some(handle)
     }
@@ -666,10 +685,12 @@ impl ObjectSounds {
         let state = std::mem::replace(&mut self.sounds[index].state, State::CompletionPending);
         let gains = std::mem::take(&mut self.sounds[index].gains);
         let filters = std::mem::take(&mut self.sounds[index].filters);
+        let effects = std::mem::take(&mut self.sounds[index].effects);
         let new = &mut self.sounds[heir];
         new.state = state;
         new.gains = gains;
         new.filters = filters;
+        new.effects = effects;
         new.parent = None;
         for sound in &mut self.sounds {
             if sound.parent == Some(handle) {
@@ -784,6 +805,7 @@ impl ObjectSounds {
                 voice,
                 gains: sound.gains.current(),
                 filters: sound.filters.clone(),
+                effects: sound.effects.clone(),
             });
             self.restarts.push_back(sound.handle);
         }
@@ -1280,6 +1302,7 @@ impl ObjectSounds {
                             voice,
                             gains: sound.gains.current(),
                             filters: sound.filters.clone(),
+                            effects: sound.effects.clone(),
                         });
                     }
                 }
@@ -1315,6 +1338,32 @@ impl ObjectSounds {
             self.groups.entry(group).or_default();
         }
         sound.mix.groups = groups;
+        true
+    }
+
+    /// Declare the effects of a reserved sound's voice.
+    pub fn set_effects(&mut self, owner: Option<u64>, handle: u32, effects: VoiceEffects) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        else {
+            return false;
+        };
+        sound.effect_settings = Some(effects);
+        true
+    }
+
+    /// Declare the event's pitch ratio of a reserved sound.
+    pub fn set_event_pitch(&mut self, owner: Option<u64>, handle: u32, pitch: f32) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        else {
+            return false;
+        };
+        sound.event_pitch = pitch;
         true
     }
 
@@ -1412,6 +1461,17 @@ impl ObjectSounds {
             paused |= group.pauses > 0;
         }
         (gain, paused)
+    }
+
+    /// The playback pitch of a voice: its event's, the script's and every
+    /// group's ratio multiplied.
+    fn mix_pitch(groups: &HashMap<u32, Group>, mix: &Mix, event: f32) -> f32 {
+        mix.groups
+            .iter()
+            .filter_map(|id| groups.get(id))
+            .fold(event * mix.pitch.unwrap_or(1.), |pitch, group| {
+                pitch * group.pitch
+            })
     }
 
     /// The sounds that completed since the last call, with their owners,
@@ -1522,6 +1582,9 @@ impl ObjectSounds {
         let outputs = mode.channels();
         for sound in &mut self.sounds {
             let (factor, paused) = Self::mix_factors(mix_groups, &sound.mix);
+            if let State::Playing(voice) = &mut sound.state {
+                voice.set_pitch(Self::mix_pitch(mix_groups, &sound.mix, sound.event_pitch));
+            }
             sound.mix.pause.open(!paused);
             // A voice that starts in a paused group starts held.
             if paused && sound.age == 0 {
@@ -1635,12 +1698,15 @@ impl ObjectSounds {
     fn mix_frame(&mut self, frame: &mut [f32]) {
         let mut stopped = Vec::new();
         self.tails.retain_mut(|tail| {
+            let send = tail.effects.send_level();
             for (channel, row) in tail.gains.iter().enumerate().take(tail.voice.channels()) {
                 let sample = tail.filters[channel].process(tail.voice.current(channel));
+                let sample = tail.effects.process(channel, sample) * send;
                 for (out, gain) in frame.iter_mut().zip(row) {
                     *out += sample * gain;
                 }
             }
+            tail.effects.advance();
             tail.voice.advance(1).is_none()
         });
         let mut ended = Vec::new();
@@ -1656,15 +1722,25 @@ impl ObjectSounds {
             let State::Playing(voice) = &mut s.state else {
                 return true;
             };
+            if let Some(settings) = s.effect_settings.take() {
+                s.effects = Effects::new(settings, voice.channels());
+                if let Some(cutoff) = settings.lowpass.filter(|hz| hz.is_finite()) {
+                    for filters in &mut s.filters {
+                        filters.set_base_lowpass(cutoff);
+                    }
+                }
+            }
             let gains = s.gains.current();
-            let level = s.mix.level();
+            let level = s.mix.level() * s.effects.send_level();
             s.mix.advance(1);
             for (channel, row) in gains.iter().enumerate().take(voice.channels()) {
-                let sample = s.filters[channel].process(voice.current(channel)) * level;
+                let sample = s.filters[channel].process(voice.current(channel));
+                let sample = s.effects.process(channel, sample) * level;
                 for (out, gain) in frame.iter_mut().zip(row) {
                     *out += sample * gain;
                 }
             }
+            s.effects.advance();
             s.gains.advance();
             s.age += 1;
             if voice.advance(1).is_none() {

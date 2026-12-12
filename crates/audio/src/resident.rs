@@ -77,6 +77,9 @@ pub(crate) struct Voice {
     ramp: Option<Ramp>,
     // Numerator of the source position, with the mixer's sample rate as denominator.
     phase: u128,
+    /// Source position gained per output frame, in the same units: the
+    /// source rate times the playback pitch.
+    step: u128,
 }
 
 impl Voice {
@@ -88,6 +91,7 @@ impl Voice {
             gain,
             ramp: None,
             phase: 0,
+            step: u128::from(clip.rate),
             source: Source::Resident(clip),
         }
     }
@@ -100,8 +104,18 @@ impl Voice {
             gain: 1.,
             ramp: None,
             phase: 0,
+            step: u128::from(SAMPLE_RATE),
             source: Source::Pcm16(clip),
         }
+    }
+
+    /// Play at `pitch` times the source rate (a frequency ratio). The rate
+    /// changes at once; values outside `0..=10` are ignored.
+    pub(crate) fn set_pitch(&mut self, pitch: f32) {
+        if !(0. ..=10.).contains(&pitch) {
+            return;
+        }
+        self.step = (f64::from(self.rate) * f64::from(pitch)).round() as u128;
     }
 
     pub(crate) fn attack(&mut self, frames: u64) {
@@ -141,8 +155,10 @@ impl Voice {
     /// rounded up; a looping sample counts to the end of its current pass.
     pub(crate) fn remaining_frames(&self) -> u64 {
         let end = self.length as u128 * u128::from(SAMPLE_RATE);
-        let rate = u128::from(self.rate).max(1);
-        u64::try_from(end.saturating_sub(self.phase).div_ceil(rate)).unwrap_or(u64::MAX)
+        if self.step == 0 {
+            return u64::MAX;
+        }
+        u64::try_from(end.saturating_sub(self.phase).div_ceil(self.step)).unwrap_or(u64::MAX)
     }
 
     /// Channels per frame.
@@ -184,7 +200,7 @@ impl Voice {
     pub(crate) fn advance(&mut self, frames: u64) -> Option<u64> {
         let denominator = u128::from(SAMPLE_RATE);
         let end = self.length as u128 * denominator;
-        let rate = u128::from(self.rate);
+        let rate = self.step;
         let mut release_end = None;
         if let Some(ramp) = &mut self.ramp {
             let remaining = ramp.frames - ramp.elapsed;
@@ -198,7 +214,7 @@ impl Voice {
             }
         }
         let target = self.phase + u128::from(frames) * rate;
-        if target < end {
+        if target < end || rate == 0 {
             self.phase = target;
         } else if let Some(start) = self.loop_start {
             let begin = start as u128 * denominator;

@@ -2858,10 +2858,10 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
                 .is_some_and(|reader| has_audio(reader, owner))
         })
     };
-    let modified = if flags == 1 && !name.is_empty() && name.is_ascii() && audible() {
+    let (modified, sim_voice) = if flags == 1 && !name.is_empty() && name.is_ascii() && audible() {
         crate::sound_modifiers::apply(owner, name)
     } else {
-        name.to_owned()
+        (name.to_owned(), None)
     };
     let name = modified.as_str();
     let Ok(mut readers) = READERS.lock() else {
@@ -2914,6 +2914,9 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
         }
         crate::object_audio::Source::Resident(voice) => {
             voice.declare(&mut reader.sounds, Some(owner), handle);
+            if let Some(sim) = sim_voice {
+                voice.declare_creature(&mut reader.sounds, owner, handle, sim.flags);
+            }
             let clip = voice.next_clip();
             // A play its probability refuses completes without a voice.
             let Some(gain) = voice.roll() else {

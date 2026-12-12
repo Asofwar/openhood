@@ -160,13 +160,23 @@ impl Listener {
 pub(crate) struct DistanceFilters {
     lowpass: Biquad,
     highpass: Biquad,
+    /// Low-pass cutoff set when the voice was made, kept while no distance
+    /// curve drives the stage.
+    base_lowpass: Option<f32>,
 }
 
 impl DistanceFilters {
+    /// The voice's initial low-pass cutoff.
+    pub(crate) fn set_base_lowpass(&mut self, cutoff: f32) {
+        self.base_lowpass = Some(cutoff);
+        self.lowpass.set(Some(cutoff), Pass::Low);
+    }
+
     /// TS3W 0x8AD188: cutoffs from the curves at the listener distance.
     pub(crate) fn update(&mut self, spatial: &Spatial, distance: f32) {
         let cutoff = |curve: &Option<ResponseCurve>| curve.as_ref().map(|c| c.evaluate(distance));
-        self.lowpass.set(cutoff(&spatial.lowpass), Pass::Low);
+        self.lowpass
+            .set(cutoff(&spatial.lowpass).or(self.base_lowpass), Pass::Low);
         self.highpass.set(cutoff(&spatial.highpass), Pass::High);
     }
 
