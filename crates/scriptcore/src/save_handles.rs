@@ -1221,6 +1221,45 @@ pub(super) fn lot_location_at_floor_on_lot(
     position: [f32; 3],
     definition: i32,
 ) -> Result<([i32; 2], i32, i16)> {
+    let ([x, z], level, room) = lot_point_level(package, lot_id, position, definition, true)?;
+    Ok((
+        [x.floor() as i32, z.floor() as i32],
+        level,
+        room.unwrap_or(0),
+    ))
+}
+
+/// What a Location update writes for an object on an ordinary saved lot:
+/// the lot-local X and Z, the level the floor search picks with its floor
+/// test off, and the room of definition 2, which is 0 off the room grid.
+/// Points in a room are refused: the update first asks whether the point
+/// lies in a pool, which OpenHood does not answer.
+pub(super) fn object_location_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+) -> Result<([f32; 2], i32, i16)> {
+    let (local, level, room) = lot_point_level(package, lot_id, position, 2, false)?;
+    let room = room.unwrap_or(0);
+    ensure!(
+        room == 0,
+        "pool test for a point in a room is not supported"
+    );
+    Ok((local, level, room))
+}
+
+/// The level search shared by the floor queries: levels from the highest
+/// down, each taken when the point lies above its floor less 0.075 and,
+/// above level 0, above the water boundary; with `floor_test` the tile must
+/// also hold a floor. Returns the lot-local X and Z, the level and the room
+/// of `definition` there (`None` off the room grid).
+fn lot_point_level(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+    definition: i32,
+    floor_test: bool,
+) -> Result<([f32; 2], i32, Option<i16>)> {
     use lot::{floors, rooms};
 
     ensure!(
@@ -1313,7 +1352,7 @@ pub(super) fn lot_location_at_floor_on_lot(
         if limit <= floor || (level > 0 && y <= boundary) {
             continue;
         }
-        if (diving_lot && level <= 1) || floor_present(level, layer)? {
+        if !floor_test || (diving_lot && level <= 1) || floor_present(level, layer)? {
             chosen = level;
             break;
         }
@@ -1324,10 +1363,8 @@ pub(super) fn lot_location_at_floor_on_lot(
         grid.dimensions() == [width, depth, levels],
         "room grid does not match LDES"
     );
-    let room = grid
-        .room([x, z], u32::try_from(chosen - lowest)?)
-        .unwrap_or(0);
-    Ok(([x.floor() as i32, z.floor() as i32], chosen, room))
+    let room = grid.room([x, z], u32::try_from(chosen - lowest)?);
+    Ok(([x, z], chosen, room))
 }
 
 /// `World_GetRoomIdImpl` (`0x785210`): the room of a definition at the corner

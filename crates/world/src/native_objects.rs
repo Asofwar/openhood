@@ -28,6 +28,10 @@ struct LightDimmerChanged {
     value: f32,
 }
 
+/// Squared quaternion distance (1/65536 squared) within which a detached
+/// Transform keeps its rotation.
+const ROTATION_TOLERANCE_SQUARED: f32 = 1. / 4_294_967_296.;
+
 // Preserve handle identity across world replacements and across failed lookups on old worlds.
 static NEXT_HANDLE: Mutex<u32> = Mutex::new(1);
 
@@ -948,6 +952,21 @@ impl NativeObjects {
         true
     }
 
+    /// Sets bits in the Location flags of a dynamic object that has a Location.
+    pub fn set_dynamic_location_flags(&mut self, handle: u32, bits: u32) -> bool {
+        let Some(dynamic) = self.dynamic.get(&handle) else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(dynamic.entity) else {
+            return false;
+        };
+        let Some(location) = state.location.as_mut() else {
+            return false;
+        };
+        location.flags |= bits;
+        true
+    }
+
     /// Moves the detached Transform of an already materialized dynamic object in world space.
     pub fn set_dynamic_position(&mut self, handle: u32, position: [f32; 3]) -> bool {
         let Some(dynamic) = self.dynamic.get_mut(&handle) else {
@@ -982,6 +1001,42 @@ impl NativeObjects {
             state.transform = Some(transform);
         }
         true
+    }
+
+    /// Sets the rotation of an already materialized dynamic object without a
+    /// parent, as the native detached Transform does: a rotation within
+    /// 1/65536 of the current one in quaternion space (after aligning the
+    /// sign of `w`) is not a change. The stored quaternion is the one given.
+    /// Returns whether the object accepted the call and whether it turned.
+    pub fn set_dynamic_rotation(&mut self, handle: u32, rotation: [f32; 4]) -> Option<bool> {
+        let dynamic = self.dynamic.get_mut(&handle)?;
+        let mut state = self.world.get_mut::<NativeObjectState>(dynamic.entity)?;
+        let mut transform = state.world_transform()?;
+        if !rotation.iter().copied().all(f32::is_finite) {
+            return None;
+        }
+        let current = transform.rotation;
+        let sign = if (current[3] < 0.) != (rotation[3] < 0.) {
+            -1.
+        } else {
+            1.
+        };
+        let distance = (0..4)
+            .map(|axis| {
+                let delta = sign * rotation[axis] - current[axis];
+                delta * delta
+            })
+            .sum::<f32>();
+        if distance <= ROTATION_TOLERANCE_SQUARED {
+            return Some(false);
+        }
+        transform.rotation = rotation;
+        dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
+        state.group_origin = [0.; 3];
+        state.group_heading = 0.;
+        state.destination_frame = Some(NativeGroupFrame::default());
+        state.transform = Some(transform);
+        Some(true)
     }
 
     /// Returns the resolved original world pose, if the placement chain is supported.
@@ -1901,6 +1956,49 @@ mod tests {
         assert!(!scene.set_dynamic_position(scene.handle_for_guid(50).unwrap(), end));
         assert!(scene.remove_dynamic(handle));
         assert!(!scene.set_dynamic_position(handle, end));
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_rotation_keeps_turns_within_the_quaternion_tolerance() -> Result<()> {
+        let mut scene = NativeObjects::from_saved([object(50, None)])?;
+        let mut turned = object(52, None);
+        turned.transform = Some(NativeTransform {
+            position: [5., 6., 7.],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        });
+        let handle = scene.insert_dynamic(turned)?;
+        // The opposite quaternion is the same rotation.
+        assert_eq!(
+            scene.set_dynamic_rotation(handle, [0., -0., 0., -1.]),
+            Some(false)
+        );
+        assert_eq!(
+            scene.set_dynamic_rotation(handle, [0., 1. / 131_072., 0., 1.]),
+            Some(false)
+        );
+        assert_eq!(
+            scene.get(handle).unwrap().transform.unwrap().rotation,
+            [0., 0., 0., 1.]
+        );
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(
+            scene.set_dynamic_rotation(handle, [0., half, 0., half]),
+            Some(true)
+        );
+        let pose = scene.world_pose(52).unwrap();
+        assert_eq!(pose.position, [5., 6., 7.]);
+        let forward = pose.transform_point([0., 0., 1.]);
+        assert!((forward[0] - 6.).abs() < 1e-6 && (forward[2] - 7.).abs() < 1e-6);
+        assert_eq!(
+            scene.set_dynamic_rotation(handle, [f32::NAN, 0., 0., 1.]),
+            None
+        );
+        assert_eq!(
+            scene.set_dynamic_rotation(scene.handle_for_guid(50).unwrap(), [0., 0., 0., 1.]),
+            None
+        );
         Ok(())
     }
 

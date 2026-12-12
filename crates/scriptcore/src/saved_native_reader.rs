@@ -4055,6 +4055,16 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
         }
         return;
     }
+    if let Some(placed) = move_onto_lot(reader, guid, handle, previous, position) {
+        if !placed {
+            record_unimplemented_in(reader, "Objects_SetPosition");
+        } else if let Some(pose) = reader.world.world_pose(guid) {
+            reader
+                .sounds
+                .place_owner(guid, crate::object_audio::audio_position(pose.position));
+        }
+        return;
+    }
     let supported = reader.dynamic.get(&guid).is_some_and(|dynamic| {
         if !dynamic.has_transform || previous.is_none() {
             return false;
@@ -4107,6 +4117,127 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
             .or_default();
         *count = count.saturating_add(1);
     }
+}
+
+/// `Objects_SetPosition` for a created object that the global manager holds,
+/// moved onto a lot, as `Lot.EnsureLotObjects` places a lot's mailbox and
+/// trash can. `None` when the call is not that case.
+///
+/// The Transform moves (with its tolerance) and the Location update writes
+/// the lot, the lot-local position, the level and the room. The object then
+/// leaves the global manager for the lot's, at the end of the lot's list;
+/// its physics record moves into the lot's group. A Location update on a
+/// point in a room is refused, as is an object without Transform or
+/// Location. `Some(false)` means OpenHood cannot reproduce the move.
+#[cfg(native_stubs)]
+fn move_onto_lot(
+    reader: &mut Reader,
+    guid: u64,
+    handle: u32,
+    previous: Option<[f32; 3]>,
+    position: [f32; 3],
+) -> Option<bool> {
+    let global = reader.global_object_group;
+    let dynamic = reader.dynamic.get(&guid)?;
+    if dynamic.manager != Some(global) || global == 0 || reader.locations.contains_key(&guid) {
+        return None;
+    }
+    let lot = manager_for_position(
+        global,
+        &reader.lot_ids,
+        reader.routing.as_ref(),
+        0,
+        position,
+    )?;
+    if lot == global {
+        return None;
+    }
+    let ready = dynamic.has_transform
+        && previous.is_some()
+        && reader
+            .world
+            .get(handle)
+            .is_some_and(|object| object.location.is_some());
+    if !ready {
+        return Some(false);
+    }
+    let Ok(Some(package)) = crate::save_resource_scope::active_package() else {
+        return Some(false);
+    };
+    let Ok((local, level, room)) =
+        crate::save_handles::object_location_on_lot(&package, lot, position)
+    else {
+        return Some(false);
+    };
+    let moved = reader.world.set_dynamic_position(handle, position)
+        && reader.world.set_dynamic_location(handle, local, level)
+        && reader.world.place_dynamic(handle, lot, None);
+    if !moved {
+        return Some(false);
+    }
+    reader.manager_adds += 1;
+    let order = reader.manager_adds;
+    if let Some(dynamic) = reader.dynamic.get_mut(&guid) {
+        dynamic.manager = Some(lot);
+        dynamic.manager_order = order;
+    }
+    reader.locations.insert(
+        guid,
+        SavedPlacedLocation {
+            lot,
+            level,
+            room: Some(room),
+        },
+    );
+    Some(true)
+}
+
+/// `Objects_SetRotation`: the Location flag `0x10` is set and the Transform
+/// turns to the Y rotation by `angle`, unless within its tolerance. The
+/// Location update that follows rewrites only the stored angle for an
+/// object whose position did not change, and a lot re-files the object's
+/// cells, which OpenHood derives when asked. Saved objects and objects with
+/// a parent are not supported.
+#[cfg(native_stubs)]
+pub(crate) fn set_object_rotation(guid: u64, angle: f32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return;
+    };
+    let rotation = y_rotation(angle);
+    let supported = reader
+        .dynamic
+        .get(&guid)
+        .is_some_and(|dynamic| dynamic.has_transform)
+        && reader.world.set_dynamic_location_flags(handle, 0x10)
+        && reader
+            .world
+            .set_dynamic_rotation(handle, rotation)
+            .is_some();
+    if !supported {
+        record_unimplemented_in(reader, "Objects_SetRotation");
+    }
+}
+
+/// The quaternion `Objects_SetRotation` builds: half the angle in single
+/// precision, then its sine and cosine rounded to single precision.
+#[cfg(any(native_stubs, test))]
+fn y_rotation(angle: f32) -> [f32; 4] {
+    let half = angle / 2.;
+    let sin = f64::from(half).sin() as f32;
+    let cos = f64::from(half).cos() as f32;
+    [0. * sin, sin, 0. * sin, cos]
+}
+
+#[cfg(native_stubs)]
+fn record_unimplemented_in(reader: &mut Reader, entry: &'static str) {
+    let count = reader.unimplemented.entry(entry).or_default();
+    *count = count.saturating_add(1);
 }
 
 /// `0xC8B140(0)` for a point outside the world chooses the world's global
@@ -5082,6 +5213,18 @@ fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rotations_turn_about_y_by_the_angle() {
+        use super::y_rotation;
+        assert_eq!(y_rotation(0.), [0., 0., 0., 1.]);
+        let [x, y, z, w] = y_rotation(std::f32::consts::PI);
+        assert_eq!((x, z), (0., 0.));
+        assert!((y - 1.).abs() < 1e-7 && w.abs() < 1e-7);
+        // A negative sine gives negative zeros, as the native product does.
+        let [x, _, z, _] = y_rotation(-1.);
+        assert!(x.is_sign_negative() && z.is_sign_negative());
+    }
+
     #[test]
     fn record_centres_on_the_radius_edge_stay_open() {
         use super::centre_in_range;
