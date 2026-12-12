@@ -1295,7 +1295,14 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
             "if !crate::windows::set_uint32_property(_arg0, _arg1, _arg2) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetUInt32PropertyImpl\"); }",
         ),
-        ("ScriptCore.UIManager", "UIManager_DestroyWindowImpl") => (
+        // TS3W binds all four to `0x779430`.
+        (
+            "ScriptCore.UIManager",
+            "UIManager_DestroyWindowImpl"
+            | "UIManager_DestroyUIImageImpl"
+            | "UIManager_DestroyUIHitMaskImpl"
+            | "UIManager_DestroyDrawableImpl",
+        ) => (
             Void,
             &[Scalar("u32")],
             "crate::windows::destroy_window(_arg0);",
@@ -2366,6 +2373,24 @@ mod tests {
             ),
             (
                 "UIManager_DestroyWindowImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_window(_arg0);",
+            ),
+            (
+                "UIManager_DestroyUIImageImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_window(_arg0);",
+            ),
+            (
+                "UIManager_DestroyUIHitMaskImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::destroy_window(_arg0);",
+            ),
+            (
+                "UIManager_DestroyDrawableImpl",
                 "void",
                 json!([{"name": "h", "kind": "u32"}]),
                 "crate::windows::destroy_window(_arg0);",

@@ -1350,7 +1350,10 @@ pub(crate) fn custom_control_id(handle: u32) -> u32 {
 /// `UIManager_DestroyWindowImpl` (`0x779430`) releases the reference that a
 /// handle lookup (`GetMainWindowImpl` `0x779540`, `GetChildByIDImpl`
 /// `0x77A7D0`) added before returning the handle. The window itself stays
-/// held by its parent, so nothing a script can observe changes.
+/// held by its parent, so nothing a script can observe changes. TS3W binds
+/// `DestroyUIImageImpl`, `DestroyUIHitMaskImpl` and `DestroyDrawableImpl`
+/// to the same function. An image or hit mask handle names an object
+/// that only drawing uses, and the headless host draws nothing.
 pub(crate) fn destroy_window(_handle: u32) {}
 
 /// `UIManager_InitUIHierarchyImpl` (`0x77A130`) runs only while the UI
