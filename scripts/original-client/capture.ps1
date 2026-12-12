@@ -5,7 +5,8 @@
 #                                DCCache, then start the client (affinity 1, then up
 #                                to 16 cores once its window exists)
 #   capture.ps1 -Phase Capture   save already loaded and paused: recall each bookmark,
-#                                capture walls up with roof, then walls down
+#                                capture walls up (the client hides the roof slopes
+#                                there, see docs), then walls down
 #   capture.ps1 -Phase Quit      close the client and wait until DCCache is free
 #   capture.ps1 -Phase Restore   undo a virtual display session left over by a failed run
 #

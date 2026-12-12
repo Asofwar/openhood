@@ -98,14 +98,21 @@ fn main() -> Result<()> {
                 &camera,
                 &options,
             )?;
-            if status.pending_resources == 0 && status.loading == 0 {
+            // Exterior views are lit by the captured diffuse probe; the installed
+            // fallback probe only bridges the frames before the first capture.
+            let probe_ready =
+                building != BuildingView::Exterior || lot.has_captured_exterior_diffuse();
+            let loaded = status.pending_resources == 0 && status.loading == 0;
+            if loaded && probe_ready {
                 break status.issues;
             }
-            ensure!(
-                Instant::now() < deadline,
-                "view {} did not finish loading",
-                view.name
-            );
+            let expired = Instant::now() >= deadline;
+            if loaded && expired {
+                let mut issues = status.issues;
+                issues.push("Exterior diffuse probe was not captured in time".to_owned());
+                break issues;
+            }
+            ensure!(!expired, "view {} did not finish loading", view.name);
             std::thread::sleep(Duration::from_millis(5));
         };
         let render = read_rgb(&device, &queue, target.color.texture(), set.resolution)?;

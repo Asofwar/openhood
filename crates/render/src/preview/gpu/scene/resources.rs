@@ -29,6 +29,7 @@ pub(super) struct LightParameters {
     pub terrain_water_color: [f32; 4],
     pub diffuse_probe: [f32; 4],
     pub raw_color: [f32; 4],
+    pub sun_color: [f32; 4],
 }
 
 pub(super) struct ShadowView {

@@ -124,7 +124,7 @@ impl RoofResources {
                 .context("missing gable wall elevation")?
                 .elevation;
             let mut faces = Vec::new();
-            for end in [roof.bounds.min[axis], roof.bounds.max[axis]] {
+            for (end, outward) in [(roof.bounds.min[axis], -1.), (roof.bounds.max[axis], 1.)] {
                 let Some(chain) = end_edges(edges, roof, axis, end) else {
                     continue;
                 };
@@ -132,7 +132,7 @@ impl RoofResources {
                     &mesh,
                     atlas,
                     axis,
-                    end as f32,
+                    (end as f32, outward),
                     [roof.bounds.min[span_axis], roof.bounds.max[span_axis]].map(|n| n as f32),
                     [base, base + roof.offset + rise],
                 );
@@ -273,11 +273,17 @@ fn end_edges(edges: &[UpperEdge], roof: &RoofSpec, axis: usize, end: u32) -> Opt
         .collect()
 }
 
+/// Collects the distance-model gable triangles that face out of the roof end.
+///
+/// The model also stores an inward copy of each gable on the same plane. Building
+/// surfaces are drawn without culling, so keeping both makes the two copies fight
+/// for depth and leaves a dotted pattern of the inner texture on the outer wall.
+/// `plane` is the end coordinate and the sign of its outward direction.
 fn end_faces(
     mesh: &rcol::Mesh,
     atlas: Tgi,
     axis: usize,
-    plane: f32,
+    (plane, outward): (f32, f32),
     span: [f32; 2],
     heights: [f32; 2],
 ) -> Vec<RoofWallFace> {
@@ -296,7 +302,9 @@ fn end_faces(
                     && (span[0]..=span[1]).contains(&point[along])
                     && (heights[0]..=heights[1]).contains(&point[1])
             });
-            if inside && positions.iter().any(|point| point[1] > heights[0]) {
+            let [a, b, c] = positions.map(glam::Vec3::from_array);
+            let faces_out = (b - a).cross(c - a)[fixed] * outward > 0.;
+            if inside && faces_out && positions.iter().any(|point| point[1] > heights[0]) {
                 faces.push((positions, indices.map(|index| mesh.uvs[index])));
             }
         }
@@ -326,7 +334,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gable_faces_keep_the_original_uvs_and_require_a_complete_profile() {
+    fn gable_faces_keep_the_outward_original_uvs_and_require_a_complete_profile() {
         let atlas = Tgi {
             type_id: types::DDS,
             group: DISTANCE_MODEL_GROUP,
@@ -341,10 +349,11 @@ mod tests {
                 [3., 2., 2.],
             ],
             uvs: vec![[0., 0.], [1., 0.], [0.5, 1.], [1., 1.], [0.5, 0.]],
-            indices: vec![0, 1, 2, 0, 1, 3, 0, 1, 4],
+            // The last triangle is the inward copy of the first one.
+            indices: vec![0, 1, 2, 0, 1, 3, 0, 1, 4, 1, 0, 2],
             parts: vec![rcol::MeshPart {
                 name: 0,
-                indices: 0..9,
+                indices: 0..12,
                 flags: 0,
                 materials: Vec::new(),
                 textures: vec![rcol::TextureBinding {
@@ -354,7 +363,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let faces = end_faces(&mesh, atlas, 1, 2., [1., 5.], [3., 4.5]);
+        let faces = end_faces(&mesh, atlas, 1, (2., 1.), [1., 5.], [3., 4.5]);
         assert_eq!(
             faces,
             vec![(
@@ -362,7 +371,15 @@ mod tests {
                 [0, 1, 2].map(|i| mesh.uvs[i])
             )]
         );
+        let inward = end_faces(&mesh, atlas, 1, (2., -1.), [1., 5.], [3., 4.5]);
+        assert_eq!(
+            inward,
+            vec![(
+                [1, 0, 2].map(|i| mesh.positions[i]),
+                [1, 0, 2].map(|i| mesh.uvs[i])
+            )]
+        );
         mesh.positions[0][1] = 3.1;
-        assert!(end_faces(&mesh, atlas, 1, 2., [1., 5.], [3., 4.5]).is_empty());
+        assert!(end_faces(&mesh, atlas, 1, (2., 1.), [1., 5.], [3., 4.5]).is_empty());
     }
 }

@@ -45,7 +45,7 @@ pub struct View {
 pub enum Building {
     /// Walls up with roofs.
     Roof,
-    /// Walls up without roofs.
+    /// Walls up and roof gable ends without the roof slopes.
     WallsUp,
     /// Ground-floor cutaway: walls facing the camera are cut away.
     Cutaway,

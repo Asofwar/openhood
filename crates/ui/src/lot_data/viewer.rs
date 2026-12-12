@@ -175,6 +175,7 @@ pub struct LotCamera {
     clear_noon_sky: Option<SkyGradient>,
     clear_noon_gamma: Option<GammaCurve>,
     clear_noon_bloom: Option<(bool, f32)>,
+    clear_noon_sun: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -230,6 +231,7 @@ impl LotCamera {
             clear_noon_sky: None,
             clear_noon_gamma: None,
             clear_noon_bloom: None,
+            clear_noon_sun: None,
         }
     }
 
@@ -288,6 +290,9 @@ impl LotCamera {
                 )?;
                 if let Some(sky) = self.clear_noon_sky {
                     view = view.with_sky_gradient(sky);
+                }
+                if let Some(sun) = self.clear_noon_sun {
+                    view = view.with_sun_color(sun);
                 }
                 if let Some(curve) = self.clear_noon_gamma {
                     view = view.with_gamma_curve(curve);
@@ -1826,6 +1831,14 @@ impl OpenLot {
             .context("clear-noon lighting requires an installed world lot")?;
         let (root, package) = installed::clear_noon_world(world)?;
         let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
+        self.start.clear_noon_sun = match installed::daylight::clear_noon_sun_color(&root) {
+            Ok(color) => Some(color),
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon sunlight: {error:#}"));
+                None
+            }
+        };
         self.start.clear_noon_gamma = match installed::daylight::clear_noon_gamma(&root)
             .and_then(|channels| channels.map(GammaCurve::new).transpose())
         {
