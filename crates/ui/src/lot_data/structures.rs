@@ -752,6 +752,7 @@ pub(super) fn prepare_structures_with_details(
                         cut_plane: None,
                         facing: Some((from, normal, side == 0)),
                         stub: false,
+                        under: None,
                         lighting: PartLighting::Exterior,
                     },
                 );
@@ -770,6 +771,7 @@ pub(super) fn prepare_structures_with_details(
                     cut_plane: None,
                     facing: None,
                     stub: false,
+                    under: None,
                     lighting: PartLighting::WallTop,
                 },
             );
