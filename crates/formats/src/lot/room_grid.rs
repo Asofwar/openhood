@@ -43,15 +43,17 @@ pub fn parse(bytes: &[u8]) -> Result<RoomGrid<'_>, Error> {
 pub struct RoomIndex {
     /// Exterior room labels, including the default exterior label zero.
     pub exterior: Vec<u16>,
-    /// Labels present in more than three distinct lot cells, including exterior rooms of that size.
+    /// Nonzero labels present in more than three distinct lot cells, including exterior rooms of that size.
     pub large: Vec<u16>,
 }
 
-/// Reads both label lists from the version-nine Room Index in stored order.
+/// Reads both label lists from a Room Index in stored order.
+///
+/// World files store version 9 and saves version 13; both share one layout.
 pub fn parse_index(bytes: &[u8]) -> Result<RoomIndex, Error> {
     let mut reader = Reader::new(bytes, "lot room index");
     let version = u16::from_le_bytes(reader.array()?);
-    if version != 9 {
+    if !matches!(version, 9 | 13) {
         return Err(Error::Version {
             kind: "lot room index",
             version: u32::from(version),
@@ -115,6 +117,14 @@ mod tests {
         let mut wrong_version = bytes;
         wrong_version[0] = 8;
         assert!(parse_index(&wrong_version).is_err());
+        let mut saved = bytes;
+        saved[0] = 13;
+        let saved = parse_index(&saved).unwrap();
+        assert_eq!((saved.exterior, saved.large), (index.exterior, index.large));
+        for version in [10, 12, 14] {
+            wrong_version[0] = version;
+            assert!(parse_index(&wrong_version).is_err());
+        }
     }
 
     #[test]
