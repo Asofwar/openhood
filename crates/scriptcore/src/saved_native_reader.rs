@@ -4464,11 +4464,13 @@ impl QueryCandidates {
     }
 
     /// Sorts spatial matches into the traversal order of the native index.
-    /// Each match is `(guid, in range, VisualState bit 0, index node)`. A
-    /// shape out of range or hidden from queries is skipped. Matches in
-    /// distinct nodes follow the depth-first order of the tree; matches that
-    /// share a node, or whose node is unknown, keep the original insertion
-    /// order, which is not modelled, and stay uncertain.
+    /// Each match is `(guid, in range, VisualState bit 0, index node)`, given
+    /// in the order the records entered the index. A shape out of range or
+    /// hidden from queries is skipped. Matches in distinct nodes follow the
+    /// depth-first order of the tree. A node lists its records from the most
+    /// recent insert or move, and saved records never move here (the reader
+    /// refuses to move a saved object), so a later record comes first.
+    /// Matches whose node is unknown leave the whole set uncertain.
     fn add_range_matches(
         &mut self,
         matches: impl IntoIterator<Item = (u64, Option<bool>, bool, Option<IndexNode>)>,
@@ -4481,15 +4483,17 @@ impl QueryCandidates {
                 None => self.uncertain.push(guid),
             }
         }
-        let mut ordered = inside
+        // Records come in index load order, and a node lists its most recently
+        // inserted record first, so a later record precedes an earlier one there.
+        let ordered = inside
             .iter()
-            .map(|(guid, node)| Some((node.clone()?, *guid)))
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
-        ordered.sort();
-        if ordered.len() == inside.len() && ordered.windows(2).all(|pair| pair[0].0 != pair[1].0) {
+            .enumerate()
+            .map(|(order, (guid, node))| Some((node.clone()?, std::cmp::Reverse(order), *guid)))
+            .collect::<Option<Vec<_>>>();
+        if let Some(mut ordered) = ordered {
+            ordered.sort();
             self.confirmed
-                .extend(ordered.into_iter().map(|(_, guid)| guid));
+                .extend(ordered.into_iter().map(|(_, _, guid)| guid));
         } else {
             self.uncertain
                 .extend(inside.into_iter().map(|(guid, _)| guid));
@@ -4837,6 +4841,16 @@ pub(crate) fn query_in_range(
                 let range = sight::unshaped_in_range(reader, guid, center, radius);
                 return (guid, range, query_visible, None);
             }
+            let outside_index = shaped.is_some_and(|(shape, pose)| {
+                let center = human_shape_center(pose.position, pose.up);
+                matches!(shape, SavedSpatialShape::Human)
+                    && center.into_iter().all(f32::is_finite)
+                    && index_node(center, HUMAN_BOUNDING_RADIUS).is_none()
+            });
+            if outside_index {
+                // The index never holds a shape outside its cube, so no query finds it.
+                return (guid, Some(false), query_visible, None);
+            }
             let range = shaped.and_then(|(shape, pose)| {
                 let capsule = human_in_range(pose.position, pose.up, center, radius);
                 match shape {
@@ -5081,13 +5095,15 @@ mod tests {
             ]),
             (vec![3, 2, 1], vec![])
         );
-        // A shared node keeps the unmodelled insertion order.
+        // A shared node lists the later record first.
         assert_eq!(
             sort(vec![
                 (1, Some(true), true, node(&[2])),
-                (2, Some(true), true, node(&[2]))
+                (2, Some(true), true, node(&[2])),
+                (3, Some(true), true, node(&[2, 0])),
+                (4, Some(true), true, node(&[2])),
             ]),
-            (vec![], vec![1, 2])
+            (vec![4, 2, 1, 3], vec![])
         );
         assert_eq!(
             sort(vec![
