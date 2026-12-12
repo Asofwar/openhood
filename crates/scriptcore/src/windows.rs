@@ -3608,7 +3608,7 @@ fn display_area((width, height): (i32, i32)) -> [f32; 4] {
 
 /// The width and height of the single `resolution = W H R` entry in the
 /// `[options]` section.
-fn display_size(profile: &str) -> Option<(i32, i32)> {
+pub(crate) fn display_size(profile: &str) -> Option<(i32, i32)> {
     let profile = profile.strip_prefix('\u{feff}').unwrap_or(profile);
     let mut in_options = false;
     let mut found = None;

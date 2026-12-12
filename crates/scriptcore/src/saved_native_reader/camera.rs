@@ -1,7 +1,12 @@
-use crate::saved_camera::SavedCameraView;
+use crate::saved_camera::{SavedCameraView, ScreenCameraPlanes};
 
 use super::{record_initialization_stub, record_unimplemented_in, Reader, READERS};
 use std::sync::OnceLock;
+
+pub(crate) mod map;
+pub(super) mod transition;
+mod visibility;
+pub(super) use visibility::Visibility;
 
 type FollowSink = extern "system" fn(u64, u32);
 static FOLLOW_EVENTS: OnceLock<FollowSink> = OnceLock::new();
@@ -163,7 +168,12 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
         let Some(reader) = readers.active.as_mut() else {
             return true;
         };
-        apply_pose(reader, eye, target)
+        if !apply_pose(reader, eye, target) {
+            return false;
+        }
+        // A restored or scripted pose replaces even an off-axis sky focus.
+        reader.camera_transition = transition::Transition::default();
+        true
     });
     if !accepted {
         record_initialization_stub("Camera_SetPositionAndTarget");
@@ -177,7 +187,7 @@ pub(crate) struct CameraTuning {
     pub(crate) flag: bool,
 }
 
-/// `Camera_LoadTuning` (`0x73D5B0` -> `0x96B580`) passes the script's values
+/// `Camera_LoadTuning` passes the script's values
 /// to the controller of camera mode `kind`: 0, 1 and 3 have one controller,
 /// 2 feeds two controllers the same values, and other kinds are ignored. A
 /// null array reaches the controller as zero values.
@@ -218,20 +228,76 @@ pub(super) fn tuning(kind: u32) -> Option<CameraTuning> {
         .cloned()
 }
 
-/// `World_IsObjectOnScreenImpl` (`0x78AAB0`) tests the object's bounding sphere
-/// against the active view frustum (`0x68D130`). Before
-/// `Camera.RestorePersistedState` places the camera, no view looks at the saved
-/// world, so the answer is false; afterwards the frustum is not modelled.
+/// Tests the unscaled bounding sphere against the active screen camera.
 pub(crate) fn object_on_screen(guid: u64) -> i8 {
-    let placed = READERS.lock().ok().and_then(|readers| {
-        let reader = readers.active.as_ref()?;
-        reader.world.handle_for_guid(guid)?;
-        Some(reader.applied_camera.is_some())
-    });
-    if placed == Some(true) {
-        super::record_unimplemented("World_IsObjectOnScreenImpl");
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    match visibility::on_screen(reader, guid) {
+        Ok(value) => i8::from(value),
+        Err(_) => {
+            record_unimplemented_in(reader, "World_IsObjectOnScreenImpl");
+            0
+        }
     }
-    0
+}
+
+/// Body selection uses a larger sphere and the simulation camera only.
+pub(super) fn steering_visible(
+    reader: &Reader,
+    guid: u64,
+) -> Result<bool, crate::route_plan::Unsupported> {
+    visibility::steering_visible(reader, guid)
+}
+
+/// # Safety
+///
+/// A non-null pointer must be readable for one `ScreenCameraPlanes` during
+/// this call. The active reader keeps a copy and never retains the pointer.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_set_manual_camera_v1(view: *const ScreenCameraPlanes) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let view = if view.is_null() {
+        None
+    } else {
+        Some(unsafe { view.read_unaligned() })
+    };
+    i32::from(reader.camera_visibility.set_manual(view))
+}
+
+fn with_view<T>(read: impl FnOnce(&Reader, SavedCameraView) -> T) -> Option<T> {
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    Some(read(reader, reader.applied_camera?))
+}
+
+/// Position of the active controller's eye in world space.
+pub(crate) fn position() -> [f32; 3] {
+    with_view(|_, view| view.eye).unwrap_or_default()
+}
+
+/// The main controller publishes its visual focus for scene detail selection.
+pub(crate) fn lod_interest_position() -> [f32; 3] {
+    with_view(|_, view| view.target).unwrap_or_default()
+}
+
+/// Distance to the camera's orbit centre, even when looking above the horizon.
+pub(crate) fn zoom() -> f32 {
+    with_view(|reader, view| reader.camera_transition.zoom(view)).unwrap_or_default()
+}
+
+/// Read one consistent pose before taking a dependent scene or UI lock.
+pub(crate) fn view() -> Option<SavedCameraView> {
+    with_view(|_, view| view)
 }
 
 /// # Safety
@@ -243,16 +309,88 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v1(out: *mut SavedCameraView)
     if out.is_null() {
         return 0;
     }
-    let Ok(readers) = READERS.lock() else {
-        return 0;
-    };
-    let Some(view) = readers
-        .active
-        .as_ref()
-        .and_then(|reader| reader.applied_camera)
-    else {
+    let Some(view) = view() else {
         return 0;
     };
     unsafe { out.write_unaligned(view) };
     1
+}
+
+#[cfg(test)]
+#[test]
+fn camera_getters_use_the_last_applied_view_of_the_mounted_world() {
+    use super::{SavedNativeReader, TEST_WORLD};
+    use oh_world::native_objects::NativeObjects;
+
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved([]).unwrap();
+    let mount =
+        SavedNativeReader::mount(world, [], vec![], 13, vec![], Default::default(), None).unwrap();
+    assert_eq!(position(), [0.; 3]);
+    assert_eq!(lod_interest_position(), [0.; 3]);
+    assert_eq!(zoom(), 0.);
+    let eye = [4., 7., 14.];
+    let target = [1., 3., 2.];
+    set_position_and_target(eye, target);
+    assert_eq!(position(), eye);
+    assert_eq!(lod_interest_position(), target);
+    assert_eq!(zoom(), 13.);
+    set_position_and_target([0., 1., 0.], [0., 1., 1.]);
+    assert_eq!(position(), [0., 1., 0.]);
+    assert_eq!(lod_interest_position(), [0., 1., 1.]);
+    assert_eq!(zoom(), 1.);
+    drop(mount);
+    assert_eq!(position(), [0.; 3]);
+    assert_eq!(lod_interest_position(), [0.; 3]);
+    assert_eq!(zoom(), 0.);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saved_native_reader::{SavedNativeReader, TEST_WORLD};
+    use oh_world::native_objects::{
+        NativeGroupFrame, NativeObjectState, NativeObjects, NativeTransform,
+    };
+
+    pub(super) fn object(guid: u64, position: Option<[f32; 3]>) -> NativeObjectState {
+        NativeObjectState {
+            guid,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: Some(NativeGroupFrame::default()),
+            spatial: Default::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: position.map(|position| NativeTransform {
+                position,
+                rotation: [0., 0., 0., 1.],
+                parent: None,
+            }),
+            location: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_view_object_or_transform_is_a_supported_negative() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+        let world = NativeObjects::from_saved([object(11, None), object(12, Some([0., 0., 4.]))])?;
+        let reader =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        assert_eq!(object_on_screen(12), 0);
+        set_position_and_target([0.; 3], [0., 0., 1.]);
+        assert_eq!(object_on_screen(13), 0);
+        assert_eq!(object_on_screen(11), 0);
+        assert!(super::super::can_post_load(reader.handle()));
+        Ok(())
+    }
 }

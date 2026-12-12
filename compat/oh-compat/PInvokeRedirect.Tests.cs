@@ -102,6 +102,18 @@ internal static class PInvokeRedirectTests
         deliver.Invoke(null, new object[] { owner, 0u });
         Require(Sims3.SimIFace.CameraController.LastOwner == owner
             && !Sims3.SimIFace.CameraController.Enabled, "camera drops its object");
+
+        MethodInfo map = bridge.GetMethod("DeliverMap", BindingFlags.Static | BindingFlags.NonPublic);
+        Require((int)map.Invoke(null, new object[] { 3u, 1u }) == 1
+            && Sims3.SimIFace.CameraController.MapEnabled
+            && !Sims3.SimIFace.CameraController.MaxZoom, "camera enters map mode");
+        Require((int)map.Invoke(null, new object[] { 4u, 1u }) == 1
+            && Sims3.SimIFace.CameraController.MaxZoom, "camera reaches normal zoom limit");
+        Require((int)map.Invoke(null, new object[] { 3u, 0u }) == 1
+            && !Sims3.SimIFace.CameraController.MapEnabled
+            && Sims3.SimIFace.CameraController.MaxZoom, "camera leaves map mode");
+        Require((int)map.Invoke(null, new object[] { 4u, 0u }) == 1
+            && !Sims3.SimIFace.CameraController.MaxZoom, "camera leaves normal zoom limit");
     }
 
     private static void CheckWindowStringResult()
@@ -333,6 +345,18 @@ namespace Sims3.SimIFace
     {
         internal static ulong LastOwner;
         internal static bool Enabled;
+        internal static bool MapEnabled;
+        internal static bool MaxZoom;
+
+        private static void OnCameraMapViewEnabled(bool enabled)
+        {
+            MapEnabled = enabled;
+        }
+
+        private static void OnCameraAtMaxZoom(bool enabled)
+        {
+            MaxZoom = enabled;
+        }
 
         private static void OnCameraFollowEnabled(ulong owner, bool enabled)
         {

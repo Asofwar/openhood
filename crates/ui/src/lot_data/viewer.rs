@@ -6,7 +6,10 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
-use oh_assets::AssetServer;
+use oh_assets::{
+    camera_profile::{InstalledCameraProfile, WORLD_FOV},
+    AssetServer,
+};
 use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
@@ -27,7 +30,6 @@ use oh_world::lot_detail::Status as LotDetailStatus;
 use super::{
     demo, installed,
     installed::{
-        camera_profile::InstalledCameraProfile,
         lot_context,
         terrain_lod::TerrainLod,
         world_ground::{CameraPaint, WorldGround},
@@ -303,7 +305,7 @@ impl LotCamera {
                     profile.map_or(preview_depths, |profile| {
                         profile.clipping_planes(focus_distance)
                     }),
-                    45_f32.to_radians(),
+                    WORLD_FOV,
                 )?;
                 if let Some(sky) = self.clear_noon_sky {
                     view = view.with_sky_gradient(sky);
@@ -2329,6 +2331,11 @@ impl OpenLot {
         self.start.view_at(eye, target, eye.distance(target), size)
     }
 
+    /// Converts the displayed lot camera's planes into the saved world's coordinates.
+    pub fn camera_world_planes(&self, camera: &CameraView) -> Option<[[f32; 4]; 6]> {
+        camera.world_planes(self.world_origin?, self.probe_yaw)
+    }
+
     /// Returns the eye and unit forward direction in the saved world's coordinates.
     pub fn camera_world_view(&self, camera: &CameraView) -> Option<([f32; 3], [f32; 3])> {
         let origin = Vec3::from_array(self.world_origin?);
@@ -3089,13 +3096,16 @@ mod camera_tests {
     #[test]
     fn installed_camera_uses_clip_planes_at_the_focus_distance() -> Result<()> {
         let mut camera = LotCamera::facing(Vec3::ZERO, Vec3::Z);
-        camera.projection = LotProjection::Installed(Some(InstalledCameraProfile {
-            distances: [0.25, 0.75, 200., 3_000.],
-            exponent: 2.0,
-            zoom_close: 100.,
-            zoom_distant: 200.,
-            fog: None,
-        }));
+        camera.projection = LotProjection::Installed(Some(InstalledCameraProfile::parse(
+            "option DrawDistance
+             setting $High
+             prop $ConfigGroup ClipPlaneDistances 0.25, 0.75, 200, 3000
+             prop $ConfigGroup ClipPlaneExponent 2
+             prop $ConfigGroup ClipPlaneZoomClose 100
+             prop $ConfigGroup ClipPlaneZoomDistant 200
+             end",
+            oh_assets::camera_profile::DrawDistance::High,
+        )?));
         camera.aim_at(Vec3::ZERO, Vec3::Z * 150.);
         let view = camera.view([120, 80])?;
         assert!(!view.sphere_visible([0., 0., 0.2], 0.));

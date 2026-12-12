@@ -6,6 +6,9 @@ use anyhow::{ensure, Context, Result};
 use eframe::{egui, egui_wgpu};
 use glam::Vec3;
 use oh_render::preview::{CameraView, RenderTarget};
+use oh_scriptcore::saved_camera::{
+    ScreenCameraPlanes, SetManualCameraV1, SET_MANUAL_CAMERA_SYMBOL_V1,
+};
 use oh_ui::{
     lot_data::{
         structures::BuildingView,
@@ -48,12 +51,54 @@ struct Follow {
     active: Option<(u64, u32)>,
 }
 
+/// Only the interactive window may replace the camera used for screen queries.
+pub(super) struct ManualCamera {
+    setter: SetManualCameraV1,
+    last: Option<ScreenCameraPlanes>,
+    // Keep the setter mapped until the window has released its last view.
+    _library: Option<Arc<libloading::Library>>,
+}
+
+impl ManualCamera {
+    pub(super) fn load(library: Arc<libloading::Library>) -> Result<Self> {
+        // SAFETY: the versioned setter's ABI is shared with ScriptCore.
+        let setter = *unsafe { library.get::<SetManualCameraV1>(SET_MANUAL_CAMERA_SYMBOL_V1) }
+            .context("find the live screen camera setter")?;
+        Ok(Self {
+            setter,
+            last: None,
+            _library: Some(library),
+        })
+    }
+
+    fn publish(&mut self, view: Option<ScreenCameraPlanes>) -> Result<()> {
+        if self.last == view {
+            return Ok(());
+        }
+        let ptr = view.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: ScriptCore copies the planes synchronously. Null releases the view.
+        ensure!(
+            unsafe { (self.setter)(ptr) } == 1,
+            "live screen camera was rejected"
+        );
+        self.last = view;
+        Ok(())
+    }
+}
+
+impl Drop for ManualCamera {
+    fn drop(&mut self) {
+        let _ = self.publish(None);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Viewport {
     image: Option<(RenderTarget, egui::TextureId)>,
     camera: Option<LotCamera>,
     pose: Option<SavedCameraView>,
     free_camera: bool,
+    manual: Option<ManualCamera>,
     follow: Option<Follow>,
     floors_below_roof: usize,
     levels: usize,
@@ -62,6 +107,10 @@ pub(super) struct Viewport {
 }
 
 impl Viewport {
+    fn attach_camera(&mut self, camera: Option<ManualCamera>, profile_target: Option<i64>) {
+        self.manual = camera.filter(|_| profile_target.is_none());
+    }
+
     pub(super) fn selected_actor(&self) -> Option<u64> {
         self.follow.as_ref()?.selected
     }
@@ -142,6 +191,18 @@ impl Viewport {
                 .context("active lot has no camera")?
                 .view(target.size)?,
         };
+        if let Some(manual) = &mut self.manual {
+            let planes = if self.free_camera {
+                Some(ScreenCameraPlanes {
+                    planes: lot
+                        .camera_world_planes(&camera)
+                        .context("cannot place the manual camera in the saved world")?,
+                })
+            } else {
+                None
+            };
+            manual.publish(planes)?;
+        }
         Ok((target, camera, view))
     }
 
@@ -204,7 +265,7 @@ impl Viewport {
 
 fn focus_camera(camera: &mut LotCamera, center: Vec3) -> Result<()> {
     ensure!(center.is_finite(), "invalid selected Sim model center");
-    // Keep the user's heading. This view belongs solely to the live window.
+    // Keep the user's heading without changing the simulation camera.
     let back = camera.right().cross(Vec3::Y);
     camera.aim_at(center + back * 4.5 + Vec3::Y * 2.75, center);
     Ok(())
@@ -219,6 +280,7 @@ pub(crate) struct LiveWindow {
     setup: WgpuSetupExisting,
     surface: Surface,
     source: hud::Source,
+    manual: Option<ManualCamera>,
 }
 
 impl LiveWindow {
@@ -226,6 +288,7 @@ impl LiveWindow {
         renderer: &SavedSceneRenderer,
         surface: &Surface,
         source: hud::Source,
+        manual: Option<ManualCamera>,
     ) -> Self {
         Self {
             setup: WgpuSetupExisting {
@@ -236,6 +299,7 @@ impl LiveWindow {
             },
             surface: surface.clone(),
             source,
+            manual,
         }
     }
 
@@ -250,7 +314,9 @@ impl LiveWindow {
             ..Default::default()
         };
         let mut result = Ok(0);
-        eframe::run_native(
+        let surface = self.surface.clone();
+        surface.lock()?.attach_camera(self.manual, target);
+        let run = eframe::run_native(
             "OpenHood · Live",
             options,
             Box::new(|cc| {
@@ -269,7 +335,9 @@ impl LiveWindow {
                 }))
             }),
         )
-        .map_err(|error| anyhow::anyhow!("open the live window: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("open the live window: {error}"));
+        surface.lock()?.manual.take();
+        run?;
         result
     }
 }
@@ -369,6 +437,47 @@ mod tests {
         structures::RoofVisibility,
         viewer::{open_courtyard, LotFrameOptions},
     };
+
+    #[test]
+    fn manual_screen_is_interactive_only_and_cleared_on_release() -> Result<()> {
+        static PUBLISHED: Mutex<Vec<Option<ScreenCameraPlanes>>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn record(view: *const ScreenCameraPlanes) -> i32 {
+            let Ok(mut calls) = PUBLISHED.lock() else {
+                return 0;
+            };
+            // SAFETY: the caller supplies a borrowed view or a null reset.
+            calls.push(unsafe { view.as_ref() }.copied());
+            1
+        }
+        let camera = || {
+            Some(ManualCamera {
+                setter: record,
+                last: None,
+                _library: None,
+            })
+        };
+        let mut viewport = Viewport::default();
+        viewport.attach_camera(camera(), Some(2400));
+        assert!(viewport.manual.is_none());
+        assert!(PUBLISHED.lock().unwrap().is_empty());
+        viewport.attach_camera(camera(), None);
+        let manual = viewport.manual.as_mut().unwrap();
+        let view = CameraView::look_at([0., 2., 8.], [0., 2., 0.], 1., [0.25, 40.])?;
+        let planes = ScreenCameraPlanes {
+            planes: view.world_planes([0.; 3], 0.).unwrap(),
+        };
+        manual.publish(None)?;
+        manual.publish(Some(planes))?;
+        manual.publish(Some(planes))?;
+        manual.publish(None)?;
+        manual.publish(Some(planes))?;
+        viewport.manual.take();
+        assert_eq!(
+            *PUBLISHED.lock().unwrap(),
+            [Some(planes), None, Some(planes), None]
+        );
+        Ok(())
+    }
 
     struct ProfileDriver<F>(F);
 
@@ -505,7 +614,7 @@ mod tests {
             &renderer.preview,
         )?;
         let surface = Surface::new(7);
-        let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture());
+        let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture(), None);
         let gpu = pollster::block_on(egui_wgpu::RenderState::create(
             &egui_wgpu::WgpuConfiguration {
                 wgpu_setup: window.setup.into(),

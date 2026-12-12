@@ -17,7 +17,6 @@ use oh_world::lot_detail::Status;
 use super::structures::WallHeights;
 
 mod attachments;
-pub(super) mod camera_profile;
 pub(super) mod daylight;
 pub(super) mod finishes;
 pub(super) mod lot_context;

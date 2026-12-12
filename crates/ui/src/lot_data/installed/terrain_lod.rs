@@ -1,19 +1,13 @@
 use std::{env, fs, path::PathBuf};
 
+use oh_assets::camera_profile::{graphics_options, DrawDistance};
+
 const CHUNK_METRES: f32 = 256.0;
 const NEAR_RADIUS_METRES: f32 = 181.119_34;
 const MAX_NEAR_EYE_HEIGHT: f32 = 600.0;
 const MAX_CHUNKS: usize = 4;
 /// The low-detail mode bakes each 256 m chunk into a 512 texel color texture.
 const BAKED_TEXEL_METRES: f32 = CHUNK_METRES / 512.0;
-
-/// The three Draw Distance settings stored in an installed game profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::lot_data) enum DrawDistance {
-    Low,
-    Medium,
-    High,
-}
 
 /// Installed rendering options used by the lot viewer.
 #[derive(Clone, Copy, Default)]
@@ -40,41 +34,13 @@ impl TerrainLod {
 
     fn from_settings(options: &str, device_config: &str) -> Self {
         let mut settings = Self::default();
-        let defaults = device_config
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .map(str::trim)
-            .skip_while(|line| !line.eq_ignore_ascii_case("=== Default Options ==="))
-            .skip(1)
-            .take_while(|line| !line.starts_with("==="));
-        for line in defaults {
-            if let Some((key, value)) = line.split_once(char::is_whitespace) {
-                settings.set_option(key, value);
-            }
-        }
-
-        let mut in_options = true;
-        for line in options
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .map(str::trim)
-        {
-            if let Some(section) = line
-                .strip_prefix('[')
-                .and_then(|line| line.strip_suffix(']'))
-            {
-                in_options = section.trim().eq_ignore_ascii_case("options");
-            } else if in_options {
-                if let Some((key, value)) = line.split_once('=') {
-                    settings.set_option(key.trim(), value);
-                }
-            }
+        for (key, value) in graphics_options(options, device_config) {
+            settings.set_option(key, value);
         }
         settings
     }
 
     fn set_option(&mut self, key: &str, value: &str) {
-        let value = value.split([';', '#']).next().unwrap_or_default().trim();
         if key.eq_ignore_ascii_case("AdvancedRendering") {
             match value {
                 "0" => self.advanced_rendering_off = true,
@@ -99,13 +65,8 @@ impl TerrainLod {
                 "2" | "3" => self.bloom_enabled = true,
                 _ => {}
             }
-        } else if key.eq_ignore_ascii_case("DrawDistance") {
-            self.draw_distance = Some(match value {
-                "1" => DrawDistance::Low,
-                "2" => DrawDistance::Medium,
-                "3" => DrawDistance::High,
-                _ => return,
-            });
+        } else if let Some(quality) = DrawDistance::from_option(key, value) {
+            self.draw_distance = Some(quality);
         }
     }
 

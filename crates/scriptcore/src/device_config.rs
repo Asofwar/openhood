@@ -100,7 +100,7 @@ pub(crate) fn option_value(rules: &str, profile: Option<&str>, name: &str) -> Op
 
 /// `Game/Bin/GraphicsRules.sgr` of `OPENHOOD_GAME_DIR`, read once.
 #[cfg(native_stubs)]
-fn rules() -> Option<&'static str> {
+pub(crate) fn rules() -> Option<&'static str> {
     use std::sync::OnceLock;
 
     static RULES: OnceLock<Option<String>> = OnceLock::new();

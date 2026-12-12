@@ -171,13 +171,8 @@ fn start(
         return Ok(false);
     }
     let kind = object.spatial.steering_kind;
-    // A placed camera requires a visibility query only for a Sim. Vehicle
-    // bodies are selected solely by the kind stored on Steering.
-    let animated = if kind == 1 && reader.applied_camera.is_some() {
-        return Err(Unsupported);
-    } else {
-        false
-    };
+    // Only Sim bodies switch with visibility. Vehicles do not depend on the camera.
+    let animated = kind == 1 && super::super::camera::steering_visible(reader, guid)?;
     let body = Body::select(kind, animated);
     let previous = reader.routes.followers.get(&guid);
     let mut animation = previous.map(|f| f.animation.clone()).unwrap_or_default();

@@ -1039,6 +1039,14 @@ fn native_forwarder(
             &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
             "crate::saved_native_reader::camera::set_position_and_target(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0));",
         ),
+        ("ScriptCore.CameraController", "Camera_EnableMapViewMode") => (
+            Void, &[Scalar("f32")],
+            "crate::saved_native_reader::camera::map::enable(_arg0);",
+        ),
+        ("ScriptCore.CameraController", "Camera_DisableMapViewMode") => (
+            Void, &[Scalar("f32"), Scalar("f32"), Scalar("f32")],
+            "crate::saved_native_reader::camera::map::disable(_arg0, _arg1, _arg2);",
+        ),
         ("ScriptCore.CameraController", "Camera_IsMapViewModeEnabled") => (
             Scalar("i8"), &[],
             "crate::saved_native_reader::camera::is_map_view_mode_enabled()",
@@ -1054,6 +1062,18 @@ fn native_forwarder(
         ("ScriptCore.CameraController", "Camera_DisableObjectFollow") => (
             Void, &[],
             "crate::saved_native_reader::camera::disable_object_follow();",
+        ),
+        ("ScriptCore.CameraController", "Camera_GetPosition") => (
+            AbiKind::Aggregate(12), &[],
+            "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::camera::position()))",
+        ),
+        ("ScriptCore.CameraController", "Camera_GetLODInterestPosition") => (
+            AbiKind::Aggregate(12), &[],
+            "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::camera::lod_interest_position()))",
+        ),
+        ("ScriptCore.CameraController", "Camera_GetZoom") => (
+            Scalar("f32"), &[],
+            "crate::saved_native_reader::camera::zoom()",
         ),
             ("ScriptCore.World", "World_ChangeStairStateImpl") => (
                 Void, &[Scalar("u64"), Scalar("u64"), Scalar("i8")],
@@ -2759,6 +2779,20 @@ mod tests {
             ),
             (
                 "ScriptCore.CameraController",
+                "Camera_EnableMapViewMode",
+                "void",
+                json!([{"name":"seconds", "kind":"f32"}]),
+                "camera::map::enable(_arg0)",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_DisableMapViewMode",
+                "void",
+                json!([{"name":"distance", "kind":"f32"}, {"name":"pitch", "kind":"f32"}, {"name":"seconds", "kind":"f32"}]),
+                "camera::map::disable(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "ScriptCore.CameraController",
                 "Camera_IsMapViewModeEnabled",
                 "i8",
                 json!([]),
@@ -2784,6 +2818,27 @@ mod tests {
                 "void",
                 json!([]),
                 "camera::disable_object_follow()",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_GetPosition",
+                "aggregate:12",
+                json!([]),
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::camera::position()))",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_GetLODInterestPosition",
+                "aggregate:12",
+                json!([]),
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::camera::lod_interest_position()))",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_GetZoom",
+                "f32",
+                json!([]),
+                "crate::saved_native_reader::camera::zoom()",
             ),
             (
                 "ScriptCore.UIManager",

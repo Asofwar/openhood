@@ -2,26 +2,99 @@ use std::{fs, path::Path};
 
 use anyhow::{ensure, Context, Result};
 
-use super::terrain_lod::DrawDistance;
+/// The horizontal field of view of the installed world camera, in radians.
+pub const WORLD_FOV: f32 = std::f32::consts::FRAC_PI_4;
 
-/// The ordinary camera's clip-plane and optional fog settings from the installation.
+/// The three Draw Distance settings stored in an installed game profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawDistance {
+    Low,
+    Medium,
+    High,
+}
+
+impl DrawDistance {
+    /// A valid user selection overrides the device's default.
+    pub fn from_settings(options: &str, device_config: &str) -> Option<Self> {
+        graphics_options(options, device_config)
+            .filter_map(|(key, value)| Self::from_option(key, value))
+            .last()
+    }
+
+    /// Reads a single entry from the installed graphics options.
+    pub fn from_option(key: &str, value: &str) -> Option<Self> {
+        if !key.eq_ignore_ascii_case("DrawDistance") {
+            return None;
+        }
+        match value {
+            "1" => Some(Self::Low),
+            "2" => Some(Self::Medium),
+            "3" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+/// Device defaults followed by the user's overrides, with comments removed.
+pub fn graphics_options<'a>(
+    options: &'a str,
+    device_config: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let defaults = device_config
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !line.eq_ignore_ascii_case("=== Default Options ==="))
+        .skip(1)
+        .take_while(|line| !line.starts_with("==="))
+        .filter_map(|line| line.split_once(char::is_whitespace));
+    let mut in_options = true;
+    let overrides = options
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter_map(move |line| {
+            if let Some(section) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                in_options = section.trim().eq_ignore_ascii_case("options");
+                return None;
+            }
+            if in_options {
+                line.split_once('=')
+            } else {
+                None
+            }
+        });
+    defaults.chain(overrides).map(|(key, value)| {
+        (
+            key.trim(),
+            value.split([';', '#']).next().unwrap_or_default().trim(),
+        )
+    })
+}
+
+/// Clip planes and optional fog settings from the selected graphics rule.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::lot_data) struct InstalledCameraProfile {
-    pub(in crate::lot_data) distances: [f32; 4],
-    pub(in crate::lot_data) exponent: f32,
-    pub(in crate::lot_data) zoom_close: f32,
-    pub(in crate::lot_data) zoom_distant: f32,
-    pub(in crate::lot_data) fog: Option<CameraFogProfile>,
+pub struct InstalledCameraProfile {
+    distances: [f32; 4],
+    exponent: f32,
+    zoom_close: f32,
+    zoom_distant: f32,
+    map: Option<[f32; 2]>,
+    fog: Option<CameraFogProfile>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(in crate::lot_data) struct CameraFogProfile {
+struct CameraFogProfile {
     distances: [f32; 4],
     curves: [f32; 2],
 }
 
 impl InstalledCameraProfile {
-    pub(in crate::lot_data) fn load(root: &Path, quality: DrawDistance) -> Result<Self> {
+    /// Reads the selected Draw Distance rule from the game installation.
+    pub fn load(root: &Path, quality: DrawDistance) -> Result<Self> {
         let path = root.join("Game/Bin/GraphicsRules.sgr");
         let rules =
             fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
@@ -30,7 +103,7 @@ impl InstalledCameraProfile {
     }
 
     /// Returns the ordinary view's near and far planes for a camera-to-focus distance.
-    pub(in crate::lot_data) fn clipping_planes(self, focus_distance: f32) -> [f32; 2] {
+    pub fn clipping_planes(self, focus_distance: f32) -> [f32; 2] {
         let weight = self.zoom_weight(focus_distance);
         let [near_close, near_distant, far_close, far_distant] = self.distances;
         [
@@ -39,12 +112,13 @@ impl InstalledCameraProfile {
         ]
     }
 
+    /// Returns the fixed near and far distances authored for map mode.
+    pub fn map_clipping_planes(self) -> Option<[f32; 2]> {
+        self.map
+    }
+
     /// Returns the start, end and curve of the authored fog at this camera zoom.
-    pub(in crate::lot_data) fn fog_parameters(
-        self,
-        authored: [f32; 3],
-        focus_distance: f32,
-    ) -> Option<[f32; 3]> {
+    pub fn fog_parameters(self, authored: [f32; 3], focus_distance: f32) -> Option<[f32; 3]> {
         let fog = self.fog?;
         if !authored.into_iter().all(f32::is_finite) {
             return None;
@@ -68,7 +142,8 @@ impl InstalledCameraProfile {
             .powf(self.exponent)
     }
 
-    fn parse(rules: &str, quality: DrawDistance) -> Result<Self> {
+    /// Selects the clip and fog properties for one Draw Distance setting.
+    pub fn parse(rules: &str, quality: DrawDistance) -> Result<Self> {
         let quality = match quality {
             DrawDistance::Low => "$Low",
             DrawDistance::Medium => "$Medium",
@@ -84,8 +159,9 @@ impl InstalledCameraProfile {
         let mut in_setting = false;
         let mut found_setting = false;
         let mut ended = false;
-        let mut properties = [None; 6];
+        let mut properties = [None; 7];
         let mut duplicate_fog_property = false;
+        let mut duplicate_map_property = false;
         for line in option {
             if line == "end" {
                 ended = true;
@@ -115,11 +191,16 @@ impl InstalledCameraProfile {
                     "ClipPlaneZoomDistant" => 3,
                     "FogDistances" => 4,
                     "FogCurveModifier" => 5,
+                    "ClipPlaneMapViewDistances" => 6,
                     _ => continue,
                 };
                 if properties[index].replace(value.trim()).is_some() {
                     ensure!(index >= 4, "duplicate {name} in {quality}");
-                    duplicate_fog_property = true;
+                    if index == 6 {
+                        duplicate_map_property = true;
+                    } else {
+                        duplicate_fog_property = true;
+                    }
                 }
             }
         }
@@ -127,7 +208,7 @@ impl InstalledCameraProfile {
             ended && found_setting,
             "missing complete DrawDistance setting {quality}"
         );
-        let [Some(distances), Some(exponent), Some(zoom_close), Some(zoom_distant), fog_distances, fog_curves] =
+        let [Some(distances), Some(exponent), Some(zoom_close), Some(zoom_distant), fog_distances, fog_curves, map_distances] =
             properties
         else {
             anyhow::bail!("missing clip-plane properties in DrawDistance setting {quality}");
@@ -151,11 +232,16 @@ impl InstalledCameraProfile {
         let fog = (!duplicate_fog_property)
             .then(|| CameraFogProfile::parse(fog_distances?, fog_curves?).ok())
             .flatten();
+        let map = map_distances
+            .filter(|_| !duplicate_map_property)
+            .and_then(|values| numbers::<2>(values).ok())
+            .filter(|&[near, far]| near > 0. && near < far);
         Ok(Self {
             distances,
             exponent,
             zoom_close,
             zoom_distant,
+            map,
             fog,
         })
     }
@@ -242,6 +328,39 @@ option   DrawDistance # ordinary clip planes
         prop $ConfigGroup FogCurveModifier "1, 3"
 end
 "#;
+
+    #[test]
+    fn map_planes_are_independent_of_ordinary_zoom_and_fog() -> Result<()> {
+        for (input, expected) in [
+            ("4, 750", Some([4., 750.])),
+            ("NaN", None),
+            ("0, 750", None),
+            ("40, 4", None),
+            ("4, 750, 900", None),
+        ] {
+            let rules = RULES.replace("NaN", input);
+            let profile = InstalledCameraProfile::parse(&rules, DrawDistance::Low)?;
+            assert_eq!(profile.map_clipping_planes(), expected);
+            assert_eq!(profile.clipping_planes(12.0), [0.25, 150.0]);
+            assert!(profile.fog.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn user_draw_distance_overrides_the_default_only_for_valid_values() {
+        let device = "=== Default Options ===\nDrawDistance 2\n=== Other ===\nDrawDistance 1";
+        assert_eq!(
+            DrawDistance::from_settings("drawdistance=0", device),
+            Some(DrawDistance::Medium)
+        );
+        let options = "[Options]\n DrawDistance = 3 ; high\n[Other]\nDrawDistance = 1";
+        assert_eq!(
+            DrawDistance::from_settings(options, device),
+            Some(DrawDistance::High)
+        );
+        assert_eq!(DrawDistance::from_settings("", ""), None);
+    }
 
     #[test]
     fn reads_only_the_selected_draw_distance_setting() -> Result<()> {
