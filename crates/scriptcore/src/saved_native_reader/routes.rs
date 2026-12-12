@@ -438,7 +438,7 @@ pub(super) fn summarize(reader: &Reader) {
 }
 
 #[cfg(test)]
-mod direct_test;
+pub(super) mod direct_test;
 
 #[cfg(test)]
 pub(super) mod tests {

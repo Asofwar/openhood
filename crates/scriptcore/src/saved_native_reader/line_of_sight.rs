@@ -2,6 +2,8 @@
 //! the core of the line-of-sight test `World_CanSeeObjectImpl`.
 #![cfg_attr(not(test), allow(dead_code))]
 
+mod overlap;
+
 use super::shape_rays;
 
 /// Local shape of an index record and its ray cast (slot 4 of the vtable).

@@ -186,7 +186,10 @@ fn to_object(
 }
 
 impl Reader {
-    fn shape_for_ray(&self, guid: u64) -> Result<Option<IndexItem>, Unsupported> {
+    pub(in crate::saved_native_reader) fn shape_for_ray(
+        &self,
+        guid: u64,
+    ) -> Result<Option<IndexItem>, Unsupported> {
         let Some(object) = self
             .world
             .handle_for_guid(guid)

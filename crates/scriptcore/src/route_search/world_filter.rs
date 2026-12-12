@@ -21,6 +21,46 @@ fn routing_mask([primary, secondary]: [u64; 2]) -> u32 {
     }
 }
 
+impl SavedSearchWorld<'_> {
+    /// Street placement checks its origin without a route filter. A route
+    /// search supplies the request, including its routing mask and ignores.
+    pub(crate) fn routable_origin(
+        &self,
+        [x, y, z]: [f32; 3],
+        request: Option<&SearchRequest<'_>>,
+    ) -> Result<bool, Unsupported> {
+        self.trace_stage("filter.start_lot");
+        if let Some(lot) = self.lot_containing(x, z)? {
+            self.trace_stage("filter.start_level");
+            let level = lot.point_level([x, y, z])?;
+            let start = RoutePoint::at([x, y, z], level);
+            let cache = request.map(request_cache).unwrap_or_default();
+            self.trace_stage("filter.start_footprints");
+            if !self
+                .lot_footprints_at(lot.id, &start, 0.01, true, &cache)?
+                .is_empty()
+            {
+                self.trace_stage("filter.goals");
+                return Ok(false);
+            }
+            if level != 0 {
+                self.trace_stage("filter.goals");
+                return Ok(true);
+            }
+        }
+        self.trace_stage("filter.start_map");
+        let pass = self.world_point_routable(
+            routing_mask(request.map_or([0; 2], |request| request.options)),
+            x,
+            z,
+            std::f32::consts::FRAC_1_SQRT_2,
+            y,
+        )?;
+        self.trace_stage("filter.goals");
+        Ok(pass)
+    }
+}
+
 impl FilterWorld for SavedSearchWorld<'_> {
     fn people_near(
         &self,
@@ -39,36 +79,7 @@ impl FilterWorld for SavedSearchWorld<'_> {
         request: &SearchRequest<'_>,
         start: &RoutePoint,
     ) -> Result<bool, Unsupported> {
-        self.trace_stage("filter.start_lot");
-        let [x, y, z] = start.xyz();
-        if let Some(lot) = self.lot_containing(x, z)? {
-            self.trace_stage("filter.start_level");
-            let level = lot.point_level([x, y, z])?;
-            let start = RoutePoint::at([x, y, z], level);
-            let cache = request_cache(request);
-            self.trace_stage("filter.start_footprints");
-            if !self
-                .lot_footprints_at(lot.id, &start, 0.01, true, &cache)?
-                .is_empty()
-            {
-                self.trace_stage("filter.goals");
-                return Ok(false);
-            }
-            if level != 0 {
-                self.trace_stage("filter.goals");
-                return Ok(true);
-            }
-        }
-        self.trace_stage("filter.start_map");
-        let pass = self.world_point_routable(
-            routing_mask(request.options),
-            x,
-            z,
-            std::f32::consts::FRAC_1_SQRT_2,
-            y,
-        )?;
-        self.trace_stage("filter.goals");
-        Ok(pass)
+        self.routable_origin(start.xyz(), Some(request))
     }
 
     fn land_code(&self, x: f32, z: f32) -> Result<u8, Unsupported> {

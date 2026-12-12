@@ -24,14 +24,21 @@ pub(crate) struct SavedFootprint {
 /// `AREA_ENABLED` set.
 pub(crate) const AREA_ROUTING: u32 = 0x2;
 
+/// Placement properties of a single object-local outline.
+#[derive(Clone, Debug, PartialEq)]
+struct AreaShape {
+    points: Vec<[f32; 2]>,
+    level: i8,
+    surface_attributes: u32,
+}
+
 /// Area names, authored flags, current flags and object-local outlines of one list.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct AreaList {
     names: Vec<u32>,
     authored: Vec<u32>,
     states: Vec<u32>,
-    points: Vec<Vec<[f32; 2]>>,
-    levels: Vec<i8>,
+    shapes: Vec<AreaShape>,
 }
 
 /// Both lists of a footprint component after its resources were read.
@@ -71,8 +78,14 @@ impl FootprintState {
                 names: areas.iter().map(|area| area.name).collect(),
                 authored: areas.iter().map(|area| area.flags).collect(),
                 states: states.clone(),
-                points: areas.iter().map(|area| area.points.clone()).collect(),
-                levels: areas.iter().map(|area| area.level_offset).collect(),
+                shapes: areas
+                    .iter()
+                    .map(|area| AreaShape {
+                        points: area.points.clone(),
+                        level: area.level_offset,
+                        surface_attributes: area.surface_attributes,
+                    })
+                    .collect(),
             };
             *kept = states;
         }
@@ -184,11 +197,29 @@ impl FootprintState {
         let list = &self.lists[0];
         let states = if saved { &self.saved[0] } else { &list.states };
         const ROUTING: u32 = AREA_ROUTING | AREA_ENABLED;
-        list.points
+        list.shapes
             .iter()
             .zip(states)
             .filter(|(_, &state)| state & ROUTING == ROUTING)
-            .map(|(points, _)| points.as_slice())
+            .map(|(shape, _)| shape.points.as_slice())
+    }
+
+    /// Slope exemptions apply only when at least one active placement
+    /// area exists and every such area has the requested surface flag.
+    pub(crate) fn all_placement_surfaces(&self, mask: u32) -> bool {
+        const ACTIVE_PLACEMENT: u32 = AREA_ENABLED | 1;
+        let mut any = false;
+        for list in &self.lists {
+            for (&flags, shape) in list.states.iter().zip(&list.shapes) {
+                if flags & ACTIVE_PLACEMENT == ACTIVE_PLACEMENT {
+                    if shape.surface_attributes & mask == 0 {
+                        return false;
+                    }
+                    any = true;
+                }
+            }
+        }
+        any
     }
 
     /// Both lists are queried with all required bits in their current flags.
@@ -199,13 +230,14 @@ impl FootprintState {
         mask: u32,
     ) -> impl Iterator<Item = &[[f32; 2]]> {
         self.lists.iter().flat_map(move |list| {
-            list.points
+            list.shapes
                 .iter()
                 .zip(&list.states)
-                .zip(&list.levels)
-                .filter_map(move |((points, &flags), &level)| {
-                    (!points.is_empty() && level_delta == i32::from(level) && flags & mask == mask)
-                        .then_some(points.as_slice())
+                .filter_map(move |(shape, &flags)| {
+                    (!shape.points.is_empty()
+                        && level_delta == i32::from(shape.level)
+                        && flags & mask == mask)
+                        .then_some(shape.points.as_slice())
                 })
         })
     }
@@ -300,6 +332,22 @@ mod tests {
             resources: [None; 2],
             states: [primary, secondary],
         }
+    }
+
+    #[test]
+    fn placement_surface_checks_require_a_nonempty_set_of_current_areas() {
+        let mut raised = area(1, 5);
+        raised.surface_attributes = 0x24;
+        let body = resource(vec![raised, area(2, 2)], vec![]);
+        let slots = resource(vec![], vec![area(3, 5)]);
+        let mut state =
+            FootprintState::new(saved(vec![5, 6], vec![5]), [Some(&body), Some(&slots)]).unwrap();
+        assert!(!state.all_placement_surfaces(4));
+        state.enable(3, false);
+        assert!(state.all_placement_surfaces(4));
+        assert!(!state.all_placement_surfaces(8));
+        state.enable(1, false);
+        assert!(!state.all_placement_surfaces(4));
     }
 
     #[test]

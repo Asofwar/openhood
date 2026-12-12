@@ -1,0 +1,191 @@
+//! Placement checks shared by visible and hidden road candidates.
+
+use super::super::line_of_sight::IndexItem;
+use super::{slope, RoadPlace, Unsupported};
+
+pub(super) struct Actor {
+    bounds: Option<slope::Bounds>,
+    limit: Option<f32>,
+    location: bool,
+    #[cfg(native_stubs)]
+    pub(super) radius: f32,
+    moving: Vec<Result<IndexItem, Unsupported>>,
+}
+
+/// The steering list only contributes active followers. The request has
+/// no ignore list and the subject never obstructs its own placement.
+fn others(
+    subject: u64,
+    active: impl IntoIterator<Item = u64>,
+    mut lookup: impl FnMut(u64) -> Result<Option<IndexItem>, Unsupported>,
+) -> Vec<Result<IndexItem, Unsupported>> {
+    active
+        .into_iter()
+        .filter(|&owner| owner != subject)
+        .filter_map(|owner| lookup(owner).transpose())
+        .collect()
+}
+
+impl Actor {
+    #[cfg(native_stubs)]
+    pub(super) fn read(
+        reader: &super::super::Reader,
+        world: &crate::route_search::world::SavedSearchWorld<'_>,
+        object: u64,
+    ) -> Result<Option<Self>, Unsupported> {
+        use super::super::{manager_of_object, sight};
+        if object == 0 {
+            return Ok(None);
+        }
+        let Some(subject) = reader
+            .world
+            .handle_for_guid(object)
+            .and_then(|h| reader.world.get(h))
+        else {
+            return Ok(None);
+        };
+        let bounds = if subject.spatial.model {
+            Some(
+                match reader.world.model_bounds_source(object).or(subject.visual) {
+                    Some(key) => sight::bridge::model_bounds(key).ok_or(Unsupported)?,
+                    None => sight::INITIAL_MODEL_BOUNDS,
+                },
+            )
+        } else {
+            None
+        };
+        // A component receives its spatial body on insertion into a group.
+        let body = |owner| {
+            if manager_of_object(reader, owner) == Some(0) {
+                return Ok(None);
+            }
+            reader.shape_for_ray(owner)
+        };
+        let radius = body(object)?.map_or(1., |item| item.bound_squared.sqrt());
+        Ok(Some(Self {
+            bounds,
+            limit: slope::limit(reader, world, subject)?,
+            location: subject.location.is_some(),
+            radius,
+            moving: others(object, reader.routes.followers.keys().copied(), body),
+        }))
+    }
+
+    pub(super) fn allowed(
+        &self,
+        place: RoadPlace,
+        on_lot: impl FnOnce() -> bool,
+        ground: impl FnMut([f32; 2]) -> Result<f32, Unsupported>,
+    ) -> Result<bool, Unsupported> {
+        if self.location && on_lot() {
+            // A Location inside a lot uses the build/buy placement solver.
+            return Err(Unsupported);
+        }
+        if let Some(limit) = self.limit {
+            if !slope::flat(place.position, place.rotation, self.bounds, limit, ground)? {
+                return Ok(false);
+            }
+        }
+
+        let mut center = place.position;
+        let mut half = [1.; 3];
+        if let Some([low, high]) = self.bounds {
+            half = std::array::from_fn(|i| (high[i] - low[i]) * 0.5);
+            center[1] += half[1];
+        }
+        let mut result = Ok(true);
+        for other in &self.moving {
+            match other {
+                Ok(body) if body.overlaps_box(half, center, place.rotation) => return Ok(false),
+                Ok(_) => {}
+                Err(Unsupported) => result = Err(Unsupported),
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saved_native_reader::line_of_sight::Shape;
+
+    const PLACE: RoadPlace = RoadPlace {
+        position: [5., 2., 3.],
+        rotation: [0., 0., 0., 1.],
+    };
+
+    fn body(center: [f32; 3]) -> IndexItem {
+        IndexItem {
+            shape: Shape::Box { half: [0.5; 3] },
+            center,
+            rotation: PLACE.rotation,
+            bound_squared: 0.75,
+            flags: 0,
+            groups: vec![],
+        }
+    }
+
+    fn subject() -> Actor {
+        Actor {
+            bounds: Some([[-3., -2., -1.], [1., 2., 1.]]),
+            limit: None,
+            location: false,
+            #[cfg(native_stubs)]
+            radius: 1.,
+            moving: Vec::new(),
+        }
+    }
+
+    fn free(actor: &Actor, place: RoadPlace) -> Result<bool, Unsupported> {
+        actor.allowed(place, || false, |_| Ok(2.))
+    }
+
+    #[test]
+    fn ignore_the_subject_and_followers_without_a_body() {
+        let mut actor = subject();
+        actor.moving = others(3, [3, 4, 5], |owner| match owner {
+            4 => Ok(None),
+            5 => Ok(Some(body([0., 0., 0.]))),
+            _ => panic!("queried the subject as a moving obstacle"),
+        });
+        assert_eq!(actor.moving.len(), 1);
+        assert_eq!(free(&actor, PLACE), Ok(true));
+    }
+
+    #[test]
+    fn the_box_is_raised_by_its_half_height_and_uses_the_lane_orientation() {
+        let mut actor = subject();
+        actor.moving.push(Ok(body([7.5, 6.5, 3.])));
+        assert_eq!(free(&actor, PLACE), Ok(false));
+        let turn = std::f32::consts::FRAC_1_SQRT_2;
+        let other_side = RoadPlace {
+            rotation: [0., turn, 0., turn],
+            ..PLACE
+        };
+        assert_eq!(free(&actor, other_side), Ok(true));
+        actor.bounds = None;
+        assert_eq!(free(&actor, PLACE), Ok(true));
+        actor.moving.push(Ok(body([5., 3.5, 3.])));
+        assert_eq!(free(&actor, PLACE), Ok(false));
+    }
+
+    #[test]
+    fn a_definite_collision_or_slope_rejection_precedes_an_unresolved_body() {
+        let mut actor = subject();
+        actor.moving.push(Err(Unsupported));
+        assert_eq!(free(&actor, PLACE), Err(Unsupported));
+        actor.limit = Some(0.1);
+        assert_eq!(actor.allowed(PLACE, || false, |p| Ok(p[0])), Ok(false));
+        actor.moving.push(Ok(body(PLACE.position)));
+        assert_eq!(free(&actor, PLACE), Ok(false));
+    }
+
+    #[test]
+    fn a_lot_location_requires_the_lot_placement_solver_only_within_the_lot() {
+        let mut actor = subject();
+        actor.location = true;
+        assert_eq!(actor.allowed(PLACE, || true, |_| Ok(2.)), Err(Unsupported));
+        assert_eq!(free(&actor, PLACE), Ok(true));
+    }
+}

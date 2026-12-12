@@ -21,7 +21,7 @@ fn words(values: &[u32]) -> Vec<u8> {
 
 /// One collision block with two triangles, flat at one metre. The synthetic
 /// package is decoded by the same reader that supplies heights to live jobs.
-fn flat_ground() -> (Package, WorldHeightmap) {
+pub(in crate::saved_native_reader) fn flat_ground() -> (Package, WorldHeightmap) {
     let mut map = words(&[257, 257, 1_f32.to_bits(), 1_f32.to_bits(), 1]);
     map.extend((0..257 * 257).flat_map(|_| 1_u16.to_le_bytes()));
     let mut layers = 11_u16.to_le_bytes().to_vec();

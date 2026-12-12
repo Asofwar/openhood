@@ -90,7 +90,7 @@ impl SavedSearchWorld<'_> {
     }
 
     /// Read the OBJD words needed by route queries.
-    pub(super) fn catalog(&self, object: u64) -> Result<Option<objd::Routing>, Unsupported> {
+    pub(crate) fn catalog(&self, object: u64) -> Result<Option<objd::Routing>, Unsupported> {
         let Some(key) = self
             .objects
             .handle_for_guid(object)
