@@ -612,7 +612,7 @@ fn prepare_open_lot(
     let mut installed_lot_instance = None;
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
-    let mut wall_cutaways = BTreeMap::new();
+    let mut room_surfaces = structures::RoomSurfaces::default();
     let mut wall_elevations = BTreeMap::new();
     let mut on_wall = BTreeSet::new();
     let installed_settings = installed_parts
@@ -654,7 +654,7 @@ fn prepare_open_lot(
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
         if let Some(rooms) = parts.rooms {
             rooms.assign(&mut lot);
-            wall_cutaways = rooms.wall_cutaways;
+            room_surfaces = rooms.surfaces;
         }
         let (issues, hanging) = installed::openings::apply(&mut lot, &vfs);
         structure_issues.extend(issues);
@@ -1152,7 +1152,7 @@ fn prepare_open_lot(
         &roof_walls,
         &finishes.walls,
         &finishes.floors,
-        &wall_cutaways,
+        &room_surfaces,
         &wall_elevations,
         atlas_gable,
     )?
@@ -2114,7 +2114,10 @@ impl OpenLot {
                 surfaces.push(StaticBatch { mesh, parts: None });
             }
         }
-        let exterior = matches!(options.view, BuildingView::Exterior);
+        // Every building view keeps the exterior probe: exterior surfaces of an opened
+        // level are lit like those of the full building, while room surfaces choose
+        // their own model in the shader.
+        let exterior = options.view != BuildingView::SavedExterior;
         if let Some(probe) = &mut self.exterior_probe {
             if exterior {
                 if let Err(error) = probe.target.prepare_diffuse_fallback(gpu) {

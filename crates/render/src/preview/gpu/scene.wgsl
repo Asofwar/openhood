@@ -134,9 +134,18 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
         let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
         bloom_alpha = authored_bloom_alpha(alpha);
     }
-    let lit = shade_exterior_material(
-        input, sample_diffuse(input), front, light_visibility(input.world), vec3(0.0),
-    );
+    let color = sample_diffuse(input);
+    let visibility = light_visibility(input.world);
+    var lit: vec3<f32>;
+    if authored_material.alpha_test.z != 0.0 {
+        // Room floors and wall sides use the game's interior light maps, which the viewer
+        // does not generate; they keep the probe-free model instead of exterior light.
+        lit = shade_material_linear(
+            input, color, front, sunlight.toward_light.xyz, visibility, 1.0, vec3(0.0),
+        );
+    } else {
+        lit = shade_exterior_material(input, color, front, visibility, vec3(0.0));
+    }
     return encode_scene_lighting(lit, bloom_alpha);
 }
 

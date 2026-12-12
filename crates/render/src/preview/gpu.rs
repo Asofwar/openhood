@@ -106,6 +106,7 @@ pub struct GpuMesh {
     is_terrain: bool,
     is_baked_lot: bool,
     baked_lot_parts: Vec<Option<BindGroup>>,
+    interior_parts: Vec<Option<BindGroup>>,
     center: Vec3,
     radius: f32,
 }
@@ -885,6 +886,40 @@ impl PreviewRenderer {
         Ok(())
     }
 
+    /// Marks draw ordinals whose surfaces belong to a room of the building.
+    ///
+    /// The scene pass keeps the probe-free model for these surfaces, so open interiors
+    /// are not lit by the exterior diffuse probe. Parts with no diffuse image are skipped.
+    pub fn set_mesh_interior_parts(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        interior: &[bool],
+    ) -> Result<()> {
+        ensure!(
+            interior.len() == mesh.draws.len(),
+            "interior flags do not match the mesh draws"
+        );
+        let params = interior
+            .contains(&true)
+            .then(|| interior_material_uniform(device));
+        mesh.interior_parts = interior
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&interior, &image)| {
+                let (params, image) = params.as_ref().filter(|_| interior).zip(image)?;
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (&mesh.materials.bindings[image].view, &self.neutral_view),
+                    params,
+                ))
+            })
+            .collect();
+        Ok(())
+    }
+
     /// Attaches unlit FullBright materials to the selected draw ordinals.
     /// An empty color slice gives every vertex a white tint.
     pub fn set_mesh_fullbright(
@@ -1184,6 +1219,7 @@ impl PreviewRenderer {
             is_terrain: false,
             is_baked_lot: false,
             baked_lot_parts: Vec::new(),
+            interior_parts: Vec::new(),
             center: mesh.center.into(),
             radius: mesh.radius,
         })
@@ -1432,6 +1468,7 @@ impl PreviewRenderer {
             } else {
                 None
             }
+            .or_else(|| mesh.interior_parts.get(part).and_then(Option::as_ref))
             .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
             .unwrap_or(&self.neutral);
             pass.set_bind_group(1, binding, &[]);
@@ -1761,6 +1798,15 @@ fn material_uniform(
                 0.,
             ],
         ]),
+        usage: BufferUsages::UNIFORM,
+    })
+}
+
+/// Builds the default material parameters with the room-surface flag set in `alpha_test.z`.
+fn interior_material_uniform(device: &Device) -> Buffer {
+    device.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("Preview interior material"),
+        contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., 1., 0.]]),
         usage: BufferUsages::UNIFORM,
     })
 }
