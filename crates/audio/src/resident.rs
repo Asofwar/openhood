@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::stretch::{Frame, Stretch};
 use crate::{Clip, SAMPLE_RATE};
 
 /// Shared f32 PCM at the source's authored rate: one to six interleaved
@@ -75,11 +76,18 @@ pub(crate) struct Voice {
     loop_start: Option<usize>,
     gain: f32,
     ramp: Option<Ramp>,
+    /// Playback pitch ratio, before the shift.
+    pitch: f32,
     // Numerator of the source position, with the mixer's sample rate as denominator.
     phase: u128,
     /// Source position gained per output frame, in the same units: the
     /// source rate times the playback pitch.
     step: u128,
+    /// The time stretch that keeps the length of a shifted voice, and the
+    /// output frame it has ready.
+    stretch: Option<Box<(Stretch, Option<Frame>)>>,
+    /// Pitch shift the stretch compensates; it multiplies the source rate.
+    shift: f32,
 }
 
 impl Voice {
@@ -90,8 +98,11 @@ impl Voice {
             loop_start: clip.loop_start,
             gain,
             ramp: None,
+            pitch: 1.,
             phase: 0,
             step: u128::from(clip.rate),
+            stretch: None,
+            shift: 1.,
             source: Source::Resident(clip),
         }
     }
@@ -103,8 +114,11 @@ impl Voice {
             loop_start: looping.then_some(0),
             gain: 1.,
             ramp: None,
+            pitch: 1.,
             phase: 0,
             step: u128::from(SAMPLE_RATE),
+            stretch: None,
+            shift: 1.,
             source: Source::Pcm16(clip),
         }
     }
@@ -115,7 +129,68 @@ impl Voice {
         if !(0. ..=10.).contains(&pitch) {
             return;
         }
-        self.step = (f64::from(self.rate) * f64::from(pitch)).round() as u128;
+        self.pitch = pitch;
+        self.step =
+            (f64::from(self.rate) * f64::from(pitch) * f64::from(self.shift)).round() as u128;
+    }
+
+    /// Shift the voice's pitch by `shift` (`0.5..=2`) at its own length:
+    /// the source runs `shift` times faster and a time stretch restores the
+    /// duration. Set before the voice plays; other values are ignored.
+    pub(crate) fn set_shift(&mut self, shift: f32) {
+        let Some(stretch) = Stretch::new(shift, self.channels()) else {
+            return;
+        };
+        self.shift = shift;
+        self.stretch = Some(Box::new((stretch, None)));
+        self.set_pitch(self.pitch);
+        self.refill();
+    }
+
+    /// The source frame at the cursor, reconstructed linearly between
+    /// adjacent source frames, without gain.
+    fn source_frame(&self) -> Frame {
+        let mut frame = [0.; 6];
+        for (channel, value) in frame.iter_mut().enumerate().take(self.channels()) {
+            *value = self.interpolated(channel);
+        }
+        frame
+    }
+
+    /// Move the source cursor by one step; false at the end of a one-shot.
+    fn step_source(&mut self) -> bool {
+        let denominator = u128::from(SAMPLE_RATE);
+        let end = self.length as u128 * denominator;
+        let target = self.phase + self.step;
+        if target < end || self.step == 0 {
+            self.phase = target;
+            true
+        } else if let Some(start) = self.loop_start {
+            let begin = start as u128 * denominator;
+            self.phase = begin + (target - end) % (end - begin);
+            true
+        } else {
+            self.phase = end;
+            false
+        }
+    }
+
+    /// Bring the stretch's next output frame up.
+    fn refill(&mut self) {
+        let Some(mut state) = self.stretch.take() else {
+            return;
+        };
+        let mut ended = self.phase >= self.length as u128 * u128::from(SAMPLE_RATE);
+        let mut pull = || {
+            if ended {
+                return None;
+            }
+            let frame = self.source_frame();
+            ended = !self.step_source();
+            Some(frame)
+        };
+        state.1 = state.0.peek(&mut pull);
+        self.stretch = Some(state);
     }
 
     pub(crate) fn attack(&mut self, frames: u64) {
@@ -158,7 +233,12 @@ impl Voice {
         if self.step == 0 {
             return u64::MAX;
         }
-        u64::try_from(end.saturating_sub(self.phase).div_ceil(self.step)).unwrap_or(u64::MAX)
+        let source =
+            u64::try_from(end.saturating_sub(self.phase).div_ceil(self.step)).unwrap_or(u64::MAX);
+        match &self.stretch {
+            Some(state) => (source as f64 * state.0.factor()) as u64 + state.0.buffered() as u64,
+            None => source,
+        }
     }
 
     /// Channels per frame.
@@ -179,20 +259,27 @@ impl Voice {
     /// Linear reconstruction of one channel for dry output between
     /// adjacent source frames.
     pub(crate) fn current(&self, channel: usize) -> f32 {
+        let gain = self.gain * self.ramp.as_ref().map_or(1., Ramp::gain);
+        if let Some(state) = &self.stretch {
+            return state.1.map_or(0., |frame| frame[channel]) * gain;
+        }
+        self.interpolated(channel) * gain
+    }
+
+    fn interpolated(&self, channel: usize) -> f32 {
         let denominator = u128::from(SAMPLE_RATE);
         let index = (self.phase / denominator) as usize;
         let a = self.sample(index, channel);
         let remainder = self.phase % denominator;
-        let gain = self.gain * self.ramp.as_ref().map_or(1., Ramp::gain);
         if remainder == 0 {
-            return a * gain;
+            return a;
         }
         let next = if index + 1 < self.length {
             index + 1
         } else {
             self.loop_start.unwrap_or(index)
         };
-        (a + (self.sample(next, channel) - a) * (remainder as f32 / SAMPLE_RATE as f32)) * gain
+        a + (self.sample(next, channel) - a) * (remainder as f32 / SAMPLE_RATE as f32)
     }
 
     /// Move in output-frame units. A one-shot returns its exact completion
@@ -212,6 +299,18 @@ impl Voice {
                     self.ramp = None;
                 }
             }
+        }
+        if self.stretch.is_some() {
+            for played in 1..=frames {
+                if let Some(state) = &mut self.stretch {
+                    state.0.pop();
+                }
+                self.refill();
+                if !self.stretch.as_ref().is_some_and(|state| state.1.is_some()) {
+                    return Some(release_end.map_or(played, |t| t.min(played)));
+                }
+            }
+            return release_end;
         }
         let target = self.phase + u128::from(frames) * rate;
         if target < end || rate == 0 {

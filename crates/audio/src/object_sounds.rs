@@ -53,6 +53,8 @@ struct Sound {
     effects: Effects,
     /// The event's own pitch ratio (`pitch`).
     event_pitch: f32,
+    /// Pitch shift at constant length (the sim's voice), if any.
+    shift: Option<f32>,
     owner: Option<u64>,
     effect_position: Option<[f32; 3]>,
     spatial: Option<Spatial>,
@@ -382,6 +384,7 @@ impl ObjectSounds {
             effect_settings: None,
             effects: Effects::default(),
             event_pitch: 1.,
+            shift: None,
         });
         handle
     }
@@ -421,6 +424,7 @@ impl ObjectSounds {
             effect_settings: None,
             effects: Effects::default(),
             event_pitch: 1.,
+            shift: None,
         });
         handle
     }
@@ -457,6 +461,7 @@ impl ObjectSounds {
             effect_settings: None,
             effects: Effects::default(),
             event_pitch: 1.,
+            shift: None,
         });
         handle
     }
@@ -544,6 +549,7 @@ impl ObjectSounds {
             effect_settings: None,
             effects: Effects::default(),
             event_pitch: 1.,
+            shift: None,
         });
         Some(handle)
     }
@@ -641,6 +647,9 @@ impl ObjectSounds {
             Some(_) => State::Joined,
             None => {
                 let mut voice = Voice::resident(clip, gain);
+                if let Some(shift) = sound.shift {
+                    voice.set_shift(shift);
+                }
                 voice.attack(sound.envelope.attack);
                 State::Playing(voice)
             }
@@ -861,6 +870,9 @@ impl ObjectSounds {
         sound.gain = gain;
         sound.age = 0;
         let mut voice = Voice::resident(clip, gain);
+        if let Some(shift) = sound.shift {
+            voice.set_shift(shift);
+        }
         voice.attack(
             sound
                 .early_fade
@@ -1351,6 +1363,20 @@ impl ObjectSounds {
             return false;
         };
         sound.effect_settings = Some(effects);
+        true
+    }
+
+    /// Shift a reserved sound's voice in pitch at its own length (the time
+    /// stretch of the voice template), `0.5..=2`.
+    pub fn set_shift(&mut self, owner: Option<u64>, handle: u32, shift: f32) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        else {
+            return false;
+        };
+        sound.shift = (0.5..=2.).contains(&shift).then_some(shift);
         true
     }
 

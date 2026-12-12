@@ -1187,3 +1187,27 @@ fn voice_effects_shape_the_sound_before_the_panner() {
     let level = settled(&mut mixer)[0];
     assert!((level - reference * 0.42 * 1.8).abs() < 1e-5);
 }
+
+#[test]
+fn a_shifted_voice_keeps_its_length() {
+    let mut mixer = ObjectSounds::default();
+    let tone: Vec<f32> = (0..4_800)
+        .map(|i| (i as f32 * 200. * std::f32::consts::TAU / 48_000.).sin() * 0.5)
+        .collect();
+    let clip = ResidentPcm::new(Arc::from(tone), 48_000, None).unwrap();
+    let handle = mixer.reserve_global("voice");
+    assert!(mixer.set_shift(None, handle, 1.2));
+    assert!(mixer.play_global(handle, clip, 1.));
+    let mut frames = vec![[0f32; 2]; 6_000];
+    mixer.render(&mut frames);
+    let last = frames.iter().rposition(|f| *f != [0., 0.]).unwrap();
+    assert!((4_300..5_300).contains(&last), "{last}");
+    // The pitch rises by the shift: count rising zero crossings mid-way.
+    let crossings = frames[1_000..3_400]
+        .windows(2)
+        .filter(|w| w[0][0] < 0. && w[1][0] >= 0.)
+        .count();
+    assert!((11..=13).contains(&crossings), "{crossings}");
+    mixer.advance_frames(1);
+    assert!(!mixer.is_active(handle));
+}

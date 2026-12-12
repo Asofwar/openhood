@@ -58,6 +58,27 @@ struct Samples {
     /// The event is a `vox` voice, whose template has the ring modulator
     /// and the delay.
     vox: bool,
+    /// Pitch shift by the sim's voice pitch plus the age correction
+    /// (`401B5E99`), and the age correction by age (`C238095F`).
+    shift_curve: Option<oh_audio::ResponseCurve>,
+    age_curve: Option<oh_audio::ResponseCurve>,
+}
+
+/// Curve keys of the sim voice shift.
+const SHIFT_CURVE: u32 = 0x401B_5E99;
+const AGE_CURVE: u32 = 0xC238_095F;
+
+/// The sim voice's pitch shift: the shift curve at the voice pitch plus
+/// the age correction, clamped to `0..=1`. `None` without a shift curve.
+pub(crate) fn sim_shift(
+    shift_curve: Option<&oh_audio::ResponseCurve>,
+    age_curve: Option<&oh_audio::ResponseCurve>,
+    voice_pitch: f32,
+    age: f32,
+) -> Option<f32> {
+    let correction = age_curve.map_or(0., |curve| curve.evaluate(age));
+    let x = (voice_pitch + correction).clamp(0., 1.);
+    shift_curve.map(|curve| curve.evaluate(x))
 }
 
 /// TS3W 0x8A4140: each voice takes the next sample of a shuffled order;
@@ -151,23 +172,34 @@ impl Resident {
         }
     }
 
-    /// Give an object sound the effects of its sim's creature flags, as the
-    /// sim modifier reported them.
+    /// Give an object sound what the sim modifier reported: the effects of
+    /// the sim's creature flags and, from mixer quality 2, the pitch shift
+    /// of the sim's voice pitch and age.
     #[cfg_attr(not(native_stubs), allow(dead_code))]
-    pub(crate) fn declare_creature(
+    pub(crate) fn declare_sim(
         &self,
         sounds: &mut oh_audio::ObjectSounds,
         owner: u64,
         handle: u32,
-        flags: u32,
+        sim: crate::sound_modifiers::SimVoice,
     ) {
-        if flags != 0 {
+        if sim.flags != 0 {
             let effects = crate::sound_modifiers::creature_effects(
-                flags,
+                sim.flags,
                 self.samples.vox,
                 self.samples.mummy_lowpass,
             );
             sounds.set_effects(Some(owner), handle, effects);
+        }
+        if mixer_quality().map_or(true, |quality| quality >= 2) {
+            if let Some(shift) = sim_shift(
+                self.samples.shift_curve.as_ref(),
+                self.samples.age_curve.as_ref(),
+                sim.pitch,
+                sim.age,
+            ) {
+                sounds.set_shift(Some(owner), handle, shift);
+            }
         }
     }
 
@@ -619,6 +651,14 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             pitch: tuning.pitch.unwrap_or(1.),
             mummy_lowpass: tuning.mummy_lowpass,
             vox: tuning.sound_type == Some(audio_tuning::SOUND_TYPES[6]),
+            shift_curve: tuning
+                .curves
+                .get(&SHIFT_CURVE)
+                .and_then(|values| oh_audio::ResponseCurve::new(values)),
+            age_curve: tuning
+                .curves
+                .get(&AGE_CURVE)
+                .and_then(|values| oh_audio::ResponseCurve::new(values)),
         }),
         gain,
         spatial,
@@ -906,6 +946,19 @@ pub(crate) fn prepare_swarm_sound(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sim_shift_follows_voice_pitch_and_age() {
+        let shift = oh_audio::ResponseCurve::new(&[0., 0.8, 1., 1.2]).unwrap();
+        let age = oh_audio::ResponseCurve::new(&[4., 0., 5., -0.1, 6., -0.2]).unwrap();
+        let at = |pitch, years| sim_shift(Some(&shift), Some(&age), pitch, years).unwrap();
+        assert!((at(0.5, 2.) - 1.0).abs() < 1e-6);
+        assert!((at(0.5, 6.) - 0.92).abs() < 1e-6);
+        assert!((at(0.1, 6.) - 0.8).abs() < 1e-6);
+        assert!((at(2., 0.) - 1.2).abs() < 1e-6);
+        assert_eq!(sim_shift(None, Some(&age), 0.5, 2.), None);
+        assert!((sim_shift(Some(&shift), None, 0.25, 6.).unwrap() - 0.9).abs() < 1e-6);
+    }
 
     #[test]
     fn volume_sliders_scale_their_groups() {
