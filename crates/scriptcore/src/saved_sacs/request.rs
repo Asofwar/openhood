@@ -1,0 +1,703 @@
+//! Stateful request and animation phases of the SACS driver.
+
+use super::*;
+use oh_formats::save_native::sacs::{Action, ClipSource, State};
+use std::collections::{BTreeSet, VecDeque};
+
+const CLEAR: u32 = 1;
+const INTERRUPT: u32 = 2;
+const SHORTEST: u32 = 4;
+const WAIT_BRIDGE: u32 = 0x20;
+const NORMAL: u32 = 0x40;
+const DUPLICATE: u32 = 0x80;
+const REENTER: u32 = 0x100;
+const NO_WAIT: u32 = 0x400;
+const INTERRUPT_LOCAL: u32 = 0x800;
+const RESET: u32 = 0x6629_5bc8;
+const GROUP_ACTOR: u32 = 0x4220_7261;
+
+const LOOP: u32 = 8;
+const ONE_SHOT: u32 = 16;
+const KEEP_RETURN: u32 = 32;
+const SYNC: u32 = 64;
+
+#[derive(Default)]
+pub(crate) struct Frame {
+    pub events: Vec<Event>,
+    pub changes: Vec<TrackChange>,
+    #[cfg(native_stubs)]
+    pub changed: BTreeSet<u64>,
+    pub bridge: Option<(u32, u32)>,
+    pub release: Vec<Bridge>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Bridge {
+    Live(u32, u32),
+    Saved(usize, u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TrackChange {
+    StopAll {
+        object: u64,
+    },
+    Stop {
+        object: u64,
+        priority: u32,
+    },
+    Play {
+        object: u64,
+        priority: u32,
+        clip: Tgi,
+        speed: f32,
+        flags: u32,
+        ticket: Arc<ActiveClip>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Request {
+    state: u32,
+    flags: u32,
+}
+
+/// Mutable state for one actor. A saved actor may already be in the
+/// middle of a path, or be coming back to a looping state.
+#[derive(Default)]
+pub(super) struct Playback {
+    current: u32,
+    last_played: u32,
+    loop_state: u32,
+    pending: u32,
+    destination: Option<Request>,
+    returning: u32,
+    queue: VecDeque<Request>,
+    playing: bool,
+    tracks: BTreeMap<(u64, u32), std::sync::Weak<ActiveClip>>,
+    callbacks: Vec<(u32, Bridge)>,
+    dirty: bool,
+}
+
+impl Playback {
+    fn from_saved(actor: &oh_formats::save_native::sacs::Actor) -> Self {
+        let [current, last_played, loop_state, target, returning, pending] = actor.states;
+        Self {
+            current,
+            last_played,
+            loop_state,
+            pending,
+            destination: (target != 0).then_some(Request {
+                state: target,
+                flags: actor.flags,
+            }),
+            returning,
+            queue: actor
+                .queued_states
+                .iter()
+                .map(|&(state, flags)| Request { state, flags })
+                .collect(),
+            playing: matches!(actor.control, 1..=3 | 7),
+            callbacks: actor
+                .operations
+                .iter()
+                .filter_map(|op| {
+                    Some((
+                        op.state,
+                        Bridge::Saved(usize::try_from(op.driver).ok()?, op.value),
+                    ))
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl SavedDriver {
+    fn playback(&self, actor: u32) -> Playback {
+        match &self.source {
+            DriverSource::Saved(saved) => saved
+                .actors
+                .iter()
+                .find(|a| a.name == actor)
+                .map(Playback::from_saved)
+                .unwrap_or_default(),
+            DriverSource::Runtime {
+                active, pending, ..
+            } => Playback {
+                current: active.unwrap_or_default(),
+                pending: pending
+                    .filter(|entry| entry.actor == actor)
+                    .map_or(0, |entry| entry.state),
+                returning: active.unwrap_or_default(),
+                ..Playback::default()
+            },
+        }
+    }
+
+    fn take_playback(&mut self, actor: u32) -> Playback {
+        self.actors
+            .remove(&actor)
+            .unwrap_or_else(|| self.playback(actor))
+    }
+
+    fn actor_id(&self, actor: u32) -> u32 {
+        match &self.source {
+            DriverSource::Saved(saved) if saved.selected_actor != 0 => GROUP_ACTOR,
+            _ => actor,
+        }
+    }
+
+    /// The graph declaration is shared and independent of driver and node overrides.
+    pub(crate) fn default_priority(&self) -> u32 {
+        self.graph.priority
+    }
+
+    fn animation_priority(&self, flags: u32, node: u32) -> u32 {
+        if flags & 4 != 0 {
+            return node;
+        }
+        let priority = match &self.source {
+            DriverSource::Saved(saved) => saved.priority.unwrap_or(DEFAULT_PRIORITY),
+            DriverSource::Runtime { _priority, .. } => *_priority,
+        };
+        if priority == DEFAULT_PRIORITY {
+            self.default_priority()
+        } else {
+            priority as u32
+        }
+    }
+
+    pub(crate) fn needs_update(&self) -> bool {
+        self.actors.values().any(|p| p.dirty)
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.actors.values().any(|p| {
+            p.dirty
+                && (!p.playing
+                    || p.destination
+                        .is_some_and(|r| r.flags & (INTERRUPT | NO_WAIT) != 0))
+        })
+    }
+
+    pub(crate) fn resume_bridge(&mut self, actor: u32) -> bool {
+        if !self.has_actor(actor) {
+            return false;
+        }
+        let mut p = self.take_playback(actor);
+        if let Some(request) = p
+            .destination
+            .as_mut()
+            .filter(|r| r.flags & WAIT_BRIDGE != 0)
+        {
+            request.flags &= !WAIT_BRIDGE;
+            p.dirty = true;
+        } else if let Some(request) = p.queue.iter_mut().find(|r| r.flags & WAIT_BRIDGE != 0) {
+            request.flags &= !WAIT_BRIDGE;
+        }
+        let scheduled = p.dirty;
+        self.actors.insert(actor, p);
+        scheduled
+    }
+
+    fn start(&mut self, actor: u32, playback: &mut Playback, request: Request, out: &mut Frame) {
+        playback.destination = Some(request);
+        playback.dirty = request.flags & WAIT_BRIDGE == 0;
+        if playback.queue.is_empty() {
+            self.emit(&mut out.events, 10, actor);
+            self.emit(&mut out.events, 10, request.state);
+        }
+        let flags = self
+            .graph
+            .transitions
+            .get(&request.state)
+            .map_or(0, |s| s.flags);
+        if flags & ONE_SHOT != 0 {
+            self.emit(&mut out.events, 8, request.state);
+        } else if flags & KEEP_RETURN == 0 {
+            playback.returning = request.state;
+        }
+    }
+
+    /// Reset only the entering actor. Other restored actors and graph
+    /// parameter overrides retain their live state.
+    pub(crate) fn enter(&mut self, actor: u32, state: u32, out: &mut Frame) -> bool {
+        if !self.graph.states.contains(&state) {
+            if self.has_actor(actor) {
+                self.emit(&mut out.events, 1, (-3_i32) as u32);
+            }
+            return true;
+        }
+        let Some(definition) = self.graph.transitions.get(&state) else {
+            return false;
+        };
+        if !self.has_actor(actor) {
+            for name in self.graph.actors.clone() {
+                if !self.enter(name, state, out) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if let DriverSource::Saved(saved) = &mut self.source {
+            saved.selected_actor = if definition.flags & SYNC != 0 {
+                actor
+            } else {
+                0
+            };
+        }
+        let mut playback = Playback {
+            pending: state,
+            returning: state,
+            ..Playback::default()
+        };
+        self.start(
+            actor,
+            &mut playback,
+            Request {
+                state,
+                flags: NORMAL,
+            },
+            out,
+        );
+        self.actors.insert(actor, playback);
+        true
+    }
+
+    pub(crate) fn request(&mut self, actor: u32, state: u32, flags: u32, out: &mut Frame) -> i32 {
+        if state == RESET {
+            for object in self.bindings.values().copied().filter(|&guid| guid != 0) {
+                out.changes.push(TrackChange::StopAll { object });
+            }
+            self.actors = self
+                .graph
+                .actors
+                .iter()
+                .map(|&name| (name, Playback::default()))
+                .collect();
+            return 0;
+        }
+        if actor == 0 {
+            if let DriverSource::Saved(saved) = &self.source {
+                if saved.selected_actor != 0 {
+                    return self.request(saved.selected_actor, state, flags, out);
+                }
+            }
+            let mut result = 0;
+            for actor in self.graph.actors.clone() {
+                let active = self
+                    .actors
+                    .get(&actor)
+                    .is_some_and(|p| p.current != 0 || p.pending != 0)
+                    || (!self.actors.contains_key(&actor) && {
+                        let p = self.playback(actor);
+                        p.current != 0 || p.pending != 0
+                    });
+                if active {
+                    let code = self.request(actor, state, flags, out);
+                    if code != 0 {
+                        result = code;
+                    }
+                }
+            }
+            return result;
+        }
+        if !self.has_actor(actor) {
+            return -5;
+        }
+        let mut playback = self.take_playback(actor);
+        let result = self.enqueue(actor, &mut playback, state, flags, out);
+        self.actors.insert(actor, playback);
+        result
+    }
+
+    fn enqueue(
+        &mut self,
+        actor: u32,
+        playback: &mut Playback,
+        mut state: u32,
+        mut flags: u32,
+        out: &mut Frame,
+    ) -> i32 {
+        if state == 0 {
+            state = playback.returning;
+            if state == 0 {
+                return -3;
+            }
+            self.emit(&mut out.events, 9, state);
+        } else if playback.current == 0 && playback.pending == 0 {
+            return -1;
+        }
+        if !self.graph.states.contains(&state) {
+            return -3;
+        }
+        if let Some((handle, name)) = out.bridge {
+            playback.callbacks.push((state, Bridge::Live(handle, name)));
+        }
+        if playback.destination.is_none() && playback.loop_state == state
+            || flags & DUPLICATE == 0 && playback.destination.is_some_and(|r| r.state == state)
+        {
+            return 0;
+        }
+        let priority = flags as i32 / 0x1000;
+        if priority != 0 {
+            match &mut self.source {
+                DriverSource::Saved(saved) => saved.priority = Some(priority),
+                DriverSource::Runtime { _priority, .. } => *_priority = priority,
+            }
+        }
+        let from = if playback.loop_state != 0 {
+            playback.loop_state
+        } else if playback.current != 0 {
+            playback.current
+        } else {
+            playback.pending
+        };
+        if from == state && flags & REENTER == 0 {
+            Self::notify_bridge(playback, state, false, out);
+            self.emit(&mut out.events, 3, state);
+            self.emit(&mut out.events, 5, actor);
+            return 0;
+        }
+        if flags & INTERRUPT_LOCAL != 0 {
+            flags &= !INTERRUPT_LOCAL;
+            if playback.playing {
+                flags |= INTERRUPT;
+            }
+        }
+        if flags & CLEAR != 0 {
+            playback.queue.clear();
+            playback.destination = None;
+        }
+        let request = Request { state, flags };
+        if playback.destination.is_some() {
+            playback.queue.push_back(request);
+            playback.dirty = playback
+                .destination
+                .is_some_and(|r| r.flags & WAIT_BRIDGE == 0);
+        } else {
+            self.start(actor, playback, request, out);
+            if playback.current != 0 {
+                playback.pending = next_edge(&self.graph, from, state, flags).unwrap_or(0);
+                playback.loop_state = 0;
+            }
+        }
+        0
+    }
+}
+
+/// Search the authored graph in declaration order. A request can choose an
+/// explicit self edge, while other paths must make progress through the graph.
+fn next_edge(graph: &GraphDefinitions, from: u32, target: u32, flags: u32) -> Option<u32> {
+    let mut queue = VecDeque::from([(from, 0)]);
+    let mut seen = BTreeSet::from([from]);
+    while let Some((at, first)) = queue.pop_front() {
+        let Some(state) = graph.transitions.get(&at) else {
+            continue;
+        };
+        for &next in &state.successors {
+            let step = if first == 0 { next } else { first };
+            if next == target {
+                return Some(step);
+            }
+            if seen.insert(next)
+                && (flags & SHORTEST != 0
+                    || graph
+                        .transitions
+                        .get(&next)
+                        .is_some_and(|s| s.flags & 1 == 0))
+            {
+                queue.push_back((next, step));
+            }
+        }
+    }
+    None
+}
+
+impl SavedDriver {
+    fn notify_bridge(p: &mut Playback, current: u32, one_shot: bool, out: &mut Frame) {
+        p.callbacks.retain_mut(|(target, bridge)| {
+            if current != *target {
+                return true;
+            }
+            if one_shot && p.returning != 0 {
+                *target = p.returning;
+                return true;
+            }
+            out.release.push(*bridge);
+            false
+        });
+    }
+
+    /// A pass consumes one pending state per actor. A decision can nominate
+    /// the next state but must not recursively enter it on the same pass.
+    pub(crate) fn advance(
+        &mut self,
+        out: &mut Frame,
+        is_live: impl Fn(u64) -> bool,
+        mut random: impl FnMut() -> f64,
+    ) -> bool {
+        let mut ok = true;
+        for (actor, mut playback) in std::mem::take(&mut self.actors) {
+            if playback.dirty
+                && !self.advance_actor(actor, &mut playback, out, &is_live, &mut random)
+            {
+                playback.dirty = false;
+                ok = false;
+            }
+            self.actors.insert(actor, playback);
+        }
+        ok
+    }
+
+    fn advance_actor(
+        &mut self,
+        actor: u32,
+        p: &mut Playback,
+        out: &mut Frame,
+        is_live: &impl Fn(u64) -> bool,
+        random: &mut impl FnMut() -> f64,
+    ) -> bool {
+        let flags = p.destination.map_or(NORMAL, |r| r.flags);
+        let graph = Arc::clone(&self.graph);
+        if p.playing && !p.tracks.is_empty() {
+            p.tracks.retain(|_, track| track.strong_count() != 0);
+            if p.tracks.is_empty() {
+                p.playing = false;
+                if let Some(state) = graph
+                    .transitions
+                    .get(&p.current)
+                    .filter(|state| state.flags & 0x3f != 0)
+                {
+                    self.done(actor, state, out);
+                }
+                if p.destination.is_none() && p.loop_state == 0 && p.pending == 0 {
+                    self.emit(&mut out.events, 11, self.actor_id(actor));
+                    self.emit(&mut out.events, 11, p.current);
+                }
+            }
+        }
+        if p.playing && flags & (INTERRUPT | NO_WAIT) == 0 {
+            self.emit(&mut out.events, 4, self.actor_id(actor));
+            self.emit(&mut out.events, 4, p.current);
+            return true;
+        }
+        if p.pending == 0 {
+            if let Some(request) = p.destination {
+                p.pending = next_edge(&graph, p.current, request.state, flags).unwrap_or(0);
+            }
+        }
+        if p.pending == 0 {
+            p.dirty = false;
+            return true;
+        }
+        let Some(state) = graph.transitions.get(&p.pending) else {
+            self.emit(&mut out.events, 1, (-7_i32) as u32);
+            return false;
+        };
+        let mut changes = Vec::new();
+        let Some(next) = self.decide(state, &mut changes, is_live, random) else {
+            self.emit(&mut out.events, 1, (-7_i32) as u32);
+            return false;
+        };
+        p.current = std::mem::take(&mut p.pending);
+        Self::notify_bridge(p, p.current, state.flags & ONE_SHOT != 0, out);
+        if flags & INTERRUPT != 0 {
+            for (object, priority) in std::mem::take(&mut p.tracks).into_keys() {
+                out.changes.push(TrackChange::Stop { object, priority });
+            }
+            p.playing = false;
+        }
+        if let Some(destination) = &mut p.destination {
+            destination.flags &= !INTERRUPT;
+        }
+        if p.destination.is_some_and(|r| r.state == p.current) {
+            p.destination = None;
+            if let Some(&request) = p.queue.front() {
+                self.start(actor, p, request, out);
+                p.queue.pop_front();
+            } else if state.flags & ONE_SHOT != 0 && p.returning != 0 {
+                self.emit(&mut out.events, 9, p.returning);
+                self.start(
+                    actor,
+                    p,
+                    Request {
+                        state: p.returning,
+                        flags: NORMAL,
+                    },
+                    out,
+                );
+            }
+        }
+        if state.flags & LOOP != 0 && p.destination.is_none() {
+            p.loop_state = p.current;
+        }
+        for change in changes {
+            match change {
+                TrackChange::Play {
+                    object,
+                    priority,
+                    ref ticket,
+                    ..
+                } => {
+                    p.last_played = p.current;
+                    p.tracks.insert((object, priority), Arc::downgrade(ticket));
+                    p.playing = true;
+                }
+                TrackChange::Stop { object, priority } => {
+                    p.tracks.remove(&(object, priority));
+                    p.playing = !p.tracks.is_empty();
+                }
+                TrackChange::StopAll { .. } => unreachable!(),
+            }
+            out.changes.push(change);
+        }
+        p.pending = next
+            .or_else(|| {
+                let target = p.destination.map(|r| r.state).unwrap_or(p.loop_state);
+                if target == 0 {
+                    return None;
+                }
+                next_edge(
+                    &graph,
+                    p.current,
+                    target,
+                    p.destination.map_or(NORMAL, |r| r.flags),
+                )
+            })
+            .unwrap_or(0);
+        if state.flags & 0x3f != 0 {
+            self.emit(&mut out.events, 3, p.current);
+            if !p.playing {
+                self.done(actor, state, out);
+            }
+        }
+        p.dirty = (p.pending != 0 || p.playing)
+            && !p.destination.is_some_and(|r| r.flags & WAIT_BRIDGE != 0);
+        if !p.dirty && p.destination.is_none() && p.loop_state == 0 {
+            self.emit(&mut out.events, 11, self.actor_id(actor));
+            self.emit(&mut out.events, 11, p.current);
+        }
+        true
+    }
+
+    fn done(&mut self, actor: u32, state: &State, out: &mut Frame) {
+        let overlay = if state.overlay == 6 {
+            self.graph.overlay
+        } else {
+            state.overlay
+        };
+        self.emit(&mut out.events, 7, overlay);
+        let id = if self.actor_id(actor) == GROUP_ACTOR {
+            0
+        } else {
+            actor
+        };
+        self.emit(&mut out.events, 5, id);
+    }
+
+    fn decide(
+        &mut self,
+        state: &State,
+        changes: &mut Vec<TrackChange>,
+        is_live: &impl Fn(u64) -> bool,
+        random: &mut impl FnMut() -> f64,
+    ) -> Option<Option<u32>> {
+        let mut pending = state.roots.iter().rev().copied().collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        let mut mirrored = self.mirrored.clone();
+        let mut next = None;
+        while let Some(reference) = pending.pop() {
+            if !seen.insert(reference) {
+                return None;
+            }
+            match state.nodes.get(&reference)? {
+                Action::Next(target) => {
+                    if !self.graph.states.contains(target) {
+                        return None;
+                    }
+                    next = Some(*target);
+                }
+                Action::Mirror {
+                    actor,
+                    enabled,
+                    links,
+                } => {
+                    if *enabled {
+                        mirrored.insert(*actor);
+                    } else {
+                        mirrored.remove(actor);
+                    }
+                    pending.extend(links.iter().rev().copied());
+                }
+                Action::Select { parameter, cases } => {
+                    let value = self
+                        .parameters
+                        .get(parameter)
+                        .filter(|&&v| v != 0)
+                        .or_else(|| self.graph.parameters.get(parameter))?;
+                    if let Some((_, links)) = cases.iter().find(|(id, _)| id == value) {
+                        pending.extend(links.iter().rev().copied());
+                    }
+                }
+                Action::Random { choices, .. } => {
+                    let sum = choices.iter().try_fold(0., |acc, (bits, _)| {
+                        let weight = f32::from_bits(*bits);
+                        (weight.is_finite() && weight >= 0.).then_some(acc + f64::from(weight))
+                    })?;
+                    let mut value = random() * sum;
+                    let (_, links) = choices.iter().find(|(bits, _)| {
+                        value -= f64::from(f32::from_bits(*bits));
+                        value < 0.
+                    })?;
+                    pending.extend(links.iter().rev().copied());
+                }
+                Action::Animate {
+                    actor,
+                    clip,
+                    mask,
+                    flags,
+                    priority,
+                    speed,
+                } => {
+                    let object = *self.bindings.get(actor)?;
+                    if object == 0 || !is_live(object) {
+                        return None;
+                    }
+                    let priority = self.animation_priority(*flags, *priority);
+                    let change = if let Some(clip) = clip {
+                        let speed = f32::from_bits(*speed);
+                        if !speed.is_finite() {
+                            return None;
+                        }
+                        TrackChange::Play {
+                            object,
+                            priority,
+                            clip: match clip {
+                                ClipSource::Key(key) => *key,
+                                ClipSource::Template(template) => {
+                                    self.named_clip(*actor, template)?
+                                }
+                            },
+                            speed,
+                            flags: *flags,
+                            ticket: Arc::new(ActiveClip {
+                                mirrored: mirrored.contains(actor),
+                                mask: *mask,
+                            }),
+                        }
+                    } else {
+                        TrackChange::Stop { object, priority }
+                    };
+                    changes.push(change);
+                }
+            }
+        }
+        self.mirrored = mirrored;
+        Some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests;

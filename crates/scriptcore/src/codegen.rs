@@ -671,6 +671,14 @@ fn native_forwarder(
                 Scalar("u64"), &[Scalar("u64"), Scalar("u32")],
                 "crate::saved_native_reader::component_queries::contained_object(_arg0, _arg1)",
             ),
+            ("ScriptCore.Animation", "Animation_GetClipInstanceId") => (
+                Scalar("u64"), &[AbiKind::WideString],
+                "crate::clip_ids::named_instance(unsafe { crate::wide_path(_arg0) })",
+            ),
+            ("ScriptCore.Animation", "Animation_ClipExists") => (
+                Scalar("u8"), &[Scalar("u64"), Scalar("u32")],
+                "crate::clip_ids::clip_exists(_arg0, _arg1)",
+            ),
             ("ScriptCore.Animation", "Animation_GetClipInstanceIdForAges") => (
                 Scalar("u64"), &[AbiKind::WideString, Scalar("u32"), Scalar("u32")],
                 "crate::clip_ids::clip_instance_id(unsafe { crate::wide_path(_arg0) }, _arg1, _arg2)",
@@ -679,9 +687,25 @@ fn native_forwarder(
                 Scalar("u8"), &[Scalar("u64"), Scalar("u32")],
                 "crate::saved_native_reader::component_queries::has_animation(_arg0, _arg1)",
             ),
+            ("ScriptCore.Animation", "Animation_StopAllAnimation") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::stop_all_animation(_arg0);",
+            ),
             ("ScriptCore.Animation", "Animation_PlayPose") => (
                 Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(16)],
                 "crate::saved_native_reader::component_queries::play_pose(_arg0, _arg1, _arg2.0);",
+            ),
+            ("ScriptCore.Animation", "Animation_PlayAnimation") => (
+                Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(16), Scalar("f32"), Scalar("i32")],
+                "crate::saved_native_reader::component_queries::playback::play_animation(_arg0, _arg1, _arg2.0, _arg3, _arg4 as u8 != 0);",
+            ),
+            ("ScriptCore.Animation", "Animation_SetPMAAnimationFinishedCallback") => (
+                Void, &[Pointer],
+                "crate::saved_native_reader::component_queries::playback::set_finished_callback(_arg0);",
+            ),
+            ("ScriptCore.Animation", "Animation_SetLookAtsHidden") => (
+                Void, &[Scalar("u64"), Scalar("i8")],
+                "crate::saved_native_reader::component_queries::set_look_ats_hidden(_arg0, _arg1 != 0);",
             ),
             ("ScriptCore.Animation", "Animation_EnableDisableForceDiscontinuousOnParenting") => (
                 Void, &[Scalar("u64"), Scalar("i8")],
@@ -1015,6 +1039,10 @@ fn native_forwarder(
                 Scalar("i32"), &[AbiKind::Aggregate(8)],
                 "crate::saved_native_reader::stop_all_animation(u64::from_le_bytes(_arg0.0))",
             ),
+            ("ScriptCore.SACS", "SACS_AcquireDriverImpl") => (
+                Scalar("u32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("i32"), Pointer],
+                "crate::saved_native_reader::sacs::acquire::yielding(_arg0, oh_dbpf::Tgi { type_id: _arg3, group: _arg2, instance: _arg1 }, _arg4, _arg5)",
+            ),
             ("ScriptCore.SACS", "SACS_AcquireDriverNoYieldImpl") => (
                 Scalar("u32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("i32")],
                 "crate::saved_native_reader::acquire_driver(_arg0, oh_dbpf::Tgi { type_id: _arg3, group: _arg2, instance: _arg1 }, _arg4)",
@@ -1038,6 +1066,10 @@ fn native_forwarder(
                 Void, &[Scalar("u32"), Scalar("u32"), Scalar("u64")],
                 "crate::saved_native_reader::set_driver_actor(_arg0, _arg1, _arg2);",
             ),
+            ("ScriptCore.SACS", "SACS_GetDefaultPriorityImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::saved_native_reader::sacs::default_priority(_arg0)",
+            ),
             ("ScriptCore.SACS", "SACS_GetParamImpl") => (
                 Scalar("u32"), &[Scalar("u32"), Scalar("u32")],
                 "crate::saved_native_reader::with_driver(_arg0, |driver| driver.param(_arg1)).unwrap_or_default()",
@@ -1046,6 +1078,10 @@ fn native_forwarder(
                 Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
                 "crate::saved_native_reader::with_driver(_arg0, |driver| driver.set_param(_arg1, _arg2));",
             ),
+            ("ScriptCore.SACS", "SACS_SetParamStringImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), AbiKind::WideString],
+                "crate::saved_native_reader::sacs::set_text(_arg0, _arg1, unsafe { crate::native::read_string(_arg2, usize::MAX) });",
+            ),
             ("ScriptCore.SACS", "SACS_GetNumParamsImpl") => (
                 Scalar("u32"), &[Scalar("u32")],
                 "crate::saved_native_reader::with_driver(_arg0, |driver| driver.num_params()).unwrap_or_default()",
@@ -1053,6 +1089,10 @@ fn native_forwarder(
             ("ScriptCore.SACS", "SACS_EnterStateImpl") => (
                 Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
                 "crate::saved_native_reader::enter_sacs_state(_arg0, _arg1, _arg2);",
+            ),
+            ("ScriptCore.SACS", "SACS_RequestStateImpl") => (
+                Scalar("i32"), &[Scalar("u32"); 7],
+                "crate::saved_native_reader::sacs::request_state(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5, _arg6)",
             ),
             ("ScriptCore.SACS", "SACS_UpdateEventFilterImpl") => (
                 Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
@@ -2452,6 +2492,20 @@ mod tests {
             ),
             (
                 "ScriptCore.Animation",
+                "Animation_GetClipInstanceId",
+                "u64",
+                json!([{"name": "name", "kind": "wstr"}]),
+                "crate::clip_ids::named_instance(",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_ClipExists",
+                "u8",
+                json!([{"name": "instance", "kind": "u64"}, {"name": "group", "kind": "u32"}]),
+                "crate::clip_ids::clip_exists(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.Animation",
                 "Animation_GetClipInstanceIdForAges",
                 "u64",
                 json!([{"name": "name", "kind": "wstr"}, {"name": "a", "kind": "u32"}, {"name": "b", "kind": "u32"}]),
@@ -2472,11 +2526,32 @@ mod tests {
                 "component_queries::play_pose(_arg0, _arg1, _arg2.0)",
             ),
             (
+                "ScriptCore.Animation",
+                "Animation_PlayAnimation",
+                "void",
+                json!([{"name": "id", "kind": "u64"}, {"name": "priority", "kind": "u32"}, {"name": "clip", "kind": "aggregate:16"}, {"name": "scale", "kind": "f32"}, {"name": "yield", "kind": "i32"}]),
+                "component_queries::playback::play_animation(_arg0, _arg1, _arg2.0, _arg3, _arg4 as u8 != 0)",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_SetPMAAnimationFinishedCallback",
+                "void",
+                json!([{"name": "callback", "kind": "ptr"}]),
+                "component_queries::playback::set_finished_callback(_arg0)",
+            ),
+            (
                 "ScriptCore.RouteManager",
                 "RouteManager_SetOceanPortalOwner",
                 "i8",
                 json!([{"name": "id", "kind": "u64"}]),
                 "set_ocean_portal_owner(_arg0)",
+            ),
+            (
+                "ScriptCore.Animation",
+                "Animation_SetLookAtsHidden",
+                "void",
+                json!([{"name": "id", "kind": "u64"}, {"name": "hidden", "kind": "i8"}]),
+                "component_queries::set_look_ats_hidden(_arg0, _arg1 != 0)",
             ),
             (
                 "ScriptCore.Animation",
@@ -4349,6 +4424,60 @@ mod tests {
 
         declaration["result"] = json!("ptr");
         assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    #[test]
+    fn binds_animation_stop_and_state_request_with_checked_scalar_abis() {
+        for (class, name, result, args, target) in [
+            (
+                "Animation",
+                "Animation_StopAllAnimation",
+                "void",
+                vec!["u64"],
+                "component_queries::stop_all_animation(_arg0)",
+            ),
+            (
+                "SACS",
+                "SACS_RequestStateImpl",
+                "i32",
+                vec!["u32"; 7],
+                "sacs::request_state(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5, _arg6)",
+            ),
+            (
+                "SACS",
+                "SACS_AcquireDriverImpl",
+                "u32",
+                vec!["u64", "u64", "u32", "u32", "i32", "ptr"],
+                "sacs::acquire::yielding(_arg0, oh_dbpf::Tgi { type_id: _arg3, group: _arg2, instance: _arg1 }, _arg4, _arg5)",
+            ),
+            (
+                "SACS",
+                "SACS_SetParamStringImpl",
+                "void",
+                vec!["u32", "u32", "wstr"],
+                "sacs::set_text(_arg0, _arg1, unsafe { crate::native::read_string(_arg2, usize::MAX) }",
+            ),
+            (
+                "SACS",
+                "SACS_GetDefaultPriorityImpl",
+                "u32",
+                vec!["u32"],
+                "sacs::default_priority(_arg0)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", name, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!(format!("ScriptCore.{class}"));
+            declaration["arguments"] = args
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| json!({"name": format!("arg{i}"), "kind": kind}))
+                .collect();
+            let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(target));
+            declaration["arguments"][0]["kind"] = json!("i8");
+            assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+        }
     }
 
     #[test]

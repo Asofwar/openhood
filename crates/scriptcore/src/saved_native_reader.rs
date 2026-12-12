@@ -250,6 +250,7 @@ pub(crate) struct Reader {
     #[cfg(any(native_stubs, test))]
     runtime_graphs: HashMap<Tgi, Arc<GraphDefinitions>>,
     pending_sacs_entries: Vec<u32>,
+    sacs_random: crate::route_search::scoring::NativeRandom,
     resolved: BTreeMap<u32, usize>,
     unimplemented: BTreeMap<&'static str, usize>,
     unresolved: UnresolvedPayloads,
@@ -293,6 +294,7 @@ pub(crate) mod rooms;
 mod route_animation;
 #[cfg(native_stubs)]
 mod routes;
+pub(crate) mod sacs;
 #[cfg(native_stubs)]
 pub(crate) use routes::{
     create as create_routes,
@@ -621,6 +623,14 @@ impl SavedNativeReader {
             tree_bounds: HashMap::new(),
             #[cfg(native_stubs)]
             spatial_guids,
+            #[cfg(any(native_stubs, test))]
+            runtime_graphs: payloads
+                .iter()
+                .filter_map(|payload| match payload {
+                    Some(SavedPayload::Driver(driver)) => Some(driver.definition()),
+                    _ => None,
+                })
+                .collect(),
             saved_payload_count: payloads.len(),
             payloads,
             object_handles: HashMap::new(),
@@ -630,9 +640,8 @@ impl SavedNativeReader {
             runtime_driver_hosts: HashMap::new(),
             #[cfg(native_stubs)]
             sacs_drivers: HashMap::new(),
-            #[cfg(any(native_stubs, test))]
-            runtime_graphs: HashMap::new(),
             pending_sacs_entries: Vec::new(),
+            sacs_random: sacs::random_stream(),
             resolved: BTreeMap::new(),
             unimplemented: BTreeMap::new(),
             unresolved: UnresolvedPayloads::default(),
@@ -1441,33 +1450,7 @@ pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) 
     }
 }
 
-/// Records a supported entry request without updating the active SACS state.
-pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
-    let Ok(mut readers) = READERS.lock() else {
-        return;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return;
-    };
-    let world = &reader.world;
-    let queued = live_driver(
-        &mut reader.runtime_drivers,
-        &reader.object_handles,
-        &mut reader.payloads,
-        handle,
-    )
-    .and_then(|driver| {
-        driver.queue_initial_enter(actor, state, |guid| world.handle_for_guid(guid).is_some())
-    });
-    match queued {
-        Some(true) => reader.pending_sacs_entries.push(handle),
-        Some(false) => {}
-        None => {
-            let count = reader.unimplemented.entry(SACS_ENTER_STATE).or_default();
-            *count = count.saturating_add(1);
-        }
-    }
-}
+pub(crate) use sacs::{enter_sacs_state, update_sacs};
 
 /// A driver acquired at runtime or restored from the save.
 fn live_driver<'a>(
@@ -1485,35 +1468,6 @@ fn live_driver<'a>(
     }
 }
 
-/// Updates the queued SACS drivers in submission order and counts committed entries.
-pub(crate) fn update_sacs() -> usize {
-    let Ok(mut readers) = READERS.lock() else {
-        return 0;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return 0;
-    };
-    let mut applied = 0;
-    for handle in reader.pending_sacs_entries.drain(..) {
-        // A released driver has no live state to update.
-        let Some(driver) = live_driver(
-            &mut reader.runtime_drivers,
-            &reader.object_handles,
-            &mut reader.payloads,
-            handle,
-        ) else {
-            continue;
-        };
-        if driver.apply_initial_enter(|guid| reader.world.handle_for_guid(guid).is_some()) {
-            applied += 1;
-        } else {
-            let count = reader.unimplemented.entry(SACS_ENTER_STATE).or_default();
-            *count = count.saturating_add(1);
-        }
-    }
-    applied
-}
-
 /// Reports whether any live SACS driver still needs an animation update.
 pub(crate) fn has_pending_sacs() -> bool {
     READERS.lock().is_ok_and(|readers| {
@@ -1527,90 +1481,9 @@ pub(crate) fn has_pending_sacs() -> bool {
 }
 
 #[cfg(native_stubs)]
-pub(crate) fn acquire_driver(host: u64, key: Tgi, priority: i32) -> u32 {
-    acquire_driver_with(host, key, priority, |key| {
-        let Ok(bytes) = crate::resources::read_installed_resource(key) else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(
-            oh_formats::save_native::sacs::parse_graph_definitions(&bytes)?,
-        )))
-    })
-}
-
-#[cfg(any(native_stubs, test))]
-fn acquire_driver_with(
-    host: u64,
-    key: Tgi,
-    priority: i32,
-    load_graph: impl FnOnce(Tgi) -> Result<Option<Arc<GraphDefinitions>>>,
-) -> u32 {
-    const UNAVAILABLE: u32 = (-9_i32) as u32;
-    const MISSING_SACS: u32 = (-8_i32) as u32;
-    let (world, graph) = {
-        let Ok(readers) = READERS.lock() else {
-            return 0;
-        };
-        let Some(reader) = readers.active.as_ref() else {
-            return UNAVAILABLE;
-        };
-        let Some(object) = reader
-            .world
-            .handle_for_guid(host)
-            .and_then(|id| reader.world.get(id))
-        else {
-            return UNAVAILABLE;
-        };
-        if !object.sacs {
-            return MISSING_SACS;
-        }
-        (reader.handle, reader.runtime_graphs.get(&key).cloned())
-    };
-    if key.type_id != oh_formats::save_native::sacs::GRAPH_TYPE {
-        return UNAVAILABLE;
-    }
-    let graph = match graph {
-        Some(graph) => Ok(Some(graph)),
-        None => load_graph(key),
-    };
-
-    let Ok(mut readers) = READERS.lock() else {
-        return 0;
-    };
-    let Readers {
-        active,
-        last_object_slot,
-        ..
-    } = &mut *readers;
-    let Some(reader) = active.as_mut().filter(|reader| reader.handle == world) else {
-        return UNAVAILABLE;
-    };
-    let graph = match graph {
-        Ok(Some(graph)) => graph,
-        Ok(None) => return UNAVAILABLE,
-        Err(_) => {
-            let count = reader
-                .unimplemented
-                .entry("SACS_AcquireDriverNoYieldImpl")
-                .or_default();
-            *count = count.saturating_add(1);
-            return UNAVAILABLE;
-        }
-    };
-    let Some(slot) = last_object_slot
-        .checked_add(1)
-        .filter(|slot| *slot <= READER_SLOT_MASK)
-    else {
-        return 0;
-    };
-    let graph = Arc::clone(reader.runtime_graphs.entry(key).or_insert(graph));
-    let driver = SavedDriver::new_runtime(key, graph, priority);
-    let handle = (u32::from(DRIVER_TAG) << 24) | slot;
-    reader.runtime_drivers.insert(handle, driver);
-    reader.runtime_driver_hosts.insert(handle, host);
-    *last_object_slot = slot;
-    handle
-}
+pub(crate) use sacs::acquire::acquire_driver;
+#[cfg(test)]
+use sacs::acquire::acquire_driver_with;
 
 #[cfg(native_stubs)]
 pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
@@ -6737,6 +6610,9 @@ mod tests {
             None,
         );
         let graph = Arc::new(GraphDefinitions {
+            transitions: Default::default(),
+            priority: 0,
+            overlay: 0,
             name: 1,
             actors: [2].into(),
             parameters: [(3, 4)].into(),
@@ -7010,6 +6886,9 @@ mod tests {
         let enter = 0x8d31_b469;
         let facial = acquire_driver_with(guid, facial_idle, -2, |_| {
             Ok(Some(Arc::new(GraphDefinitions {
+                transitions: Default::default(),
+                priority: 0,
+                overlay: 0,
                 name: 1,
                 actors: [actor].into(),
                 parameters: BTreeMap::new(),
@@ -7026,12 +6905,19 @@ mod tests {
         assert!(has_pending_sacs());
         release_object(cancelled, 0x20);
         assert!(!has_pending_sacs());
+        assert_eq!(sacs::request_state(cancelled, actor, enter, 0, 0, 0, 0), -2);
+        assert_eq!(sacs::request_state(facial, actor, enter, 0, 0, 0, 0), -1);
         enter_sacs_state(facial, actor, enter);
         enter_sacs_state(facial, actor, enter);
         assert!(has_pending_sacs());
         assert_eq!(update_sacs(), 1);
         assert!(!has_pending_sacs());
         assert_eq!(update_sacs(), 0);
+        assert_eq!(
+            sacs::request_state(facial, actor.wrapping_add(1), enter, 0, 0, 0, 0),
+            -5
+        );
+        assert_eq!(sacs::request_state(facial, actor, 19, 0, 0, 0, 0), -3);
 
         assert!(replacement.unresolved()?.is_empty());
         assert!(can_post_load(replacement_handle));
@@ -7046,7 +6932,7 @@ mod tests {
                 .get("Slots_DetachFromParentImpl"),
             Some(&1)
         );
-        record_unimplemented("SACS_RequestStateImpl");
+        record_unimplemented("SACS_PauseImpl");
         assert!(!can_post_load(replacement_handle));
         release_object(route, 0x20);
         assert!(with_route(route, |_| ()).is_some());

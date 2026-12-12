@@ -1,0 +1,241 @@
+//! Schedule driver mutations while the world is borrowed. Run script
+//! delegates only after releasing it, including for synchronous notifications.
+
+use super::{live_driver, record_unimplemented, Reader, READERS, SACS_ENTER_STATE};
+use crate::route_search::scoring::NativeRandom;
+#[cfg(native_stubs)]
+use crate::saved_sacs::TrackChange;
+use crate::saved_sacs::{Bridge, Frame, SavedDriver};
+
+#[cfg(any(native_stubs, test))]
+pub(crate) mod acquire;
+
+const REQUEST: &str = "SACS_RequestStateImpl";
+const ENSURE_ANIMATION: u32 = 0x200;
+
+pub(crate) fn default_priority(handle: u32) -> u32 {
+    super::with_driver(handle, |driver| driver.default_priority()).unwrap_or((-3_i32) as u32)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn set_text(handle: u32, name: u32, value: Option<Vec<u16>>) {
+    if super::with_driver(handle, |driver| {
+        driver.set_param_text(name, value.as_deref())
+    })
+    .is_some_and(|result| result.is_err())
+    {
+        record_unimplemented("SACS_SetParamStringImpl");
+    }
+}
+
+pub(super) fn random_stream() -> NativeRandom {
+    #[cfg(native_stubs)]
+    let seed = crate::random::configured_seed().unwrap_or_else(crate::random::clock_seed);
+    #[cfg(not(native_stubs))]
+    let seed = 1;
+    NativeRandom::new(seed)
+}
+
+fn unsupported(reader: &mut Reader, entry: &'static str) {
+    let count = reader.unimplemented.entry(entry).or_default();
+    *count = count.saturating_add(1);
+}
+
+fn schedule(reader: &mut Reader, handle: u32) {
+    if !reader.pending_sacs_entries.contains(&handle) {
+        reader.pending_sacs_entries.push(handle);
+    }
+}
+
+fn commit(reader: &mut Reader, frame: &mut Frame) {
+    for bridge in frame.release.drain(..) {
+        let (handle, actor) = match bridge {
+            Bridge::Live(handle, actor) => (handle, actor),
+            Bridge::Saved(ordinal, actor) => {
+                let Some((&handle, _)) = reader
+                    .object_handles
+                    .iter()
+                    .find(|(_, value)| **value == ordinal)
+                else {
+                    continue;
+                };
+                (handle, actor)
+            }
+        };
+        if driver(reader, handle).is_some_and(|driver| driver.resume_bridge(actor)) {
+            schedule(reader, handle);
+        }
+    }
+    #[cfg(native_stubs)]
+    for change in frame.changes.drain(..) {
+        let object = match change {
+            TrackChange::StopAll { object }
+            | TrackChange::Stop { object, .. }
+            | TrackChange::Play { object, .. } => object,
+        };
+        frame.changed.insert(object);
+        let applied = reader
+            .components
+            .get_mut(&object)
+            .is_some_and(|components| components.apply_sacs(change));
+        if !applied && reader.world.handle_for_guid(object).is_some() {
+            unsupported(reader, REQUEST);
+        }
+    }
+}
+
+fn deliver(frame: Frame) {
+    #[cfg(native_stubs)]
+    for guid in frame.changed {
+        if !super::component_queries::playback::dispatch_finished(guid) {
+            record_unimplemented("Animation_SetPMAAnimationFinishedCallback");
+        }
+    }
+    for event in frame.events {
+        if !event.dispatch() {
+            record_unimplemented("EventQueue_OnNativeEvent");
+        }
+    }
+}
+
+fn driver(reader: &mut Reader, handle: u32) -> Option<&mut SavedDriver> {
+    live_driver(
+        &mut reader.runtime_drivers,
+        &reader.object_handles,
+        &mut reader.payloads,
+        handle,
+    )
+}
+
+pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
+    let mut frame = Frame::default();
+    {
+        let Ok(mut readers) = READERS.lock() else {
+            return;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return;
+        };
+        let world = &reader.world;
+        let Some(driver) = live_driver(
+            &mut reader.runtime_drivers,
+            &reader.object_handles,
+            &mut reader.payloads,
+            handle,
+        ) else {
+            return;
+        };
+        if !driver.needs_update()
+            && driver
+                .queue_initial_enter(actor, state, |guid| world.handle_for_guid(guid).is_some())
+                .is_some()
+        {
+            schedule(reader, handle);
+        } else if driver.enter(actor, state, &mut frame) {
+            if driver.needs_update() {
+                schedule(reader, handle);
+            }
+        } else {
+            unsupported(reader, SACS_ENTER_STATE);
+        }
+    }
+    deliver(frame);
+}
+
+pub(crate) fn request_state(
+    handle: u32,
+    actor: u32,
+    state: u32,
+    flags: u32,
+    _timeout: u32,
+    bridge: u32,
+    bridge_actor: u32,
+) -> i32 {
+    let mut frame = Frame::default();
+    let result = {
+        let Ok(mut readers) = READERS.lock() else {
+            return -2;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return -2;
+        };
+        // Managed code applies timeout checks to heartbeat events. Only a
+        // resolved bridge creates a state-arrival callback at this boundary.
+        if bridge_actor != 0 && driver(reader, bridge).is_some() {
+            frame.bridge = Some((bridge, bridge_actor));
+        }
+        let Some(item) = driver(reader, handle) else {
+            return -2;
+        };
+        let result = item.request(actor, state, flags, &mut frame);
+        let scheduled = item.needs_update();
+        if scheduled && flags & ENSURE_ANIMATION != 0 {
+            reader
+                .pending_sacs_entries
+                .retain(|previous| *previous != handle);
+            advance_driver(reader, handle, &mut frame);
+        } else if scheduled {
+            schedule(reader, handle);
+        }
+        commit(reader, &mut frame);
+        result
+    };
+    deliver(frame);
+    result
+}
+
+pub(crate) fn update_sacs() -> usize {
+    let mut frame = Frame::default();
+    let mut applied = 0;
+    {
+        let Ok(mut readers) = READERS.lock() else {
+            return 0;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return 0;
+        };
+        for handle in std::mem::take(&mut reader.pending_sacs_entries) {
+            if advance_driver(reader, handle, &mut frame) {
+                applied += 1;
+            }
+            commit(reader, &mut frame);
+        }
+    }
+    deliver(frame);
+    applied
+}
+
+fn advance_driver(reader: &mut Reader, handle: u32, frame: &mut Frame) -> bool {
+    let world = &reader.world;
+    let Some(driver) = live_driver(
+        &mut reader.runtime_drivers,
+        &reader.object_handles,
+        &mut reader.payloads,
+        handle,
+    ) else {
+        return false;
+    };
+    let live = |guid| world.handle_for_guid(guid).is_some();
+    if !driver.needs_update() {
+        if driver.apply_initial_enter(live) {
+            return true;
+        }
+        unsupported(reader, SACS_ENTER_STATE);
+        return false;
+    }
+    // The manager retries a driver while it asks for another immediate
+    // update. Unconsumed work after ten passes goes back on the next frame.
+    for _ in 0..10 {
+        if !driver.advance(frame, live, || reader.sacs_random.unit()) {
+            unsupported(reader, REQUEST);
+            return false;
+        }
+        if !driver.ready() {
+            break;
+        }
+    }
+    if driver.needs_update() {
+        schedule(reader, handle);
+    }
+    true
+}

@@ -1,0 +1,397 @@
+use super::super::{key_bytes, SavedComponents};
+use super::*;
+
+fn key(instance: u64) -> Tgi {
+    Tgi {
+        type_id: 0,
+        group: 9,
+        instance,
+    }
+}
+
+fn resource(frames: u16, step: f32) -> Vec<u8> {
+    let mut body = Vec::from(*b"_pilC3S_");
+    for word in [
+        2,
+        0,
+        step.to_bits(),
+        u32::from(frames),
+        0,
+        0,
+        48,
+        56,
+        48,
+        54,
+    ] {
+        body.extend(word.to_le_bytes());
+    }
+    body.extend(b"pose\0\0\0\0");
+    let mut bytes = vec![0; 56];
+    bytes[8..12].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    bytes[12..16].copy_from_slice(&44u32.to_le_bytes());
+    bytes.extend(body);
+    bytes
+}
+
+fn actor(id: u64, speed: f32, notify: bool) -> Actor {
+    Actor {
+        key: clip_key(key(id)),
+        duration: Some(duration(&resource(5, 0.125)).unwrap()),
+        speed,
+        notify,
+        looping: false,
+        seconds: 0.,
+    }
+}
+
+#[test]
+fn uses_the_clip_type_and_preserves_the_group_and_the_full_instance() {
+    let key = key(0xfedc_ba98_7654_3210);
+    let request = clip_key(key_from_bytes(key_bytes(Some(key))));
+    assert_eq!(
+        request,
+        Tgi {
+            type_id: oh_formats::types::CLIP,
+            ..key
+        }
+    );
+    assert_eq!(duration(&resource(5, 0.125)).unwrap(), 0.5);
+    assert_eq!(duration(&resource(1, 0.125)).unwrap(), 0.);
+    assert!(duration(&resource(2, 0.)).is_err());
+    assert!(duration(&resource(3, 0.1)[..64]).is_err());
+}
+
+#[test]
+fn non_yielding_replaces_the_track_and_keeps_its_final_pose() {
+    let mut owner = SavedComponents::created_sim(key(2), true);
+    let tracks = owner.animation_mut().unwrap();
+    tracks.hold(3, key(9));
+    tracks.hold(10_000, key(7));
+    tracks.play(10_000, actor(8, 2., false));
+    let first_frame = Arc::clone(&tracks.samples);
+    tracks.advance(0.125);
+    assert!(tracks.has(10_000));
+    assert_eq!(tracks.samples[1].seconds, 0.25);
+    assert_eq!(tracks.samples[1].clip_instance, 8);
+    assert_eq!(tracks.samples[1].weight, 1.);
+    assert_eq!(first_frame[1].seconds, 0.);
+    tracks.advance(0.125);
+    tracks.advance(0.5);
+    assert_eq!(tracks.samples[1].seconds, 0.5);
+    assert_eq!(tracks.take_finished(), 0);
+    assert!(tracks.has(10_000));
+    tracks.stop(10_000);
+    assert_eq!(tracks.samples.as_ref(), &first_frame[..1]);
+    assert!(owner.has_pose());
+    owner.animation_mut().unwrap().stop(3);
+    assert!(!owner.has_pose());
+}
+
+#[test]
+fn yielding_queues_one_successor_and_reports_replaced_waiters_once() {
+    let mut tracks = AnimationTracks::default();
+    tracks.play(5, actor(1, 1., true));
+    tracks.play(5, actor(2, 1., true));
+    tracks.play(5, actor(3, 2., true));
+    assert_eq!(tracks.take_finished(), 1);
+    assert_eq!(tracks.samples[0].clip_instance, 1);
+    tracks.advance(0.5);
+    assert_eq!(tracks.take_finished(), 0);
+    tracks.advance(0.125);
+    assert_eq!(tracks.take_finished(), 1);
+    assert_eq!(tracks.samples[0].clip_instance, 3);
+    assert_eq!(tracks.samples[0].seconds, 0.25);
+    tracks.advance(0.25);
+    assert_eq!(tracks.take_finished(), 1);
+    tracks.advance(1.);
+    assert_eq!(tracks.take_finished(), 0);
+    tracks.hold(5, key(4));
+    assert_eq!(tracks.take_finished(), 0);
+    assert_eq!(tracks.samples[0].seconds, 0.);
+}
+
+#[test]
+fn pose_and_stop_cancel_both_running_and_queued_controllers() {
+    let mut tracks = AnimationTracks::default();
+    tracks.play(5, actor(1, 1., true));
+    tracks.play(5, actor(2, 1., true));
+    tracks.hold(5, key(4));
+    assert_eq!(tracks.take_finished(), 2);
+    tracks.play(5, actor(6, 1., true));
+    assert_eq!(tracks.samples[0].clip_instance, 4);
+    tracks.advance(0.125);
+    assert_eq!(tracks.samples[0].clip_instance, 6);
+    tracks.play(8, actor(8, 1., true));
+    tracks.cancel_playback();
+    assert_eq!(tracks.take_finished(), 2);
+    assert_eq!(tracks.take_finished(), 0);
+}
+
+#[test]
+fn missing_clip_cannot_contribute_an_evaluation_node() {
+    let mut tracks = AnimationTracks::default();
+    tracks.hold(5, key(8));
+    let mut missing = actor(1, 1., true);
+    missing.duration = None;
+    tracks.play(5, missing);
+    tracks.advance(0.);
+    assert!(!tracks.has(5));
+    assert!(tracks.samples.is_empty());
+    tracks.advance(1.);
+    assert_eq!(tracks.take_finished(), 0);
+    tracks.stop(5);
+    assert_eq!(tracks.take_finished(), 1);
+}
+
+#[test]
+fn non_positive_scale_does_not_advance_and_explicit_loops_keep_the_endpoint() {
+    for speed in [0., -1.] {
+        let mut tracks = AnimationTracks::default();
+        tracks.play(4, actor(3, speed, true));
+        tracks.advance(0.25);
+        assert_eq!(tracks.samples[0].seconds, 0.);
+        assert_eq!(tracks.take_finished(), 1);
+    }
+    let mut tracks = AnimationTracks::default();
+    let mut looping = actor(1, 1., false);
+    looping.looping = true;
+    tracks.play(4, looping);
+    tracks.advance(0.5);
+    assert_eq!(tracks.samples[0].seconds, 0.5);
+    tracks.advance(0.25);
+    assert_eq!(tracks.samples[0].seconds, 0.25);
+    tracks.stop(4);
+    assert!(!tracks.has(4));
+    assert!(tracks.samples.is_empty());
+}
+
+#[test]
+fn mounted_clip_advances_and_notifies_managed_code_outside_the_world_lock() -> anyhow::Result<()> {
+    use crate::saved_native_reader::{SavedNativeReader, TEST_WORLD};
+    use oh_dbpf::{Package, PackageWriter};
+    use oh_world::native_objects::{NativeObjectState, NativeObjects};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FINISHED: AtomicU64 = AtomicU64::new(0);
+    extern "system" fn register(_: *mut c_void) -> i32 {
+        1
+    }
+    extern "system" fn finish(guid: u64) -> i32 {
+        if READERS.try_lock().is_err() {
+            return 0;
+        }
+        FINISHED.store(guid, Ordering::Release);
+        1
+    }
+
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guid = 0xfedc_ba98_7654_3210;
+    let clip = key(0x1111_2222_3333_4444);
+    let named = Tgi {
+        type_id: oh_formats::types::CLIP,
+        group: 1 << 27,
+        instance: crate::clip_ids::clip_instance_from_name("a_fixture_x").unwrap(),
+    };
+    let mut writer = PackageWriter::new();
+    writer.add(clip_key(clip), &resource(5, 0.125), true)?;
+    writer.add(named, &resource(5, 0.125), true)?;
+    let data = Arc::new(Package::from_bytes(writer.finish()?)?);
+    let _overlay = crate::save_resource_scope::mount_saved_world(data, None, None)?;
+    let resolved = crate::clip_ids::named_instance(Some("a_fixture_x".into()));
+    assert_eq!(resolved, named.instance);
+    assert_eq!(crate::clip_ids::clip_exists(resolved, named.group), 1);
+    assert_eq!(crate::clip_ids::clip_exists(resolved, 0), 0);
+    assert_eq!(
+        crate::clip_ids::clip_exists(resolved ^ (1 << 63), named.group),
+        0
+    );
+    let world = NativeObjects::from_saved([NativeObjectState {
+        guid,
+        group: 13,
+        group_origin: [0.; 3],
+        group_heading: 0.,
+        destination_frame: None,
+        spatial: Default::default(),
+        sacs: false,
+        audio: false,
+        lighting_dimmer: None,
+        catalog: None,
+        preset: None,
+        visual: None,
+        slot_resource: None,
+        managed_record: None,
+        location: None,
+        transform: None,
+    }])?;
+    let _mount = SavedNativeReader::mount(world, [], vec![], 13, vec![], Default::default(), None)?;
+    let replace_owner = |animation| {
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .components
+            .insert(guid, SavedComponents::created_sim(key(12), animation));
+    };
+    let bytes = key_bytes(Some(clip));
+    replace_owner(false);
+    play_animation(guid, 10_000, bytes, 1., false);
+    assert_eq!(super::super::has_animation(guid, 10_000), 0);
+    replace_owner(true);
+    assert_eq!(
+        oh_animation_enable_finished(Some(register), Some(finish)),
+        1
+    );
+    set_finished_callback(std::ptr::null_mut());
+    play_animation(guid, 10_000, bytes, 2., true);
+    assert_eq!(super::super::has_animation(guid, 10_000), 1);
+    assert!(advance(0.125));
+    let samples = || {
+        READERS.lock().unwrap().active.as_ref().unwrap().components[&guid]
+            .samples()
+            .unwrap()
+    };
+    let before = samples();
+    assert_eq!(before[0].seconds, 0.25);
+    assert_eq!(before[0].clip_group, clip.group);
+    assert_eq!(before[0].clip_instance, clip.instance);
+    assert_eq!(FINISHED.load(Ordering::Acquire), 0);
+    assert!(advance(0.25));
+    assert_eq!(FINISHED.swap(0, Ordering::AcqRel), guid);
+    assert_eq!(before[0].seconds, 0.25);
+    assert_eq!(samples()[0].seconds, 0.75);
+    assert!(advance(0.1));
+    assert_eq!(FINISHED.load(Ordering::Acquire), 0);
+    play_animation(guid, 10_000, bytes, 1., true);
+    super::super::play_pose(guid, 10_000, bytes);
+    assert_eq!(FINISHED.load(Ordering::Acquire), guid);
+    assert!(matches!(
+        with_components(guid, |components| {
+            components.animation_mut().unwrap().start(clip, 7, 1., true)
+        }),
+        Known::Saved(true)
+    ));
+    assert!(advance(0.75));
+    assert_eq!(samples()[0].seconds, 0.25);
+    assert_eq!(samples()[1].seconds, 0.);
+
+    // Stopping the entire object must wake a yielding request exactly once
+    // even if both active and queued tracks refer to the same resource.
+    FINISHED.store(0, Ordering::Release);
+    play_animation(guid, 7, bytes, 1., true);
+    super::super::stop_all_animation(guid);
+    assert_eq!(FINISHED.swap(0, Ordering::AcqRel), guid);
+    assert!(samples().is_empty());
+    super::super::stop_all_animation(guid);
+    assert_eq!(FINISHED.load(Ordering::Acquire), 0);
+    drive_jazz(guid, named)?;
+    Ok(())
+}
+
+fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
+    use crate::saved_native_reader::{
+        enter_sacs_state, has_pending_sacs, sacs::request_state, update_sacs,
+    };
+    use crate::saved_sacs::SavedDriver;
+    use oh_formats::save_native::sacs::{Action, ClipSource, GraphDefinitions, State};
+    let mask = Tgi {
+        type_id: oh_formats::types::TRACK_MASK,
+        group: 6,
+        instance: 765,
+    };
+    let enter = State {
+        flags: 3,
+        successors: vec![2],
+        overlay: 6,
+        roots: Vec::new(),
+        nodes: Default::default(),
+    };
+    let play = State {
+        flags: 1,
+        successors: vec![1],
+        overlay: 6,
+        roots: vec![8],
+        nodes: [(
+            8,
+            Action::Animate {
+                actor: 4,
+                clip: Some(ClipSource::Template("a_{AnimClipName}_x".into())),
+                mask: Some(mask),
+                flags: 5,
+                priority: 11,
+                speed: 2f32.to_bits(),
+            },
+        )]
+        .into(),
+    };
+    let graph = GraphDefinitions {
+        name: 1,
+        actors: [4].into(),
+        parameters: [(0x5e51_f1a1, 0), (0xa4b4_7a06, 2)].into(),
+        states: [1, 2].into(),
+        transitions: [(1, enter), (2, play)].into(),
+        priority: 10000,
+        overlay: 2,
+        empty_states: [1].into(),
+        play_states: Default::default(),
+    };
+    let mut driver = SavedDriver::new_runtime(key(1), Arc::new(graph), -2);
+    driver.set_actor(4, guid);
+    let handle = 0x2000_0001;
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .runtime_drivers
+        .insert(handle, driver);
+    crate::saved_native_reader::sacs::set_text(
+        handle,
+        0x5e51_f1a1,
+        Some("fixture".encode_utf16().collect()),
+    );
+    enter_sacs_state(handle, 4, 1);
+    assert_eq!(update_sacs(), 1);
+    assert!(!has_pending_sacs());
+    assert_eq!(request_state(handle, 4, 2, 0x40, 0, 0, 0), 0);
+    assert_eq!(super::super::has_animation(guid, 11), 0);
+    assert_eq!(update_sacs(), 1);
+    assert_eq!(super::super::has_animation(guid, 11), 1);
+    assert!(advance(0.125));
+    assert!(has_pending_sacs());
+    let sample = || {
+        READERS.lock().unwrap().active.as_ref().unwrap().components[&guid]
+            .samples()
+            .unwrap()[0]
+    };
+    assert_eq!(sample().seconds, 0.25);
+    assert_eq!(sample().clip_group, clip.group);
+    assert_eq!(sample().clip_instance, clip.instance);
+    assert_eq!(sample().mask.key(), Some(mask));
+    assert!(advance(0.25));
+    assert_eq!(update_sacs(), 1);
+    assert!(!has_pending_sacs());
+    assert_eq!(request_state(handle, 4, 1, 0x200, 0, 0, 0), 0);
+    assert_eq!(request_state(handle, 4, 2, 0x200, 0, 0, 0), 0);
+    assert_eq!(sample().seconds, 0.);
+    assert!(has_pending_sacs());
+    play_animation(guid, 11, key_bytes(Some(clip)), 1., false);
+    assert_eq!(update_sacs(), 1);
+    assert!(!has_pending_sacs());
+    assert!(advance(0.125));
+    assert_eq!(sample().seconds, 0.125);
+    assert_eq!(sample().mask.key(), None);
+    assert!(READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .unimplemented
+        .is_empty());
+    Ok(())
+}

@@ -2,12 +2,41 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 const TAG: u32 = 0x2200_0000;
 const SLOT_MASK: u32 = 0x00ff_ffff;
 
 static QUEUES: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+
+type Sink = extern "system" fn(*mut c_void, u32, u32, u32, *const u16, i32) -> i32;
+static SINK: OnceLock<Sink> = OnceLock::new();
+
+/// Registers the managed adapter for the queue's private delegate type.
+#[no_mangle]
+pub extern "system" fn oh_sacs_enable_events(sink: Option<Sink>) -> i32 {
+    i32::from(sink.is_some_and(|sink| SINK.set(sink).is_ok()))
+}
+
+/// Events are collected while updating the driver and delivered outside
+/// the world lock. The delegate can wake a task or release the queue.
+pub(crate) struct Event {
+    pub queue: Arc<SavedEventQueue>,
+    pub key: [u32; 3],
+    pub message: Vec<u16>,
+}
+
+impl Event {
+    pub(crate) fn dispatch(&self) -> bool {
+        let [family, subtype, id] = self.key;
+        self.queue.with_callback(|object| {
+            let (Some(sink), Ok(length)) = (SINK.get(), i32::try_from(self.message.len())) else {
+                return false;
+            };
+            sink(object, family, subtype, id, self.message.as_ptr(), length) == 1
+        })
+    }
+}
 
 type RefCount = unsafe extern "system" fn(*mut c_void) -> u32;
 
@@ -19,8 +48,8 @@ struct UnknownVtable {
 }
 
 struct Callback {
-    // The owned reference keeps the CLR COM callable wrapper alive. Only COM reference
-    // counting crosses this boundary; the queue does not execute managed callbacks here.
+    // The owned reference keeps the CLR COM callable wrapper alive even
+    // if a callback detaches its own queue.
     object: usize,
     release: RefCount,
 }
@@ -45,10 +74,19 @@ impl Drop for Callback {
 
 /// The registry and each attached driver hold independent references to the queue.
 pub(crate) struct SavedEventQueue {
-    callback: Mutex<Option<Callback>>,
+    callback: Mutex<Option<Arc<Callback>>>,
 }
 
 impl SavedEventQueue {
+    fn with_callback(&self, action: impl FnOnce(*mut c_void) -> bool) -> bool {
+        let callback = self
+            .callback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        callback.map_or(true, |callback| action(callback.object as *mut c_void))
+    }
+
     fn detach(&self) {
         let callback = self
             .callback
@@ -89,7 +127,7 @@ pub(crate) unsafe fn create(callback: *mut c_void) -> u32 {
         callback: Mutex::new(if callback.is_null() {
             None
         } else {
-            Some(unsafe { Callback::retain(callback) })
+            Some(Arc::new(unsafe { Callback::retain(callback) }))
         }),
     });
     QUEUES
@@ -149,6 +187,29 @@ mod tests {
         add_ref,
         release: release_ref,
     };
+
+    #[test]
+    fn delivery_survives_a_reentrant_release_but_subsequent_events_stop() {
+        let mut callback = FakeObject {
+            vtable: &VTABLE,
+            refs: AtomicU32::new(1),
+        };
+        let pointer = ptr::from_mut(&mut callback).cast();
+        let handle = unsafe { create(pointer) };
+        let attached = retain(handle).unwrap();
+        let mut calls = 0;
+        let mut sink = |object: *mut c_void| {
+            calls += 1;
+            assert_eq!(object, pointer);
+            release(handle);
+            assert_eq!(callback.refs.load(Ordering::SeqCst), 2);
+            true
+        };
+        assert!(attached.with_callback(&mut sink));
+        assert_eq!(callback.refs.load(Ordering::SeqCst), 1);
+        assert!(attached.with_callback(&mut sink));
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn releases_callback_without_destroying_a_driver_retained_queue() {

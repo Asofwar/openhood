@@ -337,6 +337,9 @@ namespace OpenHood.Compat
             ResourceBridge.Enable();
             Stage("bind script window events");
             UiEventBridge.Enable();
+            SacsEventBridge.Enable();
+            Stage("bind animation completion");
+            AnimationPlaybackBridge.Enable();
             Stage("bind camera follow events");
             CameraFollowBridge.Enable();
             Stage("bind sound finished callbacks");

@@ -14,6 +14,9 @@ use super::{record_unimplemented, saved_point_lot, READERS};
 use crate::saved_world_objects::SavedWorldObject;
 use crate::sim_frame::SimSampleV1;
 
+pub(crate) mod playback;
+
+const LOOK_ATS_HIDDEN: u32 = 1 << 13;
 const DISCONTINUOUS_PARENTING_OFF: u32 = 1 << 17;
 const SCUBA: u32 = 1 << 19;
 const SCUBA_ROUTE: u32 = 1 << 20;
@@ -25,7 +28,7 @@ pub(crate) struct AnimationTracks {
     /// A non-null controller need not itself contribute a CLIP.
     occupied: BTreeSet<u32>,
     samples: Arc<[SimSampleV1]>,
-    held: bool,
+    playback: playback::Playback,
     /// Live flags initialized when the Animation component is constructed.
     flags: u32,
 }
@@ -35,7 +38,7 @@ impl Default for AnimationTracks {
         Self {
             occupied: BTreeSet::new(),
             samples: Arc::default(),
-            held: false,
+            playback: playback::Playback::default(),
             flags: 8,
         }
     }
@@ -46,21 +49,11 @@ impl AnimationTracks {
         self.occupied.contains(&priority)
     }
 
-    fn hold(&mut self, priority: u32, clip: Tgi) {
-        self.occupied.insert(priority);
-        self.held = true;
-        let mut samples = self.samples.to_vec();
-        samples.retain(|sample| sample.priority != priority);
-        samples.push(SimSampleV1 {
-            priority,
-            clip_group: clip.group,
-            clip_instance: clip.instance,
-            seconds: 0.,
-            weight: 1.,
-            ..Default::default()
-        });
-        samples.sort_by_key(|sample| sample.priority);
-        self.samples = samples.into();
+    fn stop_all(&mut self) {
+        self.occupied.clear();
+        self.samples = Arc::default();
+        self.cancel_playback();
+        self.flags |= 0x40;
     }
 
     fn set_flag(&mut self, flag: u32, enabled: bool) {
@@ -119,12 +112,50 @@ impl SavedComponents {
     }
 
     pub(crate) fn has_pose(&self) -> bool {
-        self.animation.as_ref().is_some_and(|tracks| tracks.held)
+        self.animation
+            .as_ref()
+            .is_some_and(AnimationTracks::has_live_pose)
+    }
+
+    pub(super) fn animation_mut(&mut self) -> Option<&mut AnimationTracks> {
+        self.animation.as_mut()
+    }
+
+    pub(super) fn apply_sacs(&mut self, change: crate::saved_sacs::TrackChange) -> bool {
+        use crate::saved_sacs::TrackChange;
+        let Some(tracks) = self.animation.as_mut() else {
+            return !matches!(change, TrackChange::Play { .. });
+        };
+        match change {
+            TrackChange::StopAll { .. } => tracks.stop_all(),
+            TrackChange::Stop { priority, .. } => {
+                if tracks.occupied.contains(&priority) {
+                    tracks.stop(priority);
+                    tracks.flags |= 0x40;
+                }
+            }
+            TrackChange::Play {
+                clip,
+                priority,
+                speed,
+                ticket,
+                ..
+            } => {
+                return tracks.start_sacs(clip, priority, speed, ticket);
+            }
+        }
+        true
     }
 
     fn set_scuba(&mut self, enabled: bool) {
         if let Some(tracks) = self.animation.as_mut() {
             tracks.set_flag(SCUBA, enabled);
+        }
+    }
+
+    fn set_look_ats_hidden(&mut self, hidden: bool) {
+        if let Some(tracks) = self.animation_mut() {
+            tracks.set_flag(LOOK_ATS_HIDDEN, hidden);
         }
     }
 
@@ -220,15 +251,28 @@ pub(crate) fn has_animation(guid: u64, priority: u32) -> u8 {
     }
 }
 
+/// Detaches every controller from this object's Animation component.
+/// SACS drivers keep their current state and can schedule new controllers.
+pub(crate) fn stop_all_animation(guid: u64) {
+    let known = with_components(guid, |components| {
+        if let Some(tracks) = components.animation.as_mut() {
+            tracks.stop_all();
+        }
+    });
+    if matches!(known, Known::Unmodelled) || !playback::dispatch_finished(guid) {
+        record_unimplemented("Animation_StopAllAnimation");
+    }
+}
+
 /// `Animation_PlayPose`: holds the clip on the track with this priority.
 pub(crate) fn play_pose(guid: u64, priority: u32, clip: [u8; 16]) {
     let clip = key_from_bytes(clip);
     let known = with_components(guid, |components| {
-        if let Some(tracks) = components.animation.as_mut() {
+        if let Some(tracks) = components.animation_mut() {
             tracks.hold(priority, clip);
         }
     });
-    if matches!(known, Known::Unmodelled) {
+    if matches!(known, Known::Unmodelled) || !playback::dispatch_finished(guid) {
         record_unimplemented("Animation_PlayPose");
     }
 }
@@ -243,6 +287,15 @@ pub(crate) fn force_discontinuous_on_parenting(guid: u64, enabled: bool) {
     });
     if matches!(known, Known::Unmodelled) {
         record_unimplemented("Animation_EnableDisableForceDiscontinuousOnParenting");
+    }
+}
+
+/// Suppress the look-at target when evaluating the pose. The target and
+/// the playing controllers stay attached to the component.
+pub(crate) fn set_look_ats_hidden(guid: u64, hidden: bool) {
+    let known = with_components(guid, |components| components.set_look_ats_hidden(hidden));
+    if matches!(known, Known::Unmodelled) {
+        record_unimplemented("Animation_SetLookAtsHidden");
     }
 }
 
@@ -769,6 +822,27 @@ mod tests {
     }
 
     #[test]
+    fn stopping_all_animation_detaches_saved_controllers_and_held_poses() {
+        let mut tracks = AnimationTracks {
+            occupied: [6, 17].into(),
+            flags: 8 | SCUBA | SCUBA_ROUTE,
+            ..Default::default()
+        };
+        tracks.hold(5, key_from_bytes([1; 16]));
+        let previous = Arc::clone(&tracks.samples);
+        tracks.stop_all();
+        tracks.stop_all();
+        assert!(!tracks.has_live_pose());
+        assert!(tracks.occupied.is_empty());
+        assert!(tracks.samples.is_empty());
+        assert_eq!(tracks.flags, 8 | SCUBA | SCUBA_ROUTE | 0x40);
+        assert_eq!(previous.len(), 1);
+        tracks.hold(6, key_from_bytes([2; 16]));
+        assert!(tracks.has(6));
+        assert_eq!(tracks.samples.len(), 1);
+    }
+
+    #[test]
     fn tracks_saved_controllers_and_poses_by_priority() {
         let mut tracks = AnimationTracks {
             occupied: [10_000].into(),
@@ -788,7 +862,7 @@ mod tests {
         assert_eq!(tracks.samples.len(), 2);
         assert_eq!(tracks.samples[1].seconds, 1.);
         tracks.hold(10_000, key_from_bytes([2; 16]));
-        assert!(tracks.held);
+        assert!(tracks.has_live_pose());
         assert_eq!(tracks.samples.len(), 2);
         assert_eq!(tracks.samples[1].seconds, 0.);
         assert_eq!(tracks.samples[1].clip_instance, 0x0202_0202_0202_0202);
@@ -838,6 +912,35 @@ mod tests {
         object.set_scuba(true);
         object.clear_route_body();
         assert_eq!(object.animation_flags(), Some(8 | (1 << 17) | (1 << 19)));
+    }
+
+    #[test]
+    fn look_at_visibility_only_changes_bit_thirteen_of_an_existing_animation() {
+        let mut object = SavedComponents::default();
+        object.set_look_ats_hidden(true);
+        assert_eq!(object.animation_flags(), None);
+
+        let mut tracks = AnimationTracks::default();
+        tracks.force_discontinuous_on_parenting(false);
+        tracks.hold(5, key_from_bytes([7; 16]));
+        object.animation = Some(tracks);
+        object.set_scuba(true);
+        object.set_route_body(false);
+        let original = object.clone();
+        let flags = object.animation_flags().unwrap();
+        assert_eq!(flags & 0x2000, 0);
+        object.set_look_ats_hidden(false);
+        assert_eq!(object, original);
+        object.set_look_ats_hidden(true);
+        object.set_look_ats_hidden(true);
+        assert_eq!(object.animation_flags(), Some(flags | 0x2000));
+        assert_eq!(object.samples(), original.samples());
+        assert!(object.has_pose());
+        object.set_look_ats_hidden(false);
+        assert_eq!(object, original);
+        object.set_look_ats_hidden(true);
+        object.animation_mut().unwrap().stop_all();
+        assert_eq!(object.animation_flags(), Some(flags | 0x2000 | 0x40));
     }
 
     #[test]

@@ -252,6 +252,148 @@ fn play_words(actor: u32, successors: u32) -> Vec<u32> {
 }
 
 #[test]
+fn reads_state_edges_and_actions_without_executing_the_decision_graph() {
+    let graph = play_graph(9, &play_words(0x1000_0001, 0), b"/DGN");
+    let replace = |kind: u32, tag: &[u8; 4], words: &[u32]| {
+        let offset = graph.len() - (play_words(0x1000_0001, 0).len() * 4 + 8);
+        let mut bytes = graph[..offset].to_vec();
+        bytes[108..112].copy_from_slice(&kind.to_le_bytes());
+        bytes[160..164].copy_from_slice(&(8 + 4 * words.len() as u32).to_le_bytes());
+        bytes.extend(tag);
+        put_words(&mut bytes, words);
+        bytes.extend(b"/DGN");
+        sacs::parse_graph_definitions(&bytes).unwrap()
+    };
+    let next = replace(0x02ee_ebdc, b"SNSN", &[0x101, 0x1000_0003]);
+    let state = &next.transitions[&0x60e2_831a];
+    assert_eq!(state.flags, 9);
+    assert_eq!(state.overlay, 6);
+    assert_eq!(state.roots, [0x1000_0005]);
+    assert_eq!(
+        state.nodes[&state.roots[0]],
+        sacs::Action::Next(0x60e2_831a)
+    );
+    let mirror = replace(
+        0x02ee_ebde,
+        b"AcOp",
+        &[0x100, 0x1000_0001, 1, 1, 0, 0, 0, 0],
+    );
+    assert_eq!(
+        mirror.transitions[&0x60e2_831a].nodes[&0x1000_0005],
+        sacs::Action::Mirror {
+            actor: 0xf94f_d9b6,
+            enabled: true,
+            links: vec![]
+        }
+    );
+    for invalid in [
+        vec![0x100, 0x1000_0001, 2, 1, 0, 0, 0, 0],
+        vec![0x100, 0x1000_0001, 1, 1, 0, 0, 0, 1, 0x1000_0006],
+        vec![0x100, 0x1000_0003, 1, 1, 0, 0, 0, 0],
+    ] {
+        let graph = replace(0x02ee_ebde, b"AcOp", &invalid);
+        assert!(graph.transitions.is_empty());
+    }
+    let stop = replace(
+        0x0344_d438,
+        b"Stop",
+        &[
+            0x104,
+            0,
+            7,
+            0,
+            0,
+            0,
+            0,
+            1f32.to_bits(),
+            0x1000_0001,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0xdead_beef,
+            0,
+        ],
+    );
+    assert!(matches!(
+        stop.transitions[&0x60e2_831a].nodes[&0x1000_0005],
+        sacs::Action::Animate {
+            clip: None,
+            priority: 7,
+            actor: 0xf94f_d9b6,
+            ..
+        }
+    ));
+    let invalid = replace(0x02ee_ebdc, b"SNSN", &[0x101, 0x1000_0002]);
+    assert!(invalid.transitions.is_empty());
+    assert!(invalid.states.contains(&0x60e2_831a));
+}
+
+#[test]
+fn reads_parameterized_play_names_with_word_alignment_and_masks() {
+    for text in ["{Part}", "a_{Part}_end", "a_{Part}_tail"] {
+        let mut words = play_words(0x1000_0001, 0);
+        words[1..5].copy_from_slice(&[0x02d5_df12, oh_formats::types::CLIP, 0, 0]);
+        words[5..9].copy_from_slice(&[11, 22, oh_formats::types::TRACK_MASK, 33]);
+        let mut units = text.encode_utf16().collect::<Vec<_>>();
+        words[19] = units.len() as u32;
+        units.push(0);
+        if units.len() % 2 != 0 {
+            units.push(0);
+        }
+        words.splice(
+            20..20,
+            units
+                .chunks_exact(2)
+                .map(|u| u32::from(u[0]) | (u32::from(u[1]) << 16)),
+        );
+        let parsed =
+            |words: &[u32]| sacs::parse_graph_definitions(&play_graph(3, words, b"/DGN")).unwrap();
+        let graph = parsed(&words);
+        assert!(graph.play_states.is_empty());
+        let sacs::Action::Animate {
+            clip: Some(sacs::ClipSource::Template(template)),
+            mask: Some(mask),
+            ..
+        } = &graph.transitions[&0x60e2_831a].nodes[&0x1000_0005]
+        else {
+            panic!("missing animation template");
+        };
+        assert_eq!(template, text);
+        assert_eq!(
+            (mask.type_id, mask.group, mask.instance),
+            (oh_formats::types::TRACK_MASK, 33, 22u64 << 32 | 11)
+        );
+        let mut bad_name = words.clone();
+        let count = words[19] as usize;
+        bad_name[20 + count / 2] |= 1 << (16 * (count % 2));
+        assert!(parsed(&bad_name).transitions.is_empty());
+        words[19] = u32::MAX;
+        assert!(parsed(&words).transitions.is_empty());
+    }
+}
+
+#[test]
+fn masked_fixed_clips_require_the_full_animation_controller() {
+    let mut words = play_words(0x1000_0001, 0);
+    words[1] = 0x02d5_df12;
+    words[5..9].copy_from_slice(&[11, 22, oh_formats::types::TRACK_MASK, 33]);
+    let graph = sacs::parse_graph_definitions(&play_graph(3, &words, b"/DGN")).unwrap();
+    assert!(graph.play_states.is_empty());
+    assert!(matches!(
+        graph.transitions[&0x60e2_831a].nodes[&0x1000_0005],
+        sacs::Action::Animate {
+            clip: Some(sacs::ClipSource::Key(_)),
+            mask: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn reads_the_clips_an_entry_state_starts() {
     let graph =
         sacs::parse_graph_definitions(&play_graph(0x103, &play_words(0x1000_0001, 0), b"/DGN"))
@@ -327,6 +469,16 @@ fn installed_facial_idle_declares_an_empty_enter_state() -> Result<(), Box<dyn s
         .ok_or("missing installed facial_idle graph")?;
     let graph = sacs::parse_graph_definitions(&package.read(entry)?)?;
     assert!(graph.empty_states.contains(&0x8d31_b469));
+    let state = &graph.transitions[&0x8d31_b469];
+    assert!(state
+        .successors
+        .iter()
+        .all(|name| graph.states.contains(name)));
+    assert!(!state.successors.is_empty());
+    assert!(graph.transitions.values().any(|state| state
+        .nodes
+        .values()
+        .any(|node| matches!(node, sacs::Action::Animate { clip: None, .. }))));
     Ok(())
 }
 
@@ -339,7 +491,7 @@ proptest! {
         let _ = sacs::parse_driver(driver_payload(&data));
         let _ = sacs::parse_graph_definitions(&data);
         let mut driver = driver_fixture();
-        let mut graph = graph_fixture(0x1000_0001);
+        let mut graph = play_graph(0x103, &play_words(0x1000_0001, 0), b"/DGN");
         for (slot, value) in edits {
             let driver_slot = slot % driver.len();
             driver[driver_slot] = value;

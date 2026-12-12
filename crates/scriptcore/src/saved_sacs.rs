@@ -1,13 +1,19 @@
 //! Native state for persisted and newly acquired SACS drivers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::save_native::sacs::{Driver, GraphDefinitions};
 
-use crate::saved_event_queues::SavedEventQueue;
+use crate::saved_event_queues::{Event, SavedEventQueue};
+
+mod clip_names;
+mod request;
+#[cfg(any(native_stubs, test))]
+pub(super) use request::TrackChange;
+pub(super) use request::{Bridge, Frame};
 
 pub(crate) const DRIVER_TAG: u8 = 0x20;
 
@@ -26,7 +32,7 @@ const MESSAGE_EVENT: u32 = 2;
 #[derive(Debug, Eq, PartialEq)]
 struct EventFilter {
     key: [u32; 3],
-    persistent: bool,
+    one_shot: bool,
 }
 
 enum DriverSource {
@@ -49,12 +55,22 @@ struct Entry {
     state: u32,
 }
 
+/// Per-instance state shared with the animation controller until completion.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ActiveClip {
+    pub mirrored: bool,
+    pub mask: Option<Tgi>,
+}
+
 /// Owned driver with independent live bindings and shared graph declarations.
 pub(crate) struct SavedDriver {
+    actors: BTreeMap<u32, request::Playback>,
     source: DriverSource,
     graph: Arc<GraphDefinitions>,
     bindings: BTreeMap<u32, u64>,
+    mirrored: BTreeSet<u32>,
     parameters: BTreeMap<u32, u32>,
+    text_parameters: BTreeMap<u32, String>,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
 }
@@ -79,24 +95,45 @@ impl SavedDriver {
                 parameters.insert(name, value);
             }
         }
+        let mut text_parameters = BTreeMap::new();
         for (name, units) in &saved.text_parameters {
             if graph.parameters.contains_key(name) {
                 parameters.insert(*name, text_number(units)?);
+                text_parameters.insert(*name, clip_names::decode(units)?);
             }
         }
         Ok(Self {
+            actors: BTreeMap::new(),
+            mirrored: saved
+                .actors
+                .iter()
+                .filter(|actor| actor.version & 2 != 0)
+                .map(|actor| actor.name)
+                .collect(),
             source: DriverSource::Saved(saved),
             graph,
             bindings,
             parameters,
+            text_parameters,
             event_queue: None,
             filters: Vec::new(),
         })
     }
 
+    /// A restored driver already holds an opened graph in this world.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn definition(&self) -> (Tgi, Arc<GraphDefinitions>) {
+        let key = match &self.source {
+            DriverSource::Saved(saved) => saved.graph,
+            DriverSource::Runtime { key, .. } => *key,
+        };
+        (key, Arc::clone(&self.graph))
+    }
+
     /// Creates a driver with empty live state for a resolved JAZZ graph.
     pub(crate) fn new_runtime(key: Tgi, graph: Arc<GraphDefinitions>, priority: i32) -> Self {
         Self {
+            actors: BTreeMap::new(),
             source: DriverSource::Runtime {
                 key,
                 _priority: if priority < 0 {
@@ -110,7 +147,9 @@ impl SavedDriver {
             },
             graph,
             bindings: BTreeMap::new(),
+            mirrored: BTreeSet::new(),
             parameters: BTreeMap::new(),
+            text_parameters: BTreeMap::new(),
             event_queue: None,
             filters: Vec::new(),
         }
@@ -177,6 +216,7 @@ impl SavedDriver {
         if !self.entry_is_live(entry, &is_live) {
             return None;
         }
+        self.actors.remove(&actor);
         match &mut self.source {
             DriverSource::Runtime { pending, .. } => *pending = Some(entry),
             DriverSource::Saved(saved) => {
@@ -261,6 +301,9 @@ impl SavedDriver {
     /// Records the resolved object associated with a declared actor.
     pub(crate) fn set_actor(&mut self, name: u32, object: u64) {
         if self.has_actor(name) {
+            if self.bindings.get(&name) != Some(&object) {
+                self.actors.remove(&name);
+            }
             self.bindings.insert(name, object);
             if let DriverSource::Saved(saved) = &mut self.source {
                 if let Some(actor) = saved.actors.iter_mut().find(|actor| actor.name == name) {
@@ -286,6 +329,7 @@ impl SavedDriver {
     pub(crate) fn set_param(&mut self, name: u32, value: u32) {
         if self.graph.parameters.contains_key(&name) {
             self.parameters.insert(name, value);
+            self.text_parameters.remove(&name);
             if let DriverSource::Saved(saved) = &mut self.source {
                 saved
                     .text_parameters
@@ -309,19 +353,45 @@ impl SavedDriver {
         (key, &self.bindings)
     }
 
+    /// A zero field matches every value. All matching one-shot keys are
+    /// consumed together, and only one copy is delivered to the queue.
+    fn emit(&mut self, events: &mut Vec<Event>, subtype: u32, id: u32) {
+        let Some(queue) = &self.event_queue else {
+            return;
+        };
+        let key = [0x50, subtype, id];
+        let mut matched = false;
+        self.filters.retain(|filter| {
+            let accepts = filter
+                .key
+                .into_iter()
+                .zip(key)
+                .all(|(want, actual)| want == 0 || want == actual);
+            matched |= accepts;
+            !(accepts && filter.one_shot)
+        });
+        if matched {
+            events.push(Event {
+                queue: Arc::clone(queue),
+                key,
+                message: Vec::new(),
+            });
+        }
+    }
+
     /// Records the three-field filter key and its persistence for the event dispatcher.
     pub(crate) fn update_event_filter(
         &mut self,
-        actor: u32,
+        family: u32,
         event: u32,
         filter: u32,
         operation: u32,
     ) {
-        let key = [actor, event, filter];
+        let key = [family, event, filter];
         match operation {
             0 | 1 => self.filters.push(EventFilter {
                 key,
-                persistent: operation == 0,
+                one_shot: operation == 0,
             }),
             2 | 3 => {
                 if let Some(index) = self.filters.iter().position(|entry| entry.key == key) {
@@ -372,8 +442,11 @@ mod tests {
     use super::*;
     use oh_formats::save_native::sacs::{Actor, Track, GRAPH_TYPE};
 
-    fn fixture() -> Result<SavedDriver> {
+    pub(super) fn fixture() -> Result<SavedDriver> {
         let graph = Arc::new(GraphDefinitions {
+            transitions: Default::default(),
+            priority: 0,
+            overlay: 0,
             name: 4,
             actors: [22, 23].into(),
             parameters: [(10, 17), (11, 12), (13, 14)].into(),
@@ -489,6 +562,9 @@ mod tests {
 
     fn facial_idle_graph(empty: bool) -> Arc<GraphDefinitions> {
         Arc::new(GraphDefinitions {
+            transitions: Default::default(),
+            priority: 0,
+            overlay: 0,
             name: 0,
             actors: [FACIAL_IDLE_ACTOR].into(),
             parameters: BTreeMap::new(),
@@ -548,6 +624,9 @@ mod tests {
             instance: 0x5505_54d6_d614_6e2e,
         };
         let graph = Arc::new(GraphDefinitions {
+            transitions: Default::default(),
+            priority: 0,
+            overlay: 0,
             name: 0,
             actors: [ACTOR].into(),
             parameters: BTreeMap::new(),
@@ -624,6 +703,9 @@ mod tests {
             instance: 9,
         };
         let graph = Arc::new(GraphDefinitions {
+            transitions: Default::default(),
+            priority: 0,
+            overlay: 0,
             name: 4,
             actors: [22, 23].into(),
             parameters: BTreeMap::new(),
@@ -773,6 +855,38 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)]
+    fn wildcard_matches_consume_all_matching_one_shots_and_deliver_only_once() -> Result<()> {
+        use crate::saved_event_queues::{create, release, retain};
+        let mut driver = fixture()?;
+        driver.update_event_filter(0, 3, 0, 0);
+        driver.update_event_filter(0x50, 0, 10, 0);
+        driver.update_event_filter(0x50, 3, 10, 1);
+        driver.update_event_filter(0x51, 3, 0, 0);
+        driver.update_event_filter(0, 3, 11, 0);
+        let mut out = Vec::new();
+        driver.emit(&mut out, 3, 10);
+        assert!(out.is_empty());
+        assert_eq!(driver.filters.len(), 5);
+        let handle = unsafe { create(std::ptr::null_mut()) };
+        driver.attach_queue(retain(handle));
+        driver.emit(&mut out, 3, 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].key, [0x50, 3, 10]);
+        assert_eq!(driver.filters.len(), 3);
+        driver.emit(&mut out, 4, 10);
+        driver.emit(&mut out, 3, 10);
+        driver.emit(&mut out, 3, 11);
+        driver.emit(&mut out, 3, 11);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].key, [0x50, 3, 10]);
+        assert_eq!(out[2].key, [0x50, 3, 11]);
+        assert_eq!(driver.filters.len(), 2);
+        release(handle);
+        Ok(())
+    }
+
+    #[test]
     fn event_filters_preserve_order_and_remove_only_the_first_matching_entry() -> Result<()> {
         let mut driver = fixture()?;
         assert!(!driver.queue_valid());
@@ -790,11 +904,11 @@ mod tests {
             [
                 EventFilter {
                     key: [0, 2, 0],
-                    persistent: false
+                    one_shot: false
                 },
                 EventFilter {
                     key: [9, 2, 0],
-                    persistent: true
+                    one_shot: true
                 },
             ]
         );

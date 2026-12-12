@@ -1,0 +1,385 @@
+use super::*;
+use crate::saved_event_queues::{create, release, retain};
+
+fn state(flags: u32, successors: &[u32], nodes: Vec<Action>) -> State {
+    State {
+        flags,
+        successors: successors.to_vec(),
+        overlay: 6,
+        roots: (0..nodes.len() as u32).collect(),
+        nodes: (0..).zip(nodes).collect(),
+    }
+}
+
+fn fixture() -> SavedDriver {
+    let mut driver = super::super::tests::fixture().unwrap();
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph.overlay = 2;
+    graph.states = [1, 2, 3, 4, 5].into();
+    graph.transitions = [
+        (1, state(3, &[2], vec![])),
+        (2, state(0, &[3, 4], vec![])),
+        (3, state(7, &[1, 4, 5], vec![])),
+        (4, state(9, &[3], vec![Action::Next(3)])),
+        (5, state(0x11, &[3], vec![])),
+    ]
+    .into();
+    driver
+}
+
+#[allow(unsafe_code)]
+fn subscribe(driver: &mut SavedDriver) {
+    let handle = unsafe { create(std::ptr::null_mut()) };
+    driver.attach_queue(retain(handle));
+    release(handle);
+    driver.update_event_filter(0, 0, 0, 1);
+}
+
+fn events(out: &mut Frame) -> Vec<(u32, u32)> {
+    out.events
+        .drain(..)
+        .map(|event| {
+            assert_eq!(event.key[0], 80);
+            (event.key[1], event.key[2])
+        })
+        .collect()
+}
+
+#[test]
+fn reaching_the_bridge_state_releases_only_the_requested_waiter() {
+    let mut waiting = fixture();
+    let mut origin = fixture();
+    let mut out = Frame::default();
+    assert_eq!(waiting.request(22, 3, 0x20, &mut out), 0);
+    assert!(!waiting.needs_update());
+    out.bridge = Some((123, 22));
+    assert_eq!(origin.request(22, 3, 0, &mut out), 0);
+    out.bridge = None;
+    assert!(origin.advance(&mut out, |_| true, || 0.));
+    assert!(out.release.is_empty());
+    assert!(origin.advance(&mut out, |_| true, || 0.));
+    assert_eq!(out.release, [Bridge::Live(123, 22)]);
+    assert!(!waiting.resume_bridge(23));
+    assert!(waiting.resume_bridge(22));
+    assert!(waiting.needs_update());
+    assert!(waiting.advance(&mut out, |_| true, || 0.));
+    assert_eq!(waiting.actors[&22].current, 2);
+}
+
+#[test]
+fn restored_actor_advances_one_edge_at_a_time_and_preserves_its_bindings() {
+    let mut driver = fixture();
+    let mut out = Frame::default();
+    subscribe(&mut driver);
+    assert_eq!(driver.request(22, 3, 0x845, &mut out), 0);
+    assert_eq!(events(&mut out), [(10, 22), (10, 3)]);
+    assert_eq!(driver.actors[&22].current, 1);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 2);
+    assert!(events(&mut out).is_empty());
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(
+        events(&mut out),
+        [(3, 3), (7, 2), (5, 22), (11, 22), (11, 3)]
+    );
+    assert_eq!(driver.actors[&22].current, 3);
+    assert_eq!(driver.bindings[&22], 801);
+    assert!(!driver.needs_update());
+    assert!(matches!(driver.source, DriverSource::Saved(_)));
+}
+
+#[test]
+fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
+    let source = fixture();
+    let DriverSource::Saved(mut saved) = source.source else {
+        unreachable!()
+    };
+    saved.actors[0].version |= 2;
+    let mut driver = SavedDriver::new(saved, source.graph).unwrap();
+    let mut branch = state(
+        3,
+        &[],
+        vec![
+            Action::Mirror {
+                actor: 23,
+                enabled: true,
+                links: vec![1],
+            },
+            Action::Animate {
+                actor: 22,
+                clip: Some(ClipSource::Key(Tgi {
+                    type_id: oh_formats::types::CLIP,
+                    group: 0,
+                    instance: 99,
+                })),
+                mask: None,
+                flags: 0,
+                priority: 0,
+                speed: 1f32.to_bits(),
+            },
+        ],
+    );
+    branch.roots = vec![0];
+    let sample = |driver: &mut SavedDriver, state: &State| {
+        let mut changes = Vec::new();
+        assert!(driver
+            .decide(state, &mut changes, &|_| true, &mut || 0.)
+            .is_some());
+        let [TrackChange::Play { ticket, .. }] = changes.as_slice() else {
+            unreachable!()
+        };
+        Arc::clone(ticket)
+    };
+    let previous = sample(&mut driver, &branch);
+    assert!(previous.mirrored);
+    branch.nodes.insert(
+        0,
+        Action::Mirror {
+            actor: 22,
+            enabled: false,
+            links: vec![1],
+        },
+    );
+    assert!(!sample(&mut driver, &branch).mirrored);
+    assert!(previous.mirrored);
+    assert!(driver.mirrored.contains(&23));
+}
+
+#[test]
+fn request_priority_is_inherited_unless_the_node_overrides_it() {
+    let mut driver = fixture();
+    let stop = |flags| Action::Animate {
+        actor: 22,
+        clip: None,
+        mask: None,
+        flags,
+        priority: 999,
+        speed: 1_f32.to_bits(),
+    };
+    Arc::get_mut(&mut driver.graph)
+        .unwrap()
+        .transitions
+        .insert(2, state(0, &[3], vec![stop(0), stop(4)]));
+    let mut out = Frame::default();
+    assert_eq!(driver.default_priority(), 0);
+    assert_eq!(driver.request(22, 3, 7 << 12, &mut out), 0);
+    assert_eq!(driver.request(22, 3, 8 << 12, &mut out), 0);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.default_priority(), 0);
+    assert_eq!(
+        out.changes,
+        [
+            TrackChange::Stop {
+                object: 801,
+                priority: 7
+            },
+            TrackChange::Stop {
+                object: 801,
+                priority: 999
+            }
+        ]
+    );
+}
+
+#[test]
+#[ignore = "uses local JAZZ package"]
+fn installed_stop_node_and_restored_destinations_drive_real_transitions() -> Result<()> {
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let graph = |instance| -> Result<(Tgi, Arc<GraphDefinitions>)> {
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.tgi.type_id == oh_formats::save_native::sacs::GRAPH_TYPE
+                    && entry.tgi.group == 0
+                    && entry.tgi.instance == instance
+            })
+            .context("installed graph")?;
+        Ok((
+            entry.tgi,
+            Arc::new(oh_formats::save_native::sacs::parse_graph_definitions(
+                &package.read(entry)?,
+            )?),
+        ))
+    };
+    let x = 0x050c_5d67;
+    let (key, facial) = graph(0xf145_7201_34d0_738e)?;
+    let mut out = Frame::default();
+    let mut runtime = SavedDriver::new_runtime(key, facial, -2);
+    assert_eq!(runtime.default_priority(), 17_500);
+    runtime.set_actor(x, 801);
+    assert!(runtime.enter(x, 0x8d31_b469, &mut out));
+    assert!(runtime.advance(&mut out, |_| true, || 0.));
+    assert_eq!(runtime.request(x, 0x490f_64f3, 0x46, &mut out), 0);
+    assert!(runtime.advance(&mut out, |_| true, || 0.));
+    assert!(matches!(
+        out.changes.as_slice(),
+        [TrackChange::Stop {
+            object: 801,
+            priority: 17_500
+        }]
+    ));
+    assert!(!runtime.needs_update());
+
+    let restored = |key: Tgi, graph, states, control| -> Result<SavedDriver> {
+        let DriverSource::Saved(mut saved) = fixture().source else {
+            unreachable!()
+        };
+        saved.graph = key;
+        saved.priority = Some(-2);
+        saved.actors[0].name = x;
+        saved.actors[0].states = states;
+        saved.actors[0].control = control;
+        saved.actors[0].flags = NORMAL;
+        SavedDriver::new(saved, graph)
+    };
+    let (key, definition) = graph(0xcb18_c9d8_cfdf_5df2)?;
+    let exit = 0xa048_2d0d;
+    let mut interrupted = restored(
+        key,
+        definition,
+        [
+            0x7cde_e9ea,
+            0x7cde_e9ea,
+            0x2270_6ee3,
+            0x2270_6ee3,
+            0x2270_6ee3,
+            0,
+        ],
+        1,
+    )?;
+    subscribe(&mut interrupted);
+    assert_eq!(interrupted.request(x, exit, 0x845, &mut out), 0);
+    assert!(interrupted.advance(&mut out, |_| true, || 0.));
+    assert!(!interrupted.needs_update());
+    assert_eq!(
+        events(&mut out),
+        [
+            (10, x),
+            (10, exit),
+            (3, exit),
+            (7, 0),
+            (5, x),
+            (11, x),
+            (11, exit)
+        ]
+    );
+
+    let (key, definition) = graph(0xe9a2_077e_d456_29ff)?;
+    let destination = 0x7c34_5e4e;
+    let mut new_actor = SavedDriver::new_runtime(key, Arc::clone(&definition), -2);
+    new_actor.set_actor(x, 802);
+    assert!(new_actor.enter(x, exit, &mut out));
+    assert!(new_actor.advance(&mut out, |_| true, || 0.));
+    assert_eq!(new_actor.actors[&x].current, exit);
+    let mut restored = restored(key, definition, [exit, 0xc7ca_73ea, 0, 0, exit, 0], 0)?;
+    subscribe(&mut restored);
+    assert_eq!(restored.request(x, destination, 0x1c0, &mut out), 0);
+    assert!(restored.advance(&mut out, |_| true, || 0.));
+    assert_eq!(
+        events(&mut out),
+        [(10, x), (10, destination), (3, destination), (7, 2), (5, x)]
+    );
+    assert_eq!(restored.actors[&x].current, destination);
+    assert!(restored.needs_update());
+    // Follow the parameter selection into a weighted node, and resolve
+    // the selected action against the actual installed clip directory.
+    restored.set_param(0x1dc8_5dfc, 0xa413_5ff7);
+    out.changes.clear();
+    assert!(restored.advance(&mut out, |_| true, || 0.));
+    assert!(restored.advance(&mut out, |_| true, || 0.));
+    let [TrackChange::Play {
+        object,
+        clip,
+        priority,
+        speed,
+        ..
+    }] = out.changes.as_slice()
+    else {
+        anyhow::bail!("expected a single live clip")
+    };
+    assert_eq!((*object, *priority, *speed), (801, 10_000, 1.));
+    let catalog = oh_dbpf::Package::open(
+        std::path::Path::new(&root).join("GameData/Shared/Packages/FullBuild0.package"),
+    )?;
+    let entry = catalog
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == *clip)
+        .context("installed clip")?;
+    let bytes = catalog.read(entry)?;
+    let data = oh_formats::clip::parse(&bytes)?;
+    assert!(data.frame_count > 1 && data.seconds_per_frame > 0.);
+    assert!(restored.needs_update());
+    assert!(!restored.ready());
+    out.changes.clear();
+    assert!(restored.advance(&mut out, |_| true, || 0.));
+    assert_eq!(restored.actors[&x].current, destination);
+    Ok(())
+}
+
+#[test]
+fn runtime_enter_and_request_share_state_and_allow_a_queued_destination() {
+    let graph = fixture().graph;
+    let mut driver = SavedDriver::new_runtime(super::super::FACIAL_IDLE, graph, -2);
+    let mut out = Frame::default();
+    subscribe(&mut driver);
+    driver.set_actor(22, 801);
+    assert_eq!(driver.request(90, 2, 0, &mut out), -5);
+    assert_eq!(driver.request(22, 3, 0, &mut out), -1);
+    assert!(driver.enter(22, 1, &mut out));
+    assert_eq!(driver.request(22, 99, 0, &mut out), -3);
+    assert_eq!(driver.request(22, 3, 0, &mut out), 0);
+    assert_eq!(events(&mut out), [(10, 22), (10, 1)]);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(events(&mut out), [(3, 1), (7, 2), (5, 22)]);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 3);
+    assert!(!driver.needs_update());
+}
+
+#[test]
+fn one_shot_returns_to_the_previous_request_and_wildcard_observes_active_actors_only() {
+    let mut driver = fixture();
+    let mut out = Frame::default();
+    subscribe(&mut driver);
+    assert_eq!(driver.request(0, 3, 0, &mut out), 0);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    out.events.clear();
+    assert_eq!(driver.request(22, 5, 0, &mut out), 0);
+    assert_eq!(events(&mut out), [(10, 22), (10, 5), (8, 5)]);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(
+        events(&mut out),
+        [(9, 3), (10, 22), (10, 3), (3, 5), (7, 2), (5, 22)]
+    );
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 3);
+    assert_eq!(driver.request(22, 0, 0, &mut out), 0);
+}
+
+#[test]
+fn clear_and_interrupt_replace_the_saved_loop_and_preserve_the_new_destination() {
+    let mut driver = fixture();
+    let DriverSource::Saved(saved) = &mut driver.source else {
+        unreachable!()
+    };
+    saved.actors[0].states = [2, 2, 4, 4, 4, 0];
+    saved.actors[0].control = 1;
+    saved.actors[0].queued_states = vec![(1, 0)];
+    let mut out = Frame::default();
+    subscribe(&mut driver);
+    assert_eq!(driver.request(22, 3, 0x845, &mut out), 0);
+    assert_eq!(events(&mut out), [(10, 22), (10, 3)]);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 3);
+    assert_eq!(
+        events(&mut out),
+        [(3, 3), (7, 2), (5, 22), (11, 22), (11, 3)]
+    );
+    assert!(!driver.needs_update());
+}
