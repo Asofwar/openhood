@@ -447,6 +447,7 @@ impl SavedNativeReader {
             sounds: {
                 let mut sounds = oh_audio::ObjectSounds::default();
                 sounds.set_output_mode(crate::object_audio::output_mode());
+                crate::object_audio::apply_volume_options(&mut sounds);
                 sounds
             },
             #[cfg(native_stubs)]
@@ -3060,6 +3061,38 @@ pub(crate) fn stop_sound(handle: u32) -> i8 {
         }
     }
     1
+}
+
+/// Run a change on the active mixer with its clock brought up to date.
+#[cfg(native_stubs)]
+fn with_sounds(change: impl FnOnce(&mut oh_audio::ObjectSounds)) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            advance_sound_clock(reader);
+            change(&mut reader.sounds);
+        }
+    }
+}
+
+/// `Audio_SetSoundPropertyImpl`: a script property of the sound with the
+/// ID, or else of the mix group with the hash. The answer is always true.
+#[cfg(native_stubs)]
+pub(crate) fn set_sound_property(target: u32, key: u32, value: f32) -> i8 {
+    with_sounds(|sounds| sounds.set_property(target, key, value));
+    1
+}
+
+/// `Audio_PauseGroupImpl`: add or take away one pause of a mix group.
+#[cfg(native_stubs)]
+pub(crate) fn pause_sound_group(group: u32, pause: bool) {
+    with_sounds(|sounds| sounds.pause_group(group, pause));
+}
+
+/// `Audio_StopGroupImpl`: stop the voices of a mix group, at once when
+/// `hard` and otherwise with their events' fade-out.
+#[cfg(native_stubs)]
+pub(crate) fn stop_sound_group(group: u32, hard: bool) {
+    with_sounds(|sounds| sounds.stop_group(group, hard));
 }
 
 #[cfg(native_stubs)]

@@ -1,6 +1,7 @@
+use oh_audio::property;
 use oh_audio::{
     Clip, EarlyFade, Envelope, GainPrimitive, ObjectSounds, OutputMode, Pan2D1, PanParams,
-    Polyphony, ResidentPcm, ResponseCurve, Spatial, GAIN_RAMP_FRAMES,
+    Polyphony, ResidentPcm, ResponseCurve, Spatial, GAIN_RAMP_FRAMES, MIX_FADE,
 };
 use std::sync::Arc;
 
@@ -1037,4 +1038,70 @@ fn completed_sounds_are_reported_once_with_their_owner() {
     sounds.process_completions();
     assert_eq!(sounds.take_finished(), vec![(owned, Some(7))]);
     assert!(sounds.take_finished().is_empty());
+}
+
+const SFX: u32 = 0x1770_5D3E;
+
+fn grouped(sounds: &mut ObjectSounds, name: &str) -> u32 {
+    let id = sounds.reserve_global(name);
+    assert!(sounds.set_groups(None, id, vec![SFX]));
+    assert!(sounds.play_global(id, constant_loop(), 1.));
+    id
+}
+
+#[test]
+fn group_and_script_gains_multiply_into_the_voice() {
+    let mut sounds = ObjectSounds::default();
+    let id = grouped(&mut sounds, "fx");
+    let full = settled(&mut sounds)[0];
+    sounds.set_property(SFX, property::GAIN, 0.5);
+    let half = settled(&mut sounds)[0];
+    sounds.set_property(id, property::GAIN, 0.5);
+    // A second script value replaces the first.
+    sounds.set_property(id, property::GAIN, 0.5);
+    let quarter = settled(&mut sounds)[0];
+    assert!((half - full * 0.5).abs() < 1e-6);
+    assert!((quarter - full * 0.25).abs() < 1e-6);
+    // Unknown targets and non-finite group values change nothing.
+    sounds.set_property(0xDEAD, property::GAIN, 0.);
+    sounds.set_property(SFX, property::GAIN, f32::NAN);
+    assert!((settled(&mut sounds)[0] - quarter).abs() < 1e-6);
+}
+
+#[test]
+fn a_paused_group_fades_its_voices_out_and_holds_new_ones() {
+    let mut sounds = ObjectSounds::default();
+    let id = grouped(&mut sounds, "fx");
+    let full = settled(&mut sounds)[0];
+    sounds.pause_group(SFX, true);
+    let mut frames = vec![[0f32; 2]; MIX_FADE as usize / 2];
+    sounds.render(&mut frames);
+    let middle = frames.last().unwrap()[0];
+    assert!(middle > 0. && middle < full);
+    let mut frames = vec![[0f32; 2]; MIX_FADE as usize];
+    sounds.render(&mut frames);
+    assert_eq!(frames.last().unwrap()[0], 0.);
+    let late = grouped(&mut sounds, "late");
+    assert_eq!(settled(&mut sounds)[0], 0.);
+    sounds.pause_group(SFX, false);
+    let mut frames = vec![[0f32; 2]; MIX_FADE as usize + 64];
+    sounds.render(&mut frames);
+    assert!(frames.last().unwrap()[0] > full);
+    assert!(sounds.is_active(id) && sounds.is_active(late));
+}
+
+#[test]
+fn muting_fades_a_voice_and_stopping_a_group_completes_its_voices() {
+    let mut sounds = ObjectSounds::default();
+    let id = grouped(&mut sounds, "fx");
+    settled(&mut sounds);
+    sounds.set_property(id, property::MUTED, 1.);
+    let mut frames = vec![[0f32; 2]; MIX_FADE as usize + 1];
+    sounds.render(&mut frames);
+    assert_eq!(frames.last().unwrap()[0], 0.);
+    assert!(sounds.is_active(id));
+    sounds.stop_group(SFX, true);
+    sounds.process_completions();
+    assert!(!sounds.is_active(id));
+    assert_eq!(sounds.take_finished(), vec![(id, None)]);
 }

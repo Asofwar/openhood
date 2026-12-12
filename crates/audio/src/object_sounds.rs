@@ -82,6 +82,120 @@ struct Sound {
     envelope: Envelope,
     /// A script stop is fading the voice out; it completes at the end.
     stopping: bool,
+    /// Mix groups, script properties, muting and pauses.
+    mix: Mix,
+}
+
+/// Frames of the fades of muting and of pauses (0.25 s).
+pub const MIX_FADE: u64 = 12_000;
+
+/// Property keys of `Audio_SetSoundPropertyImpl` the mixer uses.
+pub mod property {
+    /// Gain factor: a voice's script gain or a group's gain.
+    pub const GAIN: u32 = 0x25DF_0108;
+    /// Resampling rate factor.
+    pub const PITCH: u32 = 0x71BC_3009;
+    /// 1 fades the voice out over [`super::MIX_FADE`]; anything else back in.
+    pub const MUTED: u32 = 0xE1F8_72F2;
+    /// Non-zero adds a pause, zero takes one away.
+    pub const PAUSE: u32 = 0xB855_23E5;
+}
+
+/// A level that moves linearly to 0 or 1 over [`MIX_FADE`] frames, counted
+/// in whole frames so a fade ends exactly on time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fader {
+    /// Frames up from silence, `0..=MIX_FADE`.
+    position: u64,
+    open: bool,
+}
+
+impl Default for Fader {
+    fn default() -> Self {
+        Self {
+            position: MIX_FADE,
+            open: true,
+        }
+    }
+}
+
+impl Fader {
+    fn open(&mut self, open: bool) {
+        self.open = open;
+    }
+
+    /// Silence at once.
+    fn shut(&mut self) {
+        self.open = false;
+        self.position = 0;
+    }
+
+    fn advance(&mut self, frames: u64) {
+        self.position = if self.open {
+            self.position.saturating_add(frames).min(MIX_FADE)
+        } else {
+            self.position.saturating_sub(frames)
+        };
+    }
+
+    fn value(&self) -> f32 {
+        self.position as f32 / MIX_FADE as f32
+    }
+
+    /// Faded all the way out and staying there.
+    fn closed(&self) -> bool {
+        self.position == 0 && !self.open
+    }
+}
+
+/// What the mix groups and script properties do to one voice.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Mix {
+    /// The groups of the event (`groups`), by name hash.
+    groups: Vec<u32>,
+    /// `None` until the script sets the factor.
+    gain: Option<f32>,
+    pitch: Option<f32>,
+    /// Pauses the script set on the voice itself.
+    pauses: u32,
+    mute: Fader,
+    pause: Fader,
+}
+
+impl Mix {
+    /// Held at zero by a pause: the voice neither sounds nor advances.
+    fn held(&self) -> bool {
+        self.pause.closed()
+    }
+
+    fn advance(&mut self, frames: u64) {
+        self.mute.advance(frames);
+        self.pause.advance(frames);
+    }
+
+    fn level(&self) -> f32 {
+        self.mute.value() * self.pause.value()
+    }
+}
+
+/// A mix group (`groups` of the events): every voice in it takes its gain
+/// as one more factor, and it pauses its voices while its pause count is
+/// above zero. Groups have no bus of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Group {
+    gain: f32,
+    pitch: f32,
+    pauses: u32,
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Self {
+            gain: 1.,
+            pitch: 1.,
+            pauses: 0,
+        }
+    }
 }
 
 /// Envelope lengths of an event's voices, in output frames: every voice
@@ -166,6 +280,8 @@ pub struct ObjectSounds {
     free: VecDeque<u32>,
     next_effect: u32,
     completions: VecDeque<u32>,
+    /// Mix groups by name hash.
+    groups: HashMap<u32, Group>,
     /// Sounds that completed since the last [`ObjectSounds::take_finished`],
     /// with their owners, in order: the script finished callbacks.
     finished: Vec<(u32, Option<u64>)>,
@@ -195,6 +311,7 @@ impl Default for ObjectSounds {
             free: (1..=MIXER_HANDLES).collect(),
             next_effect: MIXER_HANDLES + 1,
             completions: VecDeque::new(),
+            groups: HashMap::new(),
             finished: Vec::new(),
             sounds: Vec::new(),
             listener: None,
@@ -251,6 +368,7 @@ impl ObjectSounds {
             early_fade: None,
             envelope: Envelope::default(),
             stopping: false,
+            mix: Mix::default(),
         });
         handle
     }
@@ -286,6 +404,7 @@ impl ObjectSounds {
             early_fade: None,
             envelope: Envelope::default(),
             stopping: false,
+            mix: Mix::default(),
         });
         handle
     }
@@ -318,6 +437,7 @@ impl ObjectSounds {
             early_fade: None,
             envelope: Envelope::default(),
             stopping: false,
+            mix: Mix::default(),
         });
         handle
     }
@@ -401,6 +521,7 @@ impl ObjectSounds {
             early_fade: None,
             envelope: Envelope::default(),
             stopping: false,
+            mix: Mix::default(),
         });
         Some(handle)
     }
@@ -1146,6 +1267,118 @@ impl ObjectSounds {
         }
     }
 
+    /// Declare the mix groups of a reserved sound's event.
+    pub fn set_groups(&mut self, owner: Option<u64>, handle: u32, groups: Vec<u32>) -> bool {
+        let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        else {
+            return false;
+        };
+        for &group in &groups {
+            self.groups.entry(group).or_default();
+        }
+        sound.mix.groups = groups;
+        true
+    }
+
+    /// Create a mix group (the mixer's system groups) with unit factors.
+    pub fn add_group(&mut self, group: u32) {
+        self.groups.entry(group).or_default();
+    }
+
+    /// Set a script property (`Audio_SetSoundPropertyImpl`) on the voice
+    /// with the ID, or else on the mix group with the hash. A voice keeps
+    /// one script value per factor, which multiplies with its event's and
+    /// its groups'; a group's value replaces the group's factor, and a
+    /// group forwards `muted` to its voices. Unknown targets and keys
+    /// change nothing.
+    pub fn set_property(&mut self, target: u32, key: u32, value: f32) {
+        if let Some(sound) = self.sounds.iter_mut().find(|s| s.handle == target) {
+            match key {
+                property::GAIN if value.is_finite() => sound.mix.gain = Some(value),
+                property::PITCH if value.is_finite() => sound.mix.pitch = Some(value),
+                property::MUTED => sound.mix.mute.open(value != 1.),
+                property::PAUSE => {
+                    sound.mix.pauses = if value != 0. {
+                        sound.mix.pauses.saturating_add(1)
+                    } else {
+                        sound.mix.pauses.saturating_sub(1)
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if !self.groups.contains_key(&target) {
+            return;
+        }
+        match key {
+            property::GAIN | property::PITCH if !value.is_finite() => {}
+            property::GAIN => self.groups.get_mut(&target).unwrap().gain = value,
+            property::PITCH => self.groups.get_mut(&target).unwrap().pitch = value,
+            property::PAUSE => self.pause_group(target, value != 0.),
+            property::MUTED => {
+                for sound in &mut self.sounds {
+                    if sound.mix.groups.contains(&target) {
+                        sound.mix.mute.open(value != 1.);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `Audio_PauseGroupImpl`: add or take away one pause of the group.
+    /// Its voices fade out over [`MIX_FADE`] and hold while any pause of
+    /// theirs remains; new voices in the group start held.
+    pub fn pause_group(&mut self, group: u32, pause: bool) {
+        let Some(group) = self.groups.get_mut(&group) else {
+            return;
+        };
+        group.pauses = if pause {
+            group.pauses.saturating_add(1)
+        } else {
+            group.pauses.saturating_sub(1)
+        };
+    }
+
+    /// `Audio_StopGroupImpl`: stop every voice of the group that is not
+    /// stopping yet, at once when `hard` and otherwise as a script stop
+    /// (with the event's fade-out). Each completes as usual.
+    pub fn stop_group(&mut self, group: u32, hard: bool) {
+        let handles: Vec<u32> = self
+            .sounds
+            .iter()
+            .filter(|s| s.mix.groups.contains(&group) && !s.stopping)
+            .filter(|s| matches!(s.state, State::Playing(_) | State::Joined))
+            .map(|s| s.handle)
+            .collect();
+        for handle in handles {
+            let Some(index) = self.sounds.iter().position(|s| s.handle == handle) else {
+                continue;
+            };
+            if hard {
+                self.stop_now(index);
+            } else {
+                self.stop_index(index);
+            }
+        }
+    }
+
+    /// The product of the script's and the groups' gain factors of a voice,
+    /// and whether a pause of its own or of a group holds it.
+    fn mix_factors(groups: &HashMap<u32, Group>, mix: &Mix) -> (f32, bool) {
+        let mut gain = mix.gain.unwrap_or(1.);
+        let mut paused = mix.pauses > 0;
+        for group in mix.groups.iter().filter_map(|id| groups.get(id)) {
+            gain *= group.gain;
+            paused |= group.pauses > 0;
+        }
+        (gain, paused)
+    }
+
     /// The sounds that completed since the last call, with their owners,
     /// in the order they completed. A playlist moving to its next sample
     /// does not complete.
@@ -1162,8 +1395,9 @@ impl ObjectSounds {
         let mut complete = Vec::new();
         for sound in &mut self.sounds {
             match &mut sound.state {
-                State::Playing(_) if sound.paused => {}
+                State::Playing(_) if sound.paused || sound.mix.held() => {}
                 State::Playing(voice) => {
+                    sound.mix.advance(frames);
                     sound.age = sound.age.saturating_add(frames);
                     if let Some(offset) = voice.advance(frames) {
                         complete.push((offset, sound.handle));
@@ -1249,8 +1483,15 @@ impl ObjectSounds {
         let mut cut = Vec::new();
         let listener = self.listener;
         let (mode, panners, inputs_of) = (self.mode, &self.panners, &self.inputs);
+        let mix_groups = &self.groups;
         let outputs = mode.channels();
         for sound in &mut self.sounds {
+            let (factor, paused) = Self::mix_factors(mix_groups, &sound.mix);
+            sound.mix.pause.open(!paused);
+            // A voice that starts in a paused group starts held.
+            if paused && sound.age == 0 {
+                sound.mix.pause.shut();
+            }
             // Every instance of a group runs the same primitives on the same
             // inputs, so the group's weighted gain scales by the same factor.
             let shaped: f32 = sound
@@ -1305,11 +1546,11 @@ impl ObjectSounds {
                         cut.push(sound.handle);
                     }
                     let gains = panner.gains(&listener.pan(spatial, source, inputs));
-                    gains.map(|row| row.map(|g| g * level))
+                    gains.map(|row| row.map(|g| g * level * factor))
                 }
                 // A voice without the panner reaches the mixer through the
                 // channel conversion of its send.
-                _ => rechannel(inputs, mode).map(|row| row.map(|g| g * shaped)),
+                _ => rechannel(inputs, mode).map(|row| row.map(|g| g * shaped * factor)),
             };
             debug_assert!(target
                 .iter()
@@ -1374,15 +1615,17 @@ impl ObjectSounds {
             if let State::Waiting { waited, .. } = &mut s.state {
                 *waited += 1;
             }
-            if s.paused {
+            if s.paused || s.mix.held() {
                 return true;
             }
             let State::Playing(voice) = &mut s.state else {
                 return true;
             };
             let gains = s.gains.current();
+            let level = s.mix.level();
+            s.mix.advance(1);
             for (channel, row) in gains.iter().enumerate().take(voice.channels()) {
-                let sample = s.filters[channel].process(voice.current(channel));
+                let sample = s.filters[channel].process(voice.current(channel)) * level;
                 for (out, gain) in frame.iter_mut().zip(row) {
                     *out += sample * gain;
                 }

@@ -1049,6 +1049,18 @@ fn native_forwarder(
             ("ScriptCore.Audio", "Audio_StopSoundImpl") => (
                 Scalar("i8"), &[Scalar("u32")], "crate::saved_native_reader::stop_sound(_arg0)",
             ),
+            ("ScriptCore.Audio", "Audio_SetSoundPropertyImpl") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Scalar("f32")],
+                "crate::saved_native_reader::set_sound_property(_arg0, _arg1, _arg2)",
+            ),
+            ("ScriptCore.Audio", "Audio_PauseGroupImpl") => (
+                Void, &[Scalar("u32"), Scalar("i32")],
+                "crate::saved_native_reader::pause_sound_group(_arg0, _arg1 & 0xFF != 0)",
+            ),
+            ("ScriptCore.Audio", "Audio_StopGroupImpl") => (
+                Void, &[Scalar("u32"), Scalar("i32")],
+                "crate::saved_native_reader::stop_sound_group(_arg0, _arg1 != 0)",
+            ),
             ("ScriptCore.Audio", "Audio_StopObjectSoundImpl") => (
                 Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::stop_object_sound(_arg0, Some(_arg1))",
             ),
@@ -2123,6 +2135,31 @@ mod tests {
                 "i8",
                 json!([{"name": "handle", "kind": "u32"}]),
                 "stop_sound(_arg0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_SetSoundPropertyImpl",
+                "i8",
+                json!([
+                    {"name": "handle", "kind": "u32"},
+                    {"name": "key", "kind": "u32"},
+                    {"name": "value", "kind": "f32"},
+                ]),
+                "set_sound_property(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_PauseGroupImpl",
+                "void",
+                json!([{"name": "group", "kind": "u32"}, {"name": "pause", "kind": "i32"}]),
+                "pause_sound_group(_arg0, _arg1 & 0xFF != 0)",
+            ),
+            (
+                "ScriptCore.Audio",
+                "Audio_StopGroupImpl",
+                "void",
+                json!([{"name": "group", "kind": "u32"}, {"name": "hard", "kind": "i32"}]),
+                "stop_sound_group(_arg0, _arg1 != 0)",
             ),
             (
                 "ScriptCore.Queries",
