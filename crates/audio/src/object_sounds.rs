@@ -1023,9 +1023,17 @@ impl ObjectSounds {
     /// end of the fade; a further stop meanwhile does nothing. Any other
     /// voice stops at once.
     fn stop_index(&mut self, index: usize) {
+        if !self.fade_out(index) {
+            self.stop_now(index);
+        }
+    }
+
+    /// Whether the voice is fading out or starts to: a sounding, unpaused
+    /// voice whose event has a fade-out releases over it.
+    fn fade_out(&mut self, index: usize) -> bool {
         let sound = &mut self.sounds[index];
         if sound.stopping {
-            return;
+            return true;
         }
         if let (State::Playing(voice), false, Some(release)) =
             (&mut sound.state, sound.paused, sound.envelope.release)
@@ -1033,10 +1041,10 @@ impl ObjectSounds {
             if release > 0 {
                 voice.release(release);
                 sound.stopping = true;
-                return;
+                return true;
             }
         }
-        self.stop_now(index);
+        false
     }
 
     /// Stop at once; a group voice passes to the latest joined instance.
@@ -1271,7 +1279,7 @@ impl ObjectSounds {
                     }
                     let level = level.unwrap_or_else(|| spatial.attenuation(distance)) * shaped;
                     // An inaudible voice is held when it may sound out of
-                    // range and cut otherwise.
+                    // range (looped or playlist events) and cut otherwise.
                     let audible = level * sound.gain >= INAUDIBLE;
                     let was_paused = sound.paused;
                     sound.paused = !audible && spatial.out_of_range;
@@ -1297,12 +1305,27 @@ impl ObjectSounds {
             sound.gains.set(target);
         }
         for handle in cut {
-            if let Some(sound) = self.sounds.iter_mut().find(|s| s.handle == handle) {
-                sound.state = State::CompletionPending;
-                self.completions.push_back(handle);
+            if let Some(index) = self.sounds.iter().position(|s| s.handle == handle) {
+                self.cut_index(index);
             }
-            self.end_group(handle);
         }
+    }
+
+    /// Stop a voice that fell silent and may not sound out of range. A
+    /// sounding voice whose event has a fade-out fades unheard and completes
+    /// at the end of the fade; any other completes at once, ending its
+    /// group. The rest of the sample is not waited for.
+    fn cut_index(&mut self, index: usize) {
+        if self.fade_out(index) {
+            return;
+        }
+        let sound = &mut self.sounds[index];
+        let handle = sound.handle;
+        if matches!(sound.state, State::Playing(_)) {
+            sound.state = State::CompletionPending;
+            self.completions.push_back(handle);
+        }
+        self.end_group(handle);
     }
 
     /// Positions and gains of the instances joined to each group voice.
