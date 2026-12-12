@@ -764,15 +764,14 @@ pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 
 
 /// Terrain height of a world point on an ordinary saved lot, as `0xC6A250`
 /// measures it there: the level-0 floor (`0xAB8EE0`), lifted by `0.1875` at a
-/// fountain (`0xB06A10`). `None` when a room near the point is not the lot
-/// exterior, since room types are not modelled.
+/// fountain (`0xB06A10`). `kind` gives the catalog foundation kind of a
+/// product, `None` for a product the catalog lacks.
 pub(super) fn lot_terrain_height(
     package: &oh_dbpf::Package,
     lot_id: u64,
     [x, z]: [f32; 2],
-) -> Result<Option<f32>> {
-    use lot::rooms;
-
+    kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
+) -> Result<f32> {
     let height = lot_ground(package, lot_id, [x, z])?;
     let ldes = read_lot_resource(
         package,
@@ -783,6 +782,17 @@ pub(super) fn lot_terrain_height(
         },
     )?;
     let desc = lot::parse_description(&ldes)?;
+    // A lot without the layer keeps the empty one TS3W builds at load.
+    let Ok(bytes) = read_lot_resource(package, lot::floors::deck_foundation_key(lot_id)) else {
+        return Ok(height);
+    };
+    let layer = lot::floors::DeckFoundationLayer::parse(&bytes)?;
+    let [lowest, highest] = desc.level_range;
+    let [width, depth] = desc.dimensions;
+    ensure!(
+        layer.dimensions() == [width, depth, u32::try_from(highest - lowest + 1)?],
+        "deck foundation layer does not match LDES"
+    );
     let footprint = SavedLotFootprint {
         frame: NativeGroupFrame {
             origin: desc.origin,
@@ -792,24 +802,177 @@ pub(super) fn lot_terrain_height(
         level_range: desc.level_range,
     };
     let local = footprint.local_position([x, 0., z]);
-    let room_bytes = read_lot_resource(package, rooms::resource_key(lot_id))?;
-    let room_grid = rooms::parse(&room_bytes)?;
-    let layer = u32::try_from(-desc.level_range[0])?;
-    let [width, depth] = desc.dimensions;
-    let cell = [
-        (local[0].floor() as i64).clamp(0, i64::from(width) - 1) as i32,
-        (local[1].floor() as i64).clamp(0, i64::from(depth) - 1) as i32,
-    ];
-    let exterior = (-1..=1)
-        .flat_map(|dx| (-1..=1).map(move |dz| [cell[0] + dx, cell[1] + dz]))
-        .all(|cell| {
-            (0..4).all(|sector| {
-                room_grid
-                    .room_in_sector(cell, layer, sector)
-                    .map_or(true, |room| room == 0)
-            })
-        });
-    Ok(exterior.then_some(height))
+    Ok(if fountain_at(&layer, desc.level_range, local, 0, kind)? {
+        height + 0.1875
+    } else {
+        height
+    })
+}
+
+/// A cell of the deck foundation layer with a mask of its sectors
+/// (`1 << k` for sector `k`), as TS3W keeps it in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FoundationCell {
+    x: i8,
+    z: i8,
+    level: i8,
+    mask: u8,
+}
+
+/// `0xB066E0`: whether a fountain lies at a lot-local point. A point on a
+/// lattice vertex asks the four tiles around it, one on a tile edge the
+/// sector on each side, the tile centre all four sectors and any other
+/// point the sector it lies in.
+fn fountain_at(
+    layer: &lot::floors::DeckFoundationLayer<'_>,
+    levels: [i32; 2],
+    [x, z]: [f32; 2],
+    level: i32,
+    kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
+) -> Result<bool> {
+    const EPSILON: f32 = 1.0 / 65536.0;
+    let near = |value: f32| (-value).max(value) <= EPSILON;
+    let byte = |value: f32| value.round_ties_even() as i32 as u8 as i8;
+    let level = level as u8 as i8;
+    let [floor_x, floor_z] = [x.floor(), z.floor()];
+    let [fraction_x, fraction_z] = [x - floor_x, z - floor_z];
+    let mut check = |cell, any| foundation_cell_is_fountain(layer, levels, cell, any, kind);
+    match (near(fraction_x), near(fraction_z)) {
+        (true, true) => {
+            let [vx, vz] = [byte(x), byte(z)];
+            for (dx, dz, mask) in [(-1, -1, 6), (0, -1, 3), (0, 0, 9), (-1, 0, 12)] {
+                let cell = FoundationCell {
+                    x: vx.wrapping_add(dx),
+                    z: vz.wrapping_add(dz),
+                    level,
+                    mask,
+                };
+                if check(cell, false)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        (on_x, _) if on_x || near(fraction_z) => {
+            let half_up = |value: f32| (f64::from(value) + 0.5).floor() as f32;
+            // `0x784A10`: the tile edge through the point, from its lower end.
+            let (start, end) = if on_x {
+                let [ex, ez] = [half_up(x), floor_z];
+                ([ex, ez], [ex, ez + 1.0])
+            } else {
+                let [ex, ez] = [floor_x, half_up(z)];
+                ([ex, ez], [ex + 1.0, ez])
+            };
+            let start = start.map(byte);
+            let end = end.map(byte);
+            for (a, b) in [(start, end), (end, start)] {
+                if check(edge_side(a, b, level), false)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => {
+            let tile = [floor_x, floor_z].map(|value| value as i32 as u8 as i8);
+            if near(fraction_x - 0.5) && near(fraction_z - 0.5) {
+                let cell = FoundationCell {
+                    x: tile[0],
+                    z: tile[1],
+                    level,
+                    mask: 0xF,
+                };
+                return check(cell, true);
+            }
+            // `0xAF9580`: the quarter of the tile split by its diagonals.
+            let mask = if fraction_x > fraction_z {
+                if 1.0 - fraction_x > fraction_z {
+                    1
+                } else {
+                    2
+                }
+            } else if 1.0 - fraction_x > fraction_z {
+                8
+            } else {
+                4
+            };
+            let cell = FoundationCell {
+                x: tile[0],
+                z: tile[1],
+                level,
+                mask,
+            };
+            check(cell, false)
+        }
+    }
+}
+
+/// `0xC47310`: the tile sector left of a unit edge from `a` to `b`.
+fn edge_side([x0, z0]: [i8; 2], [x1, z1]: [i8; 2], level: i8) -> FoundationCell {
+    let [x0, z0, x1, z1] = [x0, z0, x1, z1].map(i32::from);
+    let ([x, z], sector) = if x0 == x1 {
+        if z1 > z0 {
+            ([x0 - 1, z0], 1)
+        } else {
+            ([x0, z1], 3)
+        }
+    } else if x1 > x0 {
+        ([x0, z0], 0)
+    } else {
+        ([x1, z0 - 1], 2)
+    };
+    FoundationCell {
+        x: x as u8 as i8,
+        z: z as u8 as i8,
+        level,
+        mask: 1 << sector,
+    }
+}
+
+/// `0xB00720`: whether the masked sectors of a cell name a fountain
+/// product. `0xAB7ED0` takes the products of the masked sectors in order;
+/// an empty sector or a product of another kind (`0xB04190`) gives none,
+/// unless `any` is set, which keeps the product found so far instead.
+fn foundation_cell_is_fountain(
+    layer: &lot::floors::DeckFoundationLayer<'_>,
+    [lowest, highest]: [i32; 2],
+    cell: FoundationCell,
+    any: bool,
+    kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
+) -> Result<bool> {
+    let level = i32::from(cell.level);
+    if !(lowest..=highest).contains(&level) {
+        return Ok(false);
+    }
+    let Some(products) = layer.products(
+        [i32::from(cell.x), i32::from(cell.z)],
+        u32::try_from(level - lowest)?,
+    ) else {
+        return Ok(false);
+    };
+    let mut found = -1;
+    for (sector, &product) in products.iter().enumerate() {
+        if cell.mask & (1 << sector) == 0 {
+            continue;
+        }
+        if product == -1 && !any {
+            return Ok(false);
+        }
+        if found != -1 {
+            let same = found == product
+                || (product != -1 && {
+                    let [a, b] = [kind(found)?, kind(product)?];
+                    a.is_some() && a == b
+                });
+            if !same {
+                if any {
+                    break;
+                }
+                return Ok(false);
+            }
+        }
+        found = product;
+    }
+    Ok(found != -1 && kind(found)? == Some(oh_formats::catalog_foundation::FOUNTAIN))
 }
 
 /// Classifies a point that the routing places on an ordinary saved lot, as
@@ -2724,13 +2887,103 @@ mod tests {
         assert!(locate(&floored_lot(true, true)).is_err());
     }
 
+    /// A copy of `terrain_lot` whose level 0 tile (0, 0) has fountain
+    /// product 5 in the sectors of `mask` and product 9 elsewhere.
+    fn fountain_lot(mask: u8) -> oh_dbpf::Package {
+        let base = terrain_lot(-0.5, None, 0, 0);
+        let mut writer = oh_dbpf::PackageWriter::new();
+        for entry in base.entries() {
+            writer
+                .add(entry.tgi, &base.read(entry).unwrap(), false)
+                .unwrap();
+        }
+        writer
+            .add(
+                lot::floors::deck_foundation_key(0x77),
+                &deck_layer(mask),
+                false,
+            )
+            .unwrap();
+        oh_dbpf::Package::from_bytes(writer.finish().unwrap()).unwrap()
+    }
+
+    /// A 2 × 2 deck foundation layer on two levels, empty but for tile (0, 0)
+    /// of level 0.
+    fn deck_layer(mask: u8) -> Vec<u8> {
+        let mut bytes: Vec<u8> = [1_u32, 2, 2, 2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        for cell in 0..8 {
+            for sector in 0..4 {
+                let product = match (cell, mask & (1 << sector) != 0) {
+                    (0, true) => 5,
+                    (0, false) => 9,
+                    _ => -1_i32,
+                };
+                bytes.extend(product.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn foundation_kinds(product: i32) -> Result<Option<u32>> {
+        Ok(match product {
+            5 => Some(oh_formats::catalog_foundation::FOUNTAIN),
+            9 => Some(2),
+            _ => None,
+        })
+    }
+
     #[test]
-    fn lot_terrain_height_is_the_level_zero_floor_away_from_rooms() {
-        let height =
-            |room| lot_terrain_height(&terrain_lot(-0.5, None, room, 0), 0x77, [1.0, 1.0]).unwrap();
-        assert_eq!(height(0), Some(4.5));
-        // A room near the point may be a fountain, whose type is not modelled.
-        assert_eq!(height(1), None);
+    fn lot_terrain_height_lifts_the_level_zero_floor_at_a_fountain() {
+        let height = |package: &oh_dbpf::Package, point| {
+            lot_terrain_height(package, 0x77, point, &mut foundation_kinds).unwrap()
+        };
+        // Without a deck foundation layer the floor is the answer.
+        assert_eq!(height(&terrain_lot(-0.5, None, 1, 0), [1.0, 1.0]), 4.5);
+        let fountain = fountain_lot(0xF);
+        assert_eq!(height(&fountain, [1.0, 1.0]), 4.6875);
+        let plain = terrain_lot(-0.5, None, 0, 0);
+        assert_eq!(
+            height(&fountain, [0.5, 0.25]),
+            height(&plain, [0.5, 0.25]) + 0.1875
+        );
+        assert_eq!(height(&fountain, [1.5, 1.5]), height(&plain, [1.5, 1.5]));
+    }
+
+    #[test]
+    fn fountains_are_found_by_vertex_edge_centre_or_sector() {
+        let check = |mask: u8, point: [f32; 2]| {
+            let bytes = deck_layer(mask);
+            let layer = lot::floors::DeckFoundationLayer::parse(&bytes).unwrap();
+            fountain_at(&layer, [0, 1], point, 0, &mut foundation_kinds).unwrap()
+        };
+        // Sector -z (1), +x (2), +z (4), -x (8) by the tile diagonals.
+        assert!(check(1, [0.5, 0.25]));
+        assert!(!check(1, [0.75, 0.5]));
+        assert!(check(2, [0.75, 0.5]));
+        assert!(check(4, [0.5, 0.75]));
+        assert!(check(8, [0.25, 0.5]));
+        // The centre takes all four sectors; a product of another kind stops
+        // the scan but keeps the fountain found before it.
+        assert!(check(1, [0.5, 0.5]));
+        assert!(!check(2, [0.5, 0.5]));
+        // A vertex asks each tile around it for its sectors at the vertex:
+        // tile (0, 0) at its corner (1, 1) needs +x and +z.
+        assert!(check(6, [1.0, 1.0]));
+        assert!(!check(2, [1.0, 1.0]));
+        assert!(check(9, [0.0, 0.0]));
+        // An edge asks the sector on each side of it.
+        assert!(check(4, [0.5, 1.0]));
+        assert!(check(1, [0.5, 0.0]));
+        assert!(check(2, [1.0, 0.5]));
+        assert!(!check(1, [1.0, 0.5]));
+        // Other levels and points off the layer find nothing.
+        let bytes = deck_layer(0xF);
+        let layer = lot::floors::DeckFoundationLayer::parse(&bytes).unwrap();
+        assert!(!fountain_at(&layer, [0, 1], [0.5, 0.5], 1, &mut foundation_kinds).unwrap());
+        assert!(!fountain_at(&layer, [0, 1], [-0.5, 0.5], 0, &mut foundation_kinds).unwrap());
     }
 
     #[test]

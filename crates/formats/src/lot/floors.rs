@@ -309,6 +309,56 @@ pub fn floor_pattern_key(lot_id: u64) -> Tgi {
     }
 }
 
+/// Identifies the deck foundation layer of an ordinary lot
+/// (`Lot/DeckFoundationLayer`, `Lot+0x2A4`).
+pub fn deck_foundation_key(lot_id: u64) -> Tgi {
+    Tgi {
+        type_id: 0xB125_533A,
+        group: 0x0093_D6D6,
+        instance: lot_id,
+    }
+}
+
+/// Version-one deck foundation products: four little-endian i32 per tile
+/// and layer, entry `k` for sector `1 << k`, `-1` where no foundation lies.
+/// Each value is the low 32 bits of a catalog foundation instance. Header:
+/// version, tiles in X, tiles in Z, layers; cells layer-major, then X, then Z.
+#[derive(Debug)]
+pub struct DeckFoundationLayer<'a> {
+    dimensions: [u32; 3],
+    cells: &'a [u8],
+}
+
+impl<'a> DeckFoundationLayer<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let (dimensions, cells) = grid_header(bytes, "lot deck foundation layer")?;
+        if grid_length(dimensions, 16) != Some(cells.len()) {
+            return Err(Error::Invalid("lot deck foundation layer size"));
+        }
+        Ok(Self { dimensions, cells })
+    }
+
+    /// Tiles in X and Z followed by the layer count.
+    pub fn dimensions(&self) -> [u32; 3] {
+        self.dimensions
+    }
+
+    /// The four sector products of a tile on a zero-based layer.
+    pub fn products(&self, [x, z]: [i32; 2], layer: u32) -> Option<[i32; 4]> {
+        let [width, depth, layers] = self.dimensions;
+        let [x, z] = [u32::try_from(x).ok()?, u32::try_from(z).ok()?];
+        if x >= width || z >= depth || layer >= layers {
+            return None;
+        }
+        let index =
+            ((layer as usize * width as usize + x as usize) * depth as usize + z as usize) * 16;
+        let cell = self.cells.get(index..index + 16)?;
+        Some(std::array::from_fn(|sector| {
+            i32::from_le_bytes(cell[sector * 4..sector * 4 + 4].try_into().unwrap())
+        }))
+    }
+}
+
 fn grid_header<'a>(bytes: &'a [u8], kind: &'static str) -> Result<([u32; 3], &'a [u8]), Error> {
     let mut header = Reader::new(bytes, kind);
     let version = header.word()?;
@@ -414,6 +464,24 @@ mod floor_tests {
         }
         bytes.extend(cells);
         bytes
+    }
+
+    #[test]
+    fn deck_foundations_hold_four_sector_products_by_layer_x_z() {
+        let mut cells = Vec::new();
+        for value in 0_i32..2 * 3 * 2 * 4 {
+            cells.extend((value - 1).to_le_bytes());
+        }
+        let bytes = grid([2, 3, 2], &cells);
+        let layer = DeckFoundationLayer::parse(&bytes).unwrap();
+        assert_eq!(layer.dimensions(), [2, 3, 2]);
+        assert_eq!(layer.products([0, 0], 0), Some([-1, 0, 1, 2]));
+        // Z is the fast axis inside a layer.
+        assert_eq!(layer.products([0, 1], 0), Some([3, 4, 5, 6]));
+        assert_eq!(layer.products([1, 2], 1), Some([43, 44, 45, 46]));
+        assert_eq!(layer.products([2, 0], 0), None);
+        assert_eq!(layer.products([0, -1], 0), None);
+        assert!(DeckFoundationLayer::parse(&bytes[..bytes.len() - 1]).is_err());
     }
 
     #[test]

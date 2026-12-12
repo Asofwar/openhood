@@ -14,6 +14,8 @@ pub mod audio_tuning;
 pub mod audio_xas;
 /// Character part catalog metadata and resource references.
 pub mod casp;
+/// Catalog deck foundation products and their kind.
+pub mod catalog_foundation;
 /// Catalog wall products and the build fields lighting reads.
 pub mod catalog_wall;
 /// Read-only texture recipe and skin tone reference tables.

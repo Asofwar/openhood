@@ -2129,7 +2129,9 @@ fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) ->
         [x, 0., z],
     )?;
     if lot != reader.global_object_group {
-        let height = crate::save_handles::lot_terrain_height(package, lot, [x, z]).ok()??;
+        let height =
+            crate::save_handles::lot_terrain_height(package, lot, [x, z], &mut foundation_kind)
+                .ok()?;
         // `0xC6A3C5`: a floor at the outside-world height counts as no floor.
         if (height - OUTSIDE_WORLD_HEIGHT).abs() > 1.0 / 65536.0 {
             return Some(height);
@@ -2141,6 +2143,35 @@ fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) ->
             .sample_height(x, z)
             .unwrap_or(OUTSIDE_WORLD_HEIGHT),
     )
+}
+
+/// Kind (`+0x88`) of the catalog deck foundation whose instance has these
+/// low 32 bits, as the product lookup `0xC8BC40` finds it in the foundation
+/// map, which TS3W fills from every `316C78F2` resource by instance
+/// (`0xC92400`) and searches in instance order.
+#[cfg(native_stubs)]
+fn foundation_kind(product: i32) -> Result<Option<u32>> {
+    use oh_formats::catalog_foundation as cfnd;
+
+    let vfs = crate::resources::player_vfs()?;
+    let mut matches: Vec<_> = vfs
+        .iter_type(cfnd::TYPE)
+        .filter(|resource| resource.tgi().instance as u32 == product as u32)
+        .collect();
+    matches.sort_by_key(|resource| resource.tgi().instance);
+    let Some(first) = matches.first().copied() else {
+        return Ok(None);
+    };
+    ensure!(
+        matches
+            .iter()
+            .filter(|resource| resource.tgi().instance == first.tgi().instance)
+            .count()
+            == 1,
+        "catalog foundation {:016X} exists in several groups",
+        first.tgi().instance
+    );
+    Ok(Some(cfnd::kind(&vfs.read(&first)?)?))
 }
 
 /// `World_GetTerrainExtentsImpl` (`0x7862D0`): the world rectangle
