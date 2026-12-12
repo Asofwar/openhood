@@ -49,6 +49,8 @@ pub(crate) struct Resident {
 struct Samples {
     clips: Vec<ResidentPcm>,
     deck: Mutex<Deck>,
+    /// Mix groups whose gain, pause and stop reach the event's voices.
+    groups: Vec<u32>,
 }
 
 /// TS3W 0x8A4140: each voice takes the next sample of a shuffled order;
@@ -134,6 +136,9 @@ impl Resident {
             sounds.set_early_fade(owner, handle, fade);
         }
         sounds.set_envelope(owner, handle, self.envelope);
+        if !self.samples.groups.is_empty() {
+            sounds.set_groups(owner, handle, self.samples.groups.clone());
+        }
     }
 
     /// Rolls a play of the event: `None` when its probability refuses the
@@ -319,6 +324,52 @@ pub(crate) fn output_mode() -> oh_audio::OutputMode {
         oh_audio::OutputMode::Stereo,
         oh_audio::OutputMode::from_option,
     )
+}
+
+/// Mix groups the mixer creates at start, by name hash: `sfx`, `vox`,
+/// `music`, `ambience`, `gamepause` and two unnamed ones.
+pub(crate) const SYSTEM_GROUPS: [u32; 7] = [
+    0x1770_5D3E,
+    0x2068_1CD4,
+    0xEDF0_36D6,
+    0x0517_4939,
+    0x280A_A52F,
+    0x57A4_661E,
+    0x5C77_0DB7,
+];
+
+/// The volume sliders of the options screen and the groups each one sets.
+const SLIDERS: [(&[u8], &[u8], &[u32]); 4] = [
+    (b"voicelevel", b"voicemute", &[0x2068_1CD4]),
+    (b"soundfxlevel", b"soundfxmute", &[0x1770_5D3E, 0x57A4_661E]),
+    (b"musiclevel", b"musicmute", &[0xEDF0_36D6]),
+    (b"ambientlevel", b"ambientmute", &[0x0517_4939]),
+];
+
+/// Create the system groups and give each slider group its gain from the
+/// profile: zero when muted, otherwise the level clamped to 0..=255 over
+/// 255. A missing level leaves the group at full gain.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn apply_volume_options(sounds: &mut oh_audio::ObjectSounds) {
+    for group in SYSTEM_GROUPS {
+        sounds.add_group(group);
+    }
+    for (level, mute, groups) in SLIDERS {
+        let gain = slider_gain(
+            profile_option(level, i32::MIN..=i32::MAX),
+            profile_option(mute, i32::MIN..=i32::MAX),
+        );
+        for &group in groups {
+            sounds.set_property(group, oh_audio::property::GAIN, gain);
+        }
+    }
+}
+
+fn slider_gain(level: Option<i32>, mute: Option<i32>) -> f32 {
+    if mute.is_some_and(|m| m != 0) {
+        return 0.;
+    }
+    level.map_or(1., |level| level.clamp(0, 255) as f32 / 255.)
 }
 
 /// A unique integer entry of the `[Options]` section of `Options.ini`
@@ -533,6 +584,7 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         samples: Arc::new(Samples {
             deck: Mutex::new(Deck::new(clips.len(), descriptor.instance)),
             clips,
+            groups: tuning.groups.clone().unwrap_or_default(),
         }),
         gain,
         spatial,
@@ -820,6 +872,26 @@ pub(crate) fn prepare_swarm_sound(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_sliders_scale_their_groups() {
+        let name = |text: &str| {
+            text.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+                hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+            })
+        };
+        for (index, group) in ["sfx", "vox", "music", "ambience", "gamepause"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(SYSTEM_GROUPS[index], name(group));
+        }
+        assert_eq!(slider_gain(None, None), 1.);
+        assert_eq!(slider_gain(Some(51), None), 0.2);
+        assert_eq!(slider_gain(Some(400), Some(0)), 1.);
+        assert_eq!(slider_gain(Some(-3), None), 0.);
+        assert_eq!(slider_gain(Some(255), Some(1)), 0.);
+    }
     use oh_audio::ObjectSounds;
     use oh_dbpf::PackageWriter;
     use oh_vfs::{GameInstall, Source as PackageSource};
