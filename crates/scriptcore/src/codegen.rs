@@ -544,6 +544,14 @@ fn native_forwarder(
                 Scalar("u32"), &[AbiKind::Aggregate(16)],
                 "crate::resources::sim_outfit_load(_arg0.0)",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_GetRigKeyImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u32")],
+                "NativeAggregate16(crate::saved_native_reader::sim_rig_key(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetRigKeyImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u32")],
+                "NativeAggregate16(crate::saved_native_reader::sim_outfit_rig_key(_arg0))",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetAgeGenderSpeciesImpl") => (
                 Scalar("u32"), &[Scalar("u32")],
                 "crate::resources::sim_outfit_age_gender_species(_arg0)",
@@ -2679,6 +2687,24 @@ mod tests {
         assert!(generated.rust_source.contains(
             "routing_blocker_check_2d([_arg0.0, _arg2.0], [_arg1, _arg3], [_arg4, _arg5], [_arg6, _arg7])"
         ));
+    }
+
+    #[test]
+    fn binds_rig_lookups_as_distinct_key_queries() {
+        for (entry, dispatch) in [
+            ("CASUtils_GetRigKeyImpl", "sim_rig_key"),
+            ("CASUtils_SimOutfitGetRigKeyImpl", "sim_outfit_rig_key"),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "aggregate:16");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.CASUtils");
+            declaration["arguments"] = json!([{ "name": "source", "kind": "u32" }]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(&format!(
+                "NativeAggregate16(crate::saved_native_reader::{dispatch}(_arg0))"
+            )));
+            assert!(!generated.rust_source.contains("record_initialization_stub"));
+        }
     }
 
     #[test]

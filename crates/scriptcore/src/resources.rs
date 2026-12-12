@@ -343,40 +343,63 @@ fn cas_part_record(key: Tgi, casp: Option<&[u8]>) -> [u8; 72] {
 
 const SIM_OUTFIT_HANDLE: u32 = 0x3500_0000;
 
-/// Each handle keeps the parsed flags and part keys until the managed owner frees it.
+/// Each handle keeps the parsed flags, resolved rig and part keys until its owner frees it.
 static SIM_OUTFITS: Mutex<(u32, Vec<LoadedOutfit>)> = Mutex::new((0, Vec::new()));
 
 struct LoadedOutfit {
     handle: u32,
     flags: u32,
+    rig: Option<Tgi>,
     parts: Vec<Option<Tgi>>,
+}
+
+pub(super) fn outfit_rig(flags: u32) -> Option<Tgi> {
+    routing_dimensions(XML_RESOURCES.get()?)?.outfit_rig(flags)
+}
+
+/// The managed return value is type, group, instance, including a zero key on a miss.
+pub(crate) fn sim_rig_key(flags: u32) -> [u8; 16] {
+    managed_key_bytes(
+        XML_RESOURCES
+            .get()
+            .and_then(routing_dimensions)
+            .and_then(|table| table.rig(flags)),
+    )
+}
+
+pub(crate) fn sim_outfit_rig_key(handle: u32) -> [u8; 16] {
+    managed_key_bytes(with_sim_outfit(handle, |outfit| outfit.rig).flatten())
+}
+
+/// Resolve an exact outfit before the managed constructor can release its resource handle.
+pub(super) fn with_outfit<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Result<R> {
+    ensure!(key.type_id == types::SIMO, "outfit key {key} is not a SIMO");
+    if let Some(value) = save_resource_scope::with_resource(&key, &read)? {
+        return Ok(value);
+    }
+    let vfs = player_vfs()?;
+    let entry = vfs
+        .get(&key)
+        .with_context(|| format!("outfit {key} is absent"))?;
+    read(&vfs.read(&entry)?)
 }
 
 /// `CASUtils_SimOutfitLoadImpl` loads a SIMO from the saved
 /// world or the mounted packages and returns 0 when none parses.
 pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
     let key = managed_key(resource_key);
-    if key.type_id != types::SIMO {
-        return 0;
-    }
-    let parse = |bytes: &[u8]| oh_formats::sim_presets::parse_simo(bytes).map_err(Into::into);
-    let outfit = match save_resource_scope::with_resource(&key, parse) {
-        Ok(Some(outfit)) => Some(outfit),
-        Ok(None) => player_vfs().ok().and_then(|vfs| {
-            let entry = vfs.get(&key)?;
-            parse(&vfs.read(&entry).ok()?).ok()
-        }),
-        Err(_) => None,
-    };
+    let outfit = with_outfit(key, |bytes| Ok(oh_formats::sim_presets::parse_simo(bytes)?));
     outfit.map_or(0, |outfit| {
+        let flags = outfit.appearance.age_gender_species();
         register_sim_outfit(
-            outfit.appearance.age_gender_species(),
+            flags,
+            outfit_rig(flags),
             outfit.parts.iter().map(|part| part.key).collect(),
         )
     })
 }
 
-fn register_sim_outfit(flags: u32, parts: Vec<Option<Tgi>>) -> u32 {
+fn register_sim_outfit(flags: u32, rig: Option<Tgi>, parts: Vec<Option<Tgi>>) -> u32 {
     let Ok(mut outfits) = SIM_OUTFITS.lock() else {
         return 0;
     };
@@ -390,6 +413,7 @@ fn register_sim_outfit(flags: u32, parts: Vec<Option<Tgi>>) -> u32 {
     loaded.push(LoadedOutfit {
         handle,
         flags,
+        rig,
         parts,
     });
     handle
@@ -729,8 +753,19 @@ mod tests {
             group: 0,
             instance: 1,
         };
-        let handle = super::register_sim_outfit(0x1120, vec![Some(part), None]);
-        let pet = super::register_sim_outfit(0x6210, Vec::new());
+        let rig = Tgi {
+            type_id: oh_formats::types::RIG,
+            group: 0x0403_0201,
+            instance: 0x0c0b_0a09_0807_0605,
+        };
+        let handle = super::register_sim_outfit(0x1120, Some(rig), vec![Some(part), None]);
+        let pet = super::register_sim_outfit(0x6210, None, Vec::new());
+        assert_eq!(
+            super::sim_outfit_rig_key(handle),
+            [0xde, 0x13, 0xaf, 0x8e, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
+        assert_eq!(super::sim_outfit_rig_key(pet), [0; 16]);
+        assert_eq!(super::sim_outfit_rig_key(handle ^ 0x0100_0000), [0; 16]);
         assert_eq!(super::sim_outfit_age_gender_species(handle), 0x1120);
         assert_eq!(super::sim_outfit_age_gender_species(pet), 0x6210);
         assert_eq!(
@@ -748,6 +783,7 @@ mod tests {
         assert_eq!(super::sim_outfit_part(handle, 2), [0; 72]);
         assert_eq!(super::sim_outfit_part_count(handle & 0x00FF_FFFF), 0);
         super::sim_outfit_free(handle);
+        assert_eq!(super::sim_outfit_rig_key(handle), [0; 16]);
         assert_eq!(super::sim_outfit_age_gender_species(handle), 0);
         assert_eq!(super::sim_outfit_part_count(handle), 0);
         assert_eq!(super::sim_outfit_load([0; 16]), 0);

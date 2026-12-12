@@ -1,11 +1,11 @@
-//! Builds the models of the saved Sims and reports which Sim scene nodes
+//! Builds the models of saved and newly created Sims and reports which Sim scene nodes
 //! are still building to the scene readiness wait.
 //!
 //! The rules are described in `docs/scriptcore/GameUtils.md`, section
 //! "Сборка моделей Sim и готовность сцены".
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
@@ -37,9 +37,13 @@ pub(crate) enum State {
 struct Registry {
     owner: u32,
     nodes: BTreeMap<u64, State>,
+    created: mpsc::Sender<SavedSim>,
 }
 
 static MODELS: Mutex<Option<Registry>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
 /// A saved Sim placement and its outfit as the Sim component stores it.
 pub(crate) struct SavedSim {
@@ -79,12 +83,40 @@ pub(crate) struct Summary {
 }
 
 /// Registers every saved Sim node of the reader `owner` as building.
-pub(crate) fn begin(owner: u32, guids: impl IntoIterator<Item = u64>) {
+pub(crate) fn begin(owner: u32, guids: impl IntoIterator<Item = u64>) -> mpsc::Receiver<SavedSim> {
     let nodes = guids
         .into_iter()
         .map(|guid| (guid, State::Building))
         .collect();
-    *MODELS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Registry { owner, nodes });
+    let (created, requests) = mpsc::channel();
+    *MODELS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Registry {
+        owner,
+        nodes,
+        created,
+    });
+    requests
+}
+
+/// A created Sim joins the current world's model pool. The worker must take
+/// this same lock to finish, so it cannot deliver before the node is recorded.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn add(owner: u32, sim: SavedSim) -> Result<()> {
+    let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let registry = models
+        .as_mut()
+        .filter(|registry| registry.owner == owner)
+        .context("the Sim model worker belongs to another world or has stopped")?;
+    let guid = sim.guid;
+    ensure!(
+        !registry.nodes.contains_key(&guid),
+        "duplicate Sim model {guid:016X}"
+    );
+    registry
+        .created
+        .send(sim)
+        .context("Sim model worker disconnected")?;
+    registry.nodes.insert(guid, State::Building);
+    Ok(())
 }
 
 fn finish(owner: u32, guid: u64, state: State) {
@@ -268,7 +300,7 @@ fn report(guid: u64, reason: &str) {
 pub(crate) fn start(owner: u32, sims: Vec<SavedSim>) {
     use std::io::Write;
     let guids: Vec<u64> = sims.iter().map(|sim| sim.guid).collect();
-    begin(owner, guids.iter().copied());
+    let requests = begin(owner, guids.iter().copied());
     let spawned = std::thread::Builder::new()
         .name("sim-models".into())
         .spawn(move || {
@@ -278,8 +310,8 @@ pub(crate) fn start(owner: u32, sims: Vec<SavedSim>) {
                 character_assembly::register(&mut server)?;
                 Ok(server)
             });
-            let summary = match server {
-                Ok(server) => assemble(&server, owner, &sims),
+            let summary = match &server {
+                Ok(server) => assemble(server, owner, &sims),
                 Err(error) => {
                     let _ = writeln!(
                         std::io::stderr().lock(),
@@ -302,6 +334,20 @@ pub(crate) fn start(owner: u32, sims: Vec<SavedSim>) {
                 summary.without_rig,
                 started.elapsed().as_millis()
             );
+            drop(sims);
+            // Clearing the reader drops its only Sender. A late completion
+            // can never recreate a node removed by rollback or destruction.
+            for sim in requests {
+                let active = MODELS.lock().unwrap_or_else(PoisonError::into_inner)
+                    .as_ref().is_some_and(|r| r.owner == owner && r.nodes.contains_key(&sim.guid));
+                if active {
+                    if let Ok(server) = &server {
+                        assemble(server, owner, &[sim]);
+                    } else {
+                        finish(owner, sim.guid, State::Failed);
+                    }
+                }
+            }
         });
     if spawned.is_err() {
         for guid in guids {
@@ -316,14 +362,11 @@ const WORKERS: usize = 3;
 const BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use oh_dbpf::PackageWriter;
     use oh_formats::sim_presets::{Appearance, Outfit, OutfitPart};
     use oh_vfs::{Source, Vfs};
-
-    // The registry is global; tests that touch it run one at a time.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     const fn key(type_id: u32, instance: u64) -> Tgi {
         Tgi {
@@ -331,6 +374,32 @@ mod tests {
             group: 0,
             instance,
         }
+    }
+
+    #[test]
+    fn creating_a_sim_keeps_the_world_and_cancelled_work_cannot_reappear() -> Result<()> {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let requests = begin(25, [1]);
+        let sim = || SavedSim {
+            guid: 2,
+            outfit: Some(key(types::SIMO, 3)),
+            bytes: None,
+        };
+        assert!(add(24, sim()).is_err());
+        add(25, sim())?;
+        assert!(add(25, sim()).is_err());
+        assert_eq!(snapshot(25, |guid, _| Some(guid)), [1, 2]);
+        let request = requests.try_recv()?;
+        assert_eq!(request.guid, 2);
+        assert!(requests.try_recv().is_err());
+        forget(request.guid);
+        finish(25, request.guid, State::Failed);
+        assert_eq!(snapshot(25, |guid, _| Some(guid)), [1]);
+        drop(requests);
+        assert!(add(25, sim()).is_err());
+        assert_eq!(building(SIM_SCENE_TYPE), 1);
+        clear(25);
+        Ok(())
     }
 
     #[test]
@@ -618,12 +687,7 @@ mod tests {
         bytes.extend(values.iter().copied().flat_map(u32::to_le_bytes));
     }
 
-    #[test]
-    fn missing_saved_outfit_uses_the_exact_installed_simo() -> Result<()> {
-        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let root = tempfile::tempdir()?;
-        let package = root.path().join("outfit.package");
-        let simo = key(types::SIMO, 4);
+    pub(crate) fn outfit_package(simo: Tgi) -> Result<Vec<u8>> {
         let face = key(types::CASP, 5);
         let mesh = key(types::GEOM, 6);
         // Version 7 holds a part's full TGI inline.
@@ -640,7 +704,16 @@ mod tests {
         writer.add(simo, &bytes, true)?;
         writer.add(face, &part_bytes(3, mesh), false)?;
         writer.add(mesh, &mesh_bytes(), false)?;
-        std::fs::write(&package, writer.finish()?)?;
+        Ok(writer.finish()?)
+    }
+
+    #[test]
+    fn missing_saved_outfit_uses_the_exact_installed_simo() -> Result<()> {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = tempfile::tempdir()?;
+        let package = root.path().join("outfit.package");
+        let simo = key(types::SIMO, 4);
+        std::fs::write(&package, outfit_package(simo)?)?;
         let vfs = Vfs::with_cache(vec![Source::new(package, 0)], &root.path().join("idx"))?;
         let mut server = AssetServer::new(vfs, 1, 1 << 20)?;
         character_assembly::register(&mut server)?;

@@ -255,6 +255,12 @@ pub(crate) mod camera;
 #[cfg(native_stubs)]
 pub(crate) mod component_queries;
 #[cfg(native_stubs)]
+mod created_sim;
+#[cfg(native_stubs)]
+pub(crate) use crate::resources::{sim_outfit_rig_key, sim_rig_key};
+#[cfg(native_stubs)]
+pub(super) use created_sim::{stage_sim, CreatedSim};
+#[cfg(native_stubs)]
 pub(crate) mod display_level;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
@@ -1825,6 +1831,14 @@ pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>
     // Sims can live in a global placement group. Their resolved location
     // (including a slot parent) determines which lot currently owns the draw.
     Some(crate::sim_models::snapshot(reader.handle, |guid, state| {
+        if reader.dynamic.get(&guid).is_some_and(|object| {
+            !object.published
+                || object.manager.is_none()
+                || object.hidden != 0
+                || reader.unmanaged.contains_key(&guid)
+        }) {
+            return None;
+        }
         let placed = reader.locations.get(&guid).filter(|p| p.lot == lot)?;
         let handle = reader.world.handle_for_guid(guid)?;
         Some(crate::sim_frame::publish::Node {
@@ -1906,10 +1920,19 @@ pub(super) fn bind_catalog_materials(
     }
 }
 
+#[cfg(native_stubs)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CreatedScript {
+    pub(super) class_name: Arc<str>,
+    pub(super) allow_catalog_class_update: bool,
+}
+
 #[cfg(any(native_stubs, test))]
 #[derive(Default)]
 struct DynamicObject {
     published: bool,
+    #[cfg(native_stubs)]
+    script: Option<CreatedScript>,
     #[cfg(native_stubs)]
     manager: Option<u64>,
     /// When the object joined its manager, counted per load.
@@ -1927,7 +1950,7 @@ pub(super) fn stage_object(
     visual: Option<Tgi>,
     // Some(None) is an existing slot component with a null resource key.
     slots: Option<Option<Tgi>>,
-    #[cfg_attr(not(native_stubs), allow(unused_variables))] has_transform: bool,
+    has_transform: bool,
     appearance: oh_world::native_objects::appearance::Appearance,
 ) -> Result<StagedObject> {
     let mut readers = READERS
@@ -1953,7 +1976,7 @@ pub(super) fn stage_object(
         group: reader.global_object_group,
         group_origin: [0.0; 3],
         group_heading: 0.0,
-        destination_frame: standalone_effect.then_some(Default::default()),
+        destination_frame: has_transform.then_some(Default::default()),
         spatial: oh_world::native_objects::NativeSpatialComponents {
             slots: slots.is_some(),
             ..Default::default()
@@ -1966,8 +1989,14 @@ pub(super) fn stage_object(
         visual,
         slot_resource: slots.flatten(),
         managed_record: None,
-        transform: standalone_effect.then_some(oh_world::native_objects::NativeTransform {
-            position: [0.; 3],
+        // The catalog factory moves the new Transform out of the world
+        // before the script constructor can read it.
+        transform: has_transform.then_some(oh_world::native_objects::NativeTransform {
+            position: if standalone_effect {
+                [0.; 3]
+            } else {
+                DETACHED_POSITION
+            },
             rotation: [0., 0., 0., 1.],
             parent: None,
         }),
@@ -1992,6 +2021,22 @@ pub(super) fn stage_object(
         guid,
         handle,
     })
+}
+
+#[cfg(native_stubs)]
+pub(super) fn stage_script(object: StagedObject, script: CreatedScript) -> Result<()> {
+    let mut readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+    let dynamic = readers
+        .active
+        .as_mut()
+        .filter(|reader| reader.handle == object.reader)
+        .and_then(|reader| reader.dynamic.get_mut(&object.guid))
+        .filter(|dynamic| !dynamic.published && dynamic.script.is_none())
+        .context("no unbound staged object for Script")?;
+    dynamic.script = Some(script);
+    Ok(())
 }
 
 #[cfg(any(native_stubs, test))]
@@ -2046,6 +2091,8 @@ pub(super) fn rollback_object(object: StagedObject) {
                 reader.time_controllers.remove(&object.guid);
                 #[cfg(native_stubs)]
                 reader.footprints.remove(&object.guid);
+                #[cfg(native_stubs)]
+                created_sim::remove(reader, object.guid);
                 reader.query_revision = reader.query_revision.wrapping_add(1);
                 reader.locations.remove(&object.guid);
                 reader.dynamic.remove(&object.guid);
@@ -2075,6 +2122,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.footprints.remove(&guid);
+    created_sim::remove(reader, guid);
     reader.dynamic.remove(&guid);
     reader.unmanaged.remove(&guid);
     reader.scene_entries.remove(&guid);
@@ -2234,7 +2282,7 @@ fn can_get_proxy(guid: u64, pre_init: bool) -> bool {
         .is_some_and(|object| object.managed_record.is_some())
 }
 
-#[cfg(native_stubs)]
+#[cfg(any(native_stubs, test))]
 const DETACHED_POSITION: [f32; 3] = [-20_000.0; 3];
 
 #[cfg(native_stubs)]
@@ -2267,6 +2315,9 @@ pub(crate) fn world_object_set_position(guid: u64, position: [f32; 3], _level: i
             && reader.world.place_dynamic(handle, 0, None)
         {
             dynamic.manager = None;
+            if reader.spatial_shapes.contains_key(&guid) {
+                reader.spatial_guids.retain(|&candidate| candidate != guid);
+            }
             return;
         }
     }
@@ -2319,6 +2370,12 @@ pub(crate) fn add_object_to_managers(
             return None;
         }
         dynamic.manager = Some(manager);
+        if reader.world.get(handle).is_some_and(|object| {
+            object.spatial.sim && object.spatial.physics_visible_for_los.is_some()
+        }) && !reader.spatial_guids.contains(&guid)
+        {
+            reader.spatial_guids.push(guid);
+        }
         reader.manager_adds += 1;
         dynamic.manager_order = reader.manager_adds;
         Some(())
@@ -4929,7 +4986,7 @@ fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
     };
     if !object.spatial.sim
         || object.spatial.physics_visible_for_los.is_none()
-        || object.managed_record.is_none()
+        || (object.managed_record.is_none() && !reader.dynamic.contains_key(&guid))
     {
         return 0;
     }
@@ -6741,7 +6798,17 @@ mod tests {
             oh_world::native_objects::appearance::Appearance::from_catalog(false, false);
         let first = stage_object(jazz, None, None, false, appearance)?;
         #[cfg(native_stubs)]
+        let script = CreatedScript {
+            class_name: "Sample".into(),
+            allow_catalog_class_update: false,
+        };
+        #[cfg(native_stubs)]
         {
+            stage_script(first, script.clone())?;
+            assert!(stage_script(first, script.clone()).is_err());
+            assert_eq!(object_position(first.guid), [0.; 3]);
+            assert_eq!(object_forward(first.guid), [0., 0., 1.]);
+            assert_eq!(&object_transform(first.guid)[48..60], &[0; 12]);
             assert_eq!(slot_enabled(first.guid, 5), 0);
             assert_eq!(enable_slot(first.guid, 5, 0), 0);
             let empty = stage_object(jazz, None, Some(None), true, appearance)?;
@@ -6768,6 +6835,24 @@ mod tests {
         };
         let created = stage_object(jazz, None, Some(Some(slot_resource)), true, appearance)?;
         assert_ne!(created.guid, first.guid);
+        #[cfg(native_stubs)]
+        {
+            assert!(stage_script(first, script.clone()).is_err());
+            stage_script(created, script.clone())?;
+            assert_eq!(object_position(created.guid), DETACHED_POSITION);
+            assert_eq!(object_forward(created.guid), [0., 0., 1.]);
+            let matrix = object_transform(created.guid);
+            let matrix: [f32; 16] = std::array::from_fn(|i| {
+                f32::from_le_bytes(matrix[4 * i..4 * i + 4].try_into().unwrap())
+            });
+            assert_eq!(
+                &matrix[..12],
+                &[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]
+            );
+            assert_eq!(&matrix[12..15], &DETACHED_POSITION);
+            assert_eq!(matrix[15], 1.);
+            assert!(replacement.unsupported_calls()?.is_empty());
+        }
         assert!(publish_object(created));
         assert_eq!(detach_from_parent(created.guid), 0);
         assert_eq!(
@@ -6778,6 +6863,10 @@ mod tests {
         assert!(can_get_proxy(created.guid, false));
         #[cfg(native_stubs)]
         {
+            let readers = READERS.lock().unwrap();
+            let dynamic = &readers.active.as_ref().unwrap().dynamic[&created.guid];
+            assert_eq!(dynamic.script.as_ref(), Some(&script));
+            drop(readers);
             assert_eq!(object_manager_id(created.guid), 0);
             let position = [33.0, 9.0, 12.0];
             assert_eq!(
@@ -6785,6 +6874,11 @@ mod tests {
                 1
             );
             assert_eq!(object_manager_id(created.guid), 59);
+            assert!((object_forward(created.guid)[0] + 1.).abs() < 1.0e-6);
+            assert_eq!(
+                &object_transform(created.guid)[48..52],
+                &position[0].to_le_bytes()
+            );
             set_dynamic_hidden(created.guid, u32::MAX);
             assert_eq!(dynamic_hidden(created.guid), u32::MAX);
             assert_eq!(object_position(created.guid), position);

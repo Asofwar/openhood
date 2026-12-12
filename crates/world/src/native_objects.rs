@@ -479,6 +479,32 @@ impl NativeObjects {
         Ok(handle)
     }
 
+    /// Attach the components selected by the Sim's catalog entry before its
+    /// managed constructor runs. The original Slots registration stays intact.
+    pub fn configure_dynamic_sim(
+        &mut self,
+        handle: u32,
+        spatial: NativeSpatialComponents,
+        sacs: bool,
+    ) -> bool {
+        let Some(object) = self.dynamic.get(&handle) else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(object.entity) else {
+            return false;
+        };
+        if !spatial.sim || state.spatial.sim {
+            return false;
+        }
+        state.spatial = NativeSpatialComponents {
+            slots: state.spatial.slots,
+            ..spatial
+        };
+        state.sacs = sacs;
+        self.bump_revision();
+        true
+    }
+
     /// Registers a dynamic object in its selected manager and sets its world-space transform.
     pub fn place_dynamic(
         &mut self,
@@ -2298,6 +2324,36 @@ mod tests {
         assert_eq!(scene.len(), 1);
         assert_eq!(scene.world().entities().len(), 1);
         assert!(scene.iter().eq([&saved]));
+        Ok(())
+    }
+
+    #[test]
+    fn sim_components_bind_once_to_the_reserved_dynamic_handle() -> Result<()> {
+        let mut scene = NativeObjects::from_saved([object(50, None)])?;
+        let saved = scene.handle_for_guid(50).unwrap();
+        let mut state = object(51, None);
+        state.spatial = NativeSpatialComponents {
+            slots: true,
+            ..Default::default()
+        };
+        let handle = scene.insert_dynamic(state)?;
+        let components = NativeSpatialComponents {
+            sim: true,
+            model: true,
+            steering: true,
+            steering_kind: 1,
+            ..Default::default()
+        };
+        assert!(!scene.configure_dynamic_sim(saved, components, true));
+        let before = scene.revision();
+        assert!(scene.configure_dynamic_sim(handle, components, true));
+        assert_ne!(before, scene.revision());
+        let sim = scene.get(handle).unwrap();
+        assert!(sim.sacs && sim.spatial.slots && sim.spatial.sim && sim.spatial.model);
+        assert_eq!(sim.spatial.steering_kind, 1);
+        assert!(!scene.configure_dynamic_sim(handle, components, false));
+        assert!(scene.remove_dynamic(handle));
+        assert!(!scene.configure_dynamic_sim(handle, components, true));
         Ok(())
     }
 

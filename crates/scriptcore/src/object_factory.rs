@@ -119,6 +119,49 @@ pub(crate) fn destroy(guid: u64) {
     }
 }
 
+#[derive(Default)]
+struct CatalogOverrides<'a> {
+    script_class: Option<&'a str>,
+    script_unrefreshable: bool,
+    rig: Option<Tgi>,
+    outfit: Option<Tgi>,
+}
+
+impl<'a> CatalogOverrides<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let mut args = Self::default();
+        for parameter in object_overrides::parse(bytes)? {
+            match (parameter.key, parameter.value) {
+                ("ScriptClass", Value::String(class)) if args.script_class.is_none() => {
+                    args.script_class = Some(class);
+                }
+                // Script tests for the typed property, even when its payload is zero.
+                ("scriptUnrefreshable", Value::Integer(_)) if !args.script_unrefreshable => {
+                    args.script_unrefreshable = true;
+                }
+                ("rigKey", Value::Resource(key)) if args.rig.is_none() => args.rig = Some(key),
+                ("simOutfitKey", Value::Resource(key)) if args.outfit.is_none() => {
+                    args.outfit = Some(key);
+                }
+                (key, _) => anyhow::bail!("unsupported or duplicate catalog override {key}"),
+            }
+        }
+        Ok(args)
+    }
+
+    fn script(&self, catalog_class: Option<&str>) -> Result<reader::CreatedScript> {
+        let class = self
+            .script_class
+            .or(catalog_class)
+            .filter(|class| !class.is_empty())
+            .context("catalog object has no script class")?;
+        Ok(reader::CreatedScript {
+            class_name: class.into(),
+            allow_catalog_class_update: !self.script_unrefreshable,
+        })
+    }
+}
+
 fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     let callbacks = CALLBACKS
         .get()
@@ -130,57 +173,80 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     let Some(catalog) = catalog_resource(key)? else {
         return Ok(None);
     };
-    let mut override_class = None;
-    let mut refresh_flag = None;
-    for parameter in object_overrides::parse(bytes)? {
-        match (parameter.key, parameter.value) {
-            ("ScriptClass", Value::String(class)) if override_class.is_none() => {
-                override_class = Some(class);
-            }
-            ("scriptUnrefreshable", Value::Integer(flag @ 0..=1)) if refresh_flag.is_none() => {
-                refresh_flag = Some(flag);
-            }
-            (key, _) => anyhow::bail!("unsupported or duplicate catalog override {key}"),
-        }
-    }
-
+    let overrides = CatalogOverrides::parse(bytes)?;
     let objk = objd::parse(&catalog)?
         .model_link
         .filter(|key| key.type_id == types::OBJK)
         .context("catalog object has no OBJK link")?;
     let object_key = catalog_resource(objk)?.context("missing catalog OBJK")?;
-    let script_class = override_class
-        .or(objd::parse_objk_script_class(&object_key)?)
-        .filter(|class| !class.is_empty())
-        .context("catalog object has no script class")?;
+    let script = overrides.script(objd::parse_objk_script_class(&object_key)?)?;
     let visual = objd::parse_objk(&object_key)?;
     let slots = objd::objk_has_component(&object_key, SLOT_COMPONENT)?
         .then(|| catalog_slot_resource(&object_key, visual))
         .transpose()?;
     let has_transform = objd::objk_has_component(&object_key, TRANSFORM_COMPONENT)?;
     let has_model = objd::objk_has_component(&object_key, 0x2954_E734)?;
-    // VisualState descriptor +0x18 (0x95F200) tests Effect | Model | Script.
+    // The visual state descriptor tests Effect, Model and Script.
     let has_visual = has_model
         || objd::objk_has_component(&object_key, 0x80D9_1E9E)?
         || objd::objk_has_component(&object_key, 0x2317_7498)?
         || objd::objk_has_component(&object_key, 0x50B3_D17C)?;
-    // The Model component takes its key from the OBJK `modelKey` (`0x94AC4F`).
+    // The Model component takes its key from the OBJK `modelKey`.
     let appearance = oh_world::native_objects::appearance::Appearance {
         model_source: visual.filter(|_| has_model),
         ..oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual)
     };
-    // The Footprint component reads its resources from OBJK properties (`0x945E90`).
+    // The Footprint component reads both resources from OBJK properties.
     let footprint = objd::objk_has_component(&object_key, 0xC807_312A)?
         .then(|| objd::parse_objk_footprint_keys(&object_key))
         .transpose()?;
+    // Creation data overrides properties only on components that receive it.
+    // A failure proxy, for example, can receive the original Sim arguments.
+    let sim = if objd::objk_has_component(&object_key, 0x2270_6EFA)? {
+        let steering = if objd::objk_has_component(&object_key, 0x61BD_317C)? {
+            Some(match objd::parse_objk_steering_instance(&object_key)? {
+                Some("Sim") => 1,
+                None => 0,
+                Some(other) => anyhow::bail!("unsupported Sim steering instance {other}"),
+            })
+        } else {
+            None
+        };
+        Some(reader::CreatedSim {
+            rig: overrides.rig,
+            outfit: overrides.outfit,
+            animation: objd::objk_has_component(&object_key, 0xEE17_C6AD)?,
+            steering,
+            model: has_model,
+            sacs: objd::objk_has_component(&object_key, 0x3AE9_A8E7)?,
+            physics: objd::objk_has_component(&object_key, 0x1A8F_EB14)?,
+        })
+    } else {
+        None
+    };
     let object = reader::stage_object(key, visual, slots, has_transform, appearance)?;
+    if let Err(error) = reader::stage_script(object, script.clone()) {
+        reader::rollback_object(object);
+        return Err(error);
+    }
+    if let Some(sim) = sim {
+        if let Err(error) = reader::stage_sim(object, sim) {
+            reader::rollback_object(object);
+            return Err(error.context("creating Sim components"));
+        }
+    }
     if let Some(keys) = footprint {
         reader::footprints::set_created(object, keys);
     }
     if let Some(materials) = visual.and_then(|visual| catalog_materials(visual).ok()) {
         reader::bind_catalog_materials(object, materials);
     }
-    if (callbacks.create)(object.guid, script_class.as_ptr(), script_class.len()) != 1 {
+    if (callbacks.create)(
+        object.guid,
+        script.class_name.as_ptr(),
+        script.class_name.len(),
+    ) != 1
+    {
         reader::rollback_object(object);
         return Ok(None);
     }
@@ -306,4 +372,107 @@ fn catalog_slot_resource(object: &[u8], visual: Option<Tgi>) -> Result<Option<Tg
         .into_iter()
         .find(|reference| reference.key.type_id == RSLT_TYPE)
         .map(|reference| reference.key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(bytes: &mut Vec<u8>, name: &[u8], value: Tgi) {
+        bytes.extend([1, name.len() as u8]);
+        bytes.extend(name);
+        bytes.extend(value.instance.to_le_bytes());
+        bytes.extend(value.group.to_le_bytes());
+        bytes.extend(value.type_id.to_le_bytes());
+    }
+
+    #[test]
+    fn accepts_sim_keys_in_either_order_and_preserves_null_rig() {
+        let outfit = Tgi {
+            instance: 123,
+            type_id: types::SIMO,
+            group: 7,
+        };
+        let rig = Tgi {
+            instance: 0,
+            type_id: 0,
+            group: 0,
+        };
+        for reverse in [false, true] {
+            let mut data = 3_u32.to_le_bytes().to_vec();
+            let mut keys: [(&[u8], Tgi); 2] = [(b"rigKey", rig), (b"simOutfitKey", outfit)];
+            if reverse {
+                keys.reverse();
+            }
+            for (name, key) in keys {
+                entry(&mut data, name, key);
+            }
+            data.extend(b"\x02\x13scriptUnrefreshable\x01\0\0\0");
+            data.resize(256, 0);
+            let args = CatalogOverrides::parse(&data).unwrap();
+            assert_eq!(args.rig, Some(rig));
+            assert_eq!(args.outfit, Some(outfit));
+            assert!(args.script_unrefreshable);
+            assert!(args.script_class.is_none());
+        }
+    }
+
+    #[test]
+    fn script_refresh_depends_on_the_typed_property_being_present() {
+        for custom in [false, true] {
+            for value in [None, Some(0), Some(1), Some(2), Some(u32::MAX)] {
+                let count = u32::from(custom) + u32::from(value.is_some());
+                let mut data = count.to_le_bytes().to_vec();
+                if custom {
+                    data.extend(b"\0\x0bScriptClass\x06Sample");
+                }
+                if let Some(value) = value {
+                    data.extend(b"\x02\x13scriptUnrefreshable");
+                    data.extend(value.to_le_bytes());
+                }
+                let args = CatalogOverrides::parse(&data).unwrap();
+                let script = args.script(Some("Catalog")).unwrap();
+                assert_eq!(
+                    &*script.class_name,
+                    if custom { "Sample" } else { "Catalog" }
+                );
+                assert_eq!(script.allow_catalog_class_update, value.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_mistyped_or_repeated_script_refresh_properties() {
+        let wrong_type = b"\x01\0\0\0\0\x13scriptUnrefreshable\x011";
+        assert!(CatalogOverrides::parse(wrong_type).is_err());
+        let mut data = 2_u32.to_le_bytes().to_vec();
+        for value in [0_u32, 1] {
+            data.extend(b"\x02\x13scriptUnrefreshable");
+            data.extend(value.to_le_bytes());
+        }
+        assert!(CatalogOverrides::parse(&data).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_untyped_and_unknown_parameters_before_staging() {
+        let key = Tgi {
+            instance: 1,
+            type_id: 2,
+            group: 3,
+        };
+        for name in [b"rigKey".as_slice(), b"simOutfitKey", b"unknown"] {
+            let mut data = 2_u32.to_le_bytes().to_vec();
+            entry(&mut data, name, key);
+            entry(&mut data, name, key);
+            assert!(CatalogOverrides::parse(&data).is_err());
+            let mut data = vec![1, 0, 0, 0, 2, name.len() as u8];
+            data.extend(name);
+            data.extend(1_u32.to_le_bytes());
+            assert!(CatalogOverrides::parse(&data).is_err());
+        }
+        let args = CatalogOverrides::parse(b"\x01\0\0\0\0\x0bScriptClass\x06Sample").unwrap();
+        assert_eq!(args.script_class, Some("Sample"));
+        assert_eq!(args.rig, None);
+        assert_eq!(args.outfit, None);
+    }
 }

@@ -412,7 +412,7 @@ pub fn parse_objk_script_class(data: &[u8]) -> Result<Option<&str>, Error> {
     let mut class = None;
     read_objk(data, |name, property, _| {
         if name == b"scriptClass" {
-            let ObjkProperty::Text(value) = property else {
+            let ObjkProperty::Text(_, value) = property else {
                 return Err(Error::Invalid("OBJK script class type"));
             };
             let value =
@@ -426,8 +426,27 @@ pub fn parse_objk_script_class(data: &[u8]) -> Result<Option<&str>, Error> {
     Ok(class.filter(|value| !value.is_empty()))
 }
 
+/// Reads the controller name from a version 7 OBJK typed name property.
+pub fn parse_objk_steering_instance(data: &[u8]) -> Result<Option<&str>, Error> {
+    let mut instance = None;
+    read_objk(data, |name, property, _| {
+        if name == b"steeringInstance" {
+            let ObjkProperty::Text(3, value) = property else {
+                return Err(Error::Invalid("OBJK steering instance type"));
+            };
+            let value =
+                std::str::from_utf8(value).map_err(|_| Error::Invalid("OBJK UTF-8 string"))?;
+            if value.contains('\0') || instance.replace(value).is_some() {
+                return Err(Error::Invalid("OBJK steering instance"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(instance.filter(|name| !name.is_empty()))
+}
+
 enum ObjkProperty<'a> {
-    Text(&'a [u8]),
+    Text(u8, &'a [u8]),
     Reference(usize),
     Number,
 }
@@ -474,7 +493,7 @@ fn read_objk_tail<'a>(
     for _ in 0..body.byte()? {
         let name = body.objk_string()?;
         let property = match body.byte()? {
-            0 | 3 => ObjkProperty::Text(body.objk_string()?),
+            kind @ (0 | 3) => ObjkProperty::Text(kind, body.objk_string()?),
             1 | 2 => ObjkProperty::Reference(body.count()?),
             4 => {
                 body.skip(4)?;

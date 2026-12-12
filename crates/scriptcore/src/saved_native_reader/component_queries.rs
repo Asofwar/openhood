@@ -87,6 +87,14 @@ pub(crate) struct SavedComponents {
 }
 
 impl SavedComponents {
+    pub(super) fn created_sim(outfit: Tgi, animation: bool) -> Self {
+        Self {
+            animation: animation.then(AnimationTracks::default),
+            sim_outfit: Some(Some(outfit)),
+            tree: None,
+        }
+    }
+
     pub(crate) fn from_saved(object: &SavedWorldObject) -> Self {
         let animation_component = object.animation_rig.is_some()
             || object.animation_has_controllers
