@@ -1,6 +1,10 @@
 //! Window identity for the headless managed bootstrap.
 
 mod grid;
+mod images;
+
+pub(crate) use images::{image_property, set_image_property};
+use images::{parse_image_key, DrawableObject, ImageSlot};
 
 use grid::{
     grid_generic_events, GridState, GRID_CELL_GUTTER_PROPERTY, GRID_CLIP_GUTTER_PROPERTY,
@@ -521,9 +525,8 @@ enum PropertyValue {
     Text(String),
     /// A string array field such as the `ValueList` of a combo box.
     TextList(Vec<String>),
-    /// The window's drawable object (`+0x204`): its class id from the
-    /// layout, and its handle once a script asked for it.
-    Drawable(u32, Option<u32>),
+    /// The window's drawable object (`+0x204`) from the layout.
+    Drawable(Box<DrawableObject>),
 }
 
 impl PropertyValue {
@@ -619,8 +622,10 @@ struct WindowRegistry {
     /// handle table: class id and `Time`.
     effects: BTreeMap<u32, (u32, f32)>,
     /// Drawables that `UIManager_GetDrawablePropertyImpl` registered in the
-    /// handle table, with their class ids.
+    /// handle table, with the window that holds each.
     drawables: BTreeMap<u32, u32>,
+    /// Image and hit mask objects registered in the handle table.
+    images: BTreeSet<u32>,
 }
 
 impl WindowRegistry {
@@ -638,6 +643,7 @@ impl WindowRegistry {
             hooks: BTreeMap::new(),
             effects: BTreeMap::new(),
             drawables: BTreeMap::new(),
+            images: BTreeSet::new(),
         }
     }
 
@@ -1338,6 +1344,14 @@ enum Frame {
     ProcedureValue(String),
     /// The window drawable field, waiting for its object.
     DrawableField(usize),
+    /// The drawable object of the layout step with this index.
+    Drawable(usize),
+    /// An image array of a drawable object and the elements read so far.
+    DrawableImages {
+        step: usize,
+        property: u32,
+        slots: Vec<ImageSlot>,
+    },
     /// A window string array field and the values read so far.
     FieldValues {
         node: usize,
@@ -1430,8 +1444,35 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                         graph.steps.push(LayoutStep::Field {
                             node: *node,
                             property: DRAWABLE_PROPERTY,
-                            value: PropertyValue::Drawable(class, None),
+                            value: PropertyValue::Drawable(Box::new(DrawableObject::new(class))),
                         });
+                        Frame::Drawable(graph.steps.len() - 1)
+                    }
+                    Some(Frame::Drawable(step)) if tag.name().as_ref() == b"prop" => {
+                        let step = *step;
+                        let property = attribute(tag, b"propid")?.as_deref().and_then(number);
+                        let image =
+                            attribute(tag, b"type")?.as_deref() == Some(b"image".as_slice());
+                        let key = attribute(tag, b"key")?;
+                        match (property, image, key) {
+                            (Some(property), true, Some(key)) => {
+                                let slot = parse_image_key(&String::from_utf8_lossy(&key));
+                                drawable_images(&mut graph, step, property, vec![slot]);
+                                Frame::Skip
+                            }
+                            (Some(property), true, None) if open => Frame::DrawableImages {
+                                step,
+                                property,
+                                slots: Vec::new(),
+                            },
+                            _ => Frame::Skip,
+                        }
+                    }
+                    Some(Frame::DrawableImages { slots, .. })
+                        if tag.name().as_ref() == b"value" =>
+                    {
+                        let key = attribute(tag, b"key")?.unwrap_or_default();
+                        slots.push(parse_image_key(&String::from_utf8_lossy(&key)));
                         Frame::Skip
                     }
                     Some(Frame::Procedures { procs, .. }) if object => {
@@ -1518,6 +1559,11 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                 Some(Frame::Children { parent, children }) => {
                     graph.steps.push(LayoutStep::Children { parent, children });
                 }
+                Some(Frame::DrawableImages {
+                    step,
+                    property,
+                    slots,
+                }) => drawable_images(&mut graph, step, property, slots),
                 Some(Frame::Procedures { node, procs }) => {
                     graph.steps.push(LayoutStep::Procedures { node, procs });
                 }
@@ -1540,6 +1586,17 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
             }
             _ => {}
         }
+    }
+}
+
+/// Stores an image field in the drawable object of a layout step.
+fn drawable_images(graph: &mut LayoutGraph, step: usize, property: u32, slots: Vec<ImageSlot>) {
+    if let Some(LayoutStep::Field {
+        value: PropertyValue::Drawable(object),
+        ..
+    }) = graph.steps.get_mut(step)
+    {
+        object.images.insert(property, slots);
     }
 }
 
@@ -1779,8 +1836,14 @@ pub(crate) fn class_id(handle: u32) -> u32 {
 }
 
 fn class_id_with(registry: &WindowRegistry, handle: u32) -> u32 {
-    if let Some(&class) = registry.drawables.get(&handle) {
-        return class;
+    if let Some(&owner) = registry.drawables.get(&handle) {
+        if let Some(PropertyValue::Drawable(object)) = registry
+            .windows
+            .get(&owner)
+            .and_then(|window| window.properties.get(&DRAWABLE_PROPERTY))
+        {
+            return object.class;
+        }
     }
     registry.windows.get(&handle).map_or_else(
         || registry.effects.get(&handle).map_or(0, |&(class, _)| class),
@@ -2256,8 +2319,8 @@ fn drawable_property_with(
         return None;
     }
     let window = registry.windows.get(&handle)?;
-    let (class, known) = match window.properties.get(&property) {
-        Some(PropertyValue::Drawable(class, known)) => (*class, *known),
+    let known = match window.properties.get(&property) {
+        Some(PropertyValue::Drawable(object)) => object.handle,
         Some(_) => return None,
         None if window.class == WINDOW_CLASS => return Some(0),
         None => return None,
@@ -2269,12 +2332,15 @@ fn drawable_property_with(
         return Some(known);
     }
     let drawable = registry.allocate()?;
-    registry
+    if let Some(PropertyValue::Drawable(object)) = registry
         .windows
         .get_mut(&handle)?
         .properties
-        .insert(property, PropertyValue::Drawable(class, Some(drawable)));
-    registry.drawables.insert(drawable, class);
+        .get_mut(&property)
+    {
+        object.handle = Some(drawable);
+    }
+    registry.drawables.insert(drawable, handle);
     Some(drawable)
 }
 
@@ -2548,7 +2614,10 @@ fn image_handle(instance: u64, group: u32, type_id: u32) -> Option<u32> {
     if !crate::resources::installed_resource_exists(&key)? {
         return Some(0);
     }
-    lock(&WINDOWS).allocate()
+    let mut registry = lock(&WINDOWS);
+    let image = registry.allocate()?;
+    registry.images.insert(image);
+    Some(image)
 }
 
 /// `UIManager_LoadUIImageImpl` (`0x77F350`). A type with its own reader
@@ -3582,20 +3651,37 @@ mod tests {
             br#"<graph class="Layout" type="Layout">
   <object clsid="0x8ed27e7a" id="0x1">
     <prop name="FillDrawable" propid="0xeec1b007" type="object">
-      <object cls="StdDrawable" clsid="0xb03c196f" />
+      <object cls="StdDrawable" clsid="0xb03c196f">
+        <prop name="Image" propid="0x0f3ac75e" type="image" count="2">
+          <value type="image" key="2f7d0004:00000000:0000000000000007" />
+          <value type="image" key="" />
+        </prop>
+        <prop name="GlowMask" propid="0x0f3c0011" type="image" key="2f7d0004:00000001:0000000000000008" />
+        <prop name="Scale" propid="0x0f3c0012" type="float" value="1" />
+      </object>
     </prop>
   </object>
 </graph>"#,
         )
         .unwrap();
-        assert!(graph.steps.iter().any(|step| matches!(
-            step,
-            LayoutStep::Field {
+        let mut object = DrawableObject::new(0xb03c_196f);
+        let image = |group, instance| {
+            ImageSlot::Key(oh_dbpf::Tgi {
+                type_id: 0x2f7d_0004,
+                group,
+                instance,
+            })
+        };
+        object.images = BTreeMap::from([
+            (0x0f3a_c75e, vec![image(0, 7), ImageSlot::Null]),
+            (0x0f3c_0011, vec![image(1, 8)]),
+        ]);
+        assert!(graph.steps.iter().any(|step| *step
+            == LayoutStep::Field {
+                node: 0,
                 property: DRAWABLE_PROPERTY,
-                value: PropertyValue::Drawable(0xb03c_196f, None),
-                ..
-            }
-        )));
+                value: PropertyValue::Drawable(Box::new(object.clone())),
+            }));
         let mut registry = WindowRegistry::new();
         let (button, _) = registry.create(BUTTON_CLASS).unwrap();
         let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
@@ -3610,7 +3696,7 @@ mod tests {
             .properties
             .insert(
                 DRAWABLE_PROPERTY,
-                PropertyValue::Drawable(0xcf3c_4eae, None),
+                PropertyValue::Drawable(Box::new(DrawableObject::new(0xcf3c_4eae))),
             );
         let first = drawable_property_with(&mut registry, button, DRAWABLE_PROPERTY, 0).unwrap();
         assert_eq!(first, plain + 1);
@@ -4477,7 +4563,7 @@ mod tests {
                 LayoutStep::Field {
                     node: 1,
                     property: DRAWABLE_PROPERTY,
-                    value: PropertyValue::Drawable(0xb03c_196f, None)
+                    value: PropertyValue::Drawable(Box::new(DrawableObject::new(0xb03c_196f)))
                 },
                 LayoutStep::Create {
                     node: 2,

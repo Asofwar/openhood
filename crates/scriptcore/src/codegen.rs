@@ -1432,6 +1432,16 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
             "crate::windows::drawable_property(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetDrawablePropertyImpl\"); 0 })",
         ),
+        ("ScriptCore.UIManager", "UIManager_GetImagePropertyImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::image_property(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetImagePropertyImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetImagePropertyImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "if !crate::windows::set_image_property(_arg0, _arg1, _arg2, _arg3) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetImagePropertyImpl\"); }",
+        ),
         ("ScriptCore.UIManager", "UIManager_EffectListGenericImpl") => (
             Scalar("i32"),
             &[Scalar("u32"), Scalar("u32"), Scalar("i32"), Scalar("u32")],
@@ -2858,6 +2868,27 @@ mod tests {
                     {"name": "i", "kind": "u32"}
                 ]),
                 "crate::windows::drawable_property(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetDrawablePropertyImpl\"); 0 })",
+            ),
+            (
+                "UIManager_GetImagePropertyImpl",
+                "u32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "i", "kind": "u32"}
+                ]),
+                "crate::windows::image_property(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetImagePropertyImpl\"); 0 })",
+            ),
+            (
+                "UIManager_SetImagePropertyImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "i", "kind": "u32"},
+                    {"name": "m", "kind": "u32"}
+                ]),
+                "if !crate::windows::set_image_property(_arg0, _arg1, _arg2, _arg3) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetImagePropertyImpl\"); }",
             ),
             (
                 "UIManager_EffectListGenericImpl",
