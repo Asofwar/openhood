@@ -153,6 +153,8 @@ pub(crate) struct Reader {
     particle_scene: swarm::Scene,
     #[cfg(native_stubs)]
     applied_camera: Option<crate::saved_camera::SavedCameraView>,
+    #[cfg(native_stubs)]
+    camera_follow: Option<camera::ObjectFollow>,
     /// Camera mode tuning the scripts loaded, by `Camera_LoadTuning` type.
     #[cfg(native_stubs)]
     camera_tuning: BTreeMap<u32, camera::CameraTuning>,
@@ -514,6 +516,8 @@ impl SavedNativeReader {
             particle_scene: swarm::Scene::default(),
             #[cfg(native_stubs)]
             applied_camera: None,
+            #[cfg(native_stubs)]
+            camera_follow: None,
             #[cfg(native_stubs)]
             camera_tuning: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -2924,12 +2928,14 @@ fn continue_playlists(reader: &mut Reader) {
 #[cfg(native_stubs)]
 pub(crate) fn process_sound_completions() {
     let mut finished = Vec::new();
+    let mut target_lost = false;
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
             let now = std::time::Instant::now();
             let seconds = (now - reader.scene_clock).as_secs_f32();
             reader.world.advance_material_blends(seconds);
+            target_lost = camera::update_follow(reader);
             let global = reader.global_object_group;
             let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
             let on_lot = |position: [f32; 3]| {
@@ -2943,6 +2949,9 @@ pub(crate) fn process_sound_completions() {
             report_unmanaged(reader);
             finished = reader.sounds.take_finished();
         }
+    }
+    if target_lost {
+        camera::disable_object_follow();
     }
     // The scripts' finished callbacks run on the host thread, outside the
     // reader lock: a callback may start the next sound.
@@ -6718,6 +6727,49 @@ mod tests {
             set_dynamic_hidden(created.guid, u32::MAX);
             assert_eq!(dynamic_hidden(created.guid), u32::MAX);
             assert_eq!(object_position(created.guid), position);
+            static FOLLOW_EVENTS: std::sync::Mutex<Vec<(u64, u32, u64)>> =
+                std::sync::Mutex::new(Vec::new());
+            extern "system" fn follow_event(guid: u64, enabled: u32) {
+                // Script handlers can ask for the current target again.
+                let current = camera::object_follow_id();
+                FOLLOW_EVENTS.lock().unwrap().push((guid, enabled, current));
+            }
+            assert_eq!(
+                camera::oh_camera_enable_follow_events(Some(follow_event)),
+                1
+            );
+            assert_eq!(camera::object_follow_id(), 0);
+            camera::set_position_and_target([35., 10., 15.], [32., 9., 12.]);
+            camera::enable_object_follow(created.guid, [0., 0., 1.]);
+            assert_eq!(camera::object_follow_id(), created.guid);
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                assert_eq!(reader.applied_camera.unwrap().target, [32., 9., 12.]);
+                assert!(reader
+                    .world
+                    .set_dynamic_position(created.handle, [35., 9., 12.]));
+                assert!(!camera::update_follow(reader));
+                assert_eq!(reader.applied_camera.unwrap().target, [34., 9., 12.]);
+                assert_eq!(reader.applied_camera.unwrap().eye, [37., 10., 15.]);
+                assert!(reader.world.set_dynamic_position(created.handle, position));
+                assert!(!camera::update_follow(reader));
+            }
+            camera::enable_object_follow(0xdead_beef, [0.; 3]);
+            assert_eq!(camera::object_follow_id(), 0);
+            camera::enable_object_follow(created.guid, [0.; 3]);
+            camera::disable_object_follow();
+            assert_eq!(camera::object_follow_id(), 0);
+            camera::disable_object_follow();
+            assert_eq!(
+                *FOLLOW_EVENTS.lock().unwrap(),
+                [
+                    (created.guid, 1, created.guid),
+                    (created.guid, 0, created.guid),
+                    (created.guid, 1, created.guid),
+                    (created.guid, 0, created.guid),
+                ]
+            );
             // The route manager keeps whatever owner it is given, even an unknown GUID.
             assert_eq!(set_ocean_portal_owner(0xdead_beef), 1);
             assert_eq!(set_ocean_portal_owner(guid), 1);

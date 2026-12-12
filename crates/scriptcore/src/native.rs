@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStringExt;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use serde_json::Value;
 
@@ -11,6 +11,56 @@ use crate::{TraceFilter, TraceWriter};
 static TRACE: OnceLock<Option<TraceWriter<File>>> = OnceLock::new();
 static TRACE_ERROR: OnceLock<()> = OnceLock::new();
 const MAX_TRACE_STRING: usize = 4096;
+
+/// Current service state, supplied by the application without account data.
+#[derive(Default)]
+#[repr(C)]
+pub struct ServiceStatus {
+    social_state: u32,
+    session_usable: u32,
+    recorder_state: u32,
+}
+
+type StatusReader = extern "system" fn() -> ServiceStatus;
+
+pub(super) struct Services(RwLock<Option<StatusReader>>);
+pub(super) static SERVICES: Services = Services(RwLock::new(None));
+
+/// Installs the host's live status reader. Unregister waits for in-flight
+/// reads. The offline host has neither a session nor an active recorder.
+#[no_mangle]
+pub extern "system" fn oh_set_ui_service_status_v1(reader: Option<StatusReader>) -> i32 {
+    let Ok(mut current) = SERVICES.0.write() else {
+        return 0;
+    };
+    if current.is_some() && reader.is_some() {
+        return 0;
+    }
+    *current = reader;
+    1
+}
+
+impl Services {
+    fn status(&self) -> ServiceStatus {
+        self.0
+            .read()
+            .ok()
+            .and_then(|reader| reader.map(|read| read()))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn is_logged_in(&self) -> i8 {
+        let status = self.status();
+        i8::from(status.social_state == 8 && status.session_usable != 0)
+    }
+
+    pub(super) fn recording_status(&self) -> u32 {
+        match self.status().recorder_state {
+            state @ 1..=4 => state,
+            _ => 0,
+        }
+    }
+}
 
 pub(super) fn record_native_call(
     class: &str,
@@ -468,6 +518,40 @@ include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));
 mod tests {
     use super::{model_name_hash, steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
     use std::os::windows::ffi::OsStrExt;
+
+    #[test]
+    fn activation_services_observe_live_session_and_capture_changes() {
+        use super::{oh_set_ui_service_status_v1, ServiceStatus, SERVICES};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static MODE: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn status() -> ServiceStatus {
+            let mode = MODE.load(Ordering::Relaxed);
+            ServiceStatus {
+                social_state: if mode == 0 { 7 } else { 8 },
+                session_usable: u32::from(mode != 1),
+                recorder_state: mode,
+            }
+        }
+        assert_eq!(SERVICES.is_logged_in(), 0);
+        assert_eq!(SERVICES.recording_status(), 0);
+        assert_eq!(oh_set_ui_service_status_v1(Some(status)), 1);
+        assert_eq!(oh_set_ui_service_status_v1(Some(status)), 0);
+        for (phase, online, recording) in [
+            (0, 0, 0),
+            (1, 0, 1),
+            (2, 1, 2),
+            (3, 1, 3),
+            (4, 1, 4),
+            (5, 1, 0),
+        ] {
+            MODE.store(phase, Ordering::Relaxed);
+            assert_eq!(SERVICES.is_logged_in(), online);
+            assert_eq!(SERVICES.recording_status(), recording);
+        }
+        assert_eq!(oh_set_ui_service_status_v1(None), 1);
+        assert_eq!(SERVICES.is_logged_in(), 0);
+        assert_eq!(SERVICES.recording_status(), 0);
+    }
 
     #[test]
     fn model_names_hash_utf16_units_with_ascii_case_folding() {

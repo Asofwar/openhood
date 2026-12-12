@@ -283,9 +283,8 @@ namespace OpenHood.Compat
             }
         }
 
-        // Localized strings, the locale and logo suffixes and the EAText money,
-        // number and time strings also come back through the variant
-        // marshaler, whose managed side always yields null.
+        // Localized strings, formatted text and window properties come back
+        // through the variant marshaler, whose managed side always yields null.
         private static void AdjustLocalizedStringReturns(ModuleDefinition module)
         {
             if (module.Assembly.Name.Name != "ScriptCore")
@@ -300,6 +299,7 @@ namespace OpenHood.Compat
                 "EAText_GetMoneyString",
                 "EAText_GetNumberString",
                 "EAText_GetTimeString");
+            AdjustStringReturns(module, "ScriptCore.UIManager", 2, "UIManager_GetStringPropertyImpl");
         }
 
         private static void AdjustStringReturns(ModuleDefinition module, string typeName, int maxParameters,

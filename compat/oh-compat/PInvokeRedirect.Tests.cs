@@ -78,6 +78,8 @@ internal static class PInvokeRedirectTests
         marshaler.CleanUpNativeData(pointer);
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
         CheckXmlResult(marshaler);
+        CheckWindowStringResult();
+        CheckCameraFollowEvent();
         CheckSlotNamesResult();
         CheckRoomIdsResult();
         CheckFloatArrayArgument();
@@ -87,6 +89,56 @@ internal static class PInvokeRedirectTests
         CheckRoadPlacesBuffer();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
+    }
+
+    private static void CheckCameraFollowEvent()
+    {
+        var bridge = typeof(OpaqueReferenceMarshaler).Assembly.GetType("OpenHood.Compat.CameraFollowBridge", true);
+        MethodInfo deliver = bridge.GetMethod("Deliver", BindingFlags.Static | BindingFlags.NonPublic);
+        const ulong owner = 0xFEDCBA9876543210;
+        deliver.Invoke(null, new object[] { owner, 1u });
+        Require(Sims3.SimIFace.CameraController.LastOwner == owner
+            && Sims3.SimIFace.CameraController.Enabled, "camera follows a 64-bit object");
+        deliver.Invoke(null, new object[] { owner, 0u });
+        Require(Sims3.SimIFace.CameraController.LastOwner == owner
+            && !Sims3.SimIFace.CameraController.Enabled, "camera drops its object");
+    }
+
+    private static void CheckWindowStringResult()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var ui = new TypeDefinition("ScriptCore", "UIManager", Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(ui);
+            var variant = new TypeDefinition("ScriptCore", "StringFromVariantMarshaler",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(variant);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var getter = new MethodDefinition("Get", Mono.Cecil.MethodAttributes.Static
+                | Mono.Cecil.MethodAttributes.PInvokeImpl, module.TypeSystem.String);
+            getter.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "UIManager_GetStringPropertyImpl", native);
+            getter.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
+            getter.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
+            getter.MethodReturnType.MarshalInfo = new CustomMarshalInfo { ManagedType = variant };
+            getter.MethodReturnType.HasFieldMarshal = true;
+            ui.Methods.Add(getter);
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + getter.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_get_string\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "UI alias consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var method = output.MainModule.GetType("ScriptCore.UIManager").Methods[0];
+                Require(method.PInvokeInfo.EntryPoint == "oh_get_string"
+                    && method.MethodReturnType.MarshalInfo.NativeType == NativeType.LPWStr,
+                    "window string passes through the alias as a wide result");
+            }
+        }
     }
 
     private static void CheckXmlResult(ICustomMarshaler marshaler)
@@ -272,5 +324,20 @@ internal static class PInvokeRedirectTests
     {
         if (!condition)
             throw new InvalidOperationException("Synthetic P/Invoke check failed: " + scenario);
+    }
+}
+
+namespace Sims3.SimIFace
+{
+    internal static class CameraController
+    {
+        internal static ulong LastOwner;
+        internal static bool Enabled;
+
+        private static void OnCameraFollowEnabled(ulong owner, bool enabled)
+        {
+            LastOwner = owner;
+            Enabled = enabled;
+        }
     }
 }

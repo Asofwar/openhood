@@ -14,6 +14,8 @@ pub mod codegen;
 pub mod parallel;
 pub mod particle_frame;
 pub mod saved_camera;
+pub mod ui_frame;
+pub mod ui_image_frame;
 
 #[cfg(any(native_stubs, test))]
 mod random;

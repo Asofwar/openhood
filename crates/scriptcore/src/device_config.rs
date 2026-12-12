@@ -26,24 +26,24 @@ pub(crate) enum OptionValue {
     Unresolved,
 }
 
-/// The single `[options]` entry of `Options.ini` whose key matches without regard to case.
-fn profile_value(profile: &str, name: &str) -> Result<Option<u32>, ()> {
+fn profile_entries<'a>(profile: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
     let profile = profile.strip_prefix('\u{feff}').unwrap_or(profile);
     let mut in_options = false;
-    let mut value = None;
-    for line in profile.lines() {
+    profile.lines().filter_map(move |line| {
         let line = line.trim();
         if line.starts_with('[') {
             in_options = line.eq_ignore_ascii_case("[options]");
-            continue;
+            return None;
         }
-        let Some((key, text)) = line.split_once('=') else {
-            continue;
-        };
-        if !in_options || !key.trim().eq_ignore_ascii_case(name) {
-            continue;
-        }
-        let parsed = text.trim().parse::<i64>().map_err(|_| ())?;
+        let (key, text) = line.split_once('=')?;
+        (in_options && key.trim().eq_ignore_ascii_case(name)).then(|| text.trim())
+    })
+}
+
+fn profile_value(profile: &str, name: &str) -> Result<Option<u32>, ()> {
+    let mut value = None;
+    for text in profile_entries(profile, name) {
+        let parsed = text.parse::<i64>().map_err(|_| ())?;
         let parsed = u32::try_from(parsed)
             .or_else(|_| i32::try_from(parsed).map(|signed| signed as u32))
             .map_err(|_| ())?;
@@ -52,6 +52,39 @@ fn profile_value(profile: &str, name: &str) -> Result<Option<u32>, ()> {
         }
     }
     Ok(value)
+}
+
+/// Properties use the signed decimal prefix of the value. The fallback
+/// applies only when the key is absent, even for an empty or nonnumeric value.
+fn property_value(profile: Option<&str>, name: &str, fallback: i32) -> i32 {
+    let Some(text) = profile.and_then(|profile| profile_entries(profile, name).last()) else {
+        return fallback;
+    };
+    let sign = if text.starts_with('-') { -1 } else { 1 };
+    text.strip_prefix(['+', '-'])
+        .unwrap_or(text)
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0_i32, |value, digit| {
+            value
+                .saturating_mul(10)
+                .saturating_add(sign * i32::from(digit - b'0'))
+        })
+}
+
+#[cfg(native_stubs)]
+fn read_profile() -> Option<String> {
+    let dir = std::env::var_os("OPENHOOD_USER_DIR")?;
+    let bytes = std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn get_property(name: Option<std::ffi::OsString>, fallback: i32) -> i32 {
+    let Some(key) = name.as_deref().and_then(std::ffi::OsStr::to_str) else {
+        return fallback;
+    };
+    property_value(read_profile().as_deref(), key, fallback)
 }
 
 /// Looks up an option by its exact declared name.
@@ -194,9 +227,7 @@ pub(crate) unsafe fn get_option(
         crate::saved_native_reader::record_unimplemented(ENTRY);
         return 0;
     };
-    let profile = std::env::var_os("OPENHOOD_USER_DIR")
-        .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let profile = read_profile();
     match option_value(rules, profile.as_deref(), &name) {
         OptionValue::Undeclared => 0,
         OptionValue::Value(stored) => {
@@ -217,6 +248,17 @@ mod tests {
     use super::*;
 
     const RULES: &str = "seti cardLevel 1\noption SimQuality\n  setOption x 1\n\toption   SnowEnabled \n# option Hidden\n";
+
+    #[test]
+    fn properties_use_the_signed_profile_prefix_without_requiring_a_rule() {
+        let profile = "\u{feff}[display]\nFlag=2\n[OpTions]\nfLag = -13 pixels\nUnit=+4.7\nBlank=\nBad=wrong\n[extra]\nUnit=7";
+        assert_eq!(property_value(Some(profile), "FLAG", 9), -13);
+        assert_eq!(property_value(Some(profile), "unit", -1), 4);
+        assert_eq!(property_value(Some(profile), "Blank", -1), 0);
+        assert_eq!(property_value(Some(profile), "Bad", 9), 0);
+        assert_eq!(property_value(Some(profile), "Absent", -1), -1);
+        assert_eq!(property_value(None, "flag", 7), 7);
+    }
 
     #[test]
     fn reads_declared_names_only_from_option_lines() {

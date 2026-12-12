@@ -179,7 +179,10 @@ fn version_fifteen_has_xml_prefix_and_one_byte_indices() {
 #[test]
 fn reads_version_seven_inline_casp_and_tones() {
     let mut bytes = 7u32.to_le_bytes().to_vec();
-    bytes.extend([0; 24]);
+    bytes.extend([0; 12]);
+    bytes.extend(0x20u32.to_le_bytes());
+    bytes.extend(0x1000u32.to_le_bytes());
+    bytes.extend(0x10000u32.to_le_bytes());
     igt(&mut bytes, key(types::TONE, 3));
     igt(&mut bytes, key(types::HAIR_TONE, 4));
     bytes.extend([0; 8]);
@@ -202,6 +205,18 @@ fn reads_version_seven_inline_casp_and_tones() {
     assert_eq!(outfit.appearance.hair_tone, Some(key(types::HAIR_TONE, 4)));
     assert_eq!(outfit.appearance.skin_tone_position, None);
     assert_eq!(outfit.appearance.body_weights, None);
+    assert_eq!(outfit.appearance.age, 0x20);
+    assert_eq!(outfit.appearance.gender, 0x1000);
+    assert_eq!(outfit.appearance.species, Some(0x10000));
+    assert_eq!(outfit.appearance.age_gender_species(), 0x1120);
+    bytes[24..28].fill(0);
+    let explicit_zero = presets::parse_simo(&bytes).unwrap().appearance;
+    assert_eq!(explicit_zero.species, Some(0));
+    assert_eq!(explicit_zero.age_gender_species(), 0x1020);
+    bytes[16..20].copy_from_slice(&0x80a0u32.to_le_bytes());
+    bytes[24..28].copy_from_slice(&0x2000_4200u32.to_le_bytes());
+    let animal = presets::parse_simo(&bytes).unwrap().appearance;
+    assert_eq!(animal.age_gender_species(), 0x5220);
 }
 
 fn outfit(part: u16) -> Vec<u8> {

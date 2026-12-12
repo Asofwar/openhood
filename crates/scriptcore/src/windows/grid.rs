@@ -4,14 +4,14 @@
 //! that places them. See `docs/scriptcore/UIManager.md`, «Сетка».
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use super::PropertyValue;
 use super::{
-    add_child, deliver, family, lock, move_window, set_flag, store_area, window_event, Family,
-    UiEvent, Window, WindowRegistry, BUTTON_STATE_FLAG, BUTTON_STATE_PROPERTY, GRID_CLASS,
-    NEW_WINDOW_FLAGS, SHADE_COLOR_PROPERTY, STATE_MESSAGE, WINDOW_CLASS,
+    add_child, bar_set_field, bar_set_value, deliver, family, first_change_flag, lock, move_window,
+    set_flag, store_area, window_event, Family, UiEvent, Window, WindowRegistry, BUTTON_STATE_FLAG,
+    GRID_CLASS, NEW_WINDOW_FLAGS, SCROLLBAR_CLASS, SCROLLBAR_MIN, SCROLLBAR_ORIENTATION,
+    SCROLLBAR_TOP, SCROLLBAR_VISIBLE, SHADE_COLOR_PROPERTY, STATE_MESSAGE, WINDOW_CLASS,
 };
 
 pub(super) const GRID_FLAGS_PROPERTY: u32 = 0xeec2_b000;
@@ -27,10 +27,14 @@ pub(super) const GRID_ROW_COUNT_PROPERTY: u32 = 0xeec2_b00f;
 pub(super) const GRID_CELL_FORMAT_PROPERTY: u32 = 0xeec2_b010;
 /// `ClipGutter` (`+0x270`), zero from the constructor.
 pub(super) const GRID_CLIP_GUTTER_PROPERTY: u32 = 0xeec2_b011;
+pub(super) const GRID_SCROLLBAR_OFFSETS_PROPERTY: u32 = 0xaf58_f7d3;
 /// `GridFlags` from the grid constructor (`0x52B2D0`, `+0x254`).
 pub(super) const GRID_DEFAULT_FLAGS: u32 = 0x0801_9be6;
 const GRID_HORIZONTAL_SCROLLBAR: u32 = 2;
 const GRID_VERTICAL_SCROLLBAR: u32 = 4;
+const GRID_BORDER: u32 = 0x200;
+const BAR_IDS: [u32; 2] = [0x1a7c_4510, 0x1a7c_4511];
+const BAR_THICKNESS: f32 = 16.0;
 /// A header row above the cells, `+0x290` (20) high.
 const GRID_HEADER_ROW: u32 = 8;
 /// A header column left of the cells, `+0x294` (80) wide.
@@ -96,10 +100,6 @@ pub(super) const GRID_VERTICAL_SCROLL_METRICS: u32 = 50;
 /// The window messages of a detach (`0x50C7E0`).
 const DETACH_MESSAGE: u32 = 0x11;
 
-/// The layout pass counter (`0x11CD0CC`), shared by all grids: a pass
-/// inside two others does nothing, and only the outermost places cells.
-static LAYOUT_DEPTH: AtomicU32 = AtomicU32::new(0);
-
 /// One cell of the table (`+0x380`, 0x1C bytes): kind 1 holds a window
 /// (`+0xC`) with its stretch flags (`+0x18` bits 1 and 2), kind 0 only the
 /// extra data (`+0x14`).
@@ -119,6 +119,23 @@ pub(super) struct Track {
     pub(super) cached: f32,
 }
 
+/// Fields of DefaultCellFormat used by grid layout and colour accessors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CellFormat {
+    pub(super) alignment: [i8; 2],
+    /// Plain, selected, highlighted and disabled backgrounds.
+    pub(super) colors: [u32; 4],
+}
+
+impl Default for CellFormat {
+    fn default() -> Self {
+        Self {
+            alignment: [2, 6],
+            colors: [0; 4],
+        }
+    }
+}
+
 /// Grid fields that only `UIManager_GridGenericImpl` reaches, as the grid
 /// constructor (`0x52B2D0`) sets them.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,9 +149,9 @@ pub(super) struct GridState {
     pub(super) first: [i32; 2],
     /// The smooth scroll offsets into them (`+0x2AC`, `+0x2B4`): 0.
     pub(super) offset: [f32; 2],
-    /// The background colours: plain, selected, highlighted and disabled
-    /// (`+0x3B8`, `+0x3D0`, `+0x3C8`, `+0x3C0`): 0.
-    pub(super) colors: [u32; 4],
+    pub(super) format: CellFormat,
+    /// Only the horizontal and vertical bars created by this grid.
+    bars: [Option<u32>; 2],
     /// The child window that holds the cell windows (`+0x4E4`).
     pub(super) inner: Option<u32>,
     /// The cell table by column and row.
@@ -161,7 +178,8 @@ impl Default for GridState {
             selected: Vec::new(),
             first: [0; 2],
             offset: [0.0; 2],
-            colors: [0; 4],
+            format: CellFormat::default(),
+            bars: [None; 2],
             inner: None,
             cells: BTreeMap::new(),
             columns: BTreeMap::new(),
@@ -182,6 +200,30 @@ impl GridState {
         let column = self.cells.keys().map(|&(column, _)| column).max();
         let row = self.cells.keys().map(|&(_, row)| row).max();
         [column.unwrap_or(0), row.unwrap_or(0)]
+    }
+
+    /// An automatic coordinate appends after the last occupied position,
+    /// even when an earlier one is free or the last cell holds only data.
+    fn resolve_cell(&self, column: i32, row: i32) -> (i32, i32) {
+        let column = match (column, row) {
+            (i32::MAX, i32::MAX) => self.cells.keys().next_back().map_or(0, |&(c, _)| c),
+            (i32::MAX, _) => self
+                .cells
+                .keys()
+                .rev()
+                .find(|&&(_, r)| r == row)
+                .map_or(0, |&(c, _)| c.wrapping_add(1)),
+            _ => column,
+        };
+        let row = if row == i32::MAX {
+            self.cells
+                .range((column, i32::MIN)..=(column, i32::MAX))
+                .next_back()
+                .map_or(0, |(&(_, r), _)| r.wrapping_add(1))
+        } else {
+            row
+        };
+        (column, row)
     }
 }
 
@@ -315,9 +357,7 @@ impl WindowRegistry {
     }
 
     /// Slot `0x20` (`0x524430`): the cell area moved past the header row
-    /// (flag 8) and header column (flag `0x10`). The grid's own scroll bars
-    /// (`+0x458`, `+0x45C`) would take their size off; OpenHood never makes
-    /// them (see [`Self::refresh_layout`]).
+    /// (flag 8) and header column (flag `0x10`), less the grid's own bars.
     fn client_area(&self, grid: u32) -> Option<[f32; 4]> {
         let window = self.grid_window(grid)?;
         let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
@@ -328,7 +368,17 @@ impl WindowRegistry {
         if flags & GRID_HEADER_COLUMN != 0 {
             area[0] += HEADER_COLUMN_WIDTH;
         }
+        area[2] -= self.bar_thickness(window, 1)?;
+        area[3] -= self.bar_thickness(window, 0)?;
         Some(area)
+    }
+
+    fn bar_thickness(&self, grid: &Window, axis: usize) -> Option<f32> {
+        let Some(bar) = grid.grid.bars[axis] else {
+            return Some(0.0);
+        };
+        let area = self.windows.get(&bar)?.actual?;
+        Some(area[3 - axis] - area[1 - axis])
     }
 
     /// The width (`axis` 0) or height (1) a cell asks for (`0x528660`,
@@ -482,7 +532,7 @@ impl WindowRegistry {
         let client = self.client_area(grid)?;
         let clip = rect(window, GRID_CLIP_GUTTER_PROPERTY, 0.0)?;
         let gutter = rect(window, GRID_CELL_GUTTER_PROPERTY, 1.0)?;
-        let format = window.properties.contains_key(&GRID_CELL_FORMAT_PROPERTY);
+        let [horizontal, vertical] = window.grid.format.alignment;
         let dx = clip[0] - client[0];
         let dy = clip[1] - client[1];
         let left = gutter[0] + (dx + rect_in_grid[0]);
@@ -502,15 +552,17 @@ impl WindowRegistry {
             }
             [false, true] => area[3] = bottom,
             [false, false] => {
-                // A layout's cell format may change the alignment bytes,
-                // which OpenHood does not read.
-                if format {
-                    return None;
-                }
-                // Horizontal 2 keeps the left edge; vertical 6 centres.
-                let centred = ((bottom - top) - height) * 0.5 + top;
-                area[1] = centred;
-                area[3] = centred + height;
+                let x = match horizontal {
+                    3 => ((right - left) - width) * 0.5 + left,
+                    4 => right - width,
+                    _ => left,
+                };
+                let y = match vertical {
+                    6 => ((bottom - top) - height) * 0.5 + top,
+                    7 => bottom - height,
+                    _ => top,
+                };
+                area = [x, y, x + width, y + height];
             }
         }
         Some(Placement::Show(area))
@@ -540,14 +592,18 @@ pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), 
     for child in children {
         detach(windows, events, child);
     }
-    if let Some(window) = lock(windows).windows.get_mut(&handle) {
+    let mut registry = lock(windows);
+    if let Some(window) = registry.windows.get_mut(&handle) {
         window.attached = false;
+        if window.remove_trigger_procedures() {
+            registry.hooks.retain(|_, (owner, _)| *owner != handle);
+        }
     }
 }
 
 /// `0x514030`: unlinks the child, detaches it when the parent is attached
 /// and clears its parent.
-fn remove_child(
+pub(super) fn remove_child(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     parent: u32,
@@ -590,15 +646,11 @@ fn change_flag(
 /// The layout dirty byte (`+0x258`): the first change since the last
 /// layout pass sets window flag 8.
 fn mark_dirty(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), grid: u32) {
-    let dirty = lock(windows)
-        .windows
-        .get(&grid)
-        .is_some_and(|window| window.loaded_state);
-    if !dirty {
-        if let Some(window) = lock(windows).windows.get_mut(&grid) {
-            window.loaded_state = true;
-        }
-        change_flag(windows, events, grid, BUTTON_STATE_FLAG, true);
+    let mut registry = lock(windows);
+    if let Some(window) = registry.windows.get_mut(&grid) {
+        let mut sent = Vec::new();
+        first_change_flag(window, grid, &mut sent);
+        deliver(registry, events, grid, sent);
     }
 }
 
@@ -674,17 +726,14 @@ fn set_cell_window(
     stretch: bool,
 ) -> Option<bool> {
     // A window that is already in a cell of this grid (`0x5266A0`).
-    {
+    let (column, row) = {
         let registry = lock(windows);
         let state = &registry.grid_window(grid)?.grid;
         if window != 0 && state.cells.values().any(|cell| cell.window == Some(window)) {
             return Some(false);
         }
-    }
-    // The next free column or row (`0x7FFFFFFF`) is not modelled.
-    if column == i32::MAX || row == i32::MAX {
-        return None;
-    }
+        state.resolve_cell(column, row)
+    };
     // Slot `0x108` (`0x523CF0`): a column or row past a positive count.
     let valid = {
         let registry = lock(windows);
@@ -765,7 +814,8 @@ fn clear_all_cells(
         }
     };
     if let Some((c0, c1, r0, r1)) = bounds {
-        let area = (i64::from(c1) - i64::from(c0) + 1) * (i64::from(r1) - i64::from(r0) + 1);
+        let area =
+            (i64::from(c1) - i64::from(c0) + 1).checked_mul(i64::from(r1) - i64::from(r0) + 1)?;
         // A sparse table this wide would take TS3W millions of steps.
         if area > i64::from(MAX_MEASURED_TRACKS) * 16 {
             return None;
@@ -780,10 +830,8 @@ fn clear_all_cells(
     Some(true)
 }
 
-/// The grid's own scroll bars (`0x5267C0`, flags 4 and 2): one is made
-/// when its count of rows (columns) passes the visible ones. OpenHood does
-/// not make them, so a pass that would is not modelled.
-fn needs_scroll_bar(window: &Window) -> bool {
+/// The grid's own scroll bars (flags 4 and 2), by axis.
+fn needed_bars(window: &Window) -> [bool; 2] {
     let state = &window.grid;
     let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
     let rows = signed(window, GRID_ROW_COUNT_PROPERTY);
@@ -814,36 +862,119 @@ fn needs_scroll_bar(window: &Window) -> bool {
             },
             state.visible[0],
         );
-    vertical || horizontal
+    [horizontal, vertical]
 }
 
 impl WindowRegistry {
-    /// The measuring part of the layout pass (`0x5315E0`): the cell window's
-    /// area (the client area widened by `ClipGutter`), the extents and the
-    /// visible counts. Returns the cell window's area.
-    fn measure(&mut self, grid: u32) -> Option<[f32; 4]> {
-        let cells = self.cell_area(grid)?;
+    fn create_grid_bar(&mut self, grid: u32, axis: usize) -> Option<u32> {
+        let handle = self.allocate()?;
+        let mut bar = Window::new(SCROLLBAR_CLASS);
+        bar.flags |= 0x200;
+        bar.id = BAR_IDS[axis];
+        bar.properties.insert(
+            SCROLLBAR_ORIENTATION,
+            PropertyValue::Unsigned(axis as u32 + 1),
+        );
+        for key in [SCROLLBAR_TOP, SCROLLBAR_VISIBLE] {
+            bar.properties.insert(key, PropertyValue::Signed(10));
+        }
+        self.grid_mut(grid)?.bars[axis] = Some(handle);
+        self.windows.insert(handle, bar);
+        Some(handle)
+    }
+
+    /// The grid positions its bars against its own edges. Only the long
+    /// dimension is shortened by the other bar's actual thickness.
+    fn grid_bar_area(&self, grid: u32, axis: usize) -> Option<[f32; 4]> {
+        let window = self.grid_window(grid)?;
+        let [l, t, r, b] = window.actual?;
+        let (width, height) = (r - l, b - t);
+        let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
+        let gutters = rect(window, GRID_GUTTERS_PROPERTY, 5.0)?;
+        let offsets = rect(window, GRID_SCROLLBAR_OFFSETS_PROPERTY, 0.0)?;
+        let border = if flags & GRID_BORDER != 0 { 1.0 } else { 0.0 };
+        let other = self.bar_thickness(window, 1 - axis)?;
+        let mut area = if axis == 1 {
+            let start = if flags & GRID_HEADER_ROW != 0 {
+                HEADER_ROW_HEIGHT + gutters[1] + border
+            } else {
+                0.0
+            };
+            [
+                width - BAR_THICKNESS - border,
+                start + border,
+                width - border,
+                height - other - border,
+            ]
+        } else {
+            let start = if flags & GRID_HEADER_COLUMN != 0 {
+                HEADER_COLUMN_WIDTH + gutters[0] + 1.0 + border
+            } else {
+                0.0
+            };
+            [
+                start + border,
+                height - BAR_THICKNESS - border,
+                width - other - border,
+                height - border,
+            ]
+        };
+        for (edge, offset) in area.iter_mut().zip(offsets) {
+            *edge += offset;
+        }
+        Some(area)
+    }
+
+    fn grid_bar_range(&self, grid: u32, axis: usize) -> Option<[i32; 3]> {
+        let window = self.grid_window(grid)?;
+        let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
+        let visible = truncate_to_i32(window.grid.visible[axis]);
+        let past = [GRID_DRAW_PAST_LAST_COLUMN, GRID_DRAW_PAST_LAST_ROW][axis];
+        let count = [GRID_COLUMN_COUNT_PROPERTY, GRID_ROW_COUNT_PROPERTY][axis];
+        let top = if flags & past == 0 {
+            window.grid.last_cell()[axis].wrapping_add(1)
+        } else {
+            match signed(window, count) {
+                -1 | 0 => visible,
+                count => count,
+            }
+        };
+        Some([top, visible, window.grid.first[axis]])
+    }
+
+    fn inner_area(&self, grid: u32) -> Option<[f32; 4]> {
         let client = self.client_area(grid)?;
         let window = self.grid_window(grid)?;
         let clip = rect(window, GRID_CLIP_GUTTER_PROPERTY, 0.0)?;
-        let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
-        let counts = [
-            signed(window, GRID_COLUMN_COUNT_PROPERTY),
-            signed(window, GRID_ROW_COUNT_PROPERTY),
-        ];
-        let inner = [
+        Some([
             client[0] - clip[0],
             client[1] - clip[1],
             clip[2] + client[2],
             clip[3] + client[3],
-        ];
-        let extents = [
+        ])
+    }
+
+    fn update_grid_extents(&mut self, grid: u32) -> Option<()> {
+        let cells = self.cell_area(grid)?;
+        let client = self.client_area(grid)?;
+        self.grid_mut(grid)?.extents = [
             cells[2] - cells[0],
             cells[3] - cells[1],
             client[2] - client[0],
             client[3] - client[1],
         ];
-        self.grid_mut(grid)?.extents = extents;
+        Some(())
+    }
+
+    /// Measure the visible column and row counts, including partial tracks.
+    fn measure(&mut self, grid: u32) -> Option<()> {
+        self.update_grid_extents(grid)?;
+        let window = self.grid_window(grid)?;
+        let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
+        let counts = [
+            signed(window, GRID_COLUMN_COUNT_PROPERTY),
+            signed(window, GRID_ROW_COUNT_PROPERTY),
+        ];
         let past = [GRID_DRAW_PAST_LAST_COLUMN, GRID_DRAW_PAST_LAST_ROW];
         for axis in 0..2 {
             let state = self.grid_mut(grid)?;
@@ -866,7 +997,7 @@ impl WindowRegistry {
                     continue;
                 }
             }
-            let limit = extents[axis + 2];
+            let limit = state.extents[axis + 2];
             let mut sum = state.offset[axis];
             let mut steps = 0u32;
             while index < end {
@@ -892,20 +1023,91 @@ impl WindowRegistry {
                 index += 1;
             }
         }
-        Some(inner)
+        Some(())
     }
 }
 
-/// `Refresh` (slot `0x14`, `0x5315E0`): measures, gives the cell window its
-/// area, places every cell window when this is the outermost pass and
-/// clears window flag 8 and the dirty byte.
-fn refresh(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), grid: u32) -> Option<bool> {
-    if LAYOUT_DEPTH.load(Ordering::Relaxed) >= 2 {
-        return Some(true);
+/// After the ordinary window move a grid recomputes its extents. Its
+/// cell positions do not change until the next layout pass.
+pub(super) fn resized(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), grid: u32) {
+    if lock(windows).update_grid_extents(grid).is_some() {
+        mark_dirty(windows, events, grid);
     }
-    LAYOUT_DEPTH.fetch_add(1, Ordering::Relaxed);
-    let result = refresh_inner(windows, events, grid);
-    LAYOUT_DEPTH.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn update_bars(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+) -> Option<bool> {
+    let needed = needed_bars(lock(windows).grid_window(grid)?);
+    let mut changed = false;
+    for axis in [1, 0] {
+        let existing = lock(windows).grid_window(grid)?.grid.bars[axis];
+        let bar = match (needed[axis], existing) {
+            (false, None) => continue,
+            (false, Some(bar)) => {
+                lock(windows).grid_mut(grid)?.bars[axis] = None;
+                remove_child(windows, events, grid, bar);
+                let mut registry = lock(windows);
+                if registry.windows.get(&bar)?.parent.is_none() {
+                    registry.windows.remove(&bar);
+                }
+                changed = true;
+                continue;
+            }
+            (true, Some(bar)) => bar,
+            (true, None) => {
+                let bar = lock(windows).create_grid_bar(grid, axis)?;
+                add_child(windows, events, grid, bar);
+                let mut initial = [0.0; 4];
+                initial[3 - axis] = BAR_THICKNESS;
+                if !store_area(windows, events, bar, initial) {
+                    return None;
+                }
+                changed = true;
+                bar
+            }
+        };
+        let [top, visible, value] = lock(windows).grid_bar_range(grid, axis)?;
+        if visible > 0 || (axis == 0 && visible < 0) {
+            let mut registry = lock(windows);
+            let window = registry.windows.get_mut(&bar)?;
+            let mut sent = Vec::new();
+            for (key, field) in [
+                (SCROLLBAR_MIN, 0),
+                (SCROLLBAR_TOP, top),
+                (SCROLLBAR_VISIBLE, visible),
+            ] {
+                bar_set_field(window, bar, key, field, false, &mut sent)?;
+            }
+            bar_set_value(window, bar, value, false, &mut sent)?;
+            deliver(registry, events, bar, sent);
+        }
+        let area = lock(windows).grid_bar_area(grid, axis)?;
+        if !store_area(windows, events, bar, area) {
+            return None;
+        }
+    }
+    if changed {
+        mark_dirty(windows, events, grid);
+    }
+    Some(changed)
+}
+
+/// During `Refresh`, a change to the bars causes a
+/// second measuring pass. Only the outermost pass places the cell windows.
+fn refresh(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), grid: u32) -> Option<bool> {
+    let outermost = {
+        let mut registry = lock(windows);
+        if registry.grid_layout_depth >= 2 {
+            return Some(true);
+        }
+        registry.grid_layout_depth += 1;
+        registry.grid_layout_depth == 1
+    };
+    let result = refresh_inner(windows, events, grid, outermost);
+    lock(windows).grid_layout_depth -= 1;
     result
 }
 
@@ -913,21 +1115,24 @@ fn refresh_inner(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     grid: u32,
+    outermost: bool,
 ) -> Option<bool> {
     let (area, inner) = {
-        let mut registry = lock(windows);
-        let area = registry.measure(grid)?;
-        let window = registry.grid_window(grid)?;
-        if needs_scroll_bar(window) {
-            return None;
-        }
-        (area, window.grid.inner?)
+        let registry = lock(windows);
+        (
+            registry.inner_area(grid)?,
+            registry.grid_window(grid)?.grid.inner?,
+        )
     };
     if !store_area(windows, events, inner, area) {
         return None;
     }
+    lock(windows).measure(grid)?;
+    if update_bars(windows, events, grid)? {
+        refresh(windows, events, grid)?;
+    }
     let mut placed = Some(());
-    if LAYOUT_DEPTH.load(Ordering::Relaxed) == 1 {
+    if outermost {
         // `0x5282E0` walks the cell windows in the order of their objects'
         // addresses, which OpenHood takes as the order of their handles.
         let mut cells: Vec<(u32, (i32, i32))> = lock(windows)
@@ -964,21 +1169,11 @@ fn is_selected(state: &GridState, column: i32, row: i32) -> bool {
     state.selection[0] <= 2 && state.selected.iter().any(matches)
 }
 
-/// The draw state (`+0x78`, slot `0x2C`) of a cell window. A button keeps
-/// it in its state property; a button without one is not modelled.
-fn draw_state(window: &Window) -> Option<u32> {
-    match window.properties.get(&BUTTON_STATE_PROPERTY) {
-        Some(value) => value.word(),
-        None if family(window) == Family::Button => None,
-        None => Some(window.draw_state),
-    }
-}
-
 /// `0x527960` (on) and `0x527900` (off) with `ForwardDrawStates`: the
 /// cell's window (kind 1) gets draw state `(state & 7) | 8` or
 /// `state & !8` through `0x5139B0` (stored when changed, then message
 /// `0x12` with the new and old state), then slot `0x94` (`0x514950`) moves
-/// it again. A button's own slot `0x5C` is not modelled.
+/// it again. For a button the move starts by marking it dirty.
 fn forward_state(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1000,26 +1195,25 @@ fn forward_state(
             _ => return Some(()),
         }
     };
-    {
+    let button = {
         let mut registry = lock(windows);
         let window = registry.windows.get_mut(&cell)?;
-        if family(window) == Family::Button {
-            return None;
-        }
-        let old = draw_state(window)?;
+        let button = family(window) == Family::Button;
+        let old = window.state_word()?;
         let new = if on { (old & 7) | 8 } else { old & !8 };
         let mut sent = Vec::new();
         if new != old {
-            match window.properties.get_mut(&BUTTON_STATE_PROPERTY) {
-                Some(value) => *value = PropertyValue::Unsigned(new),
-                None => window.draw_state = new,
-            }
+            window.store_state(new);
             sent.push(UiEvent {
                 second: old as i32,
                 ..window_event(cell, STATE_MESSAGE, new as i32)
             });
         }
         deliver(registry, events, cell, sent);
+        button
+    };
+    if button {
+        mark_dirty(windows, events, cell);
     }
     move_window(windows, events, cell);
     Some(())
@@ -1558,7 +1752,8 @@ pub(super) fn grid_generic_with(
         // `0x90`/`0x8C` (`+0x178`) and `0x98`/`0x94` (`+0x170`): the
         // colour is `c`.
         operation if GRID_COLORS.contains(&operation) => {
-            let color = &mut registry.grid_mut(handle)?.colors[(operation - 34) as usize / 2];
+            let color =
+                &mut registry.grid_mut(handle)?.format.colors[(operation - 34) as usize / 2];
             if operation % 2 == 0 {
                 *color = *third;
             } else {
@@ -1705,6 +1900,19 @@ mod tests {
         MAIN_WINDOW,
     };
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn malformed_cell_formats_do_not_panic(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {
+            let mut graph = br#"<graph class="Layout" type="Layout"><object clsid="0x6f1f1aa6">
+                <prop propid="0xeec2b010" type="struct"><struct cls="CellFormat">
+                <prop propid="2" type="uint32" count="8"><value>"#.to_vec();
+            graph.extend_from_slice(&bytes);
+            graph.extend_from_slice(b"</value></prop></struct></prop></object></graph>");
+            let _ = super::super::parse_layout(&graph);
+        }
+    }
 
     struct Fixture {
         windows: Mutex<WindowRegistry>,
@@ -1768,6 +1976,262 @@ mod tests {
 
     fn area_of(fixture: &Fixture, handle: u32) -> PropertyValue {
         lock(&fixture.windows).windows[&handle].properties[&AREA_PROPERTY].clone()
+    }
+
+    #[test]
+    fn selecting_a_button_cell_forwards_the_state_and_marks_it_for_layout() {
+        use super::super::{ATTACHED_FOLLOW_UP_MESSAGE, BUTTON_CLASS, BUTTON_STATE_PROPERTY};
+        let f = fixture([0.0, 0.0, 210.0, 115.0]);
+        set_field(
+            &f,
+            GRID_FLAGS_PROPERTY,
+            PropertyValue::Unsigned(GRID_FORWARD_DRAW_STATES),
+        );
+        let cell = lock(&f.windows).create(BUTTON_CLASS).unwrap().0;
+        assert_eq!(
+            call(&f, &|_| {}, GRID_SET_CELL_WINDOW, 0, 0, cell, 1.0).0,
+            Some(true)
+        );
+        {
+            let mut registry = lock(&f.windows);
+            let button = registry.windows.get_mut(&cell).unwrap();
+            button.flags &= !BUTTON_STATE_FLAG;
+            button.loaded_state = false;
+            button
+                .events
+                .extend([STATE_MESSAGE, ATTACHED_FOLLOW_UP_MESSAGE]);
+            button
+                .properties
+                .insert(BUTTON_STATE_PROPERTY, PropertyValue::Unsigned(0x42));
+        }
+        let posted = RefCell::new(Vec::new());
+        let events = |event: UiEvent| posted.borrow_mut().push(event.kind);
+        assert_eq!(
+            call(&f, &events, GRID_SET_SELECTION, 0, 0, 0, 0.0).0,
+            Some(true)
+        );
+        assert_eq!(
+            *posted.borrow(),
+            [STATE_MESSAGE, ATTACHED_FOLLOW_UP_MESSAGE]
+        );
+        assert_eq!(lock(&f.windows).windows[&cell].state_word(), Some(10));
+        assert_eq!(lock(&f.windows).windows[&cell].draw_state, 10);
+        assert_eq!(
+            call(&f, &events, GRID_CLEAR_SELECTION, 0, 0, 0, 0.0).0,
+            Some(true)
+        );
+        assert_eq!(lock(&f.windows).windows[&cell].state_word(), Some(2));
+        assert_eq!(lock(&f.windows).windows[&cell].draw_state, 2);
+    }
+
+    #[test]
+    fn grid_resize_updates_extents_and_defers_placement_until_refresh() {
+        let f = fixture([0.0, 0.0, 150.0, 75.0]);
+        let events = |_: UiEvent| {};
+        assert_eq!(call(&f, &events, GRID_REFRESH, 0, 0, 0, 0.0).0, Some(true));
+        let before = area_of(&f, f.inner);
+        assert!(store_area(
+            &f.windows,
+            &events,
+            f.grid,
+            [0.0, 5.0, 140.0, 95.0]
+        ));
+        let registry = lock(&f.windows);
+        let grid = &registry.windows[&f.grid];
+        assert_eq!(grid.grid.extents, [130.0, 80.0, 130.0, 80.0]);
+        assert!(grid.loaded_state);
+        assert_ne!(grid.flags & BUTTON_STATE_FLAG, 0);
+        drop(registry);
+        assert_eq!(area_of(&f, f.inner), before);
+    }
+
+    #[test]
+    fn a_grid_allocates_its_own_bars_and_remeasures_the_client_area() {
+        let f = fixture([10.0, 20.0, 250.0, 116.0]);
+        set_field(&f, GRID_COLUMN_COUNT_PROPERTY, PropertyValue::Signed(5));
+        set_field(&f, GRID_ROW_COUNT_PROPERTY, PropertyValue::Signed(9));
+        set_field(&f, GRID_FLAGS_PROPERTY, PropertyValue::Unsigned(0x18006));
+        let events = |_: UiEvent| {};
+        call(&f, &events, GRID_SET_FIRST_VISIBLE_CELL, 1, 2, 0, 0.0);
+        assert_eq!(call(&f, &events, GRID_REFRESH, 0, 0, 0, 0.0).0, Some(true));
+        assert_eq!(
+            area_of(&f, f.inner),
+            PropertyValue::Rect([5.0, 5.0, 219.0, 75.0])
+        );
+        let bars = {
+            let registry = lock(&f.windows);
+            let horizontal = registry.child(f.grid, 0x1a7c_4510, false).unwrap();
+            let vertical = registry.child(f.grid, 0x1a7c_4511, false).unwrap();
+            assert_eq!(
+                registry.windows[&f.grid].children,
+                [horizontal, vertical, f.inner]
+            );
+            for (bar, orientation, top, visible, value) in
+                [(vertical, 2, 9, 3, 2), (horizontal, 1, 5, 2, 1)]
+            {
+                let window = &registry.windows[&bar];
+                assert_eq!(window.class, super::super::SCROLLBAR_CLASS);
+                assert!(window.attached);
+                assert_ne!(window.flags & 0x200, 0);
+                for (key, expected) in [
+                    (0xeec1_c007, orientation),
+                    (0xeec1_c002, 0),
+                    (0xeec1_c003, top),
+                    (0xeec1_c004, visible),
+                    (0xeec1_c001, value),
+                ] {
+                    assert_eq!(word(window, key, u32::MAX), expected);
+                }
+            }
+            [horizontal, vertical]
+        };
+        assert_eq!(
+            area_of(&f, bars[0]),
+            PropertyValue::Rect([0.0, 80.0, 224.0, 96.0])
+        );
+        assert_eq!(
+            area_of(&f, bars[1]),
+            PropertyValue::Rect([224.0, 0.0, 240.0, 80.0])
+        );
+        // Shrinking the upper bound clamps the previous target before
+        // applying the new visible range and first visible row.
+        set_field(&f, GRID_ROW_COUNT_PROPERTY, PropertyValue::Signed(4));
+        assert_eq!(call(&f, &events, GRID_REFRESH, 0, 0, 0, 0.0).0, Some(true));
+        {
+            let registry = lock(&f.windows);
+            let vertical = &registry.windows[&bars[1]];
+            assert_eq!(word(vertical, SCROLLBAR_TOP, 0), 4);
+            assert_eq!(word(vertical, SCROLLBAR_VISIBLE, 0), 2);
+            assert_eq!(word(vertical, super::super::SCROLLBAR_VALUE, 0), 2);
+        }
+        set_field(&f, GRID_FLAGS_PROPERTY, PropertyValue::Unsigned(0x18000));
+        assert_eq!(call(&f, &events, GRID_REFRESH, 0, 0, 0, 0.0).0, Some(true));
+        assert_eq!(
+            area_of(&f, f.inner),
+            PropertyValue::Rect([5.0, 5.0, 235.0, 91.0])
+        );
+        let registry = lock(&f.windows);
+        assert_eq!(registry.windows[&f.grid].children, [f.inner]);
+        assert!(bars.iter().all(|id| !registry.windows.contains_key(id)));
+    }
+
+    #[test]
+    fn headers_and_offsets_position_only_the_grids_own_bar() {
+        let f = fixture([10.0, 20.0, 240.0, 160.0]);
+        let events = |_: UiEvent| {};
+        let external = lock(&f.windows).create(SCROLLBAR_CLASS).unwrap().0;
+        lock(&f.windows).windows.get_mut(&external).unwrap().id = BAR_IDS[1];
+        add_child(&f.windows, &events, f.grid, external);
+        let flags = GRID_VERTICAL_SCROLLBAR | GRID_HEADER_ROW | GRID_BORDER;
+        set_field(&f, GRID_FLAGS_PROPERTY, PropertyValue::Unsigned(flags));
+        set_field(
+            &f,
+            GRID_SCROLLBAR_OFFSETS_PROPERTY,
+            PropertyValue::Rect([1.0, -2.0, 3.0, 4.0]),
+        );
+        call(&f, &events, GRID_SET_EXTRA_DATA, 0, 6, 99, 3.0);
+        assert_eq!(call(&f, &events, GRID_REFRESH, 0, 0, 0, 0.0).0, Some(true));
+        let vertical = lock(&f.windows).windows[&f.grid].grid.bars[1].unwrap();
+        assert_ne!(external, vertical);
+        assert_eq!(
+            area_of(&f, vertical),
+            PropertyValue::Rect([214.0, 25.0, 232.0, 143.0])
+        );
+        assert_eq!(
+            area_of(&f, f.inner),
+            PropertyValue::Rect([5.0, 25.0, 207.0, 135.0])
+        );
+        assert_eq!(
+            word(&lock(&f.windows).windows[&vertical], SCROLLBAR_TOP, 0),
+            7
+        );
+        assert_eq!(
+            call(&f, &events, GRID_CLEAR_ALL_CELLS, 0, 0, 0, 0.0).0,
+            Some(true)
+        );
+        assert_eq!(call(&f, &events, GRID_REFRESH, 0, 0, 0, 0.0).0, Some(true));
+        let registry = lock(&f.windows);
+        assert!(!registry.windows.contains_key(&vertical));
+        assert!(registry.windows[&external].attached);
+    }
+
+    #[test]
+    fn an_automatic_cell_follows_the_last_entry_including_data_only_cells() {
+        let f = fixture([0.0, 0.0, 200.0, 100.0]);
+        let events = |_: UiEvent| {};
+        let append = |column, row, expected| {
+            let cell = cell_window(&f.windows, [32.0, 12.0]);
+            assert_eq!(
+                call(&f, &events, GRID_SET_CELL_WINDOW, column, row, cell, 0.0).0,
+                Some(true)
+            );
+            assert_eq!(
+                lock(&f.windows).windows[&f.grid].grid.cells[&expected].window,
+                Some(cell)
+            );
+        };
+        append(i32::MAX, i32::MAX, (0, 0));
+        call(&f, &events, GRID_SET_EXTRA_DATA, 2, 3, 99, 3.0);
+        append(i32::MAX, 3, (3, 3));
+        append(2, i32::MAX, (2, 4));
+        append(i32::MAX, i32::MAX, (3, 4));
+        set_field(&f, GRID_ROW_COUNT_PROPERTY, PropertyValue::Signed(5));
+        let last = cell_window(&f.windows, [12.0, 7.0]);
+        assert_eq!(
+            call(&f, &events, GRID_SET_CELL_WINDOW, 2, i32::MAX, last, 0.0).0,
+            Some(false)
+        );
+        assert!(!lock(&f.windows).windows[&last].attached);
+    }
+
+    #[test]
+    fn a_cell_without_stretch_uses_the_layout_alignment() {
+        use super::super::{build_layout, parse_layout};
+        let windows = Mutex::new(WindowRegistry::new());
+        let graph = parse_layout(
+            br#"<graph class="Layout" type="Layout"><object clsid="0x6f1f1aa6" id="1">
+            <prop propid="0xeec1b005" type="rectf" value="0,0,180,70"/>
+            <prop propid="0xeec2b010" type="struct">
+              <struct cls="CellFormat">
+                <prop propid="2" type="uint32" count="8">
+                  <value>1</value><value>2</value><value>3</value><value>4</value>
+                  <value>5</value><value>6</value><value>7</value><value>0x8</value>
+                </prop>
+                <prop propid="4" type="int8" value="4"/>
+                <prop propid="5" type="int8" value="5"/>
+              </struct>
+            </prop>
+        </object></graph>"#,
+        )
+        .unwrap();
+        let events = |_: UiEvent| {};
+        let layout = build_layout(&windows, &events, &graph, Some(MAIN_WINDOW)).unwrap();
+        let grid = lock(&windows).exported_window(layout, 1).unwrap();
+        assert_eq!(
+            lock(&windows).windows[&grid].grid.format.colors,
+            [2, 8, 6, 4]
+        );
+        let cell = cell_window(&windows, [40.0, 10.0]);
+        assert_eq!(
+            set_cell_window(&windows, &events, grid, 0, 0, cell, false),
+            Some(true)
+        );
+        assert_eq!(
+            lock(&windows).rect_field(cell, AREA_PROPERTY),
+            Some([59.0, 1.0, 99.0, 11.0])
+        );
+        assert_eq!(
+            set_cell_window(&windows, &events, grid, 0, 0, 0, false),
+            Some(true)
+        );
+        assert_eq!(
+            set_cell_window(&windows, &events, grid, 0, 0, cell, true),
+            Some(true)
+        );
+        assert_eq!(
+            lock(&windows).rect_field(cell, AREA_PROPERTY),
+            Some([1.0, 1.0, 99.0, 19.0])
+        );
     }
 
     #[test]
@@ -2200,7 +2664,7 @@ mod tests {
     #[test]
     fn cell_scrolling_clamps_and_fills_the_rows() {
         let fixture = fixture([0.0, 0.0, 300.0, 200.0]);
-        // Without its own scroll bars, which OpenHood does not make.
+        // This fixture scrolls without the grid's own bars.
         set_field(
             &fixture,
             GRID_FLAGS_PROPERTY,

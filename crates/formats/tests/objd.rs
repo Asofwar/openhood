@@ -37,6 +37,7 @@ fn reads_model_link_without_decoding_the_material_preset() {
     let bytes = keyed_resource(0x21, body, &[OBJK]);
     assert!(objd::parse(&bytes).is_err());
     assert_eq!(objd::model_link(&bytes), Ok(Some(OBJK)));
+    assert_eq!(objd::thumbnail_instance(&bytes), Ok(None));
     assert_eq!(objd::routing(&bytes), Ok(objd::Routing::default()));
 }
 
@@ -62,6 +63,20 @@ fn reads_route_flags_in_both_placement_layouts() {
         body[categories..categories + 4].copy_from_slice(&expected.build_categories.to_le_bytes());
         let bytes = keyed_resource(version, body, &[OBJK]);
         assert_eq!(objd::routing(&bytes), Ok(expected));
+    }
+}
+
+#[test]
+fn reads_the_thumbnail_override_after_the_catalog_visibility_byte() {
+    for version in [0x19, 0x21] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        let flags = catalog_fields(&mut body, version);
+        let start = flags - 4 - 29; // OBJK index and remaining common fields.
+        let instance = 0x1234_5678_9abc_def0_u64;
+        body[start..start + 8].copy_from_slice(&instance.to_le_bytes());
+        let bytes = keyed_resource(version, body, &[OBJK]);
+        assert_eq!(objd::thumbnail_instance(&bytes), Ok(Some(instance)));
+        assert!(objd::parse(&bytes).unwrap().show_in_catalog);
     }
 }
 
@@ -583,6 +598,7 @@ proptest! {
     #[test]
     fn malformed_catalog_resources_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = objd::parse(&data);
+        let _ = objd::thumbnail_instance(&data);
         let _ = objd::parse_inline_material(&data, &[]);
         let _ = objd::parse_objk(&data);
         let _ = objd::parse_vpxy(&data);
