@@ -131,6 +131,9 @@ struct Reader {
     /// `Audio_StartSoundByIdImpl`, with their events.
     #[cfg(native_stubs)]
     created_sounds: HashMap<u32, crate::object_audio::Resident>,
+    /// Script sound arrays by ID.
+    #[cfg(native_stubs)]
+    sound_arrays: sound_arrays::SoundArrays,
     #[cfg(native_stubs)]
     ambience: Option<ambience::World>,
     #[cfg(native_stubs)]
@@ -241,6 +244,8 @@ pub(crate) mod puddles;
 mod shape_rays;
 #[cfg(native_stubs)]
 pub(crate) mod snow;
+#[cfg(native_stubs)]
+pub(crate) mod sound_arrays;
 #[cfg(native_stubs)]
 pub(crate) mod swarm;
 
@@ -458,6 +463,8 @@ impl SavedNativeReader {
             sound_sources: HashMap::new(),
             #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
+            #[cfg(native_stubs)]
+            sound_arrays: HashMap::new(),
             #[cfg(native_stubs)]
             ambience: None,
             #[cfg(native_stubs)]

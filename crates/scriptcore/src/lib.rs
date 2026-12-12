@@ -155,6 +155,8 @@ mod sky_time;
 #[allow(unsafe_code)]
 mod slots;
 #[cfg(any(native_stubs, test))]
+mod sound_arrays;
+#[cfg(any(native_stubs, test))]
 mod sound_callbacks;
 #[cfg(any(native_stubs, test))]
 mod sound_modifiers;
