@@ -32,6 +32,7 @@ pub(super) mod sea_material;
 pub(super) mod sea_mesh;
 pub(super) mod terrain_lod;
 pub(crate) mod vegetation;
+mod wall_lighting;
 pub mod world_ground;
 pub(super) mod world_mesh;
 
@@ -1130,7 +1131,28 @@ mod tests {
             Path::new(&world),
             "D063545B:00000000:AE66005049690AF0".parse()?,
         )?;
-        let (levels, sunny) = lot.catalog.rooms.context("rooms")?.lighting;
+        // The installed catalog is optional here: without it only the
+        // catalog walls stored in the save are found.
+        let vfs = std::env::var_os("OPENHOOD_GAME_DIR")
+            .map(|game| -> Result<_> {
+                let game = oh_vfs::GameInstall::discover_with_user_content(Path::new(&game), None)?;
+                oh_vfs::Vfs::new(game.sources().to_vec())
+            })
+            .transpose()?;
+        let roofs = match (&lot.catalog.roof, &vfs) {
+            (Some(roof), Some(vfs)) => Some(roof.lighting_roofs(vfs)),
+            _ => None,
+        };
+        let (levels, sunny, issues) = lot
+            .catalog
+            .rooms
+            .context("rooms")?
+            .lighting
+            .finish(vfs.as_ref(), roofs.as_deref());
+        eprintln!("room lighting wall issues: {}", issues.len());
+        for issue in &issues {
+            eprintln!("{issue}");
+        }
         let mut job = LotLightingJob::new(levels, &sunny, 0, false, 0);
         let start = std::time::Instant::now();
         let mut frames = 0;

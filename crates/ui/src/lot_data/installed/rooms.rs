@@ -4,19 +4,54 @@ use anyhow::{ensure, Context, Result};
 use glam::Vec2;
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, lot::room_grid, types};
+use oh_vfs::Vfs;
 use oh_world::lot::{GridRect, LotSpec, RoomSpec, WallSpec};
-use oh_world::lot_lighting::{cell_rooms, wall_kind, wall_sides, CatalogWall, LightingCell};
+use oh_world::lot_lighting::{cell_rooms, LightingCell, LightingRoof};
 use oh_world::lot_lighting_job::LevelInput;
 
 use super::resource;
+use super::wall_lighting::{self, WallLighting};
 use crate::lot_data::structures::WallSide;
 
 pub(in crate::lot_data) struct RoomMembership {
     size: [u32; 2],
     cells: BTreeMap<u32, Vec<u16>>,
     pub(in crate::lot_data) wall_cutaways: BTreeMap<u32, WallSide>,
-    /// Solver inputs per lot level and the sunny rooms (`mSunnyRoomIDs`).
-    pub(in crate::lot_data) lighting: (Vec<LevelInput>, BTreeSet<u32>),
+    /// Room lighting input, finished once the catalog is available.
+    pub(in crate::lot_data) lighting: RoomLighting,
+}
+
+/// Solver inputs per lot level before the wall graph writes its walls.
+pub(in crate::lot_data) struct RoomLighting {
+    levels: Vec<LevelInput>,
+    /// Sunny rooms (`mSunnyRoomIDs`).
+    sunny: BTreeSet<u32>,
+    walls: std::result::Result<WallLighting, String>,
+}
+
+impl RoomLighting {
+    /// Writes the wall graph's walls into the solver cells, resolving each
+    /// edge's catalog wall in the lot package and then in `vfs`. `roofs`
+    /// are the lot's roofs for the `Attic` check, `None` when they could
+    /// not be read. Returns the solver inputs, the sunny rooms and issues
+    /// for everything that made the wall input inexact.
+    pub(in crate::lot_data) fn finish(
+        self,
+        vfs: Option<&Vfs>,
+        roofs: Option<&[LightingRoof]>,
+    ) -> (Vec<LevelInput>, BTreeSet<u32>, Vec<String>) {
+        let mut levels = self.levels;
+        let issues = match &self.walls {
+            Ok(walls) => walls
+                .apply(&mut levels, roofs, |key| match vfs {
+                    Some(vfs) => wall_lighting::installed_wall(vfs, key),
+                    None => wall_lighting::Lookup::Missing,
+                })
+                .issues(),
+            Err(error) => vec![format!("Room lighting walls: {error}")],
+        };
+        (levels, self.sunny, issues)
+    }
 }
 
 pub(super) fn read(
@@ -88,10 +123,11 @@ pub(super) fn read(
         "active rooms are missing in the supported grid levels"
     );
     spec.rooms = rooms.into_values().collect();
-    let lighting = (
-        lighting_levels(&grid, spec, heights, lowest_level),
-        index.exterior.iter().map(|&id| u32::from(id)).collect(),
-    );
+    let lighting = RoomLighting {
+        levels: lighting_levels(&grid, spec, heights, lowest_level),
+        sunny: index.exterior.iter().map(|&id| u32::from(id)).collect(),
+        walls: wall_lighting::read(package, key).map_err(|error| format!("{error:#}")),
+    };
     let exterior: BTreeSet<_> = index.exterior.into_iter().collect();
     let wall_cutaways = spec
         .walls
@@ -112,32 +148,15 @@ pub(super) fn read(
     Ok(membership)
 }
 
-/// The lighting solver of each lot level (`0xADB2E0`): a tile per cell
-/// with the rooms of its four quarters (`0x6A86F0`), the floor height of its
-/// corner vertex (`0xA880C0`) and the wall bits of the walls on its sides
-/// (`0xC58B50`). Main graph walls take the layers of the catalog wall
-/// `Normal`, platform walls those of `Platform`; which catalog wall each
-/// edge names is not read yet.
+/// The lighting solver of each lot level: a tile per cell with the rooms
+/// of its four quarters and the floor height of its corner vertex. The
+/// wall bits come later from the wall graph ([`RoomLighting::finish`]).
 fn lighting_levels(
     grid: &room_grid::RoomGrid<'_>,
     spec: &LotSpec,
     heights: &lot::HeightGrid<'_>,
     lowest_level: i32,
 ) -> Vec<LevelInput> {
-    const NORMAL: CatalogWall = CatalogWall {
-        kind: 1,
-        flags: 0x1_FFDF,
-        shape: 1,
-        platform: false,
-        pool_or_fountain: false,
-    };
-    const PLATFORM: CatalogWall = CatalogWall {
-        kind: 9,
-        flags: 0xE849,
-        shape: 6,
-        platform: true,
-        pool_or_fountain: false,
-    };
     let [width, depth] = grid.size;
     let mut out = Vec::new();
     for level in &spec.levels {
@@ -152,23 +171,6 @@ fn lighting_levels(
                     masks: [0; 7],
                     height: heights.sample(level.id, x, z).unwrap_or(0.0),
                 }));
-            }
-        }
-        for wall in spec.walls.iter().filter(|wall| wall.level == level.id) {
-            let catalog = if wall.id & super::PLATFORM_WALL_ID != 0 {
-                PLATFORM
-            } else {
-                NORMAL
-            };
-            let [a, b] = [wall.from, wall.to].map(|[x, z]| [x as i32, z as i32]);
-            for side in wall_sides(a, b, level.id as i8) {
-                let [x, z] = side.cell.map(i32::from);
-                if x < 0 || z < 0 || x >= width as i32 || z >= depth as i32 {
-                    continue;
-                }
-                if let Some(cell) = &mut cells[(z as u32 * width + x as u32) as usize] {
-                    cell.set_wall(wall_kind(side.side), catalog.layers(false));
-                }
             }
         }
         out.push(LevelInput {
@@ -284,7 +286,11 @@ mod tests {
             size: [2, 2],
             cells: BTreeMap::from([(0, vec![1, 1, 2, 2])]),
             wall_cutaways: BTreeMap::new(),
-            lighting: (Vec::new(), BTreeSet::new()),
+            lighting: RoomLighting {
+                levels: Vec::new(),
+                sunny: BTreeSet::new(),
+                walls: Err(String::new()),
+            },
         };
         assert_eq!(rooms.room_at(0, [0.5, 1.]), Some(1));
         assert_eq!(rooms.room_at(0, [0.99999, 1.]), None);

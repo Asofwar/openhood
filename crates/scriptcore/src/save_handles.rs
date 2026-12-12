@@ -367,7 +367,9 @@ fn saved_static_slots(
         .objects
         .iter()
         .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
-        .filter(|parent| parent.flags == [1, 0])
+        // Slots named by hash bind whatever the holder byte says; the second
+        // byte asks for a rig bone slot instead.
+        .filter(|parent| parent.flags[1] == 0)
         .map(|parent| (parent.object_id, parent.slot_hash))
         .collect();
     let mut by_resource = HashMap::<Tgi, Option<lot::SlotTable>>::new();
@@ -2525,7 +2527,8 @@ fn saved_placed_locations(
             // Attached objects take the lot, level, and room from the root Location.
             let mut root = object;
             while let Some(parent) = root.transform?.parent {
-                if parent.flags != [1, 0] {
+                // A rig bone slot binds only when the parent's rig has it.
+                if parent.flags[1] != 0 {
                     return None;
                 }
                 root = world.get(world.handle_for_guid(parent.guid)?)?;

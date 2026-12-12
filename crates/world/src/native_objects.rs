@@ -1126,7 +1126,9 @@ fn resolve_world_poses(
                 let Some(parent) = local.parent else {
                     return object.world_transform().map(affine);
                 };
-                if parent.flags != [1, 0] {
+                // The second saved byte asks for a slot on a rig bone; the
+                // first only registers the child as the slot's holder.
+                if parent.flags[1] != 0 {
                     return None;
                 }
                 let parent_matrix = matrices[index_for(parent.guid)].as_ref()?;
@@ -2213,7 +2215,8 @@ mod tests {
         local.rotation = [q, 0.0, 0.0, q];
         let mut grandchild = object(3, Some(2));
         let local = grandchild.transform.as_mut().unwrap();
-        local.parent.as_mut().unwrap().flags = [1, 0];
+        // A child that is not the slot's holder binds the same way.
+        local.parent.as_mut().unwrap().flags = [0, 0];
         local.position = [0.0, 1.0, 0.0];
         let mut dynamic = object(4, Some(1));
         dynamic
