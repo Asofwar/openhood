@@ -61,7 +61,7 @@ pub struct PlacementLocation {
 }
 
 /// A parent object and the named attachment slot stored with the child.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParentSlot {
     pub object_id: u64,
     pub slot_hash: u32,
