@@ -154,6 +154,8 @@ mod sky_time;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod slots;
+#[cfg(any(native_stubs, test))]
+mod sound_callbacks;
 #[cfg(native_stubs)]
 mod stopwatch;
 #[cfg(native_stubs)]
