@@ -2143,6 +2143,25 @@ fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) ->
     )
 }
 
+/// `World_GetTerrainExtentsImpl` (`0x7862D0`): the world rectangle
+/// (`World+0xB4..+0xC0`) as a `Rect`, zeros without a world manager.
+#[cfg(native_stubs)]
+pub(crate) fn terrain_extents() -> [u8; 16] {
+    let extents = READERS
+        .lock()
+        .ok()
+        .and_then(|readers| readers.active.as_ref()?.routing.as_ref()?.extents);
+    let Some(extents) = extents else {
+        record_unimplemented("World_GetTerrainExtentsImpl");
+        return [0; 16];
+    };
+    let mut bytes = [0; 16];
+    for (chunk, value) in bytes.chunks_exact_mut(4).zip(extents) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
 /// `World_GetLotMainEntranceLocationImpl` (`0x78E2A0` → `0x631720`): the world
 /// point of the lot's main entrance portal.
 ///

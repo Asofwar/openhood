@@ -24,6 +24,8 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) graph: world_routing::Graph,
     pub(crate) bounds: world_bounds::WorldBounds,
     pub(crate) heightmap: world_heightmap::WorldHeightmap,
+    /// World X/Z extents (`World+0xB4..+0xC0`): min X, min Z, max X, max Z.
+    pub(crate) extents: Option<[f32; 4]>,
     /// The sea surface height, when the world has a water resource.
     pub(crate) sea_level: Option<f32>,
     /// The world's ponds; a saved pond replaces the installed one of its instance.
@@ -276,6 +278,9 @@ impl SavedWorldRouting {
         let graph = world_routing::parse(&load(world_routing::TYPE_ID)?)?;
         let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
         let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
+        let extents = load(WORLD_DESCRIPTION)
+            .ok()
+            .and_then(|bytes| world_extents(&bytes, heightmap.spacing()));
         let sea_level = match load(world_water::TYPE_ID) {
             Ok(bytes) => Some(world_water::parse(&bytes)?.sea_level),
             Err(_) => None,
@@ -341,6 +346,7 @@ impl SavedWorldRouting {
             graph,
             bounds,
             heightmap,
+            extents,
             sea_level,
             ponds,
             roads,
@@ -352,6 +358,29 @@ impl SavedWorldRouting {
             outlines: HashMap::new(),
         })
     }
+}
+
+/// The installed world's description stream, `90624C1B:00000000:1`.
+const WORLD_DESCRIPTION: u32 = 0x9062_4c1b;
+
+/// The world extents as `0xC65E00` reads and `0xC62684` completes them: after
+/// a `u16` version (and a skipped `u32` for versions 2–12) come the origin X
+/// and Z (`f32`) and the size in X and Z (`u32`). The far edges add the size
+/// times the terrain's integer sample step to the origin in x87 precision.
+/// OpenHood takes that step from the heightmap, which TS3W worlds keep at 1.
+fn world_extents(bytes: &[u8], spacing: f32) -> Option<[f32; 4]> {
+    let version = u16::from_le_bytes(*bytes.first_chunk()?);
+    let start = if version.wrapping_sub(2) <= 10 { 6 } else { 2 };
+    let word =
+        |offset: usize| -> Option<[u8; 4]> { bytes.get(start + offset..)?.first_chunk().copied() };
+    let [min_x, min_z] = [0, 4].map(|offset| word(offset).map(f32::from_le_bytes));
+    let [width, depth] = [8, 12].map(|offset| word(offset).map(u32::from_le_bytes));
+    let (min_x, min_z, width, depth) = (min_x?, min_z?, width?, depth?);
+    if spacing != 1.0 {
+        return None;
+    }
+    let edge = |origin: f32, size: u32| (f64::from(size) + f64::from(origin)) as f32;
+    Some([min_x, min_z, edge(min_x, width), edge(min_z, depth)])
 }
 
 /// Every pond resource of the world, by instance.

@@ -150,6 +150,18 @@ mod tests {
     }
 
     #[test]
+    fn roof_up_is_a_set_one_above_the_highest_level() {
+        let roof_up = |levels: &mut DisplayLevels| levels.set(levels.max + 1);
+        let mut plain = DisplayLevels::loaded(0, [0, 2], false);
+        assert!(roof_up(&mut plain));
+        assert_eq!(plain.current, 2);
+        assert!(!roof_up(&mut plain));
+        let mut roofed = DisplayLevels::loaded(0, [0, 2], true);
+        assert!(roof_up(&mut roofed));
+        assert_eq!(roofed.current, 3);
+    }
+
+    #[test]
     fn change_steps_one_level_and_stops_at_the_ends() {
         let mut levels = DisplayLevels::loaded(0, [-1, 1], false);
         levels.change(false);

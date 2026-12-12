@@ -528,6 +528,10 @@ fn native_forwarder(
                 Scalar("u64"), &[AbiKind::Aggregate(12), Pointer, Scalar("i32")],
                 "crate::saved_native_reader::component_queries::lot_location(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
             ),
+            ("ScriptCore.World", "World_GetTerrainExtentsImpl") => (
+                AbiKind::Aggregate(16), &[],
+                "NativeAggregate16(crate::saved_native_reader::terrain_extents())",
+            ),
             ("ScriptCore.World", "World_GetLotMainEntranceLocationImpl") => (
                 Scalar("i8"), &[Scalar("u64"), Pointer],
                 "crate::saved_native_reader::component_queries::lot_main_entrance_location(_arg0, _arg1)",
@@ -1014,6 +1018,10 @@ fn native_forwarder(
             ("ScriptCore.World", "World_LotSetDisplayLevelImpl") => (
                 Void, &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::display_level::set_display_level(_arg0, _arg1)",
+            ),
+            ("ScriptCore.World", "World_LotRoofUpImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::display_level::roof_up(_arg0)",
             ),
             ("ScriptCore.World", "World_LotChangeDisplayLevelImpl") => (
                 Void, &[Scalar("u64"), Scalar("i8")],
@@ -1805,6 +1813,20 @@ mod tests {
                 "u64",
                 json!([{"name": "position", "kind": "aggregate:12"}, {"name": "location", "kind": "ptr"}, {"name": "room", "kind": "i32"}]),
                 "component_queries::lot_location(",
+            ),
+            (
+                "ScriptCore.World",
+                "World_LotRoofUpImpl",
+                "void",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "display_level::roof_up(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetTerrainExtentsImpl",
+                "aggregate:16",
+                json!([]),
+                "terrain_extents()",
             ),
             (
                 "ScriptCore.World",

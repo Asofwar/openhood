@@ -335,6 +335,7 @@ mod tests {
             },
             bounds: world_bounds::parse(&mask).unwrap(),
             heightmap: world_heightmap::WorldHeightmap::parse(&terrain).unwrap(),
+            extents: None,
             sea_level: None,
             ponds: Vec::new(),
             roads: None,
@@ -384,6 +385,28 @@ mod tests {
         // The portal created by the first new call is found again.
         assert!(!add(7, 9, end, start));
         assert_eq!(routing.portals[&7].len(), 5);
+    }
+
+    #[test]
+    fn world_extents_add_the_size_to_the_origin() {
+        let mut bytes = 14_u16.to_le_bytes().to_vec();
+        for value in [(-8.0_f32).to_bits(), 4.5_f32.to_bits(), 2048, 1024] {
+            bytes.extend(value.to_le_bytes());
+        }
+        assert_eq!(
+            super::super::world_extents(&bytes, 1.0),
+            Some([-8.0, 4.5, 2040.0, 1028.5])
+        );
+        // Versions 2 to 12 carry one more word before the origin.
+        let mut old = 12_u16.to_le_bytes().to_vec();
+        old.extend([0; 4]);
+        old.extend(&bytes[2..]);
+        assert_eq!(
+            super::super::world_extents(&old, 1.0),
+            Some([-8.0, 4.5, 2040.0, 1028.5])
+        );
+        assert_eq!(super::super::world_extents(&bytes, 2.0), None);
+        assert_eq!(super::super::world_extents(&bytes[..10], 1.0), None);
     }
 
     #[test]

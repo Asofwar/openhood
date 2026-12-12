@@ -19,6 +19,13 @@ pub(crate) fn set_display_level(lot: u64, level: i32) {
     with_lot(lot, |levels| levels.set(level));
 }
 
+/// `World_LotRoofUpImpl` (`0x786480` → `0xAC2190`): the same clamp and apply
+/// as Set (`0xAC0570`) for one level above the highest, so a lot with a roof
+/// on its top level shows everything and any other lot shows its top level.
+pub(crate) fn roof_up(lot: u64) {
+    with_lot(lot, |levels| levels.set(levels.max.saturating_add(1)));
+}
+
 /// `World_LotChangeDisplayLevelImpl`.
 pub(crate) fn change_display_level(lot: u64, up: bool) {
     with_lot(lot, |levels| levels.change(up));
