@@ -1386,6 +1386,46 @@ fn native_forwarder(
             &[Scalar("u32"), Pointer, Pointer, Scalar("i32")],
             "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
         ),
+        ("ScriptCore.UIManager", "UIManager_GetDrawablePropertyImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "crate::windows::drawable_property(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetDrawablePropertyImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_EffectListGenericImpl") => (
+            Scalar("i32"),
+            &[Scalar("u32"), Scalar("u32"), Scalar("i32"), Scalar("u32")],
+            "crate::windows::effect_list(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_EffectListGenericImpl\"); 0 })",
+        ),
+        ("ScriptCore.UIManager", "UIManager_AddTriggerHookImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), AbiKind::WideString, Scalar("i32"), Scalar("i32"), Scalar("i32")],
+            "unsafe { crate::native::add_trigger_hook(_arg0, _arg1, _arg2) }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_ActivateTriggerHookImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32")],
+            "i8::from(crate::windows::activate_trigger_hook(_arg0, true))",
+        ),
+        ("ScriptCore.UIManager", "UIManager_DeactivateTriggerHookImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32")],
+            "i8::from(crate::windows::activate_trigger_hook(_arg0, false))",
+        ),
+        ("ScriptCore.UIManager", "UIManager_RemoveTriggerHookImpl") => (
+            Scalar("i8"),
+            &[Scalar("u32")],
+            "i8::from(crate::windows::remove_trigger_hook(_arg0))",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetupScrollbarsImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+            "if !crate::windows::setup_scrollbars(_arg0, _arg1, _arg2) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetupScrollbarsImpl\"); }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_ComboBoxGenericImpl") => (
+            Scalar("i32"),
+            &[Scalar("u32"), Scalar("u32"), Scalar("i32"), AbiKind::WideString],
+            "unsafe { crate::native::combo_box_generic(_arg0, _arg1, _arg3) }",
+        ),
         ("ScriptCore.UIManager", "UIManager_GridGenericImpl") => (
             Scalar("i8"),
             &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer],
@@ -2671,6 +2711,66 @@ mod tests {
                     {"name": "s", "kind": "i32"}
                 ]),
                 "if !unsafe { crate::windows::window_screen_transform_into(_arg0, _arg1, _arg2, _arg3 != 0) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_WindowScreenTransformImpl\"); }",
+            ),
+            (
+                "UIManager_GetDrawablePropertyImpl",
+                "u32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "i", "kind": "u32"}
+                ]),
+                "crate::windows::drawable_property(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetDrawablePropertyImpl\"); 0 })",
+            ),
+            (
+                "UIManager_EffectListGenericImpl",
+                "i32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "op", "kind": "u32"},
+                    {"name": "i", "kind": "i32"},
+                    {"name": "e", "kind": "u32"}
+                ]),
+                "crate::windows::effect_list(_arg0, _arg1, _arg2).unwrap_or_else(|| { crate::saved_native_reader::record_initialization_stub(\"UIManager_EffectListGenericImpl\"); 0 })",
+            ),
+            (
+                "UIManager_AddTriggerHookImpl",
+                "u32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "name", "kind": "wstr"},
+                    {"name": "a", "kind": "i32"},
+                    {"name": "b", "kind": "i32"},
+                    {"name": "f", "kind": "i32"}
+                ]),
+                "unsafe { crate::native::add_trigger_hook(_arg0, _arg1, _arg2) }",
+            ),
+            (
+                "UIManager_ActivateTriggerHookImpl",
+                "i8",
+                json!([{"name": "id", "kind": "u32"}]),
+                "i8::from(crate::windows::activate_trigger_hook(_arg0, true))",
+            ),
+            (
+                "UIManager_SetupScrollbarsImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "a", "kind": "u32"},
+                    {"name": "b", "kind": "u32"}
+                ]),
+                "if !crate::windows::setup_scrollbars(_arg0, _arg1, _arg2) { crate::saved_native_reader::record_initialization_stub(\"UIManager_SetupScrollbarsImpl\"); }",
+            ),
+            (
+                "UIManager_ComboBoxGenericImpl",
+                "i32",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "o", "kind": "u32"},
+                    {"name": "i", "kind": "i32"},
+                    {"name": "v", "kind": "wstr"}
+                ]),
+                "unsafe { crate::native::combo_box_generic(_arg0, _arg1, _arg3) }",
             ),
             (
                 "UIManager_GridGenericImpl",

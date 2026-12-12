@@ -129,6 +129,31 @@ pub(super) unsafe fn set_window_string(handle: u32, property: u32, pointer: *con
     }
 }
 
+/// `UIManager_ComboBoxGenericImpl` (`0x77CA20`).
+///
+/// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
+pub(super) unsafe fn combo_box_generic(handle: u32, operation: u32, text: *const u16) -> i32 {
+    let text =
+        unsafe { read_string(text, usize::MAX) }.map(|units| String::from_utf16_lossy(&units));
+    crate::windows::combo_box_generic(handle, operation, text).unwrap_or_else(|| {
+        crate::saved_native_reader::record_initialization_stub("UIManager_ComboBoxGenericImpl");
+        0
+    })
+}
+
+/// `UIManager_AddTriggerHookImpl` (`0x77CC00`).
+///
+/// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
+pub(super) unsafe fn add_trigger_hook(handle: u32, name: *const u16, mode: i32) -> u32 {
+    let name =
+        unsafe { read_string(name, usize::MAX) }.map(|units| String::from_utf16_lossy(&units));
+    name.and_then(|name| crate::windows::add_trigger_hook(handle, &name, mode))
+        .unwrap_or_else(|| {
+            crate::saved_native_reader::record_initialization_stub("UIManager_AddTriggerHookImpl");
+            0
+        })
+}
+
 /// Records the two event names passed to native car locomotion.
 ///
 /// Non-null pointers must reference NUL-terminated UTF-16 strings owned by Mono.
