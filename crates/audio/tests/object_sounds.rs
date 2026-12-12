@@ -799,6 +799,29 @@ fn an_inaudible_voice_is_held_when_it_may_sound_out_of_range_and_cut_otherwise()
 }
 
 #[test]
+fn a_cut_inaudible_voice_with_a_fade_out_completes_when_the_fade_ends() {
+    let mut sounds = ObjectSounds::default();
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    let id = sounds.reserve_positioned("quiet_fade", [1., 0., 0.]);
+    let envelope = Envelope {
+        attack: 0,
+        release: Some(200),
+    };
+    assert!(sounds.set_envelope(None, id, envelope));
+    let spatial = Spatial::new(2., 40., 1., false);
+    assert!(sounds.play_spatial(None, id, constant_loop(), 0., spatial, None));
+    let mut frames = [[0.; 2]; 2];
+    sounds.render(&mut frames);
+    sounds.process_completions();
+    // Fading unheard: the ID stays busy until the fade-out ends.
+    assert!(sounds.is_active(id));
+    let mut frames = vec![[0.; 2]; 300];
+    sounds.render(&mut frames);
+    sounds.process_completions();
+    assert!(!sounds.is_active(id));
+}
+
+#[test]
 fn gain_primitives_multiply_the_voice_gain_by_their_curves_each_update() {
     let mut sounds = ObjectSounds::default();
     let handle = sounds.reserve_global("zoomed");
