@@ -3673,7 +3673,7 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
             || (previous == Some(position)
                 && position == DETACHED_POSITION
                 && unparented
-                && detached_in_world_group(reader, guid));
+                && detach_in_world_group(reader, guid));
         if !unchanged {
             *reader
                 .unimplemented
@@ -3741,11 +3741,15 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
 /// object that the global manager already holds: the manager is unchanged,
 /// and the global manager's kind 2 (`0xB742C0`, a lot answers 1) gives lot
 /// id 0, which a Location in the global manager already has. The same
-/// re-evaluation runs on each child with a Location. True when the object
-/// and those children all stay in the global manager.
+/// re-evaluation runs on each child with a Location. A created child that no
+/// manager holds joins the global manager (vt+0x30) and keeps lot id 0.
+/// True when the object and those children end up in the global manager.
 #[cfg(native_stubs)]
-fn detached_in_world_group(reader: &Reader, guid: u64) -> bool {
+fn detach_in_world_group(reader: &mut Reader, guid: u64) -> bool {
     let global = reader.global_object_group;
+    if global == 0 {
+        return false;
+    }
     let links: Vec<(u64, u64, bool)> = reader
         .world
         .iter()
@@ -3754,43 +3758,91 @@ fn detached_in_world_group(reader: &Reader, guid: u64) -> bool {
             Some((object.guid, parent, object.location.is_some()))
         })
         .collect();
-    global != 0
-        && stays_in_world_group(guid, &links, |guid| {
-            manager_of_object(reader, guid) == Some(global)
-                && !reader.locations.contains_key(&guid)
-                && reader
-                    .world
-                    .handle_for_guid(guid)
-                    .and_then(|handle| reader.world.get(handle))
-                    .is_some_and(|object| object.group == global)
-        })
+    let membership = |guid| {
+        if reader
+            .dynamic
+            .get(&guid)
+            .is_some_and(|dynamic| dynamic.manager.is_none())
+            && !reader.unmanaged.contains_key(&guid)
+        {
+            return Membership::Unheld;
+        }
+        let held = manager_of_object(reader, guid) == Some(global)
+            && !reader.locations.contains_key(&guid)
+            && reader
+                .world
+                .handle_for_guid(guid)
+                .and_then(|handle| reader.world.get(handle))
+                .is_some_and(|object| object.group == global);
+        if held {
+            Membership::Held
+        } else {
+            Membership::Other
+        }
+    };
+    let Some(joining) = world_group_joiners(guid, &links, membership) else {
+        return false;
+    };
+    // The children are visited in slot order, which OpenHood does not keep;
+    // with more than one joining child their manager order is unknown.
+    if joining.len() > 1 {
+        return false;
+    }
+    for child in joining {
+        let Some(handle) = reader.world.handle_for_guid(child) else {
+            return false;
+        };
+        if !reader.world.place_dynamic(handle, global, None) {
+            return false;
+        }
+        reader.manager_adds += 1;
+        if let Some(dynamic) = reader.dynamic.get_mut(&child) {
+            dynamic.manager = Some(global);
+            dynamic.manager_order = reader.manager_adds;
+        }
+    }
+    true
+}
+
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Membership {
+    /// The global manager holds it.
+    Held,
+    /// A created object that no manager holds.
+    Unheld,
+    Other,
 }
 
 /// Walks the object and, through children with a Location, their children
 /// (`0xC8B056`: component `0x11E9114`); `links` holds (child, parent, has a
-/// Location).
+/// Location). Returns the children that join the global manager, or `None`
+/// when the object or a visited child is held elsewhere.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
-fn stays_in_world_group(
+fn world_group_joiners(
     guid: u64,
     links: &[(u64, u64, bool)],
-    in_group: impl Fn(u64) -> bool,
-) -> bool {
-    if !in_group(guid) {
-        return false;
+    membership: impl Fn(u64) -> Membership,
+) -> Option<Vec<u64>> {
+    if membership(guid) != Membership::Held {
+        return None;
     }
+    let mut joining = Vec::new();
     let mut parents = vec![guid];
     while let Some(parent) = parents.pop() {
         for &(child, _, _) in links
             .iter()
             .filter(|&&(_, owner, located)| owner == parent && located)
         {
-            if !in_group(child) {
-                return false;
+            match membership(child) {
+                Membership::Held => {}
+                Membership::Unheld => joining.push(child),
+                Membership::Other => return None,
             }
             parents.push(child);
         }
     }
-    true
+    Some(joining)
 }
 
 /// Resolves the native position of a saved object.
@@ -5468,13 +5520,43 @@ mod tests {
     }
 
     #[test]
-    fn a_detached_object_stays_when_it_and_its_located_children_are_global() {
+    fn a_detached_object_stays_global_and_its_unheld_located_children_join() {
         // 1 holds 2 (located) and 3 (no Location); 2 holds 4.
         let links = [(2, 1, true), (3, 1, false), (4, 2, true), (5, 3, true)];
-        assert!(stays_in_world_group(1, &links, |guid| guid != 5));
-        assert!(!stays_in_world_group(1, &links, |guid| guid != 4));
-        assert!(!stays_in_world_group(1, &links, |guid| guid != 1));
-        assert!(stays_in_world_group(6, &links, |_| true));
+        let only = |other: u64, kind: Membership| {
+            move |guid: u64| {
+                if guid == other {
+                    kind
+                } else {
+                    Membership::Held
+                }
+            }
+        };
+        assert_eq!(
+            world_group_joiners(1, &links, only(5, Membership::Other)),
+            Some(vec![])
+        );
+        assert_eq!(
+            world_group_joiners(1, &links, only(4, Membership::Other)),
+            None
+        );
+        assert_eq!(
+            world_group_joiners(1, &links, only(1, Membership::Other)),
+            None
+        );
+        assert_eq!(
+            world_group_joiners(6, &links, |_| Membership::Held),
+            Some(vec![])
+        );
+        // A created child no manager holds joins, and its children are walked.
+        assert_eq!(
+            world_group_joiners(1, &links, only(2, Membership::Unheld)),
+            Some(vec![2])
+        );
+        assert_eq!(
+            world_group_joiners(1, &links, only(1, Membership::Unheld)),
+            None
+        );
     }
 
     #[test]
