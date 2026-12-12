@@ -557,6 +557,58 @@ impl WindowRegistry {
         Some([point[0], point[1]])
     }
 
+    /// From screen to window (`0x514DB0`, slot `0xCC`) with the cached
+    /// matrix `+0x1A0`. `0x50CB60` builds it from the root down: the
+    /// parent's matrix (the root: none) moved by minus the centre of the
+    /// window's area (`0x5126D0`), by the inverse of the window's own
+    /// transform (`0x511C10`, identity) and by half its size. The point is
+    /// multiplied by the matrix rows, the depth is removed with row 2
+    /// (`0x34000000` is the near-zero bound), and `x` and `y` are divided
+    /// by `w`. A `w` within the bound gives zeros and `false`.
+    fn screen_to_window(&self, handle: u32, point: [f32; 2]) -> Option<(bool, [f32; 2])> {
+        let mut areas = Vec::new();
+        let mut current = Some(handle);
+        while let Some(handle) = current {
+            let window = self.windows.get(&handle)?;
+            areas.push(window.actual?);
+            current = window.parent;
+        }
+        let mut row3 = [0.0_f32, 0.0, 0.0, 1.0];
+        for [left, top, right, bottom] in areas.into_iter().rev() {
+            let centre = [(right + left) * 0.5, (bottom + top) * 0.5, 0.0];
+            let half = [(right - left) * 0.5, (bottom - top) * 0.5, 0.0];
+            for axis in 0..3 {
+                row3[axis] += row3[3] * (0.0 - centre[axis]);
+            }
+            for axis in 0..3 {
+                row3[axis] += row3[3] * half[axis];
+            }
+        }
+        let rows = [
+            [1.0_f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            row3,
+        ];
+        let mut mapped = [0.0_f32; 4];
+        for (axis, value) in mapped.iter_mut().enumerate() {
+            *value = (point[0] * rows[0][axis] + point[1] * rows[1][axis]) + rows[3][axis];
+        }
+        let bound = f32::from_bits(0x3400_0000);
+        let near_zero = |value: f32| bound >= value && value >= -bound;
+        if !near_zero(rows[2][2]) {
+            let depth = mapped[2] / rows[2][2];
+            for (axis, value) in mapped.iter_mut().enumerate() {
+                *value -= rows[2][axis] * depth;
+            }
+        }
+        if near_zero(mapped[3]) {
+            return Some((false, [0.0, 0.0]));
+        }
+        let inverse = 1.0 / mapped[3];
+        Some((true, [mapped[0] * inverse, mapped[1] * inverse]))
+    }
+
     fn rect_field(&self, handle: u32, property: u32) -> Option<[f32; 4]> {
         match self.windows.get(&handle)?.properties.get(&property)? {
             PropertyValue::Rect(rect) => Some(*rect),
@@ -1351,10 +1403,8 @@ pub(crate) fn move_draw_order(handle: u32, front: bool) {
 }
 
 /// `UIManager_WindowScreenTransformImpl` (`0x77ADE0`): an unknown handle
-/// leaves the output. From window to screen is `0x514C20`. From screen to
-/// window (`0x514DB0`) uses the window manager's cached inverse matrices
-/// (`+0x1A0`, built by `0x50CB60`), which OpenHood does not build yet.
-/// Returns false when the answer is not known.
+/// leaves the output. From window to screen is `0x514C20`, from screen to
+/// window `0x514DB0`. Returns false when the answer is not known.
 pub(crate) fn window_screen_transform(
     handle: u32,
     point: [f32; 2],
@@ -1365,7 +1415,10 @@ pub(crate) fn window_screen_transform(
         return (true, None);
     }
     if !to_screen {
-        return (false, None);
+        return match windows.screen_to_window(handle, point) {
+            Some((_, point)) => (true, Some(point)),
+            None => (false, None),
+        };
     }
     match windows.window_to_screen(handle, point) {
         Some(point) => (true, Some(point)),
@@ -2347,6 +2400,11 @@ mod tests {
             Some([183.0, 33.0])
         );
         assert_eq!(registry.window_to_screen(hud, [1.0, 2.0]), None);
+        assert_eq!(
+            registry.screen_to_window(icon, [183.0, 33.0]),
+            Some((true, [1.0, 2.0]))
+        );
+        assert_eq!(registry.screen_to_window(hud, [1.0, 2.0]), None);
         // A resize places the children with flag 0x800 again and leaves
         // the others unknown.
         registry.windows.get_mut(&centred).unwrap().flags |= 0x800;
