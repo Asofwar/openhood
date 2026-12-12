@@ -924,7 +924,7 @@ mod tests {
             &gables,
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &BTreeMap::new(),
+            &RoomSurfaces::default(),
             &BTreeMap::new(),
             None,
         )?
