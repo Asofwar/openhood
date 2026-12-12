@@ -76,6 +76,9 @@ struct RoomJob {
     basis: bool,
     /// Ambient colour of a room that is not sunny, from its last solve.
     ambient: Option<V3>,
+    /// Wall parts that took pool texels, as placed by the last solve at
+    /// each detail.
+    walls: [Vec<WallPart>; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +223,67 @@ impl LotLightingJob {
         self.levels[level].basis.as_ref()
     }
 
+    /// Wall parts of `level` that hold texels in the wall pool of `detail`,
+    /// with their room, as the last solve of each room at that detail placed
+    /// them. Each part's `details[detail].rect` is its block in the pool
+    /// texture `texture(level, detail, 0)` ([`POOL_SIZES`]`[detail]`).
+    /// Every solve places a room's parts again, and a full pool starts over
+    /// from its first strip, so a part's block is only reliable for the
+    /// room's latest solve at that detail.
+    pub fn wall_parts(
+        &self,
+        level: usize,
+        detail: usize,
+    ) -> impl Iterator<Item = (u32, &WallPart)> {
+        self.levels
+            .get(level)
+            .into_iter()
+            .flat_map(|job| job.rooms.iter())
+            .flat_map(move |room| {
+                room.walls
+                    .get(detail)
+                    .into_iter()
+                    .flatten()
+                    .map(move |part| (room.id, part))
+            })
+    }
+
+    /// Texel origins of the four triangles of cell `(x, z)` of `level`
+    /// (`[u, v]` at four texels a cell, as the floor cursor laid them out).
+    /// A plain cell has `[4x, 4z]` for all four; triangles split from it
+    /// by walls get blocks in the right half of the double-width floor map.
+    /// The floor passes of a detail with `t` texels a cell use `[t·x, t·z]`
+    /// for plain cells and these origins for split ones.
+    pub fn floor_texels(&self, level: usize, x: u32, z: u32) -> Option<[[u16; 2]; 4]> {
+        let job = self.levels.get(level)?;
+        let [w, d] = job.input.size;
+        if x >= w || z >= d {
+            return None;
+        }
+        job.floor[(z * w + x) as usize].map(|cell| cell.texels)
+    }
+
+    /// The detail last applied to room `room` of `level` (its lightmaps are
+    /// in `texture(level, detail, k)`), or `None` before the first apply.
+    pub fn applied_detail(&self, level: usize, room: u32) -> Option<usize> {
+        self.levels
+            .get(level)?
+            .rooms
+            .iter()
+            .find(|r| r.id == room)?
+            .applied
+    }
+
+    /// The highest detail applied to any room of `level`.
+    pub fn level_detail(&self, level: usize) -> Option<usize> {
+        self.levels
+            .get(level)?
+            .rooms
+            .iter()
+            .filter_map(|r| r.applied)
+            .max()
+    }
+
     /// Ambient colour of room `room` on `level` (the interior ambient the
     /// renderer gives objects in that room), once the room has been solved.
     /// Sunny rooms and unknown rooms have none.
@@ -268,6 +332,7 @@ impl LevelJob {
                 applied: None,
                 basis: false,
                 ambient: None,
+                walls: Default::default(),
             })
             .collect();
         // `0x6A7CF0`: triangle texels with the cursor of record `+0x1E0`.
@@ -364,9 +429,11 @@ impl LevelJob {
             .collect();
         let mut seen = HashSet::new();
         let mut walls = Vec::new();
+        let mut placed = Vec::new();
         for part in &mut parts {
             if part.takes_texels(sunny) {
                 part.place(&mut self.pools);
+                placed.push(*part);
             }
             if part.layers[0] {
                 let skip = part.skippable(&mut seen, corner, size);
@@ -374,6 +441,7 @@ impl LevelJob {
             }
         }
         count_junctions(&mut walls);
+        self.rooms[r].walls[detail] = placed;
         let lights = self.input.lights.get(&id).map_or(&[][..], Vec::as_slice);
         let clusters = self.input.clusters.get(&id).map_or(&[][..], Vec::as_slice);
         mark_near_cells(
@@ -583,6 +651,11 @@ fn mark_near_cells(
     }
 }
 
+/// Lightmap texels along one cell edge at `detail` (1, 2 or 4).
+pub fn texels_per_cell(detail: usize) -> u32 {
+    DETAILS.get(detail).map_or(0, |d| d.texels_per_cell)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,5 +770,36 @@ mod tests {
         empty.cells = vec![None; 4];
         let job = LotLightingJob::new(vec![empty, level(2, [5; 4])], &sunny, 0, false, 0);
         assert_eq!(job.readiness(), Status::Complete);
+    }
+
+    #[test]
+    fn layout_accessors_report_texels_details_and_wall_blocks() {
+        let sunny = BTreeSet::new();
+        let mut job = LotLightingJob::new(
+            vec![level(0, [3; 4])],
+            &sunny,
+            0,
+            true,
+            crate::lot_lighting::GLOBAL_DETAIL,
+        );
+        assert_eq!(job.applied_detail(0, 3), None);
+        for _ in 0..64 {
+            job.frame(Duration::MAX);
+        }
+        assert_eq!(job.readiness(), Status::Complete);
+        assert_eq!(job.applied_detail(0, 3), Some(2));
+        assert_eq!(job.level_detail(0), Some(2));
+        assert_eq!(job.applied_detail(0, 9), None);
+        assert_eq!(job.floor_texels(0, 1, 1), Some([[4, 4]; 4]));
+        assert_eq!(job.floor_texels(0, 2, 0), None);
+        assert_eq!(job.floor_texels(1, 0, 0), None);
+        assert_eq!([0, 1, 2, 3].map(texels_per_cell), [1, 2, 4, 0]);
+        for (detail, &[pw, ph]) in POOL_SIZES.iter().enumerate() {
+            for (room, part) in job.wall_parts(0, detail) {
+                assert_eq!(room, 3);
+                let [x0, y0, x1, y1] = part.details[detail].rect;
+                assert!(x0 <= x1 && x1 <= pw && y0 <= y1 && y1 <= ph);
+            }
+        }
     }
 }
