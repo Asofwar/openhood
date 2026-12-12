@@ -1469,6 +1469,191 @@ impl FloorTile {
     }
 }
 
+/// A floor pass record of step 0 (`0x6AA120`) as the cell walk reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorPass {
+    /// `+0`: 9 for floors, 10 for ceilings; the cell mask bit it needs.
+    pub kind: u32,
+    /// `+4`: 1 needs the near-light mark, 2 walks only the border.
+    pub mode: u32,
+    /// `+8`: texels per cell side.
+    pub texels: u32,
+    /// `+0x10`: the pass vector, the samples' normal.
+    pub normal: V3,
+    /// `+0x20`: added to the cell height (3.0 for the ceiling pass).
+    pub lift: f32,
+    /// `+0x24`, `+0x28`: subtracted from texel origins of cells
+    /// without a tile.
+    pub shift: [i32; 2],
+    /// `+0x34..+0x40`: cells `x0, z0, x1, z1`, all inclusive.
+    pub rect: [i32; 4],
+    /// `+0x30`, `+0x31`: wall and object pass flags.
+    pub flags: [bool; 2],
+    /// `+0xE4`: ambient record.
+    pub ambient: PassAmbient,
+    /// `+0xE8`: adds the ambient colour.
+    pub add_ambient: bool,
+}
+
+/// A solver tile as the floor passes read it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorCell {
+    /// Rooms, wall masks and height.
+    pub cell: LightingCell,
+    /// `+0x8E` of each triangle: its room has flag `+0x18`.
+    pub sunny: [bool; 4],
+    /// `+0x8A`, `+0x8C` of each triangle.
+    pub texels: [[u16; 2]; 4],
+    /// `+0xCC`, set by `0x6A0430` near the room's lights.
+    pub near_light: bool,
+}
+
+/// `0x6AA9D0`: descriptors of a tile by triangle texel for `room`, as
+/// texel origin and the main and anti-diagonal nudges.
+pub fn triangle_groups(tile: &FloorCell, room: u32) -> Vec<([i32; 2], [f32; 2], [f32; 2])> {
+    const A: [i32; 4] = [0, 1, 0, -1];
+    const B: [i32; 4] = [-1, 0, 1, 0];
+    let step = f32::from_bits(0x3D4C_CCCD);
+    let mut taken = [false; 4];
+    let mut out = Vec::new();
+    for q in 0..4 {
+        if taken[q] || tile.cell.rooms[q] != room {
+            continue;
+        }
+        let (mut main, mut anti) = ([0.0f32; 2], [0.0f32; 2]);
+        for r in q..4 {
+            if tile.texels[r] != tile.texels[q] || taken[r] {
+                continue;
+            }
+            taken[r] = true;
+            let (a, b) = (A[r], B[r]);
+            let m = [if a != 0 { a } else { -b }, if b != 0 { b } else { -a }];
+            let n = [if a != 0 { a } else { b }, if b != 0 { b } else { a }];
+            for i in 0..2 {
+                main[i] += m[i] as f32 * step;
+                anti[i] += n[i] as f32 * step;
+            }
+        }
+        let [u, v] = tile.texels[q];
+        out.push(([i32::from(u), i32::from(v)], main, anti));
+    }
+    out
+}
+
+/// The floor tiles a pass makes for cell `(x, z)` of `room`
+/// (`0x6A3500`, `0x6A37F0`, `0x6A36B0`), with room matrix `m`.
+pub fn pass_cell_tiles(
+    pass: &FloorPass,
+    room: u32,
+    sunny: bool,
+    detail: usize,
+    [x, z]: [i32; 2],
+    tile: Option<&FloorCell>,
+    m: [V3; 4],
+) -> Vec<FloorTile> {
+    let t = pass.texels as i32;
+    let make = |origin: [i32; 2], main: [f32; 2], anti: [f32; 2], start: V3| FloorTile {
+        origin,
+        nudge_main: main,
+        nudge_anti: anti,
+        texels: pass.texels,
+        normal: pass.normal,
+        matrix: [m[0], m[1], m[2]],
+        translation: m[3],
+        start,
+    };
+    let bare = || {
+        let origin = [t * x - pass.shift[0], t * z - pass.shift[1]];
+        vec![make(origin, [0.0; 2], [0.0; 2], [x as f32, 0.0, z as f32])]
+    };
+    let bit = |tile: &FloorCell| tile.cell.masks.iter().any(|m| m >> pass.kind & 1 != 0);
+    if sunny && pass.mode == 2 {
+        let [x0, z0, x1, z1] = pass.rect;
+        if x > x0 && x < x1 && z > z0 && z < z1 {
+            return Vec::new();
+        }
+        return bare();
+    }
+    if sunny {
+        if tile.is_some_and(|tile| !tile.sunny.iter().any(|&s| s)) {
+            return Vec::new();
+        }
+        if pass.kind == 10 && !tile.is_some_and(bit) {
+            return Vec::new();
+        }
+        if tile.is_none() {
+            return bare();
+        }
+    }
+    let Some(tile) = tile else {
+        return Vec::new();
+    };
+    if !sunny && (!bit(tile) || (pass.mode == 1 && !tile.near_light)) {
+        return Vec::new();
+    }
+    let start = [x as f32, tile.cell.height + pass.lift, z as f32];
+    if DETAILS[detail].double_width && (sunny || pass.mode != 1) {
+        triangle_groups(tile, room)
+            .into_iter()
+            .map(|(origin, main, anti)| make(origin, main, anti, start))
+            .collect()
+    } else if tile.cell.in_room(room) {
+        vec![make([x * t, z * t], [0.0; 2], [0.0; 2], start)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `0x6A3B80`: one floor pass over its rectangle, `x` outer and `z`
+/// inner, each tile lit and written like a wall chunk (`0x6A31D0`).
+pub fn light_pass(
+    pass: &FloorPass,
+    room: RoomPass,
+    room_id: u32,
+    tile: impl Fn(i32, i32) -> Option<FloorCell>,
+    m: [V3; 4],
+    atlas: &mut [u32],
+    stride: usize,
+) {
+    let origins: Vec<V3> = room.lights.iter().map(RoomLight::origin).collect();
+    let [x0, z0, x1, z1] = pass.rect;
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            let cell = tile(x, z);
+            let tiles = pass_cell_tiles(
+                pass,
+                room_id,
+                room.sunny,
+                room.detail,
+                [x, z],
+                cell.as_ref(),
+                m,
+            );
+            for floor in tiles {
+                let samples = floor.samples();
+                let sums = light_chunk(
+                    &samples,
+                    &origins,
+                    pass.flags,
+                    room.occluders,
+                    room.threshold,
+                    |i, s| room.lights[i].color(s),
+                );
+                write_chunk(
+                    atlas,
+                    stride,
+                    &samples,
+                    &sums,
+                    room.sunny,
+                    room.scale,
+                    pass.ambient,
+                    pass.add_ambient,
+                );
+            }
+        }
+    }
+}
+
 /// Smallest light factor a sample still receives (`0x106D6CC`, `0xFF31AC`).
 pub const VISIBLE_MIN: f32 = 0.01;
 /// Height the wall height test puts in place of the ray offset (`0x1158A50`).
@@ -2908,6 +3093,89 @@ mod tests {
         assert_eq!(wide.chunk_samples(5, 0).len(), 6);
         assert_eq!(wide.chunk_samples(4, 0)[0].texel, [102, 202]);
         assert_eq!(wide.chunk_samples(4, 0)[1].texel, [103, 202]);
+    }
+
+    #[test]
+    fn floor_passes_pick_cells_and_descriptors_as_ts3w_does() {
+        let mut cell = FloorCell {
+            cell: LightingCell {
+                rooms: [7, 7, 8, 7],
+                masks: [0; 7],
+                height: 1.5,
+            },
+            sunny: [false; 4],
+            texels: [[10, 20], [10, 20], [30, 40], [50, 60]],
+            near_light: false,
+        };
+        let groups = triangle_groups(&cell, 7);
+        let k = f32::from_bits(0x3D4C_CCCD);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, [10, 20]);
+        assert_eq!(groups[0].1, [2.0 * k, -2.0 * k]);
+        assert_eq!(groups[0].2, [0.0, 0.0]);
+        assert_eq!(groups[1], ([50, 60], [-k, k], [-k, -k]));
+
+        let pass = FloorPass {
+            kind: 9,
+            mode: 0,
+            texels: 1,
+            normal: [0.0, 1.0, 0.0],
+            lift: 0.0,
+            shift: [0, 0],
+            rect: [2, 3, 4, 5],
+            flags: [false; 2],
+            ambient: PassAmbient {
+                height: 0.0,
+                color: None,
+            },
+            add_ambient: false,
+        };
+        let m = identity();
+        let tiles = |p: &FloorPass, sunny, d, at, c: Option<&FloorCell>| {
+            pass_cell_tiles(p, 7, sunny, d, at, c, m)
+        };
+        assert!(tiles(&pass, false, 0, [3, 4], Some(&cell)).is_empty());
+        cell.cell.masks[3] = 0x200;
+        let one = tiles(&pass, false, 0, [3, 4], Some(&cell));
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].origin, one[0].start), ([3, 4], [3.0, 1.5, 4.0]));
+        assert_eq!(tiles(&pass, false, 2, [3, 4], Some(&cell)).len(), 2);
+        let near = FloorPass { mode: 1, ..pass };
+        assert!(tiles(&near, false, 0, [3, 4], Some(&cell)).is_empty());
+        assert!(tiles(&pass, false, 0, [3, 4], None).is_empty());
+        let bare = tiles(&pass, true, 0, [3, 4], None);
+        assert_eq!((bare[0].origin, bare[0].start), ([3, 4], [3.0, 0.0, 4.0]));
+        assert!(tiles(&pass, true, 0, [3, 4], Some(&cell)).is_empty());
+        let border = FloorPass { mode: 2, ..pass };
+        assert!(tiles(&border, true, 0, [3, 4], None).is_empty());
+        assert_eq!(tiles(&border, true, 0, [2, 4], Some(&cell)).len(), 1);
+
+        let lights: [RoomLight; 0] = [];
+        let room = RoomPass {
+            lights: &lights,
+            occluders: RoomOccluders {
+                walls: &[],
+                soft: false,
+                clusters: &[],
+                objects: &[],
+            },
+            threshold: 0.0,
+            sunny: false,
+            scale: 1.0,
+            detail: 0,
+        };
+        let mut atlas = vec![1u32; 8 * 8];
+        light_pass(
+            &pass,
+            room,
+            7,
+            |x, z| ((x, z) == (3, 4)).then_some(cell),
+            m,
+            &mut atlas,
+            8,
+        );
+        assert_eq!(atlas.iter().filter(|&&t| t != 1).count(), 1);
+        assert_ne!(atlas[4 * 8 + 3], 1);
     }
 
     #[test]
