@@ -61,7 +61,7 @@ pub struct PlacementLocation {
 }
 
 /// A parent object and the named attachment slot stored with the child.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParentSlot {
     pub object_id: u64,
     pub slot_hash: u32,
@@ -136,6 +136,9 @@ pub struct Placement<'a> {
     pub lighting_dimmer: Option<f32>,
     /// Lot key ordinal of the Lighting component's resource.
     pub lighting_ref: Option<u16>,
+    /// Colour the version 2 Lighting component stores after the dimmer;
+    /// negative channels mean the resource's own colours.
+    pub lighting_color: Option<[f32; 3]>,
     /// Whole-plant transforms from the legacy SpeedTree component, when available.
     pub plants: Option<PlantGroup>,
     /// Key ordinal of the attachment-slot resource referenced by this object.
@@ -330,6 +333,7 @@ impl<'a> Placements<'a> {
             let mut physics_visible_for_los = None;
             let mut lighting_dimmer = None;
             let mut lighting_ref = None;
+            let mut lighting_color = None;
             let mut plants = None;
             let mut slots_ref = None;
             let mut texture_recipes = Vec::new();
@@ -419,6 +423,15 @@ impl<'a> Placements<'a> {
                             lighting_ref = Some(u16::from_le_bytes([body[0], body[1]]));
                             lighting_dimmer =
                                 Some(f32::from_le_bytes([body[2], body[3], body[4], body[5]]));
+                            let channel = |at: usize| {
+                                f32::from_le_bytes([
+                                    body[at],
+                                    body[at + 1],
+                                    body[at + 2],
+                                    body[at + 3],
+                                ])
+                            };
+                            lighting_color = Some([channel(6), channel(10), channel(14)]);
                         })
                         .map_err(Error::from),
                     (LOCATION_COMPONENT, 3 | 4) => {
@@ -446,6 +459,7 @@ impl<'a> Placements<'a> {
                 physics_visible_for_los,
                 lighting_dimmer,
                 lighting_ref,
+                lighting_color,
                 plants,
                 slots_ref,
                 texture_recipes,
@@ -1166,6 +1180,7 @@ mod tests {
             physics_visible_for_los: None,
             lighting_dimmer: None,
             lighting_ref: None,
+            lighting_color: None,
             texture_recipes: vec![(specular, &second), (fabric, &nested), (diffuse, &first)],
             model_preset: None,
             model_material: None,

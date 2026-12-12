@@ -1,0 +1,756 @@
+//! Object input of the lot room lighting: the lights and occluders of the
+//! `LITE` resource each placed object's Lighting component names, posed in
+//! the solver frame and listed by room.
+//!
+//! See `docs/scriptcore/World.md`, «Источники комнат из LITE».
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use glam::{Quat, Vec3};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::lot::{ParentSlot, SlotTable, RSLT_TYPE};
+use oh_formats::{lights, rcol};
+use oh_vfs::Vfs;
+use oh_world::lot_lighting_job::LevelInput;
+use oh_world::lot_lighting_lights::{
+    fill_level, object_lights, object_occluders, pose_frame, BuildReport, Frame, LightObject,
+    LightingSun, PlacedLights,
+};
+
+/// What the Lighting component of a placed object stores.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::lot_data) struct LitPlacement {
+    /// Key of the object's light resource.
+    pub lite: Tgi,
+    /// World position.
+    pub position: [f32; 3],
+    /// World rotation `(x, y, z, w)`.
+    pub rotation: [f32; 4],
+    /// Saved level, when the object has a Location.
+    pub level: Option<i32>,
+    /// Saved dimmer.
+    pub dimmer: f32,
+    /// Saved colour override.
+    pub color: Option<[f32; 3]>,
+    /// Visual state bit 0; objects without a saved visual state are shown.
+    pub visible: bool,
+    /// Native object id.
+    pub native_id: u64,
+    /// The slot of another object the object hangs in; `position` and
+    /// `rotation` are then relative to that slot.
+    pub parent: Option<ParentSlot>,
+}
+
+/// The saved pose of any placed object, needed to pose the objects that
+/// hang in its slots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::lot_data) struct PoseNode {
+    /// Position, in the world or relative to the parent slot.
+    pub position: [f32; 3],
+    /// Rotation `(x, y, z, w)`, in the world or relative to the parent slot.
+    pub rotation: [f32; 4],
+    /// The slot of another object the object hangs in.
+    pub parent: Option<ParentSlot>,
+    /// The object's own slot table.
+    pub slots: Option<Tgi>,
+}
+
+/// Row-major rigid transform, translation in the last column.
+type Affine = [[f32; 4]; 3];
+
+/// Why a slot child could not be posed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unposed {
+    /// The link asks for a slot on a rig bone.
+    Bone,
+    /// The parent, its slot table or the slot is missing, or the slot
+    /// needs an adjustment the static table does not give.
+    Slot,
+}
+
+fn affine(rotation: [f32; 4], position: [f32; 3]) -> Affine {
+    let [x, y, z, w] = rotation;
+    let [px, py, pz] = position;
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+            px,
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+            py,
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+            pz,
+        ],
+    ]
+}
+
+fn compose(parent: &Affine, local: &Affine) -> Affine {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            let value = parent[row][0] * local[0][column]
+                + parent[row][1] * local[1][column]
+                + parent[row][2] * local[2][column];
+            if column == 3 {
+                value + parent[row][3]
+            } else {
+                value
+            }
+        })
+    })
+}
+
+/// Rotation and translation of a rigid transform.
+fn rotation_position(m: &Affine) -> ([f32; 4], [f32; 3]) {
+    let column = |c: usize| Vec3::new(m[0][c], m[1][c], m[2][c]);
+    let rotation = Quat::from_mat3(&glam::Mat3::from_cols(column(0), column(1), column(2)))
+        .normalize()
+        .to_array();
+    (rotation, [m[0][3], m[1][3], m[2][3]])
+}
+
+/// The key the game tries once when a key is in no package: the same key
+/// with group bit 27 flipped, for groups without any of the top four bits.
+fn fallback_key(key: Tgi) -> Option<Tgi> {
+    (key.group & 0xF000_0000 == 0).then_some(Tgi {
+        group: key.group ^ 0x0800_0000,
+        ..key
+    })
+}
+
+/// The outcome of looking a light resource up.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::lot_data) enum Lookup {
+    Found(lights::ObjectLights),
+    Missing,
+    Unreadable,
+}
+
+fn parse(bytes: &[u8]) -> Lookup {
+    rcol::parse(bytes)
+        .ok()
+        .and_then(|graph| lights::parse_lights(&graph).ok())
+        .map_or(Lookup::Unreadable, Lookup::Found)
+}
+
+/// Reads a light resource from the installed game.
+pub(in crate::lot_data) fn installed_lights(vfs: &Vfs, key: Tgi) -> Lookup {
+    let Some(entry) = vfs.get(&key) else {
+        return Lookup::Missing;
+    };
+    vfs.read(&entry)
+        .map_or(Lookup::Unreadable, |bytes| parse(&bytes))
+}
+
+/// Counts of what happened to the lot's lit objects.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::lot_data) struct RoomLightsReport {
+    /// Objects whose lights were built.
+    pub objects: usize,
+    /// Objects in a slot of another object whose pose could not be made.
+    pub attached: usize,
+    /// Objects in a rig bone slot.
+    pub bone_slots: usize,
+    /// Objects in a slot of another object, posed through it.
+    pub slotted: usize,
+    /// Objects without a saved Location, placed on level 0.
+    pub no_level: usize,
+    /// Objects whose light resource is missing.
+    pub missing: usize,
+    /// Objects whose light resource does not parse.
+    pub unreadable: usize,
+    /// Objects on a level without a solver.
+    pub no_solver: usize,
+    /// Light records the builder skipped or approximated.
+    pub build: BuildReport,
+    /// Lights listed in rooms.
+    pub listed: usize,
+    /// Window copies that emit.
+    pub windows_on: usize,
+    /// Object occluders in room clusters.
+    pub occluders: usize,
+    /// Disc occluders whose marker axis is undetermined.
+    pub undetermined_discs: usize,
+}
+
+impl RoomLightsReport {
+    /// Viewer issues for everything that makes the object input inexact.
+    pub(in crate::lot_data) fn issues(&self) -> Vec<String> {
+        let mut issues = vec![format!(
+            "Room lighting: {} lit objects give {} room lights ({} window copies emit) and {} occluders; lights follow the object stream order, not the game's hash order; window sun is a noon placeholder",
+            self.objects, self.listed, self.windows_on, self.occluders
+        )];
+        let mut add = |count: usize, what: &str| {
+            if count != 0 {
+                issues.push(format!("Room lighting: {count} {what}"));
+            }
+        };
+        add(
+            self.slotted,
+            "lit objects hang in slots of other objects and are posed through them",
+        );
+        add(
+            self.bone_slots,
+            "lit objects hang in rig bone slots, which are not posed yet; not lit",
+        );
+        add(
+            self.attached,
+            "lit objects hang in slots that could not be resolved (missing parent, slot table or slot, or a slot that needs an adjustment); not lit",
+        );
+        add(
+            self.no_level,
+            "lit objects have no saved level; placed on level 0",
+        );
+        add(
+            self.missing,
+            "lit objects name a light resource that is in no installed package (content not in the install, such as store downloads in the user folder, which is not read)",
+        );
+        add(
+            self.unreadable,
+            "lit objects name an unreadable light resource",
+        );
+        add(
+            self.no_solver,
+            "lit objects stand on a level without a solver",
+        );
+        add(
+            self.build.area,
+            "area lights are skipped: their record layout is not known",
+        );
+        add(
+            self.build.circle_windows,
+            "circle window lights use their radius as the unset shaft size",
+        );
+        add(
+            self.build.other,
+            "light records of unknown kinds are skipped",
+        );
+        add(
+            self.undetermined_discs,
+            "disc occluders mark cells along an assumed axis",
+        );
+        issues
+    }
+}
+
+/// The lot's lit objects with the light resources the lot package stores.
+pub(in crate::lot_data) struct RoomLights {
+    objects: Vec<LitPlacement>,
+    saved: BTreeMap<Tgi, Lookup>,
+    to_solver: Frame,
+    /// Saved poses of all placed objects, by native id.
+    nodes: BTreeMap<u64, PoseNode>,
+    /// Slot tables stored in the lot package.
+    saved_slots: BTreeMap<Tgi, Option<SlotTable>>,
+}
+
+/// The frame that takes world positions into lot cells: the lot origin
+/// moved to zero, then turned by the lot heading.
+pub(in crate::lot_data) fn world_to_lot(origin: [f32; 3], heading: f32) -> Frame {
+    let turn = Quat::from_rotation_y(-heading);
+    let axis = |v: Vec3| (turn * v).to_array();
+    [
+        axis(Vec3::X),
+        axis(Vec3::Y),
+        axis(Vec3::Z),
+        (turn * -Vec3::from_array(origin)).to_array(),
+    ]
+}
+
+/// Collects the light resources stored in the lot package for `objects`.
+pub(super) fn read(
+    package: &Package,
+    objects: Vec<LitPlacement>,
+    nodes: BTreeMap<u64, PoseNode>,
+    to_solver: Frame,
+) -> RoomLights {
+    let wanted: BTreeSet<_> = objects
+        .iter()
+        .flat_map(|o| std::iter::once(o.lite).chain(fallback_key(o.lite)))
+        .collect();
+    let saved = package
+        .entries()
+        .iter()
+        .filter(|entry| wanted.contains(&entry.tgi))
+        .map(|entry| {
+            let found = package
+                .read(entry)
+                .map_or(Lookup::Unreadable, |b| parse(&b));
+            (entry.tgi, found)
+        })
+        .collect();
+    let slot_keys: BTreeSet<Tgi> = nodes.values().filter_map(|node| node.slots).collect();
+    let saved_slots = package
+        .entries()
+        .iter()
+        .filter(|entry| slot_keys.contains(&entry.tgi))
+        .map(|entry| {
+            let table = package
+                .read(entry)
+                .ok()
+                .and_then(|bytes| oh_formats::lot::parse_slot_table(&bytes).ok());
+            (entry.tgi, table)
+        })
+        .collect();
+    RoomLights {
+        objects,
+        saved,
+        to_solver,
+        nodes,
+        saved_slots,
+    }
+}
+
+/// Reads a slot table from the installed game.
+pub(in crate::lot_data) fn installed_slots(vfs: &Vfs, key: Tgi) -> Option<SlotTable> {
+    if key.type_id != RSLT_TYPE {
+        return None;
+    }
+    let entry = vfs.get(&key)?;
+    let bytes = vfs.read(&entry).ok()?;
+    oh_formats::lot::parse_slot_table(&bytes).ok()
+}
+
+/// Poses objects in the world: a root object by its saved transform, a
+/// slot child by its parent's world pose, then the parent's static slot
+/// matrix, then its own saved transform. A link that asks for a rig bone
+/// slot is not posed.
+struct Poser<'a, F> {
+    nodes: &'a BTreeMap<u64, PoseNode>,
+    saved_slots: &'a BTreeMap<Tgi, Option<SlotTable>>,
+    installed: F,
+    tables: BTreeMap<Tgi, Option<SlotTable>>,
+    poses: BTreeMap<u64, Result<Affine, Unposed>>,
+}
+
+impl<F: FnMut(Tgi) -> Option<SlotTable>> Poser<'_, F> {
+    fn slot(&mut self, key: Tgi, name: u32) -> Option<[[f32; 4]; 3]> {
+        if let Some(table) = self.saved_slots.get(&key) {
+            return table.as_ref()?.static_placement_matrix(name);
+        }
+        let installed = &mut self.installed;
+        self.tables
+            .entry(key)
+            .or_insert_with(|| installed(key))
+            .as_ref()?
+            .static_placement_matrix(name)
+    }
+
+    fn world(&mut self, id: u64, depth: usize) -> Result<Affine, Unposed> {
+        if let Some(pose) = self.poses.get(&id) {
+            return *pose;
+        }
+        let pose = match self.nodes.get(&id).copied() {
+            None => Err(Unposed::Slot),
+            Some(node) => self.compose_node(node, depth),
+        };
+        self.poses.insert(id, pose);
+        pose
+    }
+
+    fn compose_node(&mut self, node: PoseNode, depth: usize) -> Result<Affine, Unposed> {
+        let local = affine(node.rotation, node.position);
+        let Some(link) = node.parent else {
+            return Ok(local);
+        };
+        if link.flags[1] != 0 {
+            return Err(Unposed::Bone);
+        }
+        // Saved parent chains are short; a longer one is a cycle.
+        if depth > 64 {
+            return Err(Unposed::Slot);
+        }
+        let parent = self
+            .world(link.object_id, depth + 1)
+            .map_err(|_| Unposed::Slot)?;
+        let key = self
+            .nodes
+            .get(&link.object_id)
+            .and_then(|parent| parent.slots)
+            .ok_or(Unposed::Slot)?;
+        let slot = self.slot(key, link.slot_hash).ok_or(Unposed::Slot)?;
+        let world = compose(&compose(&parent, &slot), &local);
+        if world.iter().flatten().all(|v| v.is_finite()) {
+            Ok(world)
+        } else {
+            Err(Unposed::Slot)
+        }
+    }
+}
+
+impl RoomLights {
+    /// Fills each level's room light lists and occluder clusters, looking
+    /// light resources up in the lot package and then with `installed`.
+    pub(in crate::lot_data) fn apply(
+        &self,
+        levels: &mut [LevelInput],
+        sunny: &BTreeSet<u32>,
+        mut installed: impl FnMut(Tgi) -> Lookup,
+        installed_slots: impl FnMut(Tgi) -> Option<SlotTable>,
+    ) -> RoomLightsReport {
+        let mut report = RoomLightsReport::default();
+        let sun = LightingSun {
+            direction: [0.0, 1.0, 0.0],
+            color: [1.0; 3],
+            sky: None,
+            hour: 12.0,
+        };
+        let mut cache = self.saved.clone();
+        let solvers: BTreeSet<i32> = levels.iter().map(|l| l.level).collect();
+        let mut placed = Vec::new();
+        let mut poser = Poser {
+            nodes: &self.nodes,
+            saved_slots: &self.saved_slots,
+            installed: installed_slots,
+            tables: BTreeMap::new(),
+            poses: BTreeMap::new(),
+        };
+        for object in &self.objects {
+            let (rotation, position) = match object.parent {
+                None => (object.rotation, object.position),
+                Some(_) => {
+                    let node = PoseNode {
+                        position: object.position,
+                        rotation: object.rotation,
+                        parent: object.parent,
+                        slots: None,
+                    };
+                    match poser.compose_node(node, 0) {
+                        Ok(world) => {
+                            report.slotted += 1;
+                            rotation_position(&world)
+                        }
+                        Err(Unposed::Bone) => {
+                            report.bone_slots += 1;
+                            continue;
+                        }
+                        Err(Unposed::Slot) => {
+                            report.attached += 1;
+                            continue;
+                        }
+                    }
+                }
+            };
+            let mut lookup = |key: Tgi| cache.entry(key).or_insert_with(|| installed(key)).clone();
+            let mut found = lookup(object.lite);
+            if found == Lookup::Missing {
+                if let Some(alt) = fallback_key(object.lite) {
+                    found = lookup(alt);
+                }
+            }
+            let lite = match &found {
+                Lookup::Found(lite) => lite,
+                Lookup::Missing => {
+                    report.missing += 1;
+                    continue;
+                }
+                Lookup::Unreadable => {
+                    report.unreadable += 1;
+                    continue;
+                }
+            };
+            let level = object.level.unwrap_or_else(|| {
+                report.no_level += 1;
+                0
+            });
+            if !solvers.contains(&level) {
+                report.no_solver += 1;
+                continue;
+            }
+            let pose = pose_frame(rotation, position);
+            let light_object = LightObject {
+                pose,
+                dimmer: object.dimmer,
+                color: object.color,
+                visible: object.visible,
+            };
+            let lights = object_lights(
+                &lite.lights,
+                &light_object,
+                self.to_solver,
+                &sun,
+                &mut report.build,
+            );
+            let occluders = object_occluders(&lite.occluders(), pose, self.to_solver);
+            let p = self.to_solver;
+            let [x, _, z] = position;
+            let origin = [
+                (p[0][0] * x + p[3][0]) + p[2][0] * z,
+                (p[0][2] * x + p[3][2]) + p[2][2] * z,
+            ];
+            report.objects += 1;
+            placed.push(PlacedLights {
+                level,
+                origin,
+                visible: object.visible,
+                lights,
+                occluders,
+            });
+        }
+        for level in levels {
+            let filled = fill_level(level, sunny, &placed, &sun);
+            report.listed += filled.listed;
+            report.windows_on += filled.windows_on;
+            report.occluders += filled.occluders;
+            report.undetermined_discs += filled.undetermined_discs;
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use oh_world::lot_lighting::LightingCell;
+
+    fn record(kind: u32, fields: &[(usize, f32)]) -> lights::LightRecord {
+        let mut words = [0u32; 31];
+        for &(offset, value) in fields {
+            words[offset / 4 - 1] = value.to_bits();
+        }
+        lights::LightRecord { kind, words }
+    }
+
+    fn key(instance: u64) -> Tgi {
+        Tgi {
+            type_id: 0x03B4_C61D,
+            group: 0,
+            instance,
+        }
+    }
+
+    fn placement(instance: u64, x: f32) -> LitPlacement {
+        LitPlacement {
+            lite: key(instance),
+            position: [x, 1.0, 0.5],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            level: Some(0),
+            dimmer: 1.0,
+            color: None,
+            visible: true,
+            native_id: instance,
+            parent: None,
+        }
+    }
+
+    fn bulb() -> lights::ObjectLights {
+        lights::ObjectLights {
+            version: 4,
+            lights: vec![record(
+                3,
+                &[(0x10, 1.0), (0x14, 1.0), (0x18, 1.0), (0x1C, 1.0)],
+            )],
+            occluder_count: 0,
+            occluder_words: Vec::new(),
+        }
+    }
+
+    fn one_level(rooms: [u32; 2]) -> Vec<LevelInput> {
+        let cell = |room| {
+            Some(LightingCell {
+                rooms: [room; 4],
+                masks: [0; 7],
+                height: 0.0,
+            })
+        };
+        vec![LevelInput {
+            level: 0,
+            size: [2, 1],
+            cells: vec![cell(rooms[0]), cell(rooms[1])],
+            matrix: world_to_lot([0.0; 3], 0.0),
+            origin_y: 0.0,
+            lights: BTreeMap::new(),
+            occluders: Vec::new(),
+            clusters: BTreeMap::new(),
+        }]
+    }
+
+    #[test]
+    fn objects_light_the_rooms_they_stand_in_and_report_the_rest() {
+        let bulb = lights::ObjectLights {
+            version: 4,
+            lights: vec![record(
+                3,
+                &[(0x10, 1.0), (0x14, 1.0), (0x18, 1.0), (0x1C, 1.0)],
+            )],
+            occluder_count: 0,
+            occluder_words: Vec::new(),
+        };
+        let mut attached = placement(1, 0.5);
+        attached.parent = Some(ParentSlot {
+            object_id: 99,
+            slot_hash: 1,
+            flags: [0, 0],
+        });
+        let mut upstairs = placement(1, 0.5);
+        upstairs.level = Some(3);
+        let lights = RoomLights {
+            objects: vec![
+                placement(1, 0.5),
+                placement(2, 0.5),
+                attached,
+                upstairs,
+                placement(1, 1.5),
+            ],
+            saved: BTreeMap::from([(key(1), Lookup::Found(bulb))]),
+            to_solver: world_to_lot([0.0; 3], 0.0),
+            nodes: BTreeMap::new(),
+            saved_slots: BTreeMap::new(),
+        };
+        let cell = |room| {
+            Some(LightingCell {
+                rooms: [room; 4],
+                masks: [0; 7],
+                height: 0.0,
+            })
+        };
+        let mut levels = vec![LevelInput {
+            level: 0,
+            size: [2, 1],
+            cells: vec![cell(7), cell(0)],
+            matrix: world_to_lot([0.0; 3], 0.0),
+            origin_y: 0.0,
+            lights: BTreeMap::new(),
+            occluders: Vec::new(),
+            clusters: BTreeMap::new(),
+        }];
+        let report = lights.apply(&mut levels, &BTreeSet::new(), |_| Lookup::Missing, |_| None);
+        assert_eq!(report.objects, 2);
+        assert_eq!(report.missing, 1);
+        assert_eq!(report.attached, 1);
+        assert_eq!(report.no_solver, 1);
+        assert_eq!(levels[0].lights[&7].len(), 1);
+        // The street of level 0 lists its light twice.
+        assert_eq!(levels[0].lights[&0].len(), 2);
+        assert_eq!(report.listed, 3);
+    }
+
+    #[test]
+    fn lot_frames_move_the_origin_and_turn_by_the_heading() {
+        let m = world_to_lot([10.0, 0.0, 20.0], std::f32::consts::FRAC_PI_2);
+        let p = [11.0, 0.0, 20.0];
+        let lot = [
+            (m[0][0] * p[0] + m[3][0]) + m[2][0] * p[2],
+            (m[0][2] * p[0] + m[3][2]) + m[2][2] * p[2],
+        ];
+        assert!((lot[0]).abs() < 1e-5 && (lot[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn slot_children_are_posed_through_their_parent_and_bone_slots_are_not() {
+        let slot_key = Tgi {
+            type_id: RSLT_TYPE,
+            group: 0,
+            instance: 5,
+        };
+        // A table whose only slot moves children 1 m along x.
+        let parent = PoseNode {
+            position: [0.25, 0.0, 0.5],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            parent: None,
+            slots: Some(slot_key),
+        };
+        let link = |flags| ParentSlot {
+            object_id: 10,
+            slot_hash: 0x1234,
+            flags,
+        };
+        let mut child = placement(1, 0.0);
+        child.position = [0.0, 0.0, 0.0];
+        child.parent = Some(link([1, 0]));
+        let mut bone = placement(1, 0.0);
+        bone.parent = Some(link([0, 1]));
+        let lights = RoomLights {
+            objects: vec![child, bone],
+            saved: BTreeMap::from([(key(1), Lookup::Found(bulb()))]),
+            to_solver: world_to_lot([0.0; 3], 0.0),
+            nodes: BTreeMap::from([(10, parent)]),
+            saved_slots: BTreeMap::new(),
+        };
+        let mut levels = one_level([3, 7]);
+        let mut asked = Vec::new();
+        let report = lights.apply(
+            &mut levels,
+            &BTreeSet::new(),
+            |_| Lookup::Missing,
+            |key| {
+                asked.push(key);
+                None
+            },
+        );
+        // Without a slot table the child cannot be posed.
+        assert_eq!(asked, vec![slot_key]);
+        assert_eq!(
+            (report.attached, report.bone_slots, report.slotted),
+            (1, 1, 0)
+        );
+
+        let mut poser = Poser {
+            nodes: &lights.nodes,
+            saved_slots: &BTreeMap::new(),
+            installed: |_| None,
+            tables: BTreeMap::new(),
+            poses: BTreeMap::new(),
+        };
+        let slot = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let world = compose(
+            &compose(&poser.world(10, 0).unwrap(), &slot),
+            &affine([0.0, 0.0, 0.0, 1.0], [0.0; 3]),
+        );
+        let (_, position) = rotation_position(&world);
+        assert_eq!(position, [1.25, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn missing_light_resources_are_retried_once_in_the_flipped_group() {
+        assert_eq!(
+            fallback_key(key(1)),
+            Some(Tgi {
+                group: 0x0800_0000,
+                ..key(1)
+            })
+        );
+        let high = Tgi {
+            group: 0x8000_0000,
+            ..key(1)
+        };
+        assert_eq!(fallback_key(high), None);
+        let alt = fallback_key(key(1)).unwrap();
+        let lights = RoomLights {
+            objects: vec![placement(1, 0.5)],
+            saved: BTreeMap::new(),
+            to_solver: world_to_lot([0.0; 3], 0.0),
+            nodes: BTreeMap::new(),
+            saved_slots: BTreeMap::new(),
+        };
+        let mut levels = one_level([7, 0]);
+        let report = lights.apply(
+            &mut levels,
+            &BTreeSet::new(),
+            |k| {
+                if k == alt {
+                    Lookup::Found(bulb())
+                } else {
+                    Lookup::Missing
+                }
+            },
+            |_| None,
+        );
+        assert_eq!((report.objects, report.missing), (1, 0));
+        assert_eq!(levels[0].lights[&7].len(), 1);
+    }
+}

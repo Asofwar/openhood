@@ -10,6 +10,7 @@ use oh_world::lot_lighting::{cell_rooms, LightingCell, LightingRoof};
 use oh_world::lot_lighting_job::LevelInput;
 
 use super::resource;
+use super::room_lights::{self, RoomLights};
 use super::wall_lighting::{self, WallLighting};
 use crate::lot_data::structures::WallSide;
 
@@ -27,9 +28,16 @@ pub(in crate::lot_data) struct RoomLighting {
     /// Sunny rooms (`mSunnyRoomIDs`).
     sunny: BTreeSet<u32>,
     walls: std::result::Result<WallLighting, String>,
+    /// Lit objects, set once the objects are read.
+    lights: Option<RoomLights>,
 }
 
 impl RoomLighting {
+    /// Sets the lot's lit objects.
+    pub(in crate::lot_data) fn set_lights(&mut self, lights: RoomLights) {
+        self.lights = Some(lights);
+    }
+
     /// Writes the wall graph's walls into the solver cells, resolving each
     /// edge's catalog wall in the lot package and then in `vfs`. `roofs`
     /// are the lot's roofs for the `Attic` check, `None` when they could
@@ -50,6 +58,23 @@ impl RoomLighting {
                 .issues(),
             Err(error) => vec![format!("Room lighting walls: {error}")],
         };
+        let mut issues = issues;
+        match &self.lights {
+            Some(lights) => issues.extend(
+                lights
+                    .apply(
+                        &mut levels,
+                        &self.sunny,
+                        |key| match vfs {
+                            Some(vfs) => room_lights::installed_lights(vfs, key),
+                            None => room_lights::Lookup::Missing,
+                        },
+                        |key| vfs.and_then(|vfs| room_lights::installed_slots(vfs, key)),
+                    )
+                    .issues(),
+            ),
+            None => issues.push("Room lighting: object lights were not read".into()),
+        }
         (levels, self.sunny, issues)
     }
 }
@@ -127,6 +152,7 @@ pub(super) fn read(
         levels: lighting_levels(&grid, spec, heights, lowest_level),
         sunny: index.exterior.iter().map(|&id| u32::from(id)).collect(),
         walls: wall_lighting::read(package, key).map_err(|error| format!("{error:#}")),
+        lights: None,
     };
     let exterior: BTreeSet<_> = index.exterior.into_iter().collect();
     let wall_cutaways = spec
@@ -180,6 +206,8 @@ fn lighting_levels(
             matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]],
             origin_y: 0.0,
             lights: BTreeMap::new(),
+            occluders: Vec::new(),
+            clusters: BTreeMap::new(),
         });
     }
     out
@@ -290,6 +318,7 @@ mod tests {
                 levels: Vec::new(),
                 sunny: BTreeSet::new(),
                 walls: Err(String::new()),
+                lights: None,
             },
         };
         assert_eq!(rooms.room_at(0, [0.5, 1.]), Some(1));
