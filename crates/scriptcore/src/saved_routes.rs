@@ -19,6 +19,9 @@ pub(crate) struct SavedRoute {
     meta_type: u32,
     /// Subpaths, path type, active flag and replan counter of the frame.
     plan: PlanState,
+    /// Style, age, gender and species from the most recent single-object start.
+    #[cfg(native_stubs)]
+    animation_spec: [u8; 16],
 }
 
 /// All route fields a replan may write. The managed portal event must
@@ -38,6 +41,8 @@ impl SavedRoute {
             forbidden_portals: Vec::new(),
             meta_type: 0,
             plan: PlanState::default(),
+            #[cfg(native_stubs)]
+            animation_spec: [0; 16],
         }
     }
 
@@ -251,8 +256,24 @@ impl SavedRoute {
 
     #[cfg(native_stubs)]
     /// `Route_StopFollowingRoute` (`0x753230`).
-    pub(crate) fn stop_following(&mut self, stop_mode: i32) -> bool {
-        self.plan.stop_following(stop_mode)
+    pub(crate) fn stop_following(
+        &mut self,
+        request: Option<&mut route_plan::StopRequest>,
+        stop_mode: i32,
+    ) -> bool {
+        self.plan.stop_following(request, stop_mode)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.plan.active
+    }
+
+    /// The animation argument is recorded even when there is no path to start.
+    #[cfg(native_stubs)]
+    pub(crate) fn prepare_start(&mut self, spec: [u8; 16]) -> (&mut PlanState, u64) {
+        self.animation_spec = spec;
+        (&mut self.plan, self.route.filter.leading_objects[0])
     }
 
     #[cfg(native_stubs)]
@@ -277,6 +298,11 @@ pub(crate) mod tests {
     #[cfg(native_stubs)]
     use crate::route_search::planner::path::RoutingPath;
     use oh_formats::save_native::route::Filter;
+
+    #[cfg(native_stubs)]
+    pub(crate) fn assign_follower(route: &mut SavedRoute, guid: u64) {
+        route.route.object_fields[0] = guid;
+    }
 
     pub(crate) fn fixture(goal: Option<Arc<RouteGoal>>) -> SavedRoute {
         let goal_ordinal = goal.as_ref().map(|_| 17);

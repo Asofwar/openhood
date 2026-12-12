@@ -574,7 +574,7 @@ fn stopping_a_route_nobody_follows_fails_and_clears_the_active_flag() {
             active: true,
             ..PlanState::default()
         };
-        assert!(!state.stop_following(mode));
+        assert!(!state.stop_following(None, mode));
         assert!(!state.active);
     }
 }
@@ -587,10 +587,11 @@ fn a_stop_request_keeps_the_strongest_mode_until_the_follower_stops() {
         subpaths: Arc::from([RoutingPath::from_points(&[[1.0; 3], [3.0; 3]])]),
         ..PlanState::default()
     };
-    for (mode, expected) in [(2, 2), (0, 0), (1, 0)] {
-        assert!(state.stop_following(mode));
+    let mut pending = StopRequest::default();
+    for (mode, expected) in [(3, 2), (0, 0), (1, 0), (-1, -1)] {
+        assert!(state.stop_following(Some(&mut pending), mode));
         assert!(state.active);
-        assert_eq!(state.pending_stop, Some(expected));
+        assert_eq!(pending.mode, Some(expected));
         assert_eq!(state.dest_point(), Some([3.0; 3]));
     }
 }

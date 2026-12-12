@@ -153,8 +153,19 @@ fn read_rows<'a>(bytes: &'a [u8], mut visit: impl FnMut(u32, &'a [u8])) -> Resul
     Ok(())
 }
 
-/// The CAS dimensions used to construct a routing dynamic avoidance rectangle.
-pub struct DynamicAvoidanceDefinitions(BTreeMap<u32, Option<[f32; 4]>>);
+/// CAS dimensions for routing. A conflict in one group leaves the other usable.
+pub struct DynamicAvoidanceDefinitions(BTreeMap<u32, RouteDimensions>);
+
+struct RouteDimensions {
+    rect: Option<[f32; 4]>,
+    steering: Option<[f32; 3]>,
+}
+
+fn merge<const N: usize>(current: &mut Option<[f32; N]>, incoming: [f32; N]) {
+    if current.is_some_and(|value| value.map(f32::to_bits) != incoming.map(f32::to_bits)) {
+        *current = None;
+    }
+}
 
 impl DynamicAvoidanceDefinitions {
     /// Reads version 7 resources. Within each resource, the last row for a key wins.
@@ -163,34 +174,45 @@ impl DynamicAvoidanceDefinitions {
         for bytes in resources {
             let mut rows = BTreeMap::new();
             read_rows(bytes, |key, fields| {
-                let [forward, backward, width] = [40, 44, 48].map(|offset| {
+                let number = |offset: usize| {
                     f32::from_le_bytes(fields[offset..offset + 4].try_into().unwrap())
-                });
-                rows.insert(key, [width, forward, width, -backward]);
+                };
+                let [forward, backward, width] = [40, 44, 48].map(number);
+                let steering = [24, 0, 20].map(number);
+                rows.insert(key, ([width, forward, width, -backward], steering));
             })?;
-            for (key, rect) in rows {
+            for (key, (rect, steering)) in rows {
                 definitions
                     .entry(key)
-                    .and_modify(|previous: &mut Option<[f32; 4]>| {
-                        if previous
-                            .is_some_and(|value| value.map(f32::to_bits) != rect.map(f32::to_bits))
-                        {
-                            *previous = None;
-                        }
+                    .and_modify(|previous: &mut RouteDimensions| {
+                        merge(&mut previous.rect, rect);
+                        merge(&mut previous.steering, steering);
                     })
-                    .or_insert(Some(rect));
+                    .or_insert(RouteDimensions {
+                        rect: Some(rect),
+                        steering: Some(steering),
+                    });
             }
         }
         Ok(Self(definitions))
     }
 
+    fn selected(&self, flags: u32) -> Option<&RouteDimensions> {
+        lookup_keys(flags).iter().find_map(|key| self.0.get(key))
+    }
+
     /// Returns the two consecutive Vector2 values in the native Rect layout.
     /// Returns `None` when the selected row differs between resources and depends on mount order.
     pub fn rect(&self, flags: u32) -> Option<[f32; 4]> {
-        lookup_keys(flags)
-            .iter()
-            .find_map(|key| self.0.get(key).copied())
-            .unwrap_or(Some([0.125, 0.30, 0.125, 1.20]))
+        self.selected(flags)
+            .map_or(Some([0.125, 0.30, 0.125, 1.20]), |row| row.rect)
+    }
+
+    /// Returns front offset, rear offset and radius before route direction is applied.
+    /// Returns `None` when these three fields depend on mount order.
+    pub fn steering(&self, flags: u32) -> Option<[f32; 3]> {
+        self.selected(flags)
+            .map_or(Some([0., 0., 0.12]), |row| row.steering)
     }
 }
 
@@ -255,6 +277,49 @@ mod tests {
     }
 
     #[test]
+    fn steering_uses_both_offsets_and_radius_independently_of_avoidance() {
+        fn dimensions(rows: &[(u32, [f32; 3])]) -> Vec<u8> {
+            let keys = rows
+                .iter()
+                .map(|(key, _)| (*key, [1.; 5]))
+                .collect::<Vec<_>>();
+            let mut bytes = fixture(&keys);
+            let stride = 4 + b"\x03rig\x04pose".len() + ROW_FIELDS_SIZE;
+            for (row, (_, values)) in rows.iter().enumerate() {
+                let start = 8 + (row + 1) * stride - ROW_FIELDS_SIZE;
+                for (field, value) in [6, 0, 5].into_iter().zip(values) {
+                    let offset = start + field * 4;
+                    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            bytes
+        }
+        let first = dimensions(&[
+            (0x0120, [99.; 3]),
+            (0x0120, [3., -2., 1.]),
+            (0x017f, [4., -3., 2.]),
+            (0xcf20, [5., -4., 3.]),
+            (0xcf7f, [6., -5., 4.]),
+            (0, [7., -6., 5.]),
+        ]);
+        let data = DynamicAvoidanceDefinitions::read([first.as_slice()]).unwrap();
+        assert_eq!(data.steering(0), Some([3., -2., 1.]));
+        assert_eq!(data.steering(0x114), Some([4., -3., 2.]));
+        assert_eq!(data.steering(0x520), Some([5., -4., 3.]));
+        assert_eq!(data.steering(0x510), Some([6., -5., 4.]));
+        let second = dimensions(&[(0x0120, [3., -2., 4.]), (0, [7., -6., 5.])]);
+        let data = DynamicAvoidanceDefinitions::read([first.as_slice(), &second]).unwrap();
+        assert_eq!(data.steering(0), None);
+        assert!(data.rect(0).is_some());
+        let data = DynamicAvoidanceDefinitions::read([second.as_slice()]).unwrap();
+        assert_eq!(data.steering(0x510), Some([7., -6., 5.]));
+        assert_eq!(
+            DynamicAvoidanceDefinitions::read([]).unwrap().steering(0),
+            Some([0., 0., 0.12])
+        );
+    }
+
+    #[test]
     fn selects_and_packs_dynamic_avoidance_rect() {
         fn resource(rows: &[(u32, [f32; 3])]) -> Vec<u8> {
             let keys = rows
@@ -298,6 +363,7 @@ mod tests {
         assert_eq!(definitions.rect(0x0120), Some([3.0, 1.0, 3.0, 2.0]));
         let definitions = DynamicAvoidanceDefinitions::read([pets.as_slice(), &update]).unwrap();
         assert_eq!(definitions.rect(0x0120), None);
+        assert!(definitions.steering(0x0120).is_some());
         assert_eq!(definitions.rect(0x0110), Some([4.0, 2.0, 4.0, 3.0]));
         assert!(DynamicAvoidanceDefinitions::read([&pets[..pets.len() - 1]]).is_err());
         assert_eq!(

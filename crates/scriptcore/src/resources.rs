@@ -170,47 +170,64 @@ pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u
         .transpose()
 }
 
+fn routing_dimensions(resources: &XmlResources) -> Option<&DynamicAvoidanceDefinitions> {
+    resources
+        .dynamic_avoidance
+        .get_or_init(|| {
+            let load = || -> Result<DynamicAvoidanceDefinitions> {
+                let tables = resources
+                    .vfs
+                    .iter_type(SPECIES_KEY.type_id)
+                    .filter(|entry| entry.tgi().instance == SPECIES_KEY.instance)
+                    .filter_map(|entry| match resources.vfs.read(&entry) {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => {
+                            let _ = writeln!(
+                                io::stderr().lock(),
+                                "Cannot read installed species definitions {}: {error:#}",
+                                entry.tgi()
+                            );
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                Ok(DynamicAvoidanceDefinitions::read(
+                    tables.iter().map(|bytes| bytes.as_ref()),
+                )?)
+            };
+            match load() {
+                Ok(definitions) => Some(definitions),
+                Err(error) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "Cannot load dynamic avoidance dimensions: {error:#}"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// No mounted CAS service leaves the controller dimensions unchanged.
+#[cfg(native_stubs)]
+pub(crate) fn steering_dimensions(flags: u32) -> Result<Option<[f32; 3]>> {
+    XML_RESOURCES
+        .get()
+        .map(|resources| {
+            routing_dimensions(resources)
+                .and_then(|definitions| definitions.steering(flags))
+                .context("unresolved steering dimensions")
+        })
+        .transpose()
+}
+
 /// Reads the installed CAS definitions once and returns the Steam Rect ABI bytes.
 pub(crate) fn dynamic_avoidance_rect(flags: u32) -> [u8; 16] {
     let Some(resources) = XML_RESOURCES.get() else {
         return [0; 16];
     };
-    let definitions = resources.dynamic_avoidance.get_or_init(|| {
-        let load = || -> Result<DynamicAvoidanceDefinitions> {
-            let tables = resources
-                .vfs
-                .iter_type(SPECIES_KEY.type_id)
-                .filter(|entry| entry.tgi().instance == SPECIES_KEY.instance)
-                .filter_map(|entry| match resources.vfs.read(&entry) {
-                    Ok(bytes) => Some(bytes),
-                    Err(error) => {
-                        let _ = writeln!(
-                            io::stderr().lock(),
-                            "Cannot read installed species definitions {}: {error:#}",
-                            entry.tgi()
-                        );
-                        None
-                    }
-                })
-                .collect::<Vec<_>>();
-            Ok(DynamicAvoidanceDefinitions::read(
-                tables.iter().map(|bytes| bytes.as_ref()),
-            )?)
-        };
-        match load() {
-            Ok(definitions) => Some(definitions),
-            Err(error) => {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "Cannot load dynamic avoidance dimensions: {error:#}"
-                );
-                None
-            }
-        }
-    });
-    let Some(rect) = definitions
-        .as_ref()
-        .and_then(|definitions| definitions.rect(flags))
+    let Some(rect) = routing_dimensions(resources).and_then(|definitions| definitions.rect(flags))
     else {
         crate::saved_native_reader::record_unimplemented(
             "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",

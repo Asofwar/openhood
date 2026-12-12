@@ -37,6 +37,17 @@ impl ObjectFollow {
     }
 }
 
+/// The original getter reads the mode flag on the active controller. Neither
+/// the eye-target distance nor the object being followed determines this mode.
+pub(crate) fn is_map_view_mode_enabled() -> i8 {
+    i8::from(READERS.lock().is_ok_and(|readers| {
+        readers
+            .active
+            .as_ref()
+            .is_some_and(|reader| reader.camera_map)
+    }))
+}
+
 pub(crate) fn object_follow_id() -> u64 {
     READERS
         .lock()
