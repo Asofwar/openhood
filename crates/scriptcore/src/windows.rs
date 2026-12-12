@@ -218,19 +218,60 @@ enum LayoutProc {
     /// `CenterInParentLayout` (`0x5F1863A5`): `VerticalSpacing`, 0.5 from
     /// the constructor (`0x7E99E0`).
     Center(f32),
+    /// `HudLayout` (`0x1C9302DD`): the `Anchor` bits as in `SimpleLayout`
+    /// and `Dimensions`, the parent size the area was made for. The
+    /// constructor (`0x7E9A40`) sets 5 and 1024 by 768.
+    Hud { anchor: u8, dimensions: [f32; 2] },
     /// Any other procedure.
     Other,
 }
 
-/// The value field of both layouts (`Anchor`, `VerticalSpacing`).
+/// The value field of the layouts (`Anchor`, `VerticalSpacing`).
 const LAYOUT_VALUE_PROPERTY: u32 = 0x0f3d_0000;
+/// `HudLayout`'s `Dimensions`.
+const LAYOUT_DIMENSIONS_PROPERTY: u32 = 0x0f3d_0001;
 
 impl LayoutProc {
     fn new(class: Option<u32>) -> Self {
         match class {
             Some(0x2f41_8d72) => Self::Simple(5),
             Some(0x5f18_63a5) => Self::Center(0.5),
+            Some(0x1c93_02dd) => Self::Hud {
+                anchor: 5,
+                dimensions: [1024.0, 768.0],
+            },
             _ => Self::Other,
+        }
+    }
+
+    /// A property of the procedure object. A value that does not parse
+    /// leaves the procedure unknown.
+    fn with_property(self, property: u32, text: &str) -> Self {
+        let text = text.trim();
+        match (self, property) {
+            (Self::Simple(_), LAYOUT_VALUE_PROPERTY) => {
+                text.parse().map_or(Self::Other, Self::Simple)
+            }
+            (Self::Center(_), LAYOUT_VALUE_PROPERTY) => {
+                text.parse().map_or(Self::Other, Self::Center)
+            }
+            (Self::Hud { dimensions, .. }, LAYOUT_VALUE_PROPERTY) => text
+                .parse()
+                .map_or(Self::Other, |anchor| Self::Hud { anchor, dimensions }),
+            (Self::Hud { anchor, .. }, LAYOUT_DIMENSIONS_PROPERTY) => {
+                let values: Option<Vec<f32>> = text
+                    .split(',')
+                    .map(|part| part.trim().parse().ok())
+                    .collect();
+                match values.as_deref() {
+                    Some(&[width, height]) => Self::Hud {
+                        anchor,
+                        dimensions: [width, height],
+                    },
+                    _ => Self::Other,
+                }
+            }
+            (other, _) => other,
         }
     }
 
@@ -241,6 +282,7 @@ impl LayoutProc {
         match self {
             Self::Simple(anchor) => simple_layout(anchor, parent, area),
             Self::Center(spacing) => center_layout(spacing, parent, area),
+            Self::Hud { anchor, dimensions } => hud_layout(anchor, dimensions, parent, area),
             Self::Other => return None,
         }
         if area[0] > area[2] {
@@ -292,6 +334,31 @@ fn truncate(value: f32) -> i32 {
         i32::MIN
     } else {
         value as i32
+    }
+}
+
+/// `HudLayout` apply (`0x7E9600`): nothing for an empty parent. With the
+/// right anchor (8) the right edge, and the left one unless anchored left
+/// (4), moves by the parent's width minus `Dimensions` width; the bottom
+/// anchor (2) does the same vertically, the top one (1) keeps the top.
+fn hud_layout(anchor: u8, dimensions: [f32; 2], parent: [f32; 4], area: &mut [f32; 4]) {
+    let [left, top, right, bottom] = parent;
+    if left >= right || top >= bottom {
+        return;
+    }
+    if anchor & 8 != 0 {
+        let shift = (right - left) - dimensions[0];
+        area[2] += shift;
+        if anchor & 4 == 0 {
+            area[0] += shift;
+        }
+    }
+    if anchor & 2 != 0 {
+        let shift = (bottom - top) - dimensions[1];
+        area[3] += shift;
+        if anchor & 1 == 0 {
+            area[1] += shift;
+        }
     }
 }
 
@@ -1070,24 +1137,11 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                             .as_deref()
                             .and_then(|text| std::str::from_utf8(text).ok());
                         let depth = frames.len();
-                        if let (
-                            Some(LAYOUT_VALUE_PROPERTY),
-                            Some(text),
-                            Some(Frame::Procedures { procs, .. }),
-                        ) = (property, text, frames.get_mut(depth - 2))
+                        if let (Some(property), Some(text), Some(Frame::Procedures { procs, .. })) =
+                            (property, text, frames.get_mut(depth - 2))
                         {
                             if let Some(last) = procs.last_mut() {
-                                *last = match *last {
-                                    LayoutProc::Simple(_) => text
-                                        .trim()
-                                        .parse()
-                                        .map_or(LayoutProc::Other, LayoutProc::Simple),
-                                    LayoutProc::Center(_) => text
-                                        .trim()
-                                        .parse()
-                                        .map_or(LayoutProc::Other, LayoutProc::Center),
-                                    LayoutProc::Other => LayoutProc::Other,
-                                };
+                                *last = last.with_property(property, text);
                             }
                         }
                         Frame::Skip
@@ -2298,7 +2352,7 @@ mod tests {
     const PROCEDURE_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
 <graph class="Layout" type="Layout">
   <object cls="Window" clsid="0x4ec1b8d8" id="0x00000001">
-    <prop name="WinProcs" propid="0xeec1b00c" type="object" count="4">
+    <prop name="WinProcs" propid="0xeec1b00c" type="object" count="6">
       <object cls="SimpleLayout" clsid="0x2f418d72">
         <prop name="Anchor" propid="0x0f3d0000" type="uint8" value="9" />
       </object>
@@ -2307,6 +2361,11 @@ mod tests {
       </object>
       <object cls="SimpleLayout" clsid="0x2f418d72" />
       <object cls="HudLayout" clsid="0x1c9302dd" />
+      <object cls="HudLayout" clsid="0x1c9302dd">
+        <prop name="Anchor" propid="0x0f3d0000" type="uint8" value="15" />
+        <prop name="Dimensions" propid="0x0f3d0001" type="pointf" value="800, 600" />
+      </object>
+      <object cls="ProportionalLayout" clsid="0xaf3df411" />
     </prop>
   </object>
 </graph>"#;
@@ -2320,6 +2379,14 @@ mod tests {
                 LayoutProc::Simple(9),
                 LayoutProc::Center(0.25),
                 LayoutProc::Simple(5),
+                LayoutProc::Hud {
+                    anchor: 5,
+                    dimensions: [1024.0, 768.0]
+                },
+                LayoutProc::Hud {
+                    anchor: 15,
+                    dimensions: [800.0, 600.0]
+                },
                 LayoutProc::Other,
             ],
         }));
@@ -2331,6 +2398,27 @@ mod tests {
         let parent = [10.0, 20.0, 206.0, 70.0];
         let moved =
             |layout: LayoutProc, mut area: [f32; 4]| layout.apply(parent, &mut area).map(|()| area);
+        // HudLayout moves by the parent's size less the design size: right
+        // and bottom anchors without left and top move the whole area.
+        let hud = |anchor| LayoutProc::Hud {
+            anchor,
+            dimensions: [100.0, 40.0],
+        };
+        assert_eq!(
+            moved(hud(10), [1.0, 2.0, 3.0, 4.0]),
+            Some([97.0, 12.0, 99.0, 14.0])
+        );
+        assert_eq!(
+            moved(hud(15), [1.0, 2.0, 3.0, 4.0]),
+            Some([1.0, 2.0, 99.0, 14.0])
+        );
+        assert_eq!(
+            moved(hud(5), [1.0, 2.0, 3.0, 4.0]),
+            Some([1.0, 2.0, 3.0, 4.0])
+        );
+        let mut area = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(hud(15).apply([5.0, 0.0, 5.0, 9.0], &mut area), Some(()));
+        assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
         // Right and top: the right edge follows the parent's width.
         assert_eq!(
             moved(LayoutProc::Simple(9), [-24.0, 11.0, 4.0, 39.0]),
