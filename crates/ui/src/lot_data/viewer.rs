@@ -352,6 +352,8 @@ pub struct LotFrameOptions {
 #[derive(Default)]
 pub struct LotFrameStatus {
     pub placed: usize,
+    /// Character streams submitted to the main pass after floor visibility checks.
+    pub actors_drawn: usize,
     pub loading: usize,
     pub hidden: usize,
     pub drawn: usize,
@@ -2198,6 +2200,11 @@ impl OpenLot {
         self.scene.snapshot()
     }
 
+    /// Borrows this lot's package mount, with the same installation and user overrides.
+    pub fn asset_vfs(&self) -> &Vfs {
+        self.assets.vfs()
+    }
+
     /// Publishes a simulation frame and returns the same snapshot for GPU upload.
     pub fn publish_character(&mut self, snapshot: CharacterFrame) -> Result<&CharacterFrame> {
         let id = snapshot.id;
@@ -2214,6 +2221,17 @@ impl OpenLot {
     /// Registers a skinned world-space vertex stream for a stable actor ID.
     pub fn set_actor_mesh(&mut self, id: u32, mesh: GpuMesh) {
         self.characters.insert(id, (mesh, true));
+    }
+
+    /// Updates a previously uploaded character stream at its current position.
+    pub fn actor_mesh_mut(&mut self, id: u32) -> Option<&mut GpuMesh> {
+        self.characters.get_mut(&id).map(|(mesh, _)| mesh)
+    }
+
+    /// Drops both the GPU geometry and the corresponding simulation snapshot.
+    pub fn remove_actor(&mut self, id: u32) {
+        self.characters.remove(&id);
+        self.scene.remove_character(id);
     }
 
     /// Controls whether a registered actor participates in color and shadow passes.
@@ -2422,6 +2440,7 @@ impl OpenLot {
                 Some(self.visible_levels.as_slice())
             }
         };
+        let mut actors_drawn = 0;
         for (&id, (mesh, visible)) in &self.characters {
             if options.view != BuildingView::SavedExterior
                 && *visible
@@ -2430,6 +2449,7 @@ impl OpenLot {
                     .is_none_or(|(levels, frame)| levels.contains(&frame.level))
             {
                 surfaces.push(StaticBatch { mesh, parts: None });
+                actors_drawn += 1;
             }
         }
         // Every building view keeps the exterior probe: exterior surfaces of an opened
@@ -2680,6 +2700,7 @@ impl OpenLot {
         )?;
         let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
+            actors_drawn,
             world_terrain_near_chunks,
             world_terrain_mesh_draws,
             distant_world_terrain_mesh_draws,

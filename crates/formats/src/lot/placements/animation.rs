@@ -1,23 +1,38 @@
 //! Record framing for persisted animation-controller state inside OBJN.
 
-use super::{table, Error, Reader};
+use super::{finite_float, table, types, Error, Reader, Tgi};
 
 const MAX_CONTROLLER_DEPTH: u8 = 32;
 
+/// One active contribution to a saved pose. Future controllers are not samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimationSample {
+    pub priority: u32,
+    pub clip: Tgi,
+    pub mask: Option<Tgi>,
+    /// Time within this iteration of the clip, in seconds.
+    pub seconds: f32,
+    /// Contribution within the track after the saved transitions.
+    pub weight: f32,
+}
+
 /// Saved Animation component: the rig ordinal and every saved track slot.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(super) struct Component {
     pub(super) rig: u16,
     /// Track priority of each saved slot and whether its root controller is non-null.
     pub(super) tracks: Vec<(u32, bool)>,
+    pub(super) samples: Vec<AnimationSample>,
 }
 
 pub(super) fn read_component(reader: &mut Reader<'_>) -> Result<Component, Error> {
     let rig = u16::from_le_bytes(reader.array()?);
+    let mut samples = Vec::new();
     if reader.array::<1>()? == [0] {
         return Ok(Component {
             rig,
             tracks: Vec::new(),
+            samples,
         });
     }
     read_version(reader, 1, "lot animation controller table")?;
@@ -25,13 +40,26 @@ pub(super) fn read_component(reader: &mut Reader<'_>) -> Result<Component, Error
     let mut tracks = Vec::with_capacity(count);
     for _ in 0..count {
         let priority = reader.word()?;
-        tracks.push((priority, read_controller(reader, 0)?));
+        tracks.push((
+            priority,
+            read_controller(reader, 0, priority, &mut samples)?,
+        ));
     }
-    Ok(Component { rig, tracks })
+    samples.retain(|sample| sample.weight > 0.);
+    Ok(Component {
+        rig,
+        tracks,
+        samples,
+    })
 }
 
 /// Consumes one controller tree and reports whether its root is non-null.
-fn read_controller(reader: &mut Reader<'_>, depth: u8) -> Result<bool, Error> {
+fn read_controller(
+    reader: &mut Reader<'_>,
+    depth: u8,
+    priority: u32,
+    samples: &mut Vec<AnimationSample>,
+) -> Result<bool, Error> {
     if depth >= MAX_CONTROLLER_DEPTH {
         return Err(Error::Invalid("lot animation controller nesting"));
     }
@@ -45,16 +73,39 @@ fn read_controller(reader: &mut Reader<'_>, depth: u8) -> Result<bool, Error> {
     match controller {
         0x067c_5cab => {
             read_version(reader, 1, "lot animation controller list")?;
-            reader.skip(12)?;
-            for _ in 0..2 {
-                read_controller_link(reader, depth + 1)?;
+            reader.skip(8)?;
+            let blend = finite_float(reader, "animation transition weight")?;
+            let link = |reader: &mut Reader<'_>, samples: &mut Vec<_>| -> Result<bool, Error> {
+                let present = read_controller(reader, depth + 1, priority, samples)?;
+                reader.skip(16)?;
+                Ok(present)
+            };
+            let first = samples.len();
+            link(reader, samples)?;
+            let second = samples.len();
+            let has_second = link(reader, samples)?;
+            if blend < 0. {
+                if has_second {
+                    samples.drain(first..second);
+                }
+            } else {
+                let blend = blend.min(1.);
+                for sample in &mut samples[first..second] {
+                    sample.weight *= 1. - blend;
+                }
+                for sample in &mut samples[second..] {
+                    sample.weight *= blend;
+                }
             }
+            // The rest of the list is queued, not playing at the saved instant.
+            let current = samples.len();
             let count = bounded_count(reader, 24)?;
             for _ in 0..count {
-                read_controller_link(reader, depth + 1)?;
+                link(reader, samples)?;
+                samples.truncate(current);
             }
         }
-        0xb489_fc2c => read_actor_controller(reader)?,
+        0xb489_fc2c => read_actor_controller(reader, priority, samples)?,
         0x0664_fb68 => {
             read_version(reader, 1, "lot animation leaf controller")?;
         }
@@ -64,23 +115,30 @@ fn read_controller(reader: &mut Reader<'_>, depth: u8) -> Result<bool, Error> {
         }
         0x07a1_1ba8 => {
             read_version(reader, 1, "lot animation wrapped controller")?;
-            read_controller(reader, depth + 1)?;
+            read_controller(reader, depth + 1, priority, samples)?;
         }
         _ => return Err(Error::Invalid("unsupported lot animation controller")),
     }
     Ok(true)
 }
 
-fn read_controller_link(reader: &mut Reader<'_>, depth: u8) -> Result<(), Error> {
-    read_controller(reader, depth)?;
-    reader.skip(16)?;
-    Ok(())
+fn resource(reader: &mut Reader<'_>) -> Result<Tgi, Error> {
+    Ok(Tgi {
+        type_id: reader.word()?,
+        group: reader.word()?,
+        instance: u64::from_le_bytes(reader.array()?),
+    })
 }
 
-fn read_actor_controller(reader: &mut Reader<'_>) -> Result<(), Error> {
+fn read_actor_controller(
+    reader: &mut Reader<'_>,
+    priority: u32,
+    samples: &mut Vec<AnimationSample>,
+) -> Result<(), Error> {
     let version = read_version(reader, 3, "lot animation actor controller")?;
     let flags = reader.word()?;
-    reader.skip(32)?; // Two resource keys.
+    let clip = resource(reader)?;
+    let mask = resource(reader)?;
     reader.skip(4)?;
     let actor_count = reader.count()?;
     let has_actor_data = reader.word()? != 0;
@@ -108,8 +166,21 @@ fn read_actor_controller(reader: &mut Reader<'_>) -> Result<(), Error> {
             }
         }
     }
-    let tail = [0, 18, 27, 28][version as usize];
-    reader.skip(tail)?;
+    if version < 2 {
+        reader.skip(if version == 1 { 18 } else { 0 })?;
+    } else {
+        let seconds = finite_float(reader, "animation clip time")?;
+        reader.skip(if version == 2 { 23 } else { 24 })?;
+        if clip.type_id == types::CLIP {
+            samples.push(AnimationSample {
+                priority,
+                clip,
+                mask: (mask.type_id != 0).then_some(mask),
+                seconds,
+                weight: 1.,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -147,6 +218,68 @@ mod tests {
     fn typed_controller(bytes: &mut Vec<u8>, tag: u32) {
         push_words(bytes, [1, tag, 1, 0]);
         bytes.push(0);
+    }
+
+    fn actor(bytes: &mut Vec<u8>, version: u32, instance: u32, seconds: f32) {
+        typed_controller(bytes, 0xb489_fc2c);
+        push_words(bytes, [version, 0, types::CLIP, 7, instance, 1, 0, 0, 0, 0]);
+        push_words(bytes, [0; 5]);
+        push_words(bytes, [seconds.to_bits(), 88f32.to_bits(), 0, 0, 0, 0]);
+        bytes.extend([0; 3]);
+        if version == 3 {
+            bytes.push(0);
+        }
+    }
+
+    #[test]
+    fn carries_the_current_clip_time_and_weights_but_not_the_queue() {
+        let mut data = vec![1, 0, 1];
+        push_words(&mut data, [1, 1, 10_000]);
+        typed_controller(&mut data, 0x067c_5cab);
+        push_words(&mut data, [1, 0, 1f32.to_bits(), 0.25f32.to_bits()]);
+        typed_controller(&mut data, 0x07a1_1ba8);
+        push_words(&mut data, [1]);
+        actor(&mut data, 2, 4, 2.);
+        push_words(&mut data, [0; 4]);
+        actor(&mut data, 3, 5, 0.5);
+        push_words(&mut data, [0, 0, 0, 0, 1]);
+        actor(&mut data, 3, 6, 0.);
+        push_words(&mut data, [0; 4]);
+
+        for end in 0..data.len() {
+            assert!(read_component(&mut Reader::new(&data[..end], "truncated")).is_err());
+        }
+        let samples = read_component(&mut Reader::new(&data, "blend"))
+            .unwrap()
+            .samples;
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].priority, 10_000);
+        assert_eq!(
+            samples[0].clip,
+            Tgi {
+                type_id: types::CLIP,
+                group: 7,
+                instance: 0x1_0000_0004
+            }
+        );
+        assert_eq!(samples[0].seconds, 2.);
+        assert_eq!(samples[0].weight, 0.75);
+        assert_eq!(samples[1].clip.instance, 0x1_0000_0005);
+        assert_eq!(samples[1].seconds, 0.5);
+        assert_eq!(samples[1].weight, 0.25);
+
+        let factor = 3 + 12 + 17 + 12;
+        data[factor..factor + 4].copy_from_slice(&(-1f32).to_le_bytes());
+        let samples = read_component(&mut Reader::new(&data, "inactive"))
+            .unwrap()
+            .samples;
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            (samples[0].clip.instance, samples[0].weight),
+            (0x1_0000_0005, 1.)
+        );
+        data[factor..factor + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(read_component(&mut Reader::new(&data, "invalid")).is_err());
     }
 
     #[test]
@@ -206,7 +339,8 @@ mod tests {
             read_component(&mut reader).unwrap(),
             Component {
                 rig: 7,
-                tracks: vec![(10_000, false), (5, true)]
+                tracks: vec![(10_000, false), (5, true)],
+                samples: Vec::new(),
             }
         );
         assert_eq!(reader.remaining(), [0xff]);
@@ -219,7 +353,8 @@ mod tests {
             read_component(&mut reader).unwrap(),
             Component {
                 rig: 0x1234,
-                tracks: Vec::new()
+                tracks: Vec::new(),
+                samples: Vec::new(),
             }
         );
         assert_eq!(reader.remaining(), [0xff]);

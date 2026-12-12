@@ -19,6 +19,10 @@ fn character_snapshot_validates_updates_and_clears_on_lot_replacement() {
     assert!(scene.publish_character(frame(1, 0.0)).is_err());
     assert!(scene.publish_character(frame(3, f32::NAN)).is_err());
     assert_eq!(scene.character(1).unwrap().position[0], 1.5);
+    scene.remove_character(1);
+    scene.remove_character(1);
+    assert!(scene.character(1).is_none());
+    scene.publish_character(frame(0, 0.5)).unwrap();
     scene.replace_json(&spec).unwrap();
     assert!(scene.character(1).is_none());
 }

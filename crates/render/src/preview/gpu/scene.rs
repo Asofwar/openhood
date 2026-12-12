@@ -753,8 +753,13 @@ fn draw_batches_with_casters(
         pass.set_pipeline(&pipelines.regular);
     }
     if !scene.surfaces.is_empty() {
-        pass.set_vertex_buffer(1, preview.identity.slice(..));
         for batch in scene.surfaces {
+            let instance = batch
+                .mesh
+                .room_instance
+                .as_ref()
+                .map_or(&preview.identity, |(_, buffer)| buffer);
+            pass.set_vertex_buffer(1, instance.slice(..));
             let mut regular = None;
             let restore = if let BatchPass::Material(pipelines, terrain_bloom, _) = batch_pass {
                 regular = Some(&pipelines.regular);

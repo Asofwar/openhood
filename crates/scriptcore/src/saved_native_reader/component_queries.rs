@@ -5,21 +5,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use oh_dbpf::Tgi;
 use oh_world::native_objects::NativeGroupFrame;
 
 use super::{record_unimplemented, saved_point_lot, READERS};
 use crate::saved_world_objects::SavedWorldObject;
+use crate::sim_frame::SimSampleV1;
 
 /// Track state of a native Animation component.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct AnimationTracks {
-    /// Priorities whose saved controller is present.
-    saved: BTreeSet<u32>,
-    /// Poses pushed since the load, by priority.
-    poses: BTreeMap<u32, Tgi>,
+    /// A non-null controller need not itself contribute a CLIP.
+    occupied: BTreeSet<u32>,
+    samples: Arc<[SimSampleV1]>,
+    held: bool,
     /// Flag `0x20000` of the component word `+0x2C`, clear after construction
     /// and not saved: forced discontinuity on parenting is switched off.
     discontinuous_parenting_off: bool,
@@ -27,7 +28,24 @@ pub(crate) struct AnimationTracks {
 
 impl AnimationTracks {
     fn has(&self, priority: u32) -> bool {
-        self.saved.contains(&priority) || self.poses.contains_key(&priority)
+        self.occupied.contains(&priority)
+    }
+
+    fn hold(&mut self, priority: u32, clip: Tgi) {
+        self.occupied.insert(priority);
+        self.held = true;
+        let mut samples = self.samples.to_vec();
+        samples.retain(|sample| sample.priority != priority);
+        samples.push(SimSampleV1 {
+            priority,
+            clip_group: clip.group,
+            clip_instance: clip.instance,
+            seconds: 0.,
+            weight: 1.,
+            ..Default::default()
+        });
+        samples.sort_by_key(|sample| sample.priority);
+        self.samples = samples.into();
     }
 
     fn force_discontinuous_on_parenting(&mut self, enabled: bool) {
@@ -52,9 +70,14 @@ impl SavedComponents {
             || !object.animation_tracks.is_empty();
         Self {
             animation: animation_component.then(|| AnimationTracks {
-                saved: object.animation_tracks.iter().copied().collect(),
-                poses: BTreeMap::new(),
-                discontinuous_parenting_off: false,
+                occupied: object.animation_tracks.iter().copied().collect(),
+                samples: object
+                    .animation_samples
+                    .iter()
+                    .copied()
+                    .map(Into::into)
+                    .collect(),
+                ..Default::default()
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
             tree: object
@@ -65,9 +88,13 @@ impl SavedComponents {
     }
 
     pub(crate) fn has_pose(&self) -> bool {
+        self.animation.as_ref().is_some_and(|tracks| tracks.held)
+    }
+
+    pub(super) fn samples(&self) -> Option<Arc<[SimSampleV1]>> {
         self.animation
             .as_ref()
-            .is_some_and(|tracks| !tracks.poses.is_empty())
+            .map(|tracks| Arc::clone(&tracks.samples))
     }
 }
 
@@ -137,7 +164,7 @@ pub(crate) fn play_pose(guid: u64, priority: u32, clip: [u8; 16]) {
     let clip = key_from_bytes(clip);
     let known = with_components(guid, |components| {
         if let Some(tracks) = components.animation.as_mut() {
-            tracks.poses.insert(priority, clip);
+            tracks.hold(priority, clip);
         }
     });
     if matches!(known, Known::Unmodelled) {
@@ -715,14 +742,28 @@ mod tests {
     #[test]
     fn tracks_saved_controllers_and_poses_by_priority() {
         let mut tracks = AnimationTracks {
-            saved: [10_000].into(),
-            poses: BTreeMap::new(),
-            discontinuous_parenting_off: false,
+            occupied: [10_000].into(),
+            samples: [SimSampleV1 {
+                priority: 10_000,
+                seconds: 1.,
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
         };
         assert!(tracks.has(10_000));
         assert!(!tracks.has(5));
-        tracks.poses.insert(5, key_from_bytes([1; 16]));
+        let saved = Arc::clone(&tracks.samples);
+        tracks.hold(5, key_from_bytes([1; 16]));
         assert!(tracks.has(5));
+        assert_eq!(tracks.samples.len(), 2);
+        assert_eq!(tracks.samples[1].seconds, 1.);
+        tracks.hold(10_000, key_from_bytes([2; 16]));
+        assert!(tracks.held);
+        assert_eq!(tracks.samples.len(), 2);
+        assert_eq!(tracks.samples[1].seconds, 0.);
+        assert_eq!(tracks.samples[1].clip_instance, 0x0202_0202_0202_0202);
+        assert_eq!(saved[0].seconds, 1.);
     }
 
     #[test]

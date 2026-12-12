@@ -721,6 +721,9 @@ fn key_section(mut reader: Reader<'_>, ignore_size: bool) -> Result<(Reader<'_>,
     Ok((body, keys))
 }
 
+mod sim_material;
+pub(crate) use sim_material::parse_sim_material;
+
 enum ComplateString<'a> {
     Token(u8),
     Inline(&'a [u8]),

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use oh_dbpf::Tgi;
 
-use crate::types;
+use crate::{character_materials, types};
 
 /// Failure while reading a dependency-bearing record.
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +56,36 @@ pub struct Outfit {
     pub xml: Vec<OutfitXml>,
     /// Compiled presets in serialized order; saved outfits use these instead of XML.
     pub binary_presets: Vec<BinaryPreset>,
+    /// Compiled material references count empty entries, unlike dependencies.
+    pub preset_keys: Vec<Option<Tgi>>,
     pub dependencies: Vec<Tgi>,
+}
+
+impl Outfit {
+    /// Preset slots line up with parts only for a complete homogeneous list.
+    pub fn material(
+        &self,
+        index: usize,
+    ) -> Option<Result<Option<character_materials::Complate>, character_materials::Error>> {
+        if self.binary_presets.is_empty() && self.xml.len() == self.parts.len() {
+            return Some(character_materials::parse_complate(
+                &self.xml.get(index)?.xml_utf16le,
+            ));
+        }
+        if !self.xml.is_empty() || self.binary_presets.len() != self.parts.len() {
+            return None;
+        }
+        let preset = self.binary_presets.get(index)?;
+        if !preset.key_records.is_empty() {
+            return Some(Err(character_materials::Error::Invalid(
+                "SIMO local material keys",
+            )));
+        }
+        Some(
+            crate::objd::parse_sim_material(&preset.data, &self.preset_keys)
+                .map_err(|_| character_materials::Error::Invalid("SIMO binary material")),
+        )
+    }
 }
 
 /// The fixed appearance fields in an outfit header.
@@ -310,6 +339,7 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
         face_blends: Vec::new(),
         xml: Vec::new(),
         binary_presets: Vec::new(),
+        preset_keys: Vec::new(),
         dependencies,
     })
 }
@@ -374,6 +404,11 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
         parts,
         face_blends,
         xml,
+        preset_keys: if binary_presets.is_empty() {
+            Vec::new()
+        } else {
+            keys
+        },
         binary_presets,
         dependencies,
     })
