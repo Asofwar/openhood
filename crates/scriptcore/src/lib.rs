@@ -121,6 +121,8 @@ mod roof_surface;
 #[cfg(any(native_stubs, test))]
 mod route_plan;
 #[cfg(any(native_stubs, test))]
+mod route_search;
+#[cfg(any(native_stubs, test))]
 mod save_stream;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
