@@ -70,6 +70,8 @@ mod game_locale;
 #[cfg(any(native_stubs, test))]
 #[allow(unsafe_code)]
 mod game_time;
+#[cfg(native_stubs)]
+mod key_search;
 #[cfg(any(native_stubs, test))]
 mod lunar_cycle;
 #[cfg(any(native_stubs, test))]

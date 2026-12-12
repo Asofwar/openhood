@@ -83,6 +83,24 @@ pub(crate) fn contains(key: &Tgi) -> bool {
     })
 }
 
+/// Keys of one type in the mounted save world.
+#[cfg(native_stubs)]
+pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
+    SAVED_WORLD.lock().map_or_else(
+        |_| Vec::new(),
+        |mounted| {
+            mounted.as_ref().map_or_else(Vec::new, |world| {
+                world
+                    .entries
+                    .keys()
+                    .filter(|key| key.type_id == type_id)
+                    .copied()
+                    .collect()
+            })
+        },
+    )
+}
+
 /// Clones the active package for a query that reads several related resources.
 #[cfg(native_stubs)]
 pub(crate) fn active_package() -> Result<Option<Arc<Package>>> {

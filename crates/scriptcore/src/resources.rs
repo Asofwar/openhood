@@ -449,11 +449,11 @@ fn configured_path(variable: &str) -> Result<PathBuf> {
         .with_context(|| format!("set {variable}"))
 }
 
-/// Resolves an installed XML key and returns the managed parser's opaque handle.
+/// Resolves an installed key and returns the managed parser's opaque handle.
+///
+/// TS3W (`0x76D610` through `0x76D500`) looks the full key up without
+/// checking its type: dream trees (`0x0604ABDA`) are XML documents too.
 pub(crate) fn load_xml(instance: u64, group: u32, type_id: u32) -> *mut c_void {
-    if type_id != XML {
-        return null_mut();
-    }
     let Some(resources) = XML_RESOURCES.get() else {
         return null_mut();
     };
@@ -506,6 +506,22 @@ fn lpstr_resource(resources: &XmlResources, key: Tgi) -> Result<*const u8> {
     let text = decode_xml_text(&bytes)?;
     ensure!(!text.contains('\0'), "XML text contains a null character");
     Ok(task_string(text.as_bytes(), 0)?)
+}
+
+/// Every key of a type that `resource_exists` finds: the installed packages
+/// and, except for XML, the mounted save world.
+pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
+    let mut keys: Vec<Tgi> = XML_RESOURCES.get().map_or_else(Vec::new, |resources| {
+        resources
+            .vfs
+            .iter_type(type_id)
+            .map(|row| row.tgi())
+            .collect()
+    });
+    if type_id != XML {
+        keys.extend(save_resource_scope::keys_of_type(type_id));
+    }
+    keys
 }
 
 /// Answers `Simulator_CountResources` for an installed key.

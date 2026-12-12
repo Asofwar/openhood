@@ -471,6 +471,26 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("i8")],
                 "crate::saved_native_reader::component_queries::force_discontinuous_on_parenting(_arg0, _arg1 != 0);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_CreateKeySearchImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::key_search::create(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchCompleteImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::key_search::complete(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchMoveNextImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::key_search::move_next(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchGetCurrentImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u32")],
+                "NativeAggregate16(crate::key_search::current(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchFreeSearchImpl") => (
+                Void, &[Scalar("u32")],
+                "crate::key_search::free(_arg0);",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitLoadImpl") => (
                 Scalar("u32"), &[AbiKind::Aggregate(16)],
                 "crate::resources::sim_outfit_load(_arg0.0)",
@@ -1930,6 +1950,44 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg0.0)"));
+    }
+
+    #[test]
+    fn binds_resource_key_searches() {
+        for (entry, result, call) in [
+            (
+                "CASUtils_CreateKeySearchImpl",
+                "u32",
+                "crate::key_search::create(_arg0)",
+            ),
+            (
+                "CASUtils_KeySearchCompleteImpl",
+                "i8",
+                "i8::from(crate::key_search::complete(_arg0))",
+            ),
+            (
+                "CASUtils_KeySearchMoveNextImpl",
+                "i8",
+                "i8::from(crate::key_search::move_next(_arg0))",
+            ),
+            (
+                "CASUtils_KeySearchGetCurrentImpl",
+                "aggregate:16",
+                "NativeAggregate16(crate::key_search::current(_arg0))",
+            ),
+            (
+                "CASUtils_KeySearchFreeSearchImpl",
+                "void",
+                "crate::key_search::free(_arg0);",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.CASUtils");
+            declaration["arguments"] = json!([{"name": "handle", "kind": "u32"}]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
     }
 
     #[test]
