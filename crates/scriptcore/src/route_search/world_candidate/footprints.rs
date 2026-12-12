@@ -10,6 +10,8 @@ use crate::route_search::{
     world_portals::LotPortals,
 };
 
+mod obstruction;
+
 pub(super) fn query_cache(path_type: u32, router: u64) -> PortalCheckCache {
     PortalCheckCache::new(Some(PlanParams { path_type, router }))
 }

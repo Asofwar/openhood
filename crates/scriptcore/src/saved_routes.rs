@@ -6,6 +6,13 @@ use crate::route_plan::{self, PlanState};
 #[cfg(native_stubs)]
 use crate::route_plan::{FollowerPose, ReplanRoute, RouteSearch, Unsupported};
 
+#[cfg(native_stubs)]
+pub(crate) mod paths;
+#[cfg(native_stubs)]
+pub(crate) mod progress;
+#[cfg(native_stubs)]
+pub(crate) mod selection;
+
 /// A route registered from a saved world. Its destination retains the same goal
 /// after the native save reader drops its reference.
 pub(crate) struct SavedRoute {
@@ -22,6 +29,10 @@ pub(crate) struct SavedRoute {
     /// Style, age, gender and species from the most recent single-object start.
     #[cfg(native_stubs)]
     animation_spec: [u8; 16],
+    #[cfg(native_stubs)]
+    reported_position: Option<[f32; 3]>,
+    #[cfg(native_stubs)]
+    travelled: f32,
 }
 
 /// All route fields a replan may write. The managed portal event must
@@ -43,6 +54,10 @@ impl SavedRoute {
             plan: PlanState::default(),
             #[cfg(native_stubs)]
             animation_spec: [0; 16],
+            #[cfg(native_stubs)]
+            reported_position: None,
+            #[cfg(native_stubs)]
+            travelled: 0.,
         }
     }
 
@@ -124,6 +139,16 @@ impl SavedRoute {
     /// Follower GUID, route `+0x40`.
     pub(crate) fn follower(&self) -> u64 {
         self.route.object_fields[0]
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn plan_state(&self) -> &PlanState {
+        &self.plan
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn obstruction_exclusions(&self) -> [u64; 2] {
+        self.route.object_fields
     }
 
     #[cfg(native_stubs)]

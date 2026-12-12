@@ -1,0 +1,212 @@
+use super::*;
+use crate::{route_search::planner::path::PathNode, saved_routes::tests::fixture};
+use std::sync::Arc;
+
+fn route() -> SavedRoute {
+    let mut route = fixture(None);
+    let mut path = RoutingPath {
+        hash: 137,
+        fields: [0x0331_3223, 0x8944_5544],
+        vector: [3.5, 2.25, 7.25, -2.],
+        nodes: vec![
+            PathNode {
+                point: [1., 0., 0., 1.],
+                direction: [0., 0., 1., 0.],
+                length: 1.,
+                ..Default::default()
+            },
+            PathNode {
+                point: [1., 0., 1., 1.],
+                direction: [0., 0., 1., 0.],
+                length: 3.,
+                ..Default::default()
+            },
+            PathNode {
+                point: [1., 0., 4., 1.],
+                direction: [1., 0., 0., 1.],
+                length: 2.,
+                segment: 1,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    path.finalize();
+    let mut second = path.clone();
+    second.hash = 42;
+    second.rotation = [0., 1., 0., 0.];
+    route.plan.subpaths = Arc::from([path, second, RoutingPath::default()]);
+    route
+}
+
+#[test]
+fn distances_use_node_lengths_and_stop_before_the_target_group() {
+    let mut route = route();
+    assert_eq!(route.num_nodes(), 3);
+    assert_eq!(route.distance_between(0, 1), 4.);
+    assert_eq!(route.distance_between(1, 1), 0.);
+    assert_eq!(route.distance_between(1, 0), 0.);
+    assert_eq!(route.distance_between(0, 88), 0.);
+    assert_eq!(route.distance_between(88, 1), 4.);
+    route.segment_before(None, 2., true);
+    assert_eq!(route.distance_between(1, 2), 3.);
+    assert_eq!(route.num_nodes(), 3);
+    route.plan.subpaths = Arc::default();
+    assert_eq!(route.num_nodes(), 0);
+    assert_eq!(route.distance_between(1, 2), 0.);
+}
+
+#[test]
+fn sample_current_path_preserves_the_preferred_side_of_a_junction() {
+    let mut route = route();
+    let pose = |r: &mut SavedRoute, d| r.sample_at(d, false).unwrap().unwrap();
+    assert_eq!(pose(&mut route, -1.).position, [1., 0., 0.]);
+    assert_eq!(pose(&mut route, 3.).index, 1);
+    let before = pose(&mut route, 4.);
+    assert_eq!(before.index, 1);
+    assert_eq!(before.direction, [0., 0., 1.]);
+    assert_eq!(pose(&mut route, 5.).position, [2., 0., 4.]);
+    let after = pose(&mut route, 4.);
+    assert_eq!(after.index, 2);
+    assert_eq!(after.direction, [1., 0., 0.]);
+    assert_eq!(before.position, after.position);
+    assert_eq!(pose(&mut route, 7.).position, [3., 0., 4.]);
+}
+
+#[test]
+fn sample_route_uses_local_indices_including_turns_and_cyclic_paths() {
+    let mut route = route();
+    let second = &mut Arc::make_mut(&mut route.plan.subpaths)[1];
+    for node in &mut second.nodes {
+        node.point[0] += 10.;
+    }
+    let pose = |r: &mut SavedRoute, d| r.sample_at(d, true).unwrap().unwrap();
+    assert_eq!(pose(&mut route, 6.).position, [3., 0., 4.]);
+    assert_eq!(pose(&mut route, 6. + 1. / 65536.).position, [3., 0., 4.]);
+    assert_eq!(pose(&mut route, 6. + 2. / 65536.).index, 0);
+    assert_eq!(pose(&mut route, 7.).position, [11., 0., 1.]);
+    assert_eq!(pose(&mut route, 20.).position, [13., 0., 4.]);
+    route.set_loop_start(0);
+    route.plan.following = Some(1);
+    assert_eq!(pose(&mut route, 7.).position, [1., 0., 1.]);
+    route.plan.following = Some(2);
+    let empty = route.sample_at(0., false).unwrap().unwrap();
+    assert_eq!(empty.index, usize::MAX);
+    assert_eq!(empty.position, [0.; 3]);
+    route.plan.following = None;
+    assert_eq!(route.sample_at(0., true), Ok(None));
+}
+
+#[test]
+fn split_before_route_end_skips_shorter_tail_paths_without_moving_the_cursor() {
+    let mut route = route();
+    route.create_segment_before_route_end(18.);
+    assert_eq!(route.num_segments(), 2);
+    route.create_segment_before_route_end(9.);
+    assert_eq!(route.num_segments(), 3);
+    assert_eq!(route.plan.subpaths[1].nodes[1].segment, 0);
+    route.create_segment_before_route_end(3.);
+    assert_eq!(route.plan.subpaths[1].nodes[1].segment, 1);
+    assert_eq!(route.plan.current_index(), Some(0));
+    assert_eq!(route.route_length(), 12.);
+}
+
+#[test]
+fn group_before_end_counts_back_from_the_last_node_and_only_splits_on_request() {
+    let mut route = route();
+    let path = &mut Arc::make_mut(&mut route.plan.subpaths)[0];
+    path.interest_segments = vec![0, 1];
+    for node in &mut path.nodes {
+        node.flags = 0x3c;
+    }
+    let original = Arc::clone(&route.plan.subpaths);
+    assert_eq!(route.segment_before(None, 3., false), 0);
+    assert_eq!(route.segment_before(None, 3.1, true), 0);
+    assert!(Arc::ptr_eq(&route.plan.subpaths, &original));
+    assert_eq!(route.segment_before(None, 3., true), 1);
+    assert_eq!(route.segment_before(None, 2., true), 1);
+    assert_eq!(route.num_segments(), 3);
+    let path = &route.plan.subpaths[0];
+    assert_eq!(path.interest_segments, [0, 2]);
+    assert_eq!(path.length, original[0].length);
+    assert_eq!(
+        path.nodes
+            .iter()
+            .map(|node| (node.segment, node.flags))
+            .collect::<Vec<_>>(),
+        [(0, 0x30), (1, 0x34), (2, 0x38)]
+    );
+    assert_eq!(route.plan.subpaths[1], original[1]);
+    assert_eq!(original[0].nodes[1].segment, 0);
+}
+
+#[test]
+fn distance_before_group_starts_at_its_first_node_and_handles_empty_paths() {
+    let mut route = route();
+    assert_eq!(route.segment_before(Some(0), 0., true), 0);
+    assert_eq!(route.segment_before(Some(99), 0., true), 0);
+    assert_eq!(route.segment_before(Some(1), 2., true), 1);
+    assert_eq!(route.segment_before(Some(2), 3., false), 1);
+    assert_eq!(route.segment_before(Some(2), 3.1, false), 0);
+    assert_eq!(route.segment_before(Some(2), 0., true), 1);
+    assert_eq!(route.num_segments(), 3);
+    route.set_loop_start(0);
+    route.plan.following = Some(2);
+    assert_eq!(route.segment_before(None, 0., true), 0);
+    assert_eq!(route.segment_before(Some(0), 0., true), u32::MAX);
+    route.plan.subpaths = Arc::default();
+    assert_eq!(route.segment_before(Some(0), 0., true), 0);
+}
+
+#[test]
+fn indexed_data_keeps_both_halves_of_the_object_and_the_three_portal_coordinates() {
+    let route = route();
+    assert_eq!(route.num_paths(), 3);
+    assert_eq!(route.route_length(), 12.);
+    assert_eq!(route.path_length(1), 6.);
+    assert_eq!(route.path_length(u32::MAX), 0.);
+    let data = route.path_data(0);
+    assert_eq!(&data[0..4], &137u32.to_le_bytes());
+    assert_eq!(&data[4..8], &[0; 4]);
+    assert_eq!(&data[8..16], &0x8944_5544_0331_3223u64.to_le_bytes());
+    for (i, v) in [3.5f32, 2.25, 7.25].into_iter().enumerate() {
+        assert_eq!(&data[16 + 4 * i..20 + 4 * i], &v.to_le_bytes());
+    }
+    assert_eq!(&data[28..], &[0; 4]);
+    assert_eq!(route.path_data(3), [0; 32]);
+}
+
+#[test]
+fn group_endpoint_looks_forward_at_a_turn_but_path_orientation_wins_at_the_end() {
+    use Vector::*;
+    let route = route();
+    assert_eq!(route.num_segments(), 2);
+    assert_eq!(route.segment_id(1), Ok(0));
+    assert_eq!(route.segment_id(2), Ok(1));
+    assert_eq!(route.segment_id(3), Err(Unsupported));
+    assert_eq!(route.vector(PathStart, 0), Some([1., 0., 0.]));
+    assert_eq!(route.vector(PathEnd, 0), Some([3., 0., 4.]));
+    assert_eq!(route.vector(PathStartDirection, 0), Some([0., 0., 1.]));
+    assert_eq!(route.vector(PathEndDirection, 0), Some([1., 0., 0.]));
+    assert_eq!(route.vector(PathEndDirection, 1), Some([0., 0., -1.]));
+    assert_eq!(route.vector(SegmentStart, 1), Some([1., 0., 4.]));
+    assert_eq!(route.vector(SegmentEnd, 0), Some([1., 0., 4.]));
+    assert_eq!(route.vector(SegmentStartDirection, 0), Some([0., 0., 1.]));
+    assert_eq!(route.vector(SegmentEndDirection, 0), Some([1., 0., 0.]));
+    assert_eq!(route.vector(SegmentEnd, 1), Some([3., 0., 4.]));
+    assert_eq!(route.vector(SegmentStart, 15), Some([1., 0., 0.]));
+    assert_eq!(route.vector(SegmentEnd, 15), Some([1., 0., 1.]));
+    assert_eq!(route.vector(PathEnd, 2), None);
+    assert_eq!(route.vector(PathStartDirection, 3), None);
+}
+
+#[test]
+fn no_current_path_leaves_segment_vectors_unwritten() {
+    let route = fixture(None);
+    assert_eq!(route.num_paths(), 0);
+    assert_eq!(route.num_segments(), 0);
+    assert_eq!(route.segment_id(1), Ok(0));
+    assert_eq!(route.vector(Vector::SegmentEndDirection, 0), None);
+    assert!(!Vector::SegmentEndDirection.clears_missing());
+    assert!(Vector::PathEnd.clears_missing());
+}

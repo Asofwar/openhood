@@ -149,5 +149,6 @@ pub(super) fn check(reader: &mut Reader, handle: u32, target: u64) {
     assert_eq!(route.path_start(0), [2., 1., 1.]);
     assert_eq!(route.dest_point(), Some([4., 1., 1.]));
     assert!(!route.stop_following(None, 2));
+    super::obstruction::tests::mounted(reader, handle, target, &route, package);
     super::follow::tests::mounted(reader, handle, target, route);
 }

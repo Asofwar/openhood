@@ -63,7 +63,9 @@ impl NativeTransform {
         }
     }
 
-    pub(super) fn compose_child(self, child: Self) -> Self {
+    /// Express a child transform in this frame. The result is detached,
+    /// with no scale or quaternion normalization applied.
+    pub fn compose_child(self, child: Self) -> Self {
         let [ax, ay, az, aw] = self.rotation;
         let [bx, by, bz, bw] = child.rotation;
         let a = [ax, ay, az];

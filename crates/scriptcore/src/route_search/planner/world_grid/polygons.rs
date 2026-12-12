@@ -28,8 +28,10 @@ fn crosses(a: Point, b: Point, c: Point, d: Point, tolerance: f32) -> bool {
         && (0.0..=1.).contains(&((z * u - v * x) * reciprocal))
 }
 
-fn inside(polygon: &[Point], [x, z]: Point) -> bool {
-    let mut previous = polygon[polygon.len() - 1];
+pub(crate) fn inside(polygon: &[Point], [x, z]: Point) -> bool {
+    let Some(mut previous) = polygon.last().copied() else {
+        return false;
+    };
     let mut odd = false;
     for &[px, pz] in polygon {
         let [qx, qz] = previous;

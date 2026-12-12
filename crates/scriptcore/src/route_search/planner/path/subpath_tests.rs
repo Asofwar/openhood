@@ -291,3 +291,48 @@ fn compact_transition_removes_inner_points() {
     assert_eq!(input.nodes.len(), 5);
     assert_eq!(input.nodes[2].position, [3.0; 3]);
 }
+
+#[test]
+fn continuation_depends_on_both_current_and_next_path_type() {
+    let [walk, approach, special, swim, surface, extra, sail, road, alternate, portal] = [
+        0xC660_0B67,
+        0x5066_0D52,
+        0xE15C_AFC5,
+        0x9A00_B7CC,
+        0xE99B_65D5,
+        0x89A9_F6D7,
+        0x8D43_950A,
+        0xF00E_2192,
+        0x8A86_3E32,
+        0x443F_45CE,
+    ]
+    .map(|hash| RoutingPath {
+        hash,
+        ..Default::default()
+    });
+    for path in [
+        &walk, &approach, &special, &swim, &surface, &extra, &road, &alternate, &portal,
+    ] {
+        assert!(path.continues_to(&portal));
+        for blocked in [&sail, &road, &alternate] {
+            assert!(!path.continues_to(blocked));
+        }
+    }
+    assert!(sail.continues_to(&sail));
+    assert!(!sail.continues_to(&portal));
+    assert!(walk.continues_to(&walk));
+    assert!(walk.continues_to(&approach));
+    assert!(!approach.continues_to(&walk));
+    assert!(!approach.continues_to(&approach));
+    assert!(!special.continues_to(&approach));
+    assert!(!special.continues_to(&special));
+    assert!(!special.continues_to(&walk));
+    assert!(!swim.continues_to(&approach));
+    assert!(swim.continues_to(&walk));
+    assert!(!surface.continues_to(&approach));
+    assert!(extra.continues_to(&approach));
+    for blocked in [&special, &surface, &extra] {
+        assert!(!walk.continues_to(blocked));
+        assert!(!blocked.continues_to(&walk));
+    }
+}

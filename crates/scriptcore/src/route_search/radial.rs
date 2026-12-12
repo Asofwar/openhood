@@ -121,42 +121,10 @@ fn rotate(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|lane| second[lane] * 2.0 + v[lane])
 }
 
-/// Isolate the processor-dependent seed used by both the radial generator
-/// and the slot visibility ray. The low bit can survive both refinements.
-#[allow(unsafe_code)]
-mod rsqrt {
-    #[cfg(all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        target_feature = "sse"
-    ))]
-    pub(super) fn estimate(value: f32) -> f32 {
-        #[cfg(target_arch = "x86")]
-        use std::arch::x86::{_mm_cvtss_f32, _mm_rsqrt_ps, _mm_set1_ps};
-        #[cfg(target_arch = "x86_64")]
-        use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ps, _mm_set1_ps};
-
-        // SAFETY: This function is built only for targets with SSE enabled.
-        // All three intrinsics operate on values and access no raw memory.
-        unsafe { _mm_cvtss_f32(_mm_rsqrt_ps(_mm_set1_ps(value))) }
-    }
-
-    // APPROXIMATE: no SSE estimate is available on this target.
-    #[cfg(not(all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        target_feature = "sse"
-    )))]
-    pub(super) fn estimate(value: f32) -> f32 {
-        1.0 / value.sqrt()
-    }
-}
-
 /// Normalize XYZ with two Newton steps and scale the fourth lane identically.
 pub(super) fn normalize(vector: [f32; 4]) -> [f32; 4] {
     let length_squared = vector[2] * vector[2] + vector[1] * vector[1] + vector[0] * vector[0];
-    let mut estimate = rsqrt::estimate(length_squared);
-    for _ in 0..2 {
-        estimate = (1.0 - estimate * estimate * length_squared) * (estimate * 0.5) + estimate;
-    }
+    let estimate = crate::estimates::inverse_sqrt(length_squared, 2);
     vector.map(|lane| estimate * lane)
 }
 

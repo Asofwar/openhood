@@ -396,19 +396,49 @@ fn steering_label(units: &[u16]) -> Vec<u8> {
     bytes
 }
 
-/// Writes the first world-space waypoint of the requested native path.
+/// A successful lookup supplies two 12-byte managed vectors and a signed
+/// node index. Non-null pointers must be writable for the respective type.
+pub(super) unsafe fn write_route_sample(
+    route: u32,
+    distance: f32,
+    point: *mut core::ffi::c_void,
+    tangent: *mut core::ffi::c_void,
+    index: *mut core::ffi::c_void,
+    whole: bool,
+) {
+    let Some(pose) = crate::saved_native_reader::route_sample(route, distance, whole) else {
+        return;
+    };
+    for (output, vector) in [(point, pose.position), (tangent, pose.direction)] {
+        if !output.is_null() {
+            unsafe { output.cast::<[f32; 3]>().write_unaligned(vector) };
+        }
+    }
+    if !index.is_null() {
+        unsafe { index.cast::<i32>().write_unaligned(pose.index as i32) };
+    }
+}
+
+/// Writes a world point or direction from an indexed path or a group
+/// of segments on the current path.
 ///
 /// A non-null output must be the writable 12-byte Vector3 supplied by Mono.
-pub(super) unsafe fn write_route_path_start(
+pub(super) unsafe fn write_route_vector(
     route: u32,
     index: u32,
     output: *mut core::ffi::c_void,
-) {
-    if !output.is_null() {
-        let point = crate::saved_native_reader::with_route(route, |route| route.path_start(index))
-            .unwrap_or_default();
-        unsafe { output.cast::<[f32; 3]>().write_unaligned(point) };
+    query: crate::saved_routes::paths::Vector,
+) -> i8 {
+    let vector =
+        crate::saved_native_reader::with_route(route, |route| route.vector(query, index)).flatten();
+    if !output.is_null() && (vector.is_some() || query.clears_missing()) {
+        unsafe {
+            output
+                .cast::<[f32; 3]>()
+                .write_unaligned(vector.unwrap_or_default())
+        };
     }
+    i8::from(vector.is_some())
 }
 
 /// `Route_GetDestPoint` (`0x753950`): writes the end of the planned route and
@@ -514,10 +544,52 @@ pub(super) unsafe fn write_object_location(
 
 include!(concat!(env!("OUT_DIR"), "/native_stubs.rs"));
 
+/// Invoked by the mounted bicycle test, where both handles alias the same path.
+#[cfg(test)]
+pub(super) fn check_mounted_route_samples(handle: u32, alias: u32) {
+    let mut point = [0u8; 13];
+    let mut tangent = [0u8; 13];
+    let mut index = [0xffu8; 5];
+    for (route, whole) in [(alias, false), (handle, true), (u32::MAX, true)] {
+        // SAFETY: the three slices own 12, 12, and 4 writable bytes respectively.
+        unsafe {
+            write_route_sample(
+                route,
+                3.,
+                point[1..].as_mut_ptr().cast(),
+                tangent[1..].as_mut_ptr().cast(),
+                index[1..].as_mut_ptr().cast(),
+                whole,
+            )
+        }
+        assert_eq!(&point[1..], &write_vector3([1000., 0., 3.]));
+        assert_eq!(&tangent[1..], &write_vector3([0., 0., 1.]));
+        assert_eq!(index, [0xff, 0, 0, 0, 0]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{model_name_hash, steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
     use std::os::windows::ffi::OsStrExt;
+
+    #[test]
+    fn missing_route_writes_zero_for_paths_and_keeps_the_segment_output() {
+        use crate::saved_routes::paths::Vector;
+        let mut buffer = [0x5au8; 14];
+        let out = buffer[1..13].as_mut_ptr().cast();
+        // The middle twelve bytes hold the possibly unaligned managed vector.
+        unsafe {
+            assert_eq!(
+                super::write_route_vector(u32::MAX, 0, out, Vector::SegmentEnd),
+                0
+            );
+            assert_eq!(buffer, [0x5a; 14]);
+            super::write_route_vector(u32::MAX, 0, out, Vector::PathEnd);
+        }
+        assert_eq!(&buffer[1..13], &[0; 12]);
+        assert_eq!([buffer[0], buffer[13]], [0x5a; 2]);
+    }
 
     #[test]
     fn activation_services_observe_live_session_and_capture_changes() {

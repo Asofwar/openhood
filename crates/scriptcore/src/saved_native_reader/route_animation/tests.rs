@@ -18,6 +18,18 @@ fn rear_offset_is_suppressed_after_direction_selection_only_on_an_attached_path(
 }
 
 #[test]
+fn simple_length_correction_uses_the_unreversed_rear_only_when_requested() {
+    let mut animation = Animation::default();
+    assert_eq!(animation.rear(), 0.);
+    for flags in [0, 4] {
+        for (options, expected) in [(None, 0.), (Some(0), 0.), (Some(1 << 45), -2.)] {
+            animation.dimensions = Some(Dimensions::new([3., -2., 1.], flags, options));
+            assert_eq!(animation.rear(), expected);
+        }
+    }
+}
+
+#[test]
 fn bicycle_uses_live_steering_and_leaves_sacs_drivers_alone() {
     let _guard = TEST_WORLD
         .lock()
@@ -54,10 +66,12 @@ fn bicycle_uses_live_steering_and_leaves_sacs_drivers_alone() {
     let reader = readers.active.as_mut().unwrap();
     reader.sacs_drivers.insert(guid, vec![7, 11]);
     let mut state = Animation::default();
+    assert_eq!(state.age_species(), 0);
     let spec = [0x0102_0304u32, 2, 0x2000, 0x400];
     let bytes = std::array::from_fn(|i| spec[i / 4].to_le_bytes()[i % 4]);
     apply(reader, guid, &mut state, bytes, 0, true, None).unwrap();
     assert_eq!(state.spec, spec);
+    assert_eq!(state.age_species(), 0x402);
     assert_eq!(state.speed, 6.25);
     assert_eq!(state.acceleration, 3.75);
     reader
@@ -66,6 +80,7 @@ fn bicycle_uses_live_steering_and_leaves_sacs_drivers_alone() {
     apply(reader, guid, &mut state, bytes, 7, false, Some(0)).unwrap();
     assert_eq!(state.speed, 2.5);
     set_body(reader, guid, false);
+    clear_body(reader, guid);
     assert_eq!(animation_flags(reader, guid), None);
     assert_eq!(reader.sacs_drivers[&guid], [7, 11]);
     assert!(reader.runtime_drivers.is_empty());

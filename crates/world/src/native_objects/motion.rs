@@ -1,0 +1,161 @@
+//! Live changes to the world poses of saved objects.
+
+use super::{
+    affine, compose, finite_matrix, Affine, NativeGroupFrame, NativeObjectState, NativeObjects,
+    NativeTransform, SavedPose, ROTATION_TOLERANCE_SQUARED,
+};
+
+pub(super) fn translated(current: [f32; 3], position: [f32; 3]) -> bool {
+    current
+        .into_iter()
+        .zip(position)
+        .any(|(old, new)| (new - old).abs() > 1. / 65536.)
+}
+
+pub(super) fn turned(current: [f32; 4], rotation: [f32; 4]) -> bool {
+    let sign = if (current[3] < 0.) != (rotation[3] < 0.) {
+        -1.
+    } else {
+        1.
+    };
+    let distance = (0..4)
+        .map(|axis| {
+            let delta = sign * rotation[axis] - current[axis];
+            delta * delta
+        })
+        .sum::<f32>();
+    distance > ROTATION_TOLERANCE_SQUARED
+}
+
+impl SavedPose {
+    pub(super) fn child(&self, slot: &Affine, local: NativeTransform) -> Self {
+        Self {
+            matrix: compose(&compose(&self.matrix, slot), &affine(local)),
+            transform: self
+                .transform
+                .compose_child(NativeTransform::from_slot(slot))
+                .compose_child(local),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        finite_matrix(&self.matrix)
+            && self
+                .transform
+                .position
+                .iter()
+                .chain(&self.transform.rotation)
+                .all(|v| v.is_finite())
+    }
+}
+
+impl NativeObjects {
+    // The index reflects the loaded hierarchy. A child can since have left
+    // its slot, so both direct motion and route motion check the live link.
+    pub(super) fn attached_poses(
+        &self,
+        handle: u32,
+        parent: u64,
+        pose: SavedPose,
+    ) -> impl Iterator<Item = (u32, u64, SavedPose)> + '_ {
+        self.saved_children
+            .get(&handle)
+            .into_iter()
+            .flatten()
+            .filter_map(move |&(child, slot)| {
+                let state = self.get(child)?;
+                let local = state.transform?;
+                (local.parent?.guid == parent)
+                    .then(|| (child, state.guid, pose.child(&slot, local)))
+            })
+    }
+
+    /// Write a detached root and update both spatial representations of every
+    /// resolved descendant. A former child can already have left its slot.
+    pub(super) fn replace_saved_transform(
+        &mut self,
+        guid: u64,
+        local: NativeTransform,
+        world: NativeTransform,
+    ) -> Option<()> {
+        if local != world || local.parent.is_some() {
+            return None;
+        }
+        let handle = self.handle_for_guid(guid)?;
+        let entity = *self.by_handle.get((handle - self.first_handle) as usize)?;
+        let pose = SavedPose {
+            matrix: affine(world),
+            transform: world,
+        };
+        let mut changes = vec![(handle, guid, pose)];
+        let mut next = 0;
+        while next < changes.len() {
+            let (parent_handle, parent, holder) = changes[next];
+            next += 1;
+            if !holder.valid() {
+                return None;
+            }
+            changes.extend(self.attached_poses(parent_handle, parent, holder));
+        }
+
+        let mut state = self.world.get_mut::<NativeObjectState>(entity)?;
+        state.group_origin = [0.; 3];
+        state.group_heading = 0.;
+        state.destination_frame = Some(NativeGroupFrame::default());
+        state.transform = Some(local);
+        for (handle, _, pose) in changes {
+            self.world_poses[(handle - self.first_handle) as usize] = Some(pose);
+        }
+        self.bump_revision();
+        Some(())
+    }
+
+    /// Set a saved root's world coordinates. The Location flag is cleared on
+    /// any difference, including a translation suppressed by the tolerance.
+    pub fn set_saved_position(&mut self, guid: u64, position: [f32; 3]) -> Option<bool> {
+        let handle = self.handle_for_guid(guid)?;
+        let mut transform = self.get(handle)?.world_transform()?;
+        let entity = *self.by_handle.get((handle - self.first_handle) as usize)?;
+        if !position.into_iter().all(f32::is_finite) {
+            return None;
+        }
+        if transform.position == position {
+            return Some(false);
+        }
+        let moved = translated(transform.position, position);
+        if moved {
+            transform.position = position;
+            self.replace_saved_transform(guid, transform, transform)?;
+        } else {
+            self.bump_revision();
+        }
+        let mut state = self.world.get_mut::<NativeObjectState>(entity)?;
+        if let Some(location) = &mut state.location {
+            location.flags &= !0x80;
+        }
+        Some(moved)
+    }
+
+    /// Update a saved root's orientation and mark its Location as turned
+    /// even when the new quaternion represents the same rotation.
+    pub fn set_saved_rotation(&mut self, guid: u64, rotation: [f32; 4]) -> Option<bool> {
+        let handle = self.handle_for_guid(guid)?;
+        let mut transform = self.get(handle)?.world_transform()?;
+        let entity = *self.by_handle.get((handle - self.first_handle) as usize)?;
+        if !rotation.into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let changed = turned(transform.rotation, rotation);
+        if changed {
+            transform.rotation = rotation;
+            self.replace_saved_transform(guid, transform, transform)?;
+        } else {
+            self.bump_revision();
+        }
+        let mut state = self.world.get_mut::<NativeObjectState>(entity)?;
+        if let Some(location) = &mut state.location {
+            location.flags |= 0x10;
+        }
+        Some(changed)
+    }
+}

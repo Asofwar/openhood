@@ -131,40 +131,63 @@ pub(crate) fn fill_subpath<W>(
     Ok(true)
 }
 
-/// Mark the final three metres of the last subpath and its preceding group.
-pub(crate) fn close_route<W>(_: &W, path: &mut RoutingPath) -> Result<(), Unsupported> {
-    let Some(last) = path.nodes.len().checked_sub(1) else {
-        return Ok(());
-    };
-    let mut distance = 0.0;
-    for index in (1..last).rev() {
-        distance += path.nodes[index].length;
-        if distance >= 3.0 {
-            let segment = path.nodes[index].segment;
-            if segment == path.nodes[index - 1].segment {
-                for node in &mut path.nodes[index..] {
-                    node.segment = node.segment.wrapping_add(1);
-                }
-                for number in &mut path.interest_segments {
-                    if *number > segment {
-                        *number = number.wrapping_add(1);
-                    }
-                }
+impl RoutingPath {
+    /// Count whole edges backwards, starting immediately before the anchor.
+    /// In particular the terminal node's own extension is never counted.
+    pub(crate) fn node_before(&self, anchor: usize, distance: f32) -> usize {
+        let mut total = 0.;
+        for index in (1..anchor).rev() {
+            total += self.nodes[index].length;
+            if total >= distance {
+                return index;
             }
-            break;
+        }
+        0
+    }
+
+    pub(crate) fn starts_group(&self, index: usize) -> bool {
+        index == 0 || self.nodes[index - 1].segment != self.nodes[index].segment
+    }
+
+    /// Start a new group at an interior node. The incoming edge stays with
+    /// the original group, including any interest points bound to that group.
+    pub(crate) fn split_group(&mut self, index: usize) -> u32 {
+        debug_assert!(!self.starts_group(index));
+        let group = self.nodes[index].segment;
+        for node in &mut self.nodes[index..] {
+            node.segment = node.segment.wrapping_add(1);
+        }
+        for number in &mut self.interest_segments {
+            if *number > group {
+                *number = number.wrapping_add(1);
+            }
+        }
+        self.mark_end_groups();
+        self.nodes[index].segment
+    }
+
+    fn mark_end_groups(&mut self) {
+        let mut current = self.nodes.last().map(|node| node.segment);
+        let mut flags = 8;
+        for node in self.nodes.iter_mut().rev() {
+            if current != Some(node.segment) {
+                current = Some(node.segment);
+                flags = if flags == 8 { 4 } else { 0 };
+            }
+            node.flags = (node.flags & !12) | flags;
         }
     }
-    let mut current = path.nodes[last].segment;
-    let mut flags = 8;
-    for node in path.nodes.iter_mut().rev() {
-        if node.segment != current {
-            if flags == 4 {
-                break;
-            }
-            current = node.segment;
-            flags = 4;
+}
+
+/// Mark the final three metres of the last subpath and its preceding group.
+pub(crate) fn close_route<W>(_: &W, path: &mut RoutingPath) -> Result<(), Unsupported> {
+    if let Some(last) = path.nodes.len().checked_sub(1) {
+        let index = path.node_before(last, 3.);
+        if path.starts_group(index) {
+            path.mark_end_groups();
+        } else {
+            path.split_group(index);
         }
-        node.flags |= flags;
     }
     Ok(())
 }

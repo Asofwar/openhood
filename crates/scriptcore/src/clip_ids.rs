@@ -69,7 +69,7 @@ pub(crate) fn normalized_name(name: &[u8]) -> Vec<u8> {
 }
 
 /// 64-bit FNV-1 over lowercase bytes; each byte is sign-extended before the exclusive or.
-fn name_hash(name: &[u8]) -> u64 {
+pub(crate) fn name_hash(name: &[u8]) -> u64 {
     name.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
         hash.wrapping_mul(0x0100_0000_01b3) ^ (byte.to_ascii_lowercase() as i8 as i64 as u64)
     })
@@ -87,6 +87,22 @@ pub(crate) fn clip_instance_for_ages(name: &str, actor_age: u32, target_age: u32
     let ages = (age_code(actor_age) << 56) | (age_code(target_age) << 48);
     let flag = if ages == 0 { 0 } else { 1 << 63 };
     Some((base ^ ages) | flag)
+}
+
+/// Resolves a named movement clip using the age codes embedded in its prefix.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn clip_instance_from_name(name: &str) -> Option<u64> {
+    let age = |part: &str| {
+        AGES.iter()
+            .find(|entry| entry.0 == part.as_bytes())
+            .map_or(0, |entry| entry.2)
+    };
+    let prefix = name
+        .split_once('_')
+        .filter(|(prefix, _)| prefix.len() <= 5)
+        .map_or("", |(prefix, _)| prefix);
+    let (actor, target) = prefix.split_once('2').unwrap_or((prefix, ""));
+    clip_instance_for_ages(name, age(actor), age(target))
 }
 
 /// Native entry for `Animation_GetClipInstanceIdForAges`.
@@ -159,6 +175,32 @@ mod tests {
     fn declines_explicit_hex_and_non_ascii_names() {
         assert_eq!(clip_instance_for_ages("a_0x1234", 0, 0), None);
         assert_eq!(clip_instance_for_ages("a_é", 0, 0), None);
+    }
+
+    #[test]
+    fn motion_names_take_ages_from_the_prefix_itself() {
+        let base = name_hash(b"a2o_trace") & !(1 << 63);
+        assert_eq!(clip_instance_from_name("a2o_trace"), Some(base));
+        assert_eq!(
+            clip_instance_from_name("c2o_trace"),
+            Some((base ^ (3 << 56)) | (1 << 63))
+        );
+        let base = name_hash(b"a2a_trace") & !(1 << 63);
+        assert_eq!(
+            clip_instance_from_name("ad2e_trace"),
+            Some((base ^ (8 << 56) ^ (6 << 48)) | (1 << 63))
+        );
+        let base = name_hash(b"a_trace") & !(1 << 63);
+        assert_eq!(
+            clip_instance_from_name("p_trace"),
+            Some((base ^ (2 << 56)) | (1 << 63))
+        );
+        assert_eq!(
+            clip_instance_from_name("P_trace"),
+            Some(name_hash(b"P_trace") & !(1 << 63))
+        );
+        assert_eq!(clip_instance_from_name("x_0x12"), None);
+        assert_eq!(clip_instance_from_name("é"), None);
     }
 
     #[test]

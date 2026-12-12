@@ -70,6 +70,8 @@ mod display_levels;
 #[cfg(any(native_stubs, test))]
 mod ea_text;
 #[cfg(any(native_stubs, test))]
+mod estimates;
+#[cfg(any(native_stubs, test))]
 mod footprints;
 #[cfg(native_stubs)]
 mod game_locale;
@@ -105,6 +107,9 @@ mod road_network;
 mod roof_volumes;
 #[cfg(any(native_stubs, test))]
 mod room_markers;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod route_event_bridge;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod route_lock_bridge;

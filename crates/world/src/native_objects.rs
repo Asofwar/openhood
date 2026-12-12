@@ -12,7 +12,9 @@ use oh_dbpf::Tgi;
 pub mod appearance;
 pub mod attachment;
 pub mod effect;
+mod motion;
 mod rigid;
+mod route_pose;
 pub use rigid::{rotate_vector, slot_rotation};
 pub mod vehicle;
 
@@ -370,6 +372,8 @@ struct SavedPose {
     transform: NativeTransform,
 }
 
+type SavedChildren = HashMap<u32, Vec<(u32, Affine)>>;
+
 struct DynamicObject {
     entity: Entity,
     pose: Option<NativeWorldPose>,
@@ -382,6 +386,7 @@ pub struct NativeObjects {
     first_handle: u32,
     by_handle: Vec<Entity>,
     world_poses: Vec<Option<SavedPose>>,
+    saved_children: SavedChildren,
     dynamic: BTreeMap<u32, DynamicObject>,
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
     /// Grows on every mutating call, so callers can cache derived data.
@@ -435,7 +440,7 @@ impl NativeObjects {
             by_guid.insert(object.guid, handle);
             by_handle.push(world.spawn(object).id());
         }
-        let world_poses =
+        let (world_poses, saved_children) =
             resolve_world_poses(&world, &by_handle, &by_guid, first, parent_order, slots);
         Ok(Self {
             world,
@@ -443,6 +448,7 @@ impl NativeObjects {
             first_handle: first,
             by_handle,
             world_poses,
+            saved_children,
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
             revision: 0,
@@ -1109,12 +1115,7 @@ impl NativeObjects {
             }
         }
         // The native detached Transform suppresses translations within 1/65536 per axis.
-        if transform
-            .position
-            .into_iter()
-            .zip(position)
-            .any(|(old, new)| (new - old).abs() > 1. / 65536.)
-        {
+        if motion::translated(transform.position, position) {
             transform.position = position;
             dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
             state.group_origin = [0.; 3];
@@ -1138,19 +1139,7 @@ impl NativeObjects {
         if !rotation.iter().copied().all(f32::is_finite) {
             return None;
         }
-        let current = transform.rotation;
-        let sign = if (current[3] < 0.) != (rotation[3] < 0.) {
-            -1.
-        } else {
-            1.
-        };
-        let distance = (0..4)
-            .map(|axis| {
-                let delta = sign * rotation[axis] - current[axis];
-                delta * delta
-            })
-            .sum::<f32>();
-        if distance <= ROTATION_TOLERANCE_SQUARED {
+        if !motion::turned(transform.rotation, rotation) {
             return Some(false);
         }
         transform.rotation = rotation;
@@ -1162,14 +1151,14 @@ impl NativeObjects {
         Some(true)
     }
 
-    /// Rigid transform at insertion, before converting to an affine basis.
+    /// Current rigid transform, before converting to an affine basis.
     /// Available on saved placements with a fully resolved static slot chain.
     pub fn saved_world_transform(&self, guid: u64) -> Option<NativeTransform> {
         let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
         self.world_poses.get(index)?.map(|pose| pose.transform)
     }
 
-    /// Returns the resolved original world pose, if the placement chain is supported.
+    /// Returns the current world pose, if the placement chain is supported.
     pub fn world_pose(&self, guid: u64) -> Option<NativeWorldPose> {
         let handle = self.handle_for_guid(guid)?;
         let index = (handle - self.first_handle) as usize;
@@ -1236,7 +1225,7 @@ fn resolve_world_poses(
     first: u32,
     parent_order: Vec<u64>,
     slots: impl IntoIterator<Item = ((u64, u32), Affine)>,
-) -> Vec<Option<SavedPose>> {
+) -> (Vec<Option<SavedPose>>, SavedChildren) {
     let mut by_slot = HashMap::new();
     for (key, matrix) in slots {
         by_slot
@@ -1247,6 +1236,7 @@ fn resolve_world_poses(
 
     let index_for = |guid: u64| (by_guid[&guid] - first) as usize;
     let mut poses: Vec<Option<SavedPose>> = vec![None; entities.len()];
+    let mut children = SavedChildren::new();
     for guid in parent_order {
         let index = index_for(guid);
         let object: &NativeObjectState = world.get(entities[index]).expect("native object entity");
@@ -1267,17 +1257,18 @@ fn resolve_world_poses(
                 }
                 let holder = poses[index_for(parent.guid)].as_ref()?;
                 let slot = by_slot.get(&(parent.guid, parent.slot_hash))?.as_ref()?;
-                Some(SavedPose {
-                    matrix: compose(&compose(&holder.matrix, slot), &affine(local)),
-                    transform: holder
-                        .transform
-                        .compose_child(NativeTransform::from_slot(slot))
-                        .compose_child(local),
-                })
+                let pose = holder.child(slot, local);
+                if finite_matrix(&pose.matrix) {
+                    children
+                        .entry(by_guid[&parent.guid])
+                        .or_default()
+                        .push((by_guid[&guid], *slot));
+                }
+                Some(pose)
             })
             .filter(|pose| finite_matrix(&pose.matrix));
     }
-    poses
+    (poses, children)
 }
 
 fn finite_matrix(matrix: &Affine) -> bool {
@@ -1327,6 +1318,8 @@ fn compose(parent: &Affine, local: &Affine) -> Affine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod route_pose;
 
     #[test]
     fn distinguishes_missing_objects_and_physics_for_line_of_sight() -> Result<()> {
@@ -1986,6 +1979,81 @@ mod tests {
     }
 
     #[test]
+    fn saved_motion_keeps_world_frame_tolerances_and_location_flags() -> Result<()> {
+        let mut saved = object(1, None);
+        saved.destination_frame = Some(NativeGroupFrame {
+            origin: [1., 0., 1.],
+            heading: 0.,
+        });
+        saved.location = Some(NativeLocation {
+            flags: 0xc0,
+            x: 2.,
+            z: 4.,
+            level: 1,
+        });
+        let mut world = NativeObjects::from_saved([saved])?;
+        let handle = world.handle_for_guid(1).unwrap();
+        let flags = |scene: &NativeObjects| scene.get(handle).unwrap().location.unwrap().flags;
+        let position = [2., 2., 4.];
+        assert_eq!(world.set_saved_position(1, position), Some(false));
+        assert_eq!(flags(&world), 0xc0);
+        let mut tiny = position;
+        tiny[0] += 1. / 65536.;
+        let revision = world.revision();
+        assert_eq!(world.set_saved_position(1, tiny), Some(false));
+        assert!(world.revision() > revision);
+        assert_eq!(flags(&world), 0x40);
+        assert_eq!(world.world_pose(1).unwrap().position, position);
+        assert_eq!(world.set_saved_rotation(1, [0., 0., 0., -1.]), Some(false));
+        assert_eq!(flags(&world), 0x50);
+        assert_eq!(world.set_saved_rotation(1, [0., 1., 0., 0.]), Some(true));
+        assert_eq!(world.set_saved_position(1, [3., 4., 5.]), Some(true));
+        let pose = world.saved_world_transform(1).unwrap();
+        assert_eq!(pose.position, [3., 4., 5.]);
+        assert_eq!(pose.rotation, [0., 1., 0., 0.]);
+        assert_eq!(world.get(handle).unwrap().world_transform(), Some(pose));
+        assert_eq!(world.set_saved_rotation(1, [f32::NAN; 4]), None);
+        assert_eq!(world.set_saved_position(1, [f32::INFINITY; 3]), None);
+        assert_eq!(world.saved_world_transform(1), Some(pose));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_motion_composes_static_descendants_until_detached() -> Result<()> {
+        let child = |id, parent| {
+            let mut state = object(id, Some(parent));
+            state
+                .transform
+                .as_mut()
+                .unwrap()
+                .parent
+                .as_mut()
+                .unwrap()
+                .flags = [1, 0];
+            state
+        };
+        let slot = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+        let mut world = NativeObjects::from_saved_with_slots(
+            [child(3, 2), object(1, None), child(2, 1)],
+            [((1, 4), slot), ((2, 4), slot)],
+        )?;
+        assert_eq!(world.set_saved_position(2, [0.; 3]), None);
+        assert_eq!(world.set_saved_position(1, [0.; 3]), Some(true));
+        assert_eq!(world.set_saved_rotation(1, [0., 1., 0., 0.]), Some(true));
+        let grandchild = world.saved_world_transform(3).unwrap();
+        assert_eq!(grandchild.position, [-2., 6., -6.]);
+        assert_eq!(world.world_pose(3).unwrap().position, grandchild.position);
+        let detached = world.saved_world_transform(2).unwrap();
+        world
+            .replace_saved_transform(2, detached, detached)
+            .unwrap();
+        assert_eq!(world.set_saved_position(1, [10.; 3]), Some(true));
+        assert_eq!(world.saved_world_transform(2), Some(detached));
+        assert_eq!(world.saved_world_transform(3), Some(grandchild));
+        Ok(())
+    }
+
+    #[test]
     fn effect_slot_attachment_preserves_offsets_and_bone_following() -> Result<()> {
         use super::{attachment::NativeSlotFrame, effect::Effect};
 
@@ -2087,6 +2155,7 @@ mod tests {
         assert_eq!(defaults.speed, 5.0);
         assert_eq!(defaults.acceleration, 5.0);
         assert_eq!(defaults.fade_priority, 0);
+        assert!(!defaults.is_player_object);
         assert_eq!(defaults.audio, RouteSoundSpec::default());
 
         let pickup = RouteSoundSpec {
@@ -2096,14 +2165,21 @@ mod tests {
         world.update_vehicle_route(2, VehicleRouteUpdate::Speed(35.0));
         world.update_vehicle_route(2, VehicleRouteUpdate::Acceleration(9.0));
         world.update_vehicle_route(2, VehicleRouteUpdate::FadePriority(10));
+        world.update_vehicle_route(2, VehicleRouteUpdate::PlayerObject(true));
         world.update_vehicle_route(2, VehicleRouteUpdate::Sound(pickup.clone()));
         let configured = world.vehicle_route_settings(2).unwrap();
         assert_eq!(configured.speed, 35.0);
         assert_eq!(configured.acceleration, 9.0);
         assert_eq!(configured.fade_priority, 10);
+        assert!(configured.is_player_object);
         assert_eq!(configured.audio, pickup);
         assert_eq!(world.vehicle_route_settings(1), Some(&defaults));
 
+        let mut released = configured.clone();
+        released.is_player_object = false;
+        world.update_vehicle_route(2, VehicleRouteUpdate::PlayerObject(false));
+        assert_eq!(world.vehicle_route_settings(2), Some(&released));
+        world.update_vehicle_route(2, VehicleRouteUpdate::PlayerObject(true));
         world.update_vehicle_route(2, VehicleRouteUpdate::Sound(RouteSoundSpec::default()));
         assert_eq!(
             world.vehicle_route_settings(2).unwrap().audio,
@@ -2111,6 +2187,7 @@ mod tests {
         );
         for guid in [0, 3] {
             world.update_vehicle_route(guid, VehicleRouteUpdate::Speed(35.0));
+            world.update_vehicle_route(guid, VehicleRouteUpdate::PlayerObject(true));
             assert!(world.vehicle_route_settings(guid).is_none());
         }
         assert!(world.remove_dynamic(handle));

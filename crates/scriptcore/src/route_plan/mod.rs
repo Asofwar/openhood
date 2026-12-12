@@ -181,13 +181,26 @@ pub(crate) struct RouteEnd {
     pub(crate) forward: Option<[f32; 3]>,
 }
 
+/// Each path retains its own controller state when a script moves the loop cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PathProgress {
+    pub(crate) completed_segment: Option<u32>,
+    pub(crate) announced: bool,
+    pub(crate) distance: f32,
+    /// Sampling an exact junction keeps the side preferred by this path.
+    #[cfg(native_stubs)]
+    pub(crate) cursor: crate::route_search::planner::path::advance::Cursor,
+}
+
 /// Planning state of a route that the frame owns.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PlanState {
     /// A running follower and a suspended replan may retain the old path.
     pub(crate) subpaths: Arc<[RoutingPath]>,
-    /// `+0xF4`/`+0xEC`: subpath being followed. Planning alone never sets it.
+    /// The explicit cursor takes effect only for a cyclic route.
     pub(crate) following: Option<usize>,
+    pub(crate) loop_start: Option<usize>,
+    pub(crate) progress: Vec<PathProgress>,
     /// Path type (`+0x3C`). Construction sets it to zero and loading leaves it
     /// unchanged.
     pub(crate) path_type: u32,
@@ -206,11 +219,20 @@ pub(crate) struct StopRequest {
 }
 
 impl PlanState {
+    pub(crate) fn current_index(&self) -> Option<usize> {
+        let index = if self.loop_start.is_some() {
+            self.following?
+        } else {
+            0
+        };
+        (index < self.subpaths.len()).then_some(index)
+    }
+
     /// `Route_GetDestPoint` returns the end of the last consecutive valid
     /// subpath, starting at the followed subpath or the first one. A valid
     /// subpath (vslot `0x128`) has points.
     pub(crate) fn dest_point(&self) -> Option<[f32; 3]> {
-        let first = self.following.unwrap_or(0);
+        let first = self.current_index()?;
         self.subpaths
             .get(first..)?
             .iter()
@@ -242,7 +264,7 @@ pub(crate) struct ReplanRoute<'a> {
     pub(crate) follower: u64,
     /// Route `+0x48`, cleared by every replan.
     pub(crate) second_object: &'a mut u64,
-    /// Route `+0xA0..+0xA8`; `+0xA4` holds the length and `+0xA8` is cleared.
+    /// Saved route word, total length and remaining distance.
     pub(crate) route_words: &'a mut [u32; 3],
     pub(crate) goal: Option<&'a RouteGoal>,
     pub(crate) filter: &'a Filter,
@@ -273,9 +295,8 @@ impl ReplanRoute<'_> {
         }
     }
 
-    /// `Route_ReplanFromPosition` only needs the follower's pose when option2
-    /// `0x200` or `0x400` requests its facing. A missing follower (`None`) then
-    /// gives status 5.
+    /// An explicit start can use the nearby follower's facing. A completed
+    /// plan also projects the follower's actual position onto the first path.
     pub(crate) fn replan_from_position(
         mut self,
         position: [f32; 3],
@@ -297,7 +318,7 @@ impl ReplanRoute<'_> {
             }
         }
         let start = PlanStart::point(position, direction, level);
-        self.core(&[start], search)
+        self.core(&[start], follower, search)
     }
 
     /// `Route_Replan` starts at the follower's position. A missing follower
@@ -313,17 +334,20 @@ impl ReplanRoute<'_> {
         };
         let level = search.start_level(Some(self.follower), pose.position)?;
         let start = PlanStart::point(pose.position, self.follower_direction(&pose), level);
-        self.core(&[start], search)
+        self.core(&[start], follower, search)
     }
 
     /// Reset the route, search from the prepared start and assemble the result.
     fn core(
         &mut self,
         starts: &[PlanStart],
+        follower: Result<Option<FollowerPose>, Unsupported>,
         search: &mut dyn RouteSearch,
     ) -> Result<[u8; RESULT_SIZE], Unsupported> {
         self.state.subpaths = Arc::default();
         self.state.following = None;
+        self.state.loop_start = None;
+        self.state.progress.clear();
         self.state.end = None;
         self.route_words[1] = 0;
         self.route_words[2] = 0;
@@ -408,6 +432,10 @@ impl ReplanRoute<'_> {
                     .then(|| flat_forward(candidate.direction)),
             });
             self.route_words[1] = plan.length.to_bits();
+            if let Some(follower) = follower? {
+                let distance = plan.subpaths[0].event_distance(follower.position)?;
+                self.route_words[2] = (plan.length - distance).to_bits();
+            }
             result.distance = plan.length;
         } else if !plan.subpaths.is_empty() {
             if let Some(failure) = plan.failure {

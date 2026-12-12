@@ -1,0 +1,405 @@
+//! Drive the route controllers once per simulated interval. No script callback
+//! runs while the reader or a payload borrow is held.
+
+use super::{
+    motion::Progress, placement, route_animation, segments, Body, Follower, Reader, RoutingPath,
+    SavedPayload, Unsupported, READERS,
+};
+use crate::{
+    route_event_bridge::Event,
+    saved_native_reader::{camera, record_unimplemented_in},
+    saved_routes::progress::Notice,
+};
+use oh_world::native_objects::{rotate_vector, NativeTransform};
+use std::io::Write;
+
+#[cfg(test)]
+pub(in crate::saved_native_reader) mod tests;
+
+#[derive(Default)]
+pub(in crate::saved_native_reader) struct TravelClock {
+    interval: f32,
+    elapsed: f32,
+}
+
+impl TravelClock {
+    fn due(&mut self, seconds: f32, speed: f32) -> bool {
+        if self.interval <= 0. || speed == 0. {
+            return false;
+        }
+        self.elapsed += seconds;
+        if self.elapsed > self.interval {
+            self.elapsed -= self.interval;
+            return true;
+        }
+        false
+    }
+}
+
+pub(crate) fn set_travel_interval(guid: u64, interval: f32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h))
+        .is_some_and(|o| o.spatial.steering)
+    {
+        reader.routes.intervals.insert(
+            guid,
+            TravelClock {
+                interval,
+                elapsed: 0.,
+            },
+        );
+    }
+}
+
+pub(super) struct Segments {
+    announced: bool,
+    completed: Option<u32>,
+}
+
+impl Segments {
+    pub(super) fn new(announced: bool, completed: Option<u32>) -> Self {
+        Self {
+            announced,
+            completed,
+        }
+    }
+
+    fn changes(
+        &self,
+        path: &RoutingPath,
+        index: usize,
+        simple: bool,
+    ) -> Result<Vec<[u32; 2]>, Unsupported> {
+        if !path.interest_segments.is_empty() {
+            return Err(Unsupported);
+        }
+        let segment = path.nodes.get(index).ok_or(Unsupported)?.segment;
+        let last = index + 1 == path.nodes.len();
+        let limit = segment
+            .checked_add(u32::from(simple && last))
+            .ok_or(Unsupported)?;
+        let mut changes = Vec::new();
+        if !self.announced && self.completed.is_none() {
+            changes.push([u32::MAX, 0]);
+        }
+        let start = self.completed.map_or(0, |s| s.saturating_add(1));
+        for from in start..limit {
+            changes.push([from, if last { u32::MAX } else { from + 1 }]);
+        }
+        Ok(changes)
+    }
+
+    fn accept(&mut self, from: u32) {
+        if from == u32::MAX {
+            self.announced = true;
+        } else {
+            self.completed = Some(from);
+        }
+    }
+}
+
+fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported> {
+    reader
+        .world
+        .saved_world_transform(guid)
+        .or_else(|| {
+            reader
+                .world
+                .get(reader.world.handle_for_guid(guid)?)?
+                .world_transform()
+        })
+        .ok_or(Unsupported)
+}
+
+fn blocked(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {
+    let actor = &reader.routes.followers[&guid];
+    if actor.body != Body::Simple {
+        return Ok(false);
+    }
+    let Some(SavedPayload::Route(route)) = reader.payloads.get(actor.slot).and_then(Option::as_ref)
+    else {
+        return Err(Unsupported);
+    };
+    let route = route.try_borrow().map_err(|_| Unsupported)?;
+    super::super::obstruction::near_end(
+        reader,
+        guid,
+        transform(reader, guid)?.position,
+        actor.paths.get(actor.index..).ok_or(Unsupported)?,
+        actor.motion.distance(),
+        &route,
+        actor.animation.age_species(),
+    )
+}
+
+fn publish_distance(
+    payloads: &mut [Option<SavedPayload>],
+    actor: &Follower,
+    distance: f32,
+) -> Result<(), Unsupported> {
+    let Some(SavedPayload::Route(route)) = payloads.get_mut(actor.slot).and_then(Option::as_mut)
+    else {
+        return Err(Unsupported);
+    };
+    route
+        .get_mut()
+        .publish_distance(&actor.paths, actor.index, distance, actor.motion.cursor);
+    Ok(())
+}
+
+fn changes(reader: &mut Reader, guid: u64, seconds: f32) -> Result<Vec<[u32; 2]>, Unsupported> {
+    let actor = &reader.routes.followers[&guid];
+    let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
+    let simple = actor.body == Body::Simple;
+    let mut controller = actor.motion.clone();
+    // Only a simple controller derives its index from the current pose.
+    // Keep the body untouched until all callbacks have had a chance to stop it.
+    let index = if simple {
+        let pose = transform(reader, guid)?;
+        let progress =
+            controller.step(path, seconds, actor.stop.mode, pose.position, pose.rotation)?;
+        publish_distance(&mut reader.payloads, actor, progress.distance)?;
+        progress.projected.ok_or(Unsupported)?
+    } else {
+        controller.controller_index(path)?
+    };
+    actor.segments.changes(path, index, simple)
+}
+
+fn advance(
+    reader: &mut Reader,
+    guid: u64,
+    seconds: f32,
+    time: u64,
+) -> Result<(Progress, Option<Notice>, bool), Unsupported> {
+    let old = transform(reader, guid)?;
+    let actor = &reader.routes.followers[&guid];
+    let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
+    let mut motion = actor.motion.clone();
+    if actor.body != Body::Simple {
+        motion.controller_index(path)?;
+    }
+    let p = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation)?;
+    let lost = placement::apply(reader, guid, p.position, p.rotation)?;
+    let actor = reader.routes.followers.get_mut(&guid).ok_or(Unsupported)?;
+    actor.motion = motion;
+    publish_distance(&mut reader.payloads, actor, p.distance)?;
+    let notice = if p.stopped {
+        Some(Notice::Stopped(2))
+    } else if p.finished {
+        Some(Notice::Stopped(3))
+    } else if reader
+        .routes
+        .intervals
+        .get_mut(&guid)
+        .is_some_and(|c| c.due(seconds, actor.animation.speed))
+    {
+        let [x, y, z] = std::array::from_fn(|i| p.position[i] - old.position[i]);
+        let ([dx, dy, dz, _], length) = segments::normalize([x, y, z, 0.]);
+        let direction = if length > super::EPSILON {
+            [dx, dy, dz]
+        } else {
+            rotate_vector(p.rotation, [0., 0., 1.])
+        };
+        Some(Notice::Travel(direction))
+    } else {
+        None
+    };
+    if reader.routes.trace.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_STEP slot={} follower={guid:016X} time={time} seconds={seconds} index={} distance={} position={:?} stopped={} finished={}",
+            actor.slot, actor.index, p.distance, p.position, p.stopped, p.finished
+        );
+    }
+    Ok((p, notice, lost))
+}
+
+/// An event handler may destroy a follower or start a replacement even when
+/// both the object id and the payload slot remain unchanged.
+#[derive(Clone, Copy)]
+struct Run {
+    mount: u32,
+    guid: u64,
+    id: u64,
+    handle: u32,
+}
+
+impl Run {
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&mut Reader) -> Result<T, Unsupported>,
+    ) -> Result<Option<T>, Unsupported> {
+        let mut readers = READERS.lock().map_err(|_| Unsupported)?;
+        let Some(reader) = readers.active.as_mut().filter(|r| r.handle == self.mount) else {
+            return Ok(None);
+        };
+        if !reader
+            .routes
+            .followers
+            .get(&self.guid)
+            .is_some_and(|actor| actor.run == self.id)
+        {
+            return Ok(None);
+        }
+        f(reader).map(Some)
+    }
+
+    fn event(&self, reader: &mut Reader, notice: Notice) -> Result<Event, Unsupported> {
+        let slot = reader.routes.followers[&self.guid].slot;
+        let pos = reader
+            .world
+            .world_pose(self.guid)
+            .ok_or(Unsupported)?
+            .position;
+        let Some(SavedPayload::Route(route)) =
+            reader.payloads.get_mut(slot).and_then(Option::as_mut)
+        else {
+            return Err(Unsupported);
+        };
+        let event = route.get_mut().notification(self.guid, notice, pos)?;
+        if reader.routes.trace.is_some() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "ROUTE_EVENT slot={slot} follower={:016X} kind={} data={:?} travelled={} remaining={}",
+                self.guid, event.kind, event.data, event.travelled, event.remaining
+            );
+        }
+        Ok(event)
+    }
+
+    fn report(
+        &self,
+        notice: Notice,
+        send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
+    ) -> Result<(), Unsupported> {
+        if let Some(event) = self.with(|reader| self.event(reader, notice))? {
+            send(event)?;
+        }
+        Ok(())
+    }
+
+    fn play(
+        &self,
+        time: u64,
+        seconds: f32,
+        send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
+    ) -> Result<(), Unsupported> {
+        if self.with(|r| blocked(r, self.guid))? == Some(true) {
+            self.report(Notice::Obstructed, send)?;
+        }
+        let Some(changes) = self.with(|r| changes(r, self.guid, seconds))? else {
+            return Ok(());
+        };
+        for [from, to] in changes {
+            self.report(Notice::Segment(from, to), send)?;
+            let accepted = self.with(|reader| {
+                let actor = reader
+                    .routes
+                    .followers
+                    .get_mut(&self.guid)
+                    .ok_or(Unsupported)?;
+                let Some(SavedPayload::Route(route)) =
+                    reader.payloads.get_mut(actor.slot).and_then(Option::as_mut)
+                else {
+                    return Err(Unsupported);
+                };
+                actor.segments.accept(from);
+                route
+                    .get_mut()
+                    .publish_segment(&actor.paths, actor.index, from);
+                Ok(())
+            })?;
+            if accepted.is_none() {
+                return Ok(());
+            }
+        }
+        let Some((progress, notice, lost)) = self.with(|r| advance(r, self.guid, seconds, time))?
+        else {
+            return Ok(());
+        };
+        if lost {
+            camera::disable_object_follow();
+        }
+        if let Some(notice) = notice {
+            self.report(notice, send)?;
+        }
+        if progress.finished || progress.stopped {
+            // The stop listener can still target the old body. The arrival
+            // listener runs after detachment and may start a new route.
+            let arrival = self.with(|r| {
+                let event = progress
+                    .finished
+                    .then(|| self.event(r, Notice::Destination))
+                    .transpose()?;
+                route_animation::clear_body(r, self.guid);
+                r.routes.followers.remove(&self.guid);
+                Ok(event)
+            })?;
+            if let Some(event) = arrival.flatten() {
+                send(event)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn runs() -> Result<Vec<Run>, Unsupported> {
+    let readers = READERS.lock().map_err(|_| Unsupported)?;
+    let Some(reader) = readers.active.as_ref() else {
+        return Ok(Vec::new());
+    };
+    if reader.routes.trace.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_DISPATCH followers={}",
+            reader.routes.followers.len()
+        );
+    }
+    let mut runs = reader
+        .routes
+        .followers
+        .iter()
+        .map(|(&guid, Follower { run, .. })| {
+            Ok(Run {
+                mount: reader.handle,
+                guid,
+                id: *run,
+                handle: reader.world.handle_for_guid(guid).ok_or(Unsupported)?,
+            })
+        })
+        .collect::<Result<Vec<_>, Unsupported>>()?;
+    // Steering adds components at the head. The world allocates handles in
+    // creation order, including dynamic objects added after mounting the save.
+    runs.sort_unstable_by_key(|a| std::cmp::Reverse(a.handle));
+    Ok(runs)
+}
+
+pub(crate) fn advance_routes(time: u64, seconds: f32) -> bool {
+    if !seconds.is_finite() || seconds <= 0. {
+        return false;
+    }
+    let Ok(runs) = runs() else {
+        return false;
+    };
+    for run in runs {
+        if run.play(time, seconds, &mut Event::deliver).is_err() {
+            // A failing arrival callback has no follower left to look up.
+            if let Ok(mut readers) = READERS.lock() {
+                if let Some(reader) = readers.active.as_mut().filter(|r| r.handle == run.mount) {
+                    record_unimplemented_in(reader, "Route_AdvanceFollowingRoute");
+                }
+            }
+            return false;
+        }
+    }
+    true
+}

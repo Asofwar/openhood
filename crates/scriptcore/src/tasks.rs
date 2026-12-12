@@ -266,6 +266,9 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
             {
                 return ERROR;
             }
+            if !crate::game_time::dispatch_routes(&tasks().runtime) {
+                return ERROR;
+            }
         }
         status(pass.map(|()| true))
     })

@@ -402,6 +402,7 @@ fn the_follower_retains_segments_after_replanning_the_route() {
     use crate::route_search::planner::path::PathNode;
     let mut route = Route::new(Some(goal(1)), filter(0, 0));
     let mut outcome = plan(true, Vec::new());
+    outcome.length = 5.;
     outcome.subpaths.push(RoutingPath {
         hash: 19,
         fields: [20, 21],
@@ -423,11 +424,19 @@ fn the_follower_retains_segments_after_replanning_the_route() {
         plan: Some(outcome),
         ..Fake::default()
     };
+    let follower = FollowerPose {
+        position: [1., 2., 5.],
+        forward: [0., 0., 1.],
+    };
     let result = route
         .frame()
-        .replan_from_position([1.0, 2.0, 3.0], Ok(None), &mut search)
+        .replan_from_position([1.0, 2.0, 3.0], Ok(Some(follower)), &mut search)
         .unwrap();
     assert_eq!(field(&result, 0), status::SUCCEEDED);
+    // The complete plan spans five meters. A follower two meters past
+    // the explicit start only has three left, before the first event.
+    assert_eq!(route.words[1], 5f32.to_bits());
+    assert_eq!(route.words[2], 3f32.to_bits());
     let running = Arc::clone(&route.state.subpaths);
     route.goal = None;
     route
@@ -562,6 +571,9 @@ fn the_dest_point_follows_the_leading_valid_subpaths() {
     Arc::make_mut(&mut state.subpaths)[0].nodes.clear();
     assert_eq!(state.dest_point(), None);
     state.following = Some(3);
+    // Only a cyclic route consults the explicitly selected path.
+    assert_eq!(state.dest_point(), None);
+    state.loop_start = Some(0);
     assert_eq!(state.dest_point(), Some([8.0; 3]));
     state.following = Some(4);
     assert_eq!(state.dest_point(), None);

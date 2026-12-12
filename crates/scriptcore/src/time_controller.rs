@@ -13,7 +13,11 @@ use crate::{
     saved_world_objects::resource_substitutions::VisualBinding,
 };
 
-pub(super) enum ClockSource {
+type RigBytes<'a> = (Tgi, Cow<'a, [u8]>);
+
+/// Saved Animation resources and refreshed visual bindings use the same
+/// precedence for clocks and for a vehicle's rest pose.
+pub(super) enum RigSource {
     SavedRig(Tgi),
     Visual {
         visual: Option<Tgi>,
@@ -22,7 +26,7 @@ pub(super) enum ClockSource {
     },
 }
 
-impl ClockSource {
+impl RigSource {
     pub(super) fn new(
         rig: Option<Tgi>,
         visual: Option<Tgi>,
@@ -41,24 +45,31 @@ impl ClockSource {
 
     fn load<'a>(
         self,
-        mut read: impl FnMut(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
+        read: impl FnMut(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
     ) -> Result<TimeController> {
+        let Some((key, bytes)) = self.rig_bytes(read)? else {
+            return Ok(TimeController::default());
+        };
+        TimeController::from_rig(key, &bytes).with_context(|| format!("read clock rig {key}"))
+    }
+
+    pub(super) fn rig_bytes<'a>(
+        self,
+        mut read: impl FnMut(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
+    ) -> Result<Option<RigBytes<'a>>> {
         match self {
             Self::SavedRig(key) => {
                 // Animation v7 clears the prior rig, then queries the RIG interface.
                 if key.type_id == types::RIG {
-                    if let Some(bytes) = read(key)? {
-                        return TimeController::from_rig(key, &bytes)
-                            .with_context(|| format!("read saved animation rig {key}"));
-                    }
+                    return Ok(read(key)?.map(|bytes| (key, bytes)));
                 }
-                Ok(TimeController::default())
+                Ok(None)
             }
             Self::Visual {
                 visual,
                 catalog,
                 binding,
-            } => load_rig(visual, catalog, binding, read),
+            } => visual_rig(visual, catalog, binding, read).map(Some),
         }
     }
 }
@@ -146,12 +157,12 @@ pub(super) fn catalog_proxy<'a>(
     Ok(key)
 }
 
-fn load_rig<'a>(
+fn visual_rig<'a>(
     visual: Option<Tgi>,
     catalog: Option<Tgi>,
     binding: VisualBinding,
     mut read: impl FnMut(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
-) -> Result<TimeController> {
+) -> Result<RigBytes<'a>> {
     let proxy = match binding {
         VisualBinding::Stored => visual.context("object has no stored visual resource")?,
         VisualBinding::RefreshPrimary => {
@@ -176,8 +187,8 @@ fn load_rig<'a>(
     } else {
         (proxy, bytes)
     };
-    ensure!(key.type_id == types::RIG, "unsupported clock visual {key}");
-    TimeController::from_rig(key, &bytes).with_context(|| format!("read clock rig {key}"))
+    ensure!(key.type_id == types::RIG, "unsupported rig visual {key}");
+    Ok((key, bytes))
 }
 
 pub(crate) fn create(guid: u64) {
@@ -222,6 +233,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_saved_rig_and_a_direct_model_share_the_resource_reader() -> Result<()> {
+        let key = Tgi {
+            type_id: types::RIG,
+            group: 5,
+            instance: 17,
+        };
+        let proxy = Tgi {
+            type_id: types::VPXY,
+            ..key
+        };
+        for source in [
+            RigSource::new(Some(key), Some(proxy), None, VisualBinding::Stored),
+            RigSource::new(None, Some(key), None, VisualBinding::Stored),
+        ] {
+            let loaded = source.rig_bytes(|requested| {
+                assert_eq!(requested, key);
+                Ok(Some(Cow::Borrowed(&[3, 5, 7])))
+            })?;
+            let (id, bytes) = loaded.unwrap();
+            assert_eq!(id, key);
+            assert_eq!(bytes.as_ref(), [3, 5, 7]);
+        }
+        let invalid = RigSource::new(Some(proxy), Some(key), None, VisualBinding::Stored);
+        assert!(invalid.rig_bytes(|_| unreachable!())?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn missing_saved_rig_clears_tracks_without_loading_the_header_proxy() -> Result<()> {
         let rig = Tgi {
             type_id: types::RIG,
@@ -232,7 +271,7 @@ mod tests {
             type_id: types::VPXY,
             ..rig
         };
-        let source = ClockSource::new(Some(rig), Some(proxy), None, VisualBinding::Stored);
+        let source = RigSource::new(Some(rig), Some(proxy), None, VisualBinding::Stored);
         let mut requests = Vec::new();
         let mut controller = source.load(|key| {
             requests.push(key);
@@ -338,7 +377,7 @@ mod tests {
                 instance: 0x47fe_78d4_10d2_4705
             }
         );
-        let mut alarm_clock = ClockSource::new(
+        let mut alarm_clock = RigSource::new(
             alarm.animation_rig,
             alarm.visual,
             alarm.catalog,
@@ -372,7 +411,8 @@ mod tests {
             assert_eq!([x, y], [0., 0.]);
             assert!((z + quarter).abs() < 1e-6 && (w - quarter).abs() < 1e-6);
         }
-        let mut controller = load_rig(city_hall.visual, city_hall.catalog, binding, read)?;
+        let mut controller =
+            RigSource::new(None, city_hall.visual, city_hall.catalog, binding).load(read)?;
         assert_eq!(controller.bones.len(), 13);
         let hands = [(629045472, 60.0), (1323598970, 720.0)];
         for (hash, period) in hands {
@@ -387,13 +427,18 @@ mod tests {
                 instance,
             };
             let mut controller =
-                load_rig(None, Some(catalog), VisualBinding::RefreshPrimary, read)?;
+                RigSource::new(None, None, Some(catalog), VisualBinding::RefreshPrimary)
+                    .load(read)?;
             for (hash, period) in hands {
                 controller.set_period(hash, period)?;
                 assert!(controller.rotation_at(hash, 900.0).is_some());
             }
             assert_eq!(controller.periods.len(), 2);
-            assert!(load_rig(Some(authored), Some(catalog), VisualBinding::Stored, read).is_err());
+            assert!(
+                RigSource::new(None, Some(authored), Some(catalog), VisualBinding::Stored)
+                    .load(read)
+                    .is_err()
+            );
         }
         Ok(())
     }

@@ -454,12 +454,132 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u32")],
                 "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.is_active()).unwrap_or(false))",
             ),
+            ("ScriptCore.Route", "Route_GetLastCompletedSegment") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.last_completed_segment()).unwrap_or(0)",
+            ),
+            ("ScriptCore.Route", "Route_GetDistanceRemaining") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.distance_remaining()).unwrap_or(0.)",
+            ),
+            ("ScriptCore.Route", "Route_IsPointObstructedBySim") => (
+                Scalar("u64"), &[Scalar("u32"), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::route_sim_obstruction(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
+            ("ScriptCore.Route", "Route_GetDestinationObstruction") => (
+                Scalar("u64"), &[Scalar("u32")],
+                "crate::saved_native_reader::route_destination_obstruction(_arg0)",
+            ),
+            ("ScriptCore.Route", "Route_GetObstructionAtPoint") => (
+                Scalar("u64"), &[Scalar("u32"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
+                "crate::saved_native_reader::route_point_obstruction(_arg0, [_arg1, _arg2, _arg3])",
+            ),
             ("ScriptCore.Random", "Random_NextDoubleImpl") => (
                 Scalar("f64"), &[], "crate::random::next_double()",
             ),
+            ("ScriptCore.Route", "Route_SetLoopStart") => (
+                Void, &[Scalar("u32"), Scalar("i32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.set_loop_start(_arg1));",
+            ),
+            ("ScriptCore.Route", "Route_IsLoop") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.is_loop()).unwrap_or(false))",
+            ),
+            ("ScriptCore.Route", "Route_PopPath") => (
+                Void, &[Scalar("u32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.pop_path());",
+            ),
+            ("ScriptCore.Route", "Route_ResetCurrentPath") => (
+                Void, &[Scalar("u32")],
+                "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.reset_current_path());",
+            ),
+            ("ScriptCore.Route", "Route_GetPathDistanceRemaining") => (
+                Scalar("f32"), &[Scalar("u32"), Scalar("u32")],
+                "crate::saved_routes::selection::path_remaining(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Route", "Route_GetNumPaths") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.num_paths()).unwrap_or(0)",
+            ),
+            ("ScriptCore.Route", "Route_GetNumNodes") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.num_nodes()).unwrap_or(0)",
+            ),
+            ("ScriptCore.Route", "Route_GetDistanceBetweenSegments") => (
+                Scalar("f32"), &[Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.distance_between(_arg1, _arg2)).unwrap_or(0.)",
+            ),
+            ("ScriptCore.Route", "Route_CreateSegmentAtDistanceBeforeEndOfRoute") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::saved_native_reader::create_segment_before_route_end(_arg0, _arg1);",
+            ),
+            ("ScriptCore.Route", "Route_GetPointAtDistanceOnPathway") => (
+                Void, &[Scalar("u32"), Scalar("f32"), Pointer, Pointer, Pointer],
+                "unsafe { crate::native::write_route_sample(_arg0, _arg1, _arg2, _arg3, _arg4, false); }",
+            ),
+            ("ScriptCore.Route", "Route_GetPointAtDistanceOnRoute") => (
+                Void, &[Scalar("u32"), Scalar("f32"), Pointer, Pointer, Pointer],
+                "unsafe { crate::native::write_route_sample(_arg0, _arg1, _arg2, _arg3, _arg4, true); }",
+            ),
+            ("ScriptCore.Route", "Route_GetNumSegments") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.num_segments()).unwrap_or(0)",
+            ),
+            ("ScriptCore.Route", "Route_GetRouteLength") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.route_length()).unwrap_or(0.)",
+            ),
+            ("ScriptCore.Route", "Route_GetPathLength") => (
+                Scalar("f32"), &[Scalar("u32"), Scalar("u32")],
+                "crate::saved_native_reader::with_route(_arg0, |route| route.path_length(_arg1)).unwrap_or(0.)",
+            ),
+            ("ScriptCore.Route", "Route_GetPathData") => (
+                AbiKind::Aggregate(32), &[Scalar("u32"), Scalar("u32")],
+                "NativeAggregate32(crate::saved_native_reader::with_route(_arg0, |route| route.path_data(_arg1)).unwrap_or([0; 32]))",
+            ),
+            ("ScriptCore.Route", "Route_GetSegmentIdAtIndex") => (
+                Scalar("u32"), &[Scalar("u32"), Scalar("u32")],
+                "crate::saved_routes::paths::segment_id(_arg0, _arg1)",
+            ),
+            ("ScriptCore.Route", "Route_GetSegmentAtDistanceBeforeEnd") => (
+                Scalar("u32"), &[Scalar("u32"), Scalar("f32"), Scalar("i8")],
+                "crate::saved_native_reader::route_segment_before(_arg0, None, _arg1, _arg2 != 0)",
+            ),
+            ("ScriptCore.Route", "Route_GetSegmentAtDistanceBeforeSegment") => (
+                Scalar("u32"), &[Scalar("u32"), Scalar("u32"), Scalar("f32"), Scalar("i8")],
+                "crate::saved_native_reader::route_segment_before(_arg0, Some(_arg1), _arg2, _arg3 != 0)",
+            ),
             ("ScriptCore.Route", "Route_GetPathStartPoint") => (
                 Void, &[Scalar("u32"), Scalar("u32"), Pointer],
-                "unsafe { crate::native::write_route_path_start(_arg0, _arg1, _arg2) }",
+                "unsafe { crate::native::write_route_vector(_arg0, _arg1, _arg2, crate::saved_routes::paths::Vector::PathStart); }",
+            ),
+            ("ScriptCore.Route", "Route_GetPathEndPoint") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_vector(_arg0, _arg1, _arg2, crate::saved_routes::paths::Vector::PathEnd); }",
+            ),
+            ("ScriptCore.Route", "Route_GetPathStartDirection") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_vector(_arg0, _arg1, _arg2, crate::saved_routes::paths::Vector::PathStartDirection); }",
+            ),
+            ("ScriptCore.Route", "Route_GetPathEndDirection") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_vector(_arg0, _arg1, _arg2, crate::saved_routes::paths::Vector::PathEndDirection); }",
+            ),
+            ("ScriptCore.Route", "Route_GetSegmentStartPoint") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_vector(_arg0, _arg1, _arg2, crate::saved_routes::paths::Vector::SegmentStart) }",
+            ),
+            ("ScriptCore.Route", "Route_GetSegmentEndPoint") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_vector(_arg0, _arg1, _arg2, crate::saved_routes::paths::Vector::SegmentEnd) }",
+            ),
+            ("ScriptCore.Route", "Route_GetSegmentStartDirection") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_vector(_arg0, _arg1, _arg2, crate::saved_routes::paths::Vector::SegmentStartDirection) }",
+            ),
+            ("ScriptCore.Route", "Route_GetSegmentEndDirection") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Pointer],
+                "unsafe { crate::native::write_route_vector(_arg0, _arg1, _arg2, crate::saved_routes::paths::Vector::SegmentEndDirection) }",
             ),
             ("ScriptCore.Route", "Route_DestroyRoute") => (
                 Void, &[Scalar("u32")], "crate::saved_native_reader::release_object(_arg0, 0x25);",
@@ -751,6 +871,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), AbiKind::WideString],
                 "unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_SetTravellingEventInterval") => (
+                Void, &[Scalar("u64"), Scalar("f32")],
+                "crate::saved_native_reader::set_travel_interval(_arg0, _arg1);",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_SetCarSpeed") => (
                 Void, &[Scalar("u64"), Scalar("f32")],
                 "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::Speed(_arg1));",
@@ -762,6 +886,10 @@ fn native_forwarder(
             ("ScriptCore.RouteManager", "RouteManager_SetFadePriority") => (
                 Void, &[Scalar("u64"), Scalar("u32")],
                 "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::FadePriority(_arg1));",
+            ),
+            ("ScriptCore.RouteManager", "RouteManager_SetIsPlayerObject") => (
+                Void, &[Scalar("u64"), Scalar("i32")],
+                "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::PlayerObject(_arg1 as u8 != 0));",
             ),
             ("ScriptCore.RouteManager", "RouteManager_SetRouteSoundSpec") => (
                 Void, &[Scalar("u64"), AbiKind::WideString, AbiKind::WideString],
@@ -3619,8 +3747,127 @@ mod tests {
     }
 
     #[test]
+    fn binds_indexed_path_and_segment_queries() {
+        let input = [
+            ("PopPath", "void", 1, "route.pop_path()"),
+            ("ResetCurrentPath", "void", 1, "route.reset_current_path()"),
+            ("IsLoop", "i8", 1, "route.is_loop()"),
+            (
+                "GetPathDistanceRemaining",
+                "f32",
+                2,
+                "selection::path_remaining(_arg0, _arg1)",
+            ),
+            ("GetNumPaths", "u32", 1, "route.num_paths()"),
+            ("GetNumNodes", "u32", 1, "route.num_nodes()"),
+            ("GetNumSegments", "u32", 1, "route.num_segments()"),
+            ("GetRouteLength", "f32", 1, "route.route_length()"),
+            ("GetPathLength", "f32", 2, "route.path_length(_arg1)"),
+            (
+                "GetPathData",
+                "aggregate:32",
+                2,
+                "NativeAggregate32(crate::saved_native_reader::with_route",
+            ),
+            (
+                "GetSegmentIdAtIndex",
+                "u32",
+                2,
+                "paths::segment_id(_arg0, _arg1)",
+            ),
+            ("GetPathStartPoint", "void", 3, "Vector::PathStart)"),
+            ("GetPathEndPoint", "void", 3, "Vector::PathEnd)"),
+            (
+                "GetPathStartDirection",
+                "void",
+                3,
+                "Vector::PathStartDirection)",
+            ),
+            (
+                "GetPathEndDirection",
+                "void",
+                3,
+                "Vector::PathEndDirection)",
+            ),
+            ("GetSegmentStartPoint", "i8", 3, "Vector::SegmentStart)"),
+            ("GetSegmentEndPoint", "i8", 3, "Vector::SegmentEnd)"),
+            (
+                "GetSegmentStartDirection",
+                "i8",
+                3,
+                "Vector::SegmentStartDirection)",
+            ),
+            (
+                "GetSegmentEndDirection",
+                "i8",
+                3,
+                "Vector::SegmentEndDirection)",
+            ),
+        ];
+        let args = [
+            json!({"name":"route","kind":"u32"}),
+            json!({"name":"index","kind":"u32"}),
+            json!({"name":"result","kind":"ptr"}),
+        ];
+        for (query, ret, n, call) in input {
+            let entry = format!("Route_{query}");
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", &entry, ret);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Route");
+            declaration["arguments"] = json!(&args[..n]);
+            let source = generate_stubs(&json!([declaration]).to_string())
+                .unwrap()
+                .rust_source;
+            assert!(source.contains(call), "{entry}");
+            assert!(!source.contains("record_unimplemented"), "{entry}");
+        }
+    }
+
+    #[test]
     fn binds_the_replan_from_position_dest_point_and_stop_of_saved_routes() {
         for (entry, ret, arguments, call) in [
+            (
+                "Route_CreateSegmentAtDistanceBeforeEndOfRoute",
+                "void",
+                json!([{"name":"route","kind":"u32"},{"name":"distance","kind":"f32"}]),
+                "create_segment_before_route_end(_arg0, _arg1)",
+            ),
+            (
+                "Route_GetDistanceBetweenSegments",
+                "f32",
+                json!([{"name":"route","kind":"u32"},{"name":"start","kind":"u32"},{"name":"end","kind":"u32"}]),
+                "route.distance_between(_arg1, _arg2)",
+            ),
+            (
+                "Route_GetPointAtDistanceOnPathway",
+                "void",
+                json!([{"name":"route","kind":"u32"},{"name":"distance","kind":"f32"},{"name":"point","kind":"ptr"},{"name":"direction","kind":"ptr"},{"name":"index","kind":"ptr"}]),
+                "write_route_sample(_arg0, _arg1, _arg2, _arg3, _arg4, false)",
+            ),
+            (
+                "Route_GetPointAtDistanceOnRoute",
+                "void",
+                json!([{"name":"route","kind":"u32"},{"name":"distance","kind":"f32"},{"name":"point","kind":"ptr"},{"name":"direction","kind":"ptr"},{"name":"index","kind":"ptr"}]),
+                "write_route_sample(_arg0, _arg1, _arg2, _arg3, _arg4, true)",
+            ),
+            (
+                "Route_GetSegmentAtDistanceBeforeEnd",
+                "u32",
+                json!([{"name":"route","kind":"u32"},{"name":"distance","kind":"f32"},{"name":"create","kind":"i8"}]),
+                "route_segment_before(_arg0, None, _arg1, _arg2 != 0)",
+            ),
+            (
+                "Route_GetSegmentAtDistanceBeforeSegment",
+                "u32",
+                json!([{"name":"route","kind":"u32"},{"name":"segment","kind":"u32"},{"name":"distance","kind":"f32"},{"name":"create","kind":"i8"}]),
+                "route_segment_before(_arg0, Some(_arg1), _arg2, _arg3 != 0)",
+            ),
+            (
+                "Route_SetLoopStart",
+                "void",
+                json!([{"name":"route","kind":"u32"},{"name":"startPathIndex","kind":"i32"}]),
+                "route.set_loop_start(_arg1)",
+            ),
             (
                 "Route_ReplanFromPosition",
                 "aggregate:72",
@@ -3650,6 +3897,37 @@ mod tests {
                 "i8",
                 json!([{"name":"route", "kind":"u32"}]),
                 "route.is_active()).unwrap_or(false)",
+            ),
+            (
+                "Route_GetLastCompletedSegment",
+                "u32",
+                json!([{"name": "route", "kind": "u32"}]),
+                "route.last_completed_segment()).unwrap_or(0)",
+            ),
+            (
+                "Route_GetDistanceRemaining",
+                "f32",
+                json!([{"name": "route", "kind": "u32"}]),
+                "route.distance_remaining()).unwrap_or(0.)",
+            ),
+            (
+                "Route_IsPointObstructedBySim",
+                "u64",
+                json!([{"name":"route", "kind":"u32"}, {"name":"point", "kind":"aggregate:12"}]),
+                "route_sim_obstruction(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
+            (
+                "Route_GetDestinationObstruction",
+                "u64",
+                json!([{"name":"route", "kind":"u32"}]),
+                "route_destination_obstruction(_arg0)",
+            ),
+            (
+                "Route_GetObstructionAtPoint",
+                "u64",
+                json!([{"name":"route", "kind":"u32"}, {"name":"x", "kind":"f32"},
+                    {"name":"y", "kind":"f32"}, {"name":"z", "kind":"f32"}]),
+                "route_point_obstruction(_arg0, [_arg1, _arg2, _arg3])",
             ),
         ] {
             let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, ret);
@@ -3689,9 +3967,21 @@ mod tests {
             ),
             (
                 "ScriptCore.RouteManager",
+                "RouteManager_SetTravellingEventInterval",
+                json!([{"name":"guid","kind":"u64"},{"name":"interval","kind":"f32"}]),
+                "crate::saved_native_reader::set_travel_interval(_arg0, _arg1);",
+            ),
+            (
+                "ScriptCore.RouteManager",
                 "RouteManager_SetCarSpeedGlobalMultiplier",
                 json!([{"name": "m", "kind": "f32"}]),
                 "let _ = _arg0;",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_SetIsPlayerObject",
+                json!([{"name": "guid", "kind": "u64"}, {"name": "state", "kind": "i32"}]),
+                "update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::PlayerObject(_arg1 as u8 != 0))",
             ),
             (
                 "ScriptCore.GameUtils",
