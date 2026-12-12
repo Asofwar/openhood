@@ -14,7 +14,7 @@ namespace OpenHood.Compat
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int UiEventSink(uint window, uint type, uint source, uint destination,
-            int arg1, int arg2, int arg3);
+            int arg1, int arg2, int arg3, float left, float top, float right, float bottom);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_ui_enable_events", ExactSpelling = true)]
         private static extern int EnableNative(IntPtr callback);
@@ -27,11 +27,12 @@ namespace OpenHood.Compat
 
         /// <summary>
         /// Calls <c>UIManager.ProcessEventCallback</c> as TS3W's event post does: the float
-        /// arguments are zero, the result starts false and the text is null. A script fault is
+        /// arguments carry the window area for message 0xF and are zero otherwise, the result
+        /// starts false and the text is null. A script fault is
         /// reported and the event is treated as unhandled, as the native host continues.
         /// </summary>
         private static int Dispatch(uint window, uint type, uint source, uint destination,
-            int arg1, int arg2, int arg3)
+            int arg1, int arg2, int arg3, float left, float top, float right, float bottom)
         {
             try
             {
@@ -39,7 +40,7 @@ namespace OpenHood.Compat
                 var arguments = new object[]
                 {
                     window, type, source, destination, arg1, arg2, arg3,
-                    0f, 0f, 0f, 0f, false, null
+                    left, top, right, bottom, false, null
                 };
                 object handled = method.Invoke(null, arguments);
                 return handled is bool && (bool)handled ? 1 : 0;

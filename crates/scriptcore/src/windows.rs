@@ -123,9 +123,10 @@ const UI_HIERARCHY: [(u32, u32, bool); 19] = [
 static WINDOWS: LazyLock<Mutex<WindowRegistry>> =
     LazyLock::new(|| Mutex::new(WindowRegistry::new()));
 
-/// `UIManager.ProcessEventCallback` without its float, result and text
-/// arguments, which TS3W passes as zero, false and null for these events.
-type ScriptEventSink = extern "system" fn(u32, u32, u32, u32, i32, i32, i32) -> i32;
+/// `UIManager.ProcessEventCallback` without its result and text
+/// arguments, which TS3W passes as false and null for these events.
+type ScriptEventSink =
+    extern "system" fn(u32, u32, u32, u32, i32, i32, i32, f32, f32, f32, f32) -> i32;
 
 static SCRIPT_EVENTS: OnceLock<ScriptEventSink> = OnceLock::new();
 
@@ -140,8 +141,10 @@ pub extern "system" fn oh_ui_enable_events(sink: Option<ScriptEventSink>) -> i32
 }
 
 /// One call of `0x7801E0`: the window whose script receives the event, the
-/// event type, the source and destination windows and the first argument.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// event type, the source and destination windows, the three integer
+/// arguments and the four floats, which only message `0xF` fills with the
+/// window area.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct UiEvent {
     window: u32,
     kind: u32,
@@ -150,6 +153,7 @@ struct UiEvent {
     argument: i32,
     second: i32,
     third: i32,
+    area: [f32; 4],
 }
 
 fn send_to_script(event: UiEvent) {
@@ -162,6 +166,10 @@ fn send_to_script(event: UiEvent) {
             event.argument,
             event.second,
             event.third,
+            event.area[0],
+            event.area[1],
+            event.area[2],
+            event.area[3],
         );
     }
 }
@@ -565,6 +573,8 @@ impl WindowRegistry {
         Some(area)
     }
 
+    /// `0x50CA50`: the requested area becomes the area in use, moved by
+    /// the procedures. A native window keeps its own area.
     fn place(&mut self, handle: u32) {
         if self
             .windows
@@ -579,17 +589,65 @@ impl WindowRegistry {
         }
     }
 
-    /// `0x513C40`: the window is placed again, then each child.
-    fn relayout(&mut self, handle: u32) {
+    /// `0x513C40` and `0x514950` for one window: the area in use becomes
+    /// the requested area moved by the procedures. An attached window that
+    /// registered message `0xF` gets it with that area (`0x50CA50`). Returns
+    /// the old area in use and the message.
+    fn place_and_notify(&mut self, handle: u32) -> Option<(Option<[f32; 4]>, Option<UiEvent>)> {
+        let window = self.windows.get(&handle)?;
+        let old = window.actual;
+        let attached = window.attached;
         self.place(handle);
-        let children = self
-            .windows
-            .get(&handle)
-            .map(|window| window.children.clone())
-            .unwrap_or_default();
-        for child in children {
-            self.relayout(child);
+        let event = match self.windows.get(&handle) {
+            Some(window) if attached && window.events.contains(&AREA_CHANGE_MESSAGE) => {
+                window.actual.map(|area| UiEvent {
+                    area,
+                    ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
+                })
+            }
+            _ => None,
+        };
+        Some((old, event))
+    }
+
+    /// The end of `0x514950` after its message: a changed size places
+    /// again the children with window flag `0x800`; whether other children
+    /// follow depends on fields (`+0x1F8`, `+0x1F9`) that OpenHood does not
+    /// keep, and a move without a size change depends on `+0x1F5` as well,
+    /// so their areas become unknown. Returns the children to place again.
+    /// Without the window manager (`+0x30`) `0x514950` only copies the
+    /// area.
+    fn children_after_move(&mut self, handle: u32, old: Option<[f32; 4]>) -> Vec<u32> {
+        let Some(window) = self.windows.get(&handle) else {
+            return Vec::new();
+        };
+        if !window.attached {
+            return Vec::new();
         }
+        let new = window.actual;
+        let children = window.children.clone();
+        let resized = match (old, new) {
+            (Some(old), Some(new)) => {
+                old[2] - old[0] != new[2] - new[0] || old[3] - old[1] != new[3] - new[1]
+            }
+            _ => true,
+        };
+        if !resized && old.map(|o| o[..2] == new.unwrap_or_default()[..2]) == Some(true) {
+            return Vec::new();
+        }
+        let mut again = Vec::new();
+        for child in children {
+            let follows = self
+                .windows
+                .get(&child)
+                .is_some_and(|window| window.flags & 0x800 != 0);
+            if resized && follows {
+                again.push(child);
+            } else {
+                self.forget(child);
+            }
+        }
+        again
     }
 
     fn forget(&mut self, handle: u32) {
@@ -599,49 +657,6 @@ impl WindowRegistry {
         window.actual = None;
         for child in window.children.clone() {
             self.forget(child);
-        }
-    }
-
-    /// `0x514950` after a new requested area. A changed size places again
-    /// the children with window flag `0x800`; whether other children follow
-    /// depends on fields (`+0x1F8`, `+0x1F9`) that OpenHood does not keep,
-    /// and a move without a size change depends on `+0x1F9` as well, so
-    /// their areas become unknown.
-    fn moved(&mut self, handle: u32) {
-        let Some(window) = self.windows.get(&handle) else {
-            return;
-        };
-        let old = window.actual;
-        let new = self.placed(handle);
-        // Without the window manager (`+0x30`) `0x514950` only copies the
-        // area.
-        let children = if window.attached {
-            window.children.clone()
-        } else {
-            Vec::new()
-        };
-        if let Some(window) = self.windows.get_mut(&handle) {
-            window.actual = new;
-        }
-        let resized = match (old, new) {
-            (Some(old), Some(new)) => {
-                old[2] - old[0] != new[2] - new[0] || old[3] - old[1] != new[3] - new[1]
-            }
-            _ => true,
-        };
-        if !resized && old.map(|o| o[..2] == new.unwrap_or_default()[..2]) == Some(true) {
-            return;
-        }
-        for child in children {
-            let follows = self
-                .windows
-                .get(&child)
-                .is_some_and(|window| window.flags & 0x800 != 0);
-            if resized && follows {
-                self.relayout(child);
-            } else {
-                self.forget(child);
-            }
         }
     }
 
@@ -949,6 +964,7 @@ fn load_event(kind: u32, source: u32) -> UiEvent {
         argument: 0,
         second: 0,
         third: 0,
+        area: [0.0; 4],
     }
 }
 
@@ -961,6 +977,41 @@ fn window_event(handle: u32, kind: u32, argument: i32) -> UiEvent {
         argument,
         second: 0,
         third: 0,
+        area: [0.0; 4],
+    }
+}
+
+/// `0x514950` after a new requested area. The message goes to the script
+/// before the children move, with no lock held.
+fn move_window(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
+    let Some((old, event)) = lock(windows).place_and_notify(handle) else {
+        return;
+    };
+    if let Some(event) = event {
+        events(event);
+    }
+    let again = lock(windows).children_after_move(handle, old);
+    for child in again {
+        relayout(windows, events, child);
+    }
+}
+
+/// `0x513C40`: the window is placed again (slot `0x94`, whose message
+/// `0xF` reaches the script), then each child.
+fn relayout(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
+    let event = lock(windows)
+        .place_and_notify(handle)
+        .and_then(|(_, event)| event);
+    if let Some(event) = event {
+        events(event);
+    }
+    let children = lock(windows)
+        .windows
+        .get(&handle)
+        .map(|window| window.children.clone())
+        .unwrap_or_default();
+    for child in children {
+        relayout(windows, events, child);
     }
 }
 
@@ -1008,9 +1059,23 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
         state
     };
     if area_change {
-        // `0x7801E0` passes the window area with this message, which the
-        // headless host does not lay out.
-        crate::saved_native_reader::record_unimplemented("UIManager_RegisterEventImpl");
+        // `0x7801E0` passes the area that the procedures before the script
+        // procedure produced. Without procedures it is the area in use.
+        let area = {
+            let registry = lock(windows);
+            registry
+                .windows
+                .get(&handle)
+                .filter(|window| !window.procedures)
+                .and_then(|window| window.actual)
+        };
+        match area {
+            Some(area) => events(UiEvent {
+                area,
+                ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
+            }),
+            None => crate::saved_native_reader::record_unimplemented("UIManager_RegisterEventImpl"),
+        }
     }
     for child in children {
         attach(windows, events, child);
@@ -2082,16 +2147,18 @@ fn set_uint32_with(
 }
 
 /// Whether moving an attached window could reach a procedure that
-/// OpenHood does not model or a script handler of the area change (message
-/// 0xF): `0x514950` sends it through `0x50CA50` and lays out the children
-/// again.
+/// OpenHood does not model: `0x514950` sends message 0xF through
+/// `0x50CA50` and lays out the children again. A script handler of that
+/// message beside layouts is not modelled either, because the area it gets
+/// depends on the procedure order (`0x515900`).
 fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
     let Some(window) = registry.windows.get(&handle) else {
         return false;
     };
     (window.procedures
-        && (window.layouts.is_empty() || window.layouts.contains(&LayoutProc::Other)))
-        || window.events.contains(&AREA_CHANGE_MESSAGE)
+        && (window.layouts.is_empty()
+            || window.layouts.contains(&LayoutProc::Other)
+            || window.events.contains(&AREA_CHANGE_MESSAGE)))
         || window
             .children
             .iter()
@@ -2141,8 +2208,8 @@ fn set_rect_float_with(
     if button {
         first_change_flag(window, handle, &mut sent);
     }
-    registry.moved(handle);
     deliver(registry, events, handle, sent);
+    move_window(windows, events, handle);
     true
 }
 
@@ -2578,6 +2645,69 @@ mod tests {
     }
 
     #[test]
+    fn the_script_gets_the_area_change_before_the_children_move() {
+        let mut registry = WindowRegistry::new();
+        let (parent, _) = registry.create(WINDOW_CLASS).unwrap();
+        let (child, _) = registry.create(WINDOW_CLASS).unwrap();
+        registry.insert_child(parent, child).unwrap();
+        for (handle, area) in [
+            (parent, [0.0, 0.0, 10.0, 10.0]),
+            (child, [1.0, 2.0, 3.0, 4.0]),
+        ] {
+            let window = registry.windows.get_mut(&handle).unwrap();
+            window.attached = true;
+            window.actual = Some(area);
+            window
+                .properties
+                .insert(AREA_PROPERTY, PropertyValue::Rect(area));
+            window.events.insert(AREA_CHANGE_MESSAGE);
+        }
+        registry.windows.get_mut(&child).unwrap().flags |= 0x800;
+        let windows = Mutex::new(registry);
+        let seen = RefCell::new(Vec::new());
+        let events = |event: UiEvent| {
+            // No lock is held, and the child has not moved yet when the
+            // parent's script runs.
+            let child_area = lock(&windows).windows[&child].actual;
+            seen.borrow_mut().push((event, child_area));
+        };
+        assert!(set_rect_float_with(
+            &windows,
+            &events,
+            parent,
+            AREA_PROPERTY,
+            [5.0, 5.0, 25.0, 25.0]
+        ));
+        let area_change = |handle, area| UiEvent {
+            area,
+            ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
+        };
+        let child_area = Some([1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            seen.into_inner(),
+            vec![
+                (area_change(parent, [5.0, 5.0, 25.0, 25.0]), child_area),
+                (area_change(child, [1.0, 2.0, 3.0, 4.0]), child_area),
+            ]
+        );
+        // Beside a layout the area the script gets depends on the
+        // procedure order, which is not modelled.
+        {
+            let mut registry = lock(&windows);
+            let window = registry.windows.get_mut(&child).unwrap();
+            window.procedures = true;
+            window.layouts = vec![LayoutProc::Simple(0)];
+        }
+        assert!(!set_rect_float_with(
+            &windows,
+            &|_| {},
+            parent,
+            AREA_PROPERTY,
+            [0.0; 4]
+        ));
+    }
+
+    #[test]
     fn a_scroll_bar_area_sets_flag_eight_once_then_moves() {
         let mut registry = WindowRegistry::new();
         let (bar, _) = registry.create(SCROLLBAR_CLASS).unwrap();
@@ -2718,7 +2848,9 @@ mod tests {
             AREA_PROPERTY,
             PropertyValue::Rect([10.0, 20.0, 306.0, 70.0]),
         );
-        registry.moved(panel);
+        drop(registry);
+        move_window(&windows, &|_| {}, panel);
+        let mut registry = lock(&windows);
         assert_eq!(actual(&registry, centred), Some([128.0, 10.0, 168.0, 20.0]));
         assert_eq!(actual(&registry, icon), None);
         assert_eq!(actual(&registry, plain), None);
@@ -2729,7 +2861,9 @@ mod tests {
             .unwrap()
             .properties
             .insert(AREA_PROPERTY, PropertyValue::Rect([0.0, 0.0, 296.0, 50.0]));
-        registry.moved(panel);
+        drop(registry);
+        move_window(&windows, &|_| {}, panel);
+        let registry = lock(&windows);
         assert_eq!(actual(&registry, panel), Some([0.0, 0.0, 296.0, 50.0]));
         assert_eq!(actual(&registry, centred), None);
         drop(registry);
