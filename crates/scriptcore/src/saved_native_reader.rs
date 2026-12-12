@@ -2718,6 +2718,48 @@ pub(crate) fn process_sound_completions() {
     }
 }
 
+/// `World_AddObjectToSceneImpl` (`0x7894E0`) posts event `0x0B` to the
+/// object's components, as a manager does when it takes the object
+/// (`0x798A20`). Only Audio (`0x944AE0`), Effect (`0x945170`), Model
+/// (`0x94A530`) and Tree (`0x95B8D0`) answer it. A saved object that never
+/// left its manager has an active Audio component (flag `+0x4C`), so the
+/// call changes nothing when it has none of the other three.
+#[cfg(native_stubs)]
+pub(crate) fn add_object_to_scene(guid: u64) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return;
+    };
+    let saved = !reader.dynamic.contains_key(&guid);
+    let managed = !reader.unmanaged.contains_key(&guid);
+    if !scene_entry_is_inert(object.spatial, saved, managed) {
+        *reader
+            .unimplemented
+            .entry("World_AddObjectToSceneImpl")
+            .or_default() += 1;
+    }
+}
+
+/// Whether event `0x0B` leaves the object unchanged: a saved object still in
+/// its manager, whose Audio is already active, without Effect, Model or Tree.
+#[cfg(any(native_stubs, test))]
+fn scene_entry_is_inert(
+    components: oh_world::native_objects::NativeSpatialComponents,
+    saved: bool,
+    managed: bool,
+) -> bool {
+    saved && managed && !components.model && !components.effect && !components.tree
+}
+
 /// `World_RemoveObjectFromObjectManagerImpl` (`0x784E30` -> `0x798D40`):
 /// the object leaves its manager and stays alive until it is destroyed.
 #[cfg(native_stubs)]
@@ -4721,6 +4763,30 @@ fn compare_range(distance_squared: f32, radius: f32) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_managed_saved_object_without_scene_components_ignores_scene_entry() {
+        use super::scene_entry_is_inert;
+        use oh_world::native_objects::NativeSpatialComponents;
+        let sim = NativeSpatialComponents {
+            sim: true,
+            footprint: true,
+            ..Default::default()
+        };
+        assert!(scene_entry_is_inert(sim, true, true));
+        assert!(!scene_entry_is_inert(sim, false, true));
+        assert!(!scene_entry_is_inert(sim, true, false));
+        for components in [
+            NativeSpatialComponents { model: true, ..sim },
+            NativeSpatialComponents {
+                effect: true,
+                ..sim
+            },
+            NativeSpatialComponents { tree: true, ..sim },
+        ] {
+            assert!(!scene_entry_is_inert(components, true, true));
+        }
+    }
+
     #[test]
     fn the_global_room_filter_compares_the_match_flag_with_the_room() {
         use super::global_room_matches;

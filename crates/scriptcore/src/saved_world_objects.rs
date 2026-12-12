@@ -21,6 +21,8 @@ const SIM: u32 = 0x2270_6efa;
 const STEERING: u32 = 0x61bd_317c;
 const FOOTPRINT: u32 = 0xc807_312a;
 const MODEL: u32 = 0x2954_e734;
+const EFFECT: u32 = 0x80d9_1e9e;
+const TREE: u32 = 0xc602_cd31;
 const GROUP_CLASS: &str = "ScriptCore.ScriptObjectGroup";
 const GROUP_DATA_CLASS: &str = "ScriptCore.ScriptObjectGroupData";
 
@@ -354,6 +356,8 @@ fn join_placement(
             steering: prefix.components.contains(&STEERING),
             footprint: prefix.components.contains(&FOOTPRINT),
             model: prefix.components.contains(&MODEL),
+            effect: prefix.components.contains(&EFFECT),
+            tree: prefix.components.contains(&TREE),
             query_visible: placement
                 .visual_state_flags
                 .is_some_and(|flags| flags & 1 != 0),
@@ -363,7 +367,7 @@ fn join_placement(
         sacs_drivers: placement.sacs_drivers.clone(),
         audio: prefix.components.contains(&0x3fc4_0859),
         #[cfg(native_stubs)]
-        effect: prefix.components.contains(&0x80d9_1e9e),
+        effect: prefix.components.contains(&EFFECT),
         #[cfg(native_stubs)]
         sim_component: prefix.components.contains(&0x2270_6efa),
         lighting_dimmer: placement.lighting_dimmer,

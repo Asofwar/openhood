@@ -1182,6 +1182,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
                 "crate::saved_native_reader::add_object_to_managers(_arg0, _arg1, crate::native::read_vector3(_arg2.0), crate::native::read_vector3(_arg4.0))",
             ),
+            ("ScriptCore.World", "World_AddObjectToSceneImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::add_object_to_scene(_arg0);",
+            ),
             ("ScriptCore.World", "World_RemoveObjectFromObjectManagerImpl") => (
                 Void, &[Scalar("u64")],
                 "crate::saved_native_reader::remove_object_from_manager(_arg0);",
@@ -1320,6 +1324,26 @@ fn native_forwarder(
             Scalar("u32"),
             &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
             "crate::windows::load_layout_into(_arg0, _arg1, _arg2, _arg3)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetChildByIndexImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32"), Scalar("u32")],
+            "match crate::windows::child_by_index(_arg0, _arg1) { Some(child) => child, None => { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetChildByIndexImpl\"); 0 } }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_MoveDrawOrderImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("i32")],
+            "crate::windows::move_draw_order(_arg0, _arg1 != 0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_InvalidateCursorImpl") => (
+            Void,
+            &[Scalar("u32")],
+            "crate::windows::invalidate_cursor(_arg0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_RegisterWindowCursorImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Pointer, Scalar("i32")],
+            "crate::windows::register_window_cursor(_arg0, _arg1, unsafe { crate::windows::read_point(_arg2) }, _arg3 != 0);",
         ),
         ("ScriptCore.UIManager", "UIManager_IsWindowAttachedImpl") => (
             Scalar("i8"),
@@ -2296,20 +2320,24 @@ mod tests {
     }
 
     #[test]
-    fn binds_manager_removal_to_the_saved_world() {
-        let mut declaration = import(
-            0x0600_0001,
-            "Sims3Common.dll",
-            "World_RemoveObjectFromObjectManagerImpl",
-            "void",
-        );
-        declaration["assembly"] = json!("ScriptCore");
-        declaration["class"] = json!("ScriptCore.World");
-        declaration["arguments"] = json!([{"name": "objectId", "kind": "u64"}]);
-        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
-        assert!(generated
-            .rust_source
-            .contains("crate::saved_native_reader::remove_object_from_manager(_arg0);"));
+    fn binds_manager_removal_and_scene_entry_to_the_saved_world() {
+        for (entry, call) in [
+            (
+                "World_RemoveObjectFromObjectManagerImpl",
+                "crate::saved_native_reader::remove_object_from_manager(_arg0);",
+            ),
+            (
+                "World_AddObjectToSceneImpl",
+                "crate::saved_native_reader::add_object_to_scene(_arg0);",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "void");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.World");
+            declaration["arguments"] = json!([{"name": "objectId", "kind": "u64"}]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+        }
     }
 
     #[test]
@@ -2462,6 +2490,35 @@ mod tests {
                 "i8",
                 json!([{"name": "h", "kind": "u32"}]),
                 "i8::from(crate::windows::is_window_attached(_arg0))",
+            ),
+            (
+                "UIManager_GetChildByIndexImpl",
+                "u32",
+                json!([{"name": "h", "kind": "u32"}, {"name": "i", "kind": "u32"}]),
+                "crate::windows::child_by_index(_arg0, _arg1)",
+            ),
+            (
+                "UIManager_MoveDrawOrderImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}, {"name": "f", "kind": "i32"}]),
+                "crate::windows::move_draw_order(_arg0, _arg1 != 0);",
+            ),
+            (
+                "UIManager_InvalidateCursorImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::invalidate_cursor(_arg0);",
+            ),
+            (
+                "UIManager_RegisterWindowCursorImpl",
+                "void",
+                json!([
+                    {"name": "c", "kind": "u32"},
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "ptr"},
+                    {"name": "r", "kind": "i32"}
+                ]),
+                "crate::windows::register_window_cursor(_arg0, _arg1, unsafe { crate::windows::read_point(_arg2) }, _arg3 != 0);",
             ),
             (
                 "UIManager_RegisterCustomControlFactoryImpl",

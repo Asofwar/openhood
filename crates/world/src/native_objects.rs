@@ -84,6 +84,10 @@ pub struct NativeSpatialComponents {
     pub footprint: bool,
     /// The placement contains a native Model component.
     pub model: bool,
+    /// The placement contains a native Effect component.
+    pub effect: bool,
+    /// The placement contains a native Tree component.
+    pub tree: bool,
     /// Bit 0 of the saved VisualState flags, which admits the object's
     /// shapes to native spatial queries.
     pub query_visible: bool,

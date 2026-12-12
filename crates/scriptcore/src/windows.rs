@@ -287,6 +287,9 @@ struct WindowRegistry {
     windows: BTreeMap<u32, Window>,
     /// Class ids registered by `UIManager_RegisterCustomControlFactoryImpl`.
     factories: BTreeSet<u32>,
+    /// The cursor manager's table (`+8`): cursor id to the window and its
+    /// pick point truncated to integers (`0x7F2810`).
+    cursors: BTreeMap<u32, (u32, [i32; 2])>,
 }
 
 impl WindowRegistry {
@@ -299,7 +302,45 @@ impl WindowRegistry {
             layouts: BTreeMap::new(),
             windows: BTreeMap::from([(MAIN_WINDOW, main)]),
             factories: BTreeSet::new(),
+            cursors: BTreeMap::new(),
         }
+    }
+
+    /// `0x77A850` walks the child list from its head (`+0x20C`) as many
+    /// steps as the index asks. A negative index or one past the end gives
+    /// no window.
+    fn child_at(&self, handle: u32, index: u32) -> Option<u32> {
+        let index = usize::try_from(i32::try_from(index).ok()?).ok()?;
+        self.windows.get(&handle)?.children.get(index).copied()
+    }
+
+    /// `MoveDrawOrder` moves a child within its parent's list: to the front
+    /// (`0x515040`) or to the back (`0x5150B0`). Children with flag `0x40`
+    /// lead the list. To the front, a leading child goes to the head and
+    /// another child goes ahead of the first one without the flag. To the
+    /// back, a leading child goes behind the last leading child and another
+    /// child goes to the tail.
+    fn move_draw_order(&mut self, handle: u32, front: bool) -> Option<()> {
+        let parent = self.windows.get(&handle)?.parent?;
+        let leading = |windows: &BTreeMap<u32, Window>, child: &u32| {
+            windows
+                .get(child)
+                .is_some_and(|window| window.flags & LEADING_CHILD != 0)
+        };
+        let own = leading(&self.windows, &handle);
+        let mut children = self.windows.get(&parent)?.children.clone();
+        children.retain(|&child| child != handle);
+        let position = match (front, own) {
+            (true, true) => 0,
+            (true, false) | (false, true) => children
+                .iter()
+                .position(|child| !leading(&self.windows, child))
+                .unwrap_or(children.len()),
+            (false, false) => children.len(),
+        };
+        children.insert(position, handle);
+        self.windows.get_mut(&parent)?.children = children;
+        Some(())
     }
 
     fn allocate(&mut self) -> Option<u32> {
@@ -970,6 +1011,61 @@ pub(crate) fn is_window_attached(handle: u32) -> bool {
         .windows
         .get(&handle)
         .is_some_and(|window| window.attached)
+}
+
+/// `UIManager_GetChildByIndexImpl` (`0x77A850`). TS3W's main window also
+/// holds native windows that the headless host does not create, so an
+/// index into its children is answered with `None`.
+pub(crate) fn child_by_index(handle: u32, index: u32) -> Option<u32> {
+    if handle == MAIN_WINDOW {
+        return None;
+    }
+    Some(lock(&WINDOWS).child_at(handle, index).unwrap_or(0))
+}
+
+/// `UIManager_MoveDrawOrderImpl` (`0x77ABF0`): a window without a parent
+/// stays where it is. The window manager's invalidation (`0x50AF20`)
+/// only schedules drawing.
+pub(crate) fn move_draw_order(handle: u32, front: bool) {
+    lock(&WINDOWS).move_draw_order(handle, front);
+}
+
+/// `UIManager_InvalidateCursorImpl` (`0x77AF30`) writes the window's flags
+/// back (`+0x70`), and the window manager refreshes the cursor only when
+/// the window is, or holds, the window under the pointer (`0x50AEC0`). The
+/// headless pointer rests outside every window, so nothing changes.
+pub(crate) fn invalidate_cursor(_handle: u32) {}
+
+/// `UIManager_RegisterWindowCursorImpl` (`0x77AF90`): registering a cursor
+/// for a live window stores the window and the pick point truncated to
+/// integers under the cursor id, replacing an earlier entry (`0x7F2810`).
+/// Removal erases the id whatever the window (`0x7F2770`).
+pub(crate) fn register_window_cursor(cursor: u32, handle: u32, point: [f32; 2], register: bool) {
+    let mut windows = lock(&WINDOWS);
+    if !register {
+        windows.cursors.remove(&cursor);
+    } else if windows.windows.contains_key(&handle) {
+        // `cvttss2si`: truncation toward zero, `i32::MIN` when out of range.
+        let pick = point.map(|value| {
+            if value.is_nan() || value >= 2_147_483_648.0 || value < -2_147_483_648.0 {
+                i32::MIN
+            } else {
+                value as i32
+            }
+        });
+        windows.cursors.insert(cursor, (handle, pick));
+    }
+}
+
+/// # Safety
+///
+/// A non-null `point` must be readable for two `f32` values.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn read_point(point: *const core::ffi::c_void) -> [f32; 2] {
+    if point.is_null() {
+        return [0.0; 2];
+    }
+    unsafe { point.cast::<[f32; 2]>().read_unaligned() }
 }
 
 /// `UIManager_RegisterCustomControlFactoryImpl` (`0x7793C0`) registers
@@ -1723,6 +1819,60 @@ mod tests {
         assert_eq!(custom_control_id(main_window()), 0);
         destroy_window(0);
         destroy_window(main_window());
+    }
+
+    #[test]
+    fn children_are_indexed_from_the_head_and_reordered_around_leading_ones() {
+        let mut windows = WindowRegistry::new();
+        let (parent, _) = windows.create(0x0aa0_0002).unwrap();
+        let mut make = |leading: bool| {
+            let (child, _) = windows.create(0x0aa0_0002).unwrap();
+            if leading {
+                windows.windows.get_mut(&child).unwrap().flags |= LEADING_CHILD;
+            }
+            windows.insert_child(parent, child).unwrap();
+            child
+        };
+        let a = make(false);
+        let b = make(false);
+        let l = make(true);
+        let m = make(true);
+        let order = |windows: &WindowRegistry| windows.windows[&parent].children.clone();
+        // A child goes ahead of the first one without flag 0x40, so leading
+        // children keep their order and the others insert at their front.
+        assert_eq!(order(&windows), [l, m, b, a]);
+        assert_eq!(windows.child_at(parent, 0), Some(l));
+        assert_eq!(windows.child_at(parent, 3), Some(a));
+        assert_eq!(windows.child_at(parent, 4), None);
+        assert_eq!(windows.child_at(parent, u32::MAX), None);
+        windows.move_draw_order(a, true).unwrap();
+        assert_eq!(order(&windows), [l, m, a, b]);
+        windows.move_draw_order(a, false).unwrap();
+        assert_eq!(order(&windows), [l, m, b, a]);
+        windows.move_draw_order(m, true).unwrap();
+        assert_eq!(order(&windows), [m, l, b, a]);
+        windows.move_draw_order(m, false).unwrap();
+        assert_eq!(order(&windows), [l, m, b, a]);
+        assert!(windows.move_draw_order(parent, true).is_none());
+        assert_eq!(child_by_index(main_window(), 0), None);
+        assert_eq!(child_by_index(u32::MAX, 0), Some(0));
+    }
+
+    #[test]
+    fn cursors_keep_the_window_and_truncated_pick_point_by_id() {
+        register_window_cursor(0x7001, main_window(), [3.9, -2.7], true);
+        register_window_cursor(0x7002, u32::MAX, [1.0, 1.0], true);
+        {
+            let windows = lock(&WINDOWS);
+            assert_eq!(
+                windows.cursors.get(&0x7001),
+                Some(&(main_window(), [3, -2]))
+            );
+            assert!(!windows.cursors.contains_key(&0x7002));
+        }
+        register_window_cursor(0x7001, u32::MAX, [0.0, 0.0], false);
+        assert!(!lock(&WINDOWS).cursors.contains_key(&0x7001));
+        invalidate_cursor(main_window());
     }
 
     #[test]
