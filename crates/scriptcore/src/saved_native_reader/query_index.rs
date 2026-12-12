@@ -129,24 +129,6 @@ impl SpatialGrid {
     }
 }
 
-/// Merges two ascending index lists into one ascending list.
-pub(crate) fn merge_ascending(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i] <= b[j] {
-            out.push(a[i]);
-            i += 1;
-        } else {
-            out.push(b[j]);
-            j += 1;
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,14 +255,5 @@ mod tests {
             extra: 0.0,
         }]);
         assert_eq!(grid.candidates([0.0; 3], 1.0), Some(vec![0]));
-    }
-
-    #[test]
-    fn merges_keep_ascending_order() {
-        assert_eq!(
-            merge_ascending(&[1, 4, 9], &[2, 3, 10]),
-            [1, 2, 3, 4, 9, 10]
-        );
-        assert_eq!(merge_ascending(&[], &[5]), [5]);
     }
 }

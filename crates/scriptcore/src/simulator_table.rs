@@ -283,6 +283,13 @@ impl SimulatorTables {
         self.removals.contains(&guid)
     }
 
+    /// Resolve one roster entry without allocating a snapshot of the world.
+    /// Array queries also see pending additions, while counts only use published objects.
+    pub(crate) fn queryable(&self, guid: u64, include_pending: bool) -> bool {
+        (self.published.contains(guid) || (include_pending && self.pending.contains(guid)))
+            && !self.removed(guid)
+    }
+
     /// The candidates of `Query_GetObjects`: published, then pending objects.
     pub(crate) fn all_objects(&self) -> Vec<u64> {
         self.published
