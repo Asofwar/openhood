@@ -23,6 +23,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod options;
+pub(crate) mod planner;
 pub(crate) mod point;
 pub(crate) mod radial;
 pub(crate) mod scoring;
