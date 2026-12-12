@@ -3561,6 +3561,11 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
                     position,
                 ) == Some(placed.lot)
             });
+        let unchanged = unchanged
+            || (previous == Some(position)
+                && position == DETACHED_POSITION
+                && unparented
+                && detached_in_world_group(reader, guid));
         if !unchanged {
             *reader
                 .unimplemented
@@ -3621,6 +3626,63 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
             .or_default();
         *count = count.saturating_add(1);
     }
+}
+
+/// `0xC8B140(0)` for a point outside the world chooses the world's global
+/// manager (`World+0xB0`), and `0xC8AF30` then has nothing to do for an
+/// object that the global manager already holds: the manager is unchanged,
+/// and the global manager's kind 2 (`0xB742C0`, a lot answers 1) gives lot
+/// id 0, which a Location in the global manager already has. The same
+/// re-evaluation runs on each child with a Location. True when the object
+/// and those children all stay in the global manager.
+#[cfg(native_stubs)]
+fn detached_in_world_group(reader: &Reader, guid: u64) -> bool {
+    let global = reader.global_object_group;
+    let links: Vec<(u64, u64, bool)> = reader
+        .world
+        .iter()
+        .filter_map(|object| {
+            let parent = object.transform?.parent?.guid;
+            Some((object.guid, parent, object.location.is_some()))
+        })
+        .collect();
+    global != 0
+        && stays_in_world_group(guid, &links, |guid| {
+            manager_of_object(reader, guid) == Some(global)
+                && !reader.locations.contains_key(&guid)
+                && reader
+                    .world
+                    .handle_for_guid(guid)
+                    .and_then(|handle| reader.world.get(handle))
+                    .is_some_and(|object| object.group == global)
+        })
+}
+
+/// Walks the object and, through children with a Location, their children
+/// (`0xC8B056`: component `0x11E9114`); `links` holds (child, parent, has a
+/// Location).
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+fn stays_in_world_group(
+    guid: u64,
+    links: &[(u64, u64, bool)],
+    in_group: impl Fn(u64) -> bool,
+) -> bool {
+    if !in_group(guid) {
+        return false;
+    }
+    let mut parents = vec![guid];
+    while let Some(parent) = parents.pop() {
+        for &(child, _, _) in links
+            .iter()
+            .filter(|&&(_, owner, located)| owner == parent && located)
+        {
+            if !in_group(child) {
+                return false;
+            }
+            parents.push(child);
+        }
+    }
+    true
 }
 
 /// Resolves the native position of a saved object.
@@ -5124,6 +5186,16 @@ mod tests {
         assert!(requests.is_empty());
         assert!(!apply_reset_state(&mut requests, 7, 2));
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn a_detached_object_stays_when_it_and_its_located_children_are_global() {
+        // 1 holds 2 (located) and 3 (no Location); 2 holds 4.
+        let links = [(2, 1, true), (3, 1, false), (4, 2, true), (5, 3, true)];
+        assert!(stays_in_world_group(1, &links, |guid| guid != 5));
+        assert!(!stays_in_world_group(1, &links, |guid| guid != 4));
+        assert!(!stays_in_world_group(1, &links, |guid| guid != 1));
+        assert!(stays_in_world_group(6, &links, |_| true));
     }
 
     #[test]
