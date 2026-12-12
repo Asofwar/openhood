@@ -397,6 +397,7 @@ impl SceneRenderer {
             terrain_water_color: [0.; 4],
             diffuse_probe: [0.; 4],
             raw_color: [u8::from(probe.raw_capture_color) as f32, 0., 0., 0.],
+            sun_color: [1.; 4],
         };
         queue.write_buffer(
             &self.resources.lighting_buffer,
