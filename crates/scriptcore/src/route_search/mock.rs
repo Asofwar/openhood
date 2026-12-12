@@ -241,7 +241,7 @@ impl CandidateWorld for Mock {
     fn footprint_owner_5c(&self, footprint: u64) -> Result<bool, Unsupported> {
         Ok(self.footprint(footprint)?.five_c)
     }
-    fn footprint_owner_620ca0(&self, footprint: u64) -> Result<bool, Unsupported> {
+    fn footprint_owner_traversable(&self, footprint: u64) -> Result<bool, Unsupported> {
         Ok(self.footprint(footprint)?.f620)
     }
     fn footprint_owner_covers(

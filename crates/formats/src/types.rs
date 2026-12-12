@@ -65,6 +65,7 @@ resource_types! {
     OBJD = 0x319E_4F1D => "OBJD",
     EFFECT_OBJECT = 0x2DA1_8F83 => "Effect object",
     WORLD_TERRAIN_PAINT = 0x3D86_32D0 => "World terrain paint",
+    WORLD_TERRAIN_COLLISION = 0x033B_2B66 => "World terrain collision",
     WORLD_TERRAIN_MESH = 0xAE39_399F => "World terrain mesh",
     WORLD_ROADS = 0x9063_660E => "World roads",
     LOT_OBJECTS = 0x4D1A_5589 => "Lot object placements",

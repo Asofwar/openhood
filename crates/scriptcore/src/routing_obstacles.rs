@@ -125,10 +125,8 @@ fn tile_index([column, row]: [u32; 2], columns: usize) -> Option<usize> {
         .checked_add(column as usize)
 }
 
-/// Whether an outline holds a point: an odd number of crossings to its
-/// right, edges taken half-open in Z, or a distance to an edge within the
-/// tolerance.
-pub(crate) fn outline_holds(outline: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
+/// Odd number of crossings to the right, edges taken half-open in Z.
+pub(crate) fn outline_contains(outline: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
     let Some(&last) = outline.last() else {
         return false;
     };
@@ -143,9 +141,22 @@ pub(crate) fn outline_holds(outline: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
         }
         a = b;
     }
-    if inside {
+    inside
+}
+
+/// Whether the point is inside the outline or within tolerance of an edge.
+pub(crate) fn outline_holds(outline: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
+    outline_within_radius(outline, [x, z], EDGE_TOLERANCE)
+}
+
+/// The radius includes the circle boundary and both ends of every edge.
+pub(crate) fn outline_within_radius(outline: &[[f32; 2]], [x, z]: [f32; 2], radius: f32) -> bool {
+    if outline_contains(outline, [x, z]) {
         return true;
     }
+    let Some(&last) = outline.last() else {
+        return false;
+    };
     let mut a = last;
     for &b in outline {
         let edge = [b[0] - a[0], b[1] - a[1]];
@@ -160,7 +171,7 @@ pub(crate) fn outline_holds(outline: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
             [a[0] + k * edge[0], a[1] + k * edge[1]]
         };
         let offset = [x - near[0], z - near[1]];
-        if offset[0] * offset[0] + offset[1] * offset[1] <= EDGE_TOLERANCE * EDGE_TOLERANCE {
+        if offset[0] * offset[0] + offset[1] * offset[1] <= radius * radius {
             return true;
         }
         a = b;

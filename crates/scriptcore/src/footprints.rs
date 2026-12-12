@@ -8,6 +8,9 @@ use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
 /// Footprint state stored in one saved placement, with its resource keys resolved.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SavedFootprint {
+    /// Component registration and the optional lot-local yaw of its Location.
+    pub(crate) registered: bool,
+    pub(crate) angle: Option<f32>,
     /// Resources of the placement list and the slot list; `None` for an empty key.
     pub(crate) resources: [Option<Tgi>; 2],
     /// Current flag words parallel to the two lists.
@@ -28,11 +31,14 @@ struct AreaList {
     authored: Vec<u32>,
     states: Vec<u32>,
     points: Vec<Vec<[f32; 2]>>,
+    levels: Vec<i8>,
 }
 
 /// Both lists of a footprint component after its resources were read.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FootprintState {
+    pub(crate) registered: bool,
+    pub(crate) angle: Option<f32>,
     lists: [AreaList; 2],
     saved: [Vec<u32>; 2],
 }
@@ -66,10 +72,16 @@ impl FootprintState {
                 authored: areas.iter().map(|area| area.flags).collect(),
                 states: states.clone(),
                 points: areas.iter().map(|area| area.points.clone()).collect(),
+                levels: areas.iter().map(|area| area.level_offset).collect(),
             };
             *kept = states;
         }
-        Some(Self { lists, saved: kept })
+        Some(Self {
+            registered: saved.registered,
+            angle: saved.angle,
+            lists,
+            saved: kept,
+        })
     }
 
     /// State of a component created with its object (`0x948E20`): the
@@ -86,7 +98,15 @@ impl FootprintState {
             }),
             slots.map_or_else(Vec::new, |resource| vec![0; resource.slots.len()]),
         ];
-        Self::new(SavedFootprint { resources, states }, footprints)
+        Self::new(
+            SavedFootprint {
+                registered: true,
+                angle: None,
+                resources,
+                states,
+            },
+            footprints,
+        )
     }
 
     /// Whether an enable request would change a flag word.
@@ -156,6 +176,11 @@ impl FootprintState {
     /// Object-local outlines of enabled routing placement areas, from the
     /// saved flags or from the current ones.
     pub(crate) fn routing_outlines(&self, saved: bool) -> Vec<&[[f32; 2]]> {
+        self.routing_areas(saved).collect()
+    }
+
+    /// Visit routing polygons without allocating a list for each point query.
+    pub(crate) fn routing_areas(&self, saved: bool) -> impl Iterator<Item = &[[f32; 2]]> {
         let list = &self.lists[0];
         let states = if saved { &self.saved[0] } else { &list.states };
         const ROUTING: u32 = AREA_ROUTING | AREA_ENABLED;
@@ -164,7 +189,25 @@ impl FootprintState {
             .zip(states)
             .filter(|(_, &state)| state & ROUTING == ROUTING)
             .map(|(points, _)| points.as_slice())
-            .collect()
+    }
+
+    /// Both lists are queried with all required bits in their current flags.
+    /// The signed floor offset belongs to the area.
+    pub(crate) fn placement_outlines(
+        &self,
+        level_delta: i32,
+        mask: u32,
+    ) -> impl Iterator<Item = &[[f32; 2]]> {
+        self.lists.iter().flat_map(move |list| {
+            list.points
+                .iter()
+                .zip(&list.states)
+                .zip(&list.levels)
+                .filter_map(move |((points, &flags), &level)| {
+                    (!points.is_empty() && level_delta == i32::from(level) && flags & mask == mask)
+                        .then_some(points.as_slice())
+                })
+        })
     }
 }
 
@@ -252,9 +295,40 @@ mod tests {
 
     fn saved(primary: Vec<u32>, secondary: Vec<u32>) -> SavedFootprint {
         SavedFootprint {
+            registered: true,
+            angle: None,
             resources: [None; 2],
             states: [primary, secondary],
         }
+    }
+
+    #[test]
+    fn placement_outlines_use_both_lists_and_respect_signed_floors() {
+        let mut outline = area(1, 5);
+        outline.points = vec![[1., 2.], [2., 3.], [3., 1.]];
+        outline.level_offset = -1;
+        let mut slot = outline.clone();
+        slot.level_offset = 1;
+        slot.points.reverse();
+        let body = resource(vec![outline.clone(), outline.clone(), area(3, 5)], vec![]);
+        let rack = resource(vec![], vec![slot.clone()]);
+        let mut state =
+            FootprintState::new(saved(vec![5, 3, 5], vec![0x15]), [Some(&body), Some(&rack)])
+                .unwrap();
+        assert_eq!(
+            state.placement_outlines(-1, 5).collect::<Vec<_>>(),
+            [outline.points.as_slice()]
+        );
+        assert_eq!(
+            state.placement_outlines(1, 5).collect::<Vec<_>>(),
+            [slot.points.as_slice()]
+        );
+        assert_eq!(state.placement_outlines(0, 5).count(), 0);
+        assert_eq!(state.placement_outlines(255, 5).count(), 0);
+        state.enable(1, false);
+        assert_eq!(state.placement_outlines(-1, 5).count(), 0);
+        assert_eq!(state.placement_outlines(-1, 0x14).count(), 0);
+        assert_eq!(state.placement_outlines(1, 0x14).count(), 1);
     }
 
     #[test]

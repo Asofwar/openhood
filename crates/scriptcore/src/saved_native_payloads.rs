@@ -42,7 +42,7 @@ pub(super) fn stage(bytes: &[u8], world: &NativeObjects) -> Result<Vec<Option<Sa
                     .with_context(|| format!("route payload {ordinal} references a missing or different goal type")))
                     .transpose()?;
                 routes += 1;
-                SavedPayload::Route(Box::new(SavedRoute::from_payloads(saved, goal)))
+                SavedPayload::Route(Box::new(SavedRoute::from_payloads(saved, goal)).into())
             }
             DRIVER_TYPE => {
                 let saved = sacs::parse_driver(payload)

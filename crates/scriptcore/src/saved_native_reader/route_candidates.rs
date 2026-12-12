@@ -1,0 +1,203 @@
+//! Queries made by a routing job that already borrows the mounted reader.
+
+use super::{with_query_cache, QueryCandidates, RangeMatch, RangeRecord, Reader};
+use crate::route_plan::Unsupported;
+
+mod ray;
+pub(crate) use ray::RouteScene;
+pub(super) use ray::Tree;
+
+fn choose(
+    hits: &mut Vec<RangeMatch>,
+    owner: u64,
+    slot_reference: Option<u64>,
+    (kind, steering): (u32, u32),
+    entry: RangeMatch,
+) -> Result<(), Unsupported> {
+    let (id, near, visible, _) = entry;
+    let classes = if slot_reference.is_some() { 0x60 } else { 0x40 };
+    if id == owner
+        || slot_reference == Some(id)
+        || !visible
+        || kind & classes == 0
+        || (slot_reference.is_some() && steering != 1)
+    {
+        return Ok(());
+    }
+    if near.ok_or(Unsupported)? {
+        hits.push(entry);
+    }
+    Ok(())
+}
+
+fn first(hits: Vec<RangeMatch>, ordered: bool) -> Result<Option<u64>, Unsupported> {
+    if !ordered || hits.len() < 2 {
+        return Ok(hits.first().map(|entry| entry.0));
+    }
+    // A slot reports the first blocker. Reuse the saved range query's
+    // traversal, including reverse insertion order within one node.
+    let mut candidates = QueryCandidates {
+        confirmed: Vec::new(),
+        uncertain: Vec::new(),
+    };
+    candidates.add_range_matches(hits);
+    if !candidates.uncertain.is_empty() {
+        return Err(Unsupported);
+    }
+    Ok(candidates.confirmed.first().copied())
+}
+
+impl Reader {
+    pub(crate) fn route_model_width(&self, guid: u64) -> Result<f32, Unsupported> {
+        let object = self
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| self.world.get(handle))
+            .ok_or(Unsupported)?;
+        if !object.spatial.model {
+            return Ok(0.);
+        }
+        let [min, max] = self
+            .world
+            .model_bounds_source(guid)
+            .or(object.visual)
+            .and_then(super::sight::bridge::model_bounds)
+            .ok_or(Unsupported)?;
+        Ok(max[0] - min[0])
+    }
+
+    fn route_person_kind(&self, guid: u64) -> (u32, u32) {
+        let Some(object) = self
+            .world
+            .handle_for_guid(guid)
+            .and_then(|h| self.world.get(h))
+        else {
+            return (0, 0);
+        };
+        let kind = if object.spatial.sim || self.spatial_shapes.contains_key(&guid) {
+            0x40
+        } else if object.spatial.model && object.spatial.steering {
+            0x20
+        } else {
+            0
+        };
+        (kind, object.spatial.steering_kind)
+    }
+
+    /// The filter tests membership, while a slot with a reference (even
+    /// zero) also needs to identify the first eligible steering body.
+    pub(crate) fn route_person(
+        &self,
+        center: [f32; 3],
+        radius: f32,
+        owner: u64,
+        slot_reference: Option<u64>,
+    ) -> Result<Option<u64>, Unsupported> {
+        with_query_cache(self, |cache| {
+            let range = cache.range(self);
+            let mut hits = Vec::new();
+            let mut visit = |index: usize| {
+                let entry = range.evaluate(index, center, radius);
+                choose(
+                    &mut hits,
+                    owner,
+                    slot_reference,
+                    self.route_person_kind(entry.0),
+                    entry,
+                )
+            };
+            match range.grid.candidates(center, radius) {
+                Some(indices) => indices.into_iter().try_for_each(|i| visit(i as usize))?,
+                None => (0..range.records.len()).try_for_each(visit)?,
+            }
+            let mut joined = Vec::new();
+            for (&id, object) in &self.dynamic {
+                if object.manager.is_none()
+                    || range.spatial.contains(&id)
+                    || id == owner
+                    || slot_reference == Some(id)
+                {
+                    continue;
+                }
+                let kind = self.route_person_kind(id);
+                if kind.0 == 0 {
+                    continue;
+                }
+                joined.push((object.manager_order, id, kind));
+            }
+            joined.sort_unstable();
+            for (_, id, kind) in joined {
+                let visible = self
+                    .world
+                    .handle_for_guid(id)
+                    .and_then(|h| self.world.get(h))
+                    .is_some_and(|state| state.spatial.query_visible);
+                let (near, node) = RangeRecord::new(self, id).answer(center, radius);
+                choose(
+                    &mut hits,
+                    owner,
+                    slot_reference,
+                    kind,
+                    (id, near, visible, node),
+                )?;
+            }
+            first(hits, slot_reference.is_some())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_queries_filter_visibility_kind_and_excluded_owner_before_uncertainty() {
+        let mut hits = Vec::new();
+        let mut accept = |id, kind, visible, near| {
+            choose(&mut hits, 11, None, (kind, 0), (id, near, visible, None))
+        };
+        assert_eq!(accept(11, 0x40, true, None), Ok(()));
+        assert_eq!(accept(12, 0x40, false, None), Ok(()));
+        assert_eq!(accept(13, 0x20, true, None), Ok(()));
+        assert_eq!(accept(14, 0x40, true, Some(false)), Ok(()));
+        assert_eq!(accept(15, 0x40, true, Some(true)), Ok(()));
+        assert_eq!(accept(16, 0x40, true, None), Err(Unsupported));
+        assert_eq!(first(hits, false), Ok(Some(15)));
+    }
+
+    #[test]
+    fn slot_occupants_filter_steering_before_range_then_use_node_and_insertion_order() {
+        use super::super::IndexNode;
+
+        let mut hits = Vec::new();
+        for (guid, steering) in [(11, 1), (12, 1), (13, 3)] {
+            assert_eq!(
+                choose(
+                    &mut hits,
+                    11,
+                    Some(12),
+                    (0x40, steering),
+                    (guid, None, true, None)
+                ),
+                Ok(())
+            );
+        }
+        assert!(hits.is_empty());
+        for (guid, kind, node) in [
+            (20, 0x40, vec![1]),
+            (21, 0x20, vec![0]),
+            (22, 0x40, vec![0]),
+            (23, 0x40, vec![0, 1]),
+        ] {
+            let entry = (guid, Some(true), true, Some(IndexNode(node)));
+            choose(&mut hits, 11, Some(12), (kind, 1), entry).unwrap();
+        }
+        assert_eq!(first(hits, true), Ok(Some(22)));
+        let unknown = (3, Some(true), true, None);
+        assert_eq!(first(vec![unknown.clone()], true), Ok(Some(3)));
+        assert_eq!(
+            first(vec![unknown, (4, Some(true), true, None)], true),
+            Err(Unsupported)
+        );
+    }
+}

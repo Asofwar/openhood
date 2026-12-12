@@ -1,13 +1,15 @@
-//! Portal state for a route (`0x64F2C0`) and the portal check cache it
-//! fills ("Routing/PortalCheckCache", constructor `0x6298F0`).
+//! Route-specific portal states and the portal check cache.
 //!
-//! The state is 1 (locked), 2 (unlocked) or 3 (discouraged); the values are
-//! those of `Sims3.SimIFace.PortalLockedCallbackResults` that the managed
-//! callback `WorldEvent.OnPortalLocked` (`0x3B`, `0x791C00`) returns.
+//! The managed `WorldEvent.OnPortalLocked` callback (`0x3B`) returns
+//! `Sims3.SimIFace.PortalLockedCallbackResults` values 1 (locked), 2 (unlocked)
+//! and 3 (discouraged).
 
 use std::collections::HashMap;
 
+use crate::route_plan::Unsupported;
+
 use super::portal_cost::{path_type_mask, PortalObject};
+use super::tunnels::TunnelFootprint;
 
 /// `PortalLockedCallbackResults.PortalLocked`: the edge is closed.
 pub(crate) const LOCKED: u32 = 1;
@@ -15,7 +17,9 @@ pub(crate) const LOCKED: u32 = 1;
 pub(crate) const UNLOCKED: u32 = 2;
 /// `PortalLockedCallbackResults.PortalDiscouraged`: penalty 500.
 pub(crate) const DISCOURAGED: u32 = 3;
-/// `0xFED008`: a portal cost at or above this starts locked.
+/// Quadtree checks performed while selecting or traversing portals.
+pub(crate) const PORTAL_SEARCH: u32 = 1 << 16;
+/// A portal at or above this cost starts locked.
 const LOCKED_COST: f32 = 1.0e6;
 
 /// The plan parameters a check cache points to (`cache+0x40`).
@@ -28,8 +32,8 @@ pub(crate) struct PlanParams {
     pub(crate) router: u64,
 }
 
-/// Key of a cache entry: the portal owner `+0x08`/`+0x0C` and the two areas
-/// `+0x48`/`+0x4A` (12 bytes hashed by `0x64F1E0`).
+/// The 12-byte cache key combines the portal owner (`+0x08`/`+0x0C`) and both
+/// areas (`+0x48`/`+0x4A`).
 type CacheKey = (u64, u16, u16);
 
 /// The portal check cache: the plan parameters (`+0x40`, may be null) and
@@ -39,6 +43,16 @@ type CacheKey = (u64, u16, u16);
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PortalCheckCache {
     pub(crate) params: Option<PlanParams>,
+    /// Search flags. A component retry sets bit 19.
+    pub(crate) flags: u32,
+    /// Route filter banks and owners exempted from its geometry checks.
+    pub(crate) options: Option<crate::route_search::options::RouteOptions>,
+    pub(crate) ignored: Vec<u64>,
+    pub(crate) forbidden: Vec<u64>,
+    /// Changes relative to the lot's saved geometry for this search.
+    pub(crate) footprints: Vec<TunnelFootprint>,
+    /// Obsolete saved tunnel IDs. Newly built footprints take precedence.
+    pub(crate) removed_footprints: Vec<u64>,
     states: HashMap<CacheKey, u32>,
 }
 
@@ -46,7 +60,7 @@ impl PortalCheckCache {
     pub(crate) fn new(params: Option<PlanParams>) -> Self {
         Self {
             params,
-            states: HashMap::new(),
+            ..Self::default()
         }
     }
 
@@ -60,28 +74,22 @@ fn key(portal: &PortalObject) -> CacheKey {
     (portal.owner, portal.sides[0], portal.sides[1])
 }
 
-/// The world data `0x64F2C0` reads besides the portal itself.
+/// World queries needed to evaluate a portal's state.
 pub(crate) trait PortalStateWorld {
-    /// `0x8292D0` -> `0x8294E0(world, params)` -> `0x81C9B0`: the route
-    /// filter object of the plan parameters lists the owner in its
-    /// forbidden portals (`+0x68..+0x6C`, 8-byte ids). False without a
-    /// planner world or filter object.
+    /// Check the plan filter's forbidden portal list (`+0x68..+0x6C`, 8-byte
+    /// IDs) for the owner. Return false without a planner world or filter.
     fn portal_forbidden(&self, params: &PlanParams, owner: u64) -> bool;
-    /// `0x938B50` -> `0x939560(owner)` -> component `[0x11ECF08]`
-    /// (`0x935770`): the lot id at `+0x08`/`+0x0C` of the component of the
-    /// portal's owner object. `None` without an object manager, object or
-    /// component.
+    /// Lot ID from the portal owner's Location component (`+0x08`/`+0x0C`).
+    /// Return `None` if the object manager, owner or component is absent.
     fn portal_lot(&self, owner: u64) -> Option<u64>;
-    /// `0x62FB60(cache+0x44, lot)`: the lot connectivity of the lot, and its
-    /// byte `+0x8F` ("ask the managed callback"). `None` when the planner
-    /// has no data for the lot.
+    /// Read the lot's managed callback flag (`+0x8F`) from the planner at
+    /// `cache+0x44`. Missing lot data gives `None`.
     fn lock_callbacks(&self, lot: u64) -> Option<bool>;
     /// Clears byte `+0x8F` of the lot connectivity of `lot`.
     fn disable_lock_callbacks(&self, lot: u64);
-    /// `0x791C00` -> `0x78F2B0(0x3B, ...)`: the managed callback
-    /// `WorldEvent.OnPortalLocked(lotId, routingObjectId, portalObjectId,
-    /// roomFrom, roomTo, initialLockedSetting)`; the rooms travel as
-    /// 16-bit values.
+    /// Invoke `WorldEvent.OnPortalLocked` as event `0x3B`. Pass `lotId`,
+    /// `routingObjectId`, `portalObjectId`, `roomFrom`, `roomTo` and
+    /// `initialLockedSetting` in order, with 16-bit room numbers.
     fn portal_locked(
         &self,
         lot: u64,
@@ -90,10 +98,10 @@ pub(crate) trait PortalStateWorld {
         room_from: u16,
         room_to: u16,
         initially_locked: bool,
-    ) -> u32;
+    ) -> Result<u32, Unsupported>;
 }
 
-/// `0x55DA60`: path type families whose portal permissions are not checked.
+/// Path type families exempt from portal permission checks.
 fn unrestricted_family(family: u32) -> bool {
     matches!(
         family,
@@ -101,46 +109,42 @@ fn unrestricted_family(family: u32) -> bool {
     )
 }
 
-/// `0x6240C0`: the room number of an area, `area − 0x10` above `0x10`,
-/// otherwise 0.
+/// Room number `area − 0x10` for areas above `0x10`, otherwise 0.
 pub(crate) fn area_room(area: u16) -> u16 {
     area.saturating_sub(0x10)
 }
 
-/// `0x64F2C0(portal, cache, second)`: the state of a portal for the route
-/// described by the cache's plan parameters.
+/// Resolve portal state for the route in the cache's plan parameters. Without a
+/// cache or parameters return 2. Otherwise return the cached directional byte
+/// selected by `second` if known.
 ///
-/// * No cache or no plan parameters — 2.
-/// * A known state of the side (`second` selects the byte) is returned.
-/// * Otherwise the state starts at 1 when the portal cost is at least
-///   `1e6`, else 2. Unless the path type family is unrestricted or the
-///   state is already 1, a portal whose default permissions (`+0x78`) and
-///   variants (`+0x30` of each `+0x5C` record) all miss the path type mask
-///   (`0x624180`) is locked. A portal the route filter forbids is locked.
-/// * When the owner object belongs to a lot the planner knows: if the lot
-///   still asks the managed callback, `OnPortalLocked` gets the rooms in
-///   the direction of the query (first query: from the first area to the
-///   second; second query: the other way) and whether the state is 1; an
-///   answer 1..3 becomes the state, any other answer clears the lot's
-///   callback byte for good. The state is then stored in the cache.
-///   Without an object or lot data the state is returned uncached.
+/// An initial cost of at least `1e6` gives state 1, otherwise 2. Unless already
+/// locked or exempt, the path type mask must be covered by the default
+/// permissions (`+0x78`) or a variant (`+0x30` of a `+0x5C` record). A failed
+/// permission check or a forbidden owner locks the portal.
+///
+/// Without owner or lot data, return the state uncached. If the lot requests
+/// `OnPortalLocked`, pass whether the state is 1 and the rooms in query order,
+/// first area to second or reversed for `second`. Answers 1 through 3 replace
+/// the state. Other answers disable callbacks for the lot. Cache the resulting
+/// state.
 pub(crate) fn portal_state<W: PortalStateWorld>(
     world: &W,
     cache: Option<&mut PortalCheckCache>,
     portal: &PortalObject,
     second: bool,
-) -> u32 {
+) -> Result<u32, Unsupported> {
     let Some(cache) = cache else {
-        return UNLOCKED;
+        return Ok(UNLOCKED);
     };
     let Some(params) = cache.params else {
-        return UNLOCKED;
+        return Ok(UNLOCKED);
     };
     let shift = if second { 8 } else { 0 };
     let entry = cache.states.entry(key(portal)).or_insert(0);
     let known = (*entry >> shift) & 0xFF;
     if known != 0 {
-        return known;
+        return Ok(known);
     }
     let mut state = if portal.cost >= LOCKED_COST {
         LOCKED
@@ -155,14 +159,14 @@ pub(crate) fn portal_state<W: PortalStateWorld>(
     {
         state = LOCKED;
     }
-    if world.portal_forbidden(&params, portal.owner) {
+    if cache.forbidden.contains(&portal.owner) || world.portal_forbidden(&params, portal.owner) {
         state = LOCKED;
     }
     let Some(lot) = world.portal_lot(portal.owner) else {
-        return state;
+        return Ok(state);
     };
     let Some(ask) = world.lock_callbacks(lot) else {
-        return state;
+        return Ok(state);
     };
     if ask {
         let [first, other] = portal.sides.map(area_room);
@@ -172,7 +176,7 @@ pub(crate) fn portal_state<W: PortalStateWorld>(
             (first, other)
         };
         let answer =
-            world.portal_locked(lot, params.router, portal.owner, from, to, state == LOCKED);
+            world.portal_locked(lot, params.router, portal.owner, from, to, state == LOCKED)?;
         if (LOCKED..=DISCOURAGED).contains(&answer) {
             state = answer;
         } else {
@@ -181,7 +185,7 @@ pub(crate) fn portal_state<W: PortalStateWorld>(
     }
     // The entry may have been rehashed but not removed; look it up again.
     *cache.states.entry(key(portal)).or_insert(0) |= state << shift;
-    state
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -199,6 +203,7 @@ mod tests {
         lot: Option<u64>,
         ask: Cell<Option<bool>>,
         answer: u32,
+        missing: bool,
         calls: RefCell<Vec<Call>>,
     }
 
@@ -223,11 +228,15 @@ mod tests {
             from: u16,
             to: u16,
             locked: bool,
-        ) -> u32 {
+        ) -> Result<u32, Unsupported> {
             self.calls
                 .borrow_mut()
                 .push((lot, router, portal, from, to, locked));
-            self.answer
+            if self.missing {
+                Err(Unsupported)
+            } else {
+                Ok(self.answer)
+            }
         }
     }
 
@@ -250,12 +259,39 @@ mod tests {
     }
 
     #[test]
+    fn callback_failure_never_caches_a_lock_or_disables_future_callbacks() {
+        let mut world = World {
+            lot: Some(5),
+            ask: Cell::new(Some(true)),
+            missing: true,
+            answer: DISCOURAGED,
+            ..World::default()
+        };
+        let mut cache = PortalCheckCache::new(params(0x4100));
+        assert_eq!(
+            portal_state(&world, Some(&mut cache), &portal(), false),
+            Err(Unsupported)
+        );
+        assert_eq!(cache.entry(&portal()), Some(0));
+        assert_eq!(world.ask.get(), Some(true));
+        world.missing = false;
+        assert_eq!(
+            portal_state(&world, Some(&mut cache), &portal(), false),
+            Ok(DISCOURAGED)
+        );
+        assert_eq!(world.calls.borrow().len(), 2);
+    }
+
+    #[test]
     fn without_parameters_portals_are_unlocked() {
         let world = World::default();
-        assert_eq!(portal_state(&world, None, &portal(), false), UNLOCKED);
+        assert_eq!(
+            portal_state(&world, None, &portal(), false).unwrap(),
+            UNLOCKED
+        );
         let mut cache = PortalCheckCache::new(None);
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &portal(), true),
+            portal_state(&world, Some(&mut cache), &portal(), true).unwrap(),
             UNLOCKED
         );
         assert_eq!(cache.entry(&portal()), None);
@@ -268,14 +304,14 @@ mod tests {
         let mut costly = portal();
         costly.cost = 1.0e6;
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &costly, false),
+            portal_state(&world, Some(&mut cache), &costly, false).unwrap(),
             LOCKED
         );
         // Default permissions miss the type and no variant serves it.
         let mut denied = portal();
         denied.permissions = 0;
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &denied, false),
+            portal_state(&world, Some(&mut cache), &denied, false).unwrap(),
             LOCKED
         );
         denied.variants.push(PortalVariant {
@@ -283,19 +319,19 @@ mod tests {
             ..PortalVariant::default()
         });
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &denied, false),
+            portal_state(&world, Some(&mut cache), &denied, false).unwrap(),
             UNLOCKED
         );
         // Unrestricted families skip the permission test.
         let mut cache = PortalCheckCache::new(params(0xE00));
         denied.variants.clear();
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &denied, false),
+            portal_state(&world, Some(&mut cache), &denied, false).unwrap(),
             UNLOCKED
         );
         world.forbidden.push(0x55);
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &portal(), true),
+            portal_state(&world, Some(&mut cache), &portal(), true).unwrap(),
             LOCKED
         );
         // Without an owner lot nothing was cached.
@@ -312,11 +348,11 @@ mod tests {
         };
         let mut cache = PortalCheckCache::new(params(0x800));
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &portal(), false),
+            portal_state(&world, Some(&mut cache), &portal(), false).unwrap(),
             DISCOURAGED
         );
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &portal(), true),
+            portal_state(&world, Some(&mut cache), &portal(), true).unwrap(),
             DISCOURAGED
         );
         assert_eq!(
@@ -326,7 +362,7 @@ mod tests {
         assert_eq!(cache.entry(&portal()), Some(0x303));
         // Cached: no third call.
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &portal(), false),
+            portal_state(&world, Some(&mut cache), &portal(), false).unwrap(),
             DISCOURAGED
         );
         assert_eq!(world.calls.borrow().len(), 2);
@@ -344,7 +380,7 @@ mod tests {
         let mut costly = portal();
         costly.cost = 2.0e6;
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &costly, true),
+            portal_state(&world, Some(&mut cache), &costly, true).unwrap(),
             LOCKED
         );
         assert!(world.calls.borrow()[0].5);
@@ -353,7 +389,7 @@ mod tests {
         // Lot data without callbacks still caches the state.
         let mut cache = PortalCheckCache::new(params(0x800));
         assert_eq!(
-            portal_state(&world, Some(&mut cache), &portal(), false),
+            portal_state(&world, Some(&mut cache), &portal(), false).unwrap(),
             UNLOCKED
         );
         assert_eq!(cache.entry(&portal()), Some(2));

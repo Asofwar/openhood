@@ -1,16 +1,15 @@
-//! Replanning frame of TS3W 1.67.2 routes and the interface to the path search.
+//! Route replanning and the search interface for TS3W 1.67.2.
 //!
-//! The frame covers `Route_Replan` (`0x765490` -> `0x7641D0`),
-//! `Route_ReplanFromPosition` (`0x765550` -> `0x7642C0`) and their common core
-//! `0x7606E0`: the route state they reset, the start record they build, the
-//! option bits they translate and the `RoutePlanResult` they compose. Goal
-//! candidate search (`0x751FF0`, `0x74FCC0`, `0x75C2D0`) and the path planner
-//! (`0x82C6E0`, failure details `0x752620`) stay behind [`RouteSearch`].
+//! `Route_Replan` and `Route_ReplanFromPosition` share the route reset, start
+//! record, option translation and `RoutePlanResult` assembly. [`RouteSearch`]
+//! supplies candidate generation and filtering, path planning and failure
+//! details.
+
+use std::sync::Arc;
 
 use oh_formats::save_native::route::{Filter, RouteGoal};
 
-#[cfg(native_stubs)]
-pub(crate) mod walk_search;
+use crate::route_search::planner::path::RoutingPath;
 
 /// `RoutePlanResultType` codes the frame writes itself.
 pub(crate) mod status {
@@ -18,6 +17,7 @@ pub(crate) mod status {
     pub(crate) const FAILED: u32 = 2;
     pub(crate) const START_OBJECT_NOT_FOUND: u32 = 5;
     pub(crate) const NO_DESTINATION: u32 = 10;
+    pub(crate) const NO_PATH: u32 = 16;
     pub(crate) const DESTINATION_PORTAL_LOCKED: u32 = 0x12;
 }
 
@@ -29,7 +29,7 @@ const BLOCKED_BY_PEOPLE: u64 = 4;
 /// Secondary `UseFollowerStartOrientation` and its opposite.
 const FOLLOWER_ORIENTATION: u64 = 0x200;
 const OPPOSITE_FOLLOWER_ORIENTATION: u64 = 0x400;
-/// Per-axis tolerance `[0x100412C]` (2^-16) of the start snap.
+/// Per-axis tolerance for snapping the start (2^-16).
 const SNAP_TOLERANCE: f32 = 1.0 / 65536.0;
 
 /// The search could not answer as TS3W would; the native records the call as
@@ -65,8 +65,7 @@ impl PlanStart {
 }
 
 /// Everything the core hands to the search for one replan.
-// The walk fallback reads only part of the request; the TS3W search reads all.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct SearchRequest<'a> {
     /// Follower GUID, route `+0x40`.
     pub(crate) follower: u64,
@@ -109,25 +108,25 @@ pub(crate) struct RejectedCandidate {
     pub(crate) portal_locked: bool,
 }
 
-/// Answer of the goal search (`0x751FF0`, `0x74FCC0`, `0x75C2D0`).
-// The walk fallback never rejects a start; the TS3W search does.
-#[allow(dead_code)]
+/// Result of generating and filtering goal candidates.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum GoalSearch {
-    /// The start preparation `0x751FF0` failed; the core returns this code
-    /// (2 with no alternate start becomes 10 on the search side).
+    /// Candidate generation failed. Status 2 becomes 10 without alternate
+    /// starts.
     Rejected { status: u32 },
+    /// A destination named a blocker with a known world position.
+    Blocked { object: u64, position: [f32; 3] },
     Found {
         /// `mNumCandidatePointsGenerated`, length of the generated list.
         generated: u32,
         accepted: Vec<GoalCandidate>,
         rejected: Vec<RejectedCandidate>,
-        /// `0x751FF0` returned 2 with an alternate start list (`[esp+0x13]`).
+        /// Generation returned 2 with an alternate start list (`[esp+0x13]`).
         alternate_start: bool,
     },
 }
 
-/// Failure details derived from the planned subpaths (`0x752620`).
+/// Failure details derived from the planned subpaths.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PlanFailure {
     pub(crate) status: u32,
@@ -136,35 +135,35 @@ pub(crate) struct PlanFailure {
     pub(crate) blocker_location: [f32; 3],
 }
 
-/// Answer of the path planner `0x82C6E0`.
+/// Result of path planning.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PathPlan {
-    /// Return value of `0x82C6E0`.
+    /// Whether the planner produced a usable first subpath.
     pub(crate) planned: bool,
     /// Chosen start (`[esp+0x74]`) and accepted candidate (`[esp+0x70]`).
     pub(crate) start_index: usize,
     pub(crate) candidate_index: usize,
-    /// New subpath list `+0xE0`, each as world points.
-    pub(crate) subpaths: Vec<Vec<[f32; 3]>>,
-    /// Route length `+0xA4` after `0x750260`.
+    /// Completed segments with distances, transition data and movement flags.
+    pub(crate) subpaths: Vec<RoutingPath>,
+    /// Route length (`+0xA4`) summed over the planned subpaths.
     pub(crate) length: f32,
     /// Read only when the plan is not a plain success and subpaths exist.
     pub(crate) failure: Option<PlanFailure>,
 }
 
-/// The search the frame dispatches into. Implemented by the walk fallback
-/// until the TS3W search (`route_search`) replaces it.
+/// The search the frame dispatches into.
 pub(crate) trait RouteSearch {
-    /// Level `+0x24` of a start: `0x74BE50` for a point, or `0x74BFB0` for
-    /// the follower when `follower` is given.
+    /// Start level (`+0x24`) of the supplied follower, or of the position when
+    /// no follower is given.
     fn start_level(
         &mut self,
         follower: Option<u64>,
         position: [f32; 3],
     ) -> Result<i32, Unsupported>;
-    /// Goal candidates for the starts (`0x751FF0`, `0x74FCC0`, `0x75C2D0`).
+    /// Generate candidates, set the goal flags and filter the results for these
+    /// starts.
     fn find_goals(&mut self, request: &SearchRequest<'_>) -> Result<GoalSearch, Unsupported>;
-    /// Paths from the starts to the accepted candidates (`0x82C6E0`).
+    /// Plan paths from the starts to the accepted candidates.
     fn plan_path(
         &mut self,
         request: &SearchRequest<'_>,
@@ -185,13 +184,14 @@ pub(crate) struct RouteEnd {
 /// Planning state of a route that the frame owns.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PlanState {
-    /// Subpath list `+0xE0`.
-    pub(crate) subpaths: Vec<Vec<[f32; 3]>>,
-    /// `+0xF4`/`+0xEC`: subpath being followed. OpenHood never starts
-    /// following a route, so this stays empty.
+    /// A running follower and a suspended replan may retain the old path.
+    pub(crate) subpaths: Arc<[RoutingPath]>,
+    /// `+0xF4`/`+0xEC`: subpath being followed. Planning alone never sets it.
     pub(crate) following: Option<usize>,
-    /// `+0x3C`, zero from the route constructor `0x7601A0`; the save reader
-    /// does not restore it.
+    /// The strongest explicit stop requested of the current follower.
+    pub(crate) pending_stop: Option<i32>,
+    /// Path type (`+0x3C`). Construction sets it to zero and loading leaves it
+    /// unchanged.
     pub(crate) path_type: u32,
     /// `+0x60`, `Route_IsActive`.
     pub(crate) active: bool,
@@ -202,31 +202,35 @@ pub(crate) struct PlanState {
 }
 
 impl PlanState {
-    /// `Route_GetDestPoint` (`0x753950` -> `0x7532D0`): end point of the
-    /// last subpath of the leading run of valid subpaths, starting at the
-    /// followed subpath or the first one. A subpath is valid (vslot `0x128`)
-    /// when it has points.
+    /// `Route_GetDestPoint` returns the end of the last consecutive valid
+    /// subpath, starting at the followed subpath or the first one. A valid
+    /// subpath (vslot `0x128`) has points.
     pub(crate) fn dest_point(&self) -> Option<[f32; 3]> {
         let first = self.following.unwrap_or(0);
         self.subpaths
             .get(first..)?
             .iter()
-            .map_while(|path| path.last().copied())
+            .map_while(RoutingPath::end_point)
             .last()
     }
 
-    /// `Route_StopFollowingRoute` (`0x757640` -> `0x753230`). The stop
-    /// succeeds only when the follower's routing component is following a
-    /// route (`0x956100`). No route is ever followed in OpenHood, so every
-    /// stop mode takes the failure branch: `+0x60` is cleared and the answer
-    /// is false.
-    pub(crate) fn stop_following(&mut self, _stop_mode: i32) -> bool {
+    /// `Route_StopFollowingRoute` succeeds only while the follower's routing
+    /// component follows a route. Movement handles the request later. Lower
+    /// signed values take priority over the initial soft mode (2).
+    pub(crate) fn stop_following(&mut self, stop_mode: i32) -> bool {
+        if self
+            .following
+            .is_some_and(|index| index < self.subpaths.len())
+        {
+            self.pending_stop = Some(self.pending_stop.unwrap_or(2).min(stop_mode));
+            return true;
+        }
         self.active = false;
         false
     }
 }
 
-/// The route fields `0x7606E0` reads and writes.
+/// Route fields read and updated during replanning.
 pub(crate) struct ReplanRoute<'a> {
     pub(crate) state: &'a mut PlanState,
     /// Route `+0x40`.
@@ -240,7 +244,7 @@ pub(crate) struct ReplanRoute<'a> {
     pub(crate) forbidden_portals: &'a [u64],
 }
 
-/// Follower position and world forward axis (`0x959000`, `0x959060`).
+/// Follower position and forward axis in world coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FollowerPose {
     pub(crate) position: [f32; 3],
@@ -252,8 +256,8 @@ impl ReplanRoute<'_> {
         self.filter.leading_objects[usize::from(secondary)] & mask != 0
     }
 
-    /// Start facing from `0x752480`: the follower forward axis for option2
-    /// `0x200`, its negation for `0x400`, otherwise zero.
+    /// Start facing uses the follower's forward axis for option2 `0x200`, its
+    /// negation for `0x400` and zero otherwise.
     fn follower_direction(&self, pose: &FollowerPose) -> [f32; 3] {
         if self.option(FOLLOWER_ORIENTATION, true) {
             pose.forward
@@ -264,9 +268,9 @@ impl ReplanRoute<'_> {
         }
     }
 
-    /// `Route_ReplanFromPosition` (`0x7642C0`). `follower` is `None` when the
-    /// follower object does not exist (`0x752480` answers 5); it is read only
-    /// when option2 `0x200` or `0x400` asks for the follower facing.
+    /// `Route_ReplanFromPosition` only needs the follower's pose when option2
+    /// `0x200` or `0x400` requests its facing. A missing follower (`None`) then
+    /// gives status 5.
     pub(crate) fn replan_from_position(
         mut self,
         position: [f32; 3],
@@ -291,8 +295,8 @@ impl ReplanRoute<'_> {
         self.core(&[start], search)
     }
 
-    /// `Route_Replan` (`0x7641D0`): the start is the follower itself
-    /// (`0x75D920`); a missing follower answers 5.
+    /// `Route_Replan` starts at the follower's position. A missing follower
+    /// gives status 5.
     pub(crate) fn replan(
         mut self,
         follower: Result<Option<FollowerPose>, Unsupported>,
@@ -307,14 +311,15 @@ impl ReplanRoute<'_> {
         self.core(&[start], search)
     }
 
-    /// Replan core `0x7606E0`.
+    /// Reset the route, search from the prepared start and assemble the result.
     fn core(
         &mut self,
         starts: &[PlanStart],
         search: &mut dyn RouteSearch,
     ) -> Result<[u8; RESULT_SIZE], Unsupported> {
-        self.state.subpaths.clear();
+        self.state.subpaths = Arc::default();
         self.state.following = None;
+        self.state.pending_stop = None;
         self.state.end = None;
         self.route_words[1] = 0;
         self.route_words[2] = 0;
@@ -345,6 +350,13 @@ impl ReplanRoute<'_> {
                 result.status = status;
                 return Ok(result.bytes());
             }
+            GoalSearch::Blocked { object, position } => {
+                result.status = status::NO_PATH;
+                result.blocker = object;
+                result.blocker_type = 3;
+                result.blocker_location = position;
+                return Ok(result.bytes());
+            }
             GoalSearch::Found {
                 generated,
                 accepted,
@@ -371,13 +383,18 @@ impl ReplanRoute<'_> {
         result.counts = [generated, count(accepted.len()), count(rejected.len())];
         let plan = search.plan_path(&request, &accepted)?;
         let state = &mut *self.state;
-        state.subpaths = plan.subpaths;
+        // An unfinished job may still carry a planning status. Never
+        // publish a successful result without a usable path and endpoints.
+        if plan.planned
+            && (plan.subpaths.is_empty() || plan.subpaths.iter().any(|p| p.nodes.is_empty()))
+        {
+            return Err(Unsupported);
+        }
         if plan.planned && !alternate_start {
             let candidate = accepted.get(plan.candidate_index).ok_or(Unsupported)?;
+            let start = starts.get(plan.start_index).ok_or(Unsupported)?;
             result.status = status::SUCCEEDED;
-            if let Some(start) = starts.get(plan.start_index) {
-                result.start_slot = start.slot_hash;
-            }
+            result.start_slot = start.slot_hash;
             result.tag = candidate.tag;
             result.dest_slot = candidate.slot_hash;
             result.destination = candidate.position;
@@ -388,7 +405,7 @@ impl ReplanRoute<'_> {
             });
             self.route_words[1] = plan.length.to_bits();
             result.distance = plan.length;
-        } else if !state.subpaths.is_empty() {
+        } else if !plan.subpaths.is_empty() {
             if let Some(failure) = plan.failure {
                 result.status = failure.status;
                 result.blocker = failure.blocker;
@@ -396,6 +413,7 @@ impl ReplanRoute<'_> {
                 result.blocker_location = failure.blocker_location;
             }
         }
+        state.subpaths = plan.subpaths.into();
         Ok(result.bytes())
     }
 

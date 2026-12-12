@@ -1,0 +1,431 @@
+//! Connect the saved lot geometry to the planner.
+
+mod boundary;
+
+use super::{LotPortalWorld, LotPortals, PortalObject};
+use crate::{
+    route_plan::{SearchRequest, Unsupported},
+    route_search::{
+        geometry::LotGeometry,
+        options::RouteOptions,
+        planner::{
+            components::ComponentWorld,
+            connectivity::{refresh_area, ConnectivityWorld, LotConnectivity, PortalGoal},
+            find_link::find_link,
+            job::{self, PlanPoint},
+            path::{PathObstacle, PlanNode},
+            point_check::{open_class, point_open},
+            portal_cost::PortalTable,
+            portal_graph::SearchGraph,
+            portal_search::NodePoint,
+            portal_state::{self, PlanParams, PortalCheckCache, PortalStateWorld, PORTAL_SEARCH},
+            portal_walk::{Bounds, WalkWorld},
+            quadtree::{self, Cell, CellStart, CellWorld},
+            tunnels,
+        },
+        world_candidate::{request_cache, Probe},
+        world_lot::{LotPoint, LotView},
+    },
+};
+use std::{borrow::Cow, collections::BTreeSet};
+
+impl LotPortalWorld<'_> {
+    fn id(&self) -> u64 {
+        self.lot.connectivity.lot_id
+    }
+    fn geometry(&self) -> Result<&LotGeometry, Unsupported> {
+        self.lot.geometry.as_ref().ok_or(Unsupported)
+    }
+    fn view(&self) -> Result<&LotView, Unsupported> {
+        self.world.lot(self.id()).ok_or(Unsupported)
+    }
+
+    pub(crate) fn plan_cache(&self, params: &job::PlanParams) -> PortalCheckCache {
+        let mut cache = PortalCheckCache::new(Some(PlanParams {
+            path_type: self.path_type.unwrap_or(params.path_type),
+            router: params.follower,
+        }));
+        cache.flags = PORTAL_SEARCH;
+        self.configure(&mut cache);
+        self.lot.connectivity.seed_geometry(&mut cache);
+        cache
+    }
+
+    pub(crate) fn rebuild(&self, lot: &mut LotConnectivity) -> Result<bool, Unsupported> {
+        if lot.lot_id != self.id() {
+            return Err(Unsupported);
+        }
+        self.build_tunnels(lot)
+    }
+
+    fn current(&self, area: u16) -> Result<Cow<'_, LotConnectivity>, Unsupported> {
+        let mut lot = Cow::Borrowed(&self.lot.connectivity);
+        if !self.lot.area_current(area) {
+            refresh_area(self, lot.to_mut(), area)?;
+            if !lot.tunnels_built {
+                return Err(Unsupported);
+            }
+        }
+        Ok(lot)
+    }
+
+    /// Expose a consistent area table to consumers of the full lot record.
+    pub(crate) fn prepared(&self, area: u16) -> Result<Cow<'_, LotPortals>, Unsupported> {
+        match self.current(area)? {
+            Cow::Borrowed(_) => Ok(Cow::Borrowed(self.lot)),
+            Cow::Owned(connectivity) => Ok(Cow::Owned(LotPortals {
+                main_entrance: connectivity.main_entrance,
+                connectivity,
+                geometry: self.lot.geometry.clone(),
+                local_to_world: self.lot.local_to_world,
+                lot_area: self.lot.lot_area,
+            })),
+        }
+    }
+
+    pub(crate) fn connectivity_nodes(&self) -> u32 {
+        self.lot.connectivity.areas.len() as u32
+    }
+
+    pub(crate) fn node_portals(&self, area: u16) -> Result<Vec<u16>, Unsupported> {
+        Ok(self
+            .current(area)?
+            .areas
+            .get(usize::from(area))
+            .map_or_else(Vec::new, |a| a.components.clone()))
+    }
+
+    pub(crate) fn portal_search(
+        &self,
+        request: &SearchRequest<'_>,
+        from: u32,
+        goals: &[u32],
+    ) -> Result<i32, Unsupported> {
+        let lot = self.current((from >> 16) as u16)?;
+        let mut cache = request_cache(request);
+        cache.flags = PORTAL_SEARCH;
+        cache.forbidden.extend_from_slice(request.forbidden_portals);
+        lot.seed_geometry(&mut cache);
+        let targets = goals.iter().copied().collect();
+        let graph = SearchGraph::new(self, &lot, &mut cache);
+        graph.flood(
+            from,
+            &targets,
+            &mut BTreeSet::new(),
+            request.filter.trailing_object,
+        )
+    }
+
+    pub(crate) fn point_area(&self, point: PlanPoint) -> Result<u16, Unsupported> {
+        self.area(self.lot.connectivity.local(point))
+    }
+
+    pub(crate) fn edge_keys(&self) -> Result<Vec<[u16; 2]>, Unsupported> {
+        let shared = self.lot.connectivity.shared_area;
+        let lot = self.current(shared)?;
+        Ok(lot
+            .areas
+            .get(usize::from(shared))
+            .into_iter()
+            .flat_map(|a| a.portals.iter().flatten())
+            .filter(|p| p.shared_ends())
+            .map(|p| {
+                [
+                    (p.waypoint & 0x3fff) as u16,
+                    ((p.waypoint >> 14) & 0x3ff) as u16,
+                ]
+            })
+            .collect())
+    }
+
+    pub(crate) fn exit_root(&self, index: u16) -> Result<u16, Unsupported> {
+        let index = u16::from(index as u8);
+        let area = self.lot.connectivity.shared_area;
+        let lot = self.current(area)?;
+        let Some(group) = lot
+            .areas
+            .get(usize::from(area))
+            .and_then(|a| a.links.get(usize::from(index)))
+        else {
+            return Ok(u16::MAX);
+        };
+        let door = lot.portal(area, index).ok_or(Unsupported)?;
+        let mut cache = PortalCheckCache::new(None);
+        cache.flags = PORTAL_SEARCH;
+        lot.seed_geometry(&mut cache);
+        for (side, &room) in door.sides.iter().enumerate() {
+            let point = door.ends[if door.shared_ends() { 0 } else { side }];
+            if room != u16::MAX && !point_open(self.lot, &cache, lot.lot_id, point)? {
+                return Ok(u16::MAX);
+            }
+        }
+        Ok(group.first().map_or(index, |link| index.min(link.portal)))
+    }
+
+    pub(crate) fn reached_exits(
+        &self,
+        params: &job::PlanParams,
+        point: PlanPoint,
+        strict: bool,
+    ) -> Result<Vec<u16>, Unsupported> {
+        let shared = self.lot.connectivity.shared_area;
+        let mut lot = self.current(shared)?;
+        let roots = lot
+            .areas
+            .get(usize::from(shared))
+            .map_or(&[][..], |a| a.components.as_slice());
+        if roots.len() == 1 {
+            return Ok(vec![0]);
+        }
+        let Some(containing) = self.world.lot_containing(point.x, point.z)? else {
+            return Ok(Vec::new());
+        };
+        let targets = roots
+            .iter()
+            .map(|root| (u32::from(shared) << 16) | u32::from(*root))
+            .collect();
+        let local = lot.local(point);
+        let area = self.world.grids(containing.id)?.portal_area(local)?;
+        if lot
+            .areas
+            .get(usize::from(area))
+            .is_some_and(|a| !a.connected)
+        {
+            refresh_area(self, lot.to_mut(), area)?;
+        }
+        let mut cache = self.plan_cache(params);
+        lot.seed_geometry(&mut cache);
+        let link = find_link(self, cache.params, &lot, area, local, strict)?;
+        if link == u16::MAX {
+            return Ok(Vec::new());
+        }
+        let mut found = BTreeSet::new();
+        let graph = SearchGraph::new(self, &lot, &mut cache);
+        graph.flood(
+            (u32::from(area) << 16) | u32::from(link),
+            &targets,
+            &mut found,
+            self.cost_key(),
+        )?;
+        Ok(found.into_iter().map(|node| node as u16).collect())
+    }
+}
+
+impl PortalStateWorld for LotPortalWorld<'_> {
+    fn portal_forbidden(&self, _: &PlanParams, owner: u64) -> bool {
+        self.world
+            .filter
+            .forbidden_portals
+            .binary_search(&owner)
+            .is_ok()
+    }
+
+    fn portal_lot(&self, owner: u64) -> Option<u64> {
+        let handle = self.world.objects.handle_for_guid(owner)?;
+        let object = self.world.objects.get(handle)?;
+        object.location?;
+        #[cfg(native_stubs)]
+        if let Some(location) = self.world.reader.and_then(|r| r.locations.get(&owner)) {
+            return Some(location.lot);
+        }
+        Some(object.group)
+    }
+
+    fn lock_callbacks(&self, lot: u64) -> Option<bool> {
+        let map = self.world.lot_portals(lot, None)?;
+        Some(map.lot.connectivity.lock_callbacks && !self.world.portal_callbacks_disabled(lot))
+    }
+
+    fn disable_lock_callbacks(&self, lot: u64) {
+        self.world.disable_portal_callbacks(lot);
+    }
+
+    fn portal_locked(
+        &self,
+        lot: u64,
+        router: u64,
+        owner: u64,
+        from: u16,
+        to: u16,
+        locked: bool,
+    ) -> Result<u32, Unsupported> {
+        self.world
+            .portal_locked(lot, router, owner, from, to, locked)
+            .map_err(|err| self.world.fail(err))
+    }
+}
+
+impl ComponentWorld for LotPortalWorld<'_> {
+    fn configure(&self, cache: &mut PortalCheckCache) {
+        if cache.params.is_some() {
+            let [primary, secondary] = self.world.filter.options;
+            cache.options = Some(RouteOptions { primary, secondary });
+            cache.ignored.clone_from(&self.world.filter.ignored);
+        }
+    }
+
+    fn area(&self, p: NodePoint) -> Result<u16, Unsupported> {
+        self.world.grids(self.id())?.portal_area(p)
+    }
+
+    fn cell_class(
+        &self,
+        cache: &PortalCheckCache,
+        p: NodePoint,
+    ) -> Result<Option<i8>, Unsupported> {
+        Ok(self.geometry()?.cell(p, cache)?.map(|c| c.class))
+    }
+
+    fn has_tree(&self, level: i32) -> bool {
+        self.lot
+            .geometry
+            .as_ref()
+            .and_then(|g| g.root(level))
+            .is_some()
+    }
+
+    fn query_state(
+        &self,
+        cache: &mut PortalCheckCache,
+        portal: &PortalObject,
+        second: bool,
+    ) -> Result<u32, Unsupported> {
+        portal_state::portal_state(self, Some(cache), portal, second)
+    }
+
+    fn saved_class(&self, id: u64, level: i32) -> Result<Option<i8>, Unsupported> {
+        Ok(self
+            .geometry()?
+            .footprint(id, level)?
+            .map(|shape| shape.flags as i8))
+    }
+
+    fn search_cells(
+        &self,
+        cache: &PortalCheckCache,
+        starts: &[CellStart],
+        focus: NodePoint,
+        weight: f32,
+        goals: &[PortalGoal],
+        cells: Option<&mut Vec<Cell>>,
+    ) -> Result<Option<(usize, Vec<PlanNode>)>, Unsupported> {
+        quadtree::search(self.geometry()?, cache, starts, focus, weight, goals, cells)
+    }
+}
+
+impl ConnectivityWorld for LotPortalWorld<'_> {
+    fn build_tunnels(&self, lot: &mut LotConnectivity) -> Result<bool, Unsupported> {
+        if lot.tunnels_built {
+            return Ok(true);
+        }
+        let grids = self.world.grids(lot.lot_id)?;
+        tunnels::build_tunnels(
+            lot,
+            Some(grids.max_room()?),
+            |p| grids.portal_area(p),
+            |updated| boundary::refresh(self, updated),
+        )
+    }
+
+    fn reset_cell_search(&self, _: bool) {
+        // All working nodes and their adjacency lists belong to one flood.
+    }
+
+    fn connected(
+        &self,
+        cache: &mut PortalCheckCache,
+        lot: u64,
+        start: &PortalGoal,
+        goals: &[PortalGoal],
+    ) -> Result<Option<BTreeSet<u32>>, Unsupported> {
+        if lot != self.id() {
+            return Err(Unsupported);
+        }
+        self.geometry()?.connected(cache, start, goals)
+    }
+}
+
+fn local(p: NodePoint) -> LotPoint {
+    LotPoint {
+        x: p.x,
+        y: 0.0,
+        z: p.z,
+    }
+}
+
+impl WalkWorld for LotPortalWorld<'_> {
+    fn bounds(&self) -> Result<Bounds, Unsupported> {
+        let view = self.view()?;
+        Ok(Bounds {
+            size: [view.width as f32, view.depth as f32],
+            margin: 2.0,
+        })
+    }
+    fn cost_key(&self) -> u64 {
+        self.world.filter.preferred_portal
+    }
+    fn wet(&self, p: NodePoint) -> Result<bool, Unsupported> {
+        let view = self.view()?;
+        if !view.submerged || p.level != self.lot.connectivity.ground_level() {
+            return Ok(false);
+        }
+        let water = self.world.sea_level.unwrap_or(-100.0) - view.origin[1];
+        Ok(f64::from(water) >= view.floor(local(p), p.level)?)
+    }
+    fn floor_present(&self, p: NodePoint) -> Result<bool, Unsupported> {
+        self.view()?.floor_present(local(p), p.level)
+    }
+    fn start_open(&self, cache: &PortalCheckCache, p: NodePoint) -> Result<bool, Unsupported> {
+        let mut probe = PortalCheckCache::new(cache.params);
+        self.configure(&mut probe);
+        probe.footprints.clone_from(&cache.footprints);
+        probe
+            .removed_footprints
+            .clone_from(&cache.removed_footprints);
+        Ok(self
+            .geometry()?
+            .active_footprints_in(p.level, Probe::circle([p.x, p.z], 0.01), true, &probe)?
+            .is_empty())
+    }
+    fn segment_blocked(
+        &self,
+        cache: &PortalCheckCache,
+        from: NodePoint,
+        to: NodePoint,
+    ) -> Result<bool, Unsupported> {
+        let geometry = self.geometry()?;
+        let level = from.level;
+        Probe::segment([from.x, from.z], [to.x, to.z], 0.001).try_visit(
+            geometry,
+            level,
+            cache,
+            |[x, z]| {
+                Ok(geometry
+                    .tree_cell(NodePoint { x, z, level }, cache)?
+                    .is_some_and(|cell| !open_class(cell.class)))
+            },
+        )
+    }
+    fn obstacles(
+        &self,
+        cache: &PortalCheckCache,
+        cell: Cell,
+        p: NodePoint,
+        out: &mut Vec<PathObstacle>,
+    ) -> Result<(), Unsupported> {
+        for (kind, object, other) in self.geometry()?.obstacles(cell, cache)? {
+            out.push(PathObstacle {
+                kind,
+                object,
+                other,
+                x: p.x,
+                z: p.z,
+                level: p.level,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

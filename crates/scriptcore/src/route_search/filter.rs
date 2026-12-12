@@ -1,14 +1,11 @@
-//! Goal flags `0x74FCC0`, the goal filter `0x75C2D0` and the room
-//! connectivity test `0x63F490`.
+//! Goal flags, candidate filtering and room connectivity.
 //!
-//! After the destinations produced their candidates, `0x74FCC0` derives two
-//! goal flags from the destination list and `0x75C2D0` sorts the candidates
-//! (the accepted ones, or the rejected ones when nothing was accepted) into
-//! accepted and rejected goals: goal lot and rooms, land cells, levels below
-//! the ground, pools, room connectivity through the lot portals, people,
-//! footprints, roads, bridges and the visibility of the goal from a start
-//! inside the radius of a single radial destination. The Russian
-//! specification is `docs/scriptcore/RouteSearch.md`.
+//! The destination list sets two flags. The filter checks accepted candidates
+//! first, falling back to rejected candidates if none were accepted. It
+//! considers lot and room limits, land cells, levels, pools, portal
+//! connectivity, people, footprints, roads and bridges. For a single radial
+//! destination it also checks visibility from a start inside the radius. See
+//! `docs/scriptcore/RouteSearch.md`.
 
 use std::{
     cmp::Ordering,
@@ -21,21 +18,22 @@ use crate::route_plan::{SearchRequest, Unsupported};
 
 use super::{
     candidate::{room_node, CandidateWorld, LotRestriction},
+    goal_adjustment::GoalLocation,
     options::{primary, secondary, RouteOptions},
     point::RoutePoint,
     FilteredGoals,
 };
 
-/// `0x106D6CC`: squared horizontal distance under which a candidate on the
-/// start level skips every test.
+/// Maximum squared horizontal distance for skipping local checks on the start
+/// level.
 const SAME_POINT: f32 = 0.01;
-/// `0xF9D504`: radius of the people test.
+/// Radius of the nearby people query.
 const PEOPLE_RADIUS: f32 = 0.3;
-/// `0xFEC6DC`: radius of the footprint query.
+/// Radius of the nearby footprint query.
 const FOOTPRINT_RADIUS: f32 = 0.123;
 /// Region kind of the room lookups of the filter.
 const ROOM_KIND: u32 = 2;
-/// `0x789890` answer for a road.
+/// Surface kind identifying a road.
 const ROAD: u32 = 4;
 
 /// Option bits read here that `options` does not name yet.
@@ -56,8 +54,8 @@ mod bits {
 ///
 /// Every method defaults to [`Unsupported`].
 pub(crate) trait FilterWorld: CandidateWorld {
-    /// `0xC73820(start, context)`: the start lies where the follower can
-    /// begin a route; `request` stands for the path context.
+    /// Test whether the follower can start routing here using the context in
+    /// `request`.
     fn start_routable(
         &self,
         _request: &SearchRequest<'_>,
@@ -65,26 +63,26 @@ pub(crate) trait FilterWorld: CandidateWorld {
     ) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// The land code of the cell `0x66D850(world, x, 1.0, z)` on the grid
-    /// `host+0x8C`: byte `cell * 2` of `+0x1C` when the cell is below the
-    /// count `+0xC`, else zero.
+    /// Land code for `(x, 1.0, z)` in `host+0x8C`. Read byte `cell * 2` from
+    /// `+0x1C` when the index is below `+0xC`, otherwise return zero.
     fn land_code(&self, _x: f32, _z: f32) -> Result<u8, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xB01060(lot, 0xADD800(lot, point, (-1, -1, 0)), 1)`.
+    /// Pool test with flag 1 on the floor-level tile, initially `(-1, -1, 0)`.
     fn tile_level_above(&self, _lot: u64, _point: &RoutePoint) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xB015B0(lot, 0xADD7A0(lot, point, (-1, -1, 0)))` (the probe of the
-    /// ring points).
+    /// Basement test on the nearest floor tile, initially `(-1, -1, 0)`, as for
+    /// radial ring points.
     fn tile_on_grid(&self, _lot: u64, _point: &RoutePoint) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xB01060(lot, 0xADD7A0(lot, point, (-1, -1, 0)), 1)`.
+    /// Pool test with flag 1 on the nearest floor tile, initially
+    /// `(-1, -1, 0)`.
     fn tile_above(&self, _lot: u64, _point: &RoutePoint) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xB01550(lot, point)`: the point lies in a pool of the lot.
+    /// Whether lot water covers the point's floor at or below level zero.
     fn pool_at(&self, _lot: u64, _point: &RoutePoint) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
@@ -92,8 +90,8 @@ pub(crate) trait FilterWorld: CandidateWorld {
     fn host_sub_path_footprints(&self) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x83B3A0(point, radius, [0x11D9140], 1, [owner])` is not zero: a
-    /// person other than `owner` stands within the radius.
+    /// Find a person within the radius using the people mask, flag 1 and
+    /// `owner` as the only excluded object.
     fn people_near(
         &self,
         _point: &RoutePoint,
@@ -102,33 +100,27 @@ pub(crate) trait FilterWorld: CandidateWorld {
     ) -> Result<bool, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x789890(x, z, 0)`: surface kind (`4` is a road).
+    /// Surface kind at X/Z with flag 0. A road has kind `4`.
     fn surface_kind(&self, _x: f32, _z: f32) -> Result<u32, Unsupported> {
         Err(Unsupported)
     }
-    /// `0xC6A540(x, z, 0, 0, 0, 0, 0, 0, 0, 0, 1)` as the x87 value it
-    /// returns (the filter adds one before rounding to `f32`).
-    ///
-    /// TODO(0xC6A540): the saved world answers it once the routing surface
-    /// height lands (assigned to the search world stream).
+    /// Surface height for `(x, z, 0, 0, 0, 0, 0, 0, 0, 0, 1)` in x87 precision.
+    /// The filter adds one before rounding to `f32`.
     fn ground_height(&self, _x: f32, _z: f32) -> Result<f64, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x628A90(lot id)` and `0x62EAB0`: the connectivity graph of the lot
-    /// is ready; its node count (`(+0x94 - +0x90) / 0x44`), `None` when it
-    /// is not.
+    /// Node count of a ready lot graph, `(+0x94 - +0x90) / 0x44`. A missing or
+    /// unready graph gives `None`.
     fn connectivity_nodes(&self, _lot: u64) -> Result<Option<u32>, Unsupported> {
         Err(Unsupported)
     }
-    /// The portal ids (`u16` list at node `+0x24`, count `0x6255B0`) of a
-    /// connectivity node after `0x63D2F0` built it.
+    /// Portal IDs of a refreshed connectivity node (the `u16` list at `+0x24`).
     fn node_portals(&self, _lot: u64, _node: u16) -> Result<Vec<u16>, Unsupported> {
         Err(Unsupported)
     }
-    /// `0x63EC40`: portal search over the lot graph from the portal key
-    /// `from` (`node << 16 | portal`) to the sorted goal keys; the number of
-    /// goal keys reached, or `-1` when none is reached because a portal is
-    /// locked (the forbidden portals of `request` included).
+    /// Flood the lot graph from `from` (`node << 16 | portal`) to the sorted
+    /// goal keys. Return the count reached or `-1` if a locked or forbidden
+    /// portal prevented reaching any goal.
     fn portal_search(
         &self,
         _request: &SearchRequest<'_>,
@@ -140,7 +132,7 @@ pub(crate) trait FilterWorld: CandidateWorld {
     }
 }
 
-/// The goal flags `0x74FCC0` writes.
+/// Flags derived from the destination list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GoalFlags {
     /// `+0x49`: no slot array destination precedes the end of the list.
@@ -150,11 +142,9 @@ pub(crate) struct GoalFlags {
     pub(crate) start_within_radius: bool,
 }
 
-/// `0x74FCC0`: goal flags for the first start.
-///
-/// A slot array destination clears `+0x49` and ends the walk; a radial
-/// destination that is the only destination sets `+0x4A` when the stored
-/// (unrotated) center lies no farther than its minimum radius.
+/// Compute flags for the first start. A slot array clears `+0x49` and ends the
+/// walk. A lone radial destination sets `+0x4A` if the distance to its
+/// unrotated center is at most its minimum radius.
 pub(crate) fn goal_flags(goal: &RouteGoal, start: &RoutePoint) -> GoalFlags {
     let mut flags = GoalFlags {
         no_slot_array: true,
@@ -184,8 +174,8 @@ pub(crate) fn goal_flags(goal: &RouteGoal, start: &RoutePoint) -> GoalFlags {
     flags
 }
 
-/// `0x63F490`: whether the nodes `from` and `to` of the lot graph connect.
-/// `1` connected, `0` not, `-1` not because of a locked portal.
+/// Check connectivity between `from` and `to` in the lot graph. Return 1 for a
+/// connection, 0 for none, or -1 for a locked portal.
 pub(crate) fn connectivity<W: FilterWorld + ?Sized>(
     world: &W,
     request: &SearchRequest<'_>,
@@ -231,27 +221,21 @@ pub(crate) fn connectivity<W: FilterWorld + ?Sized>(
     Ok(answer)
 }
 
-/// `0x75C2D0`: sorts `candidates` into accepted and rejected goals for the
-/// first start.
+/// Split candidates into accepted and rejected goals for the first start.
 pub(crate) fn filter_goals<W: FilterWorld + ?Sized>(
     world: &W,
     request: &SearchRequest<'_>,
     flags: GoalFlags,
     start: &RoutePoint,
     candidates: &[RoutePoint],
+    location: GoalLocation,
 ) -> Result<FilteredGoals, Unsupported> {
     let goal = request.goal;
     let options = RouteOptions {
         primary: request.options[0],
         secondary: request.options[1],
     };
-    let rooms = goal
-        .trailing_values
-        .iter()
-        .map(|value| value.to_bits() as i32)
-        .collect();
-    let restriction =
-        LotRestriction::new(world, goal.trailing_objects[0], rooms, goal.trailing_word)?;
+    let restriction = location.restriction(world, goal.trailing_word)?;
     let mut filter = Filter {
         world,
         request,
@@ -327,7 +311,7 @@ struct Filter<'a, W: FilterWorld + ?Sized> {
     start_lot: Option<u64>,
     /// Room of the start, zero for `0xFFFF` on a lot.
     start_room: u16,
-    /// `0xC73820` of the start.
+    /// Whether the follower can route from this start.
     start_routable: bool,
     /// Land code of the start when `DisablePlanningOnLand` is set.
     land_code: Option<u8>,
@@ -366,8 +350,8 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
         self.global_tests(candidate)
     }
 
-    /// `0x75C68F`..`0x75CDEA`: level, pool, connectivity, people and
-    /// footprints; false rejects.
+    /// Check level, water, connectivity, people and footprints. False rejects
+    /// the candidate.
     fn local_tests(&mut self, candidate: &mut RoutePoint) -> Result<bool, Unsupported> {
         let world = self.world;
         let lot = lot_of(world, candidate);
@@ -394,7 +378,8 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
                 }
             }
         }
-        // `0x75C794`.
+        // A ground-level pool can disqualify the goal while still requiring a
+        // connectivity check.
         let pool = !self.pond
             && candidate.level == 0
             && match lot {
@@ -417,8 +402,8 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
         self.footprints(candidate, lot)
     }
 
-    /// `0x75C824`..`0x75CB87`: room connectivity of the start and the
-    /// candidate through the portals of their lots.
+    /// Check room connectivity from the start to the candidate through their
+    /// lots' portals.
     fn connect(
         &mut self,
         candidate: &mut RoutePoint,
@@ -493,7 +478,7 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
         Ok(ok)
     }
 
-    /// `0x75CB87`..`0x75CDEA`: people and footprints at the candidate.
+    /// Check people and footprints at the candidate.
     fn footprints(&self, candidate: &RoutePoint, lot: Option<u64>) -> Result<bool, Unsupported> {
         let world = self.world;
         if self.request.blocked_by_people
@@ -537,7 +522,7 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
         Ok(true)
     }
 
-    /// `0x75CDEA`..: roads, bridges and the view from the start.
+    /// Check roads, bridges and the view from the start.
     fn global_tests(&self, candidate: &RoutePoint) -> Result<Verdict, Unsupported> {
         let world = self.world;
         let start = self.start;
@@ -559,7 +544,7 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
                 return Ok(Verdict::Reject);
             }
         }
-        // `0x75CF64`: a goal hidden from a start inside the radius waits.
+        // Defer goals hidden from a start inside the radius.
         let Some(start_lot) = self.start_lot else {
             return Ok(Verdict::Accept);
         };

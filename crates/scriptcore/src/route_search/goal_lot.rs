@@ -1,40 +1,35 @@
-//! Candidates of a lot destination (`0x74FB00` -> `0x655EE0`).
+//! Candidates for a lot destination.
 //!
-//! The lot (`0xC62D40`, ordinary lots only), the routing world (`0x8292D0`)
-//! and its lot graph (`0x829C00`) must exist, otherwise the destination
-//! answers false without candidates. The graph names the goal points of the
-//! lot (`0x63D880`), which the world answers through
-//! [`SearchWorld::lot_goal_points`]. Every point goes to the accepted list on
-//! the ground (`0xC6A250` on level 0 without objects), at level 0 and with
-//! no facing; the entrance point weighs 100 and every other one 50. The
-//! candidate test `0x759B20` is not involved. The Russian specification is
-//! the "Участковая цель" section of `docs/scriptcore/RouteSearch.md`.
+//! An ordinary lot, the routing world and its graph must all exist.
+//! [`SearchWorld::lot_goal_points`] supplies the positions. Each point is
+//! accepted directly on level 0 at the ground height without objects, with no
+//! facing. The entrance weighs 100 and the other points weigh 50. See
+//! `docs/scriptcore/RouteSearch.md`.
 //!
-//! APPROXIMATE: the `w` lane of each position is the previous candidate's
-//! and, for the first one, uninitialized stack in TS3W; OpenHood writes 0.
-//! No consumer of the candidates reads it.
+//! The fourth lane is approximate. The original position retains the previous
+//! candidate's `w` lane, undefined for the first candidate. OpenHood writes 0
+//! because no consumer reads it.
 
 use crate::route_plan::Unsupported;
 
 use super::{options::RouteOptions, point::RoutePoint, SearchWorld};
 
-/// `RouteOption2.DestinationMustBeOnLand`, passed to `0x63D880`.
+/// `RouteOption2.DestinationMustBeOnLand` restricts lot goal points to dry
+/// ground.
 const DESTINATION_MUST_BE_ON_LAND: u64 = 0x100;
-/// `0x10F5B10`: weight of the entrance point.
+/// Weight of the entrance point.
 const ENTRANCE_WEIGHT: f32 = 100.0;
-/// `0xFED328`: weight of every other point.
+/// Weight of each other lot point.
 const POINT_WEIGHT: f32 = 50.0;
 
-/// The goal points of a lot as `0x63D880` returns them: world X/Z of each
-/// point and the index of the entrance point, if it is among them.
+/// World X/Z positions and the index of the entrance point when present.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LotGoalPoints {
     pub(crate) points: Vec<[f32; 2]>,
     pub(crate) entrance: Option<usize>,
 }
 
-/// `0x74FB00`: the candidates of the lot destination; the destination
-/// answers true when there is at least one.
+/// Generate lot candidates and report whether at least one was found.
 pub(crate) fn generate<W: SearchWorld>(
     lot: u64,
     options: RouteOptions,

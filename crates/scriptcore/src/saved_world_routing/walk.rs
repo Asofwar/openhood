@@ -288,7 +288,7 @@ fn ground_path(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use oh_formats::{
         save_native::route::Destination,
@@ -296,7 +296,7 @@ mod tests {
         world_routing::{Edge, Graph},
     };
 
-    fn fixture(kind: u8, blocked: bool) -> SavedWorldRouting {
+    pub(crate) fn fixture(kind: u8, blocked: bool) -> SavedWorldRouting {
         let mut mask = vec![0, 3, 0xff, 0xa5];
         for word in [16_u32, 16, 16, 16, 1, 4 + 1 + 3 + 256, 1] {
             mask.extend(word.to_le_bytes());
@@ -315,26 +315,30 @@ mod tests {
                 terrain.extend(column.to_le_bytes());
             }
         }
+        let graph = Graph {
+            dimensions: [1, 1],
+            nodes: vec![
+                Node {
+                    tile: [0, 0],
+                    point: [16, 8],
+                    usage: 0,
+                    edges: vec![Edge { target: 1, kind }],
+                },
+                Node {
+                    tile: [0, 0],
+                    point: [96, 8],
+                    usage: 0,
+                    edges: vec![Edge { target: 0, kind }],
+                },
+            ],
+        };
         SavedWorldRouting {
-            graph: Graph {
-                dimensions: [1, 1],
-                nodes: vec![
-                    Node {
-                        tile: [0, 0],
-                        point: [16, 8],
-                        usage: 0,
-                        edges: vec![Edge { target: 1, kind }],
-                    },
-                    Node {
-                        tile: [0, 0],
-                        point: [96, 8],
-                        usage: 0,
-                        edges: vec![Edge { target: 0, kind }],
-                    },
-                ],
-            },
+            grid: Default::default(),
+            components: super::super::Components::new(&graph),
+            graph,
             bounds: world_bounds::parse(&mask).unwrap(),
             heightmap: world_heightmap::WorldHeightmap::parse(&terrain).unwrap(),
+            terrain: Default::default(),
             extents: None,
             sea_level: None,
             ponds: Vec::new(),
@@ -347,6 +351,8 @@ mod tests {
             stale_shapes: Default::default(),
             removed_owners: Default::default(),
             outlines: Default::default(),
+            blockers: super::super::WorldBlockers::new([0., 0., 16., 16.]).unwrap(),
+            world_shapes: Default::default(),
         }
     }
 

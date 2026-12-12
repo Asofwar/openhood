@@ -123,7 +123,15 @@ impl Run {
             filter: &route_filter,
             forbidden_portals: &[],
         };
-        filter_goals(world, &request, self.flags, &self.start, candidates).unwrap()
+        filter_goals(
+            world,
+            &request,
+            self.flags,
+            &self.start,
+            candidates,
+            GoalLocation::from_goal(&self.goal),
+        )
+        .unwrap()
     }
 
     /// X of the accepted and the rejected candidates.

@@ -1,19 +1,9 @@
-//! Bucketed open list of the TS3W planner searches ("Routing/OpenList/mBuckets").
+//! Bucketed open list for portal A*, portal floods and cell A*.
 //!
-//! The portal A* `0x63E340`, the portal flood `0x63EC40` and the cell A*
-//! `0x61E500` keep their open nodes in an array of doubly linked lists, one per
-//! whole cost unit. The helpers ported here are:
-//!
-//! * `0x62C070` insert and `0x62C0D0` update of a node;
-//! * `0x624900` sorted insertion into a bucket, `0x624990` move towards the
-//!   head after a cost decrease, `0x624B60` unlink;
-//! * `0x626A50` removal, `0x61BAF0` advance of the lowest bucket,
-//!   `0x624B20` shrink of the highest bucket, `0x62BD60` growth;
-//! * the head pop that both portal searches inline.
-//!
-//! Nodes live in an arena owned by the caller; a bucket keeps arena handles
-//! in list order, so the order of equal costs is the one the native lists
-//! produce.
+//! Each whole cost unit has a bucket corresponding to a doubly linked list. The
+//! caller owns the node arena. Buckets store handles in list order to preserve
+//! native tie breaking during insertion, cost decreases and removal. Both
+//! portal searches pop the head of the lowest occupied bucket.
 
 use std::cmp::Ordering;
 
@@ -87,8 +77,7 @@ impl OpenList {
         usize::try_from(index).expect("open list bucket index is not negative here")
     }
 
-    /// `0x62BD60`: make `index` the highest bucket, emptying every bucket
-    /// that becomes part of the range.
+    /// Grow through `index` and clear each bucket newly included in the range.
     fn grow(&mut self, index: i32) {
         let slot = Self::slot(index);
         if slot >= self.buckets.len() {
@@ -100,8 +89,7 @@ impl OpenList {
         }
     }
 
-    /// `0x624900`: insert before the first node whose cost is not below the
-    /// new one (an unordered comparison stops the scan as well).
+    /// Insert before the first node whose cost is greater, equal or unordered.
     fn insert_sorted<N: OpenEntry>(&mut self, nodes: &[N], bucket: i32, handle: usize) {
         let cost = nodes[handle].cost();
         let list = &mut self.buckets[Self::slot(bucket)];
@@ -112,7 +100,7 @@ impl OpenList {
         list.insert(position, handle);
     }
 
-    /// Bucket assignment and bounds shared by `0x62C070` and `0x62C0D0`.
+    /// Assign a bucket and update bounds for insertion or a cost change.
     fn place<N: OpenEntry>(&mut self, nodes: &mut [N], handle: usize, index: i32) {
         nodes[handle].set_bucket(index);
         if index > self.max {
@@ -124,13 +112,13 @@ impl OpenList {
         self.insert_sorted(nodes, index, handle);
     }
 
-    /// `0x62C070`: insert a node by its cost.
+    /// Insert the node in cost order.
     pub(crate) fn insert<N: OpenEntry>(&mut self, nodes: &mut [N], handle: usize) {
         let index = bucket_of(nodes[handle].cost());
         self.place(nodes, handle, index);
     }
 
-    /// `0x62C0D0`: reposition a node after its cost decreased.
+    /// Reposition a node after a cost decrease.
     pub(crate) fn update<N: OpenEntry>(&mut self, nodes: &mut [N], handle: usize) {
         let index = bucket_of(nodes[handle].cost());
         if index == nodes[handle].bucket() {
@@ -141,8 +129,8 @@ impl OpenList {
         }
     }
 
-    /// `0x624990`: the node moves behind the last earlier node whose cost is
-    /// not above its own; the head never moves.
+    /// Move behind the last preceding node with cost no greater than this one.
+    /// The head stays in place.
     fn move_up<N: OpenEntry>(&mut self, nodes: &[N], bucket: i32, handle: usize) {
         let list = &mut self.buckets[Self::slot(bucket)];
         let Some(position) = list.iter().position(|&other| other == handle) else {
@@ -163,8 +151,8 @@ impl OpenList {
         list.insert(stop, handle);
     }
 
-    /// `0x626A50`: unlink a node from its bucket (`+0x14`), then shrink the
-    /// highest or advance the lowest bucket when that bucket emptied.
+    /// Unlink the node from its bucket (`+0x14`) and adjust the bounds if that
+    /// bucket emptied.
     fn remove<N: OpenEntry>(&mut self, nodes: &[N], handle: usize) {
         if self.max < 0 {
             return;
@@ -174,7 +162,7 @@ impl OpenList {
             return;
         }
         let list = &mut self.buckets[Self::slot(index)];
-        // `0x624B60` does nothing for a node that is not linked.
+        // An unlinked node leaves the list unchanged.
         if let Some(position) = list.iter().position(|&other| other == handle) {
             list.remove(position);
         }
@@ -189,7 +177,7 @@ impl OpenList {
         }
     }
 
-    /// `0x624B20`: lower the highest bucket past empty buckets.
+    /// Lower the upper bound past empty buckets.
     fn shrink(&mut self) {
         if !self.buckets[Self::slot(self.max)].is_empty() {
             return;
@@ -205,8 +193,8 @@ impl OpenList {
         }
     }
 
-    /// `0x61BAF0`: raise the lowest bucket past empty buckets; both bounds
-    /// become `-1` when nothing is left.
+    /// Skip empty buckets from the low end. Both bounds become `-1` when the
+    /// list empties.
     fn advance(&mut self) {
         if self.max < 0 {
             return;
@@ -231,9 +219,8 @@ impl OpenList {
         self.buckets[Self::slot(self.min)].first().copied()
     }
 
-    /// The inline pop of `0x63E340`/`0x63EC40`: unlink the head of the
-    /// lowest bucket and advance when it emptied. The caller marks the node
-    /// closed (`+0x14 = -1`).
+    /// Unlink the head of the lowest bucket and advance if empty. The caller
+    /// closes the node (`+0x14 = -1`).
     pub(crate) fn pop_head(&mut self) {
         if self.min < 0 {
             return;

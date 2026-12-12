@@ -4,11 +4,10 @@ use thiserror::Error;
 
 mod geometry;
 mod levels;
-pub use geometry::{Geometry, GeometryRecord, ObjectShape, ShapeGroup};
+pub use geometry::{Geometry, GeometryData, GeometryRecord, ObjectShape, ShapeGroup};
 pub use levels::{LevelGeometryRef, LevelMaskLeaf, LevelMaskNode, LevelMaskRef, RoutingLevel};
 
 const HEADER_SIZE: usize = 16;
-const PLACEMENT_SIZE: usize = 223;
 const PORTAL_HEADER_SIZE: usize = 8;
 const BOUNDARY_PORTAL_SIZE: usize = 102;
 const ROUTE_THROUGH: usize = 0xb828;
@@ -54,7 +53,7 @@ fn portal_endpoint(record: &[u8], offset: usize) -> Result<PortalEndpoint, Error
 }
 
 /// Placement of a lot in the world and its padded horizontal bounds.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LotPlacement {
     id: u64,
     main_entrance: i32,
@@ -238,10 +237,10 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
     if trailer_size != Some(trailing.len()) {
         return Err(Error::SectionSizes);
     }
-    if placement.len() < PLACEMENT_SIZE {
-        return Err(Error::Placement);
-    }
-
+    let bounds_offset = word(placement, 195)
+        .and_then(|count| count.checked_mul(4))
+        .and_then(|size| size.checked_add(207))
+        .ok_or(Error::Placement)?;
     let id = field(placement, 4)
         .map(u64::from_le_bytes)
         .ok_or(Error::Placement)?;
@@ -250,7 +249,8 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
         .ok_or(Error::Placement)?;
     let world_to_local = read_affine(placement, 43).ok_or(Error::Placement)?;
     let local_to_world = read_affine(placement, 107).ok_or(Error::Placement)?;
-    let local_bounds: [f32; 4] = floats(placement, 207).ok_or(Error::Placement)?;
+    let local_bounds: [f32; 4] = floats(placement.get(bounds_offset..).ok_or(Error::Placement)?, 0)
+        .ok_or(Error::Placement)?;
     if local_bounds[0] > local_bounds[2] || local_bounds[1] > local_bounds[3] {
         return Err(Error::Placement);
     }

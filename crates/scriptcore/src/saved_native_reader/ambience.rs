@@ -359,10 +359,10 @@ pub(crate) struct Scene {
 }
 
 /// A lot's floors up to its shown level.
-struct Shown<'a> {
-    floors: &'a crate::save_handles::PuddleLot,
+pub(super) struct Shown<'a> {
+    pub(super) floors: &'a crate::save_handles::PuddleLot,
     /// The shown level; `None` leaves every level on.
-    top: Option<i32>,
+    pub(super) top: Option<i32>,
 }
 
 impl crate::scene_ray::FloorLot for Shown<'_> {

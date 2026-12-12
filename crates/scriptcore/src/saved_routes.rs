@@ -21,6 +21,15 @@ pub(crate) struct SavedRoute {
     plan: PlanState,
 }
 
+/// All route fields a replan may write. The managed portal event must
+/// never observe the partial result of the pass that requested it.
+#[cfg(native_stubs)]
+pub(crate) struct PlanSnapshot {
+    plan: PlanState,
+    words: [u32; 3],
+    second: u64,
+}
+
 impl SavedRoute {
     pub(crate) fn from_payloads(route: Route, goal: Option<Arc<RouteGoal>>) -> Self {
         Self {
@@ -113,6 +122,92 @@ impl SavedRoute {
     }
 
     #[cfg(native_stubs)]
+    pub(super) fn filter_copy(&self) -> crate::route_search::world::RouteFilter {
+        crate::route_search::world::RouteFilter::new(&self.route.filter, &self.forbidden_portals)
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn goal_ordinal(&self) -> Option<usize> {
+        self.route.goal_ordinal
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn write_search_inputs(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        use oh_formats::save_native::route::DestinationShape;
+        let [primary, secondary, _] = self.route.filter.leading_objects;
+        let effective = crate::route_search::options::RouteOptions { primary, secondary }
+            .path_type(self.plan.path_type);
+        write!(out, "options={primary:016X},{secondary:016X} path_type={:08X} effective_type={effective:08X} destinations=", self.plan.path_type)?;
+        if let Some(goal) = &self.goal {
+            for (index, destination) in goal.destinations.iter().enumerate() {
+                if index != 0 {
+                    write!(out, ",")?;
+                }
+                match &destination.shape {
+                    DestinationShape::Point { .. } => write!(out, "point")?,
+                    DestinationShape::Lot { lot_id } => write!(out, "lot:{lot_id:016X}")?,
+                    DestinationShape::Radial {
+                        target_id,
+                        cone_angle_radians,
+                        ..
+                    } => {
+                        write!(out, "radial:{target_id:016X}:{cone_angle_radians}")?;
+                    }
+                    DestinationShape::SlotArray {
+                        object_fields,
+                        slots,
+                        ..
+                    } => {
+                        write!(out, "slots:{:016X}", object_fields[1])?;
+                        for (hash, _) in slots {
+                            write!(out, ":{hash:08X}")?;
+                        }
+                    }
+                }
+                write!(out, "/{}", destination.score_function_weights.len())?;
+            }
+        }
+        write!(out, " ")
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn snapshot(&self) -> PlanSnapshot {
+        PlanSnapshot {
+            plan: self.plan.clone(),
+            words: self.route.routing_words,
+            second: self.route.object_fields[1],
+        }
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn restore(&mut self, snapshot: PlanSnapshot) {
+        self.plan = snapshot.plan;
+        self.route.routing_words = snapshot.words;
+        self.route.object_fields[1] = snapshot.second;
+    }
+
+    /// A diagnostic replan borrows the immutable inputs and owns all fields
+    /// the frame can write. The registered route is never replaced.
+    #[cfg(native_stubs)]
+    pub(super) fn probe(
+        &self,
+        follower: Result<Option<FollowerPose>, Unsupported>,
+        search: &mut dyn RouteSearch,
+    ) -> Result<[u8; 72], Unsupported> {
+        let mut snapshot = self.snapshot();
+        ReplanRoute {
+            state: &mut snapshot.plan,
+            follower: self.follower(),
+            second_object: &mut snapshot.second,
+            route_words: &mut snapshot.words,
+            goal: self.goal.as_deref(),
+            filter: &self.route.filter,
+            forbidden_portals: &self.forbidden_portals,
+        }
+        .replan(follower, search)
+    }
+
+    #[cfg(native_stubs)]
     fn replan_route(&mut self) -> ReplanRoute<'_> {
         let [follower, second_object] = &mut self.route.object_fields;
         ReplanRoute {
@@ -162,16 +257,11 @@ impl SavedRoute {
 
     #[cfg(native_stubs)]
     pub(super) fn path_start(&self, path_index: u32) -> [f32; 3] {
-        if path_index == 0 {
-            self.plan
-                .subpaths
-                .first()
-                .and_then(|path| path.first())
-                .copied()
-                .unwrap_or_default()
-        } else {
-            [0.; 3]
-        }
+        self.plan
+            .subpaths
+            .get(path_index as usize)
+            .and_then(|path| path.start_point())
+            .unwrap_or_default()
     }
 }
 
@@ -182,11 +272,13 @@ pub(crate) fn replan_unavailable() -> [u8; 72] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    #[cfg(native_stubs)]
+    use crate::route_search::planner::path::RoutingPath;
     use oh_formats::save_native::route::Filter;
 
-    fn fixture(goal: Option<Arc<RouteGoal>>) -> SavedRoute {
+    pub(crate) fn fixture(goal: Option<Arc<RouteGoal>>) -> SavedRoute {
         let goal_ordinal = goal.as_ref().map(|_| 17);
         SavedRoute::from_payloads(
             Route {
@@ -267,6 +359,121 @@ mod tests {
         assert_eq!(route.plan.dest_point(), None);
         assert_eq!(route.plan.path_type, 0);
         assert!(!route.plan.active);
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn path_indices_refer_to_each_subpath() {
+        let mut route = fixture(None);
+        route.plan.subpaths = Arc::from([
+            RoutingPath::from_points(&[[1.0; 3], [2.0; 3]]),
+            RoutingPath::from_points(&[[3.0; 3], [4.0; 3]]),
+        ]);
+        assert_eq!(route.path_start(0), [1.0; 3]);
+        assert_eq!(route.path_start(1), [3.0; 3]);
+        assert_eq!(route.path_start(2), [0.0; 3]);
+        assert_eq!(route.dest_point(), Some([4.0; 3]));
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn the_job_filter_does_not_reorder_saved_lists() {
+        let mut route = fixture(None);
+        route.set_lock_keys(&[5, 0, 3, 0, 3]);
+        route.forbid_portal(17);
+        route.forbid_portal(8);
+        let copy = route.filter_copy();
+        assert_eq!(copy.options, [0x10, 0x80]);
+        assert_eq!(copy.lock_keys, [0, 3, 5]);
+        assert_eq!(copy.ignored, [7]);
+        assert_eq!(copy.forbidden_portals, [8, 17]);
+        assert_eq!(route.route.filter.leading_lists[0], [5, 0, 3, 0, 3]);
+        assert_eq!(route.forbidden_portals, [17, 8]);
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn diagnostics_cannot_reset_a_registered_route() {
+        use crate::route_search::{
+            scoring::NativeRandom, world::SavedSearchWorld, world_lot::tests::lot_package,
+            TsRouteSearch,
+        };
+        let package = lot_package(0.0, [0, 0]);
+        let objects = oh_world::native_objects::NativeObjects::from_saved([]).unwrap();
+        let world = SavedSearchWorld::new(&objects, &package, [], None, &|_, _| Some(0.0)).unwrap();
+        let mut route = fixture(None);
+        route.plan.subpaths = Arc::from([RoutingPath::from_points(&[[1.0; 3], [2.0; 3]])]);
+        route.route.routing_words = [1, 2, 3];
+        route.route.object_fields[1] = 7;
+        let mut search = TsRouteSearch {
+            world: &world,
+            random: &mut NativeRandom::new(1),
+        };
+        let follower = FollowerPose {
+            position: [1.0; 3],
+            forward: [0.0; 3],
+        };
+        assert_eq!(
+            route.probe(Ok(Some(follower)), &mut search).unwrap(),
+            replan_unavailable()
+        );
+        assert_eq!(route.dest_point(), Some([2.0; 3]));
+        assert_eq!(route.plan.replan_count, 0);
+        assert_eq!(route.route.routing_words, [1, 2, 3]);
+        assert_eq!(route.route.object_fields[1], 7);
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_blocked_slot_reports_the_blocker_without_starting_a_path() {
+        use crate::route_search::{
+            goal_point::test_world::GoalWorld, scoring::NativeRandom, TsRouteSearch,
+        };
+        use oh_formats::save_native::route::{Destination, DestinationShape};
+        let blocker = 0x1234_5678_0000_0006;
+        let rotation = [0.0, 0.0, 0.0, 1.0];
+        let world = GoalWorld {
+            objects: vec![
+                (5, rotation, [3.0, 0.0, 3.0, 0.0]),
+                (blocker, rotation, [8.0, 1.0, 6.0, 0.0]),
+            ],
+            slots: vec![(1, [[0.0; 4]; 4])],
+            blocked: vec![(1, blocker)],
+            ..GoalWorld::default()
+        };
+        let goal = RouteGoal {
+            destination_version: 4,
+            destinations: vec![Destination {
+                tag: 2,
+                weight: 1.0,
+                score_function_weights: vec![],
+                shape: DestinationShape::SlotArray {
+                    object_fields: [0, 5],
+                    slot_type: 0,
+                    flag: false,
+                    slots: vec![(1, 1.0)],
+                },
+            }],
+            trailing_word: 0,
+            trailing_objects: [0; 2],
+            trailing_values: Vec::new(),
+        };
+        let mut route = fixture(Some(Arc::new(goal)));
+        let mut search = TsRouteSearch {
+            world: &world,
+            random: &mut NativeRandom::new(1),
+        };
+        let bytes = route
+            .replan_from_position([1.0; 3], Ok(None), &mut search)
+            .unwrap();
+        assert_eq!(bytes[0..4], 16u32.to_le_bytes());
+        assert_eq!(bytes[32..40], blocker.to_le_bytes());
+        assert_eq!(bytes[40..44], 3u32.to_le_bytes());
+        assert_eq!(bytes[44..48], 8.0f32.to_le_bytes());
+        assert_eq!(bytes[48..52], 1.0f32.to_le_bytes());
+        assert_eq!(bytes[52..56], 6.0f32.to_le_bytes());
+        assert_eq!(bytes[56..68], [0; 12]);
+        assert_eq!(route.dest_point(), None);
     }
 
     #[test]

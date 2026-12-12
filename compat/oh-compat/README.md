@@ -45,7 +45,7 @@ rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -target:library "-r:$c
 if ($LASTEXITCODE -ne 0) { throw 'oh-compat build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'BootTrace.Tests.cs', 'SavedProfileClock.Tests.cs', 'TaskPassBudget.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'BootTrace.Tests.cs', 'SavedProfileClock.Tests.cs', 'TaskPassBudget.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'RouteLockBridge.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }
@@ -58,6 +58,6 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 
 ## Время сохранённой сцены
 
-Для кадра активной семьи мост читает `SimClock.CurrentTicks` после прохода планировщика. Этот getter включает стартовое время мира, счётчик симулятора и поправку календаря. В TS3W 1.67.2 обработчик `0xC6371D`–`0xC63763` берёт целый остаток от деления на 54 000 и умножает его на 1,6 для получения секунд игровых суток.
+Для кадра активной семьи мост читает `SimClock.CurrentTicks` после прохода планировщика. Этот getter включает стартовое время мира, счётчик симулятора и поправку календаря. Обработчик времени суток в 1.67.2 берёт целый остаток от деления на 54 000 и умножает его на 1,6 для получения секунд игровых суток.
 
 Раннее ожидание кадра при загрузке использует вызов без календарного времени до появления `SimClockUtils.sSingleton`. Для кадра активного мира требуется инициализированный календарь. В оригинальной сборке `SimClockUtils.Read` читает сохранённые тики и вычитает текущее значение `Simulator.TicksElapsed()`. Обработчик завершения загрузки может создать календарь со стартовым временем игры, если сохранённый объект отсутствует. Поэтому показания часов характеризуют состояние работающей симуляции. Проверка восстановления времени из конкретного слота требует сверки с записанным в нём значением.

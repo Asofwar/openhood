@@ -11,6 +11,10 @@ pub const TEXTURES: u32 = 0x9063_660d;
 /// The map dimensions and diffuse texture keys in world layer order.
 pub struct LayerTable {
     pub size: [u32; 2],
+    /// Terrain sample spacing in metres.
+    pub spacing: u32,
+    /// Vertical extent of the world in metres.
+    pub max_height: u32,
     pub textures: Vec<Tgi>,
 }
 
@@ -31,7 +35,8 @@ fn read_layer_table(reader: &mut Reader<'_>) -> Result<(u16, LayerTable), Error>
     }
     reader.skip(4)?;
     let size = [reader.word()?, reader.word()?];
-    reader.skip(8)?;
+    let spacing = reader.word()?;
+    let max_height = reader.word()?;
     let count = reader.count()?;
     if size.contains(&0) || !(1..=256).contains(&count) {
         return Err(Error::Invalid(
@@ -52,7 +57,15 @@ fn read_layer_table(reader: &mut Reader<'_>) -> Result<(u16, LayerTable), Error>
         reader.skip_items(name_length, 2)?;
         textures.push(key);
     }
-    Ok((version, LayerTable { size, textures }))
+    Ok((
+        version,
+        LayerTable {
+            size,
+            spacing,
+            max_height,
+            textures,
+        },
+    ))
 }
 
 /// World X/Z bounds and the layer indices packed into the chunk's blend textures.
@@ -262,6 +275,7 @@ mod tests {
         }
         let data = parse_layer_table(&table).unwrap();
         assert_eq!(data.size, [32, 16]);
+        assert_eq!([data.spacing, data.max_height], [1, 1000]);
         assert_eq!(
             data.textures,
             [

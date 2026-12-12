@@ -1,6 +1,38 @@
-//! Counted input for the two managed UInt64 array setters.
+//! Route lock keys and the managed portal permission event.
 
-use crate::{record_native_call, saved_native_reader};
+use std::sync::OnceLock;
+
+use crate::{
+    record_native_call, route_plan::Unsupported, route_search::world_callbacks::PortalQuery,
+    saved_native_reader,
+};
+
+type PortalLocked = extern "system" fn(u64, u64, u64, u16, u16, u8, *mut u32) -> i32;
+static PORTAL_LOCKED: OnceLock<PortalLocked> = OnceLock::new();
+
+/// Registers the managed world's portal lock event thunk for the host lifetime.
+#[no_mangle]
+pub extern "system" fn oh_save_enable_portal_locked(callback: Option<PortalLocked>) -> i32 {
+    i32::from(callback.is_some_and(|callback| PORTAL_LOCKED.set(callback).is_ok()))
+}
+
+pub(super) fn portal_locked(query: PortalQuery) -> Result<u32, Unsupported> {
+    call_lock_event(query, PORTAL_LOCKED.get().copied())
+}
+
+fn call_lock_event(query: PortalQuery, callback: Option<PortalLocked>) -> Result<u32, Unsupported> {
+    let mut answer = 0;
+    let status = callback.ok_or(Unsupported)?(
+        query.lot,
+        query.router,
+        query.owner,
+        query.from,
+        query.to,
+        u8::from(query.initially_locked),
+        &mut answer,
+    );
+    (status == 1).then_some(answer).ok_or(Unsupported)
+}
 
 /// The caller keeps the one-dimensional UInt64 array readable for this call.
 unsafe fn with_keys(pointer: *const u64, count: i32, apply: impl FnOnce(&[u64])) -> bool {
@@ -60,6 +92,44 @@ pub unsafe extern "system" fn oh_footprint_set_lock_keys(
 mod tests {
     use super::*;
     use std::ptr;
+
+    #[test]
+    fn portal_event_separates_a_zero_answer_from_a_missing_callback() {
+        extern "system" fn handler(
+            lot: u64,
+            router: u64,
+            owner: u64,
+            from: u16,
+            to: u16,
+            initial: u8,
+            out: *mut u32,
+        ) -> i32 {
+            if (lot, router, owner, from, initial) != (7, 9, 11, u16::MAX, 1) || to > 3 {
+                return 0;
+            }
+            // SAFETY: call_lock_event passes a non-null pointer to a local u32.
+            unsafe { *out = u32::from(to) };
+            1
+        }
+        let query = PortalQuery {
+            lot: 7,
+            router: 9,
+            owner: 11,
+            from: u16::MAX,
+            to: 0,
+            initially_locked: true,
+        };
+        assert_eq!(call_lock_event(query, None), Err(Unsupported));
+        assert_eq!(call_lock_event(query, Some(handler)), Ok(0));
+        assert_eq!(
+            call_lock_event(PortalQuery { to: 2, ..query }, Some(handler)),
+            Ok(2)
+        );
+        assert_eq!(
+            call_lock_event(PortalQuery { to: 4, ..query }, Some(handler)),
+            Err(Unsupported)
+        );
+    }
 
     #[test]
     fn forwards_exact_keys_and_clears_for_both_empty_representations() {

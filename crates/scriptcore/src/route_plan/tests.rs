@@ -78,7 +78,7 @@ impl Route {
     fn new(goal: Option<RouteGoal>, filter: Filter) -> Self {
         Self {
             state: PlanState {
-                subpaths: vec![vec![[9.0; 3]]],
+                subpaths: Arc::from([RoutingPath::from_points(&[[9.0; 3]])]),
                 end: Some(RouteEnd {
                     position: [1.0; 3],
                     forward: None,
@@ -135,7 +135,10 @@ fn plan(planned: bool, subpaths: Vec<Vec<[f32; 3]>>) -> PathPlan {
         planned,
         start_index: 0,
         candidate_index: 1,
-        subpaths,
+        subpaths: subpaths
+            .iter()
+            .map(|points| RoutingPath::from_points(points))
+            .collect(),
         length: 7.5,
         failure: None,
     }
@@ -250,6 +253,22 @@ fn an_unknown_follower_pose_matters_only_when_the_options_read_it() {
             .replan_from_position([1.0; 3], Err(Unsupported), &mut Fake::default()),
         Err(Unsupported)
     );
+}
+
+#[test]
+fn a_missing_orientation_source_keeps_the_explicit_start() {
+    let mut route = Route::new(Some(goal(1)), filter(0, FOLLOWER_ORIENTATION));
+    let mut search = Fake {
+        goals: Some(found(Vec::new(), Vec::new())),
+        ..Fake::default()
+    };
+    let result = route
+        .frame()
+        .replan_from_position([1.0; 3], Ok(None), &mut search)
+        .unwrap();
+    assert_eq!(result, result_with_status(status::NO_DESTINATION));
+    assert_eq!(search.seen_starts[0].direction, [0.0; 3]);
+    assert_eq!(route.state.dest_point(), None);
 }
 
 #[test]
@@ -379,6 +398,51 @@ fn a_planned_route_fills_the_result_and_publishes_its_destination() {
 }
 
 #[test]
+fn the_follower_retains_segments_after_replanning_the_route() {
+    use crate::route_search::planner::path::PathNode;
+    let mut route = Route::new(Some(goal(1)), filter(0, 0));
+    let mut outcome = plan(true, Vec::new());
+    outcome.subpaths.push(RoutingPath {
+        hash: 19,
+        fields: [20, 21],
+        length: 5.0,
+        nodes: vec![PathNode {
+            point: [1.0, 2.0, 3.0, 0.0],
+            direction: [0.0, 0.0, 1.0, 0.0],
+            length: 5.0,
+            flags: 3,
+            ..PathNode::default()
+        }],
+        ..RoutingPath::default()
+    });
+    let mut search = Fake {
+        goals: Some(found(
+            vec![candidate([2.0; 3]), candidate([1.0, 2.0, 8.0])],
+            vec![],
+        )),
+        plan: Some(outcome),
+        ..Fake::default()
+    };
+    let result = route
+        .frame()
+        .replan_from_position([1.0, 2.0, 3.0], Ok(None), &mut search)
+        .unwrap();
+    assert_eq!(field(&result, 0), status::SUCCEEDED);
+    let running = Arc::clone(&route.state.subpaths);
+    route.goal = None;
+    route
+        .frame()
+        .replan_from_position([1.0; 3], Ok(None), &mut search)
+        .unwrap();
+    assert!(route.state.subpaths.is_empty());
+    assert_eq!(running[0].hash, 19);
+    assert_eq!(running[0].fields, [20, 21]);
+    assert_eq!(running[0].nodes[0].flags, 3);
+    assert_eq!(running[0].start_point(), Some([1.0, 2.0, 3.0]));
+    assert_eq!(running[0].end_point(), Some([1.0, 2.0, 8.0]));
+}
+
+#[test]
 fn a_failed_plan_keeps_its_subpaths_and_their_failure() {
     let failure = PlanFailure {
         status: 16,
@@ -427,6 +491,28 @@ fn a_failed_plan_keeps_its_subpaths_and_their_failure() {
 }
 
 #[test]
+fn a_planner_without_a_path_cannot_publish_success() {
+    for paths in [vec![], vec![vec![]]] {
+        let mut route = Route::new(Some(goal(1)), filter(0, 0));
+        let mut search = Fake {
+            goals: Some(found(
+                vec![candidate([1.0; 3]), candidate([2.0; 3])],
+                vec![],
+            )),
+            plan: Some(plan(true, paths)),
+            ..Fake::default()
+        };
+        assert_eq!(
+            route
+                .frame()
+                .replan_from_position([3.0; 3], Ok(None), &mut search),
+            Err(Unsupported)
+        );
+        assert_eq!(route.state.dest_point(), None);
+    }
+}
+
+#[test]
 fn replan_starts_at_the_follower_or_answers_five_without_it() {
     let mut route = Route::new(Some(goal(1)), filter(0, OPPOSITE_FOLLOWER_ORIENTATION));
     let result = route
@@ -435,7 +521,8 @@ fn replan_starts_at_the_follower_or_answers_five_without_it() {
         .unwrap();
     assert_eq!(result, result_with_status(status::START_OBJECT_NOT_FOUND));
     // The start check comes before the core, so the old path survives.
-    assert_eq!(route.state.subpaths, [vec![[9.0; 3]]]);
+    assert_eq!(route.state.subpaths.len(), 1);
+    assert_eq!(route.state.dest_point(), Some([9.0; 3]));
     assert_eq!(route.state.replan_count, 1);
 
     let pose = FollowerPose {
@@ -465,14 +552,14 @@ fn replan_starts_at_the_follower_or_answers_five_without_it() {
 fn the_dest_point_follows_the_leading_valid_subpaths() {
     let mut state = PlanState::default();
     assert_eq!(state.dest_point(), None);
-    state.subpaths = vec![
-        vec![[1.0; 3]],
-        vec![[2.0; 3], [3.0; 3]],
-        Vec::new(),
-        vec![[8.0; 3]],
-    ];
+    state.subpaths = Arc::from([
+        RoutingPath::from_points(&[[1.0; 3]]),
+        RoutingPath::from_points(&[[2.0; 3], [3.0; 3]]),
+        RoutingPath::default(),
+        RoutingPath::from_points(&[[8.0; 3]]),
+    ]);
     assert_eq!(state.dest_point(), Some([3.0; 3]));
-    state.subpaths[0].clear();
+    Arc::make_mut(&mut state.subpaths)[0].nodes.clear();
     assert_eq!(state.dest_point(), None);
     state.following = Some(3);
     assert_eq!(state.dest_point(), Some([8.0; 3]));
@@ -489,5 +576,21 @@ fn stopping_a_route_nobody_follows_fails_and_clears_the_active_flag() {
         };
         assert!(!state.stop_following(mode));
         assert!(!state.active);
+    }
+}
+
+#[test]
+fn a_stop_request_keeps_the_strongest_mode_until_the_follower_stops() {
+    let mut state = PlanState {
+        active: true,
+        following: Some(0),
+        subpaths: Arc::from([RoutingPath::from_points(&[[1.0; 3], [3.0; 3]])]),
+        ..PlanState::default()
+    };
+    for (mode, expected) in [(2, 2), (0, 0), (1, 0)] {
+        assert!(state.stop_following(mode));
+        assert!(state.active);
+        assert_eq!(state.pending_stop, Some(expected));
+        assert_eq!(state.dest_point(), Some([3.0; 3]));
     }
 }

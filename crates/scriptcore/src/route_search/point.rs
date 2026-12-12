@@ -1,10 +1,7 @@
 //! The 64-byte route point that starts and destination candidates share.
 
-/// A start or destination candidate as the planner stores it (64-byte stride,
-/// `0x34` bytes used).
-///
-/// The same record carries the route start (`0x74BE50`), the candidates a
-/// destination generates (`0x75B610`, `0x75AFA0`) and the rejected ones.
+/// A route start, generated candidate or rejected point uses the same 64-byte
+/// record. The planner reads the first `0x34` bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct RoutePoint {
     /// `+0x00`: world position; `w` is carried along unchanged.

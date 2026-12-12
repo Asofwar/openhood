@@ -86,8 +86,12 @@ pub struct NativeSpatialComponents {
     pub sim: bool,
     /// The placement contains a native Steering component.
     pub steering: bool,
+    /// Serialized Steering kind, zero for an unconfigured component.
+    pub steering_kind: u32,
     /// The placement contains a native Footprint component.
     pub footprint: bool,
+    /// A Slots component may be present even with a null table key.
+    pub slots: bool,
     /// The placement contains a native Model component.
     pub model: bool,
     /// The placement contains a native Effect component.
@@ -115,6 +119,10 @@ pub enum FootprintLockChange<'a> {
 // Native LockType indexes must-have (0) and must-not-have (1).
 #[derive(Component, Default)]
 struct FootprintLock([Vec<u64>; 2]);
+
+/// Per-instance overrides. A shared slot resource is immutable.
+#[derive(Component, Default)]
+struct DisabledSlots(Vec<u32>);
 
 impl FootprintLock {
     fn rejects(&self, context: FootprintRouteContext<'_>) -> bool {
@@ -220,6 +228,11 @@ pub struct NativeObjectState {
 }
 
 impl NativeObjectState {
+    /// Whether the entity has the native slot component, including an empty table.
+    pub fn has_slots(&self) -> bool {
+        self.spatial.slots || self.slot_resource.is_some()
+    }
+
     fn validate_frames(&self) -> Result<()> {
         ensure!(
             self.group_origin
@@ -581,6 +594,52 @@ impl NativeObjects {
             .get(index)
             .copied()
             .or_else(|| self.dynamic.get(&handle).map(|object| object.entity))
+    }
+
+    /// A missing name on a present slot component reads as enabled.
+    pub fn slot_enabled(&self, guid: u64, name: u32) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        self.world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(NativeObjectState::has_slots)
+            && !self
+                .world
+                .get::<DisabledSlots>(entity)
+                .is_some_and(|slots| slots.0.contains(&name))
+    }
+
+    /// Sets the enabled flag of a name resolved by the caller in this owner's table.
+    pub fn set_slot_enabled(&mut self, guid: u64, name: u32, enabled: bool) {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return;
+        };
+        if name == 0
+            || !self
+                .world
+                .get::<NativeObjectState>(entity)
+                .is_some_and(NativeObjectState::has_slots)
+        {
+            return;
+        }
+        if let Some(mut slots) = self.world.get_mut::<DisabledSlots>(entity) {
+            if enabled {
+                slots.0.retain(|&slot| slot != name);
+            } else if !slots.0.contains(&name) {
+                slots.0.push(name);
+            }
+        } else if !enabled {
+            self.world
+                .entity_mut(entity)
+                .insert(DisabledSlots(vec![name]));
+        }
     }
 
     /// Returns whether a routing geometry update may be observable, including first allocation.
@@ -1802,6 +1861,39 @@ mod tests {
         assert_eq!(world.remove_dynamic_footprint(2, discourage), None);
         assert_eq!(world.remove_dynamic_footprint(2, Private), Some(true));
         assert_eq!(world.remove_dynamic_footprint(9, Private), None);
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_slots_are_per_owner_and_disappear_with_the_entity() -> Result<()> {
+        let mut owner = object(51, None);
+        owner.slot_resource = owner.catalog;
+        let mut other = owner.clone();
+        other.guid = 52;
+        let mut empty = object(53, None);
+        empty.spatial.slots = true;
+        let mut world = NativeObjects::from_saved([owner, other, empty, object(54, None)])?;
+        assert!(world.slot_enabled(51, 33));
+        assert!(world.slot_enabled(53, 0));
+        assert!(!world.slot_enabled(54, 33));
+        assert!(!world.slot_enabled(99, 33));
+        world.set_slot_enabled(51, 33, false);
+        world.set_slot_enabled(51, 33, false);
+        world.set_slot_enabled(51, 0, false);
+        assert!(world.slot_enabled(51, 0));
+        assert!(!world.slot_enabled(51, 33));
+        assert!(world.slot_enabled(51, 34));
+        assert!(world.slot_enabled(52, 33));
+        world.set_slot_enabled(51, 33, true);
+        assert!(world.slot_enabled(51, 33));
+        let mut created = object(55, None);
+        created.slot_resource = created.catalog;
+        let handle = world.insert_dynamic(created.clone())?;
+        world.set_slot_enabled(55, 33, false);
+        assert!(!world.slot_enabled(55, 33));
+        assert!(world.remove_dynamic(handle));
+        world.insert_dynamic(created)?;
+        assert!(world.slot_enabled(55, 33));
         Ok(())
     }
 

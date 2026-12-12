@@ -19,7 +19,7 @@ use crate::route_search::radial::{LotProbe, RadialWorld};
 use crate::route_search::scoring::NativeRandom;
 use crate::route_search::{SearchWorld, TsRouteSearch};
 
-/// One recorded call of `0x661B50`.
+/// One recorded path search call.
 #[derive(Clone, Debug, PartialEq)]
 struct Call {
     flags: u32,
@@ -126,7 +126,7 @@ impl JobWorld for Grid {
         &self,
         _: &RoutingJob<'_>,
         _: &PlanParams,
-        _: &Self::Plan,
+        _: &mut Self::Plan,
     ) -> Result<Vec<SubPathRecord>, Unsupported> {
         Ok(self
             .split
@@ -148,6 +148,7 @@ impl JobWorld for Grid {
         &self,
         _: &RoutingJob<'_>,
         plan: &Self::Plan,
+        previous: usize,
         record: &SubPathRecord,
         _: usize,
         path: &mut RoutingPath,
@@ -155,6 +156,15 @@ impl JobWorld for Grid {
         if self.fill_fails_at == Some(record.end) {
             return Ok(false);
         }
+        assert_eq!(
+            previous,
+            self.split
+                .iter()
+                .copied()
+                .take_while(|&end| end < record.end)
+                .last()
+                .unwrap_or(0)
+        );
         let end = plan[record.end - 1];
         path.nodes.push(PathNode {
             point: [end[0], end[1], end[2], 0.0],
@@ -533,13 +543,16 @@ fn the_search_plans_through_the_job() {
     let world = Grid::new();
     let mut search = TsRouteSearch {
         world: &world,
-        random: NativeRandom::new(1),
+        random: &mut NativeRandom::new(1),
     };
     let plan = search.plan_path(&request, &accepted).expect("planned");
     // The first subpath keeps status 1, so the frame reports success.
     assert!(plan.planned);
     assert_eq!(
-        plan.subpaths,
+        plan.subpaths
+            .iter()
+            .map(RoutingPath::points)
+            .collect::<Vec<_>>(),
         [
             vec![[3.0, 0.0, 0.0], [3.0, 0.0, 2.0]],
             vec![[3.0, 0.0, 4.0], [3.0, 0.0, 7.0]]
@@ -548,7 +561,7 @@ fn the_search_plans_through_the_job() {
     assert_eq!(plan.length, 5.0);
     assert_eq!(plan.failure.map(|failure| failure.status), Some(1));
 
-    // A failed plan with an obstacle reports it through 0x752620.
+    // A failed plan exposes its obstacle through the failure details.
     let mut world = Grid::new();
     world.status = 5;
     world.obstacles = vec![PathObstacle {

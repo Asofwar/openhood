@@ -54,7 +54,10 @@ pub(super) fn read_slot_resource<T>(key: Tgi, decode: impl Fn(&[u8]) -> Result<T
 /// Decodes a slot table from the active save or the installed resources.
 ///
 /// Returns `None` when neither source holds the key.
-fn find_slot_resource<T>(key: Tgi, decode: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
+pub(crate) fn find_slot_resource<T>(
+    key: Tgi,
+    decode: impl Fn(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
     ensure!(key.type_id == lot::RSLT_TYPE, "invalid slot key {key}");
     if let Some(table) = save_resource_scope::with_resource(&key, &decode)? {
         return Ok(Some(table));

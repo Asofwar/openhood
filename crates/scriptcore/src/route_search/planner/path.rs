@@ -1,13 +1,416 @@
-//! Subpaths the planner produces (`RoutingPathImp`, vtable `0x10214D8`) and
-//! the route length of `0x750260`.
-//!
-//! Only the parts the replan frame reads are modelled: the node vector
-//! `+0x98`/`+0x9C` (48-byte nodes), the length `+0x8C` (vslot `0x12C`,
-//! `0x641360`), the status `+0x94` (vslot `0x20`, `0x60EE40`) and the
-//! segment of each interest point (`+0x58` of the records in the list
-//! `+0x170`). The following state that `0x81EEB0` resets (`+0xE0`, `+0x104`,
-//! `+0x108`, `+0x120`, `+0x130`, `+0x140`, `+0x144`, `+0x160`) belongs to route
-//! following, which OpenHood never starts.
+//! Plans, movement transitions and final route geometry.
+//! See docs/scriptcore/RoutePath.md for the compatibility contract.
+
+use std::collections::BTreeSet;
+
+use crate::route_plan::Unsupported;
+
+use super::job::{
+    GoalRecord, PlanAnswer, PlanCall, PlanOutput, PlanParams, PlanPoint, StartRecord,
+};
+use super::{streets::Components, world_grid::WorldGrid};
+
+mod approach;
+mod assemble;
+mod connect;
+mod endpoints;
+mod links;
+mod network;
+mod ray;
+mod retry;
+mod surface;
+mod water_wall;
+pub(crate) use links::waypoint_lot;
+pub(crate) use ray::{clear_ray, corridor_blocked, crossing, intersect, lot_ray, LotCrossing, Ray};
+pub(crate) use water_wall::water_wall;
+pub(crate) mod segments;
+pub(crate) mod split;
+
+#[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
+mod retry_tests;
+#[cfg(test)]
+pub(crate) mod test_world;
+
+#[cfg(test)]
+mod subpath_tests;
+
+/// One job may retry with different movement options and private endpoints.
+pub(crate) fn plan_path(
+    world: &impl PathWorld,
+    call: &PlanCall<'_>,
+    start_index: &mut usize,
+    goal_index: &mut usize,
+    output: PlanOutput,
+) -> Result<PlanAnswer<PathPlan>, Unsupported> {
+    let mut chosen = approach::Selection {
+        start: *start_index,
+        goal: *goal_index,
+    };
+    let result = retry::run(world, *call, output, |request, pass, update| {
+        let mut private = approach::Selection::default();
+        let selected = if update { &mut chosen } else { &mut private };
+        match approach::attempt(world, &request, pass, selected)? {
+            approach::Attempt::Done(answer) => Ok(answer),
+            approach::Attempt::World(ends) => {
+                let route = endpoints::Route::new(request, ends, *selected, pass)?;
+                route.finish(world, selected)
+            }
+        }
+    })?;
+    *start_index = chosen.start;
+    *goal_index = chosen.goal;
+    Ok(result)
+}
+
+impl endpoints::Route<'_> {
+    fn finish(
+        mut self,
+        world: &impl PathWorld,
+        selected: &mut approach::Selection,
+    ) -> Result<PlanAnswer<PathPlan>, Unsupported> {
+        let mut plan = PathPlan::default();
+        let connection = self.connect(world, super::streets::reselect)?;
+        let mut status = match &connection {
+            connect::Connection::Failure(code) => *code,
+            connect::Connection::Direct => {
+                if self.pass.wants_plan() {
+                    let [start, goal] = self.ends.points;
+                    let [from, to] = self.ends.heights;
+                    plan.append_straight(
+                        PlanPoint { level: 0, ..start },
+                        from,
+                        PlanPoint { level: 0, ..goal },
+                        to,
+                    );
+                }
+                0
+            }
+            connect::Connection::Chain(keys) => self.assemble(world, keys, &mut plan)?,
+        };
+        if status == 0 {
+            self.selected.goal =
+                approach::match_goal(self.call.goals, self.ends.points[1], self.selected.goal);
+            *selected = self.selected;
+            if matches!(connection, connect::Connection::Chain(_)) {
+                world.analyze_streets(
+                    &mut plan,
+                    self.call.flags,
+                    self.call.mode,
+                    self.call.params,
+                )?;
+                if !selected.postprocess(world, &self.call, &mut plan, true)? {
+                    status = 7;
+                }
+            } else if self.pass.wants_plan() {
+                selected.postprocess(world, &self.call, &mut plan, true)?;
+            }
+        }
+        Ok(PlanAnswer {
+            status,
+            plan: (status == 0 && self.pass.wants_plan()).then_some(plan),
+            obstacles: self.obstacles,
+        })
+    }
+}
+
+/// Lot attributes consulted during route selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lot {
+    pub(crate) id: u64,
+    pub(crate) special: bool,
+    pub(crate) submerged: bool,
+    pub(crate) houseboat: bool,
+}
+
+/// Height sampling mode for preparing endpoints and recovering a water start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Height {
+    /// The floor of level zero on special lots.
+    Ground,
+    /// Routing surface, with lot subdivisions, at the given level.
+    Surface,
+    /// Routing surface without the level check.
+    OffLevel,
+}
+
+/// The world cell map and its half-open XZ bounds.
+pub(crate) struct Grid<'a> {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) cells: &'a WorldGrid,
+}
+
+fn start_point(start: StartRecord) -> PlanPoint {
+    PlanPoint {
+        x: start.x,
+        z: start.z,
+        level: start.level,
+    }
+}
+
+fn goal_point(goal: GoalRecord) -> PlanPoint {
+    PlanPoint {
+        x: goal.x,
+        z: goal.z,
+        level: goal.level,
+    }
+}
+
+/// Result of the portal search, including a request to try the world graph.
+#[derive(Debug)]
+pub(crate) struct PortalPlan {
+    pub(crate) answer: PlanAnswer<PathPlan>,
+    pub(crate) start_index: usize,
+    pub(crate) goal_index: usize,
+    pub(crate) used_portals: bool,
+}
+
+/// Data supplied by the saved world to the path planner.
+pub(crate) trait PathWorld {
+    fn lot(&self, point: PlanPoint) -> Result<Option<Lot>, Unsupported>;
+    fn height(&self, point: PlanPoint, kind: Height) -> Result<f32, Unsupported>;
+    fn water_at(&self, point: PlanPoint) -> Result<bool, Unsupported>;
+    fn water_wall(&self, lot: u64, at: PlanPoint) -> Result<bool, Unsupported>;
+    fn sea_level(&self) -> f32;
+    fn grid(&self) -> Result<Option<Grid<'_>>, Unsupported>;
+    fn world_enabled(&self) -> bool;
+    fn graph(&self) -> Result<&oh_formats::world_routing::Graph, Unsupported>;
+    fn components(&self) -> Result<&Components, Unsupported>;
+    fn waypoint_allowed(&self, point: [f32; 2]) -> Result<bool, Unsupported>;
+    fn waypoint_blocked(&self, key: Waypoint) -> Result<bool, Unsupported>;
+    fn point_rejection(&self, point: [f32; 2], radius: f32) -> Result<u32, Unsupported>;
+    fn exit_root(&self, key: Waypoint) -> Result<u32, Unsupported>;
+    fn exit_point(
+        &self,
+        lot: u64,
+        key: Waypoint,
+        world_space: bool,
+    ) -> Result<Option<[f32; 2]>, Unsupported>;
+    fn goal_clear(
+        &self,
+        lot: u64,
+        world_point: PlanPoint,
+        params: &PlanParams,
+    ) -> Result<bool, Unsupported>;
+    fn postprocess(
+        &self,
+        plan: &mut PathPlan,
+        start: &StartRecord,
+        goal: &GoalRecord,
+        flags: u32,
+        adjust: bool,
+        params: &PlanParams,
+    ) -> Result<bool, Unsupported>;
+    fn portal_path(
+        &self,
+        lot: u64,
+        call: &PlanCall<'_>,
+        output: PlanOutput,
+    ) -> Result<PortalPlan, Unsupported>;
+    fn reached_exits(
+        &self,
+        lot: u64,
+        params: &PlanParams,
+        point: PlanPoint,
+        strict: bool,
+    ) -> Result<BTreeSet<u32>, Unsupported>;
+    fn internal_passages(
+        &self,
+        lot: u64,
+        params: &PlanParams,
+        plan: &mut PathPlan,
+    ) -> Result<(), Unsupported>;
+    /// The owner's build categories and whether it is the ocean portal owner.
+    fn portal_object(&self, object: u64) -> Result<Option<(u32, bool)>, Unsupported>;
+    fn segment_blocked(
+        &self,
+        from: [f32; 2],
+        to: [f32; 2],
+        params: &PlanParams,
+        water: bool,
+    ) -> Result<bool, Unsupported>;
+    fn crossing(&self, from: [f32; 2], to: [f32; 2]) -> Result<Option<LotCrossing>, Unsupported>;
+    fn lot_ray(
+        &self,
+        lot: u64,
+        from: PlanPoint,
+        to: PlanPoint,
+        params: &PlanParams,
+        permit_obstacles: bool,
+    ) -> Result<bool, Unsupported>;
+    fn corridor_blocked(
+        &self,
+        lot: u64,
+        from: PlanPoint,
+        to: PlanPoint,
+        radius: f32,
+        params: &PlanParams,
+    ) -> Result<bool, Unsupported>;
+    fn world_ray(
+        &self,
+        mask: u32,
+        from: [f32; 2],
+        to: [f32; 2],
+        step: f32,
+        radius: f32,
+        params: &PlanParams,
+    ) -> Result<bool, Unsupported>;
+    fn append_lot(
+        &self,
+        call: &PlanCall<'_>,
+        cells: &[u32],
+        endpoints: [[f32; 2]; 2],
+        plan: &mut PathPlan,
+        obstacles: Option<&mut Vec<PathObstacle>>,
+    ) -> Result<bool, Unsupported>;
+    fn lot_exits(
+        &self,
+        lot: Option<u64>,
+        from: PlanPoint,
+        to: PlanPoint,
+        reachable: &BTreeSet<u32>,
+        params: &PlanParams,
+        options: u32,
+    ) -> Result<LotExits, Unsupported>;
+    fn closest_wps(
+        &self,
+        sides: &mut [LotExits; 2],
+        points: [PlanPoint; 2],
+        params: &PlanParams,
+        options: [u32; 2],
+        flags: u32,
+        side: usize,
+    ) -> Result<Option<Waypoint>, Unsupported>;
+    fn same_component(&self, points: [PlanPoint; 2]) -> Result<bool, Unsupported>;
+    fn lot_waypoint(&self, lot: u64) -> Result<Option<Waypoint>, Unsupported>;
+    #[allow(clippy::too_many_arguments)]
+    fn waypoints(
+        &self,
+        from: [f32; 2],
+        to: [f32; 2],
+        lot: Option<u64>,
+        ignore_lot: bool,
+        flags: u32,
+        params: &PlanParams,
+        skip_ray: bool,
+        limit: usize,
+    ) -> Result<Vec<Waypoint>, Unsupported>;
+    fn analyze_streets(
+        &self,
+        data: &mut PathPlan,
+        flags: u32,
+        mode: u32,
+        params: &PlanParams,
+    ) -> Result<(), Unsupported>;
+}
+
+/// A point of a plan, before the job splits it into subpaths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlanNode {
+    /// World X, Y and Z.
+    pub(crate) position: [f32; 3],
+    pub(crate) level: i16,
+    pub(crate) flags: u16,
+    pub(crate) cost: f32,
+    pub(crate) height: f32,
+    pub(crate) weight: f32,
+    pub(crate) kind: u32,
+    pub(crate) object: u64,
+    pub(crate) extra: u32,
+    pub(crate) tag: u32,
+    pub(crate) indices: [u16; 3],
+    pub(crate) data: u32,
+}
+
+impl Default for PlanNode {
+    fn default() -> Self {
+        Self {
+            position: [0.0, -100.0, 0.0],
+            level: 0,
+            flags: 0,
+            cost: 0.0,
+            height: -999.0,
+            weight: 1.0,
+            kind: 0,
+            object: 0,
+            extra: 0,
+            tag: 0xB828,
+            indices: [0; 3],
+            data: 0,
+        }
+    }
+}
+
+/// Intermediate result shared by the lot and world searches.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PathPlan {
+    pub(crate) nodes: Vec<PlanNode>,
+}
+
+impl PathPlan {
+    fn append_straight(&mut self, start: PlanPoint, start_y: f32, goal: PlanPoint, goal_y: f32) {
+        for (point, y, kind) in [(start, start_y, 6), (goal, goal_y, 7)] {
+            self.nodes.push(PlanNode {
+                position: [point.x, y, point.z],
+                level: point.level as i16,
+                kind,
+                ..PlanNode::default()
+            });
+        }
+    }
+}
+
+/// Tile and local index of a vertex of the world routing graph.
+pub(crate) type Waypoint = [u16; 2];
+
+/// One reachable exit and its connection to the world path.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct LotExit {
+    pub(crate) portal: u16,
+    pub(crate) waypoint: Waypoint,
+    pub(crate) point: [f32; 2],
+    pub(crate) own: f32,
+    pub(crate) other: f32,
+    pub(crate) cost: f32,
+    pub(crate) road: bool,
+    pub(crate) main: bool,
+    pub(crate) sidewalk: bool,
+}
+
+/// The exits on one side of a world path and their distance ranges.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LotExits {
+    pub(crate) lot: Option<u64>,
+    pub(crate) flags: u32,
+    pub(crate) exits: Vec<LotExit>,
+    pub(crate) min_own: f32,
+    pub(crate) max_own: f32,
+    pub(crate) min_other: f32,
+    pub(crate) max_other: f32,
+    pub(crate) main: Option<u16>,
+    pub(crate) boundary: Option<u16>,
+    pub(crate) level: i32,
+    pub(crate) area: u16,
+}
+
+impl Default for LotExits {
+    fn default() -> Self {
+        Self {
+            lot: None,
+            flags: 0,
+            exits: Vec::new(),
+            min_own: f32::MAX,
+            max_own: f32::MIN_POSITIVE,
+            min_other: f32::MAX,
+            max_other: f32::MIN_POSITIVE,
+            main: None,
+            boundary: None,
+            level: 0,
+            area: 4,
+        }
+    }
+}
 
 /// A 48-byte path node.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -22,17 +425,19 @@ pub(crate) struct PathNode {
     pub(crate) start_distance: f32,
     /// `+0x28`: segment group, renumbered by [`RoutingPath::finalize`].
     pub(crate) segment: u32,
+    /// Per-node movement and end-of-route flags.
+    pub(crate) flags: u32,
 }
 
-/// A 0x28-byte record of the obstacle vector `+0xD0` (vslot `0x164`,
-/// `0x81D990`; filled from the obstacle object of `0x661B50` by `0x64E570`).
+/// One 0x28-byte record copied from the obstacle pass into the subpath's vector
+/// at `+0xD0`, read via vslot `0x164`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PathObstacle {
     /// `+0x00`: internal blocker kind of the planner.
     pub(crate) kind: u32,
-    /// `+0x08`: the blocking object; `0x752620` skips the follower.
+    /// Blocking object (`+0x08`). Failure reporting skips the follower.
     pub(crate) object: u64,
-    /// `+0x10`: a second id that `0x752620` does not read.
+    /// Second ID (`+0x10`), unused in the failure report.
     pub(crate) other: u64,
     /// `+0x18`, `+0x1C`: world X and Z.
     pub(crate) x: f32,
@@ -45,6 +450,12 @@ pub(crate) struct PathObstacle {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RoutingPath {
     pub(crate) nodes: Vec<PathNode>,
+    /// Movement type and transition data emitted by the subpath split.
+    pub(crate) hash: u32,
+    pub(crate) fields: [u32; 2],
+    pub(crate) vector: [f32; 4],
+    /// The terminal horizontal orientation, as an XYZW quaternion.
+    pub(crate) rotation: [f32; 4],
     /// `+0xD0`: obstacles of a failed plan.
     pub(crate) obstacles: Vec<PathObstacle>,
     /// `+0x58` of each interest point, in list order.
@@ -56,12 +467,11 @@ pub(crate) struct RoutingPath {
 }
 
 impl RoutingPath {
-    /// `0x81EEB0` (vslot `0x44`): number the segment groups `0, 1, ...` in
-    /// node order, accumulate the start distances and store the length.
-    ///
-    /// A node starts a new group when its group differs from the new number
-    /// of the previous node (the first node compares with 0); interest points
-    /// of a renumbered group follow it.
+    /// Finish the subpath (vslot `0x44`) by numbering segment groups
+    /// `0, 1, ...` in node order, accumulating distances from the start and
+    /// storing the length. Start a new group when a node's group differs from
+    /// the previous node's new number, or from 0 for the first node. Renumber
+    /// interest points with their groups.
     pub(crate) fn finalize(&mut self) {
         let mut total = 0.0f32;
         let mut previous = 0u32;
@@ -91,31 +501,54 @@ impl RoutingPath {
 }
 
 impl RoutingPath {
-    /// World points of the subpath: the start of every node and the end of
-    /// the last one.
+    /// First world-space position of this subpath.
+    pub(crate) fn start_point(&self) -> Option<[f32; 3]> {
+        let [x, y, z, _] = self.nodes.first()?.point;
+        Some([x, y, z])
+    }
+
+    /// End of the last segment in world space.
+    pub(crate) fn end_point(&self) -> Option<[f32; 3]> {
+        let last = self.nodes.last()?;
+        Some(std::array::from_fn(|axis| {
+            last.direction[axis] * last.length + last.point[axis]
+        }))
+    }
+
+    /// Point markers for tests of the route frame without a movement job.
+    #[cfg(test)]
+    pub(crate) fn from_points(points: &[[f32; 3]]) -> Self {
+        Self {
+            nodes: points
+                .iter()
+                .map(|&[x, y, z]| PathNode {
+                    point: [x, y, z, 0.0],
+                    ..PathNode::default()
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Collect the world-space positions for path inspection.
     pub(crate) fn points(&self) -> Vec<[f32; 3]> {
         let mut points: Vec<[f32; 3]> = self
             .nodes
             .iter()
             .map(|node| [node.point[0], node.point[1], node.point[2]])
             .collect();
-        if let Some(last) = self.nodes.last() {
-            points.push(std::array::from_fn(|axis| {
-                last.direction[axis] * last.length + last.point[axis]
-            }));
-        }
+        points.extend(self.end_point());
         points
     }
 }
 
-/// `0x74FEF0`: the route length `+0xA4`, the sum of the subpath lengths
-/// (vslot `0x12C`) in list order, each step rounded to `f32`.
+/// Sum subpath lengths (vslot `0x12C`) in list order, rounding to `f32` after
+/// each addition, for route length `+0xA4`.
 pub(crate) fn route_length(subpaths: &[RoutingPath]) -> f32 {
     subpaths.iter().fold(0.0f32, |sum, path| path.length + sum)
 }
 
-/// `0x82C6E0` result: true when the first subpath exists and its status is
-/// below 3.
+/// Planning succeeds if a first subpath exists with status below 3.
 pub(crate) fn planned(subpaths: &[RoutingPath]) -> bool {
     subpaths.first().is_some_and(|path| path.status < 3)
 }
@@ -123,6 +556,32 @@ pub(crate) fn planned(subpaths: &[RoutingPath]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn straight_plan_preserves_levels_and_sets_endpoint_metadata() {
+        let start = PlanPoint {
+            x: 4.0,
+            z: 7.0,
+            level: -1,
+        };
+        let end = PlanPoint {
+            x: 3.5,
+            z: 0.0,
+            level: 2,
+        };
+        let mut plan = PathPlan::default();
+        plan.append_straight(start, 2.5, end, 10.0);
+        let [first, last] = &plan.nodes[..] else {
+            panic!("expected a single segment");
+        };
+        assert_eq!(first.position, [4.0, 2.5, 7.0]);
+        assert_eq!(last.position, [3.5, 10.0, 0.0]);
+        assert_eq!((first.level, last.level), (-1, 2));
+        assert_eq!((first.kind, last.kind), (6, 7));
+        assert_eq!(first.height, -999.0);
+        assert_eq!(last.weight, 1.0);
+        assert_eq!(last.tag, 0xB828);
+    }
 
     fn node(length: f32, segment: u32) -> PathNode {
         PathNode {

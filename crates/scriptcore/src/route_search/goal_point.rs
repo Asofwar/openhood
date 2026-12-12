@@ -1,9 +1,5 @@
-//! Candidate of a point destination (`0x759560`).
-//!
-//! The point itself is the only candidate. It skips the candidate test
-//! `0x759B20` and always goes to the accepted list, so the generator always
-//! answers true. The Russian specification is the "Точечная цель" section of
-//! `docs/scriptcore/RouteSearch.md`.
+//! A point destination accepts its single point without a candidate check and
+//! reports success. See `docs/scriptcore/RouteSearch.md`.
 
 use crate::route_plan::Unsupported;
 
@@ -26,12 +22,10 @@ pub(crate) struct PointDestination {
     pub(crate) facing: [f32; 4],
 }
 
-/// `0x759560`: the point with the routing height and level under it.
-///
-/// The level is `0x74BE50` of the point, which also names the lot under it.
-/// The height comes from `0x829470(x, z, level, !DestinationMustBeInDeepWater,
-/// surface)`, where `surface` is false on a diving lot's level 0 and on a
-/// basement tile (`0xADD7A0` -> `0xB015B0`) below level 0.
+/// Resolve the point's level and lot, then query the height at
+/// `(x, z, level, !DestinationMustBeInDeepWater, surface)`. Disable `surface`
+/// on level 0 of a diving lot and below level 0 when the nearest floor tile is
+/// in a basement.
 pub(crate) fn generate<W: SearchWorld>(
     destination: &PointDestination,
     options: RouteOptions,
@@ -218,7 +212,7 @@ mod tests {
         assert_eq!(*diving.heights.borrow(), [(0, true, false)]);
     }
 
-    /// The goal walk `0x751FF0` over point, lot and slot array destinations.
+    /// Visit point, lot and slot array destinations in a single goal.
     #[test]
     fn the_goal_walk_collects_every_destination_kind() {
         use oh_formats::save_native::route::{Destination, DestinationShape, Filter, RouteGoal};
@@ -267,7 +261,7 @@ mod tests {
             };
             TsRouteSearch {
                 world,
-                random: NativeRandom::new(1),
+                random: &mut NativeRandom::new(1),
             }
             .generate(&request)
         };
@@ -312,8 +306,9 @@ mod tests {
         assert_eq!(generated.accepted[0].position, [1.0, 2.0, 2.0, 0.0]);
         assert_eq!(generated.accepted[0].tag, 2);
         assert_eq!(generated.accepted[1].position, [1.0, 2.0, 1.0, 0.0]);
-        // A blocked slot goal alone reports its blocker, which the frame
-        // cannot carry.
-        assert_eq!(find(&world, vec![slot()]), Err(Unsupported));
+        let (blocked, blocker) = find(&world, vec![slot()]).unwrap();
+        assert!(blocked.accepted.is_empty());
+        assert_eq!(blocked.rejected.len(), 1);
+        assert_eq!(blocker, 6);
     }
 }

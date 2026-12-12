@@ -3,14 +3,15 @@
 use super::Error;
 
 /// Shapes and proxy records in the saved geometry register.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Geometry {
     records: Vec<GeometryRecord>,
     shapes: Vec<ObjectShape>,
+    proxies: Vec<Box<[u32]>>,
 }
 
 /// An entry at a saved register index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeometryRecord {
     /// Native serialized discriminator.
     pub kind: u32,
@@ -18,6 +19,35 @@ pub struct GeometryRecord {
     pub proxy_target: Option<u32>,
     /// Native virtual owner (+0x7C), or None when a proxy has no resolvable target.
     pub owner: Option<u64>,
+    /// Type-specific routing fields.
+    pub data: GeometryData,
+}
+
+/// Query data for a direct shape or a reference with its own path mask.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GeometryData {
+    /// A direct shape. Use [`Geometry::shape`] for the flags and contours.
+    Shape {
+        /// Position among direct shapes in serialization order.
+        slot: u32,
+        /// Base traversal cost.
+        cost: f32,
+        /// At least one non-null reference supplies a separate contour distance.
+        has_proxies: bool,
+        /// Owner that activates type 11, zero on other types.
+        subject: u64,
+        /// Type 7's explicit rectangle, in min X, min Z, max X, max Z order.
+        bounds: Option<[f32; 4]>,
+    },
+    /// Type 1 expands the target and applies a separate permissions mask.
+    Proxy {
+        /// Extra contour distance.
+        padding: f32,
+        /// Allowed path families and modifiers.
+        permissions: u64,
+        /// Whether to use the target's classification and cost.
+        inherit: bool,
+    },
 }
 
 impl Geometry {
@@ -31,14 +61,33 @@ impl Geometry {
         self.record(index)?.owner
     }
 
+    /// Direct shape for a register ID. Proxies have no contours of their own.
+    pub fn shape(&self, index: u32) -> Option<&ObjectShape> {
+        match self.record(index)?.data {
+            GeometryData::Shape { slot, .. } => self.shapes.get(slot as usize),
+            GeometryData::Proxy { .. } => None,
+        }
+    }
+
     /// Direct object shapes (serialized type 4) in file order.
     pub fn object_shapes(&self) -> impl Iterator<Item = &ObjectShape> {
-        self.shapes.iter()
+        self.shapes.iter().filter(|shape| {
+            self.record(shape.index)
+                .is_some_and(|entry| entry.kind == 4)
+        })
+    }
+
+    /// Attached proxy IDs of a direct shape in saved order, including null slots.
+    pub fn proxies(&self, index: u32) -> Option<&[u32]> {
+        match self.record(index)?.data {
+            GeometryData::Shape { slot, .. } => self.proxies.get(slot as usize).map(AsRef::as_ref),
+            GeometryData::Proxy { .. } => None,
+        }
     }
 }
 
-/// Type 4 object shape. Its native base type (virtual slot 0) is 3.
-#[derive(Debug, PartialEq)]
+/// The shared header and polygon groups of a direct routing shape.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ObjectShape {
     /// Saved 1-based geometry index used by the spatial registers.
     pub index: u32,
@@ -50,9 +99,9 @@ pub struct ObjectShape {
     pub clearance: f32,
     /// Packed native word at shape offset 0x34.
     pub flags: u32,
-    /// Signed offset added to the owning object's placement level.
+    /// Signed offset added to the owning object's placement level for types 4 and 5.
     pub level_offset: i8,
-    /// Native type 4 options byte at offset 0x41.
+    /// Native options byte of types 4 and 5, or the single trailer byte of type 9.
     pub options: u8,
     /// Polygon groups in their saved order, including empty groups.
     pub groups: Vec<ShapeGroup>,
@@ -62,14 +111,14 @@ impl ObjectShape {
     /// Base kind returned by virtual slot zero for a serialized type 4 shape.
     pub const BASE_TYPE: u32 = 3;
 
-    /// Signed selector returned by the native type 4 virtual method at slot 0x0C.
+    /// Signed selector byte. Type 7 uses a fixed selector instead.
     pub fn selector(&self) -> i8 {
         self.flags.to_le_bytes()[1] as i8
     }
 }
 
 /// Polygons grouped together by the game's shape reader.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ShapeGroup {
     /// Each polygon is an ordered sequence of lot-local [X, Z] coordinates.
     pub contours: Vec<Vec<[f32; 2]>>,
@@ -107,33 +156,44 @@ impl<'a> Reader<'a> {
         self.take(size)
     }
 
-    fn groups(&mut self, keep: bool) -> Result<Vec<ShapeGroup>, Error> {
+    fn links(&mut self, version: u32) -> Result<Box<[u32]>, Error> {
+        if version == 4 {
+            return Ok(match self.word()? {
+                0 => Box::new([]),
+                id => Box::new([id]),
+            });
+        }
+        Ok(self
+            .items(4)?
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("proxy index")))
+            .collect())
+    }
+
+    fn bounds(&mut self) -> Result<[f32; 4], Error> {
+        Ok([self.float()?, self.float()?, self.float()?, self.float()?])
+    }
+
+    fn groups(&mut self) -> Result<Vec<ShapeGroup>, Error> {
         let mut groups = Vec::new();
         for _ in 0..self.word()? {
             let mut contours = Vec::new();
             for _ in 0..self.word()? {
                 let vertices = self.items(8)?;
-                if keep {
-                    let mut contour = Vec::with_capacity(vertices.len() / 8);
-                    let mut points = Reader(vertices);
-                    while !points.0.is_empty() {
-                        contour.push([
-                            f32::from_le_bytes(points.field()?),
-                            f32::from_le_bytes(points.field()?),
-                        ]);
-                    }
-                    contours.push(contour);
+                let mut contour = Vec::with_capacity(vertices.len() / 8);
+                let mut points = Reader(vertices);
+                while !points.0.is_empty() {
+                    contour.push([points.float()?, points.float()?]);
                 }
+                contours.push(contour);
             }
-            let bounds = [self.float()?, self.float()?, self.float()?, self.float()?];
+            let bounds = self.bounds()?;
             let [cached] = self.field()?;
-            if keep {
-                groups.push(ShapeGroup {
-                    contours,
-                    bounds,
-                    cached: cached != 0,
-                });
-            }
+            groups.push(ShapeGroup {
+                contours,
+                bounds,
+                cached: cached != 0,
+            });
         }
         Ok(groups)
     }
@@ -141,16 +201,19 @@ impl<'a> Reader<'a> {
 
 pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
     let mut input = Reader(bytes);
-    if !matches!(input.word()?, 10 | 11) {
-        return Err(Error::Geometry);
-    }
+    let version = input.word()?;
+    let shortest_record = match version {
+        4 => 12,
+        10 | 11 => 25,
+        _ => return Err(Error::Geometry),
+    };
     let count = input.word()? as usize;
-    if count > input.0.len() / 25 {
-        // even the smallest entry occupies 25 bytes
+    if count > input.0.len() / shortest_record {
         return Err(Error::Geometry);
     }
     let mut records = vec![None; count];
     let mut shapes = Vec::new();
+    let mut proxies = Vec::new();
     for _ in 0..count {
         let index = input.word()?;
         let kind = input.word()?;
@@ -163,46 +226,84 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
         }
         let mut proxy_target = None;
         let mut direct_owner = None;
-        if kind == 1 {
+        let data = if kind == 1 {
             proxy_target = Some(input.word()?);
-            input.take(13)?;
+            if version == 4 {
+                GeometryData::Proxy {
+                    padding: 0.123,
+                    permissions: u64::MAX,
+                    inherit: false,
+                }
+            } else {
+                GeometryData::Proxy {
+                    padding: input.float()?,
+                    permissions: u64::from_le_bytes(input.field()?),
+                    inherit: input.field::<1>()?[0] != 0,
+                }
+            }
         } else {
             let lot = u64::from_le_bytes(input.field()?);
             let owner = u64::from_le_bytes(input.field()?);
             direct_owner = Some(owner);
-            input.take(4)?;
-            input.items(4)?; // references to other geometry entries
+            let cost = input.float()?;
+            let attached = input.links(version)?;
+            let has_proxies = attached.iter().any(|id| *id != 0);
+            proxies.push(attached);
             let clearance = input.float()?;
-            let flags = input.word()?;
-            if kind == 7 {
-                input.take(16)?;
-            } else {
-                let groups = input.groups(kind == 4)?;
-                let tail = match kind {
-                    4 | 5 => 2,
-                    9 => 1,
-                    11 => 8,
-                    _ => 0,
+            let mut flags = input.word()?;
+            if version == 4 && has_proxies {
+                // Older registers include the attached shape in the five-bit count.
+                const COUNT: u32 = 31 << 26;
+                let units = if matches!(kind, 4 | 5) {
+                    ObjectShape::BASE_TYPE
+                } else {
+                    1
                 };
-                let tail = input.take(tail)?;
-                if kind == 4 {
-                    shapes.push(ObjectShape {
-                        index,
-                        lot,
-                        owner,
-                        clearance,
-                        flags,
-                        level_offset: tail[0] as i8,
-                        options: tail[1],
-                        groups,
-                    });
-                }
+                flags = (flags & !COUNT) | (flags.wrapping_sub(units << 26) & COUNT);
             }
-        }
+            let (groups, bounds) = if kind == 7 {
+                (Vec::new(), Some(input.bounds()?))
+            } else {
+                (input.groups()?, None)
+            };
+            let (level_offset, options, subject) = match kind {
+                4 | 5 => {
+                    let [offset, options] = input.field()?;
+                    let options = match version {
+                        4 => 0xc0,
+                        10 => options | 0x40,
+                        _ => options,
+                    };
+                    (offset as i8, options, 0)
+                }
+                9 => (0, input.field::<1>()?[0], 0),
+                11 => (0, 0, u64::from_le_bytes(input.field()?)),
+                _ => (0, 0, 0),
+            };
+            let slot = shapes.len() as u32;
+            shapes.push(ObjectShape {
+                index,
+                lot,
+                owner,
+                clearance,
+                flags,
+                level_offset,
+                options,
+                groups,
+            });
+            GeometryData::Shape {
+                slot,
+                cost,
+                has_proxies,
+                subject,
+                bounds,
+            }
+        };
         *slot = Some(GeometryRecord {
             kind,
             proxy_target,
             owner: direct_owner,
+            data,
         });
     }
     if !input.0.is_empty() {
@@ -213,7 +314,11 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
         .collect::<Option<Vec<_>>>()
         .ok_or(Error::Geometry)?;
     resolve_proxy_owners(&mut records);
-    Ok(Geometry { records, shapes })
+    Ok(Geometry {
+        records,
+        shapes,
+        proxies,
+    })
 }
 
 /// A proxy's virtual owner is the ones' complement of its target's owner.
@@ -247,6 +352,195 @@ fn resolve_proxy_owners(records: &mut [GeometryRecord]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn mixed_register() -> Vec<u8> {
+        let mut bytes = [10_u32, 4, 2, 1, 4, 0.25_f32.to_bits()]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        bytes.extend(0x0100_0000_0000_0004u64.to_le_bytes());
+        bytes.push(1);
+        for (index, kind) in [(4_u32, 11_u32), (3, 7), (1, 4)] {
+            bytes.extend(index.to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(73u64.to_le_bytes());
+            bytes.extend(92u64.to_le_bytes());
+            bytes.extend(6.5_f32.to_le_bytes());
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(2u32.to_le_bytes());
+            bytes.extend(0.125_f32.to_le_bytes());
+            bytes.extend(0x0001_0903u32.to_le_bytes());
+            if kind == 7 {
+                bytes.extend(
+                    [1.0_f32, 2.0, 3.0, 4.0]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes),
+                );
+                continue;
+            }
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend([0; 21]);
+            match kind {
+                11 => bytes.extend(239u64.to_le_bytes()),
+                4 => bytes.extend([255, 1]),
+                _ => unreachable!(),
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn version_four_reads_single_proxy_links_and_migrates_shape_bits() {
+        let mut bytes = [4_u32, 5, 4, 1, 1, 5, 1, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        for (index, kind, link) in [(1_u32, 4_u32, 4_u32), (2, 9, 5), (3, 5, 0)] {
+            bytes.extend(index.to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(10_u64.to_le_bytes());
+            bytes.extend((100 + u64::from(index)).to_le_bytes());
+            bytes.extend(1.5_f32.to_le_bytes());
+            bytes.extend(link.to_le_bytes());
+            bytes.extend(0.25_f32.to_le_bytes());
+            bytes.extend(0x8201_0903_u32.to_le_bytes());
+            bytes.extend(0_u32.to_le_bytes());
+            if kind == 9 {
+                bytes.push(12);
+            } else {
+                bytes.extend([255, 7]);
+            }
+        }
+        let register = parse(&bytes).unwrap();
+        assert_eq!(register.proxies(1), Some(&[4][..]));
+        assert_eq!(register.proxies(2), Some(&[5][..]));
+        assert_eq!(register.proxies(3), Some(&[][..]));
+        assert_eq!(register.owner(4), Some(!101));
+        assert_eq!(register.owner(5), Some(!102));
+        assert_eq!(
+            register.record(4).unwrap().data,
+            GeometryData::Proxy {
+                padding: 0.123,
+                permissions: u64::MAX,
+                inherit: false,
+            }
+        );
+        let door = register.shape(1).unwrap();
+        assert_eq!((door.level_offset, door.options), (-1, 0xc0));
+        assert_eq!(door.flags, 0xf601_0903);
+        let plain = register.shape(2).unwrap();
+        assert_eq!((plain.options, plain.flags), (12, 0xfe01_0903));
+        assert_eq!(register.shape(3).unwrap().flags, 0x8201_0903);
+        for end in 0..bytes.len() {
+            assert!(parse(&bytes[..end]).is_err());
+        }
+        bytes.push(0);
+        assert!(parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn version_four_allows_a_register_of_short_proxy_records() {
+        let bytes = [4_u32, 2, 1, 1, 2, 2, 1, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let register = parse(&bytes).unwrap();
+        assert_eq!(register.record(1).unwrap().proxy_target, Some(2));
+        assert_eq!(register.owner(1), None);
+    }
+
+    #[test]
+    fn only_older_object_records_gain_the_compatibility_option() {
+        let mut bytes = mixed_register();
+        for (version, options) in [(10, 0x41), (11, 1)] {
+            bytes[0] = version;
+            assert_eq!(parse(&bytes).unwrap().shape(1).unwrap().options, options);
+        }
+    }
+
+    #[test]
+    fn exposes_geometry_of_each_kind_without_changing_the_object_iterator() {
+        let bytes = mixed_register();
+        let register = parse(&bytes).unwrap();
+        assert_eq!(
+            register
+                .object_shapes()
+                .map(|s| s.index)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(register.shape(1).unwrap().level_offset, -1);
+        assert_eq!(register.proxies(1), Some(&[2][..]));
+        assert_eq!(register.proxies(2), None);
+        assert_eq!(register.proxies(3), Some(&[2][..]));
+        assert_eq!(register.proxies(4), Some(&[2][..]));
+        assert!(register.shape(2).is_none());
+        assert_eq!(register.owner(2), Some(!92));
+        assert_eq!(
+            register.record(2).unwrap().data,
+            GeometryData::Proxy {
+                padding: 0.25,
+                permissions: 0x0100_0000_0000_0004,
+                inherit: true,
+            }
+        );
+        assert_eq!(register.shape(3).unwrap().selector(), 9);
+        assert_eq!(register.shape(4).unwrap().groups.len(), 1);
+        assert!(matches!(
+            register.record(3).unwrap().data,
+            GeometryData::Shape {
+                bounds: Some([1.0, 2.0, 3.0, 4.0]),
+                ..
+            }
+        ));
+        assert!(matches!(
+            register.record(4).unwrap().data,
+            GeometryData::Shape {
+                cost: 6.5,
+                subject: 239,
+                has_proxies: true,
+                ..
+            }
+        ));
+        for end in 0..bytes.len() {
+            assert!(parse(&bytes[..end]).is_err());
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn corrupted_geometry_does_not_panic(
+            raw in prop::collection::vec(any::<u8>(), 0..512),
+            changes in prop::collection::vec((any::<usize>(), any::<u8>()), 0..16)
+        ) {
+            let mut bytes = mixed_register();
+            for (at, bits) in changes {
+                let i = at % bytes.len();
+                bytes[i] ^= bits;
+            }
+            for input in [&raw, &bytes] {
+                if let Ok(register) = parse(input) {
+                    for shape in register.object_shapes() {
+                        prop_assert!(register.shape(shape.index).is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_null_proxy_slots_and_saved_order() {
+        let mut bytes = mixed_register();
+        let offset = 8 + 25 + 28;
+        bytes.splice(
+            offset..offset + 8,
+            [4_u32, 2, 0, 2, 0].into_iter().flat_map(u32::to_le_bytes),
+        );
+        let register = parse(&bytes).unwrap();
+        assert_eq!(register.proxies(4), Some(&[2, 0, 2, 0][..]));
+        assert_eq!(register.proxies(0), None);
+    }
 
     #[test]
     fn preserves_index_order_independently_of_serialization_order() {
@@ -275,21 +569,35 @@ mod tests {
 
     #[test]
     fn proxy_owner_complements_the_target_once_per_indirection() {
+        let proxy = GeometryData::Proxy {
+            padding: 0.0,
+            permissions: u64::MAX,
+            inherit: true,
+        };
         let mut records = [
             GeometryRecord {
                 kind: 1,
                 proxy_target: Some(3),
                 owner: None,
+                data: proxy,
             },
             GeometryRecord {
                 kind: 4,
                 proxy_target: None,
                 owner: Some(0x1234),
+                data: GeometryData::Shape {
+                    slot: 0,
+                    cost: 1.0,
+                    has_proxies: false,
+                    subject: 0,
+                    bounds: None,
+                },
             },
             GeometryRecord {
                 kind: 1,
                 proxy_target: Some(2),
                 owner: None,
+                data: proxy,
             },
         ];
         resolve_proxy_owners(&mut records);

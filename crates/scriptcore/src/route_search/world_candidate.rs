@@ -1,50 +1,64 @@
-//! The candidate test queries ([`CandidateWorld`]) over OpenHood's saved
-//! world.
+//! Candidate tests through [`CandidateWorld`] in a saved world.
 //!
-//! Lot queries read the saved lot grids: the four room definitions
-//! (`Lot+0x298`, `0xB499D0`), the floor heights (`Lot+0x290`) and the lot
-//! water surface (`Lot+0x294`). Queries whose data lives outside the save
-//! package (the foundation catalog of `0xB066E0`, the world ponds, the bridge
-//! decks of `0xB793F0`, the terrain classes of `0x789890`) take it from
-//! [`WorldSources`], which the caller fills from the mounted reader; a source
-//! that is not given or cannot answer a point makes the query
-//! [`Unsupported`]. Footprints, the physics raycast, the deep water grid,
-//! the lot routing obstacles and the lot object index are not modeled and
-//! keep the trait's [`Unsupported`] default. The Russian specification is the
-//! "Мир проверки кандидата и фильтра" section of
-//! `docs/scriptcore/RouteSearch.md`.
+//! The lot grids supply four room definitions (`Lot+0x298`), floor heights
+//! (`Lot+0x290`) and the water surface (`Lot+0x294`). Additional sources
+//! include the foundation catalog, world ponds, bridge decks and terrain
+//! classes. The mounted reader can provide these through [`WorldSources`].
+//! Queries that lack the required data return [`Unsupported`]. Footprint tests
+//! read the lot's routing space and geometry register. See
+//! `docs/scriptcore/RouteCandidateWorld.md`.
 
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, types, world_pond::WorldPond};
 
 use crate::route_plan::Unsupported;
 
+pub(super) mod contours;
+mod footprints;
+pub(super) mod map;
+mod placement;
+mod probe;
+mod water;
+
+pub(crate) use probe::Probe;
+
 use super::{
     candidate::CandidateWorld, point::RoutePoint, world::SavedSearchWorld, world_lot::LotView,
 };
 
-/// `0xC05430` with flag 1 off the grid: no region.
+pub(crate) fn request_cache(
+    request: &crate::route_plan::SearchRequest<'_>,
+) -> super::planner::portal_state::PortalCheckCache {
+    let mut cache = footprints::query_cache(request.path_type, request.follower);
+    let [primary, secondary] = request.options;
+    cache.options = Some(super::options::RouteOptions { primary, secondary });
+    cache.ignored.clone_from(&request.filter.leading_lists[1]);
+    cache
+}
+
+/// Off-grid region sentinel for a lookup with flag 1.
 pub(super) const NO_REGION: u16 = 0xFFFF;
 
-/// `0xB066E0(lot, (x, z, level))`: the foundation of the lot-local point on
-/// `level` is a fountain (kind 5); `None` where the source cannot tell.
+/// Whether the foundation at lot-local `(x, z, level)` is a fountain (kind 5),
+/// or `None` if the source cannot tell.
 pub(crate) type FountainTest<'a> = &'a dyn Fn(u64, [f32; 2], i32) -> Option<bool>;
-/// `0xB793F0(x, z, 1, 0, null, null, 0)`: a bridge deck holds the point;
-/// `None` where the source cannot tell.
-pub(crate) type BridgeTest<'a> = &'a dyn Fn(f32, f32) -> Option<bool>;
-/// `0x789890(x, z, 0)`: the terrain class; `None` where the source cannot
-/// tell.
+/// World positions of the three routing slots of the first bridge found.
+pub(crate) type BridgeTest<'a> = &'a dyn Fn(f32, f32) -> Result<Option<[[f32; 3]; 3]>, Unsupported>;
+/// Terrain class for `(x, z, 0)`, or `None` if the source cannot tell.
 pub(crate) type SurfaceKind<'a> = &'a dyn Fn(f32, f32) -> Option<u32>;
 
 /// World data outside the save package. Every field may be left out.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WorldSources<'a> {
+    pub(crate) map: Option<map::WorldMap<'a>>,
     pub(crate) fountain: Option<FountainTest<'a>>,
     /// The world ponds in index order (`World+0x100`).
     pub(crate) ponds: Option<&'a [WorldPond]>,
     /// `[World+0x5C] != 0`: the world has the bridge layer.
     pub(crate) bridge_layer: Option<bool>,
     pub(crate) bridges: Option<BridgeTest<'a>>,
+    pub(crate) extents: Option<[f32; 4]>,
+    pub(crate) ocean_lots: bool,
     pub(crate) surface: Option<SurfaceKind<'a>>,
 }
 
@@ -100,34 +114,57 @@ impl LotGrids {
     }
 
     fn layers(&self) -> u32 {
-        (self.highest - self.lowest + 1).max(0) as u32
+        u32::try_from(i64::from(self.highest) - i64::from(self.lowest) + 1).unwrap_or(0)
     }
 
-    /// `0xB499D0(lot+0x298, &(x, z, level), kind, 1)`: the region id of
-    /// definition `kind` at the lot-local point; `0xFFFF` off the grid or
-    /// the levels. `0xAF9770` keeps the low byte of each floored coordinate;
-    /// the callers only pass points inside the lot bounds, where that byte
-    /// is the tile itself.
+    pub(super) fn room_grid(&self, kind: u32) -> Result<lot::rooms::RoomGrid<'_>, Unsupported> {
+        let bytes = self
+            .rooms
+            .get(kind as usize)
+            .and_then(Option::as_deref)
+            .ok_or(Unsupported)?;
+        let grid = lot::rooms::parse(bytes).map_err(|_| Unsupported)?;
+        if grid.dimensions() != [self.width, self.depth, self.layers()] {
+            return Err(Unsupported);
+        }
+        Ok(grid)
+    }
+
+    /// Largest nonnegative room of the connectivity definition, over all levels.
+    pub(super) fn max_room(&self) -> Result<u16, Unsupported> {
+        let grid = self.room_grid(2)?;
+        let mut max = 0;
+        for layer in 0..self.layers() {
+            for x in 0..self.width {
+                for z in 0..self.depth {
+                    for sector in 0..4 {
+                        let tile = [x as i32, z as i32];
+                        let room = grid
+                            .room_in_sector(tile, layer, sector)
+                            .ok_or(Unsupported)?;
+                        max = max.max(room);
+                    }
+                }
+            }
+        }
+        Ok(max as u16)
+    }
+
+    /// Read definition `kind` from `lot+0x298` with flag 1. The grid returns
+    /// `0xFFFF` outside its tiles or levels. The low byte of each floored
+    /// coordinate identifies the tile for points inside the lot's closed
+    /// bounds.
     pub(super) fn region(
         &self,
         kind: u32,
         [x, z]: [f32; 2],
         level: i32,
     ) -> Result<u16, Unsupported> {
-        let bytes = self
-            .rooms
-            .get(kind as usize)
-            .ok_or(Unsupported)?
-            .as_deref()
-            .ok_or(Unsupported)?;
-        let grid = lot::rooms::parse(bytes).map_err(|_| Unsupported)?;
-        if grid.dimensions() != [self.width, self.depth, self.layers()] {
-            return Err(Unsupported);
-        }
+        let grid = self.room_grid(kind)?;
         if !(0.0..=self.width as f32).contains(&x) || !(0.0..=self.depth as f32).contains(&z) {
             return Err(Unsupported);
         }
-        let Ok(layer) = u32::try_from(level - self.lowest) else {
+        let Ok(layer) = u32::try_from(i64::from(level) - i64::from(self.lowest)) else {
             return Ok(NO_REGION);
         };
         Ok(grid
@@ -135,9 +172,9 @@ impl LotGrids {
             .map_or(NO_REGION, |room| room as u16))
     }
 
-    /// `0xAFD8B0(lot, &(x, z, level))`: inside the closed bounds and the
-    /// levels, with a water surface, the water (`0xAEC0A0`, x87) lies above
-    /// the floor (`0xA8DF80`, rounded to `f32`).
+    /// Test whether the water surface lies above the floor inside the closed
+    /// lot bounds and level range. Compare the water height at x87 precision
+    /// against the floor rounded to `f32`.
     pub(super) fn water_above_floor(
         &self,
         [x, z]: [f32; 2],
@@ -172,8 +209,13 @@ impl LotGrids {
 /// What [`SavedSearchWorld`] keeps for the candidate and filter queries.
 #[derive(Clone, Default)]
 pub(crate) struct CandidateData<'a> {
-    pub(super) lots: Vec<LotGrids>,
+    pub(super) lots: std::sync::Arc<[LotGrids]>,
     pub(super) sources: WorldSources<'a>,
+    pub(super) contours: map::ContourCache,
+    pub(super) placements: placement::PlacementCache,
+    #[cfg(native_stubs)]
+    pub(super) scene:
+        std::cell::OnceCell<std::rc::Rc<crate::saved_native_reader::route_candidates::RouteScene>>,
 }
 
 impl<'a> SavedSearchWorld<'a> {
@@ -187,6 +229,10 @@ impl<'a> SavedSearchWorld<'a> {
         sources: WorldSources<'a>,
     ) -> Self {
         self.candidate = CandidateData {
+            contours: Default::default(),
+            placements: Default::default(),
+            #[cfg(native_stubs)]
+            scene: Default::default(),
             lots: lot_ids
                 .into_iter()
                 .filter_map(|id| LotGrids::read(package, id))
@@ -200,6 +246,50 @@ impl<'a> SavedSearchWorld<'a> {
         self.lot(lot).ok_or(Unsupported)
     }
 
+    pub(super) fn route_body_center(&self, object: u64) -> Result<Option<[f32; 3]>, Unsupported> {
+        let Some(state) = self
+            .objects
+            .handle_for_guid(object)
+            .and_then(|handle| self.objects.get(handle))
+        else {
+            return Ok(None);
+        };
+        if state.spatial.physics_visible_for_los.is_none() {
+            return Ok(None);
+        }
+        #[cfg(native_stubs)]
+        if let Some(reader) = self.reader {
+            return reader.route_body_center(object);
+        }
+        Err(Unsupported)
+    }
+
+    #[cfg(native_stubs)]
+    fn route_scene(
+        &self,
+    ) -> Result<&crate::saved_native_reader::route_candidates::RouteScene, Unsupported> {
+        let reader = self.reader.ok_or(Unsupported)?;
+        Ok(self
+            .candidate
+            .scene
+            .get_or_init(|| std::rc::Rc::new(reader.route_scene())))
+    }
+
+    pub(super) fn route_first_hit(
+        &self,
+        start: [f32; 3],
+        end: [f32; 3],
+    ) -> Result<Option<(u64, [f32; 3])>, Unsupported> {
+        if start == end {
+            return Ok(None);
+        }
+        #[cfg(native_stubs)]
+        if let Some(reader) = self.reader {
+            return self.route_scene()?.first_hit(reader, start, end);
+        }
+        Err(Unsupported)
+    }
+
     pub(super) fn grids(&self, lot: u64) -> Result<&LotGrids, Unsupported> {
         self.candidate
             .lots
@@ -208,15 +298,15 @@ impl<'a> SavedSearchWorld<'a> {
             .ok_or(Unsupported)
     }
 
-    /// `0xAB88A0`: X and Z of the point in lot space.
+    /// Transform the point's X and Z into lot coordinates.
     pub(super) fn local_xz(&self, lot: u64, point: &RoutePoint) -> Result<[f32; 2], Unsupported> {
         let [x, y, z, _] = point.position;
         let local = self.view(lot)?.local([x, y, z]);
         Ok([local.x, local.z])
     }
 
-    /// `0xADD7A0`: the lot-local point and the nearest level with the floor
-    /// test (`0xAB74C0(.., 1)`).
+    /// Return the lot-local point and its nearest level with the floor test
+    /// enabled (`1`).
     pub(super) fn nearest_cell(
         &self,
         lot: u64,
@@ -228,7 +318,8 @@ impl<'a> SavedSearchWorld<'a> {
         Ok((local, view.nearest_level(local, true)?))
     }
 
-    /// `0xADD800`: the lot-local point and the floor level (`0xAB78B0(.., 0)`).
+    /// Return the lot-local point and its floor level with the extra floor test
+    /// disabled (`0`).
     pub(super) fn floor_cell(
         &self,
         lot: u64,
@@ -242,14 +333,73 @@ impl<'a> SavedSearchWorld<'a> {
 }
 
 impl CandidateWorld for SavedSearchWorld<'_> {
-    /// `0xC62D40(id, 0)`: the world object with this id when it is a lot
-    /// (vslot `0x40` answers 1). Every saved lot of the world is loaded.
+    fn physics_raycast(
+        &self,
+        from: [f32; 4],
+        target: u64,
+        ignored: &[u64],
+    ) -> Result<(bool, u64), Unsupported> {
+        self.trace_stage("candidate.physics_raycast");
+        if !self
+            .objects
+            .handle_for_guid(target)
+            .and_then(|h| self.objects.get(h))
+            .is_some_and(|state| {
+                state.location.is_some() && state.spatial.physics_visible_for_los.is_some()
+            })
+        {
+            return Ok((false, 0));
+        }
+        #[cfg(native_stubs)]
+        if let Some(reader) = self.reader {
+            return self.route_scene()?.to_object(
+                reader,
+                [from[0], from[1], from[2]],
+                target,
+                ignored,
+            );
+        }
+        let _ = (from, ignored);
+        Err(Unsupported)
+    }
+
+    fn lot_object_flags(
+        &self,
+        lot: u64,
+        polygon: &[[f32; 2]; 4],
+        level: i32,
+    ) -> Result<Vec<u32>, Unsupported> {
+        self.trace_stage("candidate.lot_objects");
+        self.occupying_categories(lot, polygon, level)
+    }
+
+    #[cfg(native_stubs)]
+    fn route_obstacle_at(
+        &self,
+        (x, z, _level): (f32, f32, i32),
+        ignored: &[u64],
+        owner: u64,
+        path_type: u32,
+    ) -> Result<bool, Unsupported> {
+        use super::radial::RadialWorld;
+        self.trace_stage("candidate.route_obstacle");
+        self.routing.ok_or(Unsupported)?.blockers.point_blocked(
+            [x, z],
+            ignored,
+            owner,
+            path_type,
+            |[px, pz]| Ok(self.floor_height_at(px, pz, 0, false)? > self.water_height()),
+        )
+    }
+
+    /// Look up `(id, 0)` among the world's saved lots. Lot objects return 1
+    /// from virtual slot `0x40`.
     fn lot_by_id(&self, lot_id: u64) -> Result<Option<u64>, Unsupported> {
         Ok(self.lot(lot_id).map(|lot| lot.id))
     }
 
-    /// `0x74BC60`: `0xB499D0` over the room grids of the lot with the level
-    /// as given. Definitions past 3 read past the native table.
+    /// Read the lot's room grid at the supplied level. Definition indices above
+    /// 3 exceed the table.
     fn lot_room(
         &self,
         lot: u64,
@@ -273,58 +423,48 @@ impl CandidateWorld for SavedSearchWorld<'_> {
         self.view(lot)?.point_in_pool([x, y, z])
     }
 
-    /// `0xB06A10`: `0xB066E0` at the lot-local point (`0xAB8540`) on `level`.
+    /// Transform X and Z to lot space and test for a fountain foundation on
+    /// `level`.
     fn on_platform(&self, lot: u64, x: f32, z: f32, level: i32) -> Result<bool, Unsupported> {
-        let local = self.view(lot)?.local([x, 0.0, z]);
-        let fountain = self.candidate.sources.fountain.ok_or(Unsupported)?;
-        fountain(lot, [local.x, local.z], level).ok_or(Unsupported)
+        let view = self.view(lot)?;
+        let local = view.local([x, 0.0, z]);
+        match self.candidate.sources.fountain {
+            Some(fountain) => fountain(lot, [local.x, local.z], level).ok_or(Unsupported),
+            None => view.fountain(local, level),
+        }
     }
 
-    /// Definition 3 at the cell of `0xADD7A0`.
+    /// Read definition 3 at the nearest cell that passes the floor test.
     fn platform_id(&self, lot: u64, point: &RoutePoint) -> Result<u16, Unsupported> {
         let (local, level) = self.nearest_cell(lot, point)?;
         self.grids(lot)?.region(3, [local.x, local.z], level)
     }
 
     fn bridge_layer(&self) -> Result<bool, Unsupported> {
-        self.candidate.sources.bridge_layer.ok_or(Unsupported)
+        if let Some(layer) = self.candidate.sources.bridge_layer {
+            return Ok(layer);
+        }
+        #[cfg(native_stubs)]
+        if let Some(world) = self.routing {
+            return Ok(world.roads.is_some());
+        }
+        Err(Unsupported)
     }
 
     fn bridge_at(&self, x: f32, z: f32) -> Result<bool, Unsupported> {
-        let bridges = self.candidate.sources.bridges.ok_or(Unsupported)?;
-        bridges(x, z).ok_or(Unsupported)
+        self.bridge_profile_at(x, z)
+            .map(|profile| profile.is_some())
     }
 
-    /// `0xC6A250(x, z, level, 1, 0, 0, 0, 0, 1)`: per lot of the point's
-    /// bucket the floor of `level` (`0xAB8EE0`) plus the fountain lift, else
-    /// the heightmap. On level 0 that is the world's ground height; the
-    /// floors of other levels are not modeled.
+    /// Floor on the requested level, with the fountain lift, else the terrain.
     fn terrain_height(&self, x: f32, z: f32, level: i32) -> Result<f32, Unsupported> {
-        if level != 0 {
-            return Err(Unsupported);
-        }
-        (self.ground)(x, z).ok_or(Unsupported)
+        self.floor_height_at(x, z, level, false)
     }
 
-    /// `0xC60E70(x, z, 0)`: the first pond (`0xB5FC40` without the bridge
-    /// test) whose quadtree holds the point and whose level lies above the
-    /// ground height on level 0.
+    /// For `(x, z, 0)`, find the first pond whose quadtree contains the point
+    /// and whose surface is above the ground on level 0. Skip the bridge test.
     fn pond_level_at(&self, x: f32, z: f32) -> Result<Option<f32>, Unsupported> {
-        let ponds = self.candidate.sources.ponds.ok_or(Unsupported)?;
-        let mut ground = None;
-        for pond in ponds {
-            if !pond.water_at([x, z]) {
-                continue;
-            }
-            let height = match ground {
-                Some(height) => height,
-                None => *ground.insert((self.ground)(x, z).ok_or(Unsupported)?),
-            };
-            if pond.water_level > height {
-                return Ok(Some(pond.water_level));
-            }
-        }
-        Ok(None)
+        self.water_level_at(x, z, false)
     }
 
     /// The routing host exists while a world is loaded.
@@ -337,14 +477,113 @@ impl CandidateWorld for SavedSearchWorld<'_> {
         Ok(true)
     }
 
-    /// APPROXIMATE: the `w` lane of `0xAB88A0` is `cos·dx + cos·(w − Lot+0x19C)`,
-    /// which OpenHood writes as 0; X, Y and Z are exact.
+    fn deep_water_at(&self, x: f32, z: f32) -> Result<bool, Unsupported> {
+        Ok(self.world_map()?.grid.contains([x, z]))
+    }
+
+    fn deep_water_cell(&self, x: f32, _y: f32, z: f32) -> Result<u32, Unsupported> {
+        Ok(self.world_map()?.grid.cell([x, z]))
+    }
+
+    fn deep_water_cell_open(&self, cell: u32, path_type: u32) -> Result<bool, Unsupported> {
+        self.water_cell_open(0, cell, path_type)
+    }
+
+    fn footprints_near(
+        &self,
+        point: &RoutePoint,
+        radius: f32,
+        path_type: u32,
+    ) -> Result<Option<Vec<u64>>, Unsupported> {
+        self.route_footprints_near(point, radius, false, path_type)
+    }
+
+    fn footprints_between(
+        &self,
+        from: &RoutePoint,
+        to: &RoutePoint,
+        path_type: u32,
+    ) -> Result<Option<Vec<u64>>, Unsupported> {
+        let (lot, start, end) =
+            if let Some(lot) = self.lot_containing(from.position[0], from.position[2])? {
+                (lot.id, from, to)
+            } else if let Some(lot) = self.lot_containing(to.position[0], to.position[2])? {
+                (lot.id, to, from)
+            } else {
+                return Ok(None);
+            };
+        let cache = footprints::query_cache(path_type, 0);
+        self.lot_footprints_between(lot, start, end, 0.0001, true, &cache)
+            .map(Some)
+    }
+
+    fn footprint_id(&self, handle: u64) -> Result<u64, Unsupported> {
+        self.footprint(handle)?.record.owner.ok_or(Unsupported)
+    }
+
+    fn footprint_kind(&self, handle: u64) -> Result<u32, Unsupported> {
+        self.footprint(handle)?.kind()
+    }
+
+    fn footprint_flag(&self, handle: u64) -> Result<bool, Unsupported> {
+        self.footprint(handle)?.obstructs()
+    }
+
+    fn footprint_owner_id(&self, handle: u64) -> Result<u64, Unsupported> {
+        self.footprint(handle)?.owner()
+    }
+
+    fn footprint_owner_c0(&self, handle: u64) -> Result<bool, Unsupported> {
+        Ok(!matches!(self.footprint(handle)?.record.kind, 1 | 7))
+    }
+
+    fn footprint_owner_5c(&self, handle: u64) -> Result<bool, Unsupported> {
+        Ok(self.footprint(handle)?.record.kind == 1)
+    }
+
+    fn footprint_owner_traversable(&self, handle: u64) -> Result<bool, Unsupported> {
+        self.footprint(handle)?.traversable()
+    }
+
+    fn footprint_owner_covers(
+        &self,
+        handle: u64,
+        x: f32,
+        z: f32,
+        radius: f32,
+    ) -> Result<bool, Unsupported> {
+        self.footprint(handle)?.covers([x, z], radius)
+    }
+
+    fn footprint_owner_unbound(&self, handle: u64) -> Result<bool, Unsupported> {
+        use oh_formats::lot_routing::GeometryData;
+        match self.footprint(handle)?.record.data {
+            GeometryData::Proxy { permissions, .. } => Ok(permissions == u64::MAX),
+            GeometryData::Shape { .. } => Err(Unsupported),
+        }
+    }
+
+    fn footprint_owner_parts(&self, handle: u64) -> Result<u32, Unsupported> {
+        self.footprint(handle)?.parts()
+    }
+
+    fn footprint_owner_part_contains(
+        &self,
+        handle: u64,
+        part: u32,
+        point: [f32; 4],
+    ) -> Result<bool, Unsupported> {
+        self.footprint(handle)?.contains(part, point)
+    }
+
+    /// The `w` lane is approximate. OpenHood writes 0 in place of
+    /// `cos·dx + cos·(w − Lot+0x19C)`. The X, Y and Z coordinates are exact.
     fn lot_local(&self, lot: u64, point: [f32; 4]) -> Result<[f32; 4], Unsupported> {
         let local = self.view(lot)?.local([point[0], point[1], point[2]]);
         Ok([local.x, local.y, local.z, 0.0])
     }
 
-    /// `0xADD7A0`: X and Z of the cell are the lot-local point.
+    /// Use the point's lot-local X and Z as the cell coordinates.
     fn lot_cell(&self, lot: u64, point: &RoutePoint) -> Result<[f32; 2], Unsupported> {
         self.local_xz(lot, point)
     }
@@ -359,6 +598,26 @@ pub(super) mod tests {
 
     pub(in super::super) fn point(x: f32, y: f32, z: f32, level: i32) -> RoutePoint {
         RoutePoint::at([x, y, z], level)
+    }
+
+    #[test]
+    fn footprint_queries_require_at_least_one_lot_and_distinguish_missing_tables() {
+        let objects = NativeObjects::from_saved([]).unwrap();
+        let package = lot_package(0.0, [0, 0]);
+        let world =
+            SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+        let outside = point(8.0, 0.0, 9.0, 0);
+        let inside = point(1.0, 5.0, 1.0, 0);
+        assert_eq!(world.footprints_near(&outside, 0.1, 0), Ok(None));
+        assert_eq!(world.footprints_between(&outside, &outside, 0), Ok(None));
+        assert_eq!(
+            world.footprints_between(&outside, &inside, 0),
+            Err(Unsupported)
+        );
+        assert_eq!(
+            world.footprints_between(&inside, &outside, 0),
+            Err(Unsupported)
+        );
     }
 
     #[test]
@@ -400,13 +659,29 @@ pub(super) mod tests {
         assert_eq!(world.bridge_layer(), Ok(false));
         assert_eq!(world.bridge_at(1.0, 1.0), Err(Unsupported));
         assert_eq!(world.terrain_height(3.0, 0.0, 0), Ok(3.0));
-        assert_eq!(world.terrain_height(3.0, 0.0, 1), Err(Unsupported));
+        assert_eq!(world.terrain_height(3.0, 0.0, 1), Ok(3.0));
         assert_eq!(world.pond_level_at(3.0, 0.0), Err(Unsupported));
         assert_eq!(world.routing_host_present(), Ok(true));
         assert_eq!(world.lot_routing_present(), Ok(true));
-        // Not modeled: footprints, the raycast, the lot objects.
+        // The package has no LOT_LOCATION or physics scene.
         assert_eq!(world.footprints_near(&inside, 0.1, 0), Err(Unsupported));
-        assert_eq!(world.physics_raycast([0.0; 4], 0, &[]), Err(Unsupported));
+        assert_eq!(world.route_first_hit([0.; 3], [1.; 3]), Err(Unsupported));
+        assert_eq!(world.physics_raycast([0.0; 4], 0, &[]), Ok((false, 0)));
+    }
+
+    #[test]
+    fn max_room_reads_all_levels_of_definition_two_and_skips_negative_rooms() {
+        let mut grid = LotGrids::read(&lot_package(0.0, [5, 13]), 0x77).unwrap();
+        assert_eq!(grid.max_room(), Err(Unsupported));
+        grid.rooms[2] = grid.rooms[0].clone();
+        assert_eq!(grid.max_room(), Ok(13));
+        grid.rooms[2] = LotGrids::read(&lot_package(0.0, [-1, 4]), 0x77)
+            .unwrap()
+            .rooms[0]
+            .clone();
+        assert_eq!(grid.max_room(), Ok(4));
+        grid.width += 1;
+        assert_eq!(grid.max_room(), Err(Unsupported));
     }
 
     #[test]
@@ -424,7 +699,18 @@ pub(super) mod tests {
         assert_eq!(grids.water_above_floor([0.5, 0.5], 0), Ok(false));
     }
     #[test]
-    fn the_candidate_test_runs_off_the_lots_and_stops_at_lot_objects() {
+    fn ray_to_absent_object_needs_no_scene() {
+        let objects = NativeObjects::from_saved([]).unwrap();
+        let package = lot_package(0., [0, 0]);
+        let world =
+            SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
+        assert_eq!(world.route_body_center(42), Ok(None));
+        assert_eq!(world.physics_raycast([0.; 4], 42, &[]), Ok((false, 0)));
+        assert_eq!(world.route_first_hit([0.; 3], [0.; 3]), Ok(None));
+    }
+
+    #[test]
+    fn the_candidate_test_allows_an_empty_goal_square_on_and_off_the_lot() {
         use super::super::{
             candidate::{check, CandidateCheck, CandidateContext, LotRestriction},
             options::RouteOptions,
@@ -478,7 +764,10 @@ pub(super) mod tests {
                 &point(1.5, 5.0, 0.5, 0),
                 &mut recorded
             ),
-            Err(Unsupported)
+            Ok(CandidateCheck {
+                rejected: false,
+                score: 1.0
+            })
         );
     }
 }

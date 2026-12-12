@@ -36,8 +36,9 @@ impl AnimationTracks {
 }
 
 /// Saved component state of one placement.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SavedComponents {
+    pub(super) tree: Option<Box<super::route_candidates::Tree>>,
     /// Present when the placement has an Animation component.
     animation: Option<AnimationTracks>,
     /// Present when the placement has a Sim component; `None` inside is a null outfit key.
@@ -56,6 +57,10 @@ impl SavedComponents {
                 discontinuous_parenting_off: false,
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
+            tree: object
+                .plants
+                .as_ref()
+                .map(|plants| Box::new(super::route_candidates::Tree::from_group(plants))),
         }
     }
 

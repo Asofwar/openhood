@@ -7,7 +7,7 @@ use std::{
 
 use oh_dbpf::Package;
 use oh_formats::world_pond::WorldPond;
-use oh_world::native_objects::NativeObjects;
+use oh_world::native_objects::{NativeObjects, NativeWorldPose};
 
 use super::{footprints::ObjectFootprint, manager_for_position, READERS};
 use crate::pond_water::{self, WaterWorld};
@@ -47,27 +47,42 @@ impl SavedWater<'_> {
             },
             _ => return false,
         };
-        state.routing_outlines(false).into_iter().any(|outline| {
-            let world: Vec<[f32; 2]> = outline
-                .iter()
-                .map(|&[px, pz]| {
-                    let [wx, _, wz] = pose.transform_point([px, 0., pz]);
-                    [wx, wz]
-                })
-                .collect();
-            polygon_holds(&world, [x, z])
-        })
+        outline_holds(state, &pose, [x, z])
     }
+}
+
+/// Check live routing outlines using the same tolerance for ponds and roads.
+pub(crate) fn outline_holds(
+    state: &crate::footprints::FootprintState,
+    pose: &NativeWorldPose,
+    point: [f32; 2],
+) -> bool {
+    state
+        .routing_areas(false)
+        .any(|outline| polygon_holds(outline, pose, point))
 }
 
 /// Edge tolerance of the bridge footprint test.
 const FOOTPRINT_TOLERANCE: f32 = 0.001_337;
 
 /// Whether a point lies inside a polygon or within the tolerance of an edge.
-fn polygon_holds(polygon: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
+fn polygon_holds(polygon: &[[f32; 2]], pose: &NativeWorldPose, [x, z]: [f32; 2]) -> bool {
+    let Some((&first, rest)) = polygon.split_first() else {
+        return false;
+    };
+    let project = |[px, pz]: [f32; 2]| {
+        let [wx, _, wz] = pose.transform_point([px, 0., pz]);
+        [wx, wz]
+    };
+    let start = project(first);
+    let mut a = start;
     let mut inside = false;
-    for (index, &a) in polygon.iter().enumerate() {
-        let b = polygon[(index + 1) % polygon.len()];
+    for b in rest
+        .iter()
+        .copied()
+        .map(project)
+        .chain(std::iter::once(start))
+    {
         let edge = [b[0] - a[0], b[1] - a[1]];
         let length = edge[0] * edge[0] + edge[1] * edge[1];
         let k = if length > 0. {
@@ -82,6 +97,7 @@ fn polygon_holds(polygon: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
         if (a[1] > z) != (b[1] > z) && x < a[0] + (z - a[1]) * edge[0] / edge[1] {
             inside = !inside;
         }
+        a = b;
     }
     inside
 }

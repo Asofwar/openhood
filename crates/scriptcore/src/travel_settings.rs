@@ -67,7 +67,7 @@ pub(crate) fn set_minimum_boat_distance(distance: f32) {
     }
 }
 
-#[cfg(test)]
+/// Current travel thresholds set by the route manager's scripts.
 pub(crate) fn distances() -> TravelDistances {
     DISTANCES.lock().map(|d| *d).unwrap_or_default()
 }

@@ -12,18 +12,30 @@ use oh_formats::{
     world_water,
 };
 
-use crate::save_slot::IndexedSaveSlot;
+use crate::{
+    route_search::planner::{streets::Components, world_blockers::WorldBlockers},
+    save_slot::IndexedSaveSlot,
+    saved_world_objects::SavedWorldObject,
+};
 
 mod blocker;
 mod shape_spaces;
 mod stairs;
+#[cfg(test)]
 mod walk;
+mod world_blockers;
 use shape_spaces::LotShapeSpaces;
+#[cfg(test)]
+pub(crate) use walk::tests::fixture as routing_fixture;
 
 pub(crate) struct SavedWorldRouting {
+    /// Prepared once the saved package provides object footprints and slots.
+    pub(crate) grid: crate::route_search::planner::world_grid::WorldGrid,
     pub(crate) graph: world_routing::Graph,
+    pub(crate) components: Components,
     pub(crate) bounds: world_bounds::WorldBounds,
     pub(crate) heightmap: world_heightmap::WorldHeightmap,
+    pub(crate) terrain: crate::route_search::height::terrain::Terrain,
     /// World X/Z extents (`World+0xB4..+0xC0`): min X, min Z, max X, max Z.
     pub(crate) extents: Option<[f32; 4]>,
     /// The sea surface height, when the world has a water resource.
@@ -35,7 +47,7 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) lots: Vec<lot_routing::LotPlacement>,
     portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
     /// Portal lock flag of each lot routing record (`LotRouting+0x8F`).
-    portal_locks: HashMap<u64, bool>,
+    pub(crate) portal_locks: HashMap<u64, bool>,
     shape_spaces: HashMap<u64, LotShapeSpaces>,
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
@@ -44,6 +56,9 @@ pub(crate) struct SavedWorldRouting {
     removed_owners: HashSet<u64>,
     /// Rebuilt first-group outlines in lot coordinates, by lot and shape index.
     outlines: HashMap<(u64, u32), Outline>,
+    /// Lot footprints that reach into the world.
+    pub(crate) blockers: WorldBlockers,
+    world_shapes: HashMap<u64, world_blockers::OwnerShapes>,
 }
 
 /// Closed polygons in lot XZ coordinates.
@@ -56,14 +71,29 @@ type Outline = Vec<Vec<[f32; 2]>>;
 pub(crate) const OUTLINE_TOLERANCE: f32 = 0.02;
 
 impl SavedWorldRouting {
+    pub(crate) fn removed_owners(&self) -> &HashSet<u64> {
+        &self.removed_owners
+    }
+
+    pub(crate) fn stale_shapes(&self) -> &HashSet<u64> {
+        &self.stale_shapes
+    }
+
+    pub(crate) fn outlines(&self) -> &HashMap<(u64, u32), Outline> {
+        &self.outlines
+    }
+
     /// The owner's flags equal the saved ones again, so its saved shapes apply.
     pub(crate) fn restore_saved_shapes(&mut self, owner: u64) {
         self.mark_shapes_stale(owner);
-        self.stale_shapes.remove(&owner);
+        if self.refresh_world_owner(owner) {
+            self.stale_shapes.remove(&owner);
+        }
     }
 
     /// The owner's saved shapes no longer describe its footprint and cannot be rebuilt.
     pub(crate) fn mark_shapes_stale(&mut self, owner: u64) {
+        self.invalidate_world_owner(owner);
         self.stale_shapes.insert(owner);
         let shape_spaces = &self.shape_spaces;
         self.outlines.retain(|&(lot, index), _| {
@@ -92,6 +122,9 @@ impl SavedWorldRouting {
             return false;
         };
         self.outlines.insert(key, outline);
+        if !self.refresh_world_owner(owner) {
+            return false;
+        }
         self.stale_shapes.remove(&owner);
         true
     }
@@ -178,6 +211,8 @@ impl SavedWorldRouting {
         self.mark_shapes_stale(owner);
         self.stale_shapes.remove(&owner);
         self.removed_owners.insert(owner);
+        self.blockers.resolved(owner);
+        self.world_shapes.remove(&owner);
         true
     }
 
@@ -274,20 +309,29 @@ impl SavedWorldRouting {
         portals.len() != before
     }
 
-    pub(super) fn plan_walk(
-        &self,
-        start: [f32; 3],
-        goal: &oh_formats::save_native::route::RouteGoal,
-    ) -> Option<walk::WalkPlan> {
-        walk::plan(self, start, goal)
+    #[cfg(test)]
+    pub(crate) fn open(slot: &IndexedSaveSlot) -> Result<Self> {
+        let bytes = slot.active_world_objects()?;
+        let graph = oh_formats::save_objects::parse(&bytes)?;
+        let saved = crate::saved_world_objects::parse(slot.active_world(), &graph)?;
+        Self::open_for_objects(slot, &saved.objects)
     }
 
-    pub(crate) fn open(slot: &IndexedSaveSlot) -> Result<Self> {
+    pub(crate) fn open_for_objects(
+        slot: &IndexedSaveSlot,
+        objects: &[SavedWorldObject],
+    ) -> Result<Self> {
         let installed = slot.installed_base()?;
         let load = |type_id| resource(slot.active_world(), installed, type_id);
         let graph = world_routing::parse(&load(world_routing::TYPE_ID)?)?;
+        let components = Components::new(&graph);
         let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
         let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
+        let terrain = crate::route_search::height::terrain::Terrain::read(
+            slot.active_world(),
+            installed,
+            &heightmap,
+        )?;
         let extents = load(WORLD_DESCRIPTION)
             .ok()
             .and_then(|bytes| world_extents(&bytes, heightmap.spacing()));
@@ -347,16 +391,27 @@ impl SavedWorldRouting {
                     .with_context(|| format!("read saved portals {}", entry.tgi))?,
             );
         }
+        let (blockers, world_shapes) = world_blockers::read(
+            saved,
+            &lots,
+            &shape_spaces,
+            objects,
+            extents.context("missing world footprint extents")?,
+            bounds.dimensions(),
+        )?;
         let portal_locks = lots.iter().map(|lot| (lot.id(), false)).collect();
         ensure!(
             lot_ids.is_empty(),
             "saved lots are missing routing locations"
         );
         Ok(Self {
+            grid: Default::default(),
             stairs: stairs::read(saved),
             graph,
+            components,
             bounds,
             heightmap,
+            terrain,
             extents,
             sea_level,
             ponds,
@@ -368,19 +423,21 @@ impl SavedWorldRouting {
             stale_shapes: HashSet::new(),
             removed_owners: HashSet::new(),
             outlines: HashMap::new(),
+            blockers,
+            world_shapes,
         })
     }
 }
 
 /// The installed world's description stream, `90624C1B:00000000:1`.
-const WORLD_DESCRIPTION: u32 = 0x9062_4c1b;
+pub(crate) const WORLD_DESCRIPTION: u32 = 0x9062_4c1b;
 
 /// The world extents as `0xC65E00` reads and `0xC62684` completes them: after
 /// a `u16` version (and a skipped `u32` for versions 2–12) come the origin X
 /// and Z (`f32`) and the size in X and Z (`u32`). The far edges add the size
 /// times the terrain's integer sample step to the origin in x87 precision.
 /// OpenHood takes that step from the heightmap, which TS3W worlds keep at 1.
-fn world_extents(bytes: &[u8], spacing: f32) -> Option<[f32; 4]> {
+pub(crate) fn world_extents(bytes: &[u8], spacing: f32) -> Option<[f32; 4]> {
     let version = u16::from_le_bytes(*bytes.first_chunk()?);
     let start = if version.wrapping_sub(2) <= 10 { 6 } else { 2 };
     let word =

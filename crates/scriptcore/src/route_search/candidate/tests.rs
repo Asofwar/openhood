@@ -266,7 +266,7 @@ fn footprints_near_the_goal_block_or_cost_score() {
     world.footprints[0].covers = false;
     let (check, recorded) = near.run(&world, 0, &point(1.0, 0));
     assert_eq!((check.rejected, check.score, recorded), (false, 0.001, 0));
-    // Without the 0xC0 test, 0x5C without 0x620CA0 blocks.
+    // When `0xC0` is false, `0x5C` blocks an impassable owner class.
     world.footprints[0].c0 = false;
     world.footprints[0].five_c = true;
     assert!(near.rejects(&world, 0, &point(1.0, 0)));

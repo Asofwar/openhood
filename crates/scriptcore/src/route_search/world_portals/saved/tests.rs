@@ -1,0 +1,352 @@
+use super::*;
+use crate::route_search::{
+    geometry::tests::Fixture, planner::connectivity::PortalLink, world::SavedSearchWorld,
+    world_lot::tests::lot_package, world_portals::LotPortals,
+};
+use oh_world::native_objects::NativeObjects;
+use std::sync::Arc;
+
+fn exterior(class: i8) -> LotPortals {
+    let mut fixture = Fixture::default();
+    let surface = fixture.shape(3, 1, class, 1.0, 0);
+    fixture.leaf(8, &[(surface, u64::MAX)]);
+    let mut lot = fixture.lot();
+    let path = &mut lot.connectivity;
+    path.lot_id = 0x77;
+    path.tunnels_built = true;
+    path.resize_areas(5);
+    let area = &mut path.areas[4];
+    for index in 0..2 {
+        let p = Arc::new(PortalObject {
+            id: index + 1,
+            owner: 120 + index,
+            flags: 2,
+            sides: [4, u16::MAX],
+            waypoint: 0xa0c0_0004 + index as u32,
+            ends: [NodePoint {
+                x: 0.5 + index as f32,
+                z: 0.5,
+                level: -1,
+            }; 2],
+            ..PortalObject::default()
+        });
+        area.portals.push(Some(Arc::clone(&p)));
+        path.portal_list.push(p);
+        area.links.push(vec![PortalLink {
+            portal: 1 - index as u16,
+            weight: 1.0,
+        }]);
+    }
+    area.components.push(0);
+    area.connected = true;
+    lot
+}
+
+#[test]
+fn shared_exits_keep_waypoint_order_and_reject_a_closed_end() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    for (class, expected) in [(1, 0), (8, u16::MAX)] {
+        world.portals = Arc::from([(0x77, exterior(class))]);
+        let map = world.lot_portals(0x77, None).unwrap();
+        assert!(matches!(map.prepared(4), Ok(Cow::Borrowed(_))));
+        assert_eq!(map.connectivity_nodes(), 5);
+        assert_eq!(map.node_portals(4), Ok(vec![0]));
+        assert_eq!(map.edge_keys(), Ok(vec![[4, 768], [5, 768]]));
+        assert_eq!(map.exit_root(1), Ok(expected));
+        assert_eq!(map.exit_root(257), Ok(expected));
+        assert_eq!(map.exit_root(2), Ok(u16::MAX));
+        assert_eq!(
+            map.reached_exits(
+                &job::PlanParams::default(),
+                PlanPoint {
+                    x: 9.,
+                    z: 9.,
+                    level: 8
+                },
+                true
+            ),
+            Ok(vec![0])
+        );
+    }
+}
+
+#[test]
+fn a_closed_nearest_member_can_leave_an_open_exit_unreachable() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 10, 0, 1.0, 0);
+    let obstacle = f.shape(6, 21, 10, 1.0, 0);
+    f.leaf(0, &[(floor, u64::MAX), (obstacle, 1 << 10)]);
+    let mut lot = f.lot();
+    let path = &mut lot.connectivity;
+    path.lot_id = 0x77;
+    path.shared_area = 3;
+    path.tunnels_built = true;
+    path.resize_areas(5);
+    let area = &mut path.areas[3];
+    area.connected = true;
+    area.components = vec![0, 2];
+    let link = |portal| {
+        vec![PortalLink {
+            portal,
+            weight: 1.0,
+        }]
+    };
+    area.links = vec![link(1), link(0), vec![]];
+    // The second component leads to an absent floor, without a locked door.
+    let at = |x, z| NodePoint { x, z, level: -1 };
+    for (id, p) in [(1, at(0.1, 0.5)), (2, at(1.1, 0.5)), (3, at(0.5, 2.5))] {
+        let exit = id != 3;
+        let portal = Arc::new(PortalObject {
+            id,
+            owner: 120 + id,
+            flags: if exit { 2 } else { 0 },
+            sides: [3, if exit { u16::MAX } else { 4 }],
+            ends: [p, NodePoint { level: 0, ..p }],
+            permissions: u64::MAX,
+            ..PortalObject::default()
+        });
+        area.portals.push(Some(Arc::clone(&portal)));
+        path.portal_list.push(portal);
+    }
+    let upstairs = &mut path.areas[4];
+    upstairs.connected = true;
+    upstairs.components.push(0);
+    upstairs
+        .portals
+        .push(Some(Arc::clone(&path.portal_list[2])));
+    upstairs.links.push(vec![]);
+    world.portals = Arc::from([(0x77, lot)]);
+    let map = world.lot_portals(0x77, None).unwrap();
+    let params = job::PlanParams::default();
+    assert_eq!(map.exit_root(0), Ok(0));
+    assert_eq!(map.exit_root(1), Ok(u16::MAX));
+    assert_eq!(map.exit_root(2), Ok(u16::MAX));
+    // The points share a cell. Only their nearest member of root 0 differs.
+    let point = |x| PlanPoint {
+        x,
+        z: 0.5,
+        level: -1,
+    };
+    for strict in [false, true] {
+        assert_eq!(map.reached_exits(&params, point(0.3), strict), Ok(vec![0]));
+        assert_eq!(map.reached_exits(&params, point(0.9), strict), Ok(vec![2]));
+    }
+}
+
+#[test]
+fn rechecks_stale_components_without_changing_the_saved_table() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    let mut lot = exterior(1);
+    lot.connectivity.areas[4].connected = false;
+    lot.connectivity.areas[4].components.clear();
+    lot.connectivity.main_entrance = 1;
+    world.portals = Arc::from([(0x77, lot)]);
+    let map = world.lot_portals(0x77, None).unwrap();
+    assert_eq!(map.node_portals(4), Ok(vec![0]));
+    let prepared = map.prepared(4).unwrap();
+    assert!(matches!(prepared, Cow::Owned(_)));
+    assert!(prepared.area_current(4));
+    assert_eq!(prepared.main_entrance, 1);
+    assert_eq!(prepared.connectivity.areas[4].components, [0]);
+    assert!(prepared.geometry.is_some());
+    assert!(!map.lot.area_current(4));
+    assert!(map.lot.connectivity.areas[4].components.is_empty());
+}
+
+#[test]
+fn no_geometry_is_an_error_even_when_the_portal_list_was_read() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    let mut lot = exterior(1);
+    lot.geometry = None;
+    world.portals = Arc::from([(0x77, lot)]);
+    let map = world.lot_portals(0x77, None).unwrap();
+    assert_eq!(map.exit_root(1), Err(Unsupported));
+    assert_eq!(map.node_portals(4), Ok(vec![0]));
+}
+
+#[test]
+fn a_saved_floor_can_produce_a_complete_local_path() {
+    use crate::route_search::planner::portal_walk::walk;
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    world.portals = Arc::from([(0x77, exterior(1))]);
+    let map = world.lot_portals(0x77, Some(0x100)).unwrap();
+    let mut lot = map.lot.connectivity.clone();
+    let starts = [job::StartRecord {
+        x: 0.5,
+        z: 0.5,
+        level: -1,
+        ..job::StartRecord::default()
+    }];
+    let goals = [job::GoalRecord {
+        x: 1.5,
+        z: 0.5,
+        level: -1,
+        weight: 1.0,
+        ..job::GoalRecord::default()
+    }];
+    let q = job::PlanCall {
+        params: &job::PlanParams {
+            path_type: 0x100,
+            ..job::PlanParams::default()
+        },
+        starts: &starts,
+        goals: &goals,
+        goal: PlanPoint {
+            x: 1.5,
+            z: 0.5,
+            level: -1,
+        },
+        weight: 1.0,
+        flags: 0,
+        mode: 0,
+    };
+    let answer = walk(&map, &mut lot, &q, job::PlanOutput::Obstacles)
+        .unwrap()
+        .answer;
+    assert_eq!(answer.status, 0);
+    let path = answer.plan.unwrap().nodes;
+    assert_eq!(path.first().unwrap().position, [0.5, -100., 0.5]);
+    assert_eq!(path.last().unwrap().position, [1.5, -100., 0.5]);
+    assert!(answer.obstacles.unwrap().is_empty());
+}
+
+#[test]
+fn rebuilding_an_empty_outer_area_drops_the_saved_entrance() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    let grids = &mut Arc::make_mut(&mut world.candidate.lots)[0];
+    grids.rooms[2] = grids.rooms[0].clone();
+    let mut lot = exterior(1);
+    lot.connectivity.portal_list.clear();
+    lot.connectivity.tunnels_built = false;
+    lot.connectivity.areas[4].connected = false;
+    lot.connectivity.main_entrance = 1;
+    world.portals = Arc::from([(0x77, lot)]);
+    let map = world.lot_portals(0x77, None).unwrap();
+    let mut next = map.lot.connectivity.clone();
+    assert_eq!(map.rebuild(&mut next), Ok(true));
+    assert_eq!((next.main_entrance, next.edge_count), (-1, 0));
+    assert_eq!(next.areas.len(), 17);
+}
+
+#[test]
+fn moved_tunnel_affects_the_start_and_the_approach_after_subdivision() {
+    use crate::route_search::planner::tunnels::{TunnelFootprint, TUNNEL};
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 10, 0, 1.0, 0);
+    let saved = f.shape(3, 19, 8, 1.0, 0xa00);
+    f.leaf(0x00ff_fff8, &[(floor, u64::MAX), (saved, u64::MAX)]);
+    let mut lot = f.lot();
+    lot.connectivity.lot_id = 0x77;
+    lot.connectivity.removed_footprints.push(102);
+    lot.connectivity.footprints.push(TunnelFootprint {
+        id: 102,
+        lot_id: 73,
+        kind: TUNNEL,
+        level: -1,
+        cost: 2.0,
+        class: 8,
+        polygon: [[0.0, 0.0], [0.04, 0.0], [0.04, 0.04], [0.0, 0.04]],
+    });
+    world.portals = Arc::from([(0x77, lot)]);
+    let map = world.lot_portals(0x77, None).unwrap();
+    let cache = map.plan_cache(&job::PlanParams::default());
+    let at = |x| NodePoint {
+        x,
+        z: 0.02,
+        level: -1,
+    };
+    assert_eq!(map.start_open(&cache, at(1.)), Ok(true));
+    assert_eq!(map.start_open(&cache, at(0.02)), Ok(false));
+    assert_eq!(map.segment_blocked(&cache, at(0.5), at(0.1)), Ok(false));
+    assert_eq!(map.segment_blocked(&cache, at(0.5), at(0.01)), Ok(true));
+}
+
+#[test]
+fn exit_search_uses_the_lot_under_the_point_for_its_room() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [9, 9]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    let grids = &mut Arc::make_mut(&mut world.candidate.lots)[0];
+    grids.rooms[2] = grids.rooms[0].clone();
+    let mut lot = exterior(1);
+    lot.connectivity.lot_id = 0x88;
+    lot.connectivity.areas[4].components.push(1);
+    world.portals = Arc::from([(0x88, lot)]);
+    let map = world.lot_portals(0x88, None).unwrap();
+    let point = PlanPoint {
+        x: 0.5,
+        z: 0.25,
+        level: 0,
+    };
+    assert_eq!(
+        world
+            .grids(0x77)
+            .unwrap()
+            .portal_area(map.lot.connectivity.local(point)),
+        Ok(25)
+    );
+    assert_eq!(
+        world.lot_containing(point.x, point.z).unwrap().unwrap().id,
+        0x77
+    );
+    assert_eq!(
+        map.reached_exits(&job::PlanParams::default(), point, true),
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn route_cache_limits_geometry_and_owner_permissions_to_the_plan() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    world.portals = Arc::from([(0x77, exterior(1))]);
+    world.filter.options = [8, 3];
+    world.filter.ignored = vec![3, 5];
+    world.filter.forbidden_portals = vec![120];
+    let map = world.lot_portals(0x77, Some(0x4100)).unwrap();
+    let mut cache = map.plan_cache(&job::PlanParams {
+        path_type: 0x4100,
+        follower: 200,
+        ..job::PlanParams::default()
+    });
+    let door = map.lot.portal(4, 0).unwrap();
+    assert_eq!(cache.ignored, [3, 5]);
+    assert_eq!(cache.options.unwrap().primary, 8);
+    assert_eq!(
+        map.query_state(&mut cache, door, false),
+        Ok(portal_state::LOCKED)
+    );
+    let mut other = PortalCheckCache::new(None);
+    map.configure(&mut other);
+    assert_eq!(other.options, None);
+    assert_eq!(
+        map.query_state(&mut other, door, false),
+        Ok(portal_state::UNLOCKED)
+    );
+}

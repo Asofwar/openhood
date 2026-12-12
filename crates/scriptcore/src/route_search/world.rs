@@ -4,21 +4,24 @@
 //! The radial queries cannot fail by signature, so a query that would need
 //! data OpenHood does not model records the failure and answers a neutral
 //! value; [`SearchWorld::world_failure`] then turns the whole search into
-//! [`Unsupported`]. The parts that belong to the candidate test (`0x759B20`),
-//! the goal filter and the planner answer [`Unsupported`] until they are
-//! ported. The Russian specification is the "Мир поиска" section of
+//! [`Unsupported`]. A mounted reader supplies the world graph, live portal
+//! changes and terrain for the planner. The Russian specification is the
+//! "Мир поиска" section of
 //! `docs/scriptcore/RouteSearch.md`.
 
-use std::cell::Cell;
+use std::{
+    cell::{Cell, RefCell},
+    sync::{Arc, OnceLock},
+};
 
 use oh_dbpf::{Package, Tgi};
 use oh_formats::types;
-use oh_world::native_objects::{NativeGroupFrame, NativeObjects};
+use oh_world::native_objects::NativeObjects;
 
 use super::{
     goal_lot::LotGoalPoints,
     radial::{LotProbe, RadialWorld},
-    world_candidate::CandidateData,
+    world_candidate::{CandidateData, LotGrids},
     world_lot::LotView,
     world_lot_goals,
     world_portals::{LotPortalWorld, LotPortals},
@@ -26,43 +29,96 @@ use super::{
 };
 use crate::route_plan::{GoalCandidate, PathPlan, SearchRequest, Unsupported};
 
-/// `0x1078624`: the world water height without a water object.
+/// Fallback world water height when the world has no water object.
 const NO_WATER_HEIGHT: f32 = -100.0;
 
-/// Ground height of `0xC6A250(x, z, 0, 1, 0, 0, 0, 0, 1)`: the floor of the
-/// lot under the point, else the terrain; `None` where OpenHood cannot give it.
+/// Ground height for `(x, z, 0, 1, 0, 0, 0, 0, 1)`. Prefer the floor of the lot
+/// at the point, then the terrain. Return `None` if neither is available.
 pub(crate) type GroundHeight<'a> = &'a dyn Fn(f32, f32) -> Option<f32>;
 
 /// World rotation quaternion and position of a Transform.
 type Pose = ([f32; 4], [f32; 4]);
 
-/// The saved world as the route search sees it.
-pub(crate) struct SavedSearchWorld<'a> {
-    objects: &'a NativeObjects,
-    lots: Vec<LotView>,
-    /// The saved portal tables of the lots that have readable ones.
-    portals: Vec<(u64, LotPortals)>,
-    /// World water `+0x60`, field `+0x14`.
-    sea_level: Option<f32>,
-    pub(super) ground: GroundHeight<'a>,
-    failed: Cell<bool>,
-    /// What the candidate test and the goal filter read besides the above.
-    pub(super) candidate: CandidateData<'a>,
+/// The immutable part of one mounted package. Never retain object or filter
+/// state here; both change during managed post-load.
+#[derive(Default)]
+pub(crate) struct SearchCache(OnceLock<Option<SavedLots>>);
+
+struct SavedLots {
+    lots: Arc<[LotView]>,
+    cells: Arc<OnceLock<super::height::LotCells>>,
+    portals: Arc<[(u64, LotPortals)]>,
+    grids: Arc<[LotGrids]>,
 }
 
-impl<'a> SavedSearchWorld<'a> {
-    /// The world of the active save: its native objects, the saved lots in
-    /// `lot_ids` read from `package`, the sea level and the ground height.
-    /// `None` when a lot description cannot be read, since every lot
-    /// lookup would then be uncertain.
-    pub(crate) fn new(
-        objects: &'a NativeObjects,
-        package: &Package,
-        lot_ids: impl IntoIterator<Item = u64>,
-        sea_level: Option<f32>,
-        ground: GroundHeight<'a>,
-    ) -> Option<Self> {
-        let lots = lot_ids
+/// The routing job's private, sorted copy of the route's lists.
+#[derive(Default)]
+pub(crate) struct RouteFilter {
+    pub(crate) options: [u64; 2],
+    pub(crate) follower: u64,
+    pub(crate) lock_keys: Vec<u64>,
+    pub(crate) ignored: Vec<u64>,
+    pub(crate) preferred_portal: u64,
+    pub(crate) end_turn_ignored: Vec<u64>,
+    pub(crate) forbidden_portals: Vec<u64>,
+}
+
+impl RouteFilter {
+    pub(crate) fn new(filter: &oh_formats::save_native::route::Filter, forbidden: &[u64]) -> Self {
+        fn unique(values: &[u64]) -> Vec<u64> {
+            let mut copy = values.to_vec();
+            copy.sort_unstable();
+            copy.dedup();
+            copy
+        }
+        let [primary, secondary, follower] = filter.leading_objects;
+        Self {
+            options: [primary, secondary],
+            follower,
+            lock_keys: unique(&filter.leading_lists[0]),
+            ignored: unique(&filter.leading_lists[1]),
+            preferred_portal: filter.trailing_object,
+            end_turn_ignored: unique(&filter.trailing_list),
+            forbidden_portals: unique(forbidden),
+        }
+    }
+}
+
+/// The saved world as the route search sees it.
+pub(crate) struct SavedSearchWorld<'a> {
+    pub(super) objects: &'a NativeObjects,
+    /// Supplemental lot resources, including wall graphs and platforms.
+    pub(super) package: &'a Package,
+    pub(super) lots: Arc<[LotView]>,
+    pub(super) cells: Arc<OnceLock<super::height::LotCells>>,
+    /// The saved portal tables of the lots that have readable ones.
+    pub(super) portals: Arc<[(u64, LotPortals)]>,
+    /// World water `+0x60`, field `+0x14`.
+    pub(super) sea_level: Option<f32>,
+    pub(super) ground: GroundHeight<'a>,
+    failed: Cell<bool>,
+    stage: Cell<&'static str>,
+    #[cfg(native_stubs)]
+    pub(crate) plan_trace: Option<RefCell<String>>,
+    pub(super) callbacks: Option<&'a super::world_callbacks::PortalCalls>,
+    pub(crate) adjustment: RefCell<Option<super::GoalLocation>>,
+    pub(super) filter: RouteFilter,
+    #[cfg(native_stubs)]
+    pub(super) routing: Option<&'a crate::saved_world_routing::SavedWorldRouting>,
+    /// Access changes for this search, indexed by dense street vertex.
+    #[cfg(native_stubs)]
+    pub(super) updated_exits: OnceLock<Result<super::planner::streets::UpdatedExits, Unsupported>>,
+    #[cfg(native_stubs)]
+    pub(super) reader: Option<&'a crate::saved_native_reader::Reader>,
+    /// What the candidate test and the goal filter read besides the above.
+    pub(super) candidate: CandidateData<'a>,
+    pub(super) slots: super::world_slots::SlotData,
+}
+
+impl SavedLots {
+    fn read(package: &Package, lot_ids: impl IntoIterator<Item = u64>) -> Option<Self> {
+        let ids = super::height::ordered_lots(package, lot_ids)?;
+        let lots = ids
             .into_iter()
             .map(|id| LotView::read(package, id))
             .collect::<Option<Vec<_>>>()?;
@@ -76,36 +132,115 @@ impl<'a> SavedSearchWorld<'a> {
                 };
                 let entry = package.entries().iter().find(|entry| entry.tgi == key)?;
                 let bytes = package.read(entry).ok()?;
-                Some((lot.id, LotPortals::read(&bytes, lot.special)?))
+                let mut portals = LotPortals::read(&bytes, lot.special)?;
+                if let Some(geometry) = &mut portals.geometry {
+                    geometry.set_houseboats(&lots);
+                }
+                Some((lot.id, portals))
             })
             .collect();
+        let grids = lots
+            .iter()
+            .filter_map(|lot| LotGrids::read(package, lot.id))
+            .collect();
         Some(Self {
-            objects,
-            lots,
+            lots: lots.into(),
+            cells: Default::default(),
             portals,
+            grids,
+        })
+    }
+}
+
+impl<'a> SavedSearchWorld<'a> {
+    fn from_lots(
+        objects: &'a NativeObjects,
+        package: &'a Package,
+        data: &SavedLots,
+        sea_level: Option<f32>,
+        ground: GroundHeight<'a>,
+    ) -> Self {
+        Self {
+            objects,
+            package,
+            lots: Arc::clone(&data.lots),
+            cells: Arc::clone(&data.cells),
+            portals: Arc::clone(&data.portals),
             sea_level,
             ground,
             failed: Cell::new(false),
-            candidate: CandidateData::default(),
-        })
+            stage: Cell::new("start.follower"),
+            #[cfg(native_stubs)]
+            plan_trace: None,
+            callbacks: None,
+            adjustment: RefCell::new(None),
+            filter: RouteFilter::default(),
+            #[cfg(native_stubs)]
+            routing: None,
+            #[cfg(native_stubs)]
+            updated_exits: OnceLock::new(),
+            #[cfg(native_stubs)]
+            reader: None,
+            slots: Default::default(),
+            candidate: CandidateData {
+                lots: Arc::clone(&data.grids),
+                ..CandidateData::default()
+            },
+        }
+    }
+
+    /// A standalone world for a package without a mounted reader.
+    pub(crate) fn new(
+        objects: &'a NativeObjects,
+        package: &'a Package,
+        lot_ids: impl IntoIterator<Item = u64>,
+        sea_level: Option<f32>,
+        ground: GroundHeight<'a>,
+    ) -> Option<Self> {
+        let data = SavedLots::read(package, lot_ids)?;
+        Some(Self::from_lots(objects, package, &data, sea_level, ground))
     }
 
     /// The world of a mounted reader: its objects, its routing lots and sea
     /// level, and the reader's ground height.
     #[cfg(native_stubs)]
     pub(crate) fn from_routing(
-        objects: &'a NativeObjects,
-        package: &Package,
-        routing: &crate::saved_world_routing::SavedWorldRouting,
+        reader: &'a crate::saved_native_reader::Reader,
+        package: &'a Package,
+        cache: &SearchCache,
         ground: GroundHeight<'a>,
+        sources: super::world_candidate::WorldSources<'a>,
+        filter: RouteFilter,
+        calls: Option<&'a super::world_callbacks::PortalCalls>,
     ) -> Option<Self> {
-        Self::new(
-            objects,
-            package,
-            routing.lots.iter().map(|lot| lot.id()),
-            routing.sea_level,
-            ground,
-        )
+        let routing = reader.routing.as_ref()?;
+        let data = cache
+            .0
+            .get_or_init(|| SavedLots::read(package, routing.lots.iter().map(|lot| lot.id())))
+            .as_ref()?;
+        let mut world = Self::from_lots(&reader.world, package, data, routing.sea_level, ground);
+        world.reader = Some(reader);
+        world.routing = Some(routing);
+        world.candidate.sources = sources;
+        world.filter = filter;
+        world.callbacks = calls;
+        super::geometry::apply_updates(&mut world.portals, routing);
+        if world.refresh_portals().is_err() {
+            world.trace_stage("portal.refresh");
+            world.fail(());
+        }
+        Some(world)
+    }
+
+    /// Retain the first failed operation when a query must return a neutral value.
+    pub(crate) fn trace_stage(&self, stage: &'static str) {
+        if !self.failed.get() {
+            self.stage.set(stage);
+        }
+    }
+
+    pub(crate) fn last_stage(&self) -> &'static str {
+        self.stage.get()
     }
 
     /// The planner's portal tables of a lot (`LotRouting+0x90`) for a plan
@@ -120,7 +255,7 @@ impl<'a> SavedSearchWorld<'a> {
         Some(LotPortalWorld {
             lot,
             path_type,
-            failed: &self.failed,
+            world: self,
         })
     }
 
@@ -141,12 +276,12 @@ impl<'a> SavedSearchWorld<'a> {
         world_space::point_class(portals, x, z, level)
     }
 
-    fn fail<T>(&self, value: T) -> T {
+    pub(super) fn fail<T>(&self, value: T) -> T {
         self.failed.set(true);
         value
     }
 
-    fn settle<T>(&self, result: Result<T, Unsupported>, value: T) -> T {
+    pub(super) fn settle<T>(&self, result: Result<T, Unsupported>, value: T) -> T {
         result.unwrap_or_else(|Unsupported| self.fail(value))
     }
 
@@ -154,30 +289,23 @@ impl<'a> SavedSearchWorld<'a> {
         self.lots.iter().find(|lot| lot.id == id)
     }
 
-    /// `0xC68990`: the first lot of the point's grid bucket whose closed
-    /// bounds hold it. OpenHood does not keep the bucket order, so a point
-    /// on two lots is unsupported.
-    fn lot_containing(&self, x: f32, z: f32) -> Result<Option<&LotView>, Unsupported> {
-        let mut found = None;
-        for lot in &self.lots {
-            if lot.contains(lot.local([x, 0.0, z])) && found.replace(lot).is_some() {
-                return Err(Unsupported);
-            }
-        }
-        Ok(found)
+    /// First lot in hierarchy order whose closed bounds contain the point.
+    pub(super) fn lot_containing(&self, x: f32, z: f32) -> Result<Option<&LotView>, Unsupported> {
+        Ok(self
+            .lots_near(x, z)
+            .find(|lot| lot.contains(lot.local([x, 0., z]))))
     }
 
-    /// `0x74BE50`: the level of the lot under the point, 0 off every lot.
-    fn level_of_point(&self, position: [f32; 3]) -> Result<i32, Unsupported> {
+    /// Level on the lot under the point, or 0 outside all lots.
+    pub(super) fn level_of_point(&self, position: [f32; 3]) -> Result<i32, Unsupported> {
         match self.lot_containing(position[0], position[2])? {
             Some(lot) => lot.point_level(position),
             None => Ok(0),
         }
     }
 
-    /// `0x74BF10`/`0x74BFB0` for an existing object: the Location level
-    /// (`0x11ECF08`, `+0x18`, `INT_MAX` read as 0), else the level under the
-    /// Transform position, else 0.
+    /// Use the object's Location level at `+0x18`, treating `INT_MAX` as 0.
+    /// Fall back to the level at its Transform position, then to 0.
     fn level_of_object(&self, object: u64) -> Result<i32, Unsupported> {
         let state = self
             .objects
@@ -197,12 +325,9 @@ impl<'a> SavedSearchWorld<'a> {
         }
     }
 
-    /// `0x935770(0x11E9158)` and `0x958EE0`: the world rotation and position
-    /// of the object's Transform, `None` without one. A detached Transform
-    /// reports its stored quaternion and position; an attached one composes
-    /// with its parent, which OpenHood does not reproduce, and a placement
-    /// whose group was moved is not reproduced either.
-    fn transform(&self, object: u64) -> Result<Option<Pose>, Unsupported> {
+    /// Keep the world quaternion. Reconstructing it from the basis of a
+    /// resolved pose would round it again before building the slot matrix.
+    pub(super) fn transform(&self, object: u64) -> Result<Option<Pose>, Unsupported> {
         let Some(state) = self
             .objects
             .handle_for_guid(object)
@@ -210,16 +335,14 @@ impl<'a> SavedSearchWorld<'a> {
         else {
             return Ok(None);
         };
-        let Some(transform) = state.transform else {
+        if state.transform.is_none() {
             return Ok(None);
-        };
-        let saved_frame = NativeGroupFrame {
-            origin: state.group_origin,
-            heading: state.group_heading,
-        };
-        if transform.parent.is_some() || state.destination_frame != Some(saved_frame) {
-            return Err(Unsupported);
         }
+        let transform = self
+            .objects
+            .saved_world_transform(object)
+            .or_else(|| state.world_transform())
+            .ok_or(Unsupported)?;
         let [x, y, z] = transform.position;
         Ok(Some((transform.rotation, [x, y, z, 0.0])))
     }
@@ -254,11 +377,11 @@ impl RadialWorld for SavedSearchWorld<'_> {
         let probe = || -> Result<LotProbe, Unsupported> {
             let view = self.lot(lot).ok_or(Unsupported)?;
             let point = view.local([position[0], position[1], position[2]]);
-            // `0xADD7A0`: the nearest level with the floor test.
+            // Find the nearest level that passes the floor test.
             let level = view.nearest_level(point, true)?;
             Ok(LotProbe {
                 level,
-                on_grid: view.basement_tile(level)?,
+                on_grid: view.basement_tile(point, level)?,
                 level_above: view.in_pool(point, level)?,
                 special_kind: view.special,
             })
@@ -267,25 +390,32 @@ impl RadialWorld for SavedSearchWorld<'_> {
         self.settle(result, LotProbe::default())
     }
 
-    /// `0x829470`: without the second flag `0xC6A250(x, z, level, 1, 0, 0,
-    /// 0, 0, 1)`, which OpenHood answers on level 0 only; with it `0xC6A540`
-    /// (lot floors with pools and fountains, bridge decks, the sea, world
-    /// ponds), which is not ported.
-    fn routing_height(&self, x: f32, z: f32, level: i32, _water: bool, objects: bool) -> f32 {
-        if objects || level != 0 {
-            return self.fail(0.0);
-        }
-        (self.ground)(x, z).unwrap_or_else(|| self.fail(0.0))
+    /// A surface lookup can fail even when the same point has a known floor.
+    fn routing_height(&self, x: f32, z: f32, level: i32, water: bool, objects: bool) -> f32 {
+        self.trace_stage("goal.height");
+        self.settle(self.route_height_at(x, z, level, water, objects), 0.0)
     }
 
-    /// `0xC61670`.
+    /// Read the world water height with the dry-world fallback.
     fn water_height(&self) -> f32 {
         self.sea_level.unwrap_or(NO_WATER_HEIGHT)
     }
 }
 
 impl SearchWorld for SavedSearchWorld<'_> {
-    /// `0x74BFB0`: a missing follower answers 0 like a null object.
+    fn goal_location(
+        &self,
+        goal: &super::RouteGoal,
+        target: Option<u64>,
+    ) -> Result<super::GoalLocation, Unsupported> {
+        self.current_goal(goal, target)
+    }
+
+    fn stage(&self, name: &'static str) {
+        self.trace_stage(name);
+    }
+
+    /// A missing follower has level 0, just like a null object.
     fn follower_level(&self, follower: u64) -> Result<i32, Unsupported> {
         if self.objects.handle_for_guid(follower).is_none() {
             return Ok(0);
@@ -293,6 +423,19 @@ impl SearchWorld for SavedSearchWorld<'_> {
         self.level_of_object(follower)
     }
 
+    #[cfg(native_stubs)]
+    fn plan(
+        &self,
+        request: &SearchRequest<'_>,
+        accepted: &[GoalCandidate],
+    ) -> Result<PathPlan, Unsupported> {
+        if self.reader.is_none() || self.routing.is_none() {
+            return Err(Unsupported);
+        }
+        super::planner::plan_route(self, request, accepted)
+    }
+
+    #[cfg(not(native_stubs))]
     fn plan(&self, _: &SearchRequest<'_>, _: &[GoalCandidate]) -> Result<PathPlan, Unsupported> {
         Err(Unsupported)
     }
@@ -315,10 +458,9 @@ impl SearchWorld for SavedSearchWorld<'_> {
         Ok(self.lot(lot).ok_or(Unsupported)?.special)
     }
 
-    /// `0xC62D40` finds no lot for an unknown id; for a saved lot the goal
-    /// points need the lot's portal regions (`0x63D880`), which are not ported.
-    /// `0x63D880`: a lot without a routing record has no points; a lot
-    /// whose LOT_LOCATION OpenHood cannot read is unsupported.
+    /// An unknown lot has no goals. For a saved lot, prepare its portal links
+    /// and test boundary midpoints. Missing or unreadable `LOT_LOCATION` data
+    /// yields `Unsupported`.
     fn lot_goal_points(
         &self,
         lot: u64,
@@ -327,38 +469,59 @@ impl SearchWorld for SavedSearchWorld<'_> {
         let Some(view) = self.lot(lot) else {
             return Ok(None);
         };
-        let (_, portals) = self
-            .portals
-            .iter()
-            .find(|(id, _)| *id == lot)
-            .ok_or(Unsupported)?;
-        world_lot_goals::goal_points(portals, view.special, on_land)
+        let map = self.lot_portals(lot, None).ok_or(Unsupported)?;
+        let portals = map.prepared(map.lot.lot_area)?;
+        world_lot_goals::goal_points(&portals, view, on_land.then(|| self.water_height()))
     }
 
-    /// `0x935770(0x11E9114)`: an object with a slot table has the component;
-    /// for any other the component is unknown.
     fn has_slots(&self, object: u64) -> Result<bool, Unsupported> {
-        let state = self
+        Ok(self
             .objects
             .handle_for_guid(object)
             .and_then(|handle| self.objects.get(handle))
-            .ok_or(Unsupported)?;
-        if state.slot_resource.is_some() {
-            Ok(true)
-        } else {
-            Err(Unsupported)
+            .is_some_and(|state| state.has_slots()))
+    }
+
+    fn slot_matrix(&self, object: u64, slot: u32) -> Result<Option<[[f32; 4]; 4]>, Unsupported> {
+        self.trace_stage("goal.slots.matrix");
+        if !self.objects.slot_enabled(object, slot) {
+            return Ok(None);
         }
+        self.routing_slot(object, slot)
+    }
+
+    fn snap_slot_point(
+        &self,
+        point: [f32; 4],
+        object: u64,
+        slot_type: u32,
+    ) -> Result<[f32; 4], Unsupported> {
+        self.trace_stage("goal.slots.snap");
+        self.snap_slot(point, object, slot_type)
+    }
+
+    fn check_slot_goal(
+        &self,
+        check: &super::goal_slot::SlotGoalCheck,
+    ) -> Result<super::goal_slot::SlotGoalVerdict, Unsupported> {
+        self.slot_goal(check)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use oh_world::native_objects::{NativeLocation, NativeObjectState, NativeTransform};
+pub(super) mod tests {
+    use oh_world::native_objects::{
+        NativeGroupFrame, NativeLocation, NativeObjectState, NativeParent, NativeTransform,
+    };
 
     use super::super::world_lot::tests::lot_package;
     use super::*;
 
-    fn object(guid: u64, position: [f32; 3], level: Option<i32>) -> NativeObjectState {
+    pub(in super::super) fn object(
+        guid: u64,
+        position: [f32; 3],
+        level: Option<i32>,
+    ) -> NativeObjectState {
         NativeObjectState {
             guid,
             group: 1,
@@ -389,6 +552,53 @@ mod tests {
     }
 
     #[test]
+    fn slot_owner_uses_the_moved_group_and_resolved_static_parent_chain() {
+        let mut parent = object(1, [3.0, 5.0, 2.0], None);
+        parent.group_origin = [2.0, 5.0, 1.0];
+        parent.destination_frame = Some(NativeGroupFrame {
+            origin: [10.0, 0.0, -1.0],
+            heading: 0.0,
+        });
+        let attached = |guid, slot_hash, bone| {
+            let mut child = object(guid, [0.5, 0.0, 0.0], None);
+            child.transform.as_mut().unwrap().parent = Some(NativeParent {
+                guid: 1,
+                slot_hash,
+                flags: [1, bone],
+            });
+            child
+        };
+        let slot = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let objects = NativeObjects::from_saved_with_slots(
+            [
+                parent,
+                attached(2, 41, 0),
+                attached(3, 42, 0),
+                attached(4, 41, 1),
+            ],
+            [((1, 41), slot)],
+        )
+        .unwrap();
+        let package = lot_package(0.0, [0, 0]);
+        let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| None).unwrap();
+        assert_eq!(
+            world.transform(1).unwrap().unwrap().1,
+            [11.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            world.transform(2).unwrap().unwrap().1,
+            [11.5, 2.0, 1.0, 0.0]
+        );
+        assert_eq!(world.transform(3), Err(Unsupported));
+        assert_eq!(world.transform(4), Err(Unsupported));
+        assert_eq!(world.transform(5), Ok(None));
+    }
+
+    #[test]
     fn levels_come_from_locations_lots_and_the_terrain() {
         let objects = NativeObjects::from_saved([
             object(10, [1.0, 8.0, 1.0], None),
@@ -399,6 +609,7 @@ mod tests {
         let package = lot_package(0.0, [0, 0]);
         let ground = |_: f32, _: f32| Some(4.0);
         let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &ground).unwrap();
+        assert!(std::ptr::eq(world.package, &package));
         // Object 10 has no Location: the lot level under its position.
         assert_eq!(world.object_level(10), 1);
         assert_eq!(world.object_level(11), 0);
@@ -423,13 +634,13 @@ mod tests {
         let package = lot_package(0.0, [4, 0]);
         let ground = |_: f32, _: f32| None;
         let world = SavedSearchWorld::new(&objects, &package, [0x77], Some(2.0), &ground).unwrap();
-        // A non-exterior room may be a pool, which OpenHood cannot tell.
+        // A room with no deck has no pool.
         assert_eq!(world.point_level([0.5, 5.0, 0.5, 0.0]), 0);
-        assert_eq!(world.world_failure(), Err(Unsupported));
         assert_eq!(world.world_failure(), Ok(()));
-        // The routing surface with objects is not ported.
+        // Neither terrain nor bridge information is available here.
         world.routing_height(9.0, 9.0, 0, true, true);
         assert_eq!(world.world_failure(), Err(Unsupported));
+        assert_eq!(world.world_failure(), Ok(()));
         assert_eq!(world.water_height(), 2.0);
         assert_eq!(world.lot_goal_points(0x77, false), Err(Unsupported));
         assert_eq!(world.lot_goal_points(5, false), Ok(None));

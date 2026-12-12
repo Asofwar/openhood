@@ -3,11 +3,14 @@ use proptest::prelude::*;
 
 #[test]
 fn roof_versions_preserve_directed_corners_and_require_complete_records() {
-    for (version, header_tail) in [(4u32, 5), (6, 10)] {
+    for (version, header_tail) in [(4u32, 5), (5, 9), (6, 10)] {
         let mut bytes = version.to_le_bytes().to_vec();
         bytes.extend([5u16, 9].into_iter().flat_map(u16::to_le_bytes));
         bytes.extend(0.5f32.to_le_bytes());
         bytes.resize(bytes.len() + header_tail, 0x55);
+        if version == 6 {
+            bytes[21] = 0;
+        }
         words(
             &mut bytes,
             &[
@@ -25,6 +28,7 @@ fn roof_versions_preserve_directed_corners_and_require_complete_records() {
         bytes.extend(0.25f32.to_le_bytes());
         let roof = lot::parse_roof(&bytes).unwrap();
         assert_eq!(roof.material_refs, [5, 9]);
+        assert!(roof.square_ridge_x);
         let [piece] = roof.pieces.as_slice() else {
             panic!("expected one roof piece");
         };
@@ -200,7 +204,9 @@ fn reads_version_six_roof_pieces_after_the_longer_header() {
     let mut bytes = 6u32.to_le_bytes().to_vec();
     bytes.extend([11u16, 12].into_iter().flat_map(u16::to_le_bytes));
     bytes.extend(0.5f32.to_le_bytes());
-    bytes.extend(1..=10);
+    bytes.extend(1..=8);
+    bytes.extend([0, 1]); // default ridge direction, extra six-byte field
+    bytes.extend([4, 0, 0, 0, 1, 2]);
     words(&mut bytes, &[2]);
     for id in [20, 41] {
         words(
@@ -221,6 +227,7 @@ fn reads_version_six_roof_pieces_after_the_longer_header() {
 
     let roof = lot::parse_roof(&bytes).unwrap();
     assert_eq!(roof.material_refs, [11, 12]);
+    assert!(!roof.square_ridge_x);
     assert_eq!(roof.default_height, 0.5);
     assert_eq!(roof.pieces.len(), 2);
     let [first, last] = roof.pieces.as_slice() else {

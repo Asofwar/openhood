@@ -1,5 +1,4 @@
-//! Point tests against the world road network: whether a point lies on a
-//! road (the snow query) or under a bridge (the pond query).
+//! Point tests for roads, sidewalks and bridges of the world road network.
 //!
 //! Splines are cubic Bezier curves. A point is on a spline when it lies in
 //! the box of the control points widened by 6 m, the curve's nearest point
@@ -10,6 +9,8 @@
 #![cfg_attr(not(native_stubs), allow(dead_code))]
 
 use oh_formats::world_roads::{Intersection, Spline, WorldRoads};
+
+mod bridges;
 
 /// How far the box of a spline reaches past its control points.
 const SPLINE_MARGIN: f32 = 6.;
@@ -41,7 +42,11 @@ fn dot(a: [f32; 2], b: [f32; 2]) -> f32 {
 
 impl Curve {
     pub(crate) fn new(spline: &Spline) -> Self {
-        let [p0, mut p1, mut p2, mut p3] = spline.points;
+        Self::from_points(spline.points)
+    }
+
+    fn from_points(points: [[f32; 2]; 4]) -> Self {
+        let [p0, mut p1, mut p2, mut p3] = points;
         // Degenerate control points are nudged so the curve has a direction.
         if p3 == p0 {
             p3[0] += 0.01;
@@ -153,13 +158,17 @@ impl Curve {
         t
     }
 
-    /// Whether the point lies within `half_width` of the segment.
-    fn holds(&self, point: [f32; 2], half_width: f32) -> bool {
+    /// Both distances from the axis are inclusive, after the half-open box test.
+    fn holds(&self, point: [f32; 2], inner: f32, outer: f32) -> bool {
         if !self.in_box(point) {
             return false;
         }
         let t = self.nearest(point);
-        (0. ..=1.).contains(&t) && self.distance_squared(t, point) <= half_width * half_width
+        if !(0. ..=1.).contains(&t) {
+            return false;
+        }
+        let offset = sub(self.polynomial(t), point);
+        (inner * inner..=outer * outer).contains(&dot(offset, offset))
     }
 }
 
@@ -175,11 +184,27 @@ fn in_piece(
     (d[0] * direction[1] - d[1] * direction[0]).abs() <= across && dot(d, direction).abs() <= along
 }
 
-/// Whether a point lies on a road intersection: its centre square or the
-/// arm pieces of the arms linked to an existing object.
-fn on_intersection(intersection: &Intersection, objects: usize, point: [f32; 2]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Road,
+    Sidewalk,
+    Footpath,
+}
+
+/// A road crossing has a centre, four arms and four corners. A standalone
+/// footpath crossing is one two-metre square.
+fn on_intersection(
+    intersection: &Intersection,
+    objects: usize,
+    point: [f32; 2],
+    surface: Surface,
+) -> bool {
     let (sin, cos) = intersection.angle.sin_cos();
-    let reach = ROAD_INTERSECTION_RADIUS * (cos.abs() + sin.abs());
+    let radius = match surface {
+        Surface::Footpath => 1.,
+        _ => ROAD_INTERSECTION_RADIUS,
+    };
+    let reach = radius * (cos.abs() + sin.abs());
     let centre = intersection.position;
     let in_box = (0..2)
         .all(|axis| centre[axis] - reach <= point[axis] && point[axis] < centre[axis] + reach);
@@ -188,17 +213,26 @@ fn on_intersection(intersection: &Intersection, objects: usize, point: [f32; 2])
     }
     let u = [cos, -sin];
     let v = [sin, cos];
-    if in_piece(point, centre, v, 4., 4.) {
+    if surface == Surface::Footpath {
+        return in_piece(point, centre, v, 1., 1.);
+    }
+    if surface == Surface::Road && in_piece(point, centre, v, 4., 4.) {
         return true;
     }
     let arms = [u, v, [-u[0], -u[1]], [-v[0], -v[1]]];
-    intersection.links.iter().any(|link| {
-        let linked = (1..=objects).contains(&usize::from(link.object));
-        linked
-            && arms.get(usize::from(link.slot)).is_some_and(|&arm| {
-                let piece = [0, 1].map(|axis| centre[axis] + ARM_OFFSET * arm[axis]);
-                in_piece(point, piece, arm, 4., 1.)
-            })
+    arms.iter().enumerate().any(|(index, &arm)| {
+        let piece = [0, 1].map(|axis| centre[axis] + ARM_OFFSET * arm[axis]);
+        if surface == Surface::Sidewalk {
+            let next = arms[(index + 1) % 4];
+            let corner = [0, 1].map(|axis| piece[axis] + ARM_OFFSET * next[axis]);
+            if in_piece(point, corner, next, 1., 1.) {
+                return true;
+            }
+        }
+        let linked = intersection.links.iter().any(|link| {
+            usize::from(link.slot) == index && (1..=objects).contains(&usize::from(link.object))
+        });
+        linked == (surface == Surface::Road) && in_piece(point, piece, arm, 4., 1.)
     })
 }
 
@@ -207,6 +241,15 @@ fn on_intersection(intersection: &Intersection, objects: usize, point: [f32; 2])
 pub(crate) struct Roads {
     network: WorldRoads,
     roads: Vec<Curve>,
+    sidewalks: Vec<Curve>,
+}
+
+/// One bridge, with the road shape and the object's routing slots in world space.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BridgeDeck {
+    object: u64,
+    curve: Curve,
+    pub(crate) slots: Option<[[f32; 3]; 3]>,
 }
 
 /// A bridge whose curve passes near a point beyond the bridge's ends, so
@@ -219,7 +262,12 @@ pub(crate) struct FootprintCheck {
 impl Roads {
     pub(crate) fn new(network: WorldRoads) -> Self {
         let roads = network.roads.iter().map(Curve::new).collect();
-        Self { network, roads }
+        let sidewalks = network.sidewalks.iter().map(Curve::new).collect();
+        Self {
+            network,
+            roads,
+            sidewalks,
+        }
     }
 
     /// Whether the point lies on a road or a road intersection, as the snow
@@ -227,10 +275,49 @@ impl Roads {
     pub(crate) fn on_road(&self, point: [f32; 2]) -> bool {
         self.roads
             .iter()
-            .any(|curve| curve.holds(point, ROAD_HALF_WIDTH))
+            .any(|curve| curve.holds(point, 0., ROAD_HALF_WIDTH))
             || self.network.road_intersections.iter().any(|intersection| {
-                on_intersection(intersection, self.network.object_count(), point)
+                on_intersection(
+                    intersection,
+                    self.network.object_count(),
+                    point,
+                    Surface::Road,
+                )
             })
+    }
+
+    fn road_strip(&self, point: [f32; 2], inner: f32) -> bool {
+        let count = self.network.object_count();
+        self.roads.iter().any(|curve| curve.holds(point, inner, 6.))
+            || self
+                .network
+                .road_intersections
+                .iter()
+                .any(|i| on_intersection(i, count, point, Surface::Sidewalk))
+    }
+
+    fn footpath(&self, point: [f32; 2]) -> bool {
+        let count = self.network.object_count();
+        self.sidewalks
+            .iter()
+            .any(|curve| curve.holds(point, 0., 1.))
+            || self
+                .network
+                .sidewalk_intersections
+                .iter()
+                .any(|i| on_intersection(i, count, point, Surface::Footpath))
+    }
+
+    /// Test both road edges and, when requested, the independent footpath network.
+    pub(crate) fn on_sidewalk(&self, point: [f32; 2], include_footpaths: bool) -> bool {
+        self.road_strip(point, ROAD_HALF_WIDTH) || include_footpaths && self.footpath(point)
+    }
+
+    /// Road and independent footpath bits for a relocated boundary portal.
+    /// A road spline includes both its lanes and its sidewalks here, while
+    /// a crossing contributes only the pedestrian pieces.
+    pub(crate) fn lot_edge_flags(&self, point: [f32; 2]) -> [bool; 2] {
+        [self.road_strip(point, 0.), self.footpath(point)]
     }
 
     /// Whether a bridge spans the point. A curve that passes near the point
@@ -324,7 +411,7 @@ fn rsqrt(x: f32, steps: u32) -> f32 {
 }
 
 /// `v · rsqrt((z² + y²) + x²)` with two Newton steps.
-fn normalized(v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn normalized(v: [f32; 3]) -> [f32; 3] {
     let r = rsqrt((v[2] * v[2] + v[1] * v[1]) + v[0] * v[0], 2);
     v.map(|value| value * r)
 }
@@ -664,7 +751,7 @@ fn quick_sort_range(items: &mut [usize], mut limit: u32, key: &[f32]) {
 /// to ranges of 28, a heap sort past a depth of twice the binary logarithm,
 /// then one insertion pass. Equal keys keep the order the partitions leave.
 /// Keys must be finite.
-fn quick_sort(items: &mut [usize], key: &[f32]) {
+pub(crate) fn quick_sort(items: &mut [usize], key: &[f32]) {
     let count = items.len();
     if count > 1 {
         quick_sort_range(items, 2 * count.ilog2(), key);
@@ -1072,6 +1159,70 @@ mod tests {
         ));
         assert!(dangling.on_road([100., 100.]));
         assert!(!dangling.on_road([105.5, 103.]));
+    }
+
+    #[test]
+    fn sidewalks_use_road_edges_and_optional_standalone_paths() {
+        let roads = Roads::new(WorldRoads {
+            roads: vec![straight([0., 0.], [30., 0.])],
+            sidewalks: vec![straight([0., 20.], [30., 20.])],
+            ..WorldRoads::default()
+        });
+        assert!(roads.on_sidewalk([15., 4.], false));
+        assert!(roads.on_sidewalk([15., -6.], false));
+        assert!(!roads.on_sidewalk([15., 6.], true));
+        assert!(!roads.on_sidewalk([15., 3.99], true));
+        assert!(!roads.on_sidewalk([-0.1, 4.5], true));
+        assert!(!roads.on_sidewalk([15., 20.], false));
+        assert!(roads.on_sidewalk([15., 20.], true));
+        assert!(roads.on_sidewalk([15., 21.], true));
+        assert!(!roads.on_sidewalk([15., 21.01], true));
+    }
+
+    #[test]
+    fn portal_flags_keep_the_full_road_strip_distinct_from_footpaths() {
+        let mut standalone = crossing(Vec::new(), true);
+        standalone.position = [0., 45.];
+        let roads = Roads::new(WorldRoads {
+            roads: vec![straight([0., 0.], [30., 0.])],
+            sidewalks: vec![straight([0., 6.], [30., 6.])],
+            road_intersections: vec![crossing(Vec::new(), false)],
+            sidewalk_intersections: vec![standalone],
+            ..WorldRoads::default()
+        });
+        assert_eq!(roads.lot_edge_flags([15., 0.]), [true, false]);
+        assert_eq!(roads.lot_edge_flags([15., 5.]), [true, true]);
+        assert_eq!(roads.lot_edge_flags([15., 6.]), [false, true]);
+        assert_eq!(roads.lot_edge_flags([15., 7.1]), [false, false]);
+        assert_eq!(roads.lot_edge_flags([105., 105.]), [true, false]);
+        assert_eq!(roads.lot_edge_flags([100., 100.]), [false, false]);
+        assert_eq!(roads.lot_edge_flags([0., 45.]), [false, true]);
+    }
+
+    #[test]
+    fn corners_and_unlinked_arms_are_walkable_even_without_standalone_paths() {
+        let linked = Link {
+            slot: 0,
+            object: 1,
+            other_slot: 0,
+        };
+        let mut standalone = crossing(vec![], true);
+        standalone.position = [0.; 2];
+        standalone.angle = std::f32::consts::FRAC_PI_4;
+        let roads = Roads::new(WorldRoads {
+            road_intersections: vec![crossing(vec![linked], false)],
+            sidewalk_intersections: vec![standalone],
+            ..WorldRoads::default()
+        });
+        assert!(!roads.on_sidewalk([100., 100.], true));
+        assert!(!roads.on_sidewalk([105., 100.], true));
+        assert!(roads.on_sidewalk([105., 105.], false));
+        assert!(roads.on_sidewalk([95., 100.], false));
+        assert!(!roads.on_sidewalk([106., 105.], false));
+        assert!(roads.on_sidewalk([94., 95.], false));
+        assert!(roads.on_sidewalk([0., 1.3], true));
+        assert!(!roads.on_sidewalk([0., 1.3], false));
+        assert!(!roads.on_sidewalk([0.9, 0.9], true));
     }
 
     #[test]

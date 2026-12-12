@@ -154,7 +154,9 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
         .filter(|class| !class.is_empty())
         .context("catalog object has no script class")?;
     let visual = objd::parse_objk(&object_key)?;
-    let slot_resource = catalog_slot_resource(&object_key, visual)?;
+    let slots = objd::objk_has_component(&object_key, SLOT_COMPONENT)?
+        .then(|| catalog_slot_resource(&object_key, visual))
+        .transpose()?;
     let has_transform = objd::objk_has_component(&object_key, TRANSFORM_COMPONENT)?;
     let has_model = objd::objk_has_component(&object_key, 0x2954_E734)?;
     // VisualState descriptor +0x18 (0x95F200) tests Effect | Model | Script.
@@ -171,7 +173,7 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     let footprint = objd::objk_has_component(&object_key, 0xC807_312A)?
         .then(|| objd::parse_objk_footprint_keys(&object_key))
         .transpose()?;
-    let object = reader::stage_object(key, visual, slot_resource, has_transform, appearance)?;
+    let object = reader::stage_object(key, visual, slots, has_transform, appearance)?;
     if let Some(keys) = footprint {
         reader::footprints::set_created(object, keys);
     }
@@ -285,9 +287,6 @@ pub(super) fn catalog_resource(key: Tgi) -> Result<Option<std::borrow::Cow<'stat
 fn catalog_slot_resource(object: &[u8], visual: Option<Tgi>) -> Result<Option<Tgi>> {
     use oh_formats::lot::RSLT_TYPE;
 
-    if !objd::objk_has_component(object, SLOT_COMPONENT)? {
-        return Ok(None);
-    }
     if let Some(key) = objd::parse_objk_slot_key(object)? {
         ensure!(
             key.map_or(true, |key| key.type_id == RSLT_TYPE),

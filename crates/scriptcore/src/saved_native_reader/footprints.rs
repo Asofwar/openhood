@@ -42,6 +42,52 @@ enum Lookup<R> {
 }
 
 impl SavedNativeReader {
+    /// Read the saved FTPT and RSLT overrides only after the package has
+    /// been mounted. This is the first user of the reader's lot cache.
+    pub(crate) fn initialize_grid(
+        &self,
+        package: &oh_dbpf::Package,
+        identity: Option<crate::world_name::WorldIdentity>,
+    ) -> Result<()> {
+        use crate::route_search::{
+            planner::world_grid::WorldGrid,
+            world::{RouteFilter, SavedSearchWorld},
+            world_candidate::WorldSources,
+        };
+
+        let mut readers = READERS
+            .lock()
+            .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+        let reader = readers
+            .active
+            .as_mut()
+            .filter(|reader| reader.handle == self.handle)
+            .context("saved native reader was unmounted")?;
+        let Some(routing) = reader.routing.as_ref() else {
+            return Ok(());
+        };
+        let identity = identity.context("missing water routing world identity")?;
+        let ground = |x, z| routing.terrain.height(x, z).ok().map(|h| h as f32);
+        let world = SavedSearchWorld::from_routing(
+            reader,
+            package,
+            &reader.routes.cache,
+            &ground,
+            WorldSources::default(),
+            RouteFilter::default(),
+            None,
+        )
+        .context("read water routing lots")?;
+        let prepared = WorldGrid::build(&world, identity)?;
+        prepared.publish(
+            reader
+                .routing
+                .as_mut()
+                .context("missing saved routing world")?,
+        );
+        Ok(())
+    }
+
     /// Installs the saved Footprint components of the mounted world.
     pub(crate) fn set_footprints(&self, saved: HashMap<u64, SavedFootprint>) -> Result<()> {
         let mut readers = READERS

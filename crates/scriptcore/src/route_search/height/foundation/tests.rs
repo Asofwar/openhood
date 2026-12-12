@@ -1,0 +1,128 @@
+use oh_dbpf::{Package, PackageWriter};
+use oh_formats::lot::floors;
+use oh_world::native_objects::NativeObjects;
+
+use crate::route_plan::Unsupported;
+use crate::route_search::{
+    candidate::CandidateWorld, filter::FilterWorld, world::SavedSearchWorld,
+    world_lot::tests::lot_package,
+};
+
+fn package(cell: [i32; 4], layer: i32, water: f32) -> Package {
+    let mut writer = PackageWriter::new();
+    let base = lot_package(0., [99, 0]);
+    for entry in base.entries() {
+        writer
+            .add(entry.tgi, &base.read(entry).unwrap(), false)
+            .unwrap();
+    }
+    let mut grid = [1_i32, 2, 2, 2]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
+    for index in 0..8 {
+        let products = if index == layer * 4 { cell } else { [-1; 4] };
+        grid.extend(products.into_iter().flat_map(i32::to_le_bytes));
+    }
+    writer
+        .add(floors::deck_foundation_key(0x77), &grid, false)
+        .unwrap();
+    let mut surface = [1_i32, 3, 3]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
+    surface.extend([water; 9].into_iter().flat_map(f32::to_le_bytes));
+    writer
+        .add(floors::terrain_grid_key(0x77), &surface, false)
+        .unwrap();
+    Package::from_bytes(writer.finish().unwrap()).unwrap()
+}
+
+fn mounted<'a>(
+    objects: &'a NativeObjects,
+    package: &'a Package,
+    sea: Option<f32>,
+) -> SavedSearchWorld<'a> {
+    let world = SavedSearchWorld::new(objects, package, [0x77], sea, &|_, _| None).unwrap();
+    world.lots[0].deck.products.lock().unwrap().extend([
+        (11, Some(3)),
+        (12, Some(3)),
+        (15, Some(5)),
+        (16, Some(6)),
+        (17, None),
+    ]);
+    world
+}
+
+#[test]
+fn compatible_pool_products_cover_the_floor_even_with_a_higher_sea() {
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let world_package = package([11, 12, 11, 12], 0, 0.);
+    let world = mounted(&objects, &world_package, Some(23.));
+    let view = &world.lots[0];
+    assert_eq!(view.foundation_kind([0, 0], 0), Ok(Some(3)));
+    assert_eq!(view.point_in_pool([0.5, 5., 0.5]), Ok(true));
+    assert_eq!(view.point_in_pool([0.5, 8., 0.5]), Ok(false));
+    assert_eq!(world.ground_height(0.5, 0.5), Ok(7.75));
+    assert_eq!(world.ground_height(1., 0.5), Ok(23.));
+    assert_eq!(world.terrain_height(0.5, 0.5, 0), Ok(5.));
+    for cell in [[11, 12, 11, -1], [11, 12, 16, 12], [17; 4]] {
+        let world_package = package(cell, 0, 0.);
+        let world = mounted(&objects, &world_package, None);
+        assert_eq!(world.ground_height(0.5, 0.5), Ok(5.));
+    }
+}
+
+#[test]
+fn kind_six_checks_adjoining_cells_but_requires_an_upper_layer_at_vertices() {
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let world_package = package([16; 4], 0, 0.);
+    let world = mounted(&objects, &world_package, Some(20.));
+    assert_eq!(world.ground_height(0.5, 0.5), Ok(7.75));
+    assert_eq!(world.ground_height(1., 0.5), Ok(5.75));
+    assert_eq!(world.ground_height(1., 1.), Ok(5.75));
+    assert_eq!(world.ground_height(1.1, 0.5), Ok(20.));
+    let upper_package = package([16; 4], 1, 0.);
+    let upper = mounted(&objects, &upper_package, None);
+    assert_eq!(upper.surface_height_at(1., 1., 1, false, false), Ok(8.));
+}
+
+#[test]
+fn a_fountain_lifts_only_covered_sectors_and_replaces_lot_water() {
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let world_package = package([15, -1, -1, -1], 0, 1.5);
+    let world = mounted(&objects, &world_package, None);
+    assert_eq!(world.ground_height(0.5, 0.25), Ok(5.1875));
+    let wet = |point| {
+        world
+            .surface_sample(point, 0, false, false, true)
+            .unwrap()
+            .water
+    };
+    assert!(!wet([0.5, 0.25]));
+    assert!(wet([0.75, 0.5]));
+    assert_eq!(world.ground_height(0.5, 0.5), Ok(5.1875));
+    assert_eq!(world.ground_height(0.75, 0.5), Ok(6.5));
+    assert_eq!(world.terrain_height(0.75, 0.5, 0), Ok(5.));
+    assert_eq!(world.terrain_height(0.5, 0.25, 0), Ok(5.1875));
+    assert_eq!(world.terrain_height(0.5, 0.25, 1), Ok(8.));
+    // A distant lot is not in the point's bucket, even if byte coordinates wrap.
+    assert_eq!(
+        world.floor_height_at(256.5, 0.25, 0, false),
+        Err(Unsupported)
+    );
+    let flooded_package = package([15; 4], 0, 1.5);
+    let flooded = mounted(&objects, &flooded_package, Some(9.));
+    assert_eq!(flooded.ground_height(0.5, 0.5), Ok(9.));
+}
+
+#[test]
+fn malformed_deck_does_not_mean_an_empty_lot() {
+    let mut writer = PackageWriter::new();
+    writer
+        .add(floors::deck_foundation_key(1), &[0; 12], false)
+        .unwrap();
+    let package = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    let deck = super::Deck::read(&package, 1, [2, 2], [0, 1]);
+    assert_eq!(deck.material([0, 0], 0), Err(Unsupported));
+}

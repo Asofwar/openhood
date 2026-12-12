@@ -4,7 +4,7 @@ const WORDS: usize = 624;
 
 #[cfg(all(native_stubs, target_arch = "x86_64"))]
 #[allow(unsafe_code)]
-fn clock_seed() -> u32 {
+pub(super) fn clock_seed() -> u32 {
     // The Windows x64 scripting host uses the low 32 bits of the timestamp counter.
     unsafe { std::arch::x86_64::_rdtsc() as u32 }
 }

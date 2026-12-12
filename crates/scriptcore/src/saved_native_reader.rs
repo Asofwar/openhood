@@ -101,6 +101,8 @@ pub(super) fn can_post_load(handle: u32) -> bool {
         readers.active.as_ref().is_some_and(|reader| {
             let ready = reader.unresolved.is_empty() && reader.unimplemented.is_empty();
             if reader.handle == handle && !ready {
+                #[cfg(native_stubs)]
+                routes::summarize(reader);
                 // Names the operations that stop the saved world, as InitObjects does per object.
                 eprintln!(
                     "Saved world blocked by {} missing and {:?} unrestored payloads and unsupported calls {:?}",
@@ -122,7 +124,7 @@ struct Readers {
     active: Option<Reader>,
 }
 
-struct Reader {
+pub(crate) struct Reader {
     handle: u32,
     #[cfg(native_stubs)]
     pending_adds_started: bool,
@@ -168,17 +170,19 @@ struct Reader {
     /// Ocean object the world route manager stores at `+0x988`; route planning
     /// compares candidate owners with it.
     #[cfg(native_stubs)]
-    ocean_portal_owner: Option<u64>,
-    /// Portals created since the load, by handle index.
+    pub(crate) ocean_portal_owner: Option<u64>,
+    /// Portal changes and their runtime handles since the world was loaded.
     #[cfg(native_stubs)]
-    portal_handles: Vec<CreatedPortal>,
+    pub(crate) portal_edits: crate::route_search::portal_edits::PortalEdits,
     #[cfg(native_stubs)]
-    footprints: HashMap<u64, footprints::ObjectFootprint>,
-    world: NativeObjects,
+    pub(crate) footprints: HashMap<u64, footprints::ObjectFootprint>,
+    pub(crate) world: NativeObjects,
     #[cfg(native_stubs)]
-    routing: Option<SavedWorldRouting>,
+    pub(crate) routing: Option<SavedWorldRouting>,
+    #[cfg(native_stubs)]
+    routes: routes::State,
     global_object_group: u64,
-    locations: HashMap<u64, SavedPlacedLocation>,
+    pub(crate) locations: HashMap<u64, SavedPlacedLocation>,
     #[cfg(native_stubs)]
     room_markers: crate::room_markers::RoomMarkers,
     #[cfg(any(native_stubs, test))]
@@ -253,6 +257,10 @@ mod physics_bodies;
 mod plant_bounds;
 #[cfg(any(native_stubs, test))]
 mod query_index;
+#[cfg(native_stubs)]
+mod routes;
+#[cfg(native_stubs)]
+pub(crate) use routes::route_start_argument;
 #[cfg(any(native_stubs, test))]
 mod sight;
 #[cfg(native_stubs)]
@@ -265,6 +273,8 @@ pub(crate) mod ponds;
 pub(crate) mod puddles;
 #[cfg(native_stubs)]
 mod road_places;
+#[cfg(native_stubs)]
+pub(crate) mod route_candidates;
 #[cfg(any(native_stubs, test))]
 mod shape_rays;
 #[cfg(native_stubs)]
@@ -278,8 +288,8 @@ pub(crate) mod swarm;
 
 /// Resolved position on an ordinary lot, with its room when the grid is available.
 #[derive(Debug, PartialEq)]
-pub(super) struct SavedPlacedLocation {
-    pub(super) lot: u64,
+pub(crate) struct SavedPlacedLocation {
+    pub(crate) lot: u64,
     pub(super) level: i32,
     pub(super) room: Option<i16>,
 }
@@ -380,7 +390,7 @@ fn in_lot_cells(
 
 /// Serialized state reconstructed into the service that owns each native type.
 pub(super) enum SavedPayload {
-    Route(Box<SavedRoute>),
+    Route(std::cell::RefCell<Box<SavedRoute>>),
     Driver(Box<SavedDriver>),
     Unsupported(u32),
 }
@@ -519,12 +529,14 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             ocean_portal_owner: None,
             #[cfg(native_stubs)]
-            portal_handles: Vec::new(),
+            portal_edits: Default::default(),
             #[cfg(native_stubs)]
             footprints: HashMap::new(),
             world,
             #[cfg(native_stubs)]
             routing,
+            #[cfg(native_stubs)]
+            routes: routes::State::new(),
             global_object_group,
             locations,
             #[cfg(native_stubs)]
@@ -719,6 +731,10 @@ impl Drop for SavedNativeReader {
             INITIALIZING_READER.store(0, Ordering::Release);
             let removed = readers.active.take();
             drop(readers);
+            #[cfg(native_stubs)]
+            if let Some(reader) = &removed {
+                routes::summarize(reader);
+            }
             drop(removed);
             #[cfg(native_stubs)]
             crate::simulator_table::release(self.handle);
@@ -1266,7 +1282,7 @@ pub(crate) fn load_object(handle: u32, ordinal: i32) -> u32 {
 
 pub(super) fn with_route<R>(handle: u32, action: impl FnOnce(&mut SavedRoute) -> R) -> Option<R> {
     with_payload(handle, |payload| match payload {
-        SavedPayload::Route(route) => Some(action(route)),
+        SavedPayload::Route(route) => Some(action(route.get_mut())),
         _ => None,
     })
 }
@@ -1297,38 +1313,11 @@ pub(super) fn update_vehicle_route(
     }
 }
 
-/// Runs a replan native on a saved route through the planning frame with the
-/// walk search behind it. An unknown handle answers the stock failure (2);
-/// like an answer the search cannot give exactly, it is recorded as
-/// unsupported because the route may be one OpenHood did not restore.
+/// A missing handle may be an unrestored object. Report it just like a
+/// search that could not reproduce the native result.
 #[cfg(native_stubs)]
-fn replan_saved_route(
-    handle: u32,
-    entry_point: &'static str,
-    replan: impl FnOnce(
-        &mut SavedRoute,
-        Result<Option<crate::route_plan::FollowerPose>, crate::route_plan::Unsupported>,
-        &mut dyn crate::route_plan::RouteSearch,
-    ) -> Result<[u8; 72], crate::route_plan::Unsupported>,
-) -> [u8; 72] {
-    let Ok(mut readers) = READERS.lock() else {
-        return crate::saved_routes::replan_unavailable();
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return crate::saved_routes::replan_unavailable();
-    };
-    let result = reader.object_handles.get(&handle).and_then(|&ordinal| {
-        let Some(SavedPayload::Route(route)) = reader.payloads.get_mut(ordinal)?.as_mut() else {
-            return None;
-        };
-        let follower = follower_pose(&reader.world, &reader.dynamic, route.follower());
-        let mut search = crate::route_plan::walk_search::WalkSearch::new(reader.routing.as_ref());
-        replan(route, follower, &mut search).ok()
-    });
-    result.unwrap_or_else(|| {
-        record_unimplemented_in(reader, entry_point);
-        crate::saved_routes::replan_unavailable()
-    })
+fn replan_saved_route(handle: u32, position: Option<[f32; 3]>) -> [u8; 72] {
+    routes::registered(handle, position)
 }
 
 /// Follower position and forward axis (`0x939560`, `0x959000`, `0x959060`):
@@ -1356,19 +1345,13 @@ fn follower_pose(
 /// `Route_Replan` (`0x765490`).
 #[cfg(native_stubs)]
 pub(super) fn replan_route(handle: u32) -> [u8; 72] {
-    replan_saved_route(handle, "Route_Replan", |route, follower, search| {
-        route.replan(follower, search)
-    })
+    replan_saved_route(handle, None)
 }
 
 /// `Route_ReplanFromPosition` (`0x765550`).
 #[cfg(native_stubs)]
 pub(super) fn replan_route_from_position(handle: u32, position: [f32; 3]) -> [u8; 72] {
-    replan_saved_route(
-        handle,
-        "Route_ReplanFromPosition",
-        |route, follower, search| route.replan_from_position(position, follower, search),
-    )
+    replan_saved_route(handle, Some(position))
 }
 
 pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) -> R) -> Option<R> {
@@ -1598,6 +1581,59 @@ pub(super) fn object_slot_resource(guid: u64) -> Option<Tgi> {
 }
 
 #[cfg(native_stubs)]
+pub(super) fn slot_enabled(guid: u64, name: u32) -> u8 {
+    let Ok(readers) = READERS.lock() else {
+        return 0;
+    };
+    u8::from(
+        readers
+            .active
+            .as_ref()
+            .is_some_and(|reader| reader.world.slot_enabled(guid, name)),
+    )
+}
+
+#[cfg(native_stubs)]
+pub(super) fn enable_slot(guid: u64, name: u32, enabled: i32) -> u8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let world = &mut reader.world;
+    let Some(owner) = world
+        .handle_for_guid(guid)
+        .and_then(|handle| world.get(handle))
+    else {
+        return 0;
+    };
+    if !owner.has_slots() {
+        return 0;
+    }
+    // Success depends on the component, not the name. Re-enabling a
+    // missing slot cannot alter any state and needs no resource lookup.
+    let enabled = enabled as u8 != 0;
+    if !enabled && name != 0 {
+        let Some(key) = owner.slot_resource else {
+            return 1;
+        };
+        match crate::slots::find_slot_resource(key, |bytes| {
+            Ok(oh_formats::lot::parse_slot_table(bytes)?.contains_name(name))
+        }) {
+            Ok(Some(true)) => {}
+            Ok(_) => return 1,
+            Err(_) => {
+                record_unimplemented_in(reader, "Slots_EnableSlotImpl");
+                return 0;
+            }
+        }
+    }
+    world.set_slot_enabled(guid, name, enabled);
+    1
+}
+
+#[cfg(native_stubs)]
 pub(super) fn static_slot_rig(guid: u64) -> Option<Tgi> {
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
@@ -1823,7 +1859,8 @@ struct DynamicObject {
 pub(super) fn stage_object(
     catalog: Tgi,
     visual: Option<Tgi>,
-    slot_resource: Option<Tgi>,
+    // Some(None) is an existing slot component with a null resource key.
+    slots: Option<Option<Tgi>>,
     #[cfg_attr(not(native_stubs), allow(unused_variables))] has_transform: bool,
     appearance: oh_world::native_objects::appearance::Appearance,
 ) -> Result<StagedObject> {
@@ -1851,14 +1888,17 @@ pub(super) fn stage_object(
         group_origin: [0.0; 3],
         group_heading: 0.0,
         destination_frame: standalone_effect.then_some(Default::default()),
-        spatial: Default::default(),
+        spatial: oh_world::native_objects::NativeSpatialComponents {
+            slots: slots.is_some(),
+            ..Default::default()
+        },
         lighting_dimmer: None,
         sacs: false,
         audio: false,
         catalog: Some(catalog),
         preset: None,
         visual,
-        slot_resource,
+        slot_resource: slots.flatten(),
         managed_record: None,
         transform: standalone_effect.then_some(oh_world::native_objects::NativeTransform {
             position: [0.; 3],
@@ -2339,35 +2379,47 @@ pub(crate) fn terrain_type(x: f32, z: f32, level: i32) -> i32 {
         let package = crate::save_resource_scope::active_package().ok()?;
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
-        let routing = reader.routing.as_ref()?;
-        let lot = manager_for_position(
-            reader.global_object_group,
-            &reader.lot_ids,
-            Some(routing),
-            0,
-            [x, 0., z],
-        )?;
-        if lot != reader.global_object_group {
-            return crate::save_handles::terrain_type_on_lot(
-                package.as_deref()?,
-                lot,
-                [x, z],
-                level,
-                routing.sea_level,
-                &routing.ponds,
-            )
-            .ok()?;
-        }
-        world_terrain_type(
-            level,
-            routing.heightmap.sample_height(x, z),
-            routing.sea_level?,
-        )
+        terrain_type_at(reader, package.as_deref(), x, z, level)
     };
     classify().unwrap_or_else(|| {
         record_unimplemented("World_GetTerrainTypeImpl");
         TERRAIN_WORLD
     })
+}
+
+/// Shared by the terrain native and replan, which already holds the reader lock.
+#[cfg(native_stubs)]
+fn terrain_type_at(
+    reader: &Reader,
+    package: Option<&oh_dbpf::Package>,
+    x: f32,
+    z: f32,
+    level: i32,
+) -> Option<i32> {
+    let routing = reader.routing.as_ref()?;
+    let lot = manager_for_position(
+        reader.global_object_group,
+        &reader.lot_ids,
+        Some(routing),
+        0,
+        [x, 0., z],
+    )?;
+    if lot != reader.global_object_group {
+        return crate::save_handles::terrain_type_on_lot(
+            package?,
+            lot,
+            [x, z],
+            level,
+            routing.sea_level,
+            &routing.ponds,
+        )
+        .ok()?;
+    }
+    world_terrain_type(
+        level,
+        routing.heightmap.sample_height(x, z),
+        routing.sea_level?,
+    )
 }
 
 /// `World_GetTerrainHeightImpl` for level 0 with lots: the floor of the lot
@@ -2480,7 +2532,7 @@ fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) ->
 /// map, which TS3W fills from every `316C78F2` resource by instance
 /// (`0xC92400`) and searches in instance order.
 #[cfg(native_stubs)]
-fn foundation_kind(product: i32) -> Result<Option<u32>> {
+pub(crate) fn foundation_kind(product: i32) -> Result<Option<u32>> {
     use oh_formats::catalog_foundation as cfnd;
 
     let vfs = crate::resources::player_vfs()?;
@@ -3568,7 +3620,15 @@ pub(crate) fn add_stair_portals(guid: u64) -> i8 {
 /// already holds that portal of the owner, as saved lots do on load. Otherwise
 /// it adds the portal to the lot (`0x6379E0`) and returns a new non-zero handle.
 #[cfg(native_stubs)]
-pub(crate) fn add_portal(owner: u64, start: [f32; 3], end: [f32; 3], cost: f32) -> u32 {
+pub(crate) fn add_portal(
+    owner: u64,
+    start: [f32; 3],
+    end: [f32; 3],
+    cost: f32,
+    tag: u32,
+    flags: i32,
+    permissions: u64,
+) -> u32 {
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let Ok(mut readers) = READERS.lock() else {
         return 0;
@@ -3597,21 +3657,19 @@ pub(crate) fn add_portal(owner: u64, start: [f32; 3], end: [f32; 3], cost: f32) 
             start: from,
             end: to,
         };
-        Some(reader.routing.as_mut()?.add_portal(lot, portal))
+        Some(
+            reader
+                .routing
+                .as_mut()?
+                .add_portal(lot, portal)
+                .then_some(portal),
+        )
     });
     match added {
-        Some(true) => {
-            reader.portal_handles.push(CreatedPortal {
-                lot,
-                handle_live: true,
-                variations: Vec::new(),
-            });
-            u32::try_from(reader.portal_handles.len())
-                .ok()
-                .filter(|index| *index <= PORTAL_HANDLE_INDEX)
-                .map_or(0, |index| PORTAL_HANDLE_TYPE | index)
-        }
-        Some(false) => 0,
+        Some(Some(portal)) => reader
+            .portal_edits
+            .add(lot, portal, tag, flags, permissions),
+        Some(None) => 0,
         None => {
             *reader
                 .unimplemented
@@ -3622,42 +3680,13 @@ pub(crate) fn add_portal(owner: u64, start: [f32; 3], end: [f32; 3], cost: f32) 
     }
 }
 
-/// Handle type byte of route portals: `0x74D43D` rejects any other.
-#[cfg(native_stubs)]
-const PORTAL_HANDLE_TYPE: u32 = 0x2800_0000;
-#[cfg(native_stubs)]
-const PORTAL_HANDLE_INDEX: u32 = 0x00ff_ffff;
-
-/// A portal created by `RouteManager_AddPortal` during this session.
-#[cfg(native_stubs)]
-struct CreatedPortal {
-    lot: u64,
-    /// The handle still resolves; destroying it leaves the portal on the lot.
-    handle_live: bool,
-    /// Alternative start and end pairs with their CAS availability flags.
-    variations: Vec<([oh_formats::lot_routing::PortalEndpoint; 4], u64)>,
-}
-
-#[cfg(native_stubs)]
-fn live_portal_handle(portals: &[CreatedPortal], handle: u32) -> Option<usize> {
-    if handle & !PORTAL_HANDLE_INDEX != PORTAL_HANDLE_TYPE {
-        return None;
-    }
-    (handle & PORTAL_HANDLE_INDEX)
-        .checked_sub(1)
-        .and_then(|index| usize::try_from(index).ok())
-        .filter(|&index| portals.get(index).is_some_and(|portal| portal.handle_live))
-}
-
 /// `RouteManager_DestroyPortalHandle` (`0x74B380`): removes the handle from the
 /// handle table and releases its reference; the lot keeps the portal.
 #[cfg(native_stubs)]
 pub(crate) fn destroy_portal_handle(handle: u32) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
-            if let Some(index) = live_portal_handle(&reader.portal_handles, handle) {
-                reader.portal_handles[index].handle_live = false;
-            }
+            reader.portal_edits.destroy_handle(handle);
         }
     }
 }
@@ -3678,7 +3707,7 @@ pub(crate) fn add_portal_location_variation(
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let Some(index) = live_portal_handle(&reader.portal_handles, handle) else {
+    let Some(handle_lot) = reader.portal_edits.handle_lot(handle) else {
         return 0;
     };
     let Some(lot) = manager_for_position(
@@ -3690,7 +3719,7 @@ pub(crate) fn add_portal_location_variation(
     ) else {
         return 0;
     };
-    if lot != reader.portal_handles[index].lot {
+    if lot != handle_lot {
         return 0;
     }
     let endpoints = package.as_deref().and_then(|package| {
@@ -3707,10 +3736,11 @@ pub(crate) fn add_portal_location_variation(
             .or_default() += 1;
         return 0;
     };
-    reader.portal_handles[index]
-        .variations
-        .push((endpoints, availability));
-    1
+    i8::from(
+        reader
+            .portal_edits
+            .add_variant(handle, endpoints, availability),
+    )
 }
 
 #[cfg(native_stubs)]
@@ -3733,7 +3763,11 @@ pub(crate) fn remove_portals(guid: u64) -> i8 {
         .get(&guid)
         .map_or(object.group, |location| location.lot);
     if let Some(routing) = reader.routing.as_mut() {
-        return i8::from(routing.remove_portals(lot, guid));
+        let removed = routing.remove_portals(lot, guid);
+        if removed {
+            reader.portal_edits.remove(lot, guid);
+        }
+        return i8::from(removed);
     }
     *reader
         .unimplemented
@@ -3795,7 +3829,11 @@ pub(crate) fn set_portal_cost(guid: u64, cost: f32) -> i8 {
     };
     let lot = object.group;
     if let Some(routing) = reader.routing.as_mut() {
-        return i8::from(routing.set_portal_cost(lot, guid, cost));
+        let changed = routing.set_portal_cost(lot, guid, cost);
+        if changed {
+            reader.portal_edits.set_cost(lot, guid, cost);
+        }
+        return i8::from(changed);
     }
     *reader
         .unimplemented
@@ -4034,27 +4072,37 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
     }
 }
 
+impl Reader {
+    /// Resolve the current location without re-entering the reader lock.
+    pub(crate) fn resolved_location(
+        &self,
+        guid: u64,
+        location: NativeLocation,
+    ) -> Option<(u64, i32, i32)> {
+        #[cfg(any(native_stubs, test))]
+        if self.dynamic.contains_key(&guid) && !self.locations.contains_key(&guid) {
+            return Some((0, location.level, -1));
+        }
+        if unplaced_location(location) {
+            #[cfg(native_stubs)]
+            let lot = self.inventory_managers.get(&guid).copied().unwrap_or(0);
+            #[cfg(not(native_stubs))]
+            let lot = 0;
+            return Some((lot, location.level, -1));
+        }
+        let placed = self.locations.get(&guid)?;
+        Some((placed.lot, placed.level, i32::from(placed.room?)))
+    }
+}
+
 /// Returns the verified saved lot, level and room in the native output format.
 pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
     let mut readers = READERS.lock().ok()?;
     let reader = readers.active.as_mut()?;
     let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
     let location = object.location?;
-    #[cfg(any(native_stubs, test))]
-    if reader.dynamic.contains_key(&guid) && !reader.locations.contains_key(&guid) {
-        return Some((0, location.level, -1));
-    }
-    if unplaced_location(location) {
-        #[cfg(native_stubs)]
-        let lot = reader.inventory_managers.get(&guid).copied().unwrap_or(0);
-        #[cfg(not(native_stubs))]
-        let lot = 0;
-        return Some((lot, location.level, -1));
-    }
-    if let Some(placed) = reader.locations.get(&guid) {
-        if let Some(room) = placed.room {
-            return Some((placed.lot, placed.level, i32::from(room)));
-        }
+    if let Some(resolved) = reader.resolved_location(guid, location) {
+        return Some(resolved);
     }
     {
         use std::io::Write;
@@ -6469,7 +6517,7 @@ mod tests {
             fixture(true, false, placed)?,
             [binding],
             vec![
-                Some(SavedPayload::Route(Box::new(route))),
+                Some(SavedPayload::Route(Box::new(route).into())),
                 Some(SavedPayload::Driver(Box::new(driver))),
             ],
             59,
@@ -6530,10 +6578,29 @@ mod tests {
             with_route(other_route, |item| item.get_option(0x10, false)),
             Some(false)
         );
+        #[cfg(native_stubs)]
+        {
+            let mut readers = READERS.lock().unwrap();
+            routes::tests::check_mounted_search(readers.active.as_mut().unwrap(), route, guid);
+            drop(readers);
+            routes::tests::check_reentrant_portal_event(route);
+        }
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
         let appearance =
             oh_world::native_objects::appearance::Appearance::from_catalog(false, false);
         let first = stage_object(jazz, None, None, false, appearance)?;
+        #[cfg(native_stubs)]
+        {
+            assert_eq!(slot_enabled(first.guid, 5), 0);
+            assert_eq!(enable_slot(first.guid, 5, 0), 0);
+            let empty = stage_object(jazz, None, Some(None), true, appearance)?;
+            assert_eq!(enable_slot(empty.guid, 5, 0), 1);
+            assert_eq!(slot_enabled(empty.guid, 5), 1);
+            assert_eq!(enable_slot(empty.guid, 0, 0), 1);
+            assert_eq!(slot_enabled(empty.guid, 0), 1);
+            rollback_object(empty);
+            assert_eq!(slot_enabled(empty.guid, 0), 0);
+        }
         assert_eq!(detach_from_parent(first.guid), 0);
         assert_eq!(parent_id(first.guid), 0);
         assert_eq!(first.guid & 15, 0);
@@ -6548,7 +6615,7 @@ mod tests {
             type_id: oh_formats::lot::RSLT_TYPE,
             ..jazz
         };
-        let created = stage_object(jazz, None, Some(slot_resource), true, appearance)?;
+        let created = stage_object(jazz, None, Some(Some(slot_resource)), true, appearance)?;
         assert_ne!(created.guid, first.guid);
         assert!(publish_object(created));
         assert_eq!(detach_from_parent(created.guid), 0);

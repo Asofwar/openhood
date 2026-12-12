@@ -1,21 +1,19 @@
-//! Candidates of a slot array destination (`0x7596E0`).
+//! Slot array candidates.
 //!
-//! Each listed slot of the target object becomes one candidate at the slot's
-//! world position, facing along the slot's Z row. A candidate in a pool of
-//! the object's lot (`0xB01390`) is accepted at once; any other one goes
-//! through the slot test `0x831530`, which may reject it and name a blocking
-//! object. The destination answers true when the shared accepted list is not
-//! empty; otherwise it records the last blocker that still has a Transform,
-//! and `0x751FF0` reports it. The Russian specification is the "Слотовая
-//! цель" section of `docs/scriptcore/RouteSearch.md`.
+//! Each available slot supplies its world position and Z direction. Points in a
+//! pool on the object's lot are accepted immediately. The slot test may reject
+//! other points and name a blocking object. If the shared accepted list stays
+//! empty, generation reports the last blocker when it still has a Transform.
+//! See `docs/scriptcore/RouteSearch.md`.
 
 use crate::route_plan::Unsupported;
 
 use super::{options::RouteOptions, point::RoutePoint, SearchWorld};
 
-/// `RouteOption.BlockedByPeople | BlockedByDynamicFootprints`, passed to `0x831530`.
+/// `RouteOption.BlockedByPeople | BlockedByDynamicFootprints` for the slot
+/// test.
 const SLOT_BLOCKING_OPTIONS: u64 = 0x1004;
-/// `0x624150`: path types whose slot goals stand on the world water.
+/// Path types that put slot goals at the world's water level.
 const WATER_PATH_TYPES: [u32; 3] = [0x4100, 0x4200, 0x4300];
 
 /// A slot array destination as the native object holds it.
@@ -31,23 +29,23 @@ pub(crate) struct SlotDestination<'a> {
     pub(crate) reference: u64,
     /// `+0x48`: the object that owns the slots.
     pub(crate) object: u64,
-    /// `+0x50`: passed to `0x76F0A0`.
+    /// Slot type (`+0x50`) used to snap points to a portal.
     pub(crate) slot_type: u32,
-    /// `+0x54`: snap the slot points through `0x76F0A0`.
+    /// Snap slot points to a portal when `+0x54` is set.
     pub(crate) snap: bool,
 }
 
-/// Arguments of the slot test `0x831530`.
+/// Inputs to the slot obstruction test.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SlotGoalCheck {
     /// The candidate as built so far (weight, level, slot hash and tag set).
     pub(crate) point: RoutePoint,
     pub(crate) object: u64,
-    /// The lot under the object (`0x74BE50`).
+    /// Lot under the target object.
     pub(crate) lot: Option<u64>,
     pub(crate) path_type: u32,
     pub(crate) options: RouteOptions,
-    /// `0x81C880(0x1004)` of the primary bank.
+    /// Whether the primary option bank intersects `0x1004`.
     pub(crate) blocking: bool,
     /// Destination `+0x40`.
     pub(crate) reference: u64,
@@ -66,15 +64,15 @@ pub(crate) struct SlotGoalVerdict {
 pub(crate) struct SlotCandidates {
     pub(crate) accepted: Vec<RoutePoint>,
     pub(crate) rejected: Vec<RoutePoint>,
-    /// The last named blocker, kept only when it exists with a Transform
-    /// (`0x74B9B0`); `0x751FF0` reports it when no destination succeeds.
+    /// Last named blocker, retained only if it has a Transform and reported
+    /// when no destination succeeds.
     pub(crate) blocker: Option<u64>,
 }
 
-/// `0x959060`: the world matrix of a rotation `q` and position `p`, rows
-/// X, Y, Z and translation, built in the native lane order from `s = q·√2`.
+/// World matrix from rotation `q` and position `p`. Build X, Y, Z and
+/// translation rows in native lane order using `s = q·√2`.
 pub(crate) fn object_matrix(q: [f32; 4], p: [f32; 4]) -> [[f32; 4]; 4] {
-    // `0x1044818`.
+    // Quaternion scale applied before the pairwise products.
     const SQRT_2: f32 = std::f32::consts::SQRT_2;
     let s = q.map(|lane| lane * SQRT_2);
     let a = s.map(|lane| -lane * lane + 0.5);
@@ -93,7 +91,7 @@ pub(crate) fn object_matrix(q: [f32; 4], p: [f32; 4]) -> [[f32; 4]; 4] {
 }
 
 /// A row vector times a matrix, summed as `((y·M1 + x·M0) + z·M2) + w·M3`.
-fn transform_row(row: [f32; 4], matrix: &[[f32; 4]; 4]) -> [f32; 4] {
+pub(super) fn transform_row(row: [f32; 4], matrix: &[[f32; 4]; 4]) -> [f32; 4] {
     std::array::from_fn(|lane| {
         row[1] * matrix[1][lane]
             + row[0] * matrix[0][lane]
@@ -102,7 +100,7 @@ fn transform_row(row: [f32; 4], matrix: &[[f32; 4]; 4]) -> [f32; 4] {
     })
 }
 
-/// `0x7596E0`: the candidates of a slot array destination.
+/// Generate candidates for the listed slots.
 pub(crate) fn generate<W: SearchWorld>(
     destination: &SlotDestination<'_>,
     path_type: u32,
@@ -119,11 +117,11 @@ pub(crate) fn generate<W: SearchWorld>(
         return Ok(out);
     };
     let matrix = object_matrix(rotation, position);
-    // `0x74BE50` of the object position names its lot; the level is unused.
+    // Only the lot under the object matters here. Its level is unused.
     let lot = world.lot_at(position[0], position[2]);
     let mut blocker = 0;
     for &(slot_hash, slot_weight) in destination.slots {
-        // `0x951420`; slots with flag bit 0 are skipped.
+        // The lookup skips missing slots and slots with flag bit 0 set.
         let Some(local) = world.slot_matrix(object, slot_hash)? else {
             continue;
         };

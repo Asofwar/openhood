@@ -121,7 +121,7 @@ pub(super) fn near_lot(local: [[f32; 3]; 2], bounds: [f32; 4], reach: f32) -> bo
 }
 
 #[cfg(native_stubs)]
-mod bridge {
+pub(super) mod bridge {
     use super::super::line_of_sight::{
         self, IndexItem, SightHit, SightWorld, Unsupported, ENABLED, LINE_OF_SIGHT_MASK,
     };
@@ -250,7 +250,7 @@ mod bridge {
     /// so a key without an exact match takes the proxy of its instance when
     /// all mounted copies share one key.
     /// A null key keeps the Model component's initial bounds (`0x94AA60`).
-    fn model_bounds(key: Tgi) -> Option<[[f32; 3]; 2]> {
+    pub(in crate::saved_native_reader) fn model_bounds(key: Tgi) -> Option<[[f32; 3]; 2]> {
         type Bounds = Option<[[f32; 3]; 2]>;
         static CACHE: OnceLock<Mutex<HashMap<Tgi, Bounds>>> = OnceLock::new();
         if key.instance == 0 {
@@ -273,6 +273,13 @@ mod bridge {
         });
         cache.lock().ok()?.insert(key, bounds);
         bounds
+    }
+
+    pub(in crate::saved_native_reader) fn ray_state(
+        reader: &Reader,
+        guid: u64,
+    ) -> Option<BodyState> {
+        query_state(reader, guid).map(|(body, _)| body)
     }
 
     fn lot_has_roof(lot: u64) -> Option<bool> {

@@ -1,19 +1,13 @@
-//! Portal-level searches of the TS3W lot planner.
+//! Portal A* and uniform-cost flood for a lot.
 //!
-//! * `0x63E340` — A* between two portal-graph nodes; returns the portal
-//!   transitions of the path and the node closest to the goal;
-//! * `0x63EC40` — flood (uniform cost) from one node collecting the reachable
-//!   members of a target set;
-//! * `0x6274D0` — the A* heuristic, `0x626540` — node positions.
+//! A* returns portal transitions and the closest node to the goal. Flood
+//! collects reachable target nodes. Both searches encode nodes as
+//! `(area << 16) | portal`. The high half indexes 0x44-byte area records at
+//! `+0x90`. The low half selects a local portal or the context's start
+//! (`0xFFFE`) or goal (`0xFFFF`).
 //!
-//! A node id is `(area << 16) | portal`: the high half indexes the area table
-//! of the planner world (`+0x90`, 0x44-byte records), the low half a portal
-//! of that area. The low halves `0xFFFE` and `0xFFFF` are the search start
-//! and goal points held in the search context.
-//!
-//! Neighbors (`0x63DF60`) and edge costs (`0x634500`) come from
-//! [`PortalGraph`]; [`AreaGraph`] answers them with the ports in
-//! `portal_neighbors` and `portal_cost`.
+//! [`PortalGraph`] supplies positions, neighbors and edge costs. [`AreaGraph`]
+//! uses `portal_neighbors` and `portal_cost` for these queries.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -25,13 +19,12 @@ use super::portal_neighbors::{self, PortalAreas};
 pub(crate) const START_PORTAL: u16 = 0xFFFE;
 /// Low half of the goal point node.
 pub(crate) const GOAL_PORTAL: u16 = 0xFFFF;
-/// `0xFEB5B0`: an edge cost at or above this blocks the edge.
+/// An edge at or above this cost is blocked.
 const BLOCKED_COST: f64 = 1.0e6;
-/// `0xFBBFF0`: weight of the squared level difference in the heuristic.
+/// Weight of the squared level difference in the heuristic.
 const LEVEL_WEIGHT: f64 = 9.0;
 
-/// Position of a graph node as `0x626540` returns it: two coordinates and
-/// the level (`+0x00`, `+0x04`, `+0x08`).
+/// Graph node coordinates and level (`+0x00`, `+0x04`, `+0x08`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct NodePoint {
     pub(crate) x: f32,
@@ -39,12 +32,11 @@ pub(crate) struct NodePoint {
     pub(crate) level: i32,
 }
 
-/// The search object `this` of `0x63E340`/`0x63EC40`, read and updated by
-/// the neighbor function `0x63DF60`.
+/// Search state shared with neighbor enumeration during A* and flood.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PortalContext {
-    /// `+0x04`: portal linked to the start point, resolved lazily by
-    /// `0x633FA0` while it holds `0xFFFE`; `0xFFFF` means none.
+    /// Start portal (`+0x04`). Resolve on demand while `0xFFFE`, with `0xFFFF`
+    /// indicating no link.
     pub(crate) start_link: u16,
     /// `+0x06`: the same for the goal point.
     pub(crate) goal_link: u16,
@@ -58,20 +50,18 @@ pub(crate) struct PortalContext {
 
 /// The portal graph the searches walk. Implemented by the planner world.
 pub(crate) trait PortalGraph {
-    /// `0x626540` for an ordinary node: the portal `node & 0xFFFF` of the
-    /// area record `node >> 16` (table `+0x90`), position from
-    /// `0x64E910(portal, job, side, 0)` where `side` is set when the portal's
-    /// area `+0x48` equals the node's area or bit 1 of `+0x58` is set.
-    /// `None` (no such area or portal) reads the zero point `0x11CF004`.
+    /// Look up portal `node & 0xFFFF` of area `node >> 16` in table `+0x90`.
+    /// Select its end for the job with second-end flag 0. Use side one if
+    /// `+0x48` equals this area or bit 1 of `+0x58` is set. A missing area or
+    /// portal gives `None`, interpreted as the zero point.
     fn portal_point(&self, node: u32) -> Option<NodePoint>;
-    /// `0x63DF60(context, cache, world, node, out, check)`: appends the
-    /// neighbors of `node` to `out` in native order.
+    /// Append neighbors of `node` to `out` in native order.
     fn neighbors(&self, context: &mut PortalContext, node: u32, check: bool, out: &mut Vec<u32>);
-    /// `0x634500(context, cache, world, from, to, key)`: the x87 edge cost.
+    /// Edge cost for the search context and key in x87 precision.
     fn edge_cost(&self, context: &PortalContext, from: u32, to: u32, key: u64) -> f64;
 }
 
-/// `0x626540`: position of any node of a search.
+/// Resolve a portal position or one of the search endpoints.
 pub(crate) fn node_point<G: PortalGraph>(
     graph: &G,
     context: &PortalContext,
@@ -90,8 +80,8 @@ pub(crate) fn node_point<G: PortalGraph>(
     }
 }
 
-/// `0x6274D0`: `sqrt(dx² + dz² + 9·dlevel²)` on the x87 stack (53-bit
-/// precision, which `f64` reproduces for these operations).
+/// Estimate `sqrt(dx² + dz² + 9·dlevel²)` with the 53-bit precision of the x87
+/// operations, represented here by `f64`.
 pub(crate) fn heuristic<G: PortalGraph>(
     graph: &G,
     context: &PortalContext,
@@ -219,7 +209,7 @@ impl Search {
     }
 }
 
-/// Inputs of `0x63E340` that are not graph data.
+/// Inputs to portal A* apart from the graph.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PortalRequest {
     /// Arguments 3 and 4: start and goal points (context `+0x08`, `+0x14`).
@@ -233,12 +223,12 @@ pub(crate) struct PortalRequest {
     /// Arguments 10 and 11 (context `+0x04`, `+0x06`).
     pub(crate) start_link: u16,
     pub(crate) goal_link: u16,
-    /// `0x81C920(0x8294E0(world, job))`: the 64-bit value at `+0x78` of the
-    /// job's object, zero without one; passed to every edge cost.
+    /// 64-bit field `+0x78` of the job's filter object, or zero when absent.
+    /// Every edge cost uses this key.
     pub(crate) cost_key: u64,
 }
 
-/// Outputs of `0x63E340`.
+/// Portal transitions and closest node returned by A*.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PortalPath {
     /// Return value: the goal was popped from the open list.
@@ -250,11 +240,9 @@ pub(crate) struct PortalPath {
     pub(crate) context: PortalContext,
 }
 
-/// `0x63E340`: A* from `start` to `goal` over the portal graph.
-///
-/// On success the area changes of the path are appended to `transitions`
-/// (argument 7) as `(exit, entry)` pairs walking back from the goal, and
-/// then the whole vector is reversed, as the native code does.
+/// Run A* from `start` to `goal`. On success trace area changes backwards, then
+/// reverse all of `transitions` (argument 7) to obtain `(exit, entry)` pairs in
+/// path order.
 pub(crate) fn find_path<G: PortalGraph>(
     graph: &G,
     request: &PortalRequest,
@@ -316,13 +304,9 @@ pub(crate) fn find_path<G: PortalGraph>(
     }
 }
 
-/// The reconstruction of `0x63E340`: from the goal back to the start, a
-/// change of the high half between a node and its parent appends the node
-/// and then the parent. A missing parent reads as 0 (`0xB34440` inserts a
-/// zero entry).
-///
-/// TS3W would loop forever on a parent chain that never reaches the start;
-/// OpenHood stops after as many steps as there are parents.
+/// Follow parents from the goal to the start. Whenever the high halves differ,
+/// append the node and then its parent. A missing parent reads as 0. Bound
+/// traversal by the parent count to stop cycles.
 fn trace_back(search: &Search, start: u32, goal: u32, out: &mut Vec<u32>) {
     let mut node = goal;
     let mut steps = 0usize;
@@ -338,13 +322,11 @@ fn trace_back(search: &Search, start: u32, goal: u32, out: &mut Vec<u32>) {
     out.reverse();
 }
 
-/// `0x63EC40`: uniform-cost flood from `start` (argument 3) that inserts
-/// every popped member of `targets` (argument 4) into `found` (argument 5).
-///
-/// Returns the size of `found` when it is not empty; otherwise `-1` when
-/// some edge was blocked (cost at least `1e6`), else 0. The context gets
-/// `start_link = start & 0xFFFF`, `goal_link = 0xFFFF`, both points at the
-/// start node and `goal_area = 0xFFFF`.
+/// Flood by uniform cost from `start` (argument 3). Insert popped members of
+/// `targets` (4) into `found` (5). Return the size of `found` including prior
+/// entries. If empty, return `-1` when any edge was blocked (cost at least
+/// `1e6`), otherwise 0. Initialize `start_link = start & 0xFFFF`,
+/// `goal_link = 0xFFFF`, both points at the start and `goal_area = 0xFFFF`.
 pub(crate) fn flood<G: PortalGraph>(
     graph: &G,
     start: u32,
@@ -393,15 +375,14 @@ pub(crate) fn flood<G: PortalGraph>(
     }
 }
 
-/// The portal graph of a planner world with every graph query ported:
-/// node positions (`0x626540`), neighbors (`0x63DF60`) and edge costs
-/// (`0x634500`).
+/// Portal graph backed by the world's area table, neighbor walk and edge cost
+/// queries.
 pub(crate) struct AreaGraph<'w, W>(pub(crate) &'w W);
 
 impl<W: PortalAreas + PortalCostWorld> PortalGraph for AreaGraph<'_, W> {
-    /// `0x626540` for an ordinary node: the portal's end on the node's side
-    /// (its first side is the node's area, or the portal shares its ends)
-    /// for the job's path type (`0x64E910(job, side, 0)`).
+    /// Select the portal end for the job's path type with second-end flag 0.
+    /// Use side one if it matches the node's area or the portal shares its
+    /// ends.
     fn portal_point(&self, node: u32) -> Option<NodePoint> {
         let area = (node >> 16) as u16;
         let portal = self.0.portal(area, (node & 0xFFFF) as u16)?;

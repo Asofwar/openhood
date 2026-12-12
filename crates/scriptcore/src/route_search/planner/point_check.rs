@@ -1,8 +1,5 @@
-//! The point check `0x6338A0`.
-//!
-//! The point classification core (`0x6320D0` -> `0x664B10` -> `0x66B600`)
-//! belongs to the world space code; this module sees it only through
-//! [`PointClass`].
+//! Point accessibility in a lot's routing space. [`PointClass`] supplies the
+//! quadtree lookup and classification.
 
 use super::portal_search::NodePoint;
 use super::portal_state::PortalCheckCache;
@@ -10,11 +7,15 @@ use crate::route_plan::Unsupported;
 
 /// The routing class of a point.
 pub(crate) trait PointClass {
-    /// `0x6320D0(lot, point)` then `0x66B600(cell, cache)`: the signed class
-    /// byte `+0x20` of the quadtree cell under `x`, `z` on `level` of the
-    /// lot. `None` when `0x6320D0` finds no cell (unknown lot, no quadtree
-    /// for the level, no cell).
-    fn point_class(&self, lot: u64, x: f32, z: f32, level: i32) -> Result<Option<i8>, Unsupported>;
+    /// Signed class byte (`+0x20`) of the quadtree cell at the point's X/Z and
+    /// level. Return `None` for an unknown lot, missing level tree or absent
+    /// cell.
+    fn point_class(
+        &self,
+        lot: u64,
+        point: NodePoint,
+        cache: &PortalCheckCache,
+    ) -> Result<Option<i8>, Unsupported>;
 }
 
 /// A class lets a route through when it is below 2 (unsigned comparison,
@@ -23,18 +24,16 @@ pub(crate) fn open_class(class: i8) -> bool {
     (i32::from(class) as u32) < 2 || class == 13
 }
 
-/// `0x6338A0(cache, lot, point)`: is the cell under the point open?
-///
-/// TS3W builds a new check cache with the plan parameters of `cache`
-/// (`+0x40`) for the class query; without a cell the answer is false.
+/// Check the point with the supplied cache's plan parameters (`+0x40`) in a
+/// fresh classification context. A missing cell is closed.
 pub(crate) fn point_open<W: PointClass>(
     world: &W,
-    _cache: &PortalCheckCache,
+    cache: &PortalCheckCache,
     lot: u64,
     point: NodePoint,
 ) -> Result<bool, Unsupported> {
     Ok(world
-        .point_class(lot, point.x, point.z, point.level)?
+        .point_class(lot, point, cache)?
         .is_some_and(open_class))
 }
 
@@ -48,11 +47,10 @@ mod tests {
         fn point_class(
             &self,
             lot: u64,
-            _: f32,
-            _: f32,
-            level: i32,
+            point: NodePoint,
+            _: &PortalCheckCache,
         ) -> Result<Option<i8>, Unsupported> {
-            let class = [0, 1, 2, 13, -1, 12][level as usize];
+            let class = [0, 1, 2, 13, -1, 12][point.level as usize];
             Ok((lot == 5).then_some(class))
         }
     }

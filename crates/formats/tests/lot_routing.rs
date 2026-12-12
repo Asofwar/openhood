@@ -70,6 +70,21 @@ fn transforms_with_saved_row_vector_affines_and_reads_boundary_portal_pair() {
 }
 
 #[test]
+fn placement_bounds_follow_all_references() {
+    let mut bytes = fixture();
+    bytes[12..16].copy_from_slice(&231u32.to_le_bytes());
+    bytes[211..215].copy_from_slice(&2u32.to_le_bytes());
+    bytes.splice(215..215, [11u32, 12].into_iter().flat_map(u32::to_le_bytes));
+    let placement = lot_routing::parse(&bytes).unwrap().placement();
+    assert_eq!(placement.local_bounds(), [-0.5, -0.5, 5.5, 7.5]);
+    bytes[211..215].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        lot_routing::parse(&bytes),
+        Err(lot_routing::Error::Placement)
+    ));
+}
+
+#[test]
 fn reads_costs_across_variable_length_records() {
     let mut bytes = fixture();
     let first = 16 + 223 + 8;
@@ -128,6 +143,34 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires an installed world in OPENHOOD_TEST_INSTALLED_WORLD"]
+fn restores_installed_lot_geometry_and_its_level_references() {
+    let file =
+        env::var_os("OPENHOOD_TEST_INSTALLED_WORLD").expect("set OPENHOOD_TEST_INSTALLED_WORLD");
+    let package = Package::open(PathBuf::from(file)).unwrap();
+    let mut lots = 0;
+    let mut levels = 0;
+    for entry in package
+        .entries()
+        .iter()
+        .filter(|e| e.tgi.type_id == types::LOT_LOCATION)
+    {
+        let bytes = package.read(entry).unwrap();
+        let routing = lot_routing::parse(&bytes).unwrap();
+        let geometry = routing
+            .geometry()
+            .unwrap_or_else(|e| panic!("{:016x}: {e}", entry.tgi.instance));
+        levels += routing
+            .levels(&geometry)
+            .unwrap_or_else(|e| panic!("{:016x}: {e}", entry.tgi.instance))
+            .len();
+        lots += 1;
+    }
+    eprintln!("{lots} lot registers, {levels} routing levels");
+    assert!(lots > 0 && levels > 0);
 }
 
 #[test]
