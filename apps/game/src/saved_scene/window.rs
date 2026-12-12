@@ -258,7 +258,16 @@ impl Viewport {
                 egui::Key::Num3,
             ]
             .into_iter()
-            .position(|key| input.key_pressed(key))
+            .position(|key| {
+                // Pause toggles in Gameflow. A held key must not toggle every repeat.
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key { key: pressed, pressed: true, repeat: false, .. }
+                            if *pressed == key
+                    )
+                })
+            })
             .map_or(-1, |index| index as i32)
         })
     }
@@ -506,18 +515,44 @@ mod tests {
         }
     }
 
-    fn command(viewport: &mut Viewport, key: egui::Key) {
+    fn send_key(ctx: &egui::Context, viewport: &mut Viewport, event: egui::Event) -> i32 {
         let input = egui::RawInput {
-            events: vec![press(key)],
+            events: vec![event],
             ..Default::default()
         };
-        let mut output = egui::Context::default().run_ui(input, |ui| {
+        let mut speed = -1;
+        let mut output = ctx.run_ui(input, |ui| {
             let (_, response) =
                 ui.allocate_exact_size(egui::vec2(320., 180.), egui::Sense::click_and_drag());
             response.request_focus();
-            assert_eq!(viewport.controls(ui, &response), -1);
+            speed = viewport.controls(ui, &response);
         });
         output.textures_delta.clear();
+        speed
+    }
+
+    fn command(viewport: &mut Viewport, key: egui::Key) {
+        assert_eq!(
+            send_key(&egui::Context::default(), viewport, press(key)),
+            -1
+        );
+    }
+
+    #[test]
+    fn speed_commands_fire_once_per_press_including_a_second_pause() {
+        let ctx = egui::Context::default();
+        let mut viewport = Viewport::default();
+        let mut send = |event| send_key(&ctx, &mut viewport, event);
+        use egui::Key::{Num0, Num1, Num2, Num3};
+        for (key, speed) in [(Num0, 0), (Num0, 0), (Num1, 1), (Num2, 2), (Num3, 3)] {
+            assert_eq!(send(press(key)), speed);
+            assert_eq!(send(press(key)), -1, "held {key:?}");
+            let mut release = press(key);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            assert_eq!(send(release), -1);
+        }
     }
 
     #[test]

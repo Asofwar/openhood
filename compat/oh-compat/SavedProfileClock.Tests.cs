@@ -3,6 +3,8 @@ using System.Reflection;
 using OpenHood.Compat;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Utilities;
+using Gameflow = Sims3.Gameplay.Gameflow;
+using Speed = Sims3.SimIFace.Gameflow.GameSpeed;
 
 public static class SavedProfileClockTests
 {
@@ -160,6 +162,20 @@ public static class SavedProfileClockTests
             Require((int)Sims3.Gameplay.Gameflow.CurrentGameSpeed == level, "use the requested game speed");
         }
         Require(Sims3.Gameplay.Gameflow.UserRequests == 4, "preserve the user speed context");
+        VerifyManualSpeed(controls);
+
+        controls(0);
+        Gameflow.Locked = true;
+        var registerLive = workloadType.GetMethod("RegisterLive", PrivateStatic);
+        registerLive.Invoke(null, new object[]
+        {
+            fixture, fixture, saved, 1UL, new Func<bool>(() => ready), new Action(() => { }), false
+        });
+        prepare.Invoke(null, null);
+        Require(Gameflow.LastUserRequest == Speed.Normal && Gameflow.CurrentGameSpeed == Speed.Pause,
+            "a transition can keep the interactive window paused at startup");
+        finish.Invoke(null, null);
+        Gameflow.Locked = false;
 
         register.Invoke(null, new object[]
         {
@@ -170,6 +186,45 @@ public static class SavedProfileClockTests
         Rejects(() => advance.Invoke(null, new object[] { -1 }));
         finish.Invoke(null, null);
         Rejects(() => advance.Invoke(null, new object[] { -1 }));
+    }
+
+    private static void VerifyManualSpeed(Action<int> controls)
+    {
+        int requests = Gameflow.UserRequests;
+        controls(0);
+        Require(Gameflow.CurrentGameSpeed == Speed.Pause, "first zero pauses");
+
+        // Only Gameflow knows which speed to resume, including a change made
+        // by the scripts between window commands.
+        Gameflow.UserResult = Speed.Double;
+        controls(0);
+        Require(Gameflow.LastUserRequest == Speed.Pause && Gameflow.CurrentGameSpeed == Speed.Double,
+            "second zero passes Pause again and keeps the game's result");
+        Gameflow.UserResult = null;
+
+        Gameflow.Locked = true;
+        controls(0);
+        controls(3);
+        Require(Gameflow.CurrentGameSpeed == Speed.Double && Gameflow.UserRequests == requests + 4,
+            "leave locked commands to the game without forcing or retrying");
+        Gameflow.Locked = false;
+        controls(1);
+        Require(Gameflow.CurrentGameSpeed == Speed.Normal && Gameflow.UserRequests == requests + 5,
+            "the next input after unlocking still works");
+
+        foreach (int invalid in new[] { -1, 4 })
+        {
+            try
+            {
+                controls(invalid);
+                throw new InvalidOperationException("Invalid manual speed accepted.");
+            }
+            catch (ArgumentOutOfRangeException) { }
+        }
+        Require(Gameflow.UserRequests == requests + 5, "invalid commands never reach Gameflow");
+        Gameflow.FailUserCommand = true;
+        Rejects(() => controls(2));
+        Gameflow.FailUserCommand = false;
     }
 
     private static long Read(MethodInfo observe, object window)
@@ -253,6 +308,9 @@ namespace Sims3.Gameplay
         public static bool Locked { get; set; }
         public static int Requests { get; private set; }
         public static int UserRequests { get; private set; }
+        public static Speed LastUserRequest { get; private set; }
+        public static Speed? UserResult { get; set; }
+        public static bool FailUserCommand { get; set; }
         public static SimIFace.Gameflow.GameSpeed CurrentGameSpeed { get; private set; }
 
         public static void SetGameSpeed(SimIFace.Gameflow.GameSpeed speed, SetGameSpeedContext context)
@@ -260,7 +318,11 @@ namespace Sims3.Gameplay
             if (context == SetGameSpeedContext.User)
             {
                 ++UserRequests;
-                CurrentGameSpeed = speed;
+                LastUserRequest = speed;
+                if (FailUserCommand)
+                    throw new InvalidOperationException("The original speed handler failed.");
+                if (!Locked)
+                    CurrentGameSpeed = UserResult ?? speed;
                 return;
             }
             if (context != SetGameSpeedContext.Automation || speed != SimIFace.Gameflow.GameSpeed.Triple)

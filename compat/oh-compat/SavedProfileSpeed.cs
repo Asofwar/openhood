@@ -41,7 +41,10 @@ namespace OpenHood.Compat
                     throw new ArgumentOutOfRangeException("level");
                 object requested = speeds[level];
                 set.Invoke(null, new[] { requested, source });
-                if (!Equals(current.GetValue(null, null), requested))
+                // User input is a command. Gameflow can toggle Pause back to
+                // its saved speed or ignore a request while controls are locked.
+                // Automation must reach the exact speed before measurement.
+                if (requestContext != "User" && !Equals(current.GetValue(null, null), requested))
                     throw new InvalidOperationException("The original Gameflow did not enter " + requested + " speed.");
             };
         }
