@@ -32,6 +32,7 @@ use super::{
         world_ground::{CameraPaint, WorldGround},
         world_mesh::{self, Levels as WorldMeshLevels},
     },
+    interior_lightmaps,
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain_with_holes,
     structures::{self, prepare_structures_with_details, BuildingView, RoofVisibility, Structures},
@@ -1170,8 +1171,15 @@ fn prepare_open_lot(
         atlas_gable,
     )?
     .map(|structures| -> Result<_> {
-        let (mesh, issues) =
-            structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
+        // The room light solver is not wired in yet: room surfaces get ambient-only light maps.
+        let rooms = interior_lightmaps::LightmapRooms::new(&room_surfaces);
+        let (mesh, issues) = structures.upload_with_lightmaps(
+            device,
+            queue,
+            preview,
+            |key| load_texture(key, textures),
+            Some((&rooms, &interior_lightmaps::AmbientOnly)),
+        )?;
         structure_issues.extend(
             issues
                 .into_iter()

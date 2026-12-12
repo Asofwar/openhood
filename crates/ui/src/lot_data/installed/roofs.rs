@@ -130,33 +130,42 @@ impl RoofResources {
                 .find(|level| level.id == roof.level)
                 .context("missing gable wall elevation")?
                 .elevation;
-            let mut faces = Vec::new();
             for (end, outward) in [(roof.bounds.min[axis], -1.), (roof.bounds.max[axis], 1.)] {
                 let Some(chain) = end_edges(edges, roof, axis, end) else {
                     continue;
                 };
-                let source_faces = end_faces(
-                    &mesh,
-                    atlas,
-                    axis,
-                    (end as f32, outward),
-                    [roof.bounds.min[span_axis], roof.bounds.max[span_axis]].map(|n| n as f32),
-                    [base, base + roof.offset + rise],
-                );
-                if source_faces.is_empty() {
+                let side_faces = |outward| {
+                    end_faces(
+                        &mesh,
+                        atlas,
+                        axis,
+                        (end as f32, outward),
+                        [roof.bounds.min[span_axis], roof.bounds.max[span_axis]].map(|n| n as f32),
+                        [base, base + roof.offset + rise],
+                    )
+                };
+                let outer = side_faces(outward);
+                let Some(&([corner, ..], _)) = outer.first() else {
                     continue;
-                }
+                };
                 for index in chain {
                     used[index] = true;
                 }
-                faces.extend(source_faces);
-            }
-            if !faces.is_empty() {
-                walls.push(RoofWalls {
-                    roof_id: roof.id,
-                    material,
-                    faces,
-                });
+                // Both copies share the end plane. Each is drawn only from its own side,
+                // so the inner texture is seen from inside and they never fight for depth.
+                let origin = glam::Vec2::new(corner[0], corner[2]);
+                let mut normal = glam::Vec2::ZERO;
+                normal[axis] = outward;
+                for (faces, front) in [(outer, true), (side_faces(-outward), false)] {
+                    if !faces.is_empty() {
+                        walls.push(RoofWalls {
+                            roof_id: roof.id,
+                            material,
+                            faces,
+                            facing: Some((origin, normal, front)),
+                        });
+                    }
+                }
             }
         }
         let skipped = used.iter().filter(|used| !**used).count();
@@ -280,12 +289,13 @@ fn end_edges(edges: &[UpperEdge], roof: &RoofSpec, axis: usize, end: u32) -> Opt
         .collect()
 }
 
-/// Collects the distance-model gable triangles that face out of the roof end.
+/// Collects the distance-model gable triangles of one roof end whose winding faces `outward`.
 ///
-/// The model also stores an inward copy of each gable on the same plane. Building
-/// surfaces are drawn without culling, so keeping both makes the two copies fight
-/// for depth and leaves a dotted pattern of the inner texture on the outer wall.
-/// `plane` is the end coordinate and the sign of its outward direction.
+/// The model stores each gable twice on the same plane: an outer copy wound and textured
+/// for the outside and an inner copy for the inside. Building surfaces are drawn without
+/// GPU culling, so the caller keeps the copies in separate draw ranges that are each shown
+/// only from their own side; drawing both at once makes them fight for depth.
+/// `plane` is the end coordinate and the sign of the wanted facing direction.
 fn end_faces(
     mesh: &rcol::Mesh,
     atlas: Tgi,

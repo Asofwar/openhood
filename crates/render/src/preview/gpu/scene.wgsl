@@ -127,6 +127,17 @@ fn shade_exterior_material(
     return color.rgb * (ambient + direct * visibility) - direct_subtraction * direct;
 }
 
+// Lights a wall top cap like the game's WallTop effect: the exterior light of an
+// upward-facing surface (probe sampled along +Y plus the sun color times the
+// cosine to +Y), without shadows, then blended with the horizon color by fog.
+fn shade_wall_top(input: VertexOutput, color: vec4<f32>) -> vec3<f32> {
+    if color.a < 0.3 { discard; }
+    let up = vec3(0.0, 1.0, 0.0);
+    let light = exterior_lighting(up, up, 1.0);
+    let fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, input.world));
+    return mix(color.rgb * light, sunlight.terrain_fog_color.rgb, fog);
+}
+
 @fragment
 fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var bloom_alpha = 0.0;
@@ -136,10 +147,14 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
     }
     let color = sample_diffuse(input);
     let visibility = light_visibility(input.world);
+    let lighting = authored_material.alpha_test.z;
+    if lighting == 2.0 {
+        return encode_scene_lighting(shade_wall_top(input, color), bloom_alpha);
+    }
     var lit: vec3<f32>;
-    if authored_material.alpha_test.z != 0.0 {
-        // Room floors and wall sides use the game's interior light maps, which the viewer
-        // does not generate; they keep the probe-free model instead of exterior light.
+    if lighting != 0.0 {
+        // Room floors and wall sides without a light map (see `shaded_interior`) keep the
+        // probe-free model instead of exterior light.
         lit = shade_material_linear(
             input, color, front, sunlight.toward_light.xyz, visibility, 1.0, vec3(0.0),
         );
@@ -147,6 +162,32 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
         lit = shade_exterior_material(input, color, front, visibility, vec3(0.0));
     }
     return encode_scene_lighting(lit, bloom_alpha);
+}
+
+@vertex
+fn interior_vertex(
+    @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+    @location(9) lightmap_uv: vec2<f32>,
+) -> VertexOutput {
+    return transform_vertex(
+        position, normal, position_scale, sin_cos, uv, lightmap_uv, vec2(0.0, 0.3),
+    );
+}
+
+// Room floors and wall sides on the minimum shader level (InteriorFloor and InteriorWall):
+// diffuse times the light map plus its alpha times the room's InteriorBuildingAmbientColor.
+// Neither the sun nor the exterior probe reaches these surfaces. The wall-only constant
+// factors (material diffuse, highlightMultiplier, vertex factor) are 1 for lot walls here.
+@fragment
+fn shaded_interior(input: VertexOutput) -> @location(0) vec4<f32> {
+    let color = textureSample(diffuse, diffuse_sampler, input.uv);
+    let light = textureSampleLevel(
+        baked_lot_ao, material_bloom_sampler, input.secondary_uv * authored_material.alpha_test.w, 0.0,
+    );
+    if color.a < 0.3 { discard; }
+    let ambient = authored_material.bloom_and_tint.yzw;
+    return encode_scene_lighting(color.rgb * (light.rgb + light.a * ambient), 0.0);
 }
 
 struct FullBrightOutput {

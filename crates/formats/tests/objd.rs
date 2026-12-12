@@ -27,14 +27,16 @@ fn reads_localization_and_model_link_from_catalog_entry() {
 }
 
 #[test]
-fn reads_the_wall_placement_word_in_both_block_sizes() {
+fn reads_the_wall_placement_word_in_both_block_sizes_and_hides_sliding_wall_objects() {
     for version in [0x19, 0x21] {
         for (wall, cutouts, on_wall) in [
             (0, 0, false),
             (0x0002, 0, false),
-            (0xCC02, 0, true),
-            (0x4002, 0, true),
+            (0xCC02, 0, false),
+            (0x4002, 0, false),
             (0x2C002, 0, true),
+            (0x2CC02, 0, true),
+            (0xCC02, 2, true),
             (0x4000, 0, false),
             (0x24000, 0, false),
             (0x0002, 2, true),
@@ -47,7 +49,7 @@ fn reads_the_wall_placement_word_in_both_block_sizes() {
             assert_eq!(object.wall_cutouts.len(), usize::from(cutouts));
             assert_eq!(object.function_categories, 0x800);
             assert_eq!(
-                object.on_wall(),
+                object.hidden_by_lowered_walls(),
                 on_wall,
                 "{version:#x} {wall:#x} {cutouts}"
             );
