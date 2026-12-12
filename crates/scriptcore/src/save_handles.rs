@@ -1014,6 +1014,140 @@ pub(super) fn lot_location_on_lot(
     Ok((local.map(|value| value.floor() as i32), level, room))
 }
 
+/// Resource that fills a lot's `CurvedPoolManager` (`Lot+0x2C4`) when the lot
+/// loads (`0xAD5082` → `0xACE4A0` → `0xAC79E0` → `0xA5A3A0`).
+const CURVED_POOLS_TYPE: u32 = 0x0611_B0E7;
+
+/// Level search boundary when the lot has no water surface grid or the point
+/// lies outside it (`0xFC1478`).
+const NO_WATER_BOUNDARY: f32 = -10_000.0;
+
+/// `World_GetLotLocationAtFloorImpl` (`0x7850F0`) on an ordinary saved lot:
+/// the tile, the level `0xAB78B0` picks with its floor test on, and the room.
+///
+/// Levels are tried from the highest down. A level qualifies when the point
+/// lies above its floor less 0.075 and, above level 0, above the water surface
+/// boundary. A diving lot accepts levels up to 1 at once. Otherwise the tile
+/// must hold a floor (`0xA8FBE0`): on level 0 a set floor-mask sector, or any
+/// position off the tile grid; above it a sector with a pattern and a set mask
+/// sector. A curved pool under the point (`0xAD0A50`) sends the search down;
+/// only the curved-pool resource fills that manager, so a lot without it never
+/// has one. The lowest level is the fallback.
+pub(super) fn lot_location_at_floor_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+    definition: i32,
+) -> Result<([i32; 2], i32, i16)> {
+    use lot::{floors, rooms};
+
+    ensure!(
+        !package
+            .entries()
+            .iter()
+            .any(|entry| entry.tgi.type_id == CURVED_POOLS_TYPE && entry.tgi.instance == lot_id),
+        "curved pools on the lot are not supported"
+    );
+    let read = |key| read_lot_resource(package, key);
+    let bytes = read(Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: lot_id,
+    })?;
+    let desc = lot::parse_description(&bytes)?;
+    let diving_lot = (desc.class, desc.subtype) == (1, Some(0x50));
+    let frame = NativeGroupFrame {
+        origin: desc.origin,
+        heading: desc.heading,
+    };
+    let footprint = SavedLotFootprint {
+        frame,
+        dimensions: desc.dimensions,
+        level_range: desc.level_range,
+    };
+    let [x, z] = footprint.local_position(position);
+    let y = position[1] - desc.origin[1];
+    let [width, depth] = desc.dimensions;
+    let [lowest, highest] = desc.level_range;
+    let levels = u32::try_from(i64::from(highest) - i64::from(lowest) + 1)?;
+    let height_bytes = read(floors::height_grid_key(lot_id))?;
+    let heights = floors::HeightGrid::parse(&height_bytes)?;
+    ensure!(
+        heights.dimensions() == [width + 1, depth + 1, levels],
+        "lot elevation grid does not match LDES"
+    );
+    let inside = (0.0..=width as f32).contains(&x) && (0.0..=depth as f32).contains(&z);
+    let water = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == floors::terrain_grid_key(lot_id));
+    let boundary = match water {
+        Some(entry) if !diving_lot && inside => {
+            let water_bytes = package.read(entry)?;
+            let grid = floors::TerrainGrid::parse(&water_bytes)?;
+            ensure!(
+                grid.dimensions() == [width + 1, depth + 1],
+                "lot water surface grid does not match LDES"
+            );
+            let height = grid
+                .height([x, z])
+                .context("missing water surface height at position")?;
+            (height + f64::from(FLOOR_SNAP)) as f32
+        }
+        _ => NO_WATER_BOUNDARY,
+    };
+    let mask_bytes = read(floors::floor_mask_key(lot_id))?;
+    let mask = floors::FloorMask::parse(&mask_bytes)?;
+    let pattern_bytes = read(floors::floor_pattern_key(lot_id))?;
+    let patterns = floors::FloorPatterns::parse(&pattern_bytes)?;
+    // `cvttss2si`, kept as the signed byte of the tile coordinate.
+    let tile = [x as i32 as i8 as i32, z as i32 as i8 as i32];
+    let on_grid = (0..width as i32).contains(&tile[0]) && (0..depth as i32).contains(&tile[1]);
+    let floor_present = |level: i32, layer: u32| -> Result<bool> {
+        if level == 0 {
+            ensure!(!desc.houseboat, "houseboat floor test is not supported");
+            if !on_grid {
+                return Ok(true);
+            }
+            return Ok(mask.sectors(tile, layer).unwrap_or(0) != 0);
+        }
+        if !on_grid {
+            return Ok(false);
+        }
+        let patterned = (0..4).any(|sector| {
+            patterns
+                .pattern(tile, layer, sector)
+                .is_some_and(|p| p != 0)
+        });
+        Ok(patterned && mask.sectors(tile, layer).unwrap_or(0) != 0)
+    };
+    let limit = f64::from(y) + f64::from(FLOOR_SNAP);
+    let mut chosen = lowest;
+    for layer in (0..levels).rev() {
+        let level = lowest + i32::try_from(layer)?;
+        let floor = heights
+            .height([x, z], layer)
+            .context("missing floor height at position")?;
+        if limit <= floor || (level > 0 && y <= boundary) {
+            continue;
+        }
+        if (diving_lot && level <= 1) || floor_present(level, layer)? {
+            chosen = level;
+            break;
+        }
+    }
+    let bytes = read(rooms::definition_key(lot_id, definition))?;
+    let grid = rooms::parse(&bytes)?;
+    ensure!(
+        grid.dimensions() == [width, depth, levels],
+        "room grid does not match LDES"
+    );
+    let room = grid
+        .room([x, z], u32::try_from(chosen - lowest)?)
+        .unwrap_or(0);
+    Ok(([x.floor() as i32, z.floor() as i32], chosen, room))
+}
+
 /// `World_GetRoomIdImpl` (`0x785210`): the room of a definition at the corner
 /// of a lot tile. `0xAF9770` keeps the low byte of each floored coordinate,
 /// which `0xC05430` reads back signed, and the corner falls in the sector
@@ -2525,6 +2659,69 @@ mod tests {
                 .unwrap();
         }
         oh_dbpf::Package::from_bytes(writer.finish().unwrap()).unwrap()
+    }
+
+    /// [`terrain_lot`] with floor masks and patterns: `upper` puts a patterned,
+    /// masked floor on tile (0, 0) of level 1.
+    fn floored_lot(upper: bool, curved_pools: bool) -> oh_dbpf::Package {
+        let base = terrain_lot(0.0, Some(-5.0), 2, 0);
+        let mut writer = oh_dbpf::PackageWriter::new();
+        let patterns_key = lot::floors::floor_pattern_key(0x77);
+        for entry in base
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi != patterns_key)
+        {
+            writer
+                .add(entry.tgi, &base.read(entry).unwrap(), false)
+                .unwrap();
+        }
+        let header = |dims: [u32; 3]| {
+            let mut bytes = 1_u32.to_le_bytes().to_vec();
+            dims.iter().for_each(|v| bytes.extend(v.to_le_bytes()));
+            bytes
+        };
+        let mut mask = header([2, 2, 2]);
+        mask.extend((0..8).map(|index| if index == 4 && upper { 0x03 } else { 0 }));
+        let mut patterns = header([2, 2, 2]);
+        patterns.extend(
+            (0..32)
+                .map(|index| u16::from(index == 16 && upper))
+                .flat_map(u16::to_le_bytes),
+        );
+        writer
+            .add(lot::floors::floor_mask_key(0x77), &mask, false)
+            .unwrap();
+        writer.add(patterns_key, &patterns, false).unwrap();
+        if curved_pools {
+            let key = Tgi {
+                type_id: CURVED_POOLS_TYPE,
+                group: 0,
+                instance: 0x77,
+            };
+            writer.add(key, &[0; 4], false).unwrap();
+        }
+        oh_dbpf::Package::from_bytes(writer.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn located_floor_level_is_the_highest_level_with_a_floor_under_the_point() {
+        let locate = |package: &oh_dbpf::Package| {
+            lot_location_at_floor_on_lot(package, 0x77, [0.5, 8.5, 0.25], 0)
+        };
+        // Level 1 has a floor on the tile: the point stands on it.
+        assert_eq!(locate(&floored_lot(true, false)).unwrap(), ([0, 0], 1, 0));
+        // Without it the search falls through to the ground floor and its room.
+        assert_eq!(locate(&floored_lot(false, false)).unwrap(), ([0, 0], 0, 2));
+        // The plain room-level search picks level 1 either way.
+        assert_eq!(
+            lot_location_on_lot(&floored_lot(false, false), 0x77, [0.5, 8.5, 0.25], 0)
+                .unwrap()
+                .1,
+            1
+        );
+        // Curved pools may lower the level; their geometry is not modelled.
+        assert!(locate(&floored_lot(true, true)).is_err());
     }
 
     #[test]

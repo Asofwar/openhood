@@ -243,7 +243,21 @@ fn write_lot_location(out: *mut c_void, location: LotLocation, with_room: bool) 
 
 /// `World_GetLotLocationImpl`: the lot under a world position and the tile on it.
 pub(crate) fn lot_location(position: [f32; 3], out: *mut c_void, definition: i32) -> u64 {
-    const ENTRY: &str = "World_GetLotLocationImpl";
+    locate_on_lot(position, out, definition, false)
+}
+
+/// `World_GetLotLocationAtFloorImpl` (`0x7850F0`): as [`lot_location`], but the
+/// level is the highest one with a floor under the point.
+pub(crate) fn lot_location_at_floor(position: [f32; 3], out: *mut c_void, definition: i32) -> u64 {
+    locate_on_lot(position, out, definition, true)
+}
+
+fn locate_on_lot(position: [f32; 3], out: *mut c_void, definition: i32, at_floor: bool) -> u64 {
+    let entry = if at_floor {
+        "World_GetLotLocationAtFloorImpl"
+    } else {
+        "World_GetLotLocationImpl"
+    };
     let outside = LotLocation {
         x: -1,
         z: -1,
@@ -251,7 +265,7 @@ pub(crate) fn lot_location(position: [f32; 3], out: *mut c_void, definition: i32
         room: 0,
     };
     let Some(found) = saved_point_lot(position) else {
-        record_unimplemented(ENTRY);
+        record_unimplemented(entry);
         write_lot_location(out, outside, false);
         return 0;
     };
@@ -259,23 +273,26 @@ pub(crate) fn lot_location(position: [f32; 3], out: *mut c_void, definition: i32
         write_lot_location(out, outside, false);
         return 0;
     };
-    let located = crate::save_handles::lot_location_on_lot(&package, lot, position, definition)
-        .ok()
-        .and_then(|([x, z], level, room)| {
-            Some(LotLocation {
-                x,
-                z,
-                level: i8::try_from(level).ok()?,
-                room,
-            })
-        });
+    let located = if at_floor {
+        crate::save_handles::lot_location_at_floor_on_lot(&package, lot, position, definition)
+    } else {
+        crate::save_handles::lot_location_on_lot(&package, lot, position, definition)
+    };
+    let located = located.ok().and_then(|([x, z], level, room)| {
+        Some(LotLocation {
+            x,
+            z,
+            level: i8::try_from(level).ok()?,
+            room,
+        })
+    });
     match located {
         Some(location) => {
             write_lot_location(out, location, true);
             lot
         }
         None => {
-            record_unimplemented(ENTRY);
+            record_unimplemented(entry);
             write_lot_location(out, outside, false);
             0
         }

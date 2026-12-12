@@ -528,6 +528,10 @@ fn native_forwarder(
                 Scalar("u64"), &[AbiKind::Aggregate(12), Pointer, Scalar("i32")],
                 "crate::saved_native_reader::component_queries::lot_location(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
             ),
+            ("ScriptCore.World", "World_GetLotLocationAtFloorImpl") => (
+                Scalar("u64"), &[AbiKind::Aggregate(12), Pointer, Scalar("i32")],
+                "crate::saved_native_reader::component_queries::lot_location_at_floor(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
+            ),
             ("ScriptCore.World", "World_LotWasRefreshedImpl") => (
                 Scalar("i8"), &[Scalar("u64")],
                 "i8::from(crate::saved_native_reader::component_queries::lot_was_refreshed(_arg0))",
@@ -1797,6 +1801,13 @@ mod tests {
                 "u64",
                 json!([{"name": "position", "kind": "aggregate:12"}, {"name": "location", "kind": "ptr"}, {"name": "room", "kind": "i32"}]),
                 "component_queries::lot_location(",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotLocationAtFloorImpl",
+                "u64",
+                json!([{"name": "position", "kind": "aggregate:12"}, {"name": "location", "kind": "ptr"}, {"name": "room", "kind": "i32"}]),
+                "component_queries::lot_location_at_floor(",
             ),
             (
                 "ScriptCore.World",
