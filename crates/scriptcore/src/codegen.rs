@@ -1714,6 +1714,11 @@ fn native_forwarder(
                 &[Scalar("u32")],
                 "crate::windows::class_id(_arg0)",
             ),
+        ("ScriptCore.UIManager", "UIManager_GetInstanceIDImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32")],
+            "crate::windows::instance_id(_arg0)",
+        ),
         ("ScriptCore.UIManager", "UIManager_GetCustomControlIDImpl") => (
             Scalar("u32"),
             &[Scalar("u32")],
@@ -3579,6 +3584,12 @@ mod tests {
                 "u32",
                 json!([{"name": "cursor", "kind": "u32"}]),
                 "crate::windows::window_cursor(_arg0)",
+            ),
+            (
+                "UIManager_GetInstanceIDImpl",
+                "u32",
+                json!([{"name": "h", "kind": "u32"}]),
+                "crate::windows::instance_id(_arg0)",
             ),
             (
                 "UIManager_GetCustomControlIDImpl",
