@@ -119,16 +119,28 @@ pub struct Routing {
     pub build_categories: u32,
 }
 
+impl Object {
+    /// Placement flags retained by catalog products and route queries.
+    pub fn routing(&self) -> Routing {
+        Routing {
+            object_flags: self.object_flags,
+            secondary_flags: self.secondary_flags,
+            wall_placement: self.wall_placement,
+            movement_flags: self.movement_flags,
+            build_categories: self.build_categories,
+        }
+    }
+}
+
 /// Reads route constraints without decoding the object's material presets.
 pub fn routing(data: &[u8]) -> Result<Routing, Error> {
+    Ok(parse_catalog(data, false)?.routing())
+}
+
+/// Reads the OBJK link and flags in one pass when indexing catalog products.
+pub fn model_link_and_routing(data: &[u8]) -> Result<(Option<Tgi>, Routing), Error> {
     let object = parse_catalog(data, false)?;
-    Ok(Routing {
-        object_flags: object.object_flags,
-        secondary_flags: object.secondary_flags,
-        wall_placement: object.wall_placement,
-        movement_flags: object.movement_flags,
-        build_categories: object.build_categories,
-    })
+    Ok((object.model_link, object.routing()))
 }
 
 /// Reads an OBJD's indexed model link without decoding its material presets.
