@@ -15,6 +15,7 @@ use oh_formats::{character_materials::Recipe, types};
 use oh_render::preview::{CameraView, Instance, PreparedTexture, ViewFrustum};
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
+use oh_world::lot_detail::{ModelNode, PrimaryModel};
 
 use super::interior_lightmap_solver::SolverLightmaps;
 use super::interior_lightmaps::{LightmapRooms, LightmapSource, DEFAULT_AMBIENT};
@@ -308,6 +309,8 @@ impl ObjectGroup {
 /// Ready draw batches and statuses from a nonblocking scene update.
 #[derive(Default)]
 pub struct ObjectFrame {
+    /// Rendered levels containing a pending model or an unfinished LOD switch.
+    pub(super) pending_levels: BTreeSet<u32>,
     pub groups: Vec<ObjectGroup>,
     pub objects: BTreeMap<u32, ObjectStatus>,
     pub missing_textures: BTreeMap<Tgi, Arc<str>>,
@@ -363,6 +366,8 @@ pub struct LotObjects {
     /// The trailing placements are the latest published catalog models.
     created_count: usize,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
+    /// Requested replacements survive culling while the previous LOD remains bound.
+    switching_lods: BTreeMap<u32, usize>,
     images: BTreeMap<Tgi, ImageRequest>,
     lod_distance: f32,
     world_heading: f32,
@@ -392,6 +397,7 @@ impl LotObjects {
             created_count: 0,
             clock_bindings: ClockBindings::default(),
             models: BTreeMap::new(),
+            switching_lods: BTreeMap::new(),
             images: BTreeMap::new(),
             lod_distance,
             world_heading: 0.,
@@ -665,14 +671,29 @@ impl LotObjects {
         }
         let mut grouped = BTreeMap::new();
         for (placement_index, placement) in self.placements.iter().enumerate() {
-            if levels.is_some_and(|levels| !levels.contains(&placement.level))
+            let model = frame.models.get(&placement.key);
+            let primary = if model.is_some() {
+                PrimaryModel::Assigned {
+                    geometry_ready: true,
+                }
+            } else if missing_models.contains_key(&placement.key) {
+                PrimaryModel::Failed
+            } else {
+                PrimaryModel::Loading
+            };
+            let node = ModelNode {
+                primary: Some(primary),
+                ..ModelNode::default()
+            };
+            if node.blocks_lot() {
+                frame.pending_levels.insert(placement.level);
+            }
+            let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
                 || (self.hide_wall_objects && self.wall_objects.contains(&placement.id))
                 || (!self.focus_visible && placement.allow_hiding)
             {
-                frame.objects.insert(placement.id, ObjectStatus::Hidden);
-                continue;
-            }
-            let status = if let Some(model) = frame.models.get(&placement.key) {
+                ObjectStatus::Hidden
+            } else if let Some(model) = model {
                 let distance = eye.distance(placement.position);
                 let atlas = match model.lods.as_slice() {
                     [lod] => lod.vertical_billboard.as_ref(),
@@ -750,21 +771,65 @@ impl LotObjects {
             } else {
                 ObjectStatus::Loading
             };
+            // Keep a pending switch alive through culling without choosing a new LOD.
+            if status == ObjectStatus::Hidden && placement.lod.is_some() {
+                if let (Some(model), Some(&lod)) = (model, self.switching_lods.get(&placement.id)) {
+                    add_to_group(
+                        &mut grouped,
+                        None,
+                        model,
+                        lod,
+                        eye.distance(placement.position),
+                        placement.diffuse,
+                        ObjectInstance {
+                            id: placement.id,
+                            model: placement.key,
+                            transform: placement.transform,
+                            placement_index,
+                        },
+                    );
+                }
+            }
             frame.objects.insert(placement.id, status);
         }
+        self.switching_lods.clear();
         let mut active_images = BTreeSet::new();
         let mut groups: Vec<_> = grouped.into_values().collect();
         groups.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         let mut ready = BTreeMap::new();
         let mut fallback = BTreeMap::new();
         for mut group in groups {
-            if resolve_colors(
+            let resolved = resolve_colors(
                 &mut group,
                 assets,
                 &mut frame,
                 &mut self.images,
                 &mut active_images,
-            ) {
+            );
+            group.instances.retain(|instance| {
+                let placement = &mut self.placements[instance.placement_index];
+                // Initial image requests have no installed LOD to replace.
+                let node = ModelNode {
+                    current_lod: placement.lod,
+                    requested_lod: placement.lod.map(|_| group.lod_index),
+                    ..ModelNode::default()
+                };
+                if !resolved && node.blocks_lot() {
+                    self.switching_lods.insert(instance.id, group.lod_index);
+                    frame.pending_levels.insert(placement.level);
+                }
+                if frame.objects[&instance.id] == ObjectStatus::Hidden {
+                    if resolved {
+                        placement.lod = Some(group.lod_index);
+                    }
+                    return false;
+                }
+                true
+            });
+            if group.instances.is_empty() {
+                continue;
+            }
+            if resolved {
                 self.accept_group(&mut frame, &mut ready, group);
             } else {
                 // Keep the last drawable LOD while a different level's images load.
@@ -961,6 +1026,116 @@ mod tests {
     use super::*;
     use oh_vfs::GameInstall;
     use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    #[test]
+    fn hidden_model_blocks_its_level_only_until_primary_failure() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.objects.truncate(1);
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 1024)?;
+        let gate = Arc::new(Mutex::new(()));
+        let blocked = gate.lock().unwrap();
+        let decoder = gate.clone();
+        server.register::<ObjectModel, _>(move |_, _| {
+            let _guard = decoder.lock().unwrap();
+            anyhow::bail!("missing model")
+        })?;
+        let view = CameraView::look_at([0., 0., 8.], [0.; 3], 1., [0.1, 50.])?;
+        let hidden = objects.update_levels(&server, &view, Some(&[]));
+        let object = &lot.objects[0];
+        assert_eq!(hidden.objects[&object.id], ObjectStatus::Hidden);
+        assert_eq!(hidden.pending_levels, BTreeSet::from([object.level]));
+        drop(blocked);
+        let start = Instant::now();
+        loop {
+            let frame = objects.update(&server, &view);
+            if matches!(frame.objects[&object.id], ObjectStatus::Missing(_)) {
+                assert!(frame.pending_levels.is_empty());
+                break;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "model never failed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_texture_load_does_not_block_but_lod_replacement_does_even_when_hidden() -> Result<()> {
+        use crate::lot_data::demo;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        let object = &lot.objects[0];
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 1024)?;
+        server.register(|_, key| {
+            let mut lods = demo::model(key)?.unwrap();
+            for colors in &mut lods[0].colors {
+                colors.clear();
+            }
+            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
+        })?;
+        let gate = Arc::new(Mutex::new(()));
+        let blocked = gate.lock().unwrap();
+        let decoder = gate.clone();
+        server.register(move |_, key| {
+            let _guard = decoder.lock().unwrap();
+            Ok(LoadedAsset::new(
+                ObjectImage::Static(demo::texture(key).unwrap()),
+                4,
+            ))
+        })?;
+        let position = objects.placements[0].position;
+        let view = |distance: f32| {
+            CameraView::look_at(
+                (position + Vec3::Z * distance).to_array(),
+                position.to_array(),
+                1.,
+                [0.1, 500.],
+            )
+        };
+        let near = view(5.)?;
+        let far = view(200.)?;
+        let start = Instant::now();
+        loop {
+            let frame = objects.update(&server, &far);
+            if !frame.models.is_empty() {
+                assert_eq!(frame.objects[&object.id], ObjectStatus::Loading);
+                assert!(frame.pending_levels.is_empty());
+                break;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "model never loaded"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(objects.update(&server, &near).groups[0].lod, 0);
+        let switching = objects.update(&server, &far);
+        assert_eq!(switching.groups[0].lod, 0);
+        assert_eq!(switching.objects[&object.id], ObjectStatus::Ready);
+        assert!(switching.pending_levels.contains(&object.level));
+        let hidden = objects.update_levels(&server, &far, Some(&[]));
+        assert!(hidden.groups.is_empty());
+        assert!(hidden.pending_levels.contains(&object.level));
+        drop(blocked);
+        while !objects
+            .update_levels(&server, &far, Some(&[]))
+            .pending_levels
+            .is_empty()
+        {
+            ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "LOD never switched"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(objects.placements[0].lod, Some(1));
+        Ok(())
+    }
 
     #[test]
     fn focus_visibility_only_hides_eligible_instances_and_preserves_wall_filtering() -> Result<()> {

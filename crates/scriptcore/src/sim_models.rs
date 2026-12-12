@@ -13,9 +13,7 @@ use oh_assets::{character_assembly, game_character, AssetServer};
 use oh_dbpf::Tgi;
 use oh_formats::{sim_presets, types};
 
-/// Scene type of a Sim's model node (`SceneMaskFlags.Sim`), set by the Sim
-/// component through the Model component's scene type (`0x9509D0`, `0x94A2B0`).
-pub(crate) const SIM_SCENE_TYPE: u32 = 0x0020_0000;
+pub(crate) const SIM_SCENE_TYPE: u32 = oh_world::lot_detail::SIM;
 
 /// The selected GEOM assets outlive the request and the worker pool.
 pub(crate) struct Model {
@@ -27,11 +25,21 @@ pub(crate) struct Model {
 /// Outcome of a node's model, as the model node's validation sees it.
 #[derive(Clone)]
 pub(crate) enum State {
-    /// No model assigned yet: the node keeps flag `2` (`0x6F7B40`).
+    /// A model request is still in flight.
     Building,
     Built(Arc<Model>),
-    /// The model could not be assembled; like an unassigned one it never clears flag `2`.
+    /// Assembly ended without assigning a model. Keep the diagnostic for the renderer.
     Failed,
+}
+
+impl State {
+    pub(crate) fn frame_status(&self) -> u32 {
+        match self {
+            Self::Building => crate::sim_frame::BUILDING,
+            Self::Built(_) => crate::sim_frame::READY,
+            Self::Failed => crate::sim_frame::FAILED,
+        }
+    }
 }
 
 struct Registry {
@@ -82,12 +90,25 @@ pub(crate) struct Summary {
     pub(crate) without_rig: usize,
 }
 
-/// Registers every saved Sim node of the reader `owner` as building.
+impl SavedSim {
+    /// The component only requests a model when it has an outfit key.
+    fn initial_node(&self) -> (u64, State) {
+        let state = if self.outfit.is_some() {
+            State::Building
+        } else {
+            State::Failed
+        };
+        (self.guid, state)
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn begin(owner: u32, guids: impl IntoIterator<Item = u64>) -> mpsc::Receiver<SavedSim> {
-    let nodes = guids
-        .into_iter()
-        .map(|guid| (guid, State::Building))
-        .collect();
+    register(owner, guids.into_iter().map(|guid| (guid, State::Building)))
+}
+
+fn register(owner: u32, nodes: impl IntoIterator<Item = (u64, State)>) -> mpsc::Receiver<SavedSim> {
+    let nodes = nodes.into_iter().collect();
     let (created, requests) = mpsc::channel();
     *MODELS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Registry {
         owner,
@@ -106,7 +127,7 @@ pub(crate) fn add(owner: u32, sim: SavedSim) -> Result<()> {
         .as_mut()
         .filter(|registry| registry.owner == owner)
         .context("the Sim model worker belongs to another world or has stopped")?;
-    let guid = sim.guid;
+    let (guid, state) = sim.initial_node();
     ensure!(
         !registry.nodes.contains_key(&guid),
         "duplicate Sim model {guid:016X}"
@@ -115,7 +136,7 @@ pub(crate) fn add(owner: u32, sim: SavedSim) -> Result<()> {
         .created
         .send(sim)
         .context("Sim model worker disconnected")?;
-    registry.nodes.insert(guid, State::Building);
+    registry.nodes.insert(guid, state);
     Ok(())
 }
 
@@ -181,7 +202,7 @@ pub(crate) fn building(mask: u32) -> u32 {
             registry
                 .nodes
                 .values()
-                .filter(|state| !matches!(state, State::Built(_)))
+                .filter(|state| crate::sim_frame::model_node(state.frame_status()).blocks_scene())
                 .count() as u32
         })
 }
@@ -291,7 +312,7 @@ fn report(guid: u64, reason: &str) {
     use std::io::Write;
     let _ = writeln!(
         std::io::stderr().lock(),
-        "Sim model {guid:016X} stays building: {reason}"
+        "Sim model {guid:016X} assembly failed: {reason}"
     );
 }
 
@@ -300,7 +321,7 @@ fn report(guid: u64, reason: &str) {
 pub(crate) fn start(owner: u32, sims: Vec<SavedSim>) {
     use std::io::Write;
     let guids: Vec<u64> = sims.iter().map(|sim| sim.guid).collect();
-    let requests = begin(owner, guids.iter().copied());
+    let requests = register(owner, sims.iter().map(SavedSim::initial_node));
     let spawned = std::thread::Builder::new()
         .name("sim-models".into())
         .spawn(move || {
@@ -403,7 +424,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_built_sim_nodes_leave_the_building_count() {
+    fn a_null_outfit_has_no_active_request_before_the_worker_runs() -> Result<()> {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let unassigned = |guid| SavedSim {
+            guid,
+            outfit: None,
+            bytes: None,
+        };
+        let sims = [unassigned(1)];
+        let requests = register(26, sims.iter().map(SavedSim::initial_node));
+        add(26, unassigned(2))?;
+        assert_eq!(building(SIM_SCENE_TYPE), 0);
+        assert_eq!(
+            snapshot(26, |_, state| Some(state.frame_status())),
+            [crate::sim_frame::FAILED; 2]
+        );
+        drop(requests);
+        clear(26);
+        Ok(())
+    }
+
+    #[test]
+    fn finished_and_failed_nodes_release_the_scene_wait_without_losing_the_failure() {
+        use crate::sim_frame::{model_node, BUILDING, FAILED};
+        use oh_world::lot_detail::PrimaryModel;
+
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         begin(7, [1, 2, 3]);
         assert_eq!(building(SIM_SCENE_TYPE), 3);
@@ -411,7 +456,23 @@ pub(crate) mod tests {
         assert_eq!(building(0x0100_0000), 0, "object nodes are not modelled");
         forget(1);
         finish(7, 2, State::Failed);
-        assert_eq!(building(SIM_SCENE_TYPE), 2, "a failed model never clears");
+        assert_eq!(
+            building(SIM_SCENE_TYPE),
+            1,
+            "only the active request blocks"
+        );
+        assert_eq!(building(u32::MAX), 1);
+        assert_eq!(
+            snapshot(7, |guid, state| {
+                let status = state.frame_status();
+                Some((guid, status, model_node(status).primary))
+            }),
+            [
+                (2, FAILED, None),
+                (3, BUILDING, Some(PrimaryModel::Loading)),
+            ],
+            "a failed assembly is reported without assigning a primary resource"
+        );
         finish(8, 3, State::Failed);
         assert_eq!(
             snapshot(7, |guid, state| matches!(state, State::Building)
@@ -471,7 +532,11 @@ pub(crate) mod tests {
         begin(11, [1, 2, 3, 4, 5]);
         let summary = assemble(&server, 11, &sims);
         assert_eq!(summary.failed, 3, "absent, null and mistyped outfits fail");
-        assert_eq!(building(SIM_SCENE_TYPE), 5);
+        assert_eq!(
+            building(SIM_SCENE_TYPE),
+            2,
+            "the other two requests are active"
+        );
 
         let queued = [(4, vec![face, missing]), (5, vec![missing])]
             .into_iter()
@@ -496,7 +561,7 @@ pub(crate) mod tests {
             },
             "a face mesh builds the first Sim; the second has no drawable part"
         );
-        assert_eq!(building(SIM_SCENE_TYPE), 4);
+        assert_eq!(building(SIM_SCENE_TYPE), 0, "all five requests have ended");
         drop(server);
         assert!(snapshot(12, |guid, _| Some(guid)).is_empty());
         let mut available = snapshot(11, |guid, state| match state {
@@ -732,7 +797,7 @@ pub(crate) mod tests {
         let summary = assemble(&server, 12, &sims);
         assert_eq!(summary.built, 1);
         assert_eq!(summary.failed, 2, "wrong group and corrupt saved outfit");
-        assert_eq!(building(SIM_SCENE_TYPE), 2);
+        assert_eq!(building(SIM_SCENE_TYPE), 0);
         clear(12);
         Ok(())
     }

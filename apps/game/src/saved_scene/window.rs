@@ -650,6 +650,7 @@ mod tests {
                     &CompletedSavedFrame {
                         number: 1,
                         lot_id: 7,
+                        pending_nodes: crate::saved_scene::pending_nodes(&status, false),
                         status,
                         wall_geometry: lot.wall_geometry_readiness(),
                         room_lighting: lot.lot_lighting_readiness(),

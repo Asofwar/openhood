@@ -26,11 +26,9 @@ pub(crate) fn visit_nodes<'a>(
 ) -> Result<i32> {
     let count = i32::try_from(nodes.len())?;
     for node in nodes {
-        let status = match node.state {
-            State::Building => BUILDING,
-            State::Failed => FAILED,
-            State::Built(_) if node.world.is_none() => UNPLACED,
-            State::Built(_) => READY,
+        let status = match node.state.frame_status() {
+            READY if node.world.is_none() => UNPLACED,
+            status => status,
         };
         let mut actor = SimActorV2 {
             guid: node.guid,
