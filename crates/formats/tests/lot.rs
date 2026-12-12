@@ -174,17 +174,19 @@ fn terrain_mask_checks_partial_blocks_at_the_texture_edges() {
             .into_iter()
             .flat_map(u16::to_le_bytes),
     );
+    // Uniform values for every block come before the explicit sample blocks.
+    bytes.extend(200..206);
     bytes.extend(0..16);
-    bytes.extend([7; 6]);
     let mask = lot::parse_terrain_mask(&bytes).unwrap();
     assert_eq!(mask.size, [9, 5]);
     assert_eq!(mask.explicit_blocks(), 1);
     assert_eq!(mask.block(0), Some(std::array::from_fn(|i| i as u8)));
-    assert_eq!(mask.block(5), Some([7; 16]));
+    assert_eq!(mask.block(1), Some([201; 16]));
+    assert_eq!(mask.block(5), Some([205; 16]));
     assert_eq!(mask.block(6), None);
     assert_eq!(mask.sample(2, 3), Some(14));
-    assert_eq!(mask.sample(4, 0), Some(7));
-    assert_eq!(mask.sample(8, 4), Some(7));
+    assert_eq!(mask.sample(4, 0), Some(201));
+    assert_eq!(mask.sample(8, 4), Some(205));
     assert_eq!(mask.sample(9, 4), None);
     assert!(lot::parse_terrain_mask(&bytes[..bytes.len() - 1]).is_err());
     bytes[16..18].copy_from_slice(&1u16.to_le_bytes());
