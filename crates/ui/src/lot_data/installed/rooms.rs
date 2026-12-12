@@ -62,10 +62,15 @@ impl RoomLighting {
         match &self.lights {
             Some(lights) => issues.extend(
                 lights
-                    .apply(&mut levels, &self.sunny, |key| match vfs {
-                        Some(vfs) => room_lights::installed_lights(vfs, key),
-                        None => room_lights::Lookup::Missing,
-                    })
+                    .apply(
+                        &mut levels,
+                        &self.sunny,
+                        |key| match vfs {
+                            Some(vfs) => room_lights::installed_lights(vfs, key),
+                            None => room_lights::Lookup::Missing,
+                        },
+                        |key| vfs.and_then(|vfs| room_lights::installed_slots(vfs, key)),
+                    )
                     .issues(),
             ),
             None => issues.push("Room lighting: object lights were not read".into()),
