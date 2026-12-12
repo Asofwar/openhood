@@ -1,5 +1,6 @@
 //! Window identity for the headless managed bootstrap.
 
+mod cursor;
 mod custom;
 mod effects;
 mod grid;
@@ -11,6 +12,9 @@ mod text;
 mod thumbnails;
 mod tick;
 
+pub(crate) use cursor::{
+    invalidate_cursor, register_window_cursor, set_override_cursor, window_cursor,
+};
 use custom::CustomProperty;
 pub(crate) use effects::{
     destroy_effect, effect_list, invalidate, new_effect, reset_effect, set_float_property,
@@ -66,7 +70,7 @@ const SHADE_COLOR_PROPERTY: u32 = 0xeec1_b004;
 /// The ordinary draw-state field aliases the button's state word.
 const DRAW_STATE_PROPERTY: u32 = 0xeec1_b003;
 /// `+0x74`, set through `0x513BB0`.
-const B009_PROPERTY: u32 = 0xeec1_b009;
+const CURSOR_PROPERTY: u32 = 0xeec1_b009;
 /// `ButtonStateFlags`: the window state `+0x78` of a button (`0x518390`).
 const BUTTON_STATE_PROPERTY: u32 = 0xeec1_d001;
 /// The window flag a button sets once its state first changes (`0x518390`).
@@ -659,8 +663,8 @@ struct WindowRegistry {
     factories: BTreeSet<u32>,
     /// Shared by every grid in this UI manager, including reentrant calls.
     grid_layout_depth: u8,
-    /// The cursor manager's table (`+8`): cursor id to the window and its
-    /// pick point truncated to integers (`0x7F2810`).
+    cursor: cursor::Manager,
+    /// Each registration holds the window until replacement or removal.
     cursors: BTreeMap<u32, (u32, [i32; 2])>,
     /// The trigger manager (`0x11D8C44`): the next id (`+0x3C8`, from 1 in
     /// `0x7F1391`) and the hooks by id (`+0x10`): window and whether the
@@ -692,6 +696,7 @@ impl WindowRegistry {
             windows: BTreeMap::from([(MAIN_WINDOW, main)]),
             factories: BTreeSet::new(),
             grid_layout_depth: 0,
+            cursor: cursor::Manager::default(),
             cursors: BTreeMap::new(),
             next_hook: 1,
             hooks: BTreeMap::new(),
@@ -1100,6 +1105,7 @@ impl WindowRegistry {
     fn release_windows(&mut self, mut candidates: Vec<u32>) {
         while let Some(handle) = candidates.pop() {
             if handle == MAIN_WINDOW
+                || self.cursors.values().any(|(owner, _)| *owner == handle)
                 || !self.windows.get(&handle).is_some_and(|window| {
                     window.parent.is_none() && window.layout_refs == 0 && window.script_refs == 0
                 })
@@ -1112,7 +1118,7 @@ impl WindowRegistry {
                 self.release_window_effects(handle, &window);
                 self.release_window_drawables(&mut window);
                 self.hooks.retain(|_, (owner, _)| *owner != handle);
-                self.cursors.retain(|_, (owner, _)| *owner != handle);
+                self.cursor.forget_window(handle);
                 for child in window.children {
                     if let Some(window) = self.windows.get_mut(&child) {
                         window.parent = None;
@@ -2830,33 +2836,6 @@ fn hit_mask_type(type_id: u32) -> Option<bool> {
     (type_id != u32::MAX).then_some((0x2f7d_0000..0x2f7d_0032).contains(&type_id))
 }
 
-/// `UIManager_InvalidateCursorImpl` (`0x77AF30`) writes the window's flags
-/// back (`+0x70`), and the window manager refreshes the cursor only when
-/// the window is, or holds, the window under the pointer (`0x50AEC0`). The
-/// headless pointer rests outside every window, so nothing changes.
-pub(crate) fn invalidate_cursor(_handle: u32) {}
-
-/// `UIManager_RegisterWindowCursorImpl` (`0x77AF90`): registering a cursor
-/// for a live window stores the window and the pick point truncated to
-/// integers under the cursor id, replacing an earlier entry (`0x7F2810`).
-/// Removal erases the id whatever the window (`0x7F2770`).
-pub(crate) fn register_window_cursor(cursor: u32, handle: u32, point: [f32; 2], register: bool) {
-    let mut windows = lock(&WINDOWS);
-    if !register {
-        windows.cursors.remove(&cursor);
-    } else if windows.windows.contains_key(&handle) {
-        // `cvttss2si`: truncation toward zero, `i32::MIN` when out of range.
-        let pick = point.map(|value| {
-            if value.is_nan() || value >= 2_147_483_648.0 || value < -2_147_483_648.0 {
-                i32::MIN
-            } else {
-                value as i32
-            }
-        });
-        windows.cursors.insert(cursor, (handle, pick));
-    }
-}
-
 /// # Safety
 ///
 /// A non-null `point` must be readable for two `f32` values.
@@ -2942,6 +2921,7 @@ fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option
     match property {
         FLAGS_PROPERTY => Some(window.flags),
         ID_PROPERTY => Some(window.id),
+        CURSOR_PROPERTY if !window.properties.contains_key(&property) => Some(0),
         DRAW_STATE_PROPERTY => window.state_word(),
         BUTTON_STATE_PROPERTY if family(window) == Family::Button => window.state_word(),
         SHADE_COLOR_PROPERTY if !window.properties.contains_key(&property) => Some(u32::MAX),
@@ -3239,7 +3219,7 @@ fn set_uint32_with(
             }
         }
         // `0x513A10` and `0x513BB0` only store and redraw.
-        SHADE_COLOR_PROPERTY | B009_PROPERTY => {
+        SHADE_COLOR_PROPERTY | CURSOR_PROPERTY => {
             window
                 .properties
                 .insert(property, PropertyValue::Unsigned(value));
@@ -3529,11 +3509,29 @@ fn set_flag(window: &mut Window, handle: u32, bit: u32, on: bool, sent: &mut Vec
     });
 }
 
-/// The headless host has no pointer device. Its cursor rests at the screen
-/// origin, which no displayed window covers, so `UIManager_GetWindowFromPointImpl`
-/// finds no window there. TS3W reads both from its input and window manager
-/// (`0x77ADB0`, `0x779650`).
+/// A headless or profiling run receives no external pointer input.
 pub(crate) const HEADLESS_CURSOR: [f32; 2] = [0.0, 0.0];
+
+pub(crate) fn live_pointer() -> Option<crate::ui_frame::LivePointerV1> {
+    lock(&WINDOWS).cursor.pointer
+}
+
+/// # Safety
+///
+/// A non-null output must be writable for one pointer snapshot.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn oh_get_live_pointer_v1(out: *mut crate::ui_frame::LivePointerV1) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(pointer) = live_pointer() else {
+        return 0;
+    };
+    // SAFETY: the host provided storage for a complete, owned copy.
+    unsafe { out.write_unaligned(pointer) };
+    1
+}
 
 /// # Safety
 ///
@@ -3541,12 +3539,18 @@ pub(crate) const HEADLESS_CURSOR: [f32; 2] = [0.0, 0.0];
 #[allow(unsafe_code)]
 pub(crate) unsafe fn cursor_position(out: *mut core::ffi::c_void) {
     if !out.is_null() {
-        unsafe { out.cast::<[f32; 2]>().write_unaligned(HEADLESS_CURSOR) };
+        let point = live_pointer().map_or(HEADLESS_CURSOR, |p| p.position);
+        unsafe { out.cast::<[f32; 2]>().write_unaligned(point) };
     }
 }
 
-pub(crate) fn window_from_point(_point: *mut core::ffi::c_void) -> u32 {
-    0
+pub(crate) fn window_from_point(point: [f32; 2]) -> u32 {
+    let mut registry = lock(&WINDOWS);
+    if registry.cursor.pointer.is_none() {
+        return 0;
+    }
+    let hit = hud::window_at(&registry, point);
+    registry.retain_result(hit)
 }
 
 fn installed_layout(instance: u64, group: u32, type_id: u32) -> Option<LayoutGraph> {
@@ -3813,7 +3817,7 @@ mod tests {
         let mut cursor = [1.0_f32, 2.0];
         unsafe { cursor_position(cursor.as_mut_ptr().cast()) };
         assert_eq!(cursor, HEADLESS_CURSOR);
-        assert_eq!(window_from_point(cursor.as_mut_ptr().cast()), 0);
+        assert_eq!(window_from_point(cursor), 0);
         assert_eq!(custom_control_id(0), 0);
         assert_eq!(custom_control_id(main_window()), 0);
         destroy_window(0);

@@ -5,7 +5,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-use crate::ui_frame::{UiFrameSinkV1, UiWindowV1};
+use crate::ui_frame::{LivePointerV1, UiCursorV1, UiFrameSinkV1, UiWindowV1};
 use effects::Transform;
 use std::ffi::c_void;
 
@@ -62,9 +62,32 @@ struct Layer {
     child_color: u32,
     clip: bool,
     clipped: bool,
+    pointer_children: bool,
 }
 
 impl Layer {
+    /// Invert the projected axes rather than testing the bounding box of a
+    /// rotated control. The same clip applies to the pointer and the paint.
+    fn contains(&self, ancestors: &[Self], screen: Rect, [x, y]: [f32; 2]) -> bool {
+        let Some(([l, t, r, b], [left, top, right, bottom])) = self.clips(ancestors, screen) else {
+            return false;
+        };
+        if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
+            return false;
+        }
+        let [ox, oy, _] = self.world.point([0.; 3]);
+        let [xx, xy, _] = self.world.point([1., 0., 0.]);
+        let [yx, yy, _] = self.world.point([0., 1., 0.]);
+        let [a, bx, c, d] = [xx - ox, xy - oy, yx - ox, yy - oy];
+        let determinant = a * d - bx * c;
+        let u = ((x - ox) * d - (y - oy) * c) / determinant;
+        let v = ((y - oy) * a - (x - ox) * bx) / determinant;
+        (l..=r).contains(&u)
+            && (t..=b).contains(&v)
+            && (0.0..=self.size[0]).contains(&u)
+            && (0.0..=self.size[1]).contains(&v)
+    }
+
     /// Each clipping ancestor contributes its bounds translated by the
     /// projected origin, in the local coordinates of the window being drawn.
     fn clips(&self, ancestors: &[Self], screen: Rect) -> Option<(Rect, Rect)> {
@@ -222,20 +245,103 @@ impl Window {
     }
 }
 
-fn snapshot(registry: &WindowRegistry) -> Option<Vec<Item>> {
+fn display_area(registry: &WindowRegistry) -> Option<Rect> {
     let [left, top, right, bottom] = registry.windows.get(&MAIN_WINDOW)?.actual?;
     let screen = [0.0, 0.0, right - left, bottom - top];
     if !screen.iter().all(|v| v.is_finite()) || screen[2] <= 0.0 || screen[3] <= 0.0 {
         return None;
     }
+    Some(screen)
+}
+
+fn snapshot(registry: &WindowRegistry) -> Option<Vec<Item>> {
     let mut items = Vec::new();
+    collect_windows(
+        registry,
+        display_area(registry)?,
+        None,
+        None,
+        Some(&mut items),
+    );
+    Some(items)
+}
+
+pub(super) fn window_at(registry: &WindowRegistry, point: [f32; 2]) -> Option<u32> {
+    let screen = display_area(registry)?;
+    let handle = collect_windows(registry, screen, Some(point), None, None);
+    (handle != 0).then_some(handle)
+}
+
+fn pointer_snapshot(
+    registry: &mut WindowRegistry,
+    pointer: [f32; 2],
+) -> Option<(Vec<Item>, UiCursorV1)> {
+    let screen = display_area(registry)?;
+    let point = pointer
+        .iter()
+        .all(|n| (0.0..1.0).contains(n))
+        .then(|| [pointer[0] * screen[2], pointer[1] * screen[3]]);
+    let mut items = Vec::new();
+    let previous = registry.cursor.active_window();
+    let hover = collect_windows(registry, screen, point, None, Some(&mut items));
+    let cursor = registry.pointer_window(hover);
+    let current = registry.cursor.active_window();
+    if previous != current
+        && [previous, current].into_iter().flatten().any(|handle| {
+            registry
+                .windows
+                .get(&handle)
+                .is_some_and(|window| window.attached)
+        })
+    {
+        // An attached cursor changes parent for this frame. Rebuild the
+        // ordinary pass only on a switch to or from such a window.
+        items.clear();
+        collect_windows(registry, screen, None, None, Some(&mut items));
+    }
+    registry.cursor.pointer = point.map(|position| LivePointerV1 {
+        handle: hover,
+        root_size: [screen[2], screen[3]],
+        position,
+        scene: u32::from(
+            registry
+                .windows
+                .get(&hover)
+                .is_some_and(|w| w.custom == SCENE_CUSTOM_CONTROL),
+        ),
+    });
+    if let Some([x, y]) = point.filter(|_| cursor.window != 0 && cursor.window != MAIN_WINDOW) {
+        let [dx, dy] = cursor.hotspot;
+        let origin = [x - dx as f32, y - dy as f32];
+        collect_windows(
+            registry,
+            screen,
+            None,
+            Some((cursor.window, origin)),
+            Some(&mut items),
+        );
+    }
+    Some((items, cursor))
+}
+
+fn collect_windows(
+    registry: &WindowRegistry,
+    screen: Rect,
+    pointer: Option<[f32; 2]>,
+    cursor: Option<(u32, [f32; 2])>,
+    mut items: Option<&mut Vec<Item>>,
+) -> u32 {
+    let mut hover = 0;
+    let overlay = registry.cursor.active_window();
     let mut ancestors: Vec<Layer> = Vec::new();
-    let mut stack = vec![(MAIN_WINDOW, 0)];
+    let mut stack = vec![(cursor.map_or(MAIN_WINDOW, |(handle, _)| handle), 0)];
     while let Some((handle, depth)) = stack.pop() {
         let Some(window) = registry.windows.get(&handle) else {
             continue;
         };
-        if !window.attached || window.flags & 1 == 0 && !registry.effects.transitioning(handle) {
+        if ((!window.attached || Some(handle) == overlay) && cursor.is_none())
+            || window.flags & 1 == 0 && !registry.effects.transitioning(handle)
+        {
             continue;
         }
         if registry
@@ -245,9 +351,18 @@ fn snapshot(registry: &WindowRegistry) -> Option<Vec<Item>> {
         {
             continue;
         }
-        let Some([l, t, r, b]) = window.actual else {
+        let Some(mut area) = window
+            .actual
+            .or_else(|| cursor.and_then(|_| registry.placed(handle)))
+        else {
             continue;
         };
+        // The cursor provider attaches the selected subtree under a container
+        // at the pointer, replacing the root position by the negated hotspot.
+        if let Some((_, [x, y])) = cursor.filter(|_| depth == 0) {
+            area = [x, y, x + (area[2] - area[0]), y + (area[3] - area[1])];
+        }
+        let [l, t, r, b] = area;
         ancestors.truncate(depth);
         let parent = ancestors.last();
         let local = registry.local_transform(handle, window, [l, t, r, b], parent.map(|p| p.world));
@@ -258,7 +373,7 @@ fn snapshot(registry: &WindowRegistry) -> Option<Vec<Item>> {
             color = shade(color, parent.child_color);
         }
         let clip = window.flags & CLIP != 0;
-        let layer = Layer {
+        let mut layer = Layer {
             local,
             world,
             size: [r - l, b - t],
@@ -270,15 +385,27 @@ fn snapshot(registry: &WindowRegistry) -> Option<Vec<Item>> {
             },
             clip,
             clipped: clip || parent.is_some_and(|p| p.clipped),
+            pointer_children: false,
         };
-        if let Some(item) = window.hud_item(handle, layer, &ancestors, screen) {
-            items.push(item);
+        if let Some(p) =
+            pointer.filter(|_| window.flags & 1 != 0 && parent.map_or(true, |p| p.pointer_children))
+        {
+            let inside = layer.contains(&ancestors, screen, p);
+            if inside && window.flags & 0x10 == 0 {
+                hover = handle;
+            }
+            layer.pointer_children = window.flags & 0x1000 == 0 && (!clip || inside);
+        }
+        if let Some(output) = &mut items {
+            if let Some(item) = window.hud_item(handle, layer, &ancestors, screen) {
+                output.push(item);
+            }
         }
         ancestors.push(layer);
         // The first child is foremost. Popping this stack starts at the back.
         stack.extend(window.children.iter().map(|&child| (child, depth + 1)));
     }
-    Some(items)
+    hover
 }
 
 fn visit_with(
@@ -288,6 +415,14 @@ fn visit_with(
 ) -> i32 {
     let frame = snapshot(&lock(windows));
     let Some(frame) = frame else { return -1 };
+    publish(frame, style, send)
+}
+
+fn publish(
+    frame: Vec<Item>,
+    style: &dyn Fn(u32) -> Option<text::TextMetrics<'static>>,
+    send: &dyn Fn(&UiWindowV1),
+) -> i32 {
     let Ok(count) = i32::try_from(frame.len()) else {
         return -1;
     };
@@ -337,4 +472,28 @@ pub extern "system" fn oh_visit_ui_frame_v1(
     visit_with(&WINDOWS, &text::style_metrics, &|packet| {
         sink(context, packet)
     })
+}
+
+/// # Safety
+///
+/// The output must be writable for one cursor descriptor. The callback's
+/// context must remain valid until this synchronous visit returns.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn oh_visit_ui_pointer_frame_v1(
+    x: f32,
+    y: f32,
+    sink: Option<UiFrameSinkV1>,
+    context: *mut c_void,
+    out: *mut UiCursorV1,
+) -> i32 {
+    let Some(sink) = sink.filter(|_| !out.is_null()) else {
+        return -1;
+    };
+    let Some((frame, cursor)) = pointer_snapshot(&mut lock(&WINDOWS), [x, y]) else {
+        return -1;
+    };
+    // SAFETY: storage is provided by the caller for a complete descriptor.
+    unsafe { out.write_unaligned(cursor) };
+    publish(frame, &text::style_metrics, &|packet| sink(context, packet))
 }

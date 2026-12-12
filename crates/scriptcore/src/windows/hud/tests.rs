@@ -30,6 +30,97 @@ fn handles(registry: &WindowRegistry) -> Vec<u32> {
 }
 
 #[test]
+fn pointer_follows_frontmost_eligible_window_and_clipping_ancestors() {
+    let mut registry = screen();
+    let back = child(&mut registry, MAIN_WINDOW, [0., 0., 200., 120.]);
+    let front = child(&mut registry, MAIN_WINDOW, [20., 10., 100., 100.]);
+    let control = child(&mut registry, front, [0., 0., 130., 90.]);
+    registry.windows.get_mut(&front).unwrap().flags |= CLIP;
+    for (handle, id) in [(back, 0x1004), (front, 0x1005), (control, 0x1006)] {
+        registry
+            .windows
+            .get_mut(&handle)
+            .unwrap()
+            .properties
+            .insert(CURSOR_PROPERTY, PropertyValue::Unsigned(id));
+    }
+    assert_eq!(
+        pointer_snapshot(&mut registry, [0.25, 0.5]).unwrap().1.id,
+        0x1006
+    );
+    registry.windows.get_mut(&control).unwrap().flags |= 0x10;
+    assert_eq!(
+        pointer_snapshot(&mut registry, [0.25, 0.5]).unwrap().1.id,
+        0x1005
+    );
+    registry.windows.get_mut(&control).unwrap().flags &= !0x10;
+    assert_eq!(
+        pointer_snapshot(&mut registry, [0.6, 0.5]).unwrap().1.id,
+        0x1004
+    );
+}
+
+#[test]
+fn scene_pointer_reports_root_coordinates_and_hud_interception() {
+    let mut registry = screen();
+    let scene = child(&mut registry, MAIN_WINDOW, [0., 0., 200., 120.]);
+    registry.windows.get_mut(&scene).unwrap().custom = SCENE_CUSTOM_CONTROL;
+    let control = child(&mut registry, scene, [20., 20., 70., 80.]);
+    pointer_snapshot(&mut registry, [0.25, 0.5]).unwrap();
+    assert_eq!(
+        registry.cursor.pointer,
+        Some(LivePointerV1 {
+            handle: control,
+            root_size: [200., 120.],
+            position: [50., 60.],
+            scene: 0,
+        })
+    );
+    assert_eq!(window_at(&registry, [75., 60.]), Some(scene));
+    registry.windows.get_mut(&scene).unwrap().flags |= 0x1000;
+    pointer_snapshot(&mut registry, [0.25, 0.5]).unwrap();
+    let pointer = registry.cursor.pointer.unwrap();
+    assert_eq!((pointer.handle, pointer.scene), (scene, 1));
+    pointer_snapshot(&mut registry, [-1., -1.]).unwrap();
+    assert_eq!(registry.cursor.pointer, None);
+}
+
+#[test]
+fn cursor_subtree_uses_the_pick_point_and_is_drawn_last_without_reparenting() {
+    let mut registry = screen();
+    let target = child(&mut registry, MAIN_WINDOW, [0., 0., 200., 120.]);
+    let shape = child(&mut registry, MAIN_WINDOW, [7., 9., 27., 29.]);
+    let label = child(&mut registry, shape, [1., 2., 9., 5.]);
+    for handle in [shape, label] {
+        registry.windows.get_mut(&handle).unwrap().attached = false;
+    }
+    registry.cursors.insert(0x7020, (shape, [3, -2]));
+    registry
+        .windows
+        .get_mut(&target)
+        .unwrap()
+        .properties
+        .insert(CURSOR_PROPERTY, PropertyValue::Unsigned(0x7020));
+    let (items, cursor) = pointer_snapshot(&mut registry, [0.5, 0.5]).unwrap();
+    assert_eq!(cursor.window, shape);
+    assert_eq!(
+        items.iter().map(|i| i.window.handle).collect::<Vec<_>>(),
+        [target, shape, label]
+    );
+    assert_eq!(items[1].window.corners[0], [97., 62.]);
+    assert_eq!(items[2].window.corners[0], [98., 64.]);
+    assert_eq!(handles(&registry), [target]);
+    for handle in [shape, label] {
+        registry.windows.get_mut(&handle).unwrap().attached = true;
+    }
+    let (items, _) = pointer_snapshot(&mut registry, [0.5, 0.5]).unwrap();
+    assert_eq!(
+        items.iter().map(|i| i.window.handle).collect::<Vec<_>>(),
+        [target, shape, label]
+    );
+}
+
+#[test]
 fn frame_visits_subtrees_back_to_front_and_rejects_hidden_parents() {
     let mut registry = screen();
     let area = [2.0, 3.0, 42.0, 13.0];

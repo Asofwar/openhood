@@ -48,3 +48,39 @@ pub type UiFrameSinkV1 = extern "system" fn(*mut c_void, *const UiWindowV1);
 pub type VisitUiFrameV1 = extern "system" fn(Option<UiFrameSinkV1>, *mut c_void) -> i32;
 
 pub const UI_FRAME_SYMBOL_V1: &[u8] = b"oh_visit_ui_frame_v1\0";
+
+/// The selected pointer. A window and a bitmap are mutually exclusive.
+/// An empty provider hides the pointer, as does the invisible standard id.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiCursorV1 {
+    pub id: u32,
+    pub window: u32,
+    pub image: crate::ui_image_frame::UiImageKeyV1,
+    pub hotspot: [i32; 2],
+}
+
+/// Reports the window below the pointer and receives the resulting cursor.
+/// A zero window means the pointer lies outside the UI.
+pub type UpdateUiCursorV1 = unsafe extern "C" fn(u32, *mut UiCursorV1) -> i32;
+pub const UI_CURSOR_SYMBOL_V1: &[u8] = b"oh_update_ui_cursor_v1\0";
+
+/// A normalized pointer in the live viewport. The visitor sees all HUD layers
+/// including a registered cursor window. A bitmap cursor is drawn by the host.
+pub type VisitUiPointerFrameV1 =
+    unsafe extern "C" fn(f32, f32, Option<UiFrameSinkV1>, *mut c_void, *mut UiCursorV1) -> i32;
+pub const UI_POINTER_FRAME_SYMBOL_V1: &[u8] = b"oh_visit_ui_pointer_frame_v1\0";
+
+/// Last interactive pointer in root coordinates, together with its hit window.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LivePointerV1 {
+    pub handle: u32,
+    pub root_size: [f32; 2],
+    pub position: [f32; 2],
+    /// One when the scene owns the hit, zero over a HUD control or empty area.
+    pub scene: u32,
+}
+
+pub type GetLivePointerV1 = unsafe extern "C" fn(*mut LivePointerV1) -> i32;
+pub const LIVE_POINTER_SYMBOL_V1: &[u8] = b"oh_get_live_pointer_v1\0";

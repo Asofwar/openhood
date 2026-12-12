@@ -2,6 +2,8 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
+/// Windows animated pointer resources from the installed game's PE data.
+pub mod animated_cursor;
 /// Resident EA Layer 3 audio stored in SNR resources.
 pub mod audio_ealayer3;
 /// Ambient sound layers of a world and their per-world lists.

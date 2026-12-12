@@ -11,11 +11,15 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
 use oh_scriptcore::{
-    ui_frame::{UiWindowV1, VisitUiFrameV1, UI_FRAME_SYMBOL_V1},
+    ui_frame::{
+        UiCursorV1, UiWindowV1, VisitUiFrameV1, VisitUiPointerFrameV1, UI_FRAME_SYMBOL_V1,
+        UI_POINTER_FRAME_SYMBOL_V1,
+    },
     ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
 };
 
 mod bitmap;
+mod cursor;
 mod drawable;
 mod geometry;
 #[cfg(test)]
@@ -27,6 +31,7 @@ use geometry::{tint, Plane};
 
 pub(super) struct Source {
     windows: VisitUiFrameV1,
+    pointer: Option<VisitUiPointerFrameV1>,
     images: VisitUiImageV1,
     bytes: VisitUiImageBytesV1,
     _library: Option<Arc<libloading::Library>>,
@@ -34,13 +39,18 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn load(library: Arc<libloading::Library>) -> Result<Self> {
-        // SAFETY: pin this DLL for the lifetime of all three function pointers.
+        // SAFETY: pin this DLL for the lifetime of all function pointers.
         // Each versioned callback ABI is shared with oh-scriptcore.
         unsafe {
             Ok(Self {
                 windows: *library
                     .get::<VisitUiFrameV1>(UI_FRAME_SYMBOL_V1)
                     .context("find the live UI window visitor")?,
+                pointer: Some(
+                    *library
+                        .get::<VisitUiPointerFrameV1>(UI_POINTER_FRAME_SYMBOL_V1)
+                        .context("find the live UI pointer visitor")?,
+                ),
                 images: *library
                     .get::<VisitUiImageV1>(b"oh_visit_ui_image_v1")
                     .context("find the live drawable visitor")?,
@@ -142,6 +152,7 @@ impl Source {
         }
         Self {
             windows,
+            pointer: None,
             images,
             bytes,
             _library: None,
@@ -173,9 +184,17 @@ pub(super) struct Layer {
     images: Vec<UiImageV1>,
     fonts: text::Fonts,
     last: Option<Counts>,
+    cursor: cursor::State,
 }
 
 impl Layer {
+    pub(super) fn for_window(mut source: Source, interactive: bool) -> Self {
+        if !interactive {
+            source.pointer = None;
+        }
+        Self::new(source)
+    }
+
     pub(super) fn new(source: Source) -> Self {
         Self {
             source,
@@ -183,11 +202,13 @@ impl Layer {
             images: Vec::new(),
             fonts: Default::default(),
             last: None,
+            cursor: Default::default(),
         }
     }
 
     pub(super) fn paint(&mut self, ui: &egui::Ui, viewport: Rect) -> Result<()> {
         let visit = self.source.windows;
+        let pointer = self.source.pointer;
         let mut frame = Frame {
             layer: self,
             painter: ui.painter(),
@@ -198,7 +219,21 @@ impl Layer {
             counts: Counts::default(),
             result: Ok(()),
         };
-        let count = visit(Some(window), (&mut frame as *mut Frame<'_>).cast());
+        let context = (&mut frame as *mut Frame<'_>).cast();
+        let mut cursor = UiCursorV1::default();
+        let position = ui.input(|input| input.pointer.hover_pos()).filter(|p| {
+            (viewport.left()..viewport.right()).contains(&p.x)
+                && (viewport.top()..viewport.bottom()).contains(&p.y)
+        });
+        let count = if let Some(pointer) = pointer {
+            let point = position.map_or(egui::vec2(-1., -1.), |p| {
+                (p - viewport.min) / viewport.size()
+            });
+            // SAFETY: both the descriptor and the frame live until the visitor returns.
+            unsafe { pointer(point.x, point.y, Some(window), context, &mut cursor) }
+        } else {
+            visit(Some(window), context)
+        };
         frame.result?;
         let counts = frame.counts;
         ensure!(
@@ -209,6 +244,10 @@ impl Layer {
             usize::try_from(count).ok() == Some(counts.windows),
             "incomplete live HUD frame"
         );
+        if let Some(pos) = position.filter(|_| pointer.is_some()) {
+            let limit = frame.limit;
+            self.paint_cursor(ui, viewport, pos, cursor, limit)?;
+        }
         // Old handles drop when a window disappears or changes its image.
         self.textures
             .retain(|_, texture| std::mem::take(&mut texture.used));
@@ -355,18 +394,7 @@ impl Frame<'_> {
             return Ok(());
         }
         let mask = if glow { Key::default() } else { layer.mask };
-        let source = &self.layer.source;
-        let entry = match self.layer.textures.entry((key, mask)) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let handle = source
-                    .texture(painter, key, mask, self.limit)
-                    .with_context(|| format!("decode HUD image {key:?} with mask {mask:?}"))?;
-                entry.insert(Texture { handle, used: true })
-            }
-        };
-        entry.used = true;
-        if let Some(handle) = &entry.handle {
+        if let Some(handle) = self.layer.texture(painter, key, mask, self.limit)? {
             let mut paint = drawable::Paint {
                 plane,
                 color,
@@ -382,5 +410,28 @@ impl Frame<'_> {
             self.counts.absent += 1;
         }
         Ok(())
+    }
+}
+
+impl Layer {
+    fn texture(
+        &mut self,
+        painter: &Painter,
+        key: Key,
+        mask: Key,
+        limit: u32,
+    ) -> Result<Option<&TextureHandle>> {
+        let entry = match self.textures.entry((key, mask)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let handle = self
+                    .source
+                    .texture(painter, key, mask, limit)
+                    .with_context(|| format!("decode HUD image {key:?} with mask {mask:?}"))?;
+                entry.insert(Texture { handle, used: true })
+            }
+        };
+        entry.used = true;
+        Ok(entry.handle.as_ref())
     }
 }

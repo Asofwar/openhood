@@ -337,7 +337,7 @@ impl LiveWindow {
                 Ok(Box::new(LiveApp {
                     gpu,
                     surface: self.surface,
-                    hud: hud::Layer::new(self.source),
+                    hud: hud::Layer::for_window(self.source, target.is_none()),
                     driver,
                     target,
                     result: &mut result,

@@ -645,7 +645,7 @@ pub(crate) fn task_string<T: Copy>(units: &[T], terminator: T) -> Result<*mut T>
     Ok(result)
 }
 
-fn decode_xml_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
+pub(crate) fn decode_xml_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
     if let [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] = bytes {
         let little_endian = bytes[0] == 0xff;
         let words = rest.chunks_exact(2);
