@@ -98,10 +98,10 @@ fn main() -> Result<()> {
                 &camera,
                 &options,
             )?;
-            // Exterior views are lit by the captured diffuse probe; the installed
+            // Every building view is lit by the captured diffuse probe; the installed
             // fallback probe only bridges the frames before the first capture.
             let probe_ready =
-                building != BuildingView::Exterior || lot.has_captured_exterior_diffuse();
+                building == BuildingView::SavedExterior || lot.has_captured_exterior_diffuse();
             let loaded = status.pending_resources == 0 && status.loading == 0;
             if loaded && probe_ready {
                 break status.issues;

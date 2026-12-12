@@ -7,12 +7,12 @@ use oh_formats::{lot, lot::room_grid, types};
 use oh_world::lot::{GridRect, LotSpec, RoomSpec, WallSpec};
 
 use super::resource;
-use crate::lot_data::structures::WallSide;
+use crate::lot_data::structures::{RoomSurfaces, WallSide};
 
 pub(in crate::lot_data) struct RoomMembership {
     size: [u32; 2],
     cells: BTreeMap<u32, Vec<u16>>,
-    pub(in crate::lot_data) wall_cutaways: BTreeMap<u32, WallSide>,
+    pub(in crate::lot_data) surfaces: RoomSurfaces,
 }
 
 pub(super) fn read(
@@ -44,12 +44,15 @@ pub(super) fn read(
     ensure!(grid.size == spec.size, "room grid does not match the lot");
     let [width, depth] = grid.size;
     let mut rooms = BTreeMap::<u16, RoomSpec>::new();
+    let exterior: BTreeSet<_> = index.exterior.into_iter().collect();
     let mut cells = BTreeMap::new();
+    let mut interior_cells = BTreeMap::new();
     for level in &spec.levels {
         if level.id >= grid.levels {
             continue;
         }
         let mut ids = Vec::with_capacity((width * depth) as usize);
+        let mut interior = Vec::with_capacity((width * depth) as usize);
         for x in 0..width {
             for z in 0..depth {
                 let ids_in_cell = grid.cell(level.id, x, z).context("missing room cell")?;
@@ -68,6 +71,7 @@ pub(super) fn read(
                     room.bounds.max[0] = room.bounds.max[0].max(x + 1);
                     room.bounds.max[1] = room.bounds.max[1].max(z + 1);
                 }
+                interior.push(interior_cell(ids_in_cell, &exterior));
                 let id = ids_in_cell[0];
                 ids.push(if ids_in_cell == [id; 4] && active.contains(&id) {
                     id
@@ -77,13 +81,13 @@ pub(super) fn read(
             }
         }
         cells.insert(level.id, ids);
+        interior_cells.insert(level.id, interior);
     }
     ensure!(
         rooms.len() == active.len(),
         "active rooms are missing in the supported grid levels"
     );
     spec.rooms = rooms.into_values().collect();
-    let exterior: BTreeSet<_> = index.exterior.into_iter().collect();
     let wall_cutaways = spec
         .walls
         .iter()
@@ -93,13 +97,33 @@ pub(super) fn read(
             Some((wall.id, side))
         })
         .collect();
+    let interior_walls = wall_labels
+        .iter()
+        .map(|(&id, &labels)| (id, interior_wall_sides(labels, &exterior)))
+        .collect();
     let membership = RoomMembership {
         size: grid.size,
         cells,
-        wall_cutaways,
+        surfaces: RoomSurfaces {
+            wall_cutaways,
+            interior_walls,
+            size: grid.size,
+            interior_cells,
+        },
     };
     membership.assign(spec);
     Ok(membership)
+}
+
+/// Tells whether a cell lies inside a room: none of its four labels is an exterior room.
+fn interior_cell(ids: [u16; 4], exterior: &BTreeSet<u16>) -> bool {
+    ids.iter().all(|id| !exterior.contains(id))
+}
+
+/// Tells whether the front and back sides of a wall face a room, from its two graph labels.
+/// A label outside the room ID range counts as exterior.
+fn interior_wall_sides(labels: [u32; 2], exterior: &BTreeSet<u16>) -> [bool; 2] {
+    labels.map(|label| u16::try_from(label).is_ok_and(|id| !exterior.contains(&id)))
 }
 
 fn exterior_wall_side(
@@ -202,12 +226,29 @@ mod tests {
         let rooms = RoomMembership {
             size: [2, 2],
             cells: BTreeMap::from([(0, vec![1, 1, 2, 2])]),
-            wall_cutaways: BTreeMap::new(),
+            surfaces: RoomSurfaces::default(),
         };
         assert_eq!(rooms.room_at(0, [0.5, 1.]), Some(1));
         assert_eq!(rooms.room_at(0, [0.99999, 1.]), None);
         assert_eq!(rooms.room_at(0, [0., 0.5]), None);
         assert_eq!(rooms.room_at(0, [1.5, 0.5]), Some(2));
         assert_eq!(rooms.room_at(1, [1.5, 0.5]), None);
+    }
+
+    #[test]
+    fn surfaces_inside_rooms_are_interior_and_exterior_room_ids_are_not() {
+        let exterior = BTreeSet::from([0, 6]);
+        assert!(interior_cell([3; 4], &exterior));
+        assert!(interior_cell([3, 3, 4, 4], &exterior));
+        assert!(!interior_cell([0; 4], &exterior));
+        assert!(!interior_cell([6; 4], &exterior));
+        assert!(!interior_cell([3, 3, 3, 0], &exterior));
+        assert_eq!(interior_wall_sides([3, 0], &exterior), [true, false]);
+        assert_eq!(interior_wall_sides([6, 2], &exterior), [false, true]);
+        assert_eq!(interior_wall_sides([1, 2], &exterior), [true, true]);
+        assert_eq!(
+            interior_wall_sides([0x1_0000, 0], &exterior),
+            [false, false]
+        );
     }
 }
