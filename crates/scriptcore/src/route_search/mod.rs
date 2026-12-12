@@ -40,6 +40,8 @@ pub(crate) mod point;
 pub(crate) mod radial;
 pub(crate) mod scoring;
 pub(crate) mod world;
+pub(crate) mod world_candidate;
+pub(crate) mod world_filter;
 pub(crate) mod world_lot;
 pub(crate) mod world_portals;
 

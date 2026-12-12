@@ -18,6 +18,7 @@ use oh_world::native_objects::{NativeGroupFrame, NativeObjects};
 use super::{
     goal_lot::LotGoalPoints,
     radial::{LotProbe, RadialWorld},
+    world_candidate::CandidateData,
     world_lot::LotView,
     world_portals::{LotPortalWorld, LotPortals},
     SearchWorld,
@@ -42,8 +43,10 @@ pub(crate) struct SavedSearchWorld<'a> {
     portals: Vec<(u64, LotPortals)>,
     /// World water `+0x60`, field `+0x14`.
     sea_level: Option<f32>,
-    ground: GroundHeight<'a>,
+    pub(super) ground: GroundHeight<'a>,
     failed: Cell<bool>,
+    /// What the candidate test and the goal filter read besides the above.
+    pub(super) candidate: CandidateData<'a>,
 }
 
 impl<'a> SavedSearchWorld<'a> {
@@ -82,6 +85,7 @@ impl<'a> SavedSearchWorld<'a> {
             sea_level,
             ground,
             failed: Cell::new(false),
+            candidate: CandidateData::default(),
         })
     }
 
@@ -128,7 +132,7 @@ impl<'a> SavedSearchWorld<'a> {
         result.unwrap_or_else(|Unsupported| self.fail(value))
     }
 
-    fn lot(&self, id: u64) -> Option<&LotView> {
+    pub(super) fn lot(&self, id: u64) -> Option<&LotView> {
         self.lots.iter().find(|lot| lot.id == id)
     }
 
@@ -261,12 +265,6 @@ impl RadialWorld for SavedSearchWorld<'_> {
         self.sea_level.unwrap_or(NO_WATER_HEIGHT)
     }
 }
-
-/// The candidate test queries are not answered over the saved world yet.
-impl super::candidate::CandidateWorld for SavedSearchWorld<'_> {}
-
-/// The goal filter queries are not answered over the saved world yet.
-impl super::filter::FilterWorld for SavedSearchWorld<'_> {}
 
 impl SearchWorld for SavedSearchWorld<'_> {
     /// `0x74BFB0`: a missing follower answers 0 like a null object.
