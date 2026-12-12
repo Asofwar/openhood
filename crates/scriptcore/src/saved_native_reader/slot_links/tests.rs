@@ -53,6 +53,165 @@ fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
     }
 }
 
+#[cfg(native_stubs)]
+#[test]
+fn object_location_fields_follow_the_root_across_managers_and_detach() -> anyhow::Result<()> {
+    use super::super::{
+        object_level, object_location, object_lot_id, object_manager_id, object_room_id,
+        SavedLotBinding,
+    };
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    const LOT: u64 = 0x8000_0002_0000_0003;
+    let mut root = object(RIDER, None);
+    root.location.as_mut().unwrap().level = -2;
+    let mut child = object(2, Some(RIDER));
+    child.group = LOT;
+    let mut bare = object(4, Some(RIDER));
+    bare.location = None;
+    let world = NativeObjects::from_saved_with_slots(
+        [root, child, object(3, Some(2)), bare],
+        [((RIDER, SEAT), FRAME), ((2, SEAT), FRAME)],
+    )?;
+    let mount = SavedNativeReader::mount(
+        world,
+        [],
+        vec![],
+        42,
+        vec![SavedLotBinding {
+            id: LOT,
+            editable: 1,
+            reserved: 0,
+        }],
+        [(
+            RIDER,
+            SavedPlacedLocation {
+                lot: LOT,
+                level: -2,
+                room: Some(-3),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    )?;
+    let fields = |id| (object_lot_id(id), object_level(id), object_room_id(id));
+    assert_eq!(object_manager_id(RIDER), 42);
+    for id in [RIDER, 2, 3] {
+        assert_eq!(fields(id), (LOT, -2, -3));
+        assert_eq!(object_location(id), Some(fields(id)));
+    }
+    for id in [0, 4, u64::MAX] {
+        assert_eq!(fields(id), (0, i32::MAX, -1));
+        assert_eq!(object_location(id), None);
+    }
+    assert_eq!(detach_from_parent(2), 1);
+    assert_eq!(fields(2), (0, i32::MAX, -1));
+    assert_eq!(fields(3), (0, i32::MAX, -1));
+    assert!(mount.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn object_location_fields_distinguish_an_unknown_room_from_no_location() -> anyhow::Result<()> {
+    use super::super::{object_level, object_lot_id, object_room_id};
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut outside = object(4, Some(3));
+    outside.location.as_mut().unwrap().level = -1;
+    let mut leaving = object(5, Some(3));
+    leaving.location.as_mut().unwrap().level = 2;
+    let world = NativeObjects::from_saved([
+        object(1, None),
+        object(2, Some(1)),
+        object(3, None),
+        outside,
+        leaving,
+    ])?;
+    let mount = SavedNativeReader::mount(
+        world,
+        [],
+        vec![],
+        42,
+        vec![super::super::SavedLotBinding {
+            id: 17,
+            editable: 1,
+            reserved: 0,
+        }],
+        std::collections::HashMap::from([
+            (
+                1,
+                SavedPlacedLocation {
+                    lot: 17,
+                    level: i32::MAX,
+                    room: None,
+                },
+            ),
+            (
+                5,
+                SavedPlacedLocation {
+                    lot: 17,
+                    level: 2,
+                    room: Some(7),
+                },
+            ),
+        ]),
+        None,
+    )?;
+    assert_eq!(object_lot_id(1), 17);
+    assert_eq!(object_level(1), i32::MAX);
+    assert_eq!(object_lot_id(2), 17);
+    assert_eq!(object_level(2), 0);
+    assert_eq!(object_level(4), -1);
+    assert_eq!(object_lot_id(5), 0);
+    assert_eq!(object_level(5), i32::MAX);
+    assert_eq!(object_room_id(5), -1);
+    assert!(mount.unsupported_calls()?.is_empty());
+    assert_eq!(object_room_id(2), -1);
+    let unsupported = mount.unsupported_calls()?;
+    assert_eq!(unsupported.len(), 1);
+    assert_eq!(unsupported.get("Objects_GetRoomId"), Some(&1));
+    Ok(())
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn display_position_follows_the_moved_lot_and_slot_chain_once() -> anyhow::Result<()> {
+    use super::super::object_display_position;
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut root = object(1, None);
+    root.destination_frame = Some(NativeGroupFrame {
+        origin: [100., 2., 50.],
+        heading: 0.,
+    });
+    root.location = None;
+    let mut rider = object(RIDER, Some(1));
+    rider.location.as_mut().unwrap().flags = 0x1000;
+    let world = NativeObjects::from_saved_with_slots(
+        [root, rider, object(3, Some(RIDER)), object(4, Some(3))],
+        [((1, SEAT), FRAME), ((RIDER, SEAT), FRAME)],
+    )?;
+    let mount = SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    assert_eq!(object_display_position(1), [110., 3., 70.]);
+    assert_eq!(object_display_position(RIDER), [112., 4., 73.]);
+    assert_eq!(object_display_position(3), [114., 5., 76.]);
+    assert_eq!(object_display_position(0), [0.; 3]);
+    assert!(mount.unsupported_calls()?.is_empty());
+    // The last object's slot on its parent is missing.
+    assert_eq!(object_display_position(4), [0.; 3]);
+    assert_eq!(
+        mount.unsupported_calls()?.get("Objects_GetDisplayPosition"),
+        Some(&1)
+    );
+    Ok(())
+}
+
 #[test]
 fn detach_updates_script_queries_and_removes_inherited_state() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD

@@ -222,6 +222,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     tool: u32,
     lot_ids: BTreeSet<u64>,
+    #[cfg(native_stubs)]
+    map_tag_lots: HashMap<u64, map_tag::Bounds>,
     /// Grows whenever saved Locations or spatial shapes change; with the
     /// world revision it keys [`Reader::query_cache`].
     #[cfg_attr(not(native_stubs), allow(dead_code))]
@@ -284,6 +286,8 @@ mod lot_roster;
 use lot_roster::{lot_candidates_cached, lot_candidates_reference};
 #[cfg(native_stubs)]
 use lot_roster::{lot_query_candidates, LotCache, LotQuery};
+#[cfg(native_stubs)]
+pub(crate) mod map_tag;
 #[cfg(any(native_stubs, test))]
 mod motion;
 #[cfg(native_stubs)]
@@ -631,6 +635,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             tool: 0x12E,
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
+            #[cfg(native_stubs)]
+            map_tag_lots: HashMap::new(),
             query_revision: 0,
             #[cfg(native_stubs)]
             query_cache: Default::default(),
@@ -4113,15 +4119,24 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
 }
 
 impl Reader {
-    /// Resolve the current location without re-entering the reader lock.
-    pub(crate) fn resolved_location(
+    /// A saved placement may establish the lot and level before its room is known.
+    fn own_location_fields(
         &self,
-        guid: u64,
+        object: &NativeObjectState,
         location: NativeLocation,
-    ) -> Option<(u64, i32, i32)> {
+    ) -> Option<SavedPlacedLocation> {
+        let guid = object.guid;
+        if let Some(placed) = self.locations.get(&guid) {
+            return Some(SavedPlacedLocation { ..*placed });
+        }
+        let outside = SavedPlacedLocation {
+            lot: 0,
+            level: location.level,
+            room: Some(-1),
+        };
         #[cfg(any(native_stubs, test))]
-        if self.dynamic.contains_key(&guid) && !self.locations.contains_key(&guid) {
-            return Some((0, location.level, -1));
+        if self.dynamic.contains_key(&guid) {
+            return Some(outside);
         }
         if unplaced_location(location) {
             #[cfg(native_stubs)]
@@ -4132,11 +4147,77 @@ impl Reader {
                 .map_or(0, |&(lot, _)| lot);
             #[cfg(not(native_stubs))]
             let lot = 0;
-            return Some((lot, location.level, -1));
+            return Some(SavedPlacedLocation { lot, ..outside });
         }
-        let placed = self.locations.get(&guid)?;
+        // Without Transform, the placement update cannot assign a lot or room.
+        object.transform.is_none().then_some(outside)
+    }
+
+    fn location_fields(
+        &self,
+        object: &NativeObjectState,
+        location: NativeLocation,
+    ) -> Option<SavedPlacedLocation> {
+        let root = location_root(self, object)?;
+        let Some(root_location) = root.location.filter(|_| root.guid != object.guid) else {
+            return self.own_location_fields(object, location);
+        };
+        let mut fields = self.own_location_fields(root, root_location)?;
+        if fields.lot == 0 {
+            // Leaving a lot resets the child's level. When both lot IDs
+            // are already zero the child keeps its own level.
+            fields.level = match self.locations.get(&object.guid) {
+                Some(previous) if previous.lot != 0 => i32::MAX,
+                Some(previous) => previous.level,
+                None => location.level,
+            };
+        } else if fields.level == i32::MAX {
+            fields.level = 0;
+        }
+        Some(fields)
+    }
+
+    /// Resolve the current location without re-entering the reader lock.
+    pub(crate) fn resolved_location(
+        &self,
+        guid: u64,
+        location: NativeLocation,
+    ) -> Option<(u64, i32, i32)> {
+        let object = self.world.get(self.world.handle_for_guid(guid)?)?;
+        let placed = self.location_fields(object, location)?;
         Some((placed.lot, placed.level, i32::from(placed.room?)))
     }
+}
+
+#[cfg(native_stubs)]
+fn location_field<T>(
+    guid: u64,
+    entry: &'static str,
+    read: impl FnOnce(SavedPlacedLocation) -> Option<T>,
+) -> Option<T> {
+    let mut readers = READERS.lock().ok()?;
+    let reader = readers.active.as_mut()?;
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    let fields = reader.location_fields(object, object.location?);
+    fields.and_then(read).or_else(|| {
+        record_unimplemented_in(reader, entry);
+        None
+    })
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn object_lot_id(guid: u64) -> u64 {
+    location_field(guid, "Objects_GetLotId", |p| Some(p.lot)).unwrap_or(0)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn object_level(guid: u64) -> i32 {
+    location_field(guid, "Objects_GetLevel", |p| Some(p.level)).unwrap_or(i32::MAX)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn object_room_id(guid: u64) -> i32 {
+    location_field(guid, "Objects_GetRoomId", |p| p.room.map(i32::from)).unwrap_or(-1)
 }
 
 /// Returns the verified saved lot, level and room in the native output format.
@@ -4572,6 +4653,14 @@ pub(crate) fn queried_pose(
     let Some(reader) = readers.active.as_ref() else {
         return Ok(None);
     };
+    queried_pose_in(reader, guid)
+}
+
+#[cfg(native_stubs)]
+fn queried_pose_in(
+    reader: &Reader,
+    guid: u64,
+) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
     let world = &reader.world;
     let has_transform = match reader.dynamic.get(&guid) {
         Some(dynamic) => dynamic.has_transform,
@@ -4587,6 +4676,36 @@ pub(crate) fn queried_pose(
         return Ok(None);
     }
     world.world_pose(guid).map(Some).ok_or(())
+}
+
+/// The mounted world has no live lot-to-houseboat bindings. Only such a
+/// binding can give a flagged Location an extra display frame. Neither the
+/// saved lot type nor the flag alone changes the resolved world pose.
+#[cfg(native_stubs)]
+pub(crate) fn display_pose(
+    reader: &Reader,
+    guid: u64,
+) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
+    queried_pose_in(reader, guid)
+}
+
+/// Translation of the display transform, including the object's parent slot.
+#[cfg(native_stubs)]
+pub(crate) fn object_display_position(guid: u64) -> [f32; 3] {
+    let Ok(mut readers) = READERS.lock() else {
+        return [0.; 3];
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return [0.; 3];
+    };
+    match display_pose(reader, guid) {
+        Ok(Some(pose)) => pose.position,
+        Ok(None) => [0.; 3],
+        Err(()) => {
+            record_unimplemented_in(reader, "Objects_GetDisplayPosition");
+            [0.; 3]
+        }
+    }
 }
 
 /// Returns the Location height above the floor, recomputed from the world position.
@@ -5011,7 +5130,6 @@ impl QueryCandidates {
 }
 
 /// A slot child copies the root Location after loading or moving.
-#[cfg(native_stubs)]
 fn location_root<'r>(
     reader: &'r Reader,
     mut object: &'r NativeObjectState,
@@ -6509,6 +6627,9 @@ mod tests {
             move_object_to_manager(book, 99);
             assert_eq!(object_manager_id(book), 99);
             assert_eq!(object_location(book), Some((99, i32::MAX, -1)));
+            assert_eq!(object_lot_id(book), 99);
+            assert_eq!(object_level(book), i32::MAX);
+            assert_eq!(object_room_id(book), -1);
             assert_eq!(parent_id(book), 0);
             let object = with_object(book, |state| (state.group, state.transform)).unwrap();
             assert_eq!(object.0, 59);
@@ -6578,6 +6699,7 @@ mod tests {
             stage_script(first, script.clone())?;
             assert!(stage_script(first, script.clone()).is_err());
             assert_eq!(object_position(first.guid), [0.; 3]);
+            assert_eq!(object_display_position(first.guid), [0.; 3]);
             assert_eq!(object_forward(first.guid), [0., 0., 1.]);
             assert_eq!(&object_transform(first.guid)[48..60], &[0; 12]);
             assert_eq!(slot_enabled(first.guid, 5), 0);
@@ -6596,6 +6718,12 @@ mod tests {
         assert!(can_get_proxy(first.guid, true));
         assert!(!can_get_proxy(first.guid, false));
         assert_eq!(object_location(first.guid), Some((0, i32::MAX, -1)));
+        #[cfg(native_stubs)]
+        {
+            assert_eq!(object_lot_id(first.guid), 0);
+            assert_eq!(object_level(first.guid), i32::MAX);
+            assert_eq!(object_room_id(first.guid), -1);
+        }
         rollback_object(first);
         assert_eq!(object_is_valid(first.guid), 0);
         assert!(!publish_object(first));
@@ -6611,6 +6739,7 @@ mod tests {
             assert!(stage_script(first, script.clone()).is_err());
             stage_script(created, script.clone())?;
             assert_eq!(object_position(created.guid), DETACHED_POSITION);
+            assert_eq!(object_display_position(created.guid), DETACHED_POSITION);
             assert_eq!(object_forward(created.guid), [0., 0., 1.]);
             let matrix = object_transform(created.guid);
             let matrix: [f32; 16] = std::array::from_fn(|i| {
@@ -6653,6 +6782,7 @@ mod tests {
             set_dynamic_hidden(created.guid, u32::MAX);
             assert_eq!(dynamic_hidden(created.guid), u32::MAX);
             assert_eq!(object_position(created.guid), position);
+            assert_eq!(object_display_position(created.guid), position);
             static FOLLOW_EVENTS: std::sync::Mutex<Vec<(u64, u32, u64)>> =
                 std::sync::Mutex::new(Vec::new());
             extern "system" fn follow_event(guid: u64, enabled: u32) {

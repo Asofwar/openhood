@@ -19,7 +19,7 @@ const STEP: f32 = 0.5;
 /// Overhang of the rectangular roof kinds past the outline.
 const OVERHANG: f32 = 0.5;
 /// How far the eave edge sits under the zero step count.
-const EAVE_DROP: f32 = 0.42;
+pub(crate) const EAVE_DROP: f32 = 0.42;
 /// Rise per step below which shallow roofs are lifted to a full step.
 const SHALLOW: f32 = 0.499;
 
@@ -37,7 +37,7 @@ const DIAGONAL_HALF_HIP: u32 = 14;
 /// Overhang of the diagonal roof kinds.
 const DIAGONAL_OVERHANG: f32 = 1.;
 /// Overhang of the pagoda roof kinds.
-const PAGODA_OVERHANG: f32 = 1.5;
+pub(crate) const PAGODA_OVERHANG: f32 = 1.5;
 const PAGODA_KINDS: [u32; 4] = [18, 19, 20, 25];
 /// Kinds the under-roof walls test; others never cover a wall.
 const UNDER_ROOF_KINDS: [u32; 14] = [1, 2, 3, 6, 10, 11, 12, 14, 18, 19, 20, 23, 24, 25];
@@ -64,7 +64,7 @@ pub(crate) struct SurfaceGrid {
     pub(crate) even: bool,
     shape: RoofShape,
     base: f32,
-    ridge: usize,
+    pub(crate) ridge: usize,
 }
 
 impl SurfaceGrid {
@@ -72,6 +72,15 @@ impl SurfaceGrid {
         if (DIAGONAL_GABLE..=DIAGONAL_HALF_HIP).contains(&shape.kind) {
             return Self::diagonal(shape, base, lot);
         }
+        Self::rectangular(shape, base, lot, OVERHANG)
+    }
+
+    pub(crate) fn rectangular(
+        shape: RoofShape,
+        base: f32,
+        lot: [f32; 2],
+        reach: f32,
+    ) -> Option<Self> {
         if !matches!(shape.kind, GABLE | GABLE_ACROSS | SHED | HIP | HALF_HIP) {
             return None;
         }
@@ -82,7 +91,7 @@ impl SurfaceGrid {
         let ridge_x = if turned { dz > dx } else { dx > dz }
             || ((dx - dz).abs() < 0.001 && shape.square_ridge_x != turned);
         let ridge = usize::from(!ridge_x);
-        let mut overhang = [[OVERHANG; 2]; 2];
+        let mut overhang = [[reach; 2]; 2];
         let cut = match shape.kind {
             SHED => Some(1 - ridge),
             HALF_HIP => Some(ridge),
@@ -198,16 +207,23 @@ impl SurfaceGrid {
             HIP | DIAGONAL_HIP => edge(0).min(edge(1)),
             _ => edge(across),
         };
+        self.elevation(steps as f32, EAVE_DROP)
+    }
+
+    /// Convert the height profile's potentially fractional step count into
+    /// lot elevation, applying the same pitch adjustment as the regular grid.
+    pub(crate) fn elevation(&self, steps: f32, drop: f32) -> f32 {
+        let shape = self.shape;
         let extra = if shape.rise < SHALLOW {
             0.5 - shape.rise
         } else {
             0.
         };
-        let mut rise = (steps as f32) * shape.rise;
+        let mut rise = steps * shape.rise;
         if self.diagonal {
             rise *= FRAC_1_SQRT_2;
         }
-        (f64::from(rise) - f64::from(EAVE_DROP) + f64::from(self.base) + f64::from(extra)) as f32
+        (f64::from(rise) - f64::from(drop) + f64::from(self.base) + f64::from(extra)) as f32
     }
 }
 

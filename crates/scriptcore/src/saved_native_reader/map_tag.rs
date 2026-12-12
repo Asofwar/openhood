@@ -1,0 +1,130 @@
+//! World-space extents used to place a map tag on an object or a lot.
+
+use super::{display_pose, record_unimplemented_in, sight, transform_rows, Reader, READERS};
+use anyhow::{anyhow, ensure, Context, Result};
+use oh_dbpf::Tgi;
+use std::ffi::c_void;
+
+mod lots;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests;
+
+type Point = [f32; 3];
+pub(super) type Bounds = [Point; 2];
+
+/// Rebuild the axis-aligned box after a change of frame. Under rotation
+/// different corners supply the minimum and maximum of each axis.
+fn transformed(bounds: Bounds, mut place: impl FnMut(Point) -> Point) -> Bounds {
+    let mut result = [[f32::MAX; 3], [f32::MIN; 3]];
+    for corner in 0..8 {
+        let local = std::array::from_fn(|i| bounds[corner >> i & 1][i]);
+        for (i, value) in place(local).into_iter().enumerate() {
+            result[0][i] = result[0][i].min(value);
+            result[1][i] = result[1][i].max(value);
+        }
+    }
+    result
+}
+
+/// A failed initial lookup leaves the component's original box in place.
+/// Existing records that we cannot decode must remain distinguishable.
+fn unresolved_proxy(vfs: &oh_vfs::Vfs, key: Tgi) -> Result<Bounds> {
+    ensure!(
+        !vfs.iter_type(key.type_id)
+            .any(|entry| entry.tgi().instance == key.instance),
+        "unreadable model bounds {key}"
+    );
+    Ok(sight::INITIAL_MODEL_BOUNDS)
+}
+
+fn model_bounds(key: Option<Tgi>) -> Result<Bounds> {
+    let Some(key) = key.filter(|key| key.instance != 0) else {
+        return Ok(sight::INITIAL_MODEL_BOUNDS);
+    };
+    // A direct model key and its visual proxy share the group and instance.
+    let proxy = Tgi {
+        type_id: oh_formats::types::VPXY,
+        ..key
+    };
+    if let Some(saved) = crate::save_resource_scope::with_resource(&proxy, |bytes| {
+        Ok(oh_formats::objd::parse_vpxy_bounds(bytes)?)
+    })? {
+        return Ok(saved);
+    }
+    if let Some(bounds) = sight::bridge::model_bounds(proxy) {
+        return Ok(bounds);
+    }
+    unresolved_proxy(crate::resources::player_vfs()?, proxy)
+}
+
+fn bounds(reader: &mut Reader, guid: u64) -> Result<Option<Bounds>> {
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h))
+    else {
+        if !reader.lot_ids.contains(&guid) {
+            return Ok(None);
+        }
+        if let Some(&cached) = reader.map_tag_lots.get(&guid) {
+            return Ok(Some(cached));
+        }
+        let package = crate::save_resource_scope::active_package()?.context("missing lot data")?;
+        let sea = reader
+            .routing
+            .as_ref()
+            .map(|world| world.sea_level.unwrap_or(-100.));
+        let result = lots::bounds(&package, guid, sea)?;
+        reader.map_tag_lots.insert(guid, result);
+        return Ok(Some(result));
+    };
+    if !object.spatial.model {
+        return Ok(None);
+    }
+    let Some(pose) = display_pose(reader, guid).map_err(|()| anyhow!("missing display pose"))?
+    else {
+        return Ok(None);
+    };
+    let model = model_bounds(reader.world.model_bounds_source(guid).or(object.visual))?;
+    let [x_axis, y_axis, z_axis, origin] = transform_rows(pose);
+    let mut result = transformed(model, |[x, y, z]| {
+        std::array::from_fn(|i| x * x_axis[i] + y * y_axis[i] + z * z_axis[i] + origin[i])
+    });
+    if object.spatial.sim {
+        result[1][1] += 1.;
+    }
+    Ok(Some(result))
+}
+
+/// Fill both corners in world coordinates only when the target has bounds.
+///
+/// # Safety
+/// Each non-null pointer must be writable for three consecutive floats.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn info(guid: u64, lower: *mut c_void, upper: *mut c_void) -> i8 {
+    if lower.is_null() || upper.is_null() {
+        return 0;
+    }
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let [min, max] = match bounds(reader, guid) {
+        Ok(Some(result)) => result,
+        Ok(None) => return 0,
+        Err(error) => {
+            eprintln!("Map tag {guid:#018x}: {error:#}");
+            record_unimplemented_in(reader, "UIManager_GetMapTagInfoImpl");
+            return 0;
+        }
+    };
+    // SAFETY: the caller supplies two writable Vector3 outputs.
+    unsafe {
+        lower.cast::<Point>().write_unaligned(min);
+        upper.cast::<Point>().write_unaligned(max);
+    }
+    1
+}

@@ -28,6 +28,10 @@ fn roof_versions_preserve_directed_corners_and_require_complete_records() {
         bytes.extend(0.25f32.to_le_bytes());
         let roof = lot::parse_roof(&bytes).unwrap();
         assert_eq!(roof.material_refs, [5, 9]);
+        assert_eq!(
+            roof.pagoda_curve,
+            if version == 4 { 0 } else { 0x5555_5555 }
+        );
         assert!(roof.square_ridge_x);
         let [piece] = roof.pieces.as_slice() else {
             panic!("expected one roof piece");
@@ -227,6 +231,7 @@ fn reads_version_six_roof_pieces_after_the_longer_header() {
 
     let roof = lot::parse_roof(&bytes).unwrap();
     assert_eq!(roof.material_refs, [11, 12]);
+    assert_eq!(roof.pagoda_curve, 0x0403_0201);
     assert!(!roof.square_ridge_x);
     assert_eq!(roof.default_height, 0.5);
     assert_eq!(roof.pieces.len(), 2);
