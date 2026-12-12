@@ -569,6 +569,28 @@ fn objk_text(body: &mut Vec<u8>, key: &str, value: &str) {
 }
 
 #[test]
+fn reads_the_numeric_visual_state_hiding_setting() {
+    let fixture = |kind: u8, values: &[u32]| {
+        let mut body = vec![0, values.len() as u8];
+        for value in values {
+            let name = b"AllowObjectHiding";
+            body.extend((name.len() as u32).to_le_bytes());
+            body.extend(name);
+            body.push(kind);
+            body.extend(value.to_le_bytes());
+        }
+        body.push(0);
+        keyed_resource(7, body, &[])
+    };
+    let read = |tag, values: &[u32]| objd::parse_objk_allows_hiding(&fixture(tag, values));
+    assert_eq!(read(4, &[]).unwrap(), None);
+    assert_eq!(read(4, &[0]).unwrap(), Some(false));
+    assert_eq!(read(4, &[u32::MAX]).unwrap(), Some(true));
+    assert!(read(4, &[1, 1]).is_err());
+    assert!(read(0, &[0]).is_err());
+}
+
+#[test]
 fn reads_only_one_typed_steering_instance_from_an_object_key() {
     let fixture = |tag: u8, count: u8, value: &str| {
         let mut body = vec![0, count];
@@ -628,6 +650,7 @@ proptest! {
         let _ = objd::parse_vpxy_bounds(&data);
         let _ = objd::parse_objk_visibility(&data);
         let _ = objd::parse_objk_steering_instance(&data);
+        let _ = objd::parse_objk_allows_hiding(&data);
     }
 }
 

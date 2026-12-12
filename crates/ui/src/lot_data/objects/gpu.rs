@@ -189,6 +189,26 @@ impl LotObjectGpu {
         })
     }
 
+    /// Additional models share the same budget, caches and probe as saved placements.
+    pub(in crate::lot_data) fn reserve_instances(
+        &mut self,
+        device: &wgpu::Device,
+        count: usize,
+    ) -> Result<()> {
+        if count <= self.capacity {
+            return Ok(());
+        }
+        let bytes = InstanceBuffer::allocation_bytes(count, false)?;
+        let fixed = self.fixed_bytes() - self.buffer.bytes();
+        ensure!(
+            fixed.saturating_add(bytes) <= self.budget,
+            "created instances exceed the lot object budget"
+        );
+        self.buffer = InstanceBuffer::new(device, count)?;
+        self.capacity = count;
+        Ok(())
+    }
+
     pub(in crate::lot_data) fn with_mirror_mode(mut self, mode: MirrorMode) -> Self {
         self.mirror_mode = mode;
         self
@@ -728,7 +748,7 @@ mod tests {
                 .retain(|object| object.model.0.instance == model);
             lot.objects.truncate(1);
             lot.objects[0].position = [5., 0., 5.];
-            wait_for_draw(&assets, LotObjects::new(&lot, 32.)?, &camera)
+            wait_for_draw(&assets, &mut LotObjects::new(&lot, 32.)?, &camera)
         };
         let main_frame = load_frame(1)?;
         let extra_caster = load_frame(2)?;
@@ -925,9 +945,73 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires a GPU adapter without a window"]
+    fn created_models_share_a_gpu_batch_and_leave_after_detach() -> Result<()> {
+        use super::super::CreatedPlacement;
+        use glam::Vec3;
+
+        let assets = demo::open_assets(
+            Vfs::new(Vec::new())?,
+            1,
+            8 << 20,
+            0,
+            TextureOptions {
+                bc: false,
+                max_dimension: 64,
+            },
+        )?;
+        let camera = CameraView::look_at([5., 3., 12.], [5., 3., 5.], 1., [0.1, 40.])?;
+        let mut lot = demo::courtyard();
+        let item = CreatedPlacement {
+            guid: 1,
+            handle: 1,
+            key: lot.objects[0].model.0,
+            position: Vec3::new(5., 0., 5.),
+            yaw: 0.,
+            level: lot.levels[0].id,
+            in_room: false,
+            allow_hiding: false,
+        };
+        let other = CreatedPlacement {
+            guid: 2,
+            handle: 2,
+            position: item.position + Vec3::X,
+            ..item
+        };
+        lot.objects.clear();
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let renderer = PreviewRenderer::new(&device, &queue);
+        let mut gpu = LotObjectGpu::new(&device, 1, 8 << 20)?;
+        let count = objects.set_created_models(&[item, other])?;
+        gpu.reserve_instances(&device, count)?;
+        let frame = wait_for_draw(&assets, &mut objects, &camera)?;
+        let draw = gpu.prepare((&device, &queue), &renderer, &frame)?;
+        assert_eq!(draw.stats.instances, 2);
+        assert_eq!(draw.stats.batches, 1);
+        assert_eq!(draw.stats.omitted_by_budget, 0);
+        assert_eq!(
+            draw.transforms[1].transform_point([0.; 3]),
+            other.position.to_array()
+        );
+        objects.set_created_models(&[])?;
+        assert!(objects.models.is_empty());
+        let empty = objects.update(&assets, &camera);
+        let draw = gpu.prepare((&device, &queue), &renderer, &empty)?;
+        assert_eq!(draw.stats.instances, 0);
+        assert_eq!(draw.stats.batches, 0);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        assert!(pollster::block_on(scope.pop()).is_none());
+        Ok(())
+    }
+
     fn wait_for_draw(
         assets: &AssetServer,
-        mut objects: LotObjects,
+        objects: &mut LotObjects,
         camera: &CameraView,
     ) -> Result<ObjectFrame> {
         let deadline = Instant::now() + Duration::from_secs(5);

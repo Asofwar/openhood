@@ -1890,7 +1890,9 @@ fn read_live_paint(
     Ok((mask_size, mips))
 }
 
+mod created_models;
 pub use super::objects::ClockPose;
+pub use created_models::CreatedModel;
 
 impl OpenLot {
     /// Converts a signed lot level to a rendered level ID, skipping missing floors.

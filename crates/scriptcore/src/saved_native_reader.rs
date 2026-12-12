@@ -211,11 +211,10 @@ pub(crate) struct Reader {
     /// with whether a frame has already reported that state.
     #[cfg(native_stubs)]
     unmanaged: BTreeMap<u64, bool>,
-    /// Objects that `World_AddObjectToSceneImpl` handed to the scene with
-    /// a component OpenHood does not show there, not yet destroyed, with
-    /// whether a frame has already reported them.
+    /// Incomplete scene receivers by owner and originating import. A destroyed
+    /// reservation has no pending report at the next frame.
     #[cfg(native_stubs)]
-    scene_entries: BTreeMap<u64, bool>,
+    scene_entries: BTreeMap<(u64, &'static str), bool>,
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
@@ -332,6 +331,8 @@ pub(crate) mod puddles;
 mod road_places;
 #[cfg(native_stubs)]
 pub(crate) mod route_candidates;
+#[cfg(native_stubs)]
+pub(crate) mod scene_entry;
 #[cfg(any(native_stubs, test))]
 mod shape_rays;
 #[cfg(any(native_stubs, test))]
@@ -1762,15 +1763,10 @@ pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>
     // Sims can live in a global placement group. Their resolved location
     // (including a slot parent) determines which lot currently owns the draw.
     Some(crate::sim_models::snapshot(reader.handle, |guid, state| {
-        if reader.dynamic.get(&guid).is_some_and(|object| {
-            !object.published
-                || object.manager.is_none()
-                || object.hidden != 0
-                || reader.unmanaged.contains_key(&guid)
-        }) {
+        if !scene_entry::visible(reader, guid) {
             return None;
         }
-        let placed = reader.locations.get(&guid).filter(|p| p.lot == lot)?;
+        let placed = scene_entry::location(reader, guid).filter(|p| p.lot == lot)?;
         let handle = reader.world.handle_for_guid(guid)?;
         Some(crate::sim_frame::publish::Node {
             guid,
@@ -1873,6 +1869,10 @@ struct DynamicObject {
     has_transform: bool,
     #[cfg(native_stubs)]
     hidden: u32,
+    #[cfg(native_stubs)]
+    disallow_hiding: bool,
+    #[cfg(native_stubs)]
+    scene_floor: Option<([f32; 3], SavedPlacedLocation)>,
 }
 
 #[cfg(any(native_stubs, test))]
@@ -1910,6 +1910,7 @@ pub(super) fn stage_object(
         destination_frame: has_transform.then_some(Default::default()),
         spatial: oh_world::native_objects::NativeSpatialComponents {
             slots: slots.is_some(),
+            model: appearance.material.is_some(),
             ..Default::default()
         },
         lighting_dimmer: None,
@@ -2024,6 +2025,8 @@ pub(super) fn rollback_object(object: StagedObject) {
                 reader.footprints.remove(&object.guid);
                 #[cfg(native_stubs)]
                 created_sim::remove(reader, object.guid);
+                #[cfg(native_stubs)]
+                scene_entry::forget(reader, object.guid);
                 reader.query_revision = reader.query_revision.wrapping_add(1);
                 reader.locations.remove(&object.guid);
                 reader.dynamic.remove(&object.guid);
@@ -2056,8 +2059,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     reader.footprints.remove(&guid);
     created_sim::remove(reader, guid);
     reader.dynamic.remove(&guid);
-    reader.unmanaged.remove(&guid);
-    reader.scene_entries.remove(&guid);
+    scene_entry::forget(reader, guid);
     Some(remove_proxy)
 }
 
@@ -2171,8 +2173,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);
     reader.reset_requests.remove(&guid);
-    reader.unmanaged.remove(&guid);
-    reader.scene_entries.remove(&guid);
+    scene_entry::forget(reader, guid);
     Ok(Some(remove_proxy))
 }
 
@@ -2248,6 +2249,7 @@ pub(crate) fn world_object_set_position(guid: u64, position: [f32; 3], _level: i
             && reader.world.place_dynamic(handle, 0, None)
         {
             dynamic.manager = None;
+            reader.world.queue_model_scene_exit(guid);
             if reader.spatial_shapes.contains_key(&guid) {
                 reader.spatial_guids.retain(|&candidate| candidate != guid);
             }
@@ -2311,6 +2313,7 @@ pub(crate) fn add_object_to_managers(
         }
         reader.manager_adds += 1;
         dynamic.manager_order = reader.manager_adds;
+        scene_entry::enter(reader, guid, "World_AddObjectToObjectManagersImpl");
         Some(())
     })();
     if placed.is_none() {
@@ -3026,33 +3029,18 @@ pub(crate) fn add_object_to_scene(guid: u64) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    let Some(object) = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle))
-    else {
-        return;
-    };
-    let saved = !reader.dynamic.contains_key(&guid);
-    let managed = !reader.unmanaged.contains_key(&guid);
-    if !deliver_scene_entry(object.spatial, saved, managed, || {
-        reader.world.queue_model_scene_entry(guid)
-    }) {
-        reader.scene_entries.entry(guid).or_insert(false);
-    }
+    scene_entry::enter(reader, guid, "World_AddObjectToSceneImpl");
 }
 
-/// Only a saved object still in its manager has known active Audio.
-/// Effect and Tree require their own scene receivers.
+/// Model receives the event even when another component still needs support.
 #[cfg(any(native_stubs, test))]
 fn deliver_scene_entry(
     components: oh_world::native_objects::NativeSpatialComponents,
-    saved: bool,
-    managed: bool,
+    audio_ready: bool,
     reenter: impl FnOnce() -> bool,
 ) -> bool {
     let model_ready = !components.model || reenter();
-    saved && managed && !components.effect && !components.tree && model_ready
+    audio_ready && !components.effect && !components.tree && model_ready
 }
 
 /// `World_RemoveObjectFromObjectManagerImpl` (`0x784E30` -> `0x798D40`):
@@ -3085,26 +3073,29 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
             *count = count.saturating_add(1);
         }
     }
+    reader.world.queue_model_scene_exit(guid);
     reader.unmanaged.insert(guid, false);
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 
 /// An object outside its manager at a frame boundary still lacks the
-/// manager-removal events: audio stop, scene detach and query exclusion.
-/// An object handed to the scene and still alive lacks the scene entry.
+/// audio stop and query exclusion. Report any scene receiver that could
+/// not process an earlier entry if its owner survived until this frame.
 #[cfg(native_stubs)]
 fn report_unmanaged(reader: &mut Reader) {
-    for (objects, native) in [
-        (
-            &mut reader.unmanaged,
-            "World_RemoveObjectFromObjectManagerImpl",
-        ),
-        (&mut reader.scene_entries, "World_AddObjectToSceneImpl"),
-    ] {
-        let fresh = take_unreported(objects);
-        if fresh != 0 {
+    let fresh = take_unreported(&mut reader.unmanaged);
+    if fresh != 0 {
+        let count = reader
+            .unimplemented
+            .entry("World_RemoveObjectFromObjectManagerImpl")
+            .or_default();
+        *count = count.saturating_add(fresh);
+    }
+    for (&(_, native), reported) in &mut reader.scene_entries {
+        if !*reported {
+            *reported = true;
             let count = reader.unimplemented.entry(native).or_default();
-            *count = count.saturating_add(fresh);
+            *count = count.saturating_add(1);
         }
     }
 }
@@ -5812,12 +5803,11 @@ mod tests {
             footprint: true,
             ..Default::default()
         };
-        assert!(deliver_scene_entry(sim, true, true, || unreachable!()));
-        assert!(!deliver_scene_entry(sim, false, true, || unreachable!()));
-        assert!(!deliver_scene_entry(sim, true, false, || unreachable!()));
+        assert!(deliver_scene_entry(sim, true, || unreachable!()));
+        assert!(!deliver_scene_entry(sim, false, || unreachable!()));
         let model = NativeSpatialComponents { model: true, ..sim };
-        assert!(deliver_scene_entry(model, true, true, || true));
-        assert!(!deliver_scene_entry(model, true, true, || false));
+        assert!(deliver_scene_entry(model, true, || true));
+        assert!(!deliver_scene_entry(model, true, || false));
         for components in [
             NativeSpatialComponents {
                 effect: true,
@@ -5829,7 +5819,7 @@ mod tests {
             },
         ] {
             let mut requeued = false;
-            assert!(!deliver_scene_entry(components, true, true, || {
+            assert!(!deliver_scene_entry(components, true, || {
                 requeued = true;
                 true
             }));

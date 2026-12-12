@@ -186,9 +186,15 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
         .transpose()?;
     let has_transform = objd::objk_has_component(&object_key, TRANSFORM_COMPONENT)?;
     let has_model = objd::objk_has_component(&object_key, 0x2954_E734)?;
+    let receivers = reader::scene_entry::Receivers {
+        audio: objd::objk_has_component(&object_key, 0x3FC4_0859)?,
+        effect: objd::objk_has_component(&object_key, 0x80D9_1E9E)?,
+        tree: objd::objk_has_component(&object_key, 0xC602_CD31)?,
+        allow_hiding: objd::parse_objk_allows_hiding(&object_key)?.unwrap_or(true),
+    };
     // The visual state descriptor tests Effect, Model and Script.
     let has_visual = has_model
-        || objd::objk_has_component(&object_key, 0x80D9_1E9E)?
+        || receivers.effect
         || objd::objk_has_component(&object_key, 0x2317_7498)?
         || objd::objk_has_component(&object_key, 0x50B3_D17C)?;
     // The Model component takes its key from the OBJK `modelKey`.
@@ -234,6 +240,10 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
             reader::rollback_object(object);
             return Err(error.context("creating Sim components"));
         }
+    }
+    if let Err(error) = reader::scene_entry::configure(object, receivers) {
+        reader::rollback_object(object);
+        return Err(error.context("binding the scene receivers"));
     }
     if let Some(keys) = footprint {
         reader::footprints::set_created(object, keys);

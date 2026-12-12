@@ -1,0 +1,398 @@
+//! Default-scene registration shared by explicit entry and manager addition.
+
+use anyhow::{anyhow, ensure, Context, Result};
+
+use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
+use crate::model_frame::CreatedModelV1;
+
+pub(crate) struct Receivers {
+    pub(crate) audio: bool,
+    pub(crate) effect: bool,
+    pub(crate) tree: bool,
+    pub(crate) allow_hiding: bool,
+}
+
+/// The Model receiver is already known from the staged appearance.
+pub(crate) fn configure(object: StagedObject, receivers: Receivers) -> Result<()> {
+    let mut readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+    let reader = readers
+        .active
+        .as_mut()
+        .filter(|reader| reader.handle == object.reader)
+        .context("the catalog object's world has changed")?;
+    let dynamic = reader
+        .dynamic
+        .get_mut(&object.guid)
+        .filter(|dynamic| !dynamic.published)
+        .context("missing catalog object reservation")?;
+    ensure!(
+        reader.world.handle_for_guid(object.guid) == Some(object.handle)
+            && reader.world.configure_dynamic_receivers(
+                object.handle,
+                receivers.audio,
+                receivers.effect,
+                receivers.tree
+            ),
+        "scene receiver reservation changed"
+    );
+    dynamic.disallow_hiding = !receivers.allow_hiding;
+    Ok(())
+}
+
+/// Post event 0x0B. The default scene is independent of the object's manager.
+/// Only the already-active saved Audio path is known to require no extra work.
+pub(super) fn enter(reader: &mut Reader, guid: u64, origin: &'static str) {
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return;
+    };
+    let mut spatial = object.spatial;
+    spatial.effect |= reader.world.effect(guid).is_some();
+    let audio_ready = !object.audio
+        || (!reader.dynamic.contains_key(&guid) && !reader.unmanaged.contains_key(&guid));
+    if !deliver_scene_entry(spatial, audio_ready, || {
+        reader.world.queue_model_scene_entry(guid)
+    }) {
+        reader.scene_entries.entry((guid, origin)).or_insert(false);
+    }
+    if spatial.model && reader.dynamic.contains_key(&guid) {
+        let floor = entry_floor(reader, guid);
+        if let Some(dynamic) = reader.dynamic.get_mut(&guid) {
+            dynamic.scene_floor = floor;
+        }
+    }
+}
+
+// A manager can register a model before the first Objects_SetPosition. Only
+// use an unambiguous floor and room sector, without writing the Location
+// component or changing the object's membership in a manager.
+fn entry_floor(reader: &Reader, guid: u64) -> Option<([f32; 3], SavedPlacedLocation)> {
+    if reader.locations.contains_key(&guid) {
+        return None;
+    }
+    let position = reader.world.world_pose(guid)?.position;
+    let manager = reader.dynamic.get(&guid)?.manager;
+    let lot = manager
+        .filter(|id| reader.lot_ids.contains(id))
+        .or_else(|| {
+            super::manager_for_position(
+                reader.global_object_group,
+                &reader.lot_ids,
+                reader.routing.as_ref(),
+                0,
+                position,
+            )
+            .filter(|id| reader.lot_ids.contains(id))
+        })?;
+    let (_, placed) = crate::save_handles::dynamic_floor_location(lot, position)?;
+    Some((position, placed))
+}
+
+pub(super) fn location(reader: &Reader, guid: u64) -> Option<&SavedPlacedLocation> {
+    if let Some(placed) = reader.locations.get(&guid) {
+        return Some(placed);
+    }
+    let dynamic = reader.dynamic.get(&guid)?;
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    if object.transform.is_some_and(|t| t.parent.is_some()) {
+        let root = super::location_root(reader, object)?;
+        return reader.locations.get(&root.guid);
+    }
+    let (position, placed) = dynamic.scene_floor.as_ref()?;
+    (*position == reader.world.world_pose(guid)?.position).then_some(placed)
+}
+
+pub(super) fn forget(reader: &mut Reader, guid: u64) {
+    reader.unmanaged.remove(&guid);
+    reader.scene_entries.retain(|(owner, _), _| *owner != guid);
+}
+
+/// A created model only becomes visible once the scene pump consumes its
+/// registration and the managed constructor has committed the reservation.
+pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
+    let draw = reader.world.model_draw_state(guid);
+    match reader.dynamic.get(&guid) {
+        Some(object) => {
+            object.published && object.hidden == 0 && draw.is_some_and(|node| node.in_default_scene)
+        }
+        None => draw.map_or(true, |node| node.in_default_scene),
+    }
+}
+
+pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV1>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    let mut nodes = reader
+        .dynamic
+        .iter()
+        .filter_map(|(&guid, dynamic)| {
+            let location = location(reader, guid).filter(|location| location.lot == lot)?;
+            let handle = reader.world.handle_for_guid(guid)?;
+            let object = reader.world.get(handle)?;
+            if object.spatial.sim || !object.spatial.model || !visible(reader, guid) {
+                return None;
+            }
+            let key = reader.world.saved_model_source(guid)?;
+            let pose = reader.world.world_pose(guid)?;
+            // Location event 0x11 copies Location bit 0 to VisualState bit 2.
+            let allow_hiding =
+                !dynamic.disallow_hiding && object.location.is_some_and(|v| v.flags & 1 != 0);
+            Some(CreatedModelV1 {
+                guid,
+                handle,
+                instance: key.instance,
+                type_id: key.type_id,
+                group: key.group,
+                level: location.level,
+                room: i32::from(location.room.unwrap_or(-1)),
+                allow_hiding: u32::from(allow_hiding),
+                world: [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+            })
+        })
+        .collect::<Vec<_>>();
+    nodes.sort_unstable_by_key(|node| node.guid);
+    Some(nodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model_frame::oh_saved_visit_model_frame_v1, saved_native_reader as reader};
+    use oh_dbpf::Tgi;
+    use oh_formats::types;
+    use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+
+    fn reserve(effect: bool) -> Result<StagedObject> {
+        let key = Tgi {
+            type_id: types::VPXY,
+            group: 3,
+            instance: 5,
+        };
+        let catalog = Tgi {
+            type_id: types::OBJD,
+            ..key
+        };
+        let appearance = Appearance {
+            model_source: Some(key),
+            ..Appearance::from_catalog(true, false)
+        };
+        let object = reader::stage_object(catalog, Some(key), None, true, appearance)?;
+        configure(
+            object,
+            Receivers {
+                audio: false,
+                effect,
+                tree: false,
+                allow_hiding: true,
+            },
+        )?;
+        Ok(object)
+    }
+
+    fn pump() {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.world.advance_material_blends(0.);
+        reader::report_unmanaged(reader);
+    }
+
+    #[test]
+    fn initial_scene_placement_uses_the_lot_resources_only_at_the_verified_position() -> Result<()>
+    {
+        use crate::save_resource_scope;
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_formats::lot;
+
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut package = PackageWriter::new();
+        let lot = 29;
+        // One flat one-tile lot, one layer at world Y=0 and four equal room sectors.
+        let mut description = 31_u16.to_le_bytes().to_vec();
+        description.extend([0; 44]); // text identifiers, empty name, origin and heading
+        description.extend([1_u32, 1].into_iter().flat_map(u32::to_le_bytes));
+        description.extend([0; 52]); // level range [0,0], display fields, text and flags
+        let height = [1_u32, 2, 2, 1, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut rooms = [1_u32; 4]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        rooms.extend([7_i16; 4].into_iter().flat_map(i16::to_le_bytes));
+        package.add(
+            Tgi {
+                type_id: types::LDES,
+                group: 0,
+                instance: lot,
+            },
+            &description,
+            false,
+        )?;
+        package.add(lot::floors::height_grid_key(lot), &height, false)?;
+        package.add(lot::rooms::resource_key(lot), &rooms, false)?;
+        let _mount = save_resource_scope::mount_saved_world(
+            Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
+        let _world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![reader::SavedLotBinding {
+                id: lot,
+                editable: 1,
+                reserved: 0,
+            }],
+            Default::default(),
+            None,
+        )?;
+        let object = reserve(false)?;
+        let position = [0.2, 0., 0.4];
+        assert!(reader::publish_object(object));
+        assert_eq!(
+            reader::add_object_to_managers(object.guid, lot, position, [0., 0., 1.]),
+            1
+        );
+        pump();
+        let nodes = frame(lot).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!((nodes[0].level, nodes[0].room), (0, 7));
+        assert_eq!(nodes[0].world[3], position);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            assert!(!reader.locations.contains_key(&object.guid));
+            assert!(reader
+                .world
+                .set_dynamic_position(object.handle, [0.2, 1., 0.4]));
+        }
+        assert!(frame(lot).unwrap().is_empty());
+        reader::add_object_to_scene(object.guid);
+        pump();
+        assert!(frame(lot).unwrap().is_empty());
+        assert_eq!(reader::destroy_dynamic(object.guid), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn entry_delivers_one_live_node_until_exit_or_destruction() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let object = reserve(false)?;
+        let guid = object.guid;
+        let position = [11., 0., 13.];
+        assert_eq!(
+            reader::add_object_to_managers(guid, 71, position, [1., 0., 0.]),
+            1
+        );
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.locations.insert(
+                guid,
+                reader::SavedPlacedLocation {
+                    lot: 29,
+                    level: 3,
+                    room: Some(7),
+                },
+            );
+            assert!(reader.world.set_dynamic_location_flags(object.handle, 1));
+        }
+        assert!(frame(29).unwrap().is_empty());
+        pump();
+        assert!(frame(29).unwrap().is_empty());
+        assert!(reader::publish_object(object));
+        let before = frame(29).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].world[3], position);
+        assert_eq!(before[0].allow_hiding, 1);
+        assert_eq!(before[0].instance, 5);
+        assert_eq!(before[0].guid, guid);
+        assert!(frame(30).unwrap().is_empty());
+        reader::add_object_to_scene(guid);
+        reader::add_object_to_scene(guid);
+        reader::add_object_to_scene(0);
+        pump();
+        assert_eq!(before, frame(29).unwrap());
+        assert_eq!(reader::object_manager_id(guid), 71);
+        reader::remove_object_from_manager(guid);
+        pump();
+        assert!(frame(29).unwrap().is_empty());
+        reader::add_object_to_scene(guid);
+        assert_eq!(reader::object_manager_id(guid), 0);
+        assert!(frame(29).unwrap().is_empty());
+        pump();
+        assert_eq!(before, frame(29).unwrap());
+        reader::set_dynamic_hidden(guid, 2);
+        assert!(frame(29).unwrap().is_empty());
+        reader::set_dynamic_hidden(guid, 0);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static VISITED_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        extern "system" fn collect(_: *mut std::ffi::c_void, _: *const CreatedModelV1) {
+            VISITED_UNLOCKED.store(READERS.try_lock().is_ok(), Ordering::Relaxed);
+        }
+        assert_eq!(
+            oh_saved_visit_model_frame_v1(29, Some(collect), std::ptr::null_mut()),
+            1
+        );
+        assert!(VISITED_UNLOCKED.load(Ordering::Relaxed));
+        assert_eq!(
+            oh_saved_visit_model_frame_v1(29, None, std::ptr::null_mut()),
+            -1
+        );
+        reader::add_object_to_scene(guid);
+        assert_eq!(reader::destroy_dynamic(guid), Some(true));
+        let cancelled = reserve(true)?;
+        reader::add_object_to_scene(cancelled.guid);
+        reader::rollback_object(cancelled);
+        pump();
+        assert!(frame(29).unwrap().is_empty());
+        let unsupported = reserve(true)?;
+        assert!(reader::publish_object(unsupported));
+        reader::add_object_to_scene(unsupported.guid);
+        pump();
+        pump();
+        {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            assert!(
+                reader
+                    .world
+                    .model_draw_state(unsupported.guid)
+                    .unwrap()
+                    .in_default_scene
+            );
+            assert_eq!(
+                reader.unimplemented.get("World_AddObjectToSceneImpl"),
+                Some(&1)
+            );
+            assert!(!reader
+                .unimplemented
+                .contains_key("World_AddObjectToObjectManagersImpl"));
+        }
+        assert_eq!(reader::destroy_dynamic(unsupported.guid), Some(true));
+        Ok(())
+    }
+}

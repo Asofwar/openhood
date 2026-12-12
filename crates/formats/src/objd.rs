@@ -426,6 +426,23 @@ pub fn parse_objk_script_class(data: &[u8]) -> Result<Option<&str>, Error> {
     Ok(class.filter(|value| !value.is_empty()))
 }
 
+/// Optional numeric VisualState setting. Absent and explicitly disabled differ.
+pub fn parse_objk_allows_hiding(data: &[u8]) -> Result<Option<bool>, Error> {
+    let mut enabled = None;
+    read_objk(data, |name, property, _| {
+        if name.eq_ignore_ascii_case(b"allowObjectHiding") {
+            let ObjkProperty::Number(value) = property else {
+                return Err(Error::Invalid("OBJK allowObjectHiding type"));
+            };
+            if enabled.replace(value != 0).is_some() {
+                return Err(Error::Invalid("duplicate OBJK allowObjectHiding"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(enabled)
+}
+
 /// Reads the controller name from a version 7 OBJK typed name property.
 pub fn parse_objk_steering_instance(data: &[u8]) -> Result<Option<&str>, Error> {
     let mut instance = None;
@@ -448,7 +465,7 @@ pub fn parse_objk_steering_instance(data: &[u8]) -> Result<Option<&str>, Error> 
 enum ObjkProperty<'a> {
     Text(u8, &'a [u8]),
     Reference(usize),
-    Number,
+    Number(u32),
 }
 
 /// Tests whether the catalog object declares the component with this name hash.
@@ -495,10 +512,7 @@ fn read_objk_tail<'a>(
         let property = match body.byte()? {
             kind @ (0 | 3) => ObjkProperty::Text(kind, body.objk_string()?),
             1 | 2 => ObjkProperty::Reference(body.count()?),
-            4 => {
-                body.skip(4)?;
-                ObjkProperty::Number
-            }
+            4 => ObjkProperty::Number(body.word()?),
             _ => return Err(Error::Invalid("OBJK property type")),
         };
         visit(name, property, &keys)?;
