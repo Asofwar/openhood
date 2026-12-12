@@ -33,6 +33,7 @@ const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
 
 mod clocks;
+mod created_models;
 mod hud;
 mod particles;
 mod sims;
@@ -77,6 +78,7 @@ pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
     sims: oh_scriptcore::sim_frame::VisitSimFrameV2,
+    created_models: oh_scriptcore::model_frame::VisitModelFrameV1,
     particles: particles::Source,
     focus: GetLotFocusV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
@@ -116,6 +118,7 @@ impl LiveSceneSources {
         };
         Ok(Self {
             sims: sims::load(library)?,
+            created_models: created_models::load(library)?,
             particles,
             focus,
             clocks,
@@ -696,6 +699,11 @@ impl SavedSceneRenderer {
             .lots
             .get_mut(&lot_id)
             .context("requested saved lot is unavailable")?;
+        let created = live
+            .map(|(sources, _)| created_models::read(sources.created_models, lot_id))
+            .transpose()?
+            .unwrap_or_default();
+        lot.set_created_models(&self.device, &created)?;
         let poses = match live {
             Some((sources, Some(seconds))) => clocks::read(sources.clocks, lot_id, seconds)?,
             _ => Vec::new(),

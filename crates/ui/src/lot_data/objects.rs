@@ -24,8 +24,10 @@ use crate::viewer_data::{
 
 mod animation;
 mod clocks;
+mod created;
 pub use clocks::ClockPose;
 use clocks::{ClockBindings, PosedClock};
+pub(super) use created::CreatedPlacement;
 mod gpu;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
@@ -358,6 +360,8 @@ impl ObjectFrame {
 pub struct LotObjects {
     clock_bindings: ClockBindings,
     placements: Vec<Placement>,
+    /// The trailing placements are the latest published catalog models.
+    created_count: usize,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
     images: BTreeMap<Tgi, ImageRequest>,
     lod_distance: f32,
@@ -385,6 +389,7 @@ impl LotObjects {
         );
         let mut result = Self {
             placements: Vec::new(),
+            created_count: 0,
             clock_bindings: ClockBindings::default(),
             models: BTreeMap::new(),
             images: BTreeMap::new(),
@@ -496,6 +501,7 @@ impl LotObjects {
         lots: impl Iterator<Item = (&'a LotSpec, Vec3)>,
     ) {
         self.placements.clear();
+        self.created_count = 0;
         let mut ids = 1..;
         for (lot, origin) in lots {
             self.extend_lot(lot, origin, |_| ids.next().unwrap());

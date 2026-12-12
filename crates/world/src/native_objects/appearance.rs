@@ -8,7 +8,7 @@ pub(super) struct SceneMessage {
 }
 
 enum SceneAction {
-    Reenter,
+    Register(bool),
     Blend {
         target: f32,
         duration: f32,
@@ -35,6 +35,8 @@ pub struct OpacityMessage {
 /// A revision change invalidates each drawable bound to this model.
 #[derive(Component, Debug, Default)]
 pub struct ModelDrawState {
+    /// Set by the scene message pump, independently of object manager membership.
+    pub in_default_scene: bool,
     pub propagate_fade: bool,
     /// Scene model flag `0x20` (`0x6FD430`): the model keeps full opacity instead of fading.
     pub never_fade: bool,
@@ -509,14 +511,17 @@ impl NativeObjects {
 
     pub fn restore_appearance(&mut self, owner: u64, appearance: Appearance) {
         self.bump_revision();
-        if let Some(entity) = self
-            .handle_for_guid(owner)
-            .and_then(|h| self.entity_for_handle(h))
-        {
+        let Some(handle) = self.handle_for_guid(owner) else {
+            return;
+        };
+        if let Some(entity) = self.entity_for_handle(handle) {
             if appearance.material.is_some() {
-                self.world
-                    .entity_mut(entity)
-                    .insert(ModelDrawState::default());
+                // Saved models have already joined their scene. A detached
+                // creation needs an explicit entry or a successful manager add.
+                self.world.entity_mut(entity).insert(ModelDrawState {
+                    in_default_scene: !self.dynamic.contains_key(&handle),
+                    ..Default::default()
+                });
             }
             self.world.entity_mut(entity).insert(appearance);
         }
@@ -667,6 +672,15 @@ impl NativeObjects {
     /// Re-register an existing model with the default scene at the next frame.
     /// A queued message belongs to this entity only, even if its GUID is reused.
     pub fn queue_model_scene_entry(&mut self, owner: u64) -> bool {
+        self.queue_registration(owner, true)
+    }
+
+    /// Post the null-scene registration without destroying the model or its pose.
+    pub fn queue_model_scene_exit(&mut self, owner: u64) -> bool {
+        self.queue_registration(owner, false)
+    }
+
+    fn queue_registration(&mut self, owner: u64, active: bool) -> bool {
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -676,7 +690,7 @@ impl NativeObjects {
         };
         self.material_messages.push_back(SceneMessage {
             entity,
-            action: SceneAction::Reenter,
+            action: SceneAction::Register(active),
         });
         true
     }
@@ -693,11 +707,13 @@ impl NativeObjects {
             else {
                 if matches!(
                     message.action,
-                    SceneAction::Reenter | SceneAction::Opacity(_)
+                    SceneAction::Register(_) | SceneAction::Opacity(_)
                 ) {
                     if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(message.entity) {
-                        if let SceneAction::Opacity(opacity) = message.action {
-                            draw.opacity = Some(opacity);
+                        match message.action {
+                            SceneAction::Opacity(opacity) => draw.opacity = Some(opacity),
+                            SceneAction::Register(active) => draw.in_default_scene = active,
+                            _ => unreachable!(),
                         }
                         // Re-entry revalidates the same node without replacing its model.
                         draw.revision = draw.revision.wrapping_add(1);
@@ -744,7 +760,9 @@ impl NativeObjects {
                         }
                         draw.bound_geometry = groups;
                     }
-                    SceneAction::Blend { .. } | SceneAction::Opacity(_) | SceneAction::Reenter => {
+                    SceneAction::Blend { .. }
+                    | SceneAction::Opacity(_)
+                    | SceneAction::Register(_) => {
                         unreachable!()
                     }
                 }

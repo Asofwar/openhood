@@ -493,6 +493,27 @@ impl NativeObjects {
         Ok(handle)
     }
 
+    /// Record the scene receivers declared by an object's catalog entry.
+    pub fn configure_dynamic_receivers(
+        &mut self,
+        handle: u32,
+        audio: bool,
+        effect: bool,
+        tree: bool,
+    ) -> bool {
+        let Some(object) = self.dynamic.get(&handle) else {
+            return false;
+        };
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(object.entity) else {
+            return false;
+        };
+        state.audio = audio;
+        state.spatial.effect = effect;
+        state.spatial.tree = tree;
+        self.bump_revision();
+        true
+    }
+
     /// Attach the components selected by the Sim's catalog entry before its
     /// managed constructor runs. The original Slots registration stays intact.
     pub fn configure_dynamic_sim(
@@ -1536,6 +1557,42 @@ mod tests {
         assert_eq!(world.model_bounds_source(1), Some(proxy(6)));
         assert_eq!(world.set_model_source(2, key(6), None), None);
         assert_eq!(world.set_model_source(3, key(6), None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn scene_messages_reuse_the_created_model_and_detach_in_fifo_order() -> Result<()> {
+        use appearance::Appearance;
+        let mut world = NativeObjects::from_saved([object(1, None)])?;
+        let handle = world.insert_dynamic(object(2, None))?;
+        let appearance = Appearance::from_catalog(true, false);
+        world.restore_appearance(1, appearance);
+        world.restore_appearance(2, appearance);
+        assert!(world.model_draw_state(1).unwrap().in_default_scene);
+        assert!(!world.model_draw_state(2).unwrap().in_default_scene);
+        assert!(!world.configure_dynamic_receivers(
+            world.handle_for_guid(1).unwrap(),
+            true,
+            true,
+            true
+        ));
+        assert!(world.configure_dynamic_receivers(handle, true, false, true));
+        let object = world.get(handle).unwrap();
+        assert!(object.audio && object.spatial.tree && !object.spatial.effect);
+        assert!(world.queue_model_scene_entry(2));
+        assert!(!world.model_draw_state(2).unwrap().in_default_scene);
+        world.advance_material_blends(0.);
+        assert!(world.model_draw_state(2).unwrap().in_default_scene);
+        assert!(world.queue_model_scene_entry(2));
+        assert!(world.queue_model_scene_exit(2));
+        world.advance_material_blends(0.);
+        let draw = world.model_draw_state(2).unwrap();
+        assert!(!draw.in_default_scene);
+        assert_eq!(draw.revision, 3);
+        assert!(world.queue_model_scene_entry(2));
+        world.advance_material_blends(0.);
+        assert!(world.model_draw_state(2).unwrap().in_default_scene);
+        assert_eq!(world.handle_for_guid(2), Some(handle));
         Ok(())
     }
 

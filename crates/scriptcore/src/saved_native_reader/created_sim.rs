@@ -106,7 +106,6 @@ pub(super) fn remove(reader: &mut Reader, guid: u64) {
     reader.spatial_shapes.remove(&guid);
     reader.spatial_guids.retain(|&candidate| candidate != guid);
     reader.reset_requests.remove(&guid);
-    reader.scene_entries.remove(&guid);
     super::release_sacs_drivers(reader, guid);
     sim_models::forget(guid);
 }
@@ -148,12 +147,19 @@ mod tests {
             group: 0,
             instance: 33,
         };
+        let visual = Tgi {
+            type_id: types::VPXY,
+            ..catalog
+        };
         reader::stage_object(
             catalog,
-            None,
+            Some(visual),
             None,
             true,
-            Appearance::from_catalog(true, false),
+            Appearance {
+                model_source: Some(visual),
+                ..Appearance::from_catalog(true, false)
+            },
         )
     }
 
@@ -203,6 +209,15 @@ mod tests {
         let actor = reserve()?;
         let guid = actor.guid;
         stage_sim(actor, request())?;
+        reader::scene_entry::configure(
+            actor,
+            reader::scene_entry::Receivers {
+                audio: false,
+                effect: false,
+                tree: false,
+                allow_hiding: true,
+            },
+        )?;
         assert_eq!(
             resources::managed_key(reader::component_queries::outfit(guid)),
             OUTFIT
@@ -253,6 +268,21 @@ mod tests {
                 },
             );
         }
+        assert!(reader::sim_frame(23).unwrap().is_empty());
+        let pump = || {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.world.advance_material_blends(0.);
+            reader::report_unmanaged(reader);
+            assert!(reader.scene_entries.is_empty());
+            assert!(reader.unimplemented.is_empty());
+        };
+        pump();
+        assert_eq!(reader::sim_frame(23).unwrap().len(), 1);
+        assert!(reader::scene_entry::frame(23).unwrap().is_empty());
+        reader::add_object_to_scene(guid);
+        pump();
+        assert_eq!(reader::object_manager_id(guid), 77);
         reader::set_dynamic_hidden(guid, 1);
         assert!(reader::sim_frame(23).unwrap().is_empty());
         reader::set_dynamic_hidden(guid, 0);

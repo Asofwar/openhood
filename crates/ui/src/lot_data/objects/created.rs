@@ -1,0 +1,148 @@
+//! Created objects share the lot's catalog decoder, model leases and instance batches.
+use super::{BTreeMap, BTreeSet, Instance, LotObjects, Placement, Tgi, Vec3};
+use anyhow::{ensure, Context, Result};
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::lot_data) struct CreatedPlacement {
+    pub guid: u64,
+    pub handle: u32,
+    pub key: Tgi,
+    pub position: Vec3,
+    pub yaw: f32,
+    pub level: u32,
+    pub in_room: bool,
+    pub allow_hiding: bool,
+}
+
+impl LotObjects {
+    pub(in crate::lot_data) fn set_created_models(
+        &mut self,
+        nodes: &[CreatedPlacement],
+    ) -> Result<usize> {
+        let authored = self.placements.len() - self.created_count;
+        if self.created_count == 0 && nodes.is_empty() {
+            return Ok(authored);
+        }
+        let base = self.placements[..authored]
+            .iter()
+            .map(|p| p.id)
+            .max()
+            .unwrap_or(0);
+        if nodes.len() == self.created_count
+            && self.placements[authored..]
+                .iter()
+                .zip(nodes)
+                .all(|(p, node)| {
+                    p.native_id == Some(node.guid)
+                        && p.id.checked_sub(base) == Some(node.handle)
+                        && p.key == node.key
+                        && p.position == node.position
+                        && p.yaw == node.yaw
+                        && p.level == node.level
+                        && p.in_room == node.in_room
+                        && p.allow_hiding == node.allow_hiding
+                })
+        {
+            return Ok(self.placements.len());
+        }
+        // Handles are unique for the life of the world. Keep authored IDs intact
+        // and place the full handle above them without truncating a GUID.
+        let mut live = BTreeSet::new();
+        for node in nodes {
+            ensure!(
+                node.handle != 0 && live.insert(node.handle),
+                "duplicate or null created model handle"
+            );
+            base.checked_add(node.handle)
+                .context("created object ID overflow")?;
+        }
+        let previous = self
+            .placements
+            .drain(authored..)
+            .map(|p| (p.id, p))
+            .collect::<BTreeMap<_, _>>();
+        for node in nodes {
+            let id = base + node.handle;
+            let lod = previous
+                .get(&id)
+                .filter(|p| p.key == node.key)
+                .and_then(|p| p.lod);
+            self.placements.push(Placement {
+                native_id: Some(node.guid),
+                allow_hiding: node.allow_hiding,
+                id,
+                level: node.level,
+                in_room: node.in_room,
+                light_generation: None,
+                key: node.key,
+                position: node.position,
+                scale: 1.,
+                yaw: node.yaw,
+                transform: Instance::new(node.position.to_array(), 1., node.yaw),
+                lod,
+                diffuse: None,
+            });
+        }
+        self.created_count = nodes.len();
+        let retained = self
+            .placements
+            .iter()
+            .map(|p| p.key)
+            .collect::<BTreeSet<_>>();
+        self.models.retain(|key, _| retained.contains(key));
+        Ok(self.placements.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn created_models_keep_distinct_ids_across_moves_reentry_and_removal() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let authored = objects.placements.len();
+        let item = CreatedPlacement {
+            guid: 0x1234_5678_0000_0001,
+            handle: 1,
+            key: lot.objects[0].model.0,
+            position: Vec3::new(1., 2., 3.),
+            yaw: 0.,
+            level: lot.levels[0].id,
+            in_room: true,
+            allow_hiding: true,
+        };
+        let mut other = CreatedPlacement {
+            guid: item.guid + (1 << 32),
+            handle: 2,
+            ..item
+        };
+        assert_eq!(objects.set_created_models(&[item, other])?, authored + 2);
+        let id = objects.placements[authored + 1].id;
+        assert!(lot.objects.iter().all(|placed| placed.id < id));
+        objects.placements[authored + 1].lod = Some(1);
+        assert!(objects.set_created_models(&[item, item]).is_err());
+        assert_eq!(objects.placements.len(), authored + 2);
+        other.position.x = 8.;
+        other.allow_hiding = false;
+        assert_eq!(objects.set_created_models(&[other])?, authored + 1);
+        let placement = &objects.placements[authored];
+        assert_eq!(placement.native_id, Some(other.guid));
+        assert_eq!(placement.id, id);
+        assert_eq!(placement.lod, Some(1));
+        assert_eq!(
+            placement.transform.transform_point([0.; 3]),
+            other.position.to_array()
+        );
+        assert!(!placement.allow_hiding);
+        assert_eq!(objects.set_created_models(&[other])?, authored + 1);
+        assert_eq!(objects.set_created_models(&[])?, authored);
+        assert!(objects
+            .placements
+            .iter()
+            .map(|p| p.id)
+            .eq(lot.objects.iter().map(|o| o.id)));
+        Ok(())
+    }
+}
