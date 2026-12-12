@@ -33,6 +33,7 @@ use super::{
         world_ground::{CameraPaint, WorldGround},
         world_mesh::{self, Levels as WorldMeshLevels},
     },
+    interior_lightmaps,
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain_with_holes,
     structures::{
@@ -179,6 +180,7 @@ pub struct LotCamera {
     clear_noon_sky: Option<SkyGradient>,
     clear_noon_gamma: Option<GammaCurve>,
     clear_noon_bloom: Option<(bool, f32)>,
+    clear_noon_sun: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -234,6 +236,7 @@ impl LotCamera {
             clear_noon_sky: None,
             clear_noon_gamma: None,
             clear_noon_bloom: None,
+            clear_noon_sun: None,
         }
     }
 
@@ -302,6 +305,9 @@ impl LotCamera {
                 )?;
                 if let Some(sky) = self.clear_noon_sky {
                     view = view.with_sky_gradient(sky);
+                }
+                if let Some(sun) = self.clear_noon_sun {
+                    view = view.with_sun_color(sun);
                 }
                 if let Some(curve) = self.clear_noon_gamma {
                     view = view.with_gamma_curve(curve);
@@ -387,7 +393,8 @@ pub struct OpenLot {
     pub levels: Vec<LevelSpec>,
     pub start: LotCamera,
     pub is_demo: bool,
-    world_source: Option<PathBuf>,
+    /// Installed world for lighting and surroundings; a saved lot's base world.
+    context_world: Option<PathBuf>,
     world_origin: Option<[f32; 3]>,
     lot_extent: [f32; 2],
     terrain_elevation: Option<TerrainElevation>,
@@ -624,7 +631,7 @@ fn prepare_open_lot(
     let mut installed_lot_instance = None;
     let mut object_appearance = installed::ObjectAppearance::default();
     let mut finishes = installed::SurfaceAppearance::default();
-    let mut wall_cutaways = BTreeMap::new();
+    let mut room_surfaces = structures::RoomSurfaces::default();
     let mut wall_heights = BTreeMap::new();
     let mut wall_geometry = LotDetailStatus::Unknown;
     let mut lot_lighting = None;
@@ -681,7 +688,7 @@ fn prepare_open_lot(
                 true,
                 oh_world::lot_lighting::GLOBAL_DETAIL,
             ));
-            wall_cutaways = rooms.wall_cutaways;
+            room_surfaces = rooms.surfaces;
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
@@ -1091,7 +1098,13 @@ fn prepare_open_lot(
     let mut sea = None;
     let mut streets = None;
     let mut neighborhood_lods = Vec::new();
-    if let Some(((world, ground), origin_y)) = world_source
+    // A saved neighborhood holds the lot, not the world around it: the ground's
+    // package is the installed world for both installed and saved lots.
+    let context_world = world_ground
+        .as_ref()
+        .map(|ground| ground.world.clone())
+        .or_else(|| world_source.clone());
+    if let Some(((world, ground), origin_y)) = context_world
         .as_deref()
         .zip(world_ground.as_ref())
         .zip(world_origin_y)
@@ -1200,12 +1213,19 @@ fn prepare_open_lot(
         &roof_details,
         &finishes.walls,
         &finishes.floors,
-        &wall_cutaways,
+        &room_surfaces,
         &wall_heights,
     )?
     .map(|structures| -> Result<_> {
-        let (mesh, issues) =
-            structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
+        // The room light solver is not wired in yet: room surfaces get ambient-only light maps.
+        let rooms = interior_lightmaps::LightmapRooms::new(&room_surfaces);
+        let (mesh, issues) = structures.upload_with_lightmaps(
+            device,
+            queue,
+            preview,
+            |key| load_texture(key, textures),
+            Some((&rooms, &interior_lightmaps::AmbientOnly)),
+        )?;
         structure_issues.extend(
             issues
                 .into_iter()
@@ -1309,7 +1329,7 @@ fn prepare_open_lot(
             resolution: settings.shadow_map_resolution(),
         });
     Ok(OpenLot {
-        world_source,
+        context_world,
         world_origin,
         lot_extent: [width, depth],
         terrain_elevation,
@@ -1917,7 +1937,7 @@ impl OpenLot {
     /// Computes the installed clear-noon sun direction in the lot coordinate frame.
     pub fn clear_noon_direction(&self) -> Result<[f32; 3]> {
         let world = self
-            .world_source
+            .context_world
             .as_deref()
             .context("clear-noon lighting requires an installed world lot")?;
         installed::clear_noon_direction(world, self.probe_yaw)
@@ -1926,11 +1946,19 @@ impl OpenLot {
     /// Enables the installed clear-noon terrain atmosphere and returns the sun direction.
     pub fn configure_clear_noon_lighting(&mut self) -> Result<[f32; 3]> {
         let world = self
-            .world_source
+            .context_world
             .as_deref()
             .context("clear-noon lighting requires an installed world lot")?;
         let (root, package) = installed::clear_noon_world(world)?;
         let direction = installed::daylight::clear_noon(&root, self.probe_yaw)?;
+        self.start.clear_noon_sun = match installed::daylight::clear_noon_sun_color(&root) {
+            Ok(color) => Some(color),
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon sunlight: {error:#}"));
+                None
+            }
+        };
         self.start.clear_noon_gamma = match installed::daylight::clear_noon_gamma(&root)
             .and_then(|channels| channels.map(GammaCurve::new).transpose())
         {
@@ -2265,7 +2293,10 @@ impl OpenLot {
                 surfaces.push(StaticBatch { mesh, parts: None });
             }
         }
-        let exterior = matches!(options.view, BuildingView::Exterior);
+        // Every building view keeps the exterior probe: exterior surfaces of an opened
+        // level are lit like those of the full building, while room surfaces choose
+        // their own model in the shader.
+        let exterior = options.view != BuildingView::SavedExterior;
         if let Some(probe) = &mut self.exterior_probe {
             if exterior {
                 if let Err(error) = probe.target.prepare_diffuse_fallback(gpu) {

@@ -12,6 +12,7 @@ struct SceneLight {
     terrain_water_color: vec4<f32>,
     diffuse_probe: vec4<f32>,
     raw_color: vec4<f32>,
+    sun_color: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
@@ -103,6 +104,40 @@ fn shade_scene_material(
     return encode_scene_lighting(lit, bloom_alpha);
 }
 
+// Lights a main-pass surface with the exterior rig once the diffuse probe exists:
+// probe ambient plus the authored sun color times the cosine term.
+fn shade_exterior_material(
+    input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32,
+    direct_subtraction: vec3<f32>,
+) -> vec3<f32> {
+    if sunlight.diffuse_probe.x <= 0.0 {
+        return shade_material_linear(
+            input, color, front, sunlight.toward_light.xyz, visibility, 1.0, direct_subtraction,
+        );
+    }
+    let face_normal = cross(dpdy(input.world), dpdx(input.world));
+    let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
+    let lot_normal = select(-normal, normal, front);
+    if color.a < 0.3 { discard; }
+    let direct = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0) * sunlight.sun_color.rgb;
+    let ambient = textureSampleLevel(
+        exterior_diffuse_cube, exterior_diffuse_sampler,
+        rotate_y(lot_normal, sunlight.diffuse_probe.yz), 0.0,
+    ).rgb * sunlight.diffuse_probe.x;
+    return color.rgb * (ambient + direct * visibility) - direct_subtraction * direct;
+}
+
+// Lights a wall top cap like the game's WallTop effect: the exterior light of an
+// upward-facing surface (probe sampled along +Y plus the sun color times the
+// cosine to +Y), without shadows, then blended with the horizon color by fog.
+fn shade_wall_top(input: VertexOutput, color: vec4<f32>) -> vec3<f32> {
+    if color.a < 0.3 { discard; }
+    let up = vec3(0.0, 1.0, 0.0);
+    let light = exterior_lighting(up, up, 1.0);
+    let fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, input.world));
+    return mix(color.rgb * light, sunlight.terrain_fog_color.rgb, fog);
+}
+
 @fragment
 fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var bloom_alpha = 0.0;
@@ -110,9 +145,49 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
         let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
         bloom_alpha = authored_bloom_alpha(alpha);
     }
-    return shade_scene_material(
-        input, sample_diffuse(input), front, light_visibility(input.world), 1.0, bloom_alpha,
+    let color = sample_diffuse(input);
+    let visibility = light_visibility(input.world);
+    let lighting = authored_material.alpha_test.z;
+    if lighting == 2.0 {
+        return encode_scene_lighting(shade_wall_top(input, color), bloom_alpha);
+    }
+    var lit: vec3<f32>;
+    if lighting != 0.0 {
+        // Room floors and wall sides without a light map (see `shaded_interior`) keep the
+        // probe-free model instead of exterior light.
+        lit = shade_material_linear(
+            input, color, front, sunlight.toward_light.xyz, visibility, 1.0, vec3(0.0),
+        );
+    } else {
+        lit = shade_exterior_material(input, color, front, visibility, vec3(0.0));
+    }
+    return encode_scene_lighting(lit, bloom_alpha);
+}
+
+@vertex
+fn interior_vertex(
+    @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+    @location(9) lightmap_uv: vec2<f32>,
+) -> VertexOutput {
+    return transform_vertex(
+        position, normal, position_scale, sin_cos, uv, lightmap_uv, vec2(0.0, 0.3),
     );
+}
+
+// Room floors and wall sides on the minimum shader level (InteriorFloor and InteriorWall):
+// diffuse times the light map plus its alpha times the room's InteriorBuildingAmbientColor.
+// Neither the sun nor the exterior probe reaches these surfaces. The wall-only constant
+// factors (material diffuse, highlightMultiplier, vertex factor) are 1 for lot walls here.
+@fragment
+fn shaded_interior(input: VertexOutput) -> @location(0) vec4<f32> {
+    let color = textureSample(diffuse, diffuse_sampler, input.uv);
+    let light = textureSampleLevel(
+        baked_lot_ao, material_bloom_sampler, input.secondary_uv * authored_material.alpha_test.w, 0.0,
+    );
+    if color.a < 0.3 { discard; }
+    let ambient = authored_material.bloom_and_tint.yzw;
+    return encode_scene_lighting(color.rgb * (light.rgb + light.a * ambient), 0.0);
 }
 
 struct FullBrightOutput {
@@ -160,7 +235,7 @@ fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility:
         let ambient = textureSampleLevel(
             exterior_diffuse_cube, exterior_diffuse_sampler, world_normal, 0.0,
         ).rgb * ambient_scale;
-        return ambient + vec3(direct);
+        return ambient + direct * sunlight.sun_color.rgb;
     }
     return vec3(0.42 + 0.58 * direct);
 }
@@ -223,9 +298,8 @@ fn terrain_fog_vertex(
 
 @fragment
 fn shaded_baked_terrain_fog(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let lit = shade_material_linear(
-        input, sample_diffuse(input), front, sunlight.toward_light.xyz,
-        light_visibility(input.world), 1.0, vec3(0.0),
+    let lit = shade_exterior_material(
+        input, sample_diffuse(input), front, light_visibility(input.world), vec3(0.0),
     );
     return encode_terrain_fog(lit, input.terrain_fog, input.terrain_water_depth, 1.0);
 }
@@ -457,9 +531,8 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
     let use_far_light = terrain_params.w != 0.0
         || sunlight.toward_light.w == 0.0 || sunlight.camera_eye.w != 0.0;
     let terrain = sample_terrain_paint(input, use_far_light, visibility, true);
-    let lit = shade_material_linear(
-        input, terrain.color, front, sunlight.toward_light.xyz,
-        visibility, 1.0, terrain.direct_subtraction,
+    let lit = shade_exterior_material(
+        input, terrain.color, front, visibility, terrain.direct_subtraction,
     );
     // The terrain bloom pipeline multiplies destination alpha by this factor.
     let bloom_alpha = select(1.0, 0.0, terrain.far_world);
