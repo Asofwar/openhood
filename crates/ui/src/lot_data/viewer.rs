@@ -396,6 +396,8 @@ pub struct OpenLot {
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
+    /// Room light maps on the structure mesh and the generations they came from.
+    interior_lightmaps: interior_lightmaps::UploadedLightmaps,
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
@@ -703,10 +705,19 @@ fn prepare_open_lot(
             object_appearance.recipes,
         )?
     };
-    let load_texture = |key, options| {
-        if let Some((atlas, bytes)) = &roof_atlas {
+    let load_texture = |key, options: TextureOptions| {
+        if let Some((atlas, image)) = &roof_atlas {
             if key == *atlas {
-                return decode_image(bytes, options);
+                anyhow::ensure!(
+                    image.size.iter().all(|&side| side <= options.max_dimension),
+                    "texture exceeds the GPU limit"
+                );
+                return Ok(PreparedTexture {
+                    size: image.size,
+                    row_pitch: image.row_pitch,
+                    layout: image.layout,
+                    data: image.data.clone(),
+                });
             }
         }
         match finishes.recipes.get(&key) {
@@ -1173,15 +1184,9 @@ fn prepare_open_lot(
         atlas_gable,
     )?
     .map(|structures| -> Result<_> {
-        // The room light solver is not wired in yet: room surfaces get ambient-only light maps.
-        let rooms = interior_lightmaps::LightmapRooms::new(&room_surfaces);
-        let (mesh, issues) = structures.upload_with_lightmaps(
-            device,
-            queue,
-            preview,
-            |key| load_texture(key, textures),
-            Some((&rooms, &interior_lightmaps::AmbientOnly)),
-        )?;
+        // Room light maps follow on the first frame, see `OpenLot::refresh_interior_lightmaps`.
+        let (mesh, issues) =
+            structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
         structure_issues.extend(
             issues
                 .into_iter()
@@ -1285,6 +1290,9 @@ fn prepare_open_lot(
         world_terrain_selection,
         world_terrain_shadow,
         structures,
+        interior_lightmaps: interior_lightmaps::UploadedLightmaps::new(
+            interior_lightmaps::LightmapRooms::new(&room_surfaces),
+        ),
         objects,
         assets,
         object_gpu,
@@ -2037,6 +2045,33 @@ impl OpenLot {
     }
 
     /// Draws terrain, cutaway surfaces and background-loaded objects in one scene.
+    /// Uploads the room light maps again when the source changed them since the last upload.
+    fn refresh_interior_lightmaps(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+    ) -> Result<()> {
+        // The room light solver is not wired in yet: rooms get ambient-only light maps.
+        let source: &dyn interior_lightmaps::LightmapSource = &interior_lightmaps::AmbientOnly;
+        let Some((structures, mesh)) = &mut self.structures else {
+            return Ok(());
+        };
+        let levels = self.levels.iter().map(|level| level.id);
+        if self.interior_lightmaps.update(levels, source) {
+            structures.upload_lightmaps(
+                (device, queue, preview),
+                mesh,
+                (&self.interior_lightmaps.rooms, source),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether the room light maps reached the state a still capture should show.
+    pub fn interior_lightmaps_ready(&self) -> bool {
+        interior_lightmaps::LightmapSource::ready(&interior_lightmaps::AmbientOnly)
+    }
+
     pub fn draw(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
@@ -2046,6 +2081,7 @@ impl OpenLot {
         camera: &CameraView,
         options: &LotFrameOptions,
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.refresh_interior_lightmaps(gpu, preview)?;
         let world_terrain_near_chunks = self
             .world_terrain_selection
             .as_mut()
