@@ -9,8 +9,10 @@ use oh_render::preview::{
 };
 use oh_world::lot::{Axis, GridRect, LotSpec, MaterialSpec, RoofShape, WallSpec};
 
+mod gables;
 mod walls;
 
+pub(super) use gables::GableWall;
 use walls::{wall_joins, WallGeometry, WALL_TOP_COLOR};
 
 use super::interior_lightmaps::{self, LightmapAnchor, LightmapRooms, LightmapSource};
@@ -105,6 +107,8 @@ pub struct Structures {
     ground: f32,
     /// Light-map anchor of every vertex; set for room floors and wall sides only.
     lightmap_anchors: Vec<LightmapAnchor>,
+    /// Materials sampling the lot's distance-model atlas.
+    baked: BTreeSet<u32>,
 }
 
 impl Structures {
@@ -150,18 +154,12 @@ impl Structures {
             .iter()
             .map(|part| Some(slots[&part.material]))
             .collect();
-        // Gables sample the lot's distance-model atlas, which stores its colors without
-        // sRGB encoding like the other baked lot atlases.
-        let baked: BTreeSet<_> = self
-            .parts
-            .iter()
-            .filter(|part| part.kind == StructureKind::Gable)
-            .map(|part| part.material)
-            .collect();
+        // The distance-model atlas stores its colors without sRGB encoding like the
+        // other baked lot atlases.
         let images: Vec<_> = images
             .iter()
             .map(|(id, image)| {
-                if baked.contains(id) {
+                if self.baked.contains(id) {
                     renderer.upload_baked_lot_image(device, queue, image)
                 } else {
                     renderer.upload_image(device, queue, image)
@@ -264,9 +262,17 @@ impl Structures {
                 };
             }
             if part.kind == StructureKind::Gable {
-                let shown = match roofs {
+                let slopes = match roofs {
                     RoofVisibility::Always => true,
-                    RoofVisibility::ExteriorOnly | RoofVisibility::Hidden => selected.is_none(),
+                    RoofVisibility::ExteriorOnly => selected.is_none(),
+                    RoofVisibility::Hidden => false,
+                };
+                // The sloped cap of a gable wall lies under the roof slope, so it is
+                // drawn only while the slopes are hidden.
+                let shown = if part.lighting == PartLighting::WallTop {
+                    !slopes && selected.is_none()
+                } else {
+                    slopes || selected.is_none()
                 };
                 // Outer and inner gable copies share a plane; show the one facing the eye.
                 let facing = part.facing.is_none_or(|(origin, normal, front)| {
@@ -394,6 +400,8 @@ pub(super) struct RoofSurface {
 pub(super) struct RoofDetails {
     pub surfaces: Vec<RoofSurface>,
     pub walls: Vec<RoofWalls>,
+    /// Near gable ends drawn as finished walls with a sloped cap.
+    pub near: Vec<GableWall>,
     pub atlas_gable: Option<u32>,
     /// Stored distance-model atlas of the saved roof surfaces.
     pub atlas: Option<(Tgi, Vec<u8>)>,
@@ -502,6 +510,7 @@ pub(super) fn prepare_structures_with_details(
     };
     let mut mesh = Mesh::default();
     let mut parts = Vec::new();
+    let mut baked = BTreeSet::new();
     let mut materials = lot.materials.clone();
     let cap_material = materials
         .iter()
@@ -752,7 +761,55 @@ pub(super) fn prepare_structures_with_details(
                 lighting: PartLighting::Exterior,
             },
         );
+        // Near gable ends are wall graph edges with their own finishes and a sloped cap.
+        for wall in roofs.near.iter().filter(|wall| wall.roof_id == roof.id) {
+            let (from, to) = (
+                grid_point(wall.from, lot.cell_size),
+                grid_point(wall.to, lot.cell_size),
+            );
+            let normal = (to - from).perp().normalize();
+            let finishes = wall_finishes.get(&wall.id).copied().unwrap_or([0; 2]);
+            for (side, material) in finishes.into_iter().enumerate() {
+                let first = mesh.indices.len();
+                wall.side_faces(&mut mesh, lot.cell_size, side);
+                push_part(
+                    &mut mesh,
+                    &mut parts,
+                    first,
+                    StructurePart {
+                        kind: StructureKind::Gable,
+                        id: roof.id,
+                        level: wall.level,
+                        material,
+                        cut_plane: None,
+                        facing: Some((from, normal, side == 0)),
+                        stub: false,
+                        under: None,
+                        lighting: PartLighting::Exterior,
+                    },
+                );
+            }
+            let first = mesh.indices.len();
+            wall.cap(&mut mesh, lot.cell_size);
+            push_part(
+                &mut mesh,
+                &mut parts,
+                first,
+                StructurePart {
+                    kind: StructureKind::Gable,
+                    id: roof.id,
+                    level: wall.level,
+                    material: cap_material,
+                    cut_plane: None,
+                    facing: None,
+                    stub: false,
+                    under: None,
+                    lighting: PartLighting::WallTop,
+                },
+            );
+        }
         for walls in roofs.walls.iter().filter(|walls| walls.roof_id == roof.id) {
+            baked.insert(walls.material);
             let first = mesh.indices.len();
             for (positions, uv) in &walls.faces {
                 push_face(&mut mesh, &positions.map(Vec3::from_array), uv);
@@ -816,6 +873,7 @@ pub(super) fn prepare_structures_with_details(
             .copied()
             .fold(f32::INFINITY, f32::min),
         lightmap_anchors,
+        baked,
     }))
 }
 
@@ -1196,6 +1254,72 @@ mod tests {
         );
         assert!(kinds(BuildingView::Cutaway(1), RoofVisibility::ExteriorOnly)?.is_empty());
         assert!(kinds(BuildingView::WallsDown(1), RoofVisibility::Hidden)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_gable_wall_keeps_its_finishes_and_shows_its_cap_only_without_the_slopes() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let roof = &lot.roofs[0];
+        let wall = GableWall {
+            roof_id: roof.id,
+            id: 900,
+            level: roof.level,
+            from: [6, 4],
+            to: [6, 5],
+            base: 3.,
+            top: [3.05, 3.3],
+            height: 3.,
+            front_outside: true,
+            free: [true, false],
+        };
+        let finishes = BTreeMap::from([(900, [11, 12])]);
+        let structures = prepare_structures_with_details(
+            &lot,
+            &RoofDetails {
+                near: vec![wall],
+                ..RoofDetails::default()
+            },
+            &finishes,
+            &BTreeMap::new(),
+            &RoomSurfaces::default(),
+            &BTreeMap::new(),
+        )?
+        .unwrap();
+        // Finished sides are regular textures, not the distance-model atlas.
+        assert!(structures.baked.is_empty());
+        let gable = |eye, roofs| -> Result<Vec<(u32, PartLighting)>> {
+            let mut visible = Vec::new();
+            structures.visible_parts(eye, BuildingView::Exterior, roofs, &mut visible)?;
+            Ok(visible
+                .into_iter()
+                .map(|index| &structures.parts[index])
+                .filter(|part| part.kind == StructureKind::Gable)
+                .map(|part| (part.material, part.lighting))
+                .collect())
+        };
+        let cap = structures
+            .parts
+            .iter()
+            .find(|part| {
+                part.lighting == PartLighting::WallTop && part.kind == StructureKind::Gable
+            })
+            .context("missing gable cap")?
+            .material;
+        // The front of a +Z wall faces -X, so an eye at -X sees the front finish.
+        let outside = [-5., 10., 4.5];
+        assert_eq!(
+            gable(outside, RoofVisibility::Hidden)?,
+            [(11, PartLighting::Exterior), (cap, PartLighting::WallTop)]
+        );
+        assert_eq!(
+            gable([15., 10., 4.5], RoofVisibility::Hidden)?,
+            [(12, PartLighting::Exterior), (cap, PartLighting::WallTop)]
+        );
+        assert_eq!(
+            gable(outside, RoofVisibility::Always)?,
+            [(11, PartLighting::Exterior)]
+        );
         Ok(())
     }
 

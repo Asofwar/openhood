@@ -17,11 +17,13 @@ use super::{
     resource,
     roof_grid::RoofSurfaceGrid,
 };
-use crate::lot_data::structures::{RoofDetails, RoofSurface, RoofWallFace, RoofWalls};
+use crate::lot_data::structures::{GableWall, RoofDetails, RoofSurface, RoofWallFace, RoofWalls};
 
 const DISTANCE_MODEL_GROUP: u32 = 0x00b0_c507;
 
 pub(crate) struct UpperEdge {
+    /// Wall graph edge ID, which also keys the edge's side finishes.
+    pub id: u32,
     pub level: u32,
     pub points: [[u32; 2]; 2],
 }
@@ -37,7 +39,10 @@ pub(crate) struct RoofResources {
 
 #[derive(Default)]
 pub(crate) struct Gables {
+    /// Distance-model copies of the gable ends that have no finished wall edges.
     pub walls: Vec<RoofWalls>,
+    /// Gable ends built as walls from their finished wall graph edges.
+    pub near: Vec<GableWall>,
     pub skipped: usize,
     /// Distance-model atlas with its background padded around the model's triangles.
     pub atlas: Option<(Tgi, PreparedTexture)>,
@@ -228,10 +233,17 @@ impl RoofResources {
         Ok(())
     }
 
+    /// Builds the gable end walls of each roof over a full row of upper wall edges.
+    ///
+    /// The original near lot renderer draws these edges as walls with the finishes in
+    /// `finishes` and a sloped top; their contour is read from the distance model, which
+    /// the game renders from the same walls. An end whose edges lack finishes falls back
+    /// to the distance-model triangles and their atlas.
     pub(in crate::lot_data) fn gable_walls(
         &self,
         world: &mut LotSpec,
         edges: &[UpperEdge],
+        finishes: &BTreeMap<u32, [u32; 2]>,
     ) -> Result<Gables> {
         if edges.is_empty() {
             return Ok(Gables::default());
@@ -257,6 +269,7 @@ impl RoofResources {
         let mesh = model.decode_lod(&lod, |key| resource(package, key).ok())?;
         let mut used = vec![false; edges.len()];
         let mut walls = Vec::new();
+        let mut near = Vec::new();
         let material = world.materials.len() as u32;
         for roof in &world.roofs {
             let RoofShape::GableSurface { axis, rise, .. } = roof.shape else {
@@ -291,8 +304,46 @@ impl RoofResources {
                 let Some(&([corner, ..], _)) = outer.first() else {
                     continue;
                 };
-                for index in chain {
+                for &index in &chain {
                     used[index] = true;
+                }
+                let span = [roof.bounds.min[span_axis], roof.bounds.max[span_axis]];
+                let wall_height = world
+                    .levels
+                    .iter()
+                    .map(|level| level.elevation)
+                    .filter(|&elevation| elevation < base)
+                    .max_by(f32::total_cmp)
+                    .map(|below| base - below);
+                if let (Some(height), Some(top), true) = (
+                    wall_height,
+                    gable_contour(&outer, span_axis, span),
+                    chain
+                        .iter()
+                        .all(|&index| finishes.contains_key(&edges[index].id)),
+                ) {
+                    for &index in &chain {
+                        let edge = &edges[index];
+                        let [from, to] = edge.points;
+                        // The front side faces (to - from).perp().
+                        let perp = [
+                            -(to[1] as f32 - from[1] as f32),
+                            to[0] as f32 - from[0] as f32,
+                        ];
+                        near.push(GableWall {
+                            roof_id: roof.id,
+                            id: edge.id,
+                            level: edge.level,
+                            from,
+                            to,
+                            base,
+                            top: edge.points.map(|point| top(point[span_axis] as f32)),
+                            height,
+                            front_outside: perp[axis] * outward > 0.,
+                            free: edge.points.map(|point| span.contains(&point[span_axis])),
+                        });
+                    }
+                    continue;
                 }
                 // Both copies share the end plane. Each is drawn only from its own side,
                 // so the inner texture is seen from inside and they never fight for depth.
@@ -325,6 +376,7 @@ impl RoofResources {
         };
         Ok(Gables {
             walls,
+            near,
             skipped,
             atlas,
         })
@@ -463,6 +515,31 @@ fn check_gable_atlas(vfs: &Vfs, key: Tgi) -> Result<()> {
         "expected a 512 × 512 roof atlas"
     );
     Ok(())
+}
+
+/// Reads the top of a gable end from its distance-model triangles: a straight rise from
+/// the eave height at both ends of `span` to the peak at its middle.
+fn gable_contour(
+    faces: &[RoofWallFace],
+    span_axis: usize,
+    span: [u32; 2],
+) -> Option<impl Fn(f32) -> f32> {
+    let along = span_axis * 2;
+    let [start, end] = span.map(|n| n as f32);
+    let middle = (start + end) * 0.5;
+    let highest = |at: f32| {
+        faces
+            .iter()
+            .flat_map(|(positions, _)| positions)
+            .filter(|point| point[along] == at)
+            .map(|point| point[1])
+            .max_by(f32::total_cmp)
+    };
+    let (eave, peak) = (highest(start)?, highest(middle)?);
+    (highest(end)? == eave && peak > eave).then_some(move |at: f32| {
+        let rise = 1. - (at - middle).abs() / (middle - start);
+        eave + (peak - eave) * rise.clamp(0., 1.)
+    })
 }
 
 fn end_edges(edges: &[UpperEdge], roof: &RoofSpec, axis: usize, end: u32) -> Option<Vec<usize>> {

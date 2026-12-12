@@ -718,9 +718,10 @@ fn prepare_open_lot(
             let (issues, details) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
             roof_details = details;
-            match roof.gable_walls(&mut lot, &parts.upper_edges) {
+            match roof.gable_walls(&mut lot, &parts.upper_edges, &finishes.walls) {
                 Ok(gables) => {
                     roof_details.walls = gables.walls;
+                    roof_details.near = gables.near;
                     roof_details.gable_atlas = gables.atlas;
                     if gables.skipped > 0 {
                         if wall_geometry == LotDetailStatus::Complete {
