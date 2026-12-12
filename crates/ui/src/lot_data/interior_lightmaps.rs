@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Result};
 use glam::Vec2;
 use oh_render::preview::{wgpu, GpuMesh, InteriorLightmapPart, PreparedMesh, PreviewRenderer};
+use oh_world::lot::ObjectSpec;
 
 use super::structures::{RoomSurfaces, WallSide};
 
@@ -469,6 +470,37 @@ pub(super) fn upload(
     renderer.set_mesh_interior_lightmaps(device, gpu, &uvs, &images, &parts)
 }
 
+/// Room light of each object placed inside a room, by placement ID.
+///
+/// On the minimum shader level the original lights an object whose position lies in a room
+/// that is not one of the lot's exterior rooms with the interior variant of its shader: the
+/// room's light instead of the sun and the exterior probe. Without lamps in the room that
+/// light is the room's ambient color.
+pub(super) fn object_room_light<'a>(
+    objects: impl IntoIterator<Item = &'a ObjectSpec>,
+    cell_size: f32,
+    rooms: &RoomSurfaces,
+    source: &impl LightmapSource,
+) -> BTreeMap<u32, [f32; 3]> {
+    let [width, depth] = rooms.size;
+    objects
+        .into_iter()
+        .filter_map(|object| {
+            let room = object.room?;
+            let [x, _, z] = object.position.map(|value| (value / cell_size).floor());
+            if x < 0. || z < 0. || x >= width as f32 || z >= depth as f32 {
+                return None;
+            }
+            let cell = (x as u32 * depth + z as u32) as usize;
+            let interior = rooms.interior_cells.get(&object.level)?.get(cell)?;
+            interior.then(|| {
+                let ambient = source.room_ambient(object.level, room);
+                (object.id, ambient.unwrap_or(DEFAULT_AMBIENT))
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,5 +738,44 @@ mod tests {
             [[255, 128, 0, 64]]
         );
         assert!(rgba_texels(atlas(&[0], [2, 1])).is_err());
+    }
+
+    #[test]
+    fn objects_in_interior_rooms_take_the_room_ambient() {
+        // Cells x * 2 + z: room 3 (interior) at (0, 0) and (0, 1), exterior room 6 at
+        // (1, 0), and room 4 (interior, no solver ambient) at (1, 1).
+        let rooms = RoomSurfaces {
+            size: [2, 2],
+            interior_cells: BTreeMap::from([(0, vec![true, true, false, true])]),
+            ..RoomSurfaces::default()
+        };
+        let object = |id, room, position| ObjectSpec {
+            id,
+            level: 0,
+            room,
+            model: oh_world::lot::AssetKey(oh_dbpf::Tgi {
+                type_id: 0,
+                group: 0,
+                instance: 1,
+            }),
+            position,
+            yaw: 0.,
+            scale: 1.,
+        };
+        let objects = [
+            object(1, Some(3), [0.5, 0., 1.5]),
+            object(2, Some(6), [1.5, 0., 0.5]),
+            object(3, Some(4), [1.5, 2., 1.5]),
+            object(4, None, [0.5, 0., 0.5]),
+            object(5, Some(3), [2.5, 0., 0.5]),
+        ];
+        let lights = object_room_light(&objects, 1., &rooms, &grid());
+        assert_eq!(
+            lights,
+            BTreeMap::from([(1, [0.2, 0.25, 0.3]), (3, DEFAULT_AMBIENT)])
+        );
+        let mut on_level_one = objects[0].clone();
+        on_level_one.level = 1;
+        assert!(object_room_light([&on_level_one], 1., &rooms, &grid()).is_empty());
     }
 }

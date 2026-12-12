@@ -33,8 +33,8 @@ const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
-const INSTANCE_ATTRIBUTES: [VertexAttribute; 2] =
-    vertex_attr_array![3 => Float32x4, 4 => Float32x2];
+const INSTANCE_ATTRIBUTES: [VertexAttribute; 3] =
+    vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4];
 const BILLBOARD_ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x2];
 const FULLBRIGHT_ATTRIBUTES: [VertexAttribute; 1] = vertex_attr_array![8 => Float32x3];
@@ -2014,8 +2014,8 @@ mod tests {
 
     #[test]
     fn billboard_inputs_keep_the_regular_transform_stream_unchanged() -> Result<()> {
-        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 960);
-        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 2560);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 1600);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 3200);
         let instance = Instance::new([1.0, 2.0, 3.0], 2.0, 0.4);
         let framed =
             instance.with_billboard_frames([0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0], 0.0, 0.6);
