@@ -1269,6 +1269,11 @@ fn native_forwarder(
             &[Scalar("u32"), Scalar("i32")],
             "crate::windows::register_custom_control_factory(_arg0, _arg1 != 0);",
         ),
+        ("ScriptCore.UIManager", "UIManager_RegisterCustomControlDelegatesImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("u16"), Pointer, Pointer],
+            "crate::windows::register_custom_control_delegates(_arg0, _arg1, _arg2, _arg3, _arg4);",
+        ),
         ("ScriptCore.UIManager", "UIManager_RegisterEventImpl") => (
             Void,
             &[Scalar("u32"), Scalar("u32")],
@@ -2180,6 +2185,18 @@ mod tests {
                 "void",
                 json!([]),
                 "crate::windows::init_ui_hierarchy();",
+            ),
+            (
+                "UIManager_RegisterCustomControlDelegatesImpl",
+                "void",
+                json!([
+                    {"name": "h", "kind": "u32"},
+                    {"name": "p", "kind": "u32"},
+                    {"name": "t", "kind": "u16"},
+                    {"name": "get", "kind": "ptr"},
+                    {"name": "set", "kind": "ptr"}
+                ]),
+                "crate::windows::register_custom_control_delegates(_arg0, _arg1, _arg2, _arg3, _arg4);",
             ),
             (
                 "UIManager_GetUInt32PropertyImpl",

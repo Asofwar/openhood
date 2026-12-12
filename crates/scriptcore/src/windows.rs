@@ -127,6 +127,17 @@ struct Window {
     children: Vec<u32>,
     /// Event types of the script window procedure (`0x742460`).
     events: BTreeSet<u32>,
+    /// Script properties of a factory window (`+0x258`): property id to
+    /// value type and the getter and setter delegates (`0x7E2FB0`).
+    custom_properties: BTreeMap<u32, CustomProperty>,
+}
+
+/// One entry of a factory window's script property table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CustomProperty {
+    kind: u16,
+    get: usize,
+    set: usize,
 }
 
 impl Window {
@@ -141,6 +152,7 @@ impl Window {
             attached: false,
             children: Vec::new(),
             events: BTreeSet::new(),
+            custom_properties: BTreeMap::new(),
         }
     }
 }
@@ -243,6 +255,12 @@ impl WindowRegistry {
         let factory = window.factory;
         self.windows.insert(handle, window);
         Some((handle, factory))
+    }
+
+    fn register_delegates(&mut self, handle: u32, property: u32, entry: CustomProperty) {
+        if let Some(window) = self.windows.get_mut(&handle).filter(|w| w.factory) {
+            window.custom_properties.entry(property).or_insert(entry);
+        }
     }
 
     fn set_layout_property(&mut self, handle: u32, property: u32, value: u32) {
@@ -689,6 +707,26 @@ pub(crate) fn register_custom_control_factory(class: u32, register: bool) {
     }
 }
 
+/// `UIManager_RegisterCustomControlDelegatesImpl` (`0x77A2A0`): only a
+/// factory window answers the custom control interface (`0x7E28E0`,
+/// `0x56BB768`); it keeps the first registration of each property
+/// (`0x7E2FB0`). Any other handle is ignored. No headless code calls the
+/// delegates: TS3W calls them only from the layout and renderer.
+pub(crate) fn register_custom_control_delegates(
+    handle: u32,
+    property: u32,
+    kind: u16,
+    get: *mut core::ffi::c_void,
+    set: *mut core::ffi::c_void,
+) {
+    let entry = CustomProperty {
+        kind,
+        get: get as usize,
+        set: set as usize,
+    };
+    lock(&WINDOWS).register_delegates(handle, property, entry);
+}
+
 /// `UIManager_RegisterEventImpl` (`0x77B150` -> `0x742460`) adds the type
 /// to the window's script window procedure. Installing that procedure on an
 /// attached window sends it an attach message (`0x515900`), which reaches
@@ -847,6 +885,39 @@ mod tests {
             assert_eq!(child_by_id(0, id, false), 0);
             assert_eq!(child_by_id(u32::MAX, id, true), 0);
         }
+    }
+
+    #[test]
+    fn factory_windows_keep_the_first_delegates_of_each_property() {
+        let mut windows = WindowRegistry::new();
+        windows.factories.insert(0x0aa0_0001);
+        let (factory, _) = windows.create(0x0aa0_0001).unwrap();
+        let (plain, _) = windows.create(0x0aa0_0002).unwrap();
+        let entry = |kind, get, set| CustomProperty { kind, get, set };
+        windows.register_delegates(factory, 7, entry(3, 16, 32));
+        windows.register_delegates(factory, 7, entry(4, 48, 64));
+        windows.register_delegates(factory, 8, entry(1, 80, 96));
+        windows.register_delegates(plain, 7, entry(3, 16, 32));
+        windows.register_delegates(u32::MAX, 7, entry(3, 16, 32));
+        // An unknown handle is ignored as TS3W ignores it.
+        register_custom_control_delegates(
+            u32::MAX,
+            7,
+            3,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let table = &windows.windows[&factory].custom_properties;
+        assert_eq!(
+            table[&7],
+            CustomProperty {
+                kind: 3,
+                get: 16,
+                set: 32
+            }
+        );
+        assert_eq!(table[&8].kind, 1);
+        assert!(windows.windows[&plain].custom_properties.is_empty());
     }
 
     fn hierarchy() -> WindowRegistry {
