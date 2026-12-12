@@ -97,3 +97,4 @@ P01 — профилирование нативных вызовов и запу
 - [handoff/p01-queries-placement.md](handoff/p01-queries-placement.md) — запросы объектов (InRange/OnLot) и размещение; кэш запросов и точные правила лежат в черновом PR #160.
 - [handoff/lot-lighting.md](handoff/lot-lighting.md) — освещение участков и помещений.
 - [handoff/audio.md](handoff/audio.md) — звук и луч фокуса.
+- [handoff/p04-parallel.md](handoff/p04-parallel.md) — P04, многопоточная нативная сторона: готовый механизм и что осталось подключить.
