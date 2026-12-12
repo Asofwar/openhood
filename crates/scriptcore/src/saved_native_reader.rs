@@ -2979,7 +2979,7 @@ pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<V
     {
         return 0;
     }
-    use oh_world::native_objects::appearance::{ALIEN_FIXUP, TAN_FIXUP};
+    use oh_world::native_objects::appearance::{ALIEN_FIXUP, FROSTED_GLASS, TAN_FIXUP};
     match (kind, &values) {
         (6, _) => {
             reader
@@ -2995,6 +2995,15 @@ pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<V
         }
         // The scene (`0x6FF641`) ignores a tan fixup without nine values.
         (7 | 10, _) => return 1,
+        // Frosted glass (`0x6FF6C4`) is replaced only when no values are given.
+        (8, values) => {
+            if values.as_ref().map_or(true, Vec::is_empty) {
+                reader
+                    .world
+                    .set_visual_fixup(owner, FROSTED_GLASS, Vec::new(), false);
+            }
+            return 1;
+        }
         _ => {}
     }
     if kind != PARTICLE_JET_RATE || values.as_deref() != Some(&[1., 1.]) {

@@ -54,6 +54,8 @@ pub struct ModelDrawState {
 
 pub const ALIEN_FIXUP: u32 = 0x0cd3_7d4a;
 pub const TAN_FIXUP: u32 = 0x2463_ae7d;
+/// Frosted glass of a vehicle (`eVisualOverrideTypes.FrostedGlass`).
+pub const FROSTED_GLASS: u32 = 0x0d64_6e03;
 
 #[derive(Component)]
 struct SnowSceneExcluded;
@@ -337,7 +339,9 @@ impl NativeObjects {
     /// Scene branches of message `0x24` that store a fixup effect on a
     /// model: `0x6FF5D8` turns on `Renderer/AlienFixupLOD` (`0x0CD37D4A`)
     /// without values; `0x6FF641` replaces `Renderer/TanFixupLOD`
-    /// (`0x2463AE7D`) with nine coloration values and the female flag.
+    /// (`0x2463AE7D`) with nine coloration values and the female flag;
+    /// `0x6FF6C4` replaces the frosted glass property (`0x0D646E03`) when
+    /// no values are given.
     pub fn set_visual_fixup(
         &mut self,
         owner: u64,

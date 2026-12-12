@@ -1522,7 +1522,7 @@ mod tests {
 
     #[test]
     fn alien_and_tan_fixups_are_stored_on_the_model() -> Result<()> {
-        use super::appearance::{Appearance, ALIEN_FIXUP, TAN_FIXUP};
+        use super::appearance::{Appearance, ALIEN_FIXUP, FROSTED_GLASS, TAN_FIXUP};
         let owner = 78;
         let mut world = NativeObjects::from_saved([object(owner, None)])?;
         assert!(!world.set_visual_fixup(owner, ALIEN_FIXUP, vec![], false));
@@ -1530,13 +1530,19 @@ mod tests {
         assert!(world.set_visual_fixup(owner, ALIEN_FIXUP, vec![], false));
         assert!(world.set_visual_fixup(owner, TAN_FIXUP, vec![0.5; 9], true));
         assert!(world.set_visual_fixup(owner, TAN_FIXUP, vec![0.25; 9], true));
+        assert!(world.set_visual_fixup(owner, FROSTED_GLASS, vec![], false));
         let draw = world.model_draw_state(owner).unwrap();
         assert!(draw.tan_fixup_female);
         assert_eq!(
             draw.visual_overrides.iter().collect::<Vec<_>>(),
-            [(&ALIEN_FIXUP, &vec![]), (&TAN_FIXUP, &vec![0.25; 9])]
+            [
+                (&ALIEN_FIXUP, &vec![]),
+                (&FROSTED_GLASS, &vec![]),
+                (&TAN_FIXUP, &vec![0.25; 9])
+            ]
         );
         assert!(world.remove_visual_override(owner, 6));
+        assert!(world.remove_visual_override(owner, 8));
         assert!(world.remove_visual_override(owner, 10));
         assert!(world
             .model_draw_state(owner)
