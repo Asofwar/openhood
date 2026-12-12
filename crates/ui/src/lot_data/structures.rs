@@ -37,6 +37,9 @@ pub struct StructurePart {
     facing: Option<(Vec2, Vec2, bool)>,
     /// Lowered copy of a wall, drawn only in [`BuildingView::WallsDown`].
     stub: bool,
+    /// Level whose floor lies on this wall cap from above. The range is hidden
+    /// whenever that level's floors are drawn, so the two never fight for depth.
+    under: Option<u32>,
     /// Lighting model: interior for a floor inside a room or a wall side facing one,
     /// wall top for the cap of a wall, exterior otherwise.
     pub lighting: PartLighting,
@@ -267,6 +270,15 @@ impl Structures {
                 });
                 return (shown && facing).then_some(index);
             }
+            // A cap range under a floor is hidden wherever that floor is drawn.
+            if let Some(under) = part.under {
+                let floor_shown = selected.is_none_or(|(level, elevation)| {
+                    under == level || self.elevations[&under] < elevation
+                });
+                if floor_shown {
+                    return None;
+                }
+            }
             // Only walls have lowered copies; floors are shared by every view.
             if part.kind == StructureKind::Wall && part.stub != walls_down {
                 return None;
@@ -479,6 +491,32 @@ pub(super) fn prepare_structures_with_details(
             .unwrap_or(elevations[&wall.level])
     };
     let joins = wall_joins(&lot.walls, lot.cell_size, wall_elevation);
+    // Flat floors as (level, plane height, min corner, max corner), for wall caps.
+    let flat_floors: Vec<_> = lot
+        .floors
+        .iter()
+        .filter_map(|floor| {
+            let plane = elevations[&floor.level];
+            let flat = floor_details
+                .get(&floor.id)
+                .and_then(|detail| detail.elevations)
+                .is_none_or(|heights| heights.iter().all(|&y| (y - plane).abs() < 1e-3));
+            flat.then(|| {
+                (
+                    floor.level,
+                    plane,
+                    grid_point(floor.bounds.min, lot.cell_size),
+                    grid_point(floor.bounds.max, lot.cell_size),
+                )
+            })
+        })
+        .collect();
+    let mut under_levels = vec![None];
+    for &(level, ..) in &flat_floors {
+        if !under_levels.contains(&Some(level)) {
+            under_levels.push(Some(level));
+        }
+    }
     for (wall, ends) in lot.walls.iter().zip(&joins) {
         let from = grid_point(wall.from, lot.cell_size);
         let to = grid_point(wall.to, lot.cell_size);
@@ -514,13 +552,27 @@ pub(super) fn prepare_structures_with_details(
             .get(&wall.id)
             .copied()
             .unwrap_or_default();
-        let mut face = |material, facing, sides: &[WallSide], top, stub, lighting| {
+        // A storey-high wall ends on the floor plane of the level above; the half of
+        // its cap under that floor gets its own range, hidden along with the floor.
+        let covering = |point: Vec2, y: f32| {
+            flat_floors
+                .iter()
+                .find(|(level, plane, min, max)| {
+                    *level != wall.level
+                        && (plane - y).abs() < 1e-3
+                        && point.cmpgt(*min).all()
+                        && point.cmplt(*max).all()
+                })
+                .map(|&(level, ..)| level)
+        };
+        let mut face = |material, facing, sides: &[WallSide], top, stub, lighting, under| {
             let first = mesh.indices.len();
             for &face_side in sides {
                 geometry.side_faces(&mut mesh, face_side, top);
             }
             if sides.is_empty() {
-                geometry.cap(&mut mesh, top);
+                let y = elevation + top;
+                geometry.cap(&mut mesh, top, |point| covering(point, y) == under);
             }
             push_part(
                 &mut mesh,
@@ -534,6 +586,7 @@ pub(super) fn prepare_structures_with_details(
                     cut_plane,
                     facing,
                     stub,
+                    under,
                     lighting,
                 },
             );
@@ -553,6 +606,7 @@ pub(super) fn prepare_structures_with_details(
                         top,
                         stub,
                         room_lighting(interior_sides[0]),
+                        None,
                     );
                     face(
                         back,
@@ -561,6 +615,7 @@ pub(super) fn prepare_structures_with_details(
                         top,
                         stub,
                         room_lighting(interior_sides[1]),
+                        None,
                     );
                 }
                 None => face(
@@ -570,10 +625,21 @@ pub(super) fn prepare_structures_with_details(
                     top,
                     stub,
                     room_lighting(interior_sides[0] && interior_sides[1]),
+                    None,
                 ),
             }
             // Caps take the game's WallTop light from above, never the interior model.
-            face(cap_material, None, &[], top, stub, PartLighting::WallTop);
+            for under in &under_levels {
+                face(
+                    cap_material,
+                    None,
+                    &[],
+                    top,
+                    stub,
+                    PartLighting::WallTop,
+                    *under,
+                );
+            }
         }
     }
     for floor in &lot.floors {
@@ -605,6 +671,7 @@ pub(super) fn prepare_structures_with_details(
                     cut_plane: None,
                     facing: None,
                     stub: false,
+                    under: None,
                     lighting: room_lighting(interior),
                 },
             );
@@ -647,6 +714,7 @@ pub(super) fn prepare_structures_with_details(
                 cut_plane: None,
                 facing: None,
                 stub: false,
+                under: None,
                 lighting: PartLighting::Exterior,
             },
         );
@@ -667,6 +735,7 @@ pub(super) fn prepare_structures_with_details(
                     cut_plane: None,
                     facing: walls.facing,
                     stub: false,
+                    under: None,
                     lighting: PartLighting::Exterior,
                 },
             );
@@ -1229,8 +1298,43 @@ mod tests {
                 _ => assert_ne!(part.lighting, PartLighting::Interior),
             }
         }
-        // Each side and the cap have a full-height and a lowered copy.
-        assert_eq!((sides, caps), (4, 2));
+        // Each side and the cap have a full-height and a lowered copy; the full cap
+        // is split where the floor of the level above lies on it.
+        assert_eq!((sides, caps), (4, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wall_cap_under_the_floor_above_is_drawn_only_while_that_floor_is_hidden() -> Result<()> {
+        // Wall 10 is 3 m high on level 1 (0.12 m) along z = 5, and level 2 (3.12 m)
+        // has a floor on the z > 5 side, so the inner cap half shares its plane.
+        let lot = crate::lot_data::demo::courtyard();
+        let structures = prepare_structures(&lot)?.unwrap();
+        let mesh = structures.mesh();
+        let cap_depths = |view| -> Result<Vec<f32>> {
+            let mut visible = Vec::new();
+            structures.visible_parts([12., 30., 9.], view, RoofVisibility::Hidden, &mut visible)?;
+            Ok(visible
+                .iter()
+                .filter(|&&i| {
+                    let part = &structures.parts[i];
+                    part.id == 10 && part.lighting == PartLighting::WallTop && !part.stub
+                })
+                .flat_map(|&i| mesh.parts[i].clone())
+                .map(|i| mesh.vertices[mesh.triangles[i as usize] as usize].position)
+                .inspect(|position| assert!((position[1] - 3.12).abs() < 1e-5))
+                .map(|position| position[2])
+                .collect())
+        };
+        let half = walls::WALL_THICKNESS * 0.5;
+        let exterior = cap_depths(BuildingView::Exterior)?;
+        assert!(!exterior.is_empty());
+        assert!(exterior
+            .iter()
+            .all(|&z| z <= 5. + 1e-5 && z >= 5. - half - 1e-5));
+        let opened = cap_depths(BuildingView::Cutaway(1))?;
+        assert!(opened.iter().any(|&z| z > 5. + half - 1e-5));
+        assert!(opened.iter().any(|&z| z < 5. - half + 1e-5));
         Ok(())
     }
 
