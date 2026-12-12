@@ -1727,6 +1727,7 @@ impl PuddleLot {
                 (wall.field_8c == 0 && wall.flags & WALL_COLLIDES != 0).then_some(wall.shape)
             })
         };
+        let source = WallSource::new(self);
         let mut boxes = Vec::new();
         for edge in &graph.edges {
             let Some(mode) = attributes
@@ -1742,43 +1743,112 @@ impl PuddleLot {
                 levels: [first.floor, second.floor],
                 mode,
             };
-            boxes.extend(wall_box(segment, self));
+            boxes.extend(wall_box(segment, &source));
         }
         Ok(boxes)
     }
 }
 
-impl crate::lot_walls::WallFloors for PuddleLot {
-    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f32> {
+impl PuddleLot {
+    /// Floor of a level at a point, extended a storey per level beyond the
+    /// lot's levels.
+    fn wall_floor(&self, level: i32, point: [f32; 2]) -> Option<f32> {
         let heights = self.heights()?;
         crate::lot_walls::extended_floor(self.level_range, level, |level| {
             heights.height(point, self.layer(level)?).map(|h| h as f32)
         })
     }
+}
 
+/// Catalog roof products, whose kind word picks the surface shape.
+const ROOF_PRODUCT: u32 = 0x91ed_bd3e;
+
+/// A saved lot with its roof surfaces, as its walls read them.
+struct WallSource<'a> {
+    lot: &'a PuddleLot,
+    /// Each roof piece with its level and the floor at its start corner.
+    roofs: Vec<(i32, crate::roof_surface::RoofShape, f32)>,
+}
+
+impl<'a> WallSource<'a> {
+    /// Reads the lot's roof pieces and their catalog kinds; pieces whose
+    /// kind is unknown are left out.
+    fn new(lot: &'a PuddleLot) -> Self {
+        let roofs = Self::roofs(lot).unwrap_or_default();
+        Self { lot, roofs }
+    }
+
+    fn roofs(lot: &PuddleLot) -> Result<Vec<(i32, crate::roof_surface::RoofShape, f32)>> {
+        let key = |type_id| Tgi {
+            type_id,
+            group: 0,
+            instance: lot.lot_id,
+        };
+        let package = &*lot.package;
+        let Ok(roof) = read_lot_resource(package, key(types::LOT_ROOF)) else {
+            return Ok(Vec::new());
+        };
+        let roof = lot::parse_roof(&roof)?;
+        let keys = read_lot_resource(package, key(types::LOT_KEYS))?;
+        let keys = lot::parse_key_table(&keys)?;
+        let mut kinds: HashMap<u16, Option<u32>> = HashMap::new();
+        let mut roofs = Vec::new();
+        for piece in &roof.pieces {
+            let kind = *kinds.entry(piece.shape_ref).or_insert_with(|| {
+                let key = keys
+                    .keys
+                    .get(&piece.shape_ref)
+                    .filter(|key| key.type_id == ROOF_PRODUCT)?;
+                crate::roof_volumes::read_style(package, *key)
+                    .ok()
+                    .flatten()
+                    .map(|(kind, _)| kind)
+            });
+            let Some(kind) = kind else {
+                continue;
+            };
+            let level = piece.floors[0];
+            let corner = piece.start.map(f32::floor);
+            let Some(base) = lot.wall_floor(level, corner) else {
+                continue;
+            };
+            let shape = crate::roof_surface::RoofShape {
+                kind,
+                start: piece.start,
+                end: piece.end,
+                rise: piece.height,
+            };
+            roofs.push((level, shape, base));
+        }
+        Ok(roofs)
+    }
+}
+
+impl crate::lot_walls::WallFloors for WallSource<'_> {
+    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f32> {
+        self.lot.wall_floor(level, point)
+    }
+
+    /// The highest surface over the point among the roof pieces of the
+    /// wall's level; none under ground.
     fn roof(&self, level: i32, point: [f32; 2]) -> crate::lot_walls::Roof {
         use crate::lot_walls::Roof;
+        use crate::roof_surface::{surface, Surface};
         if level < 0 {
             return Roof::None;
         }
-        let roof_key = Tgi {
-            type_id: types::LOT_ROOF,
-            group: 0,
-            instance: self.lot_id,
-        };
-        if !self
-            .package
-            .entries()
-            .iter()
-            .any(|entry| entry.tgi == roof_key)
-        {
-            return Roof::None;
+        let size = self.lot.dimensions.map(|axis| axis as f32);
+        let mut highest: Option<f32> = None;
+        for (_, shape, base) in self.roofs.iter().filter(|(on, ..)| *on == level) {
+            match surface(*shape, *base, size, point) {
+                Surface::Outside => {}
+                Surface::At(height) => {
+                    highest = Some(highest.map_or(height, |top| top.max(height)));
+                }
+                Surface::Unsupported => return Roof::Unresolved,
+            }
         }
-        match crate::roof_volumes::covers(&self.package, self.lot_id, self.dimensions, point, level)
-        {
-            Ok(Some(false)) => Roof::None,
-            _ => Roof::Unresolved,
-        }
+        highest.map_or(Roof::None, Roof::At)
     }
 }
 
