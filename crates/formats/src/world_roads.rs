@@ -76,8 +76,10 @@ pub struct Spline {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bridge {
     /// Index (from 1) of the bridge's spline; 0 before version 13, whose
-    /// bridges carry their own spline record that the game discards.
+    /// bridges carry their own spline record instead.
     pub spline: u32,
+    /// The bridge's own spline record, before version 13.
+    pub embedded: Option<Spline>,
     /// Id of the bridge object.
     pub object: u64,
     pub flag: bool,
@@ -281,14 +283,14 @@ impl Reader<'_> {
     }
 
     fn bridge(&mut self, version: u16) -> Result<Bridge, WorldRoadsError> {
-        let spline = if version >= 13 {
-            self.u32()?
+        let (spline, embedded) = if version >= 13 {
+            (self.u32()?, None)
         } else {
-            self.spline(version)?;
-            0
+            (0, Some(self.spline(version)?))
         };
         Ok(Bridge {
             spline,
+            embedded,
             object: self.u64()?,
             flag: self.bool()?,
         })
@@ -481,6 +483,7 @@ mod tests {
             roads.bridges,
             [Bridge {
                 spline: 2,
+                embedded: None,
                 object: 0xABCD,
                 flag: true
             }]
