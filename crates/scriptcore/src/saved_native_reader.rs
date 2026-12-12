@@ -4473,7 +4473,7 @@ impl QueryCandidates {
     /// Matches whose node is unknown leave the whole set uncertain.
     fn add_range_matches(
         &mut self,
-        matches: impl IntoIterator<Item = (u64, Option<bool>, bool, Option<IndexNode>)>,
+        matches: impl IntoIterator<Item = (u64, Option<bool>, bool, Option<(IndexNode, u64)>)>,
     ) {
         let mut inside = Vec::new();
         for (guid, range, query_visible, node) in matches {
@@ -4483,17 +4483,30 @@ impl QueryCandidates {
                 None => self.uncertain.push(guid),
             }
         }
-        // Records come in index load order, and a node lists its most recently
-        // inserted record first, so a later record precedes an earlier one there.
+        // Records come in load order within a group, and a node lists its most
+        // recently inserted record first, so a later record precedes an earlier
+        // one there. The order in which groups load is not proven, so records
+        // of different groups sharing a node stay uncertain.
         let ordered = inside
             .iter()
             .enumerate()
-            .map(|(order, (guid, node))| Some((node.clone()?, std::cmp::Reverse(order), *guid)))
-            .collect::<Option<Vec<_>>>();
-        if let Some(mut ordered) = ordered {
-            ordered.sort();
+            .map(|(order, (guid, node))| {
+                let (node, group) = node.clone()?;
+                Some((node, std::cmp::Reverse(order), group, *guid))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|mut ordered| {
+                ordered.sort();
+                ordered
+            })
+            .filter(|ordered| {
+                ordered
+                    .windows(2)
+                    .all(|pair| pair[0].0 != pair[1].0 || pair[0].2 == pair[1].2)
+            });
+        if let Some(ordered) = ordered {
             self.confirmed
-                .extend(ordered.into_iter().map(|(_, _, guid)| guid));
+                .extend(ordered.into_iter().map(|(_, _, _, guid)| guid));
         } else {
             self.uncertain
                 .extend(inside.into_iter().map(|(guid, _)| guid));
@@ -4870,7 +4883,14 @@ pub(crate) fn query_in_range(
                 .and_then(|(_, pose)| {
                     let center = human_shape_center(pose.position, pose.up);
                     index_node(center, HUMAN_BOUNDING_RADIUS)
-                });
+                })
+                .zip(
+                    reader
+                        .world
+                        .handle_for_guid(guid)
+                        .and_then(|handle| reader.world.get(handle))
+                        .map(|object| object.group),
+                );
             (guid, range, query_visible, node)
         }));
         // An object created after load enters the index when it joins a
@@ -5083,7 +5103,7 @@ mod tests {
     #[cfg(native_stubs)]
     #[test]
     fn range_matches_follow_the_index_traversal() {
-        let sort = |matches: Vec<(u64, Option<bool>, bool, Option<IndexNode>)>| {
+        let sort = |matches: Vec<(u64, Option<bool>, bool, Option<(IndexNode, u64)>)>| {
             let mut candidates = QueryCandidates {
                 confirmed: Vec::new(),
                 uncertain: Vec::new(),
@@ -5091,7 +5111,7 @@ mod tests {
             candidates.add_range_matches(matches);
             (candidates.confirmed, candidates.uncertain)
         };
-        let node = |path: &[u8]| Some(IndexNode(path.to_vec()));
+        let node = |path: &[u8]| Some((IndexNode(path.to_vec()), 7));
         assert_eq!(
             sort(vec![
                 (1, Some(false), true, node(&[0])),
@@ -5118,6 +5138,15 @@ mod tests {
                 (4, Some(true), true, node(&[2])),
             ]),
             (vec![4, 2, 1, 3], vec![])
+        );
+        // Records of two groups in one node have no proven order.
+        assert_eq!(
+            sort(vec![
+                (1, Some(true), true, node(&[2])),
+                (2, Some(true), true, Some((IndexNode(vec![2]), 8))),
+                (3, Some(true), true, Some((IndexNode(vec![3]), 8))),
+            ]),
+            (vec![], vec![1, 2, 3])
         );
         assert_eq!(
             sort(vec![
