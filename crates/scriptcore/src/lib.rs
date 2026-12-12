@@ -64,6 +64,8 @@ mod device_config;
 #[cfg(any(native_stubs, test))]
 mod display_levels;
 #[cfg(any(native_stubs, test))]
+mod ea_text;
+#[cfg(any(native_stubs, test))]
 mod footprints;
 #[cfg(native_stubs)]
 mod game_locale;
