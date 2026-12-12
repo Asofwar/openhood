@@ -47,6 +47,7 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     assert!(stop(reader, alias, 2));
     assert!(stop(reader, handle, 0));
     assert!(stop(reader, alias, 1));
+    super::super::obstruction::tests::moving(reader, guid);
     let follower = &reader.routes.followers[&guid];
     assert_eq!(follower.body, Body::Bicycle);
     let settings = reader.world.vehicle_route_settings(guid).unwrap();

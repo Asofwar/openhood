@@ -3,11 +3,12 @@ using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Exchanges slot names and reads child GUIDs or room IDs in count-prefixed blocks.</summary>
+    /// <summary>Exchanges slot names, object GUIDs and room IDs in count-prefixed blocks.</summary>
     public sealed class SlotNamesMarshaler : ICustomMarshaler
     {
-        private enum Element { Name, RoomId, Child, Input }
-        private static readonly SlotNamesMarshaler input = new SlotNamesMarshaler(Element.Input);
+        private enum Element { Name, RoomId, Child, SlotInput, ObjectInput }
+        private static readonly SlotNamesMarshaler input = new SlotNamesMarshaler(Element.SlotInput);
+        private static readonly SlotNamesMarshaler objects = new SlotNamesMarshaler(Element.ObjectInput);
         private static readonly SlotNamesMarshaler instance = new SlotNamesMarshaler(Element.Name);
         private static readonly SlotNamesMarshaler roomIds = new SlotNamesMarshaler(Element.RoomId);
         private static readonly SlotNamesMarshaler children = new SlotNamesMarshaler(Element.Child);
@@ -20,6 +21,8 @@ namespace OpenHood.Compat
 
         public static ICustomMarshaler GetInstance(string cookie)
         {
+            if (cookie == "object-ids")
+                return objects;
             if (cookie == "slot-input")
                 return input;
             if (cookie == "slot-children")
@@ -27,10 +30,15 @@ namespace OpenHood.Compat
             return cookie == "room-ids" ? roomIds : instance;
         }
 
+        private bool IsInput
+        {
+            get { return element == Element.SlotInput || element == Element.ObjectInput; }
+        }
+
         public object MarshalNativeToManaged(IntPtr buffer)
         {
-            if (element == Element.Input)
-                throw new NotSupportedException("Routing slot arguments are input only.");
+            if (IsInput)
+                throw new NotSupportedException("Route array arguments are input only.");
             if (buffer == IntPtr.Zero)
                 return null;
             try
@@ -66,10 +74,21 @@ namespace OpenHood.Compat
 
         public IntPtr MarshalManagedToNative(object value)
         {
-            if (element != Element.Input)
-                throw new NotSupportedException("Result arrays cannot be passed as slot arguments.");
+            if (!IsInput)
+                throw new NotSupportedException("Result arrays cannot be passed as route arguments.");
             if (value == null)
                 return IntPtr.Zero;
+            if (element == Element.ObjectInput)
+            {
+                var ids = value as ulong[];
+                if (ids == null)
+                    throw new MarshalDirectiveException("Expected object identifiers.");
+                IntPtr data = Marshal.AllocCoTaskMem(checked(sizeof(int) + ids.Length * sizeof(ulong)));
+                Marshal.WriteInt32(data, ids.Length);
+                for (int index = 0; index < ids.Length; ++index)
+                    Marshal.WriteInt64(data, sizeof(int) + index * sizeof(ulong), unchecked((long)ids[index]));
+                return data;
+            }
             var names = value as uint[];
             if (names == null)
                 throw new MarshalDirectiveException("Expected routing slot hashes.");
@@ -82,7 +101,7 @@ namespace OpenHood.Compat
 
         public void CleanUpNativeData(IntPtr buffer)
         {
-            if (element == Element.Input && buffer != IntPtr.Zero)
+            if (IsInput && buffer != IntPtr.Zero)
                 Marshal.FreeCoTaskMem(buffer);
         }
 

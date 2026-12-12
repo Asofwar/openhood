@@ -14,6 +14,14 @@
 
 Для P03 `MethodReplacement` переписывает в памяти выбранные методы игры: исходное тело уходит в закрытый метод `Имя$oh_original`, а сам метод по режиму из `ReplacementGate` вызывает оригинал, замену из `oh-compat` или обе с проверкой. `ReplacementReplay` и `ReplacementBench` повторяют записанные вызовы для дифференциальной проверки и замера. [Подмена горячих методов](../../docs/perf/replacements/README.md)
 
+Для `RouteManager_IsOkToIdleAtCurrentLocation` адаптер `PInvokeRedirect`
+назначает второму аргументу `SlotNamesMarshaler` в режиме `object-ids`.
+У входного массива `UInt64[]` первые четыре байта задают количество GUID.
+Затем подряд идут восьмибайтовые GUID без выравнивания. Порядок, повторы
+и старший бит сохраняются. Пустой массив передаётся с нулевым счётчиком,
+`null` даёт нулевой указатель. Rust читает массив по запросу обработчика
+до возврата в Mono. После вызова адаптер освобождает выделенный буфер.
+
 ## Сборка и синтетическая проверка в Windows
 
 В PowerShell из корня репозитория укажите локальную папку Mono через `OPENHOOD_MONO_DIR` и путь к `Mono.Cecil.dll` через `OPENHOOD_CECIL_DLL`. Для Cecil подходит библиотека из поставки Mono или сборка `lib/net40` из пакета 0.11.1. [Пакет Mono.Cecil](https://www.nuget.org/packages/Mono.Cecil/0.11.1) · [Лицензия MIT](https://github.com/jbevain/cecil/blob/0.11.1/LICENSE.txt)

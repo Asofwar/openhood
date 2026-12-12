@@ -9,14 +9,14 @@ pub(super) use ray::Tree;
 
 fn choose(
     hits: &mut Vec<RangeMatch>,
-    owner: u64,
+    ignored: &[u64],
     slot_reference: Option<u64>,
     (kind, steering): (u32, u32),
     entry: RangeMatch,
 ) -> Result<(), Unsupported> {
     let (id, near, visible, _) = entry;
     let classes = if slot_reference.is_some() { 0x60 } else { 0x40 };
-    if id == owner
+    if ignored.contains(&id)
         || slot_reference == Some(id)
         || !visible
         || kind & classes == 0
@@ -93,6 +93,16 @@ impl Reader {
         owner: u64,
         slot_reference: Option<u64>,
     ) -> Result<Option<u64>, Unsupported> {
+        self.route_person_except(center, radius, &[owner], slot_reference)
+    }
+
+    pub(super) fn route_person_except(
+        &self,
+        center: [f32; 3],
+        radius: f32,
+        ignored: &[u64],
+        slot_reference: Option<u64>,
+    ) -> Result<Option<u64>, Unsupported> {
         with_query_cache(self, |cache| {
             let range = cache.range(self);
             let mut hits = Vec::new();
@@ -100,7 +110,7 @@ impl Reader {
                 let entry = range.evaluate(index, center, radius);
                 choose(
                     &mut hits,
-                    owner,
+                    ignored,
                     slot_reference,
                     self.route_person_kind(entry.0),
                     entry,
@@ -114,7 +124,7 @@ impl Reader {
             for (&id, object) in &self.dynamic {
                 if object.manager.is_none()
                     || range.spatial.contains(&id)
-                    || id == owner
+                    || ignored.contains(&id)
                     || slot_reference == Some(id)
                 {
                     continue;
@@ -135,7 +145,7 @@ impl Reader {
                 let (near, node) = RangeRecord::new(self, id).answer(center, radius);
                 choose(
                     &mut hits,
-                    owner,
+                    ignored,
                     slot_reference,
                     kind,
                     (id, near, visible, node),
@@ -154,9 +164,16 @@ mod tests {
     fn range_queries_filter_visibility_kind_and_excluded_owner_before_uncertainty() {
         let mut hits = Vec::new();
         let mut accept = |id, kind, visible, near| {
-            choose(&mut hits, 11, None, (kind, 0), (id, near, visible, None))
+            choose(
+                &mut hits,
+                &[11, 17],
+                None,
+                (kind, 0),
+                (id, near, visible, None),
+            )
         };
         assert_eq!(accept(11, 0x40, true, None), Ok(()));
+        assert_eq!(accept(17, 0x40, true, None), Ok(()));
         assert_eq!(accept(12, 0x40, false, None), Ok(()));
         assert_eq!(accept(13, 0x20, true, None), Ok(()));
         assert_eq!(accept(14, 0x40, true, Some(false)), Ok(()));
@@ -174,7 +191,7 @@ mod tests {
             assert_eq!(
                 choose(
                     &mut hits,
-                    11,
+                    &[11],
                     Some(12),
                     (0x40, steering),
                     (guid, None, true, None)
@@ -190,7 +207,7 @@ mod tests {
             (23, 0x40, vec![0, 1]),
         ] {
             let entry = (guid, Some(true), true, Some(IndexNode(node)));
-            choose(&mut hits, 11, Some(12), (kind, 1), entry).unwrap();
+            choose(&mut hits, &[11], Some(12), (kind, 1), entry).unwrap();
         }
         assert_eq!(first(hits, true), Ok(Some(22)));
         let unknown = (3, Some(true), true, None);
