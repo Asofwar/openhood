@@ -129,7 +129,7 @@ fn groups_scale_and_turn_each_instance_in_the_first_plants_frame() {
     assert!(PlantFrame::group(&group).is_none());
 }
 
-fn object(guid: u64) -> NativeObjectState {
+pub(in crate::saved_native_reader::footprints) fn object(guid: u64) -> NativeObjectState {
     NativeObjectState {
         guid,
         group: 42,

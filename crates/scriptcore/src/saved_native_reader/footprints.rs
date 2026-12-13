@@ -12,8 +12,10 @@ use crate::{
 };
 
 mod extents;
+mod overlap;
 pub(crate) use extents::query as extents;
 pub(super) use extents::PlantFrame;
+pub(crate) use overlap::overlapping_sims;
 
 const ENABLE: &str = "World_ObjectEnableFootprint";
 const IS_ENABLED: &str = "World_ObjectIsFootprintEnabled";

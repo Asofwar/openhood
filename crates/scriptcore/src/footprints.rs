@@ -26,9 +26,10 @@ pub(crate) const AREA_ROUTING: u32 = 0x2;
 
 /// Placement properties of a single object-local outline.
 #[derive(Clone, Debug, PartialEq)]
-struct AreaShape {
-    points: Vec<[f32; 2]>,
-    level: i8,
+pub(crate) struct AreaShape {
+    pub(crate) points: Vec<[f32; 2]>,
+    pub(crate) level: i8,
+    pub(crate) bounds: [f32; 4],
     intersection: u32,
     surface_attributes: u32,
 }
@@ -83,6 +84,7 @@ impl FootprintState {
                     .map(|area| AreaShape {
                         points: area.points.clone(),
                         level: area.level_offset,
+                        bounds: area.bounds,
                         intersection: area.intersection,
                         surface_attributes: area.surface_attributes,
                     })
@@ -204,16 +206,16 @@ impl FootprintState {
             .map(|(shape, _)| shape.points.as_slice())
     }
 
-    /// The bounds query combines both lists in order, even when the
+    /// Named queries combine both lists in order, even when the
     /// corresponding flags are clear. An empty named polygon still counts.
     #[cfg(native_stubs)]
-    pub(crate) fn named_areas(&self, name: u32) -> impl Iterator<Item = (&[[f32; 2]], i8)> {
+    pub(crate) fn named_areas(&self, name: u32) -> impl Iterator<Item = &AreaShape> {
         self.lists.iter().flat_map(move |list| {
             list.names
                 .iter()
                 .zip(&list.shapes)
                 .filter(move |(&key, _)| key == name)
-                .map(|(_, shape)| (shape.points.as_slice(), shape.level))
+                .map(|(_, shape)| shape)
         })
     }
 

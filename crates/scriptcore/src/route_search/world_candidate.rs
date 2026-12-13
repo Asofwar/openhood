@@ -13,7 +13,7 @@ use oh_formats::{lot, types, world_pond::WorldPond};
 
 use crate::route_plan::Unsupported;
 
-pub(super) mod contours;
+pub(crate) mod contours;
 mod footprints;
 pub(super) mod map;
 mod placement;
