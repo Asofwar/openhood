@@ -236,6 +236,7 @@ pub struct ObjectInstance {
 /// Objects with identical geometry detail and material bindings.
 pub struct ObjectGroup {
     clock: Option<PosedClock>,
+    meteor: bool,
     pub key: Tgi,
     pub lod: u32,
     pub instances: Vec<ObjectInstance>,
@@ -254,6 +255,7 @@ struct TextureFrame {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
     clock: Option<(u64, Tgi, usize)>,
+    meteor: bool,
     mesh: Tgi,
     lod: u32,
     colors: Vec<Option<TextureFrame>>,
@@ -296,6 +298,7 @@ impl ObjectGroup {
                 })
         });
         BatchKey {
+            meteor: self.meteor,
             clock: self
                 .clock
                 .as_ref()
@@ -503,7 +506,10 @@ impl LotObjects {
             .flat_map(|group| &mut group.instances)
         {
             let placement = &mut self.placements[instance.placement_index];
-            if !placement.in_room || instance.transform.uses_billboard_frames() {
+            if !placement.in_room
+                || instance.transform.uses_billboard_frames()
+                || instance.transform.is_meteor_shadow()
+            {
                 continue;
             }
             let level = placement.level;
@@ -766,14 +772,21 @@ impl LotObjects {
                         model.radius * placement.scale,
                     ),
                 };
-                if visible(volume) {
+                // A meteor can project into view even from outside the camera volume.
+                // Probe captures have no dynamic shadow map of their own.
+                let meteor = placement.transform.is_meteor_shadow();
+                if (meteor && world_direction.is_some()) || (!meteor && visible(volume)) {
                     let lod = select_lod(
                         placement.lod,
                         model.lods.len(),
                         distance / placement.scale,
                         self.lod_distance,
                     );
-                    let transform = if let Some(atlas) = &model.lods[lod].vertical_billboard {
+                    let transform = if let Some(atlas) = model.lods[lod]
+                        .vertical_billboard
+                        .as_ref()
+                        .filter(|_| !meteor)
+                    {
                         let view = eye - placement.position;
                         let facing = Instance::new(
                             placement.position.to_array(),
@@ -960,7 +973,7 @@ impl LotObjects {
     }
 }
 
-type GroupKey = (Tgi, usize, Option<Tgi>, Option<u64>);
+type GroupKey = (Tgi, usize, Option<Tgi>, Option<u64>, bool);
 
 fn add_to_group(
     groups: &mut BTreeMap<GroupKey, ObjectGroup>,
@@ -971,15 +984,18 @@ fn add_to_group(
     diffuse: Option<Tgi>,
     instance: ObjectInstance,
 ) {
+    let meteor = instance.transform.is_meteor_shadow();
     let group = groups
         .entry((
             instance.model,
             lod,
             diffuse,
             clock.as_ref().map(|pose| pose.guid),
+            meteor,
         ))
         .or_insert_with(|| ObjectGroup {
             clock,
+            meteor,
             key: instance.model,
             lod: model.lods[lod].id,
             lod_index: lod,
@@ -1001,6 +1017,11 @@ fn resolve_colors(
 ) -> bool {
     let mut ready = true;
     let lod = &frame.models[&group.key].lods[group.lod_index];
+    if group.meteor {
+        // The depth-only override samples no material or atlas.
+        group.colors.resize(lod.mesh.parts.len(), None);
+        return true;
+    }
     for (candidates, &placement_diffuse) in lod.colors.iter().zip(&lod.placement_diffuse) {
         let authored = group.diffuse.filter(|_| placement_diffuse);
         let mut color = None;

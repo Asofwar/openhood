@@ -1,6 +1,7 @@
 //! Created objects share the lot's catalog decoder, model leases and instance batches.
 use super::{BTreeMap, BTreeSet, Instance, LotObjects, Placement, Tgi, Vec3};
 use anyhow::{ensure, Context, Result};
+use glam::Mat3;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::lot_data) struct CreatedPlacement {
@@ -12,6 +13,22 @@ pub(in crate::lot_data) struct CreatedPlacement {
     pub level: u32,
     pub in_room: bool,
     pub allow_hiding: bool,
+    pub meteor: Option<(f32, Mat3)>,
+}
+
+impl Placement {
+    fn update_meteor(&mut self, pose: Option<(f32, Mat3)>) {
+        if let Some((scale, basis)) = pose {
+            // Scaling happens after model selection. Keep the original size for LOD.
+            self.transform =
+                Instance::meteor_shadow(self.position.to_array(), scale, basis.to_cols_array_2d());
+        } else if self.transform.is_meteor_shadow() {
+            self.transform = Instance::new(self.position.to_array(), 1., self.yaw);
+        } else {
+            return;
+        }
+        self.light_generation = None;
+    }
 }
 
 impl LotObjects {
@@ -43,6 +60,10 @@ impl LotObjects {
                         && p.allow_hiding == node.allow_hiding
                 })
         {
+            // Advancing the shader clock does not invalidate geometry or LOD leases.
+            for (placement, node) in self.placements[authored..].iter_mut().zip(nodes) {
+                placement.update_meteor(node.meteor);
+            }
             return Ok(self.placements.len());
         }
         // Handles are unique for the life of the world. Keep authored IDs intact
@@ -67,7 +88,7 @@ impl LotObjects {
                 .get(&id)
                 .filter(|p| p.key == node.key)
                 .and_then(|p| p.lod);
-            self.placements.push(Placement {
+            let mut placement = Placement {
                 native_id: Some(node.guid),
                 allow_hiding: node.allow_hiding,
                 id,
@@ -81,7 +102,9 @@ impl LotObjects {
                 transform: Instance::new(node.position.to_array(), 1., node.yaw),
                 lod,
                 diffuse: None,
-            });
+            };
+            placement.update_meteor(node.meteor);
+            self.placements.push(placement);
         }
         self.created_count = nodes.len();
         let retained = self
@@ -99,6 +122,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn meteor_reset_restores_the_same_placement_without_touching_its_neighbor() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let original = CreatedPlacement {
+            guid: 3,
+            handle: 6,
+            key: lot.objects[0].model.0,
+            position: Vec3::new(12., 2., 14.),
+            yaw: 0.6,
+            level: lot.levels[0].id,
+            in_room: true,
+            allow_hiding: false,
+            meteor: None,
+        };
+        let neighbor = CreatedPlacement {
+            guid: 4,
+            handle: 7,
+            ..original
+        };
+        lot.objects.clear();
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        objects.set_created_models(&[original, neighbor])?;
+        let saved = objects.placements[0]
+            .transform
+            .transform_point([1., 0., 0.]);
+        for placement in &mut objects.placements {
+            placement.light_generation = Some(53);
+            placement.transform = placement.transform.with_interior_light([0.25; 3]);
+            placement.lod = Some(1);
+        }
+        for size in [0.5, 1., 4.] {
+            let shadow = CreatedPlacement {
+                meteor: Some((size, Mat3::IDENTITY)),
+                ..original
+            };
+            objects.set_created_models(&[shadow, neighbor])?;
+            let placement = &objects.placements[0];
+            assert_eq!(placement.lod, Some(1));
+            assert_eq!(
+                placement.transform.transform_point([1., 0., 0.]),
+                [12. + size, 2., 14.]
+            );
+            assert!(placement.transform.is_meteor_shadow());
+            assert_eq!(placement.light_generation, None);
+            assert_eq!(
+                objects.placements[1].transform.interior_light(),
+                Some([0.25; 3])
+            );
+        }
+        objects.set_created_models(&[original, neighbor])?;
+        assert_eq!(
+            objects.placements[0]
+                .transform
+                .transform_point([1., 0., 0.]),
+            saved
+        );
+        assert!(!objects.placements[0].transform.is_meteor_shadow());
+        assert_eq!(objects.placements[1].light_generation, Some(53));
+        Ok(())
+    }
+
+    #[test]
     fn created_models_keep_distinct_ids_across_moves_reentry_and_removal() -> Result<()> {
         let lot = crate::lot_data::demo::courtyard();
         let mut objects = LotObjects::new(&lot, 32.)?;
@@ -112,6 +196,7 @@ mod tests {
             level: lot.levels[0].id,
             in_room: true,
             allow_hiding: true,
+            meteor: None,
         };
         let mut other = CreatedPlacement {
             guid: item.guid + (1 << 32),

@@ -558,6 +558,19 @@ fn shaded_terrain_probe(input: VertexOutput, @builtin(front_facing) front: bool)
     );
 }
 
+// MeteorShadow uses the animated silhouette in light space at a fixed
+// normalized depth. The model's ordinary diffuse and alpha are irrelevant.
+@vertex
+fn meteor_shadow(
+    @location(0) position: vec3<f32>, @location(3) position_scale: vec4<f32>,
+    @location(10) x: vec4<f32>, @location(11) y: vec3<f32>, @location(12) z: vec3<f32>,
+) -> @builtin(position) vec4<f32> {
+    let basis = mat3x3<f32>(x.xyz, y, z);
+    let world = position_scale.xyz + position_scale.w * (basis * position);
+    let projected = view_projection * vec4(world, 1.0);
+    return vec4(projected.xy, 0.001 * projected.w, projected.w);
+}
+
 @fragment
 fn shadow_caster(input: VertexOutput) {
     if textureSample(diffuse, diffuse_sampler, input.uv).a < input.billboard.y {

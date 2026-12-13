@@ -3,7 +3,7 @@
 use anyhow::{anyhow, ensure, Context, Result};
 
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
-use crate::model_frame::{CreatedModelV1, SlotModelV1};
+use crate::model_frame::{CreatedModelV1, CreatedModelV2, SlotModelV1};
 
 pub(crate) struct Receivers {
     pub(crate) audio: bool,
@@ -142,7 +142,9 @@ pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
     }
 }
 
-pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV1>> {
+pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
+    use oh_world::native_objects::appearance::METEOR_SHADOW;
+    let now = crate::game_time::shader_seconds();
     let readers = READERS.lock().ok()?;
     let Some(reader) = &readers.active else {
         return Some(Vec::new());
@@ -162,7 +164,7 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV1>> {
             // Location event 0x11 copies Location bit 0 to VisualState bit 2.
             let allow_hiding =
                 !dynamic.disallow_hiding && object.location.is_some_and(|v| v.flags & 1 != 0);
-            Some(CreatedModelV1 {
+            let model = CreatedModelV1 {
                 guid,
                 handle,
                 instance: key.instance,
@@ -172,10 +174,25 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV1>> {
                 room: i32::from(location.room.unwrap_or(-1)),
                 allow_hiding: u32::from(allow_hiding),
                 world: [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+            };
+            let shadow = reader
+                .world
+                .model_draw_state(guid)
+                .and_then(|state| state.visual_overrides.get(&METEOR_SHADOW))
+                .filter(|data| data.len() == 7);
+            let mut meteor = [0.; 8];
+            if let Some(fields) = shadow {
+                meteor[..7].copy_from_slice(fields);
+                meteor[7] = now;
+            }
+            Some(CreatedModelV2 {
+                model,
+                has_meteor: u32::from(shadow.is_some()),
+                meteor,
             })
         })
         .collect::<Vec<_>>();
-    nodes.sort_unstable_by_key(|node| node.guid);
+    nodes.sort_unstable_by_key(|node| node.model.guid);
     Some(nodes)
 }
 
@@ -330,8 +347,21 @@ mod tests {
         pump();
         let nodes = frame(lot).unwrap();
         assert_eq!(nodes.len(), 1);
-        assert_eq!((nodes[0].level, nodes[0].room), (0, 7));
-        assert_eq!(nodes[0].world[3], position);
+        assert_eq!((nodes[0].model.level, nodes[0].model.room), (0, 7));
+        assert_eq!(nodes[0].model.world[3], position);
+        assert_eq!(nodes[0].has_meteor, 0);
+        assert_eq!(
+            reader::set_visual_override(object.guid, 1, Some(Some(vec![1.; 6]))),
+            1
+        );
+        // The shadow object stops participating in footprint queries.
+        reader::set_object_hidden(object.guid, 2);
+        pump();
+        let shadow = frame(lot).unwrap()[0];
+        assert_eq!(shadow.has_meteor, 1);
+        assert_eq!(shadow.meteor[1..7], [1.; 6]);
+        assert_eq!(reader::object_remove_visual_override(object.guid, 1), 1);
+        assert_eq!(nodes, frame(lot).unwrap());
         {
             let mut readers = READERS.lock().unwrap();
             let reader = readers.active.as_mut().unwrap();
@@ -345,6 +375,59 @@ mod tests {
         pump();
         assert!(frame(lot).unwrap().is_empty());
         assert_eq!(reader::destroy_dynamic(object.guid), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn meteor_shadow_uses_first_six_values_even_before_manager_registration() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let object = reserve(false)?;
+        let guid = object.guid;
+        let effect = || {
+            let readers = READERS.lock().unwrap();
+            readers
+                .active
+                .as_ref()
+                .unwrap()
+                .world
+                .model_draw_state(guid)
+                .unwrap()
+                .visual_overrides
+                .get(&0x0954_9326)
+                .cloned()
+        };
+        let set = |values| reader::set_visual_override(guid, 1, Some(Some(values)));
+        assert_eq!(set(vec![9.; 10]), 0);
+        assert_eq!(reader::set_visual_override(guid, 1, Some(None)), 1);
+        assert_eq!(effect(), None);
+        assert_eq!(set(vec![1., 2., 3., 4., 5., 6., 7., 8., 9.]), 1);
+        let first = effect().expect("meteor shadow not attached");
+        assert_eq!(&first[1..], &[1., 2., 3., 4., 5., 6.]);
+        assert_eq!(set(vec![12.; 5]), 1);
+        assert_eq!(effect(), Some(first));
+        assert_eq!(set(vec![11.; 6]), 1);
+        assert_eq!(&effect().unwrap()[1..], &[11.; 6]);
+        assert_eq!(reader::object_remove_visual_override(guid, 1), 1);
+        assert_eq!(effect(), None);
+        assert!(READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .is_empty());
         Ok(())
     }
 
@@ -388,10 +471,10 @@ mod tests {
         assert!(reader::publish_object(object));
         let before = frame(29).unwrap();
         assert_eq!(before.len(), 1);
-        assert_eq!(before[0].world[3], position);
-        assert_eq!(before[0].allow_hiding, 1);
-        assert_eq!(before[0].instance, 5);
-        assert_eq!(before[0].guid, guid);
+        assert_eq!(before[0].model.world[3], position);
+        assert_eq!(before[0].model.allow_hiding, 1);
+        assert_eq!(before[0].model.instance, 5);
+        assert_eq!(before[0].model.guid, guid);
         assert!(frame(30).unwrap().is_empty());
         reader::add_object_to_scene(guid);
         reader::add_object_to_scene(guid);

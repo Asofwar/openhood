@@ -4,13 +4,13 @@ use std::ffi::c_void;
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_scriptcore::model_frame::{
-    CreatedModelV1, SlotModelV1, VisitModelFrameV1, VisitSlotModelsV1,
+    CreatedModelV2, SlotModelV1, VisitModelFrameV2, VisitSlotModelsV1,
 };
 use oh_ui::lot_data::viewer::{CreatedModel, SlotModel};
 
-pub(super) fn load(library: &libloading::Library) -> Result<VisitModelFrameV1> {
+pub(super) fn load(library: &libloading::Library) -> Result<VisitModelFrameV2> {
     // SAFETY: the saved-world library owns this typed export for the whole frame loop.
-    let visit = unsafe { library.get::<VisitModelFrameV1>(b"oh_saved_visit_model_frame_v1") }
+    let visit = unsafe { library.get::<VisitModelFrameV2>(b"oh_saved_visit_model_frame_v2") }
         .context("find the created model frame visitor")?;
     Ok(*visit)
 }
@@ -50,7 +50,7 @@ extern "system" fn collect_slot(context: *mut c_void, node: *const SlotModelV1) 
     });
 }
 
-pub(super) fn read(visit: VisitModelFrameV1, lot: u64) -> Result<Vec<CreatedModel>> {
+pub(super) fn read(visit: VisitModelFrameV2, lot: u64) -> Result<Vec<CreatedModel>> {
     let mut nodes = Vec::<CreatedModel>::new();
     let count = visit(lot, Some(collect), (&mut nodes as *mut Vec<_>).cast());
     ensure!(
@@ -60,10 +60,13 @@ pub(super) fn read(visit: VisitModelFrameV1, lot: u64) -> Result<Vec<CreatedMode
     Ok(nodes)
 }
 
-extern "system" fn collect(context: *mut c_void, node: *const CreatedModelV1) {
+extern "system" fn collect(context: *mut c_void, node: *const CreatedModelV2) {
     // SAFETY: read supplies the vector and ScriptCore lends a valid node for this callback.
     let (nodes, node) = unsafe { (&mut *context.cast::<Vec<CreatedModel>>(), *node) };
+    let meteor = (node.has_meteor != 0).then_some(node.meteor);
+    let node = node.model;
     nodes.push(CreatedModel {
+        meteor,
         guid: node.guid,
         handle: node.handle,
         key: Tgi {
@@ -81,7 +84,7 @@ extern "system" fn collect(context: *mut c_void, node: *const CreatedModelV1) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oh_scriptcore::model_frame::ModelSinkV1;
+    use oh_scriptcore::model_frame::ModelSinkV2;
 
     #[test]
     fn slot_model_keeps_its_parent_tint_and_shader_clock() -> Result<()> {
@@ -126,8 +129,8 @@ mod tests {
     #[test]
     fn copies_full_model_identity_pose_and_visibility_and_rejects_a_partial_visitor() -> Result<()>
     {
-        extern "system" fn visit(lot: u64, sink: Option<ModelSinkV1>, context: *mut c_void) -> i32 {
-            let node = CreatedModelV1 {
+        extern "system" fn visit(lot: u64, sink: Option<ModelSinkV2>, context: *mut c_void) -> i32 {
+            let model = oh_scriptcore::model_frame::CreatedModelV1 {
                 guid: 0x1234_5678_0000_0012,
                 handle: 17,
                 type_id: oh_formats::types::VPXY,
@@ -138,8 +141,13 @@ mod tests {
                 room: 9,
                 allow_hiding: 1,
             };
+            let node = CreatedModelV2 {
+                model,
+                has_meteor: u32::from(lot == 21),
+                meteor: [0., 1., 2., 3., 4., 5., 6., 7.],
+            };
             sink.unwrap()(context, &node);
-            if lot == 21 {
+            if matches!(lot, 21 | 23) {
                 1
             } else {
                 2
@@ -154,7 +162,9 @@ mod tests {
         assert_eq!(nodes[0].level, -2);
         assert_eq!(nodes[0].world[3], [4., 5., 6.]);
         assert!(nodes[0].in_room && nodes[0].allow_hiding);
+        assert_eq!(nodes[0].meteor, Some([0., 1., 2., 3., 4., 5., 6., 7.]));
         assert!(read(visit, 22).is_err());
+        assert_eq!(read(visit, 23)?[0].meteor, None);
         Ok(())
     }
 }

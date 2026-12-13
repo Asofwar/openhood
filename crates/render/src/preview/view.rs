@@ -469,7 +469,7 @@ impl CameraView {
     }
 }
 
-/// GPU instance data for positive uniform scale and rotation around the Y axis.
+/// GPU instance data for upright scene objects and depth-only meteor casters.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Instance {
@@ -483,7 +483,8 @@ pub struct Instance {
 pub(super) struct InstanceTransform {
     position_scale: [f32; 4],
     sin_cos: [f32; 2],
-    /// Room light of an object inside a room (RGB) and a nonzero flag in W.
+    /// Room light (W = 1) or the first column of a meteor basis (W = -1).
+    /// A caster has no lighting stage, so its remaining columns also fit this stream.
     interior_light: [f32; 4],
     interior_direct: [f32; 3],
     interior_direction: [f32; 3],
@@ -527,6 +528,20 @@ impl Instance {
         }
     }
 
+    /// A rotating depth-only caster. The basis is already in the receiving scene's axes.
+    pub fn meteor_shadow(position: [f32; 3], scale: f32, [x, y, z]: [[f32; 3]; 3]) -> Self {
+        let mut instance = Self::new(position, scale, 0.);
+        instance.transform.interior_light = [x[0], x[1], x[2], -1.];
+        instance.transform.interior_direct = y;
+        instance.transform.interior_direction = z;
+        instance
+    }
+
+    /// Whether the lighting attributes instead hold the meteor's rotation basis.
+    pub fn is_meteor_shadow(&self) -> bool {
+        self.transform.interior_light[3] < 0.
+    }
+
     /// Lights the instance as an object inside a room: the minimum-level object shader
     /// then multiplies the diffuse color by this room light instead of exterior light.
     pub fn with_interior_light(self, ambient: [f32; 3]) -> Self {
@@ -549,7 +564,7 @@ impl Instance {
     /// Returns the room light assigned by [`Self::with_interior_light`].
     pub fn interior_light(&self) -> Option<[f32; 3]> {
         let [r, g, b, flag] = self.transform.interior_light;
-        (flag != 0.).then_some([r, g, b])
+        (flag > 0.).then_some([r, g, b])
     }
 
     /// Remaps a billboard's unit UVs to two rectangles of one authored atlas.
@@ -585,6 +600,15 @@ impl Instance {
     pub fn transform_point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
         let [sin, cos] = self.transform.sin_cos;
         let [dx, dy, dz, scale] = self.transform.position_scale;
+        if self.is_meteor_shadow() {
+            return std::array::from_fn(|i| {
+                self.transform.position_scale[i]
+                    + scale
+                        * (x * self.transform.interior_light[i]
+                            + y * self.transform.interior_direct[i]
+                            + z * self.transform.interior_direction[i])
+            });
+        }
         [
             dx + scale * (cos * x + sin * z),
             dy + scale * y,
@@ -596,6 +620,18 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meteor_transform_carries_a_full_basis_without_room_lighting() {
+        let basis = [Vec3::Y, Vec3::Z, Vec3::X].map(|v| v.to_array());
+        let caster = Instance::meteor_shadow([2., 4., 6.], 2., basis);
+        assert!(caster.is_meteor_shadow());
+        assert_eq!(caster.interior_light(), None);
+        assert_eq!(caster.transform_point([1., 2., 3.]), [8., 6., 10.]);
+        assert!(!Instance::IDENTITY
+            .with_interior_light([0.; 3])
+            .is_meteor_shadow());
+    }
 
     #[test]
     fn world_planes_preserve_visibility_across_a_rotated_translated_lot() -> Result<()> {

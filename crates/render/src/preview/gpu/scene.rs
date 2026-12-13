@@ -929,6 +929,21 @@ fn draw_batches_with_casters(
             } else {
                 InstanceDraw::Batched(batch.instances.clone())
             };
+            if batch.mesh.meteor_shadow {
+                if let (BatchPass::Material(pipelines, _, _), Some(restore)) = (batch_pass, regular)
+                {
+                    if let Some(pipeline) = &pipelines.meteor_shadow {
+                        pass.set_pipeline(pipeline);
+                        pass.set_vertex_buffer(0, batch.mesh.vertex.slice(..));
+                        pass.set_index_buffer(batch.mesh.triangles.slice(..), IndexFormat::Uint32);
+                        for range in &batch.mesh.draws {
+                            instances.encode(pass, range);
+                        }
+                        pass.set_pipeline(restore);
+                    }
+                }
+                continue;
+            }
             draw(pass, batch.mesh, None, instances, regular);
         }
     }

@@ -460,7 +460,9 @@ impl LotObjectGpu {
                     .collect();
                 renderer.set_mesh_bloom_factors(device, &mut mesh, &factors)?;
             }
-            if !lod.mirror_parts.is_empty() {
+            if key.meteor {
+                mesh.mark_as_meteor_shadow();
+            } else if !lod.mirror_parts.is_empty() {
                 mesh.set_mirror_parts_with_mode(
                     &lod.mirror_parts,
                     self.reflection_probe
@@ -684,6 +686,7 @@ mod tests {
         let fallback = texture(types::DDS, 2);
         let mut group = ObjectGroup {
             clock: None,
+            meteor: false,
             key: mesh,
             lod: 0,
             instances: Vec::new(),
@@ -1014,6 +1017,7 @@ mod tests {
             level: lot.levels[0].id,
             in_room: false,
             allow_hiding: false,
+            meteor: None,
         };
         let other = CreatedPlacement {
             guid: 2,
@@ -1040,6 +1044,31 @@ mod tests {
             draw.transforms[1].transform_point([0.; 3]),
             other.position.to_array()
         );
+        let color_parts = draw.scene_instances().draw_calls();
+        assert!(color_parts > 0);
+        assert_eq!(
+            draw.scene_instances_with_individual_draws(true)
+                .draw_calls(),
+            2 * color_parts
+        );
+        let caster = CreatedPlacement {
+            meteor: Some((1., glam::Mat3::IDENTITY)),
+            ..other
+        };
+        objects.set_created_models(&[item, caster])?;
+        let mixed = objects.update(&assets, &camera);
+        let draw = gpu.prepare((&device, &queue), &renderer, &mixed)?;
+        assert_eq!(draw.stats.batches, 2);
+        assert_eq!(
+            draw.scene_instances_with_individual_draws(true)
+                .draw_calls(),
+            color_parts
+        );
+        objects.set_created_models(&[item, other])?;
+        let reset = objects.update(&assets, &camera);
+        let draw = gpu.prepare((&device, &queue), &renderer, &reset)?;
+        assert_eq!(draw.stats.batches, 1);
+        assert_eq!(draw.stats.instances, 2);
         objects.set_created_models(&[])?;
         assert!(objects.models.is_empty());
         let empty = objects.update(&assets, &camera);
