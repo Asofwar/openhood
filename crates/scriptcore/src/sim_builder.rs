@@ -13,6 +13,8 @@ pub(crate) mod cache;
 mod hair;
 pub(crate) mod parts;
 
+pub(crate) use hair::legacy_outfit_colors;
+
 const ALL_ATLASES: u32 = 0x1f;
 const TEXTURE_SETTINGS: u32 = 0x4f00;
 const FACE: u32 = 0x5000;

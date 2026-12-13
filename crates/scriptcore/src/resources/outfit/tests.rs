@@ -7,6 +7,20 @@ extern "system" {
 }
 
 #[test]
+#[ignore = "requires OPENHOOD_GAME_DIR, reads the installation without a profile"]
+fn sim_outfit_uses_the_installed_palette_only_for_legacy_colors() {
+    let mut data = parsed(0x1120, &[]);
+    data.version = 7;
+    data.appearance.hair_colors = None;
+    let handle = resources::register_sim_outfit(data, None);
+    let colors = [0, 1, 2].map(|i| color(handle, i));
+    resources::sim_outfit_free(handle);
+    assert!(colors.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
+    assert!(colors[0] != colors[1] && colors[1] != colors[2]);
+    assert_eq!(color(handle, 0), [0.; 3]);
+}
+
+#[test]
 fn sim_outfit_returns_an_owned_wide_string_for_a_compiled_slot() {
     let part = Tgi {
         type_id: types::CASP,
