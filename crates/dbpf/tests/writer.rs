@@ -18,9 +18,12 @@ fn decoded_resource_snapshots_preserve_raw_storage_and_previous_reads() {
     let mut writer = PackageWriter::new();
     writer.add(key, &[1; 64], true).unwrap();
     writer.add(key, &[2; 64], false).unwrap();
-    let base = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    let encoded = writer.finish().unwrap();
+    let base = Package::from_slice(&encoded).unwrap();
     let first = base.with_replacements([(0, vec![3; 64])]).unwrap();
     let second = first.with_replacements([(1, vec![4; 64])]).unwrap();
+    assert!(second.shares_backing(&base));
+    assert!(!second.shares_backing(&Package::from_bytes(encoded).unwrap()));
     for (package, values) in [(&base, [1, 2]), (&first, [3, 2]), (&second, [3, 4])] {
         for (entry, value) in package.entries().iter().zip(values) {
             assert_eq!(&*package.read(entry).unwrap(), &[value; 64]);

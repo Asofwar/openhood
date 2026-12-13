@@ -200,6 +200,12 @@ impl Package {
         }
     }
 
+    /// Whether both packages originate from a single open or in-memory load.
+    /// Snapshots share their source. Reopening the same file creates a new one.
+    pub fn shares_backing(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.backing, &other.backing)
+    }
+
     /// Makes a snapshot with new decoded contents for existing entries by index.
     /// The backing store, original index and unchanged resources are shared.
     /// Replacements have the same decoded size. Only [`Self::read`] sees them,
