@@ -7,7 +7,7 @@ use crate::{
 };
 
 #[cfg(native_stubs)]
-fn with_world<T>(
+pub(super) fn with_world<T>(
     reader: &super::Reader,
     package: Option<&oh_dbpf::Package>,
     query: impl FnOnce(&SavedSearchWorld<'_>) -> Result<T, Unsupported>,

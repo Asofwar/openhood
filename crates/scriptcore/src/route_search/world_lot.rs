@@ -383,6 +383,29 @@ impl LotView {
         point: LotPoint,
         floor_test: bool,
     ) -> Result<i32, Unsupported> {
+        self.nearest_level_by(point, floor_test, |level| self.floor(point, level))
+    }
+
+    /// Outside the height grid the floor for each level is relative to
+    /// world terrain. Round both the local base and the offset sum to f32.
+    #[cfg(native_stubs)]
+    pub(crate) fn nearest_level_over_terrain(
+        &self,
+        point: LotPoint,
+        terrain: f32,
+    ) -> Result<i32, Unsupported> {
+        let base = terrain - self.origin[1];
+        self.nearest_level_by(point, false, |level| {
+            Ok(f64::from(base + 3. * level as f32))
+        })
+    }
+
+    fn nearest_level_by(
+        &self,
+        point: LotPoint,
+        floor_test: bool,
+        height: impl Fn(i32) -> Result<f64, Unsupported>,
+    ) -> Result<i32, Unsupported> {
         let open_water = self.special || (self.submerged && !self.in_pool(point, 0)?);
         let boundary = if open_water {
             None
@@ -391,7 +414,7 @@ impl LotView {
         };
         let mut upper = f32::MAX;
         for level in (self.lowest..=self.highest).rev() {
-            let precise = self.floor(point, level)?;
+            let precise = height(level)?;
             let floor = precise as f32;
             if !(f64::from(point.y) >= precise)
                 || (level > 0 && boundary.is_some_and(|water| !(point.y > water)))

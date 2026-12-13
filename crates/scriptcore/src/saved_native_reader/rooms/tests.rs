@@ -9,6 +9,85 @@ fn grid(size: [u32; 3], labels: &[[i16; 4]]) -> Vec<u8> {
 }
 
 #[test]
+fn room_position_uses_the_named_lot_signed_cell_and_requested_definition() -> Result<()> {
+    use crate::{
+        route_search::{height::terrain::Terrain, world_lot::tests::lot_package},
+        save_resource_scope::mount_saved_world,
+        saved_lot_groups::SavedLotBinding,
+        saved_native_reader::{routes::direct_test::flat_ground, SavedNativeReader, TEST_WORLD},
+        saved_world_routing::routing_fixture,
+    };
+    use oh_world::native_objects::NativeObjects;
+
+    let id = 0x1234_0000_0000_0077;
+    let base = lot_package(0., [0, 0]);
+    let mut writer = oh_dbpf::PackageWriter::new();
+    for entry in base.entries() {
+        let mut key = entry.tgi;
+        if key == lot::rooms::resource_key(0x77) {
+            continue;
+        }
+        key.instance = id;
+        let mut bytes = base.read(entry)?;
+        if key.type_id == types::LDES {
+            bytes.to_mut()[38..42].copy_from_slice(&(-256_f32).to_le_bytes());
+        }
+        writer.add(key, &bytes, false)?;
+    }
+    for definition in 0..4 {
+        let mut labels = [[0; 4]; 8];
+        labels[0] = [11, 12, 13, -2];
+        labels[4] = [21 + definition as i16, 22, 23, 24];
+        writer.add(
+            lot::rooms::definition_key(id, definition),
+            &grid([2, 2, 2], &labels),
+            false,
+        )?;
+    }
+    let (ground, map) = flat_ground();
+    let mut routing = routing_fixture(0, false);
+    routing.terrain = Terrain::read(&ground, &ground, &map)?;
+    routing.heightmap = map;
+    routing.extents = Some([0., 0., 16., 16.]);
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mount = mount_saved_world(Package::from_bytes(writer.finish()?)?.into(), None, None)?;
+    let at = |x: f32, y, z, definition| at_position(id, [x - 256., y, z], definition);
+    assert_eq!(at(0.75, 5., 0.125, 0), -1);
+    let reader = SavedNativeReader::mount(
+        NativeObjects::from_saved([])?,
+        [],
+        vec![],
+        1,
+        vec![SavedLotBinding {
+            id,
+            editable: 1,
+            reserved: 0,
+        }],
+        Default::default(),
+        Some(routing),
+    )?;
+    assert_eq!(at_position(0, [-255.25, 5., 0.125], 0), -1);
+    assert_eq!(at_position(0x77, [-255.25, 5., 0.125], 0), -1);
+    assert_eq!(at(0.75, 6.5, 0.125, 0), 11);
+    assert_eq!(at(0.75, 6.5, 0.25, 0), 12);
+    assert_eq!(at(0.5, 6.5, 0.5, 0), 13);
+    assert_eq!(at(0.25, 6.5, 0.25, 0), -2);
+    assert_eq!(at(1.5, 6.5, 0.5, 0), 0);
+    for (definition, room) in [(0, 21), (1, 22), (2, 23), (3, 24), (-1, 23), (4, 23)] {
+        assert_eq!(at(0.75, 6.625, 0.125, definition), room);
+    }
+    assert_eq!(at(-0.125, 5., 0.25, 0), -1);
+    assert_eq!(at(2., 5., 0.25, 0), -1);
+    // The same signed cell over terrain at Y=1 has its midpoint at 2.5.
+    assert_eq!(at(256.75, 2.5, 0.125, 0), 11);
+    assert_eq!(at(256.75, 2.625, 0.125, 0), 21);
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn connected_area_uses_a_signed_room_or_the_exterior_level() {
     assert_eq!(routing_area(0, -3), 1);
     assert_eq!(routing_area(0x1_0000, 1), 5);
