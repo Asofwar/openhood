@@ -16,8 +16,8 @@ use oh_render::{
     preview::{wgpu, GpuMesh, PreviewRenderer, Skinning, SkinningPipeline},
 };
 use oh_scriptcore::sim_frame::{
-    self as abi, JointRotationV1, SimActorV2, SimActorV3, SimSampleV1, VisitSimFrameV2,
-    VisitSimFrameV3,
+    self as abi, JointRotationV1, JointTranslationV1, SimActorV2, SimActorV3, SimActorV4,
+    SimSampleV1, VisitSimFrameV2, VisitSimFrameV3, VisitSimFrameV4,
 };
 use oh_ui::lot_data::viewer::OpenLot;
 use oh_vfs::Vfs;
@@ -42,12 +42,16 @@ mod tests;
 pub(super) enum Source {
     V2(VisitSimFrameV2),
     V3(VisitSimFrameV3),
+    V4(VisitSimFrameV4),
 }
 
 pub(super) fn load(library: &libloading::Library) -> Result<Source> {
-    // SAFETY: Both symbols have versioned ABIs shared with ScriptCore.
+    // SAFETY: Each symbol has its own versioned ABI shared with ScriptCore.
     // The binding keeps the DLL loaded until the renderer's worker exits.
     unsafe {
+        if let Ok(visitor) = library.get::<VisitSimFrameV4>(abi::SYMBOL_V4) {
+            return Ok(Source::V4(*visitor));
+        }
         if let Ok(visitor) = library.get::<VisitSimFrameV3>(abi::SYMBOL_V3) {
             return Ok(Source::V3(*visitor));
         }
@@ -69,10 +73,7 @@ fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
 
 struct Input {
     guid: u64,
-    level: i32,
-    world: [[f32; 3]; 4],
-    samples: Vec<SimSampleV1>,
-    rotations: Vec<JointRotationV1>,
+    pose: PoseSignature,
     model: Option<model::Model>,
 }
 
@@ -97,7 +98,7 @@ extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
 }
 
 fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const abi::UiSimHeadV1>) {
-    receive_frame(context, actor, head, None);
+    receive_frame(context, actor, head, None, None);
 }
 
 extern "system" fn accept_live(context: *mut c_void, frame: *const SimActorV3) {
@@ -105,7 +106,21 @@ extern "system" fn accept_live(context: *mut c_void, frame: *const SimActorV3) {
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
-    receive_frame(context, &frame.base, None, Some(&frame.rotations));
+    receive_frame(context, &frame.base, None, Some(&frame.rotations), None);
+}
+
+extern "system" fn accept_complete(context: *mut c_void, frame: *const SimActorV4) {
+    // SAFETY: V4 lends the V3 prefix and both pose streams until we return.
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return accept(context, std::ptr::null());
+    };
+    receive_frame(
+        context,
+        &frame.base.base,
+        None,
+        Some(&frame.base.rotations),
+        Some(&frame.translations),
+    );
 }
 
 fn receive_frame(
@@ -113,6 +128,7 @@ fn receive_frame(
     actor: *const SimActorV2,
     head: Option<*const abi::UiSimHeadV1>,
     rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
+    translations: Option<&abi::SimArrayV1<JointTranslationV1>>,
 ) {
     // SAFETY: read_frame lends this context exclusively to one callback at a time.
     let state = unsafe { &mut *context.cast::<Collector<'_>>() };
@@ -135,7 +151,8 @@ fn receive_frame(
                 state.heads.push((actor.handle, *head));
             }
         }
-        unsafe { state.push(actor, rotations) }.with_context(|| format!("Sim {:016X}", actor.guid))
+        unsafe { state.push(actor, rotations, translations) }
+            .with_context(|| format!("Sim {:016X}", actor.guid))
     }));
     state.error = result
         .unwrap_or_else(|_| Err(anyhow::anyhow!("Sim frame callback panicked")))
@@ -147,6 +164,7 @@ impl Collector<'_> {
         &mut self,
         actor: &SimActorV2,
         rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
+        translations: Option<&abi::SimArrayV1<JointTranslationV1>>,
     ) -> Result<()> {
         ensure!(actor.guid != 0 && actor.handle != 0, "invalid Sim identity");
         self.stats.placed += 1;
@@ -168,6 +186,10 @@ impl Collector<'_> {
                     Some(values) => unsafe { model::slice(values) }?.to_vec(),
                     None => Vec::new(),
                 };
+                let translations = match translations {
+                    Some(values) => unsafe { model::slice(values) }?.to_vec(),
+                    None => Vec::new(),
+                };
                 let model = unsafe { actor.model.as_ref() }
                     .map(|data| unsafe { model::Model::copy(data, self.vfs) })
                     .transpose()?;
@@ -179,10 +201,13 @@ impl Collector<'_> {
                     actor.handle,
                     Input {
                         guid: actor.guid,
-                        level: actor.level,
-                        world: actor.world,
-                        samples,
-                        rotations,
+                        pose: PoseSignature {
+                            level: actor.level,
+                            world: actor.world,
+                            samples,
+                            rotations,
+                            translations,
+                        },
                         model,
                     },
                 );
@@ -214,6 +239,7 @@ fn read_frame(
     let count = match source {
         Source::V2(visit) => visit(lot, Some(need_model), Some(accept), context),
         Source::V3(visit) => visit(lot, Some(need_model), Some(accept_live), context),
+        Source::V4(visit) => visit(lot, Some(need_model), Some(accept_complete), context),
     };
     if let Some(error) = collector.error {
         return Err(error);
@@ -312,17 +338,13 @@ struct PoseSignature {
     world: [[f32; 3]; 4],
     samples: Vec<SimSampleV1>,
     rotations: Vec<JointRotationV1>,
+    translations: Vec<JointTranslationV1>,
 }
 
-impl Input {
-    fn into_signature(self) -> PoseSignature {
-        PoseSignature {
-            level: self.level,
-            world: self.world,
-            samples: self.samples,
-            rotations: self.rotations,
-        }
-    }
+struct DrawPose {
+    level: u32,
+    placement: Mat4,
+    palette: Option<Vec<Mat4>>,
 }
 
 type Gpu<'a> = (&'a wgpu::Device, &'a wgpu::Queue);
@@ -334,6 +356,54 @@ pub(super) struct Focus {
 }
 
 impl Scene {
+    fn draw_pose(&self, lot: &OpenLot, id: u32, input: &Input) -> Result<Option<DrawPose>> {
+        let signature = &input.pose;
+        let Some(level) = lot.level_id(signature.level) else {
+            return Ok(None);
+        };
+        let position = lot
+            .particle_position(signature.world[3], false)
+            .context("invalid Sim position")?;
+        let axis = |i: usize| {
+            lot.world_vector_to_lot(Vec3::from_array(signature.world[i]))
+                .extend(0.)
+        };
+        let placement = Mat4::from_cols(
+            axis(0),
+            axis(1),
+            axis(2),
+            Vec3::from_array(position).extend(1.),
+        );
+        let cached = self
+            .actors
+            .get(&id)
+            .filter(|actor| actor.guid == input.guid);
+        let rig = match &input.model {
+            Some(model) => Some(&model.rig),
+            None => {
+                let actor = cached.context("saved Sim model was not supplied")?;
+                (actor.last.as_ref() != Some(signature)).then_some(&actor.rig)
+            }
+        };
+        let palette = rig
+            .map(|rig| {
+                rig.palette(
+                    lot.asset_vfs(),
+                    &signature.samples,
+                    &signature.rotations,
+                    &signature.translations,
+                    placement,
+                )
+            })
+            .transpose()
+            .with_context(|| format!("pose of Sim {:016X}", input.guid))?;
+        Ok(Some(DrawPose {
+            level,
+            placement,
+            palette,
+        }))
+    }
+
     /// The current deformation, including actors outside the live frustum.
     pub(super) fn photo_actor(
         &self,
@@ -352,8 +422,8 @@ impl Scene {
         preview: &PreviewRenderer,
         selected: Option<u64>,
     ) -> Result<Option<Focus>> {
-        self.particle_anchors.clear();
         let Some(source) = source else {
+            self.particle_anchors.clear();
             for &id in self.actors.keys() {
                 lot.set_actor_visible(id, false);
             }
@@ -367,10 +437,17 @@ impl Scene {
             &|id, guid| self.actors.get(&id).is_some_and(|actor| actor.guid == guid),
             &|level| lot.has_detail_root(level),
         )?;
+        // Resolve every changed pose before replacing any cached actor, ECS
+        // palette or GPU buffer. A malformed later actor rejects the frame.
+        let poses = inputs
+            .iter()
+            .map(|(&id, input)| self.draw_pose(lot, id, input))
+            .collect::<Result<Vec<_>>>()?;
         self.tick = self
             .tick
             .checked_add(1)
             .context("Sim frame counter overflow")?;
+        self.particle_anchors.clear();
         self.actors.retain(|id, actor| {
             let keep = inputs.get(id).is_some_and(|input| input.guid == actor.guid);
             if !keep {
@@ -378,14 +455,19 @@ impl Scene {
             }
             keep
         });
-        for (id, mut input) in inputs {
-            let Some(level) = lot.level_id(input.level) else {
+        for ((id, input), pose) in inputs.into_iter().zip(poses) {
+            let Some(DrawPose {
+                level,
+                placement,
+                palette,
+            }) = pose
+            else {
                 lot.set_actor_visible(id, false);
                 stats.unplaced += 1;
                 continue;
             };
             let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-            if let Some(model) = input.model.take() {
+            if let Some(model) = input.model {
                 let (actor, mesh) =
                     pipelines.upload(input.guid, model, lot.asset_vfs(), gpu, preview)?;
                 lot.set_actor_mesh(id, mesh);
@@ -395,41 +477,22 @@ impl Scene {
                 .actors
                 .get_mut(&id)
                 .context("saved Sim model was not supplied")?;
-            let position = lot
-                .particle_position(input.world[3], false)
-                .context("invalid Sim position")?;
-            if !input.samples.is_empty() || !input.rotations.is_empty() {
+            let signature = input.pose;
+            if !signature.samples.is_empty()
+                || !signature.rotations.is_empty()
+                || !signature.translations.is_empty()
+            {
                 stats.posed += 1;
             }
-            let (guid, world_level) = (input.guid, input.level);
-            let signature = input.into_signature();
-            let axis = |i: usize| {
-                lot.world_vector_to_lot(Vec3::from_array(signature.world[i]))
-                    .extend(0.)
-            };
-            let placement = Mat4::from_cols(
-                axis(0),
-                axis(1),
-                axis(2),
-                Vec3::from_array(position).extend(1.),
-            );
-            if actor.last.as_ref() != Some(&signature) {
-                let palette = actor
-                    .rig
-                    .palette(
-                        lot.asset_vfs(),
-                        &signature.samples,
-                        &signature.rotations,
-                        placement,
-                    )
-                    .with_context(|| format!("pose of Sim {guid:016X}"))?;
+            let (guid, world_level) = (input.guid, signature.level);
+            if let Some(palette) = palette {
                 pipelines
                     .skinning
                     .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;
                 lot.publish_character(CharacterFrame {
                     id,
                     level,
-                    position,
+                    position: placement.w_axis.truncate().to_array(),
                     tick: self.tick,
                     palette: palette.iter().map(Mat4::to_cols_array).collect(),
                 })?;

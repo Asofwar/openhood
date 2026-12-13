@@ -188,6 +188,45 @@ pub type VisitSimFrameV3 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV3>, *mut c_void) -> i32;
 pub const SYMBOL_V3: &[u8] = b"oh_saved_visit_sim_frame_v3\0";
 
+/// Final parent-local XYZ position after CLIP and BOND, in RIG file order.
+/// This replaces the sampled translation rather than adding a displacement.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointTranslationV1 {
+    pub index: u32,
+    pub translation: [f32; 3],
+}
+
+/// V3 placement, model and rotations with independently selected joint positions.
+/// Both arrays belong to the current model handle and expire with the callback.
+#[repr(C)]
+pub struct SimActorV4 {
+    pub base: SimActorV3,
+    pub translations: SimArrayV1<JointTranslationV1>,
+}
+
+/// Receives one borrowed V4 snapshot.
+pub type SimSinkV4 = extern "system" fn(*mut c_void, *const SimActorV4);
+/// Returns the placement count or a negative value on error.
+pub type VisitSimFrameV4 =
+    extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV4>, *mut c_void) -> i32;
+pub const SYMBOL_V4: &[u8] = b"oh_saved_visit_sim_frame_v4\0";
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn actor_records_extend_the_previous_abi_without_reordering_it() {
+    use std::mem::offset_of;
+    assert_eq!(size_of::<SimActorV2>(), 96);
+    assert_eq!(offset_of!(SimActorV3, base), 0);
+    assert_eq!(offset_of!(SimActorV3, rotations), 96);
+    assert_eq!(size_of::<SimActorV3>(), 112);
+    assert_eq!(offset_of!(SimActorV4, base), 0);
+    assert_eq!(offset_of!(SimActorV4, translations), 112);
+    assert_eq!(size_of::<SimActorV4>(), 128);
+    assert_eq!(offset_of!(JointTranslationV1, translation), 4);
+    assert_eq!(size_of::<JointTranslationV1>(), 16);
+}
+
 /// Private scene fit for one age and species. The field of view is in degrees.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

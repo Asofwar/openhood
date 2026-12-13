@@ -8,7 +8,7 @@ use oh_anim::{Clip, Playback, Pose, Skeleton, Transform};
 use oh_dbpf::Tgi;
 use oh_formats::{clip, morphs::BoneDelta, rig, types};
 
-use super::{JointRotationV1, SimSampleV1};
+use super::{JointRotationV1, JointTranslationV1, SimSampleV1};
 
 /// Parameters for one draw of a private head scene. The material mask is
 /// independent of whether the animation component installed a pose node.
@@ -100,15 +100,30 @@ pub fn apply_rotations(
     pose: Pose,
     rotations: &[JointRotationV1],
 ) -> Result<Pose> {
+    apply_joint_overrides(skeleton, pose, rotations, &[])
+}
+
+/// Replace final parent-local components after CLIP and BOND, then rebuild
+/// the hierarchy once. Each stream may address a joint independently.
+pub fn apply_joint_overrides(
+    skeleton: &Skeleton,
+    pose: Pose,
+    rotations: &[JointRotationV1],
+    translations: &[JointTranslationV1],
+) -> Result<Pose> {
     let count = skeleton.joints().len();
     ensure!(
         pose.local().len() == count,
         "wrong number of local transforms"
     );
-    if rotations.is_empty() {
+    if rotations.is_empty() && translations.is_empty() {
         return Ok(pose);
     }
     ensure!(rotations.len() <= count, "too many Sim joint rotations");
+    ensure!(
+        translations.len() <= count,
+        "too many Sim joint translations"
+    );
     let mut local = pose.local().to_vec();
     let mut seen = vec![false; count];
     for change in rotations {
@@ -121,6 +136,22 @@ pub fn apply_rotations(
         ensure!(
             q.is_finite() && (q.length_squared() - 1.).abs() < 0.0001,
             "invalid Sim rotation at joint {index}"
+        );
+    }
+    if !rotations.is_empty() && !translations.is_empty() {
+        seen.fill(false);
+    }
+    for change in translations {
+        let index = change.index as usize;
+        let joint = local
+            .get_mut(index)
+            .context("invalid Sim translation index")?;
+        ensure!(!seen[index], "duplicate Sim translation at joint {index}");
+        seen[index] = true;
+        joint.translation = change.translation.into();
+        ensure!(
+            joint.translation.is_finite(),
+            "invalid Sim translation at joint {index}"
         );
     }
     // A BOND can reflect a joint. Rebuild its matrices with the morph
@@ -289,6 +320,74 @@ pub(crate) mod tests {
         assert_eq!(before.world()[2].w_axis.y, 0.75);
         assert_eq!(after.world()[2].w_axis.y, 1.75);
         assert_ne!(before.skinning()[2], after.skinning()[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn joint_position_replaces_bond_and_keeps_the_held_child_sample() -> Result<()> {
+        let (skeleton, bytes) = linear_clip()?;
+        let samples = [SimSampleV1 {
+            seconds: 0.25,
+            weight: 1.,
+            ..Default::default()
+        }];
+        let delta = BoneDelta {
+            hash: 2,
+            translation: [0., 0.25, 0.],
+            rotation: [0.; 4],
+            scale: [-2., 0., 0.],
+        };
+        let pose = sample_pose(&skeleton, &samples, &[(delta, 1.)], |_| {
+            Ok(Cow::Borrowed(bytes.as_slice()))
+        })?;
+        assert_eq!(pose.world()[2].w_axis.y, 2.25);
+        let position = JointTranslationV1 {
+            index: 1,
+            translation: [3., 4., 5.],
+        };
+        let moved = apply_joint_overrides(&skeleton, pose.clone(), &[], &[position])?;
+        assert_eq!(
+            moved.local()[1].translation.to_array(),
+            position.translation
+        );
+        assert_eq!(moved.local()[1].scale.x, -1.);
+        assert_eq!(moved.local()[2], pose.local()[2]);
+        assert_eq!(moved.world()[2].w_axis.y, 5.);
+        assert_eq!(moved.skinning()[2].w_axis.y, 3.5);
+        let rotation = JointRotationV1 {
+            index: position.index,
+            rotation: [0., 0., 1., 0.],
+        };
+        let both = apply_joint_overrides(&skeleton, pose, &[rotation], &[position])?;
+        assert_eq!(both.local()[1].translation.to_array(), position.translation);
+        assert_eq!(both.local()[1].rotation.to_array(), rotation.rotation);
+        assert_eq!(both.world()[2].w_axis.y, 3.);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_joint_positions_reject_the_whole_pose() -> Result<()> {
+        let (skeleton, _) = linear_clip()?;
+        let pose = skeleton.rest_pose()?;
+        let valid = JointTranslationV1 {
+            index: 0,
+            translation: [1., 2., 3.],
+        };
+        let apply = |items: &[JointTranslationV1]| {
+            apply_joint_overrides(&skeleton, pose.clone(), &[], items)
+        };
+        assert!(apply(&[valid; 2]).is_err());
+        assert!(apply(&[valid; 4]).is_err());
+        for index in [3, u32::MAX] {
+            assert!(apply(&[valid, JointTranslationV1 { index, ..valid }]).is_err());
+        }
+        for value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let bad = JointTranslationV1 {
+                index: 2,
+                translation: [0., value, 0.],
+            };
+            assert!(apply(&[valid, bad]).is_err());
+        }
         Ok(())
     }
 

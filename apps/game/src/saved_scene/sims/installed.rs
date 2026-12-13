@@ -179,7 +179,7 @@ fn installed_saved_models() -> Result<()> {
         )??;
         let palette = model
             .rig
-            .palette(vfs, &sim.samples, &[], Mat4::IDENTITY)
+            .palette(vfs, &sim.samples, &[], &[], Mat4::IDENTITY)
             .with_context(|| format!("sample Sim {index}"))?;
         assert!(palette.iter().all(|matrix| matrix.is_finite()));
         assert_eq!(model.influences.len(), model.mesh.vertices.len());

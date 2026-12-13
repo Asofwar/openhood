@@ -1,5 +1,5 @@
 //! Evaluate the controller once per simulation step. The pose visitor and
-//! attached effects must use the same rotations, even if the camera skips frames.
+//! attached effects must use the same local pose, even if the camera skips frames.
 
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use oh_anim::look_at::{Parameters, State};
 use oh_dbpf::Tgi;
 
 use super::{look_target, phase::Target, pose_rates::PoseRates, Reader};
-use crate::sim_frame::JointRotationV1;
+use crate::sim_frame::{JointRotationV1, JointTranslationV1};
 
 #[derive(Default)]
 pub(super) struct Motion {
@@ -17,6 +17,7 @@ pub(super) struct Motion {
     point: [f32; 3],
     state: State,
     rotations: Arc<[JointRotationV1]>,
+    translations: Arc<[JointTranslationV1]>,
 }
 
 impl Motion {
@@ -46,7 +47,6 @@ impl Motion {
                 ..Default::default()
             };
         }
-        self.handle = model.frame_handle;
         let input = target.and_then(|t| {
             let guid = reader.world.get(t.object?)?.guid;
             (guid != 0).then_some((guid, t.slot))
@@ -64,7 +64,7 @@ impl Motion {
         let aim = look_target::local_target(reader, owner, self.point)?;
         let parameters = Parameters::from_words(rates.words, rates.extra)
             .with_head_target(aim.unscaled, aim.scale);
-        let rotations = look_target::with_pose(reader, owner, |skeleton, pose| {
+        let updates = look_target::with_pose(reader, owner, |skeleton, pose| {
             let mut local = pose.local().to_vec();
             self.state.apply(
                 skeleton,
@@ -74,18 +74,28 @@ impl Motion {
                 dt,
                 &parameters,
             )?;
-            let mut updates = Vec::new();
+            let mut rotations = Vec::new();
+            let mut translations = Vec::new();
             for (i, (previous, next)) in pose.local().iter().zip(local).enumerate() {
                 if previous.rotation != next.rotation {
-                    updates.push(JointRotationV1 {
+                    rotations.push(JointRotationV1 {
                         index: u32::try_from(i)?,
                         rotation: next.rotation.to_array(),
                     });
                 }
+                if previous.translation != next.translation {
+                    translations.push(JointTranslationV1 {
+                        index: u32::try_from(i)?,
+                        translation: next.translation.to_array(),
+                    });
+                }
             }
-            Ok(updates)
+            Ok((rotations, translations))
         })?;
-        self.rotations = rotations.unwrap_or_default().into();
+        let (rotations, translations) = updates.unwrap_or_default();
+        self.handle = model.frame_handle;
+        self.rotations = rotations.into();
+        self.translations = translations.into();
         Ok(())
     }
 }
@@ -99,6 +109,18 @@ impl super::Queue {
         self.motion
             .get(&owner)
             .and_then(|m| m.rotations(handle))
+            .unwrap_or_default()
+    }
+
+    pub(in crate::saved_native_reader) fn translations(
+        &self,
+        owner: u64,
+        handle: u32,
+    ) -> Arc<[JointTranslationV1]> {
+        self.motion
+            .get(&owner)
+            .filter(|m| m.handle == handle)
+            .map(|m| Arc::clone(&m.translations))
             .unwrap_or_default()
     }
 
@@ -123,4 +145,28 @@ impl super::Queue {
             .frame(reader, owner, target, dt)
             .with_context(|| format!("look-at pose of {owner:016X}"))
     }
+}
+
+#[test]
+fn translations_stay_with_the_actor_and_model_that_produced_them() {
+    let mut queue = super::Queue::default();
+    let position = JointTranslationV1 {
+        index: 3,
+        translation: [1., 2., 3.],
+    };
+    queue.motion.insert(
+        42,
+        Motion {
+            handle: 7,
+            translations: Arc::from([position]),
+            ..Default::default()
+        },
+    );
+    let snapshot = queue.translations(42, 7);
+    assert!(queue.rotations(42, 7).is_empty());
+    assert!(queue.translations(42, 8).is_empty());
+    assert!(queue.translations(43, 7).is_empty());
+    queue.motion.clear();
+    assert!(queue.translations(42, 7).is_empty());
+    assert_eq!(snapshot.as_ref(), &[position]);
 }

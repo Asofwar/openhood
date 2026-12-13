@@ -1918,6 +1918,7 @@ fn sim_nodes(
             world,
             rig: reader.animation_rigs.get(&guid).map(|&(rig, _)| rig),
             rotations: reader.look_at.rotations(guid, handle),
+            translations: reader.look_at.translations(guid, handle),
             samples: reader
                 .components
                 .get(&guid)

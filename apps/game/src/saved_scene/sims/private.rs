@@ -151,7 +151,7 @@ impl Scene {
                     handle,
                     guid: input.guid,
                     head,
-                    samples: input.samples,
+                    samples: input.pose.samples,
                 });
             }
             let window = cache.windows.entry(first.window).or_insert_with(|| Window {

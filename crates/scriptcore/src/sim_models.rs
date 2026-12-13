@@ -707,7 +707,8 @@ pub(crate) mod tests {
     fn visit_retained_model(model: Arc<Model>, vfs: &Vfs) -> Result<()> {
         use crate::sim_frame::{
             publish::{visit_nodes, Node, Sink},
-            JointRotationV1, SimActorV2, SimActorV3, SimSampleV1, READY,
+            JointRotationV1, JointTranslationV1, SimActorV2, SimActorV3, SimActorV4, SimSampleV1,
+            READY,
         };
         use std::ffi::c_void;
         #[derive(Default)]
@@ -716,6 +717,7 @@ pub(crate) mod tests {
             uploads: Vec<(u32, usize, usize)>,
             outfit: Vec<u8>,
             rotations: Vec<JointRotationV1>,
+            translations: Vec<JointTranslationV1>,
         }
         extern "system" fn cached(_: *mut c_void, _: u64, _: u32) -> i32 {
             0
@@ -753,6 +755,17 @@ pub(crate) mod tests {
                     .extend_from_slice(std::slice::from_raw_parts(changes.data, changes.len));
             }
         }
+        extern "system" fn complete(ctx: *mut c_void, frame: *const SimActorV4) {
+            // SAFETY: visit_nodes borrows all three records and slices for this call.
+            unsafe {
+                let frame = &*frame;
+                live(ctx, &frame.base);
+                let changes = &frame.translations;
+                (*ctx.cast::<Visits>())
+                    .translations
+                    .extend_from_slice(std::slice::from_raw_parts(changes.data, changes.len));
+            }
+        }
         let first = JointRotationV1 {
             index: 0,
             rotation: [0., 1., 0., 0.],
@@ -760,6 +773,14 @@ pub(crate) mod tests {
         let second = JointRotationV1 {
             index: 0,
             rotation: [0., 0., 1., 0.],
+        };
+        let start = JointTranslationV1 {
+            index: 0,
+            translation: [1., 2., 3.],
+        };
+        let end = JointTranslationV1 {
+            index: 0,
+            translation: [2., 1., 3.],
         };
         let mut nodes = [Node {
             guid: 0x1_0000_0004,
@@ -773,6 +794,7 @@ pub(crate) mod tests {
                 ..Default::default()
             }]),
             rotations: Arc::from([first]),
+            translations: Arc::from([start]),
             rig: Some(key(types::RIG, 23)),
         }];
         let mut visits = Visits::default();
@@ -815,6 +837,28 @@ pub(crate) mod tests {
         assert_eq!(visits.seen, [(0x1_0000_0004, 7, READY, 23); 2]);
         assert_eq!(visits.uploads, [(3, 3, 3)]);
         assert_eq!(visits.rotations, [first, second]);
+        assert!(visits.translations.is_empty());
+        let mut visits = Visits::default();
+        let context = std::ptr::from_mut(&mut visits).cast();
+        assert_eq!(
+            visit_nodes(&nodes, || Ok(vfs), None, Sink::V4(complete), context)?,
+            1
+        );
+        nodes[0].translations = Arc::from([end]);
+        assert_eq!(
+            visit_nodes(
+                &nodes,
+                || unreachable!(),
+                Some(cached),
+                Sink::V4(complete),
+                context
+            )?,
+            1
+        );
+        assert_eq!(visits.seen, [(0x1_0000_0004, 7, READY, 23); 2]);
+        assert_eq!(visits.uploads, [(3, 3, 3)]);
+        assert_eq!(visits.rotations, [second; 2]);
+        assert_eq!(visits.translations, [start, end]);
         Ok(())
     }
 

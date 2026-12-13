@@ -15,12 +15,14 @@ pub(crate) struct Node {
     pub rig: Option<Tgi>,
     pub samples: Arc<[SimSampleV1]>,
     pub rotations: Arc<[JointRotationV1]>,
+    pub translations: Arc<[JointTranslationV1]>,
     pub state: State,
 }
 
 pub(crate) enum Sink {
     V2(SimSinkV2),
     V3(SimSinkV3),
+    V4(SimSinkV4),
 }
 
 pub(crate) fn visit_nodes<'a>(
@@ -35,13 +37,18 @@ pub(crate) fn visit_nodes<'a>(
         vfs,
         |node| need.map_or(true, |need| need(context, node.guid, node.handle) != 0),
         |actor, node| {
+            let frame = SimActorV3 {
+                base: actor,
+                rotations: node.rotations.as_ref().into(),
+            };
             match sink {
-                Sink::V2(sink) => sink(context, &actor),
-                Sink::V3(sink) => sink(
+                Sink::V2(sink) => sink(context, &frame.base),
+                Sink::V3(sink) => sink(context, &frame),
+                Sink::V4(sink) => sink(
                     context,
-                    &SimActorV3 {
-                        base: actor,
-                        rotations: node.rotations.as_ref().into(),
+                    &SimActorV4 {
+                        base: frame,
+                        translations: node.translations.as_ref().into(),
                     },
                 ),
             }
@@ -178,6 +185,19 @@ pub extern "system" fn oh_saved_visit_sim_frame_v3(
     context: *mut c_void,
 ) -> i32 {
     visit_lot(lot, need, sink.map(Sink::V3), context)
+}
+
+/// Publish final joint positions alongside the V3 snapshot, even for cached models.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_sim_frame_v4(
+    lot: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<SimSinkV4>,
+    context: *mut c_void,
+) -> i32 {
+    visit_lot(lot, need, sink.map(Sink::V4), context)
 }
 
 #[cfg(native_stubs)]
