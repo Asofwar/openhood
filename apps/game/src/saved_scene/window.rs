@@ -246,8 +246,8 @@ impl Viewport {
         }
     }
 
-    fn controls(&mut self, ui: &egui::Ui, response: &egui::Response) -> i32 {
-        if let Some(camera) = &mut self.camera {
+    fn controls(&mut self, ui: &egui::Ui, response: &egui::Response, hud_drag: bool) -> i32 {
+        if let Some(camera) = self.camera.as_mut().filter(|_| !hud_drag) {
             let eye = camera.eye;
             lot_camera_input(ui, response, camera);
             if response.dragged() || camera.eye != eye {
@@ -388,13 +388,14 @@ impl LiveApp<'_> {
             ui.available_size().max(egui::vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
+        let hud_drag = self.hud.queue_mouse(ui, rect)?;
         let (id, speed, follow) = {
             let mut viewport = self.surface.lock()?;
             ensure_viewport(ui, &self.gpu, &mut viewport.image, rect);
             let speed = if self.target.is_some() {
                 -1
             } else {
-                viewport.controls(ui, &response)
+                viewport.controls(ui, &response, hud_drag)
             };
             viewport.completed_seconds = None;
             let (target, id) = viewport
@@ -575,7 +576,7 @@ mod tests {
             let (_, response) =
                 ui.allocate_exact_size(egui::vec2(320., 180.), egui::Sense::click_and_drag());
             response.request_focus();
-            speed = viewport.controls(ui, &response);
+            speed = viewport.controls(ui, &response, false);
         });
         output.textures_delta.clear();
         speed

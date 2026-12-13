@@ -59,8 +59,37 @@ public static class UiEventBridgeTests
             throw new InvalidOperationException("Released UI property delegate is still rooted.");
     }
 
+    private static bool CheckPointer(uint window, uint type, uint source, uint destination,
+        int key, int second, int modifiers, float x, float y, float z, float w, ref bool result, string text)
+    {
+        if (window != 21 || destination != 21 || x != 3.5f || y != 2f || text != null || result != (type == 19))
+            throw new InvalidOperationException("Incorrect pointer arguments.");
+        if (type == 19)
+            result = source == 21 && x < 4f;
+        return type == 6 && key == 1002 && modifiers == 32;
+    }
+
+    private static void CheckDispatch()
+    {
+        const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+        var callback = Bridge.GetField("processEvent", flags);
+        callback.SetValue(null, typeof(UiEventBridgeTests).GetMethod("CheckPointer", flags));
+        try
+        {
+            if ((int)Invoke("Dispatch", 21u, 19u, 21u, 21u, 0, 0, 0, 3.5f, 2f, 0f, 0f) != 2
+                || (int)Invoke("Dispatch", 21u, 19u, 0u, 21u, 0, 0, 0, 3.5f, 2f, 0f, 0f) != 0
+                || (int)Invoke("Dispatch", 21u, 6u, 0u, 21u, 1002, 1002, 32, 3.5f, 2f, 0f, 0f) != 1)
+                throw new InvalidOperationException("Hit testing and handled state must be independent.");
+        }
+        finally
+        {
+            callback.SetValue(null, null);
+        }
+    }
+
     public static int Main()
     {
+        CheckDispatch();
         bool flag = false;
         sbyte narrow = 0;
         short medium = 0;

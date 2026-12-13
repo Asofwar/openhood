@@ -7,6 +7,7 @@ mod grid;
 mod hud;
 mod image_frame;
 mod images;
+pub(crate) mod input;
 pub(crate) mod map_tags;
 pub(crate) mod pick;
 mod text;
@@ -167,8 +168,7 @@ const UI_HIERARCHY: [(u32, u32, bool); 19] = [
 static WINDOWS: LazyLock<Mutex<WindowRegistry>> =
     LazyLock::new(|| Mutex::new(WindowRegistry::new()));
 
-/// `UIManager.ProcessEventCallback` without its result and text
-/// arguments, which TS3W passes as false and null for these events.
+/// The bridge reports handled in bit zero and the hit test result in bit one.
 type ScriptEventSink =
     extern "system" fn(u32, u32, u32, u32, i32, i32, i32, f32, f32, f32, f32) -> i32;
 
@@ -176,6 +176,7 @@ static SCRIPT_EVENTS: OnceLock<ScriptEventSink> = OnceLock::new();
 
 /// One pass per timed UI frame, including frames with a paused game clock.
 pub(crate) fn advance_ui_frame() {
+    input::process();
     tick::process();
     effects::advance_ui_frame();
 }
@@ -192,8 +193,7 @@ pub extern "system" fn oh_ui_enable_events(sink: Option<ScriptEventSink>) -> i32
 
 /// One call of `0x7801E0`: the window whose script receives the event, the
 /// event type, the source and destination windows, the three integer
-/// arguments and the four floats, which only message `0xF` fills with the
-/// window area.
+/// arguments and four floats for the window area or local pointer coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct UiEvent {
     window: u32,
@@ -207,7 +207,11 @@ struct UiEvent {
 }
 
 fn send_to_script(event: UiEvent) {
-    if let Some(sink) = SCRIPT_EVENTS.get() {
+    script_reply(event);
+}
+
+fn script_reply(event: UiEvent) -> i32 {
+    SCRIPT_EVENTS.get().map_or(0, |sink| {
         sink(
             event.window,
             event.kind,
@@ -220,8 +224,8 @@ fn send_to_script(event: UiEvent) {
             event.area[1],
             event.area[2],
             event.area[3],
-        );
-    }
+        )
+    })
 }
 
 struct Window {
@@ -676,6 +680,7 @@ struct WindowRegistry {
     /// Shared by every grid in this UI manager, including reentrant calls.
     grid_layout_depth: u8,
     cursor: cursor::Manager,
+    input: input::Input,
     /// Each registration holds the window until replacement or removal.
     cursors: BTreeMap<u32, (u32, [i32; 2])>,
     /// The trigger manager (`0x11D8C44`): the next id (`+0x3C8`, from 1 in
@@ -711,6 +716,7 @@ impl WindowRegistry {
             factories: BTreeSet::new(),
             grid_layout_depth: 0,
             cursor: cursor::Manager::default(),
+            input: input::Input::default(),
             cursors: BTreeMap::new(),
             next_hook: 1,
             hooks: BTreeMap::new(),
@@ -1151,6 +1157,7 @@ impl WindowRegistry {
                 self.release_window_drawables(&mut window);
                 self.hooks.retain(|_, (owner, _)| *owner != handle);
                 self.cursor.forget_window(handle);
+                self.input.forget(handle);
                 for child in window.children {
                     if let Some(window) = self.windows.get_mut(&child) {
                         window.parent = None;
@@ -3580,12 +3587,11 @@ pub(crate) unsafe fn cursor_position(out: *mut core::ffi::c_void) {
 }
 
 pub(crate) fn window_from_point(point: [f32; 2]) -> u32 {
-    let mut registry = lock(&WINDOWS);
-    if registry.cursor.pointer.is_none() {
+    if lock(&WINDOWS).cursor.pointer.is_none() {
         return 0;
     }
-    let hit = hud::window_at(&registry, point);
-    registry.retain_result(hit)
+    let hit = input::window_at(point);
+    lock(&WINDOWS).retain_result(hit)
 }
 
 fn installed_layout(instance: u64, group: u32, type_id: u32) -> Option<LayoutGraph> {

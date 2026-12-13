@@ -111,6 +111,8 @@ impl Manager {
     pub(super) fn forget_window(&mut self, window: u32) {
         if self.hover == Some(window) {
             self.hover = None;
+        }
+        if self.pointer.is_some_and(|pointer| pointer.handle == window) {
             self.pointer = None;
         }
     }

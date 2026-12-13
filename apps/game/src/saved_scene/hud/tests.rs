@@ -203,6 +203,7 @@ fn window_order_clip_and_resource_lifetime_follow_the_bridge() -> Result<()> {
         images,
         bytes,
         pointer: None,
+        queue_mouse: None,
         _library: None,
     });
     let ctx = egui::Context::default();
@@ -281,6 +282,7 @@ fn missing_masks_and_unbuilt_thumbnails_do_not_draw_unmasked_or_stale_images() -
         images: layers,
         bytes: missing_mask,
         pointer: None,
+        queue_mouse: None,
         _library: None,
     });
     let ctx = egui::Context::default();
@@ -426,6 +428,7 @@ fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
         images,
         bytes,
         pointer: None,
+        queue_mouse: None,
         _library: None,
     });
     let ctx = egui::Context::default();

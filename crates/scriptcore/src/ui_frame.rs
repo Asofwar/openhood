@@ -89,3 +89,26 @@ pub struct LivePointerV1 {
 
 pub type GetLivePointerV1 = unsafe extern "C" fn(*mut LivePointerV1) -> i32;
 pub const LIVE_POINTER_SYMBOL_V1: &[u8] = b"oh_get_live_pointer_v1\0";
+
+/// Ordered input from an interactive viewport, in fractions of its width and height.
+/// Positions outside the viewport are meaningful while a control holds capture.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiMouseV1 {
+    pub kind: u32,
+    pub position: [f32; 2],
+    pub key: i32,
+    pub modifiers: i32,
+}
+
+impl UiMouseV1 {
+    pub const CANCEL: u32 = 0;
+    pub const DOWN: u32 = 6;
+    pub const UP: u32 = 7;
+    pub const MOVE: u32 = 8;
+}
+
+/// Zero rejects an invalid packet. A press returning two starts on the HUD
+/// and must not also begin a manual camera drag. Other accepted packets return one.
+pub type QueueUiMouseV1 = extern "C" fn(UiMouseV1) -> i32;
+pub const QUEUE_UI_MOUSE_SYMBOL_V1: &[u8] = b"oh_queue_ui_mouse_v1\0";

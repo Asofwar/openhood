@@ -132,10 +132,8 @@ namespace OpenHood.Compat
         }
 
         /// <summary>
-        /// Calls <c>UIManager.ProcessEventCallback</c> as TS3W's event post does: the float
-        /// arguments carry the window area for message 0xF and are zero otherwise, the result
-        /// starts false and the text is null. A script fault is
-        /// reported and the event is treated as unhandled, as the native host continues.
+        /// A complex hit starts inside the window. Report its by-reference result
+        /// independently of the handled bit returned by ProcessEventCallback.
         /// </summary>
         private static int Dispatch(uint window, uint type, uint source, uint destination,
             int arg1, int arg2, int arg3, float left, float top, float right, float bottom)
@@ -146,20 +144,21 @@ namespace OpenHood.Compat
                 var arguments = new object[]
                 {
                     window, type, source, destination, arg1, arg2, arg3,
-                    left, top, right, bottom, false, null
+                    left, top, right, bottom, type == 19, null
                 };
                 object handled = method.Invoke(null, arguments);
-                return handled is bool && (bool)handled ? 1 : 0;
+                int status = handled is bool && (bool)handled ? 1 : 0;
+                return type == 19 && (bool)arguments[11] ? status | 2 : status;
             }
             catch (TargetInvocationException error)
             {
                 Report(type, source, error.InnerException ?? error);
-                return 0;
+                return type == 19 ? 2 : 0;
             }
             catch (Exception error)
             {
                 Report(type, source, error);
-                return 0;
+                return type == 19 ? 2 : 0;
             }
         }
 

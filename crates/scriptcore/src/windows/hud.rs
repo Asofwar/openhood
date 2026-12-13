@@ -145,7 +145,7 @@ fn button_color(window: &Window, buttons: u32) -> u32 {
 }
 
 impl Window {
-    fn word_or(&self, id: u32, fallback: u32) -> u32 {
+    pub(super) fn word_or(&self, id: u32, fallback: u32) -> u32 {
         self.properties
             .get(&id)
             .and_then(PropertyValue::word)
@@ -247,7 +247,7 @@ impl Window {
     }
 }
 
-fn display_area(registry: &WindowRegistry) -> Option<Rect> {
+pub(super) fn display_area(registry: &WindowRegistry) -> Option<Rect> {
     let [left, top, right, bottom] = registry.windows.get(&MAIN_WINDOW)?.actual?;
     let screen = [0.0, 0.0, right - left, bottom - top];
     if !screen.iter().all(|v| v.is_finite()) || screen[2] <= 0.0 || screen[3] <= 0.0 {
@@ -286,7 +286,8 @@ fn pointer_snapshot(
     let mut items = Vec::new();
     let previous = registry.cursor.active_window();
     let hover = collect_windows(registry, screen, point, None, Some(&mut items));
-    let cursor = registry.pointer_window(hover);
+    let owner = registry.input.cursor_owner(hover);
+    let cursor = registry.pointer_window(owner);
     let current = registry.cursor.active_window();
     if previous != current
         && [previous, current].into_iter().flatten().any(|handle| {
