@@ -809,8 +809,8 @@ fn key_section(mut reader: Reader<'_>, ignore_size: bool) -> Result<(Reader<'_>,
 }
 
 mod sim_material;
-pub use sim_material::material_xml;
 pub(crate) use sim_material::{compiled_preset_xml, parse_sim_material};
+pub use sim_material::{material_value_words, material_xml};
 
 enum ComplateString<'a> {
     Token(u8),

@@ -186,6 +186,7 @@ impl ValidatedImport {
                             | "Slots_GetContainmentSlotNamesImpl"
                             | "Slots_GetChildrenImpl"
                     )
+                    | ("ScriptCore.CASUtils", "CASUtils_ExtractHairColorImpl")
             )
     }
 
@@ -1009,6 +1010,10 @@ fn native_forwarder(
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderClearPartsImpl") => (
                 Void, &[Scalar("u32"), Scalar("i8"), Pointer],
                 "crate::sim_builder::parts::clear(_arg0, _arg1 != 0, _arg2);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_ExtractHairColorImpl") => (
+                Pointer, &[AbiKind::WideString],
+                "crate::hair_color::extract(unsafe { crate::native::read_string(_arg0, usize::MAX) })",
             ),
             ("ScriptCore.CASUtils", "CASUtils_ApplyPresetToPartImpl") => (
                 Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(72), AbiKind::WideString],
@@ -6433,6 +6438,32 @@ mod tests {
             assert!(!original.contains("crate::slots::slot_names("));
             assert!(alias.contains("crate::slots::slot_names("));
         }
+    }
+
+    #[test]
+    fn hair_colors_read_a_full_wide_string_only_in_the_managed_array_alias() {
+        let mut row = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "CASUtils_ExtractHairColorImpl",
+            "ptr",
+        );
+        row["assembly"] = json!("ScriptCore");
+        row["class"] = json!("ScriptCore.CASUtils");
+        row["arguments"] = json!([{ "name": "designPreset", "kind": "wstr" }]);
+        let generated = generate_stubs(&json!([row]).to_string()).unwrap();
+        assert_eq!(generated.aliases.len(), 1);
+        let (original, alias) = generated
+            .rust_source
+            .split_once(&format!(
+                "#[export_name = {:?}]",
+                generated.aliases[0].symbol
+            ))
+            .unwrap();
+        assert!(!original.contains("crate::hair_color::extract"));
+        assert!(alias.contains(
+            "crate::hair_color::extract(unsafe { crate::native::read_string(_arg0, usize::MAX) })"
+        ));
     }
 
     #[test]

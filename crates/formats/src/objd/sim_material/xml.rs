@@ -34,6 +34,23 @@ pub fn material_xml(xml_utf16le: &[u8]) -> Vec<u16> {
     serialize(material)
 }
 
+/// Read a word from each named property of a design preset. A lookup uses
+/// the first value in unsigned value-ID order and never descends into patterns.
+/// Absent properties and values shorter than four bytes have no word.
+pub fn material_value_words<const N: usize>(xml: &str, keys: [&str; N]) -> [Option<u32>; N] {
+    let Some(material) = read(xml) else {
+        return [None; N];
+    };
+    keys.map(|key| {
+        material
+            .values
+            .iter()
+            .filter(|value| value.name == key)
+            .min_by_key(|value| value.order)
+            .and_then(|value| value.word)
+    })
+}
+
 pub(super) fn compiled(node: Node) -> Vec<u16> {
     serialize(Material::from(node))
 }
@@ -81,6 +98,8 @@ struct Value {
     order: u32,
     name: String,
     text: String,
+    // Preserve the typed input for queries before XML formatting rounds it.
+    word: Option<u32>,
 }
 
 impl From<Node> for Material {
@@ -103,6 +122,7 @@ impl From<Node> for Material {
                     order: index as u32,
                     name,
                     text,
+                    word: None,
                 }
             })
             .collect();
@@ -323,6 +343,10 @@ impl Value {
         };
         // Value IDs use FNV-1 seeded with one, over the type byte, the
         // interned key and the in-memory bytes of the typed value.
+        let word = payload
+            .get(..4)
+            .and_then(|raw| raw.try_into().ok())
+            .map(u32::from_le_bytes);
         let order = key
             .to_le_bytes()
             .into_iter()
@@ -330,7 +354,12 @@ impl Value {
             .fold(FNV_PRIME ^ kind, |h, b| {
                 h.wrapping_mul(FNV_PRIME) ^ u32::from(b)
             });
-        Some(Self { order, name, text })
+        Some(Self {
+            order,
+            name,
+            text,
+            word,
+        })
     }
 }
 
