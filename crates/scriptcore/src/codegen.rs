@@ -834,6 +834,70 @@ fn native_forwarder(
                 Scalar("u32"), &[Scalar("u32")],
                 "crate::resources::sim_outfit_age_gender_species(_arg0)",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetNumCurlsImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::resources::outfit::curls(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetCurlPixelRadiusImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::resources::outfit::curl_radius(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetFurMapImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u32")],
+                "NativeAggregate16(crate::resources::outfit::fur_map(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetNumBlendsImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::resources::outfit::blend_count(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetBlendInfoImpl") => (
+                AbiKind::Aggregate(24), &[Scalar("u32"), Scalar("u32")],
+                "NativeAggregate24(crate::resources::outfit::blend(_arg0, _arg1))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetUniformComponentsImpl") => (
+                Scalar("u64"), &[Scalar("u32")],
+                "crate::resources::outfit::uniform(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetSkinToneKeyImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u32")],
+                "NativeAggregate16(crate::resources::outfit::skin_tone(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetSkinToneIndexImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::resources::outfit::skin_tone_index(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetSecondaryNormalMapWeightImpl") => (
+                Scalar("f32"), &[Scalar("u32"), Scalar("u32")],
+                "crate::resources::outfit::normal(_arg0, _arg1)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetMorphWeightAImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::resources::outfit::morph(_arg0, 0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetMorphWeightBImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::resources::outfit::morph(_arg0, 1)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetMorphWeightCImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::resources::outfit::morph(_arg0, 2)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetMorphWeightDImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::resources::outfit::morph(_arg0, 3)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetHairBaseColorImpl") => (
+                AbiKind::Aggregate(12), &[Scalar("u32")],
+                "NativeAggregate12(crate::native::write_vector3(crate::resources::outfit::color(_arg0, 0)))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetHairHaloLowColorImpl") => (
+                AbiKind::Aggregate(12), &[Scalar("u32")],
+                "NativeAggregate12(crate::native::write_vector3(crate::resources::outfit::color(_arg0, 1)))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetHairHaloHighColorImpl") => (
+                AbiKind::Aggregate(12), &[Scalar("u32")],
+                "NativeAggregate12(crate::native::write_vector3(crate::resources::outfit::color(_arg0, 2)))",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetNumPartsImpl") => (
                 Scalar("u32"), &[Scalar("u32")],
                 "crate::resources::sim_outfit_part_count(_arg0)",
@@ -3715,6 +3779,55 @@ mod tests {
                 generated
                     .rust_source
                     .contains(&format!("crate::compound_blend::{dispatch}")),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn sim_outfit_getters_use_the_loaded_outfit_and_the_declared_abi() {
+        for (name, result, second, dispatch) in [
+            ("NumCurls", "f32", false, "curls(_arg0)"),
+            ("CurlPixelRadius", "f32", false, "curl_radius(_arg0)"),
+            ("FurMap", "aggregate:16", false, "fur_map(_arg0)"),
+            ("NumBlends", "u32", false, "blend_count(_arg0)"),
+            ("BlendInfo", "aggregate:24", true, "blend(_arg0, _arg1)"),
+            ("UniformComponents", "u64", false, "uniform(_arg0)"),
+            ("SkinToneKey", "aggregate:16", false, "skin_tone(_arg0)"),
+            ("SkinToneIndex", "f32", false, "skin_tone_index(_arg0)"),
+            (
+                "SecondaryNormalMapWeight",
+                "f32",
+                true,
+                "normal(_arg0, _arg1)",
+            ),
+            ("MorphWeightA", "f32", false, "morph(_arg0, 0)"),
+            ("MorphWeightB", "f32", false, "morph(_arg0, 1)"),
+            ("MorphWeightC", "f32", false, "morph(_arg0, 2)"),
+            ("MorphWeightD", "f32", false, "morph(_arg0, 3)"),
+            ("HairBaseColor", "aggregate:12", false, "color(_arg0, 0)"),
+            ("HairHaloLowColor", "aggregate:12", false, "color(_arg0, 1)"),
+            (
+                "HairHaloHighColor",
+                "aggregate:12",
+                false,
+                "color(_arg0, 2)",
+            ),
+        ] {
+            let entry = format!("CASUtils_SimOutfitGet{name}Impl");
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", &entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.CASUtils");
+            declaration["arguments"] = if second {
+                json!([{"name":"handle","kind":"u32"},{"name":"index","kind":"u32"}])
+            } else {
+                json!([{"name":"handle","kind":"u32"}])
+            };
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(
+                generated
+                    .rust_source
+                    .contains(&format!("crate::resources::outfit::{dispatch}")),
                 "{entry}"
             );
         }
