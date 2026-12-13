@@ -110,32 +110,40 @@ impl Binding {
 }
 
 pub(in crate::saved_native_reader) fn refresh(reader: &mut Reader) {
-    let scene = &mut reader.particle_scene;
-    if scene.view.is_none() {
-        return;
+    if reader.particle_scene.view.is_some() {
+        update(reader, None);
     }
-    for (&guid, instance) in &mut scene.instances {
+}
+
+/// Start can be observed by the frame reader before the next simulation
+/// update. Supply the same pose to the graph (including its sound children)
+/// and transfer a new binding to the instance after the graph is built.
+pub(super) fn starting(reader: &mut Reader, guid: u64) -> Option<Box<Binding>> {
+    update(reader, Some(guid))
+}
+
+fn update(reader: &mut Reader, starting: Option<u64>) -> Option<Box<Binding>> {
+    let mut resolve = |guid, cache: &mut Option<Box<Binding>>| {
         reader
             .world
             .update_effect_bone(guid, |parent, bone, frame| {
                 let Some(sim) = reader.components.get(&parent).filter(|item| item.is_sim()) else {
                     return;
                 };
-                let samples = sim.samples().filter(|tracks| !tracks.is_empty());
+                let samples = sim.samples();
                 let rig = reader.animation_rigs.get(&parent).map(|item| item.0);
-                let cache = &mut instance.attachment;
-                // Resting objects are resolved by Slots. Once a Sim has an active
-                // pose we must not keep an old sampled frame after losing its source.
-                if samples.is_none() && cache.is_none() {
-                    return;
+                // Slots can already have supplied a static joint. Never keep a
+                // sampled joint after losing its tracks, rig or assembled model.
+                if cache.is_some() || samples.as_ref().is_some_and(|t| !t.is_empty()) {
+                    *frame = None;
                 }
-                *frame = None;
                 let (Some(tracks), Some(rig)) = (samples, rig) else {
                     *cache = None;
                     return;
                 };
                 if reader.time_controllers.contains_key(&parent) {
                     *cache = None;
+                    *frame = None;
                     return;
                 }
                 let Some(model) = sim_models::built_model(reader.handle, parent) else {
@@ -148,11 +156,26 @@ pub(in crate::saved_native_reader) fn refresh(reader: &mut Reader) {
                 {
                     *cache = Binding::load(parent, rig, &model).ok().map(Box::new);
                 }
-                if let Some(binding) = cache {
-                    *frame = binding.sample(bone, tracks, read);
-                }
+                // An animator with zero tracks still has its outfit-adjusted
+                // skeleton, just like the Sim renderer.
+                *frame = cache
+                    .as_mut()
+                    .and_then(|binding| binding.sample(bone, tracks, read));
             });
+    };
+    let instances = &mut reader.particle_scene.instances;
+    let mut pending = None;
+    if let Some(guid) = starting {
+        let cache = instances
+            .get_mut(&guid)
+            .map_or(&mut pending, |instance| &mut instance.attachment);
+        resolve(guid, cache);
+    } else {
+        for (&guid, instance) in instances {
+            resolve(guid, &mut instance.attachment);
+        }
     }
+    pending
 }
 
 #[cfg(test)]
@@ -201,6 +224,11 @@ mod tests {
             Some(first)
         );
         assert_eq!(binding.sample(3, layer(0.75), asset).unwrap()[1][3], 4.125);
+        let resting = binding
+            .sample(3, Arc::default(), |_| panic!("no active clips"))
+            .unwrap();
+        assert_eq!(resting[1][3], 1.625);
+        assert_eq!(binding.sample(3, layer(0.25), asset), Some(first));
         assert_eq!(binding.sample(2, layer(0.75), asset).unwrap()[1][3], 1.);
         assert!(binding.sample(99, layer(0.75), asset).is_none());
         assert!(binding

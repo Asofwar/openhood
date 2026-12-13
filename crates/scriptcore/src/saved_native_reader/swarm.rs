@@ -12,6 +12,8 @@ use oh_world::{
 pub(super) mod attachment;
 mod emitter;
 mod graph;
+#[cfg(test)]
+mod installed_slots;
 mod meta;
 mod ribbon;
 mod sequence;
@@ -165,6 +167,10 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
                 EffectCommand::Start { .. } => "Swarm_StartVisualEffect",
                 EffectCommand::Stop { .. } => "Swarm_StopVisualEffect",
             };
+            let pending = match command {
+                EffectCommand::Start { .. } => attachment::starting(reader, guid),
+                EffectCommand::Stop { .. } => None,
+            };
             let Some(effect) = reader.world.effect(guid) else {
                 return 0;
             };
@@ -178,6 +184,9 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
                 .apply(guid, name, command, &mut reader.sounds, pose);
             if result.is_ok() && matches!(command, EffectCommand::Start { .. }) {
                 if let Some(instance) = reader.particle_scene.instances.get_mut(&guid) {
+                    if pending.is_some() {
+                        instance.attachment = pending;
+                    }
                     instance.sync_auto_destroy(effect, &mut reader.sounds);
                 }
             }
