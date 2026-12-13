@@ -22,6 +22,78 @@ fn counts_do_not_depend_on_the_order_of_proven_hits() {
 }
 
 #[test]
+fn range_queries_skip_hidden_unresolved_bodies_even_after_cache_warmup() {
+    use oh_world::native_objects::appearance::Appearance;
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let center = [14., 1., 6.];
+    let model = NativeSpatialComponents {
+        model: true,
+        physics_visible_for_los: Some(true),
+        query_visible: true,
+        ..Default::default()
+    };
+    let mut world = NativeObjects::from_saved([placed(7, center, model, None)]).unwrap();
+    let mut created = placed(9, center, model, None);
+    created.managed_record = None;
+    world.insert_dynamic(created).unwrap();
+    for guid in [7, 9] {
+        world.restore_appearance(guid, Appearance::from_catalog(true, true));
+    }
+    let reader = mount(world, HashMap::new());
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .dynamic
+        .insert(
+            9,
+            DynamicObject {
+                manager: Some(GLOBAL),
+                manager_order: 1,
+                published: true,
+                ..Default::default()
+            },
+        );
+    crate::simulator_table::install(
+        SimulatorTables::after_pending_adds(reader.handle(), &[7, 9]).unwrap(),
+    );
+    let check = |expected: &[u64]| {
+        let (reference, _) = ranged(center, 3.5);
+        assert!(reference.confirmed.is_empty());
+        assert_eq!(reference.uncertain, expected);
+        for kind in [QueryKind::Collect, QueryKind::Count] {
+            let result = range_query_candidates(center, 3.5, kind).unwrap();
+            assert!(result.confirmed.is_empty());
+            assert_eq!(result.uncertain, expected);
+        }
+    };
+    // Both models lack readable bounds. Only their own visibility gate
+    // can rule them out here, independently of footprint registration.
+    check(&[7, 9]);
+    set_object_hidden(9, u32::MAX);
+    check(&[7]);
+    set_object_hidden(7, 4);
+    check(&[]);
+    set_object_hidden(9, 2);
+    check(&[9]);
+    set_object_hidden(7, 0);
+    check(&[7, 9]);
+}
+
+#[test]
+fn a_hidden_unknown_hit_cannot_change_the_order_of_a_known_hit() {
+    let mut hits = QueryCandidates::default();
+    hits.add_range_matches([(1, Some(true), true, None), (2, None, false, None)]);
+    assert_eq!(hits.confirmed, [1]);
+    assert!(hits.uncertain.is_empty());
+}
+
+#[test]
 fn range_counts_update_membership_after_the_spatial_cache_is_built() {
     let _fixture = TEST_WORLD
         .lock()

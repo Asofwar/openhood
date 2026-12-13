@@ -5291,14 +5291,19 @@ impl QueryCandidates {
         let mut inside = Vec::new();
         let mut open = false;
         for (guid, range, query_visible, node) in matches {
+            // A hidden body is ineligible even if its centre or index node
+            // is unknown. It cannot affect the order of other matches.
+            if !query_visible {
+                continue;
+            }
             match range {
                 // A count needs no traversal order. Keep repeated hits, even
                 // if the exact node of a known match is unavailable.
-                Some(true) if query_visible && matches!(self.kind, QueryKind::Count) => {
+                Some(true) if matches!(self.kind, QueryKind::Count) => {
                     self.confirmed.push(guid);
                 }
-                Some(true) if query_visible => inside.push((guid, node)),
-                Some(_) => (),
+                Some(true) => inside.push((guid, node)),
+                Some(false) => (),
                 None => {
                     open = true;
                     self.uncertain.push(guid);
@@ -5743,14 +5748,28 @@ fn range_candidates_reference(
         let (range, node) = RangeRecord::new(reader, guid).answer(center, radius);
         (guid, range, query_visible, node)
     }));
-    // An object created after load enters the index when it joins a
-    // group and moves with its transform setters, which the reader does
-    // not track. One that may be in range leaves the answer unsupported.
-    let mut joined: Vec<u64> = reader
+    add_unindexed_range_candidates(reader, center, radius, candidates, |guid| {
+        reader.spatial_guids.contains(&guid)
+    });
+}
+
+/// A created object can join a manager before the reader knows its index
+/// node. Its own VisualState gate still decides whether a query can see it.
+#[cfg(native_stubs)]
+fn add_unindexed_range_candidates(
+    reader: &Reader,
+    center: [f32; 3],
+    radius: f32,
+    candidates: &mut QueryCandidates,
+    indexed: impl Fn(u64) -> bool,
+) {
+    let mut joined: Vec<_> = reader
         .dynamic
         .iter()
-        .filter(|(guid, dynamic)| dynamic.manager.is_some() && !reader.spatial_guids.contains(guid))
-        .map(|(&guid, _)| guid)
+        .filter_map(|(&guid, dynamic)| {
+            (dynamic.manager.is_some() && !indexed(guid) && !reader.world.object_hidden(guid))
+                .then_some(guid)
+        })
         .filter(|&guid| sight::unshaped_in_range(reader, guid, center, radius).is_none())
         .collect();
     joined.sort_unstable();
@@ -5776,16 +5795,9 @@ fn range_candidates_cached(
             }
             None => candidates.add_range_matches((0..range.records.len()).map(evaluate)),
         }
-        // Objects created after load, as in the reference.
-        let mut joined: Vec<u64> = reader
-            .dynamic
-            .iter()
-            .filter(|(guid, dynamic)| dynamic.manager.is_some() && !range.spatial.contains(*guid))
-            .map(|(&guid, _)| guid)
-            .filter(|&guid| sight::unshaped_in_range(reader, guid, center, radius).is_none())
-            .collect();
-        joined.sort_unstable();
-        candidates.uncertain.extend(joined);
+        add_unindexed_range_candidates(reader, center, radius, candidates, |guid| {
+            range.spatial.contains(&guid)
+        });
     });
 }
 
