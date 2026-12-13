@@ -92,6 +92,10 @@ internal static class LegacyTaskTests
         ManagedTaskBridge.AdvanceTo(0);
         ManagedTaskBridge.AdvanceTo(0);
         Require(once.Calls == 1, "one-shot task repeated");
+        Remove(once.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(once.Calls == 1 && once.Disposals == 1 && once.Stops == 0,
+            "one-shot registration must survive until explicit removal");
 
         const ulong id = 0x100000001UL;
         var retired = new Actor { ObjectId = new Sims3.SimIFace.TaskId(id), ExecuteType = 4, Step = () => { } };
@@ -120,6 +124,15 @@ internal static class LegacyTaskTests
         Remove(sleeping.ObjectId.Value);
         ManagedTaskBridge.AdvanceTo(5);
         Require(sleeping.Calls == 1 && sleeping.Stops == 1 && sleeping.Disposals == 1, "sleeping stack cleanup");
+        var threaded = new Actor { ExecuteType = 3, Step = () =>
+        {
+            ManagedTaskBridge.Sleep(1);
+            throw new InvalidOperationException("removed task reached its deadline in the same pass");
+        }};
+        Add(threaded, 0);
+        ManagedTaskBridge.StartManaged(() => Remove(threaded.ObjectId.Value));
+        ManagedTaskBridge.AdvanceTo(6);
+        Require(threaded.Calls == 1 && threaded.Disposals == 1, "remove before a due wake in the same pass");
         Require(timer.Disposals == 1 && retired.Disposals == 1, "a task was disposed twice");
         Console.WriteLine("Managed task passes and removal passed.");
         return 0;

@@ -182,6 +182,7 @@ namespace OpenHood.Compat
             internal List<Block> Blocks;
             internal Op Site;
             internal bool Leaf;
+            internal Type SleepFacade;
             internal DynamicMethod Clone;
 
             internal int ChainArgument { get { return Parameters.Length + (HasThis ? 1 : 0); } }
@@ -272,6 +273,7 @@ namespace OpenHood.Compat
                 {
                     if (!IsSleep(target))
                         throw Reject(index, method, "the leaf does not wait in Simulator.Sleep");
+                    plan.SleepFacade = target.DeclaringType;
                 }
                 else
                 {
@@ -744,7 +746,14 @@ namespace OpenHood.Compat
                     else
                         values.PushEvaluation(frame.Evaluation[item], plan.Index, item);
                 }
-                if (!plan.Leaf)
+                if (plan.Leaf)
+                {
+                    // Deliver removal inside the original protected region,
+                    // before any instruction following the saved sleep.
+                    il.Emit(OpCodes.Ldtoken, plan.SleepFacade);
+                    il.Emit(OpCodes.Call, typeof(ManagedTaskBridge).GetMethod("InterruptRemovedSleep"));
+                }
+                else
                 {
                     var next = plans[plan.Index + 1];
                     if (next.HasThis)

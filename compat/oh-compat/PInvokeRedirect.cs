@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using Mono.Cecil;
+using Mono.Cecil.Cil;
 
 namespace OpenHood.Compat
 {
@@ -117,6 +119,7 @@ namespace OpenHood.Compat
                 if (assembly.Name.HasPublicKey || (module.Attributes & ModuleAttributes.StrongNameSigned) != 0)
                     throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
 
+                AdjustSimulatorSleep(module);
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
@@ -244,6 +247,40 @@ namespace OpenHood.Compat
                 Cookie = "room-ids"
             };
             result.HasFieldMarshal = true;
+        }
+
+        // The original interpreter can interrupt a suspended call before its
+        // caller continues. On Mono this boundary is the return from P/Invoke.
+        private static void AdjustSimulatorSleep(ModuleDefinition module)
+        {
+            var simulator = module.Assembly.Name.Name == "ScriptCore" ? module.GetType("ScriptCore.Simulator") : null;
+            if (simulator == null)
+                return;
+            var import = simulator.Methods.SingleOrDefault(method => method.IsPInvokeImpl
+                && method.PInvokeInfo.EntryPoint == "Simulator_SleepImpl"
+                && IsEngineImportModule(method.PInvokeInfo.Module.Name));
+            if (import == null)
+                return;
+            var sleep = simulator.Methods.SingleOrDefault(method => method.HasBody && method.Name == "Sleep"
+                && !method.IsStatic && method.ReturnType.MetadataType == MetadataType.Void
+                && method.Parameters.Count == 1 && method.Parameters[0].ParameterType.MetadataType == MetadataType.UInt32);
+            var facade = module.GetTypeReferences().SingleOrDefault(type => type.FullName == "Sims3.SimIFace.Simulator");
+            var code = sleep == null ? null : sleep.Body.Instructions;
+            if (!import.IsStatic || import.ReturnType.MetadataType != MetadataType.Boolean
+                || !import.MethodReturnType.HasMarshalInfo || import.MethodReturnType.MarshalInfo.NativeType != NativeType.I1
+                || import.Parameters.Count != 1 || import.Parameters[0].ParameterType.MetadataType != MetadataType.UInt32
+                || facade == null || code == null || code.Count != 4 || sleep.Body.HasExceptionHandlers
+                || code[0].OpCode != OpCodes.Ldarg_1 || code[1].OpCode != OpCodes.Call || code[1].Operand != import
+                || code[2].OpCode != OpCodes.Pop || code[3].OpCode != OpCodes.Ret)
+                throw new InvalidOperationException("Unexpected ScriptCore.Simulator.Sleep adapter.");
+
+            var done = code[3];
+            code[2].OpCode = OpCodes.Brtrue_S;
+            code[2].Operand = done;
+            var il = sleep.Body.GetILProcessor();
+            il.InsertBefore(done, il.Create(OpCodes.Ldtoken, facade));
+            il.InsertBefore(done, il.Create(OpCodes.Call, module.ImportReference(
+                typeof(ManagedTaskBridge).GetMethod("InterruptRemovedSleep"))));
         }
 
         private static void AdjustGameUtilsStringReturns(ModuleDefinition module)

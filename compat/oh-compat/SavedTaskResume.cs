@@ -133,6 +133,21 @@ namespace OpenHood.Compat
                 return pending.ContainsKey(id);
         }
 
+        // A restored stack already has a suspended call even when the new
+        // worker has not taken its first permit. Unwind from that call.
+        internal static void InterruptBeforeEntry(ulong id)
+        {
+            Resume resume;
+            lock (pending)
+            {
+                if (!pending.TryGetValue(id, out resume))
+                    return;
+                pending.Remove(id);
+                Volatile.Write(ref nextCheck, 0);
+            }
+            resume.Stack.Run();
+        }
+
         internal static void Discard(ulong id)
         {
             lock (pending)

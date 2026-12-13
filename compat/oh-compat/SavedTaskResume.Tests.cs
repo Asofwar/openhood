@@ -6,38 +6,84 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Mono.Cecil;
+using Mono.Cecil.Cil;
 using OpenHood.Compat;
 using ScriptCore;
 
 namespace Sims3.SimIFace
 {
+    public sealed class ResetException : Exception { }
+
+    public interface ITask : IDisposable
+    {
+        ScriptCore.ScriptProxy.GuidValue ObjectId { get; set; }
+        int ExecuteType { get; }
+        void Simulate();
+        void Stop();
+    }
+
     public static class Simulator
     {
-        public static void Sleep(uint ticks) { throw new InvalidOperationException("Repeated the saved sleep."); }
+        public static Action<uint> Wait;
+        public static void Sleep(uint ticks)
+        {
+            if (Wait == null)
+                throw new InvalidOperationException("Repeated the saved sleep.");
+            Wait(ticks);
+        }
     }
 }
 
 namespace ScriptCore
 {
-    public sealed class ScriptProxy
+    public sealed class ScriptProxy : Sims3.SimIFace.ITask
     {
-        public sealed class GuidValue { public ulong mValue; }
+        public sealed class GuidValue
+        {
+            public ulong mValue;
+            public GuidValue(ulong value) { mValue = value; }
+        }
         public GuidValue ObjectId { get; set; }
+        public int ExecuteType { get; set; }
         public object mSavedTaskContext;
         public int Entries, Resumes;
         public long Tick;
         public ulong Worker;
         public Action AfterResume;
+        public Action OnReset;
+        public Action OnDispose;
+        public int Resets, Leaves, Disposals, LeavesAtDispose;
+        public ulong ResetTask;
+
+        public void Stop() { throw new InvalidOperationException("Unexpected stop after a reset."); }
+        public void Dispose()
+        {
+            LeavesAtDispose = Leaves;
+            ++Disposals;
+            if (OnDispose != null)
+                OnDispose();
+        }
 
         public void Simulate()
         {
             ++Entries;
-            Sims3.SimIFace.Simulator.Sleep(10);
-            ++Resumes;
-            Tick = ManagedTaskBridge.Now();
-            Worker = ManagedTaskBridge.CurrentTask();
-            if (AfterResume != null)
-                AfterResume();
+            try
+            {
+                Sims3.SimIFace.Simulator.Sleep(10);
+                ++Resumes;
+                Tick = ManagedTaskBridge.Now();
+                Worker = ManagedTaskBridge.CurrentTask();
+                if (AfterResume != null)
+                    AfterResume();
+            }
+            catch (Sims3.SimIFace.ResetException)
+            {
+                ++Resets;
+                ResetTask = ManagedTaskBridge.CurrentTask();
+                if (OnReset != null)
+                    OnReset();
+            }
+            finally { ++Leaves; }
         }
     }
 }
@@ -57,6 +103,12 @@ public static class SavedTaskResumeTests
 
     [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_task_cancel", ExactSpelling = true)]
     private static extern int Cancel(ulong id);
+
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "Simulator_AddObjectImpl", ExactSpelling = true)]
+    private static extern void Add([MarshalAs(UnmanagedType.IUnknown)] object task, ulong id);
+
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "Simulator_DestroyObjectImpl", ExactSpelling = true)]
+    private static extern void Destroy(ulong id);
 
     private sealed class Context
     {
@@ -103,12 +155,15 @@ public static class SavedTaskResumeTests
         VerifyPartialPass();
         VerifyLateRejection();
         VerifyRunningRestore();
+        VerifyImportedSleep();
         VerifyDestruction(44, false);
         VerifyDestruction(45, true);
         VerifyCreatedDestruction();
         VerifyPendingCreationCancellation();
+        VerifyReleaseWithoutRemoval();
         VerifyLostReservation();
         VerifyLostPermit();
+        VerifyResetFailure();
     }
 
     private static void VerifySavedTimersAndWakes()
@@ -178,6 +233,118 @@ public static class SavedTaskResumeTests
         Verify(valid, 17);
     }
 
+    // The managed facade drops the I1 result. Exercise that exact boundary
+    // with a synthetic adapter and the native export from the generated bindings.
+    private static Action<uint> SleepAdapter()
+    {
+        using (var assembly = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("ScriptCore",
+            new Version(1, 0)), "ScriptCore", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = assembly.MainModule;
+            var owner = new TypeDefinition("ScriptCore", "Simulator", Mono.Cecil.TypeAttributes.Public,
+                module.TypeSystem.Object);
+            module.Types.Add(owner);
+            owner.Fields.Add(new FieldDefinition("Facade", Mono.Cecil.FieldAttributes.Private,
+                module.ImportReference(typeof(Sims3.SimIFace.Simulator))));
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var import = new MethodDefinition("Simulator_SleepImpl", Mono.Cecil.MethodAttributes.Static
+                | Mono.Cecil.MethodAttributes.PInvokeImpl, module.TypeSystem.Boolean);
+            import.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvWinapi, import.Name, native);
+            import.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
+            import.MethodReturnType.MarshalInfo = new MarshalInfo(NativeType.I1);
+            import.MethodReturnType.HasFieldMarshal = true;
+            owner.Methods.Add(import);
+            var sleep = new MethodDefinition("Sleep", Mono.Cecil.MethodAttributes.Public, module.TypeSystem.Void);
+            sleep.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
+            owner.Methods.Add(sleep);
+            var il = sleep.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Call, import);
+            il.Emit(OpCodes.Pop);
+            il.Emit(OpCodes.Ret);
+            assembly.Write(image);
+            PInvokeRedirect.Configure(System.Text.Encoding.UTF8.GetBytes("ScriptCore\t"
+                + import.MetadataToken.ToInt32() + "\t" + import.Name));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "sleep import consumed");
+            using (var redirected = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            using (var test = new MemoryStream())
+            {
+                redirected.MainModule.ModuleReferences.Single().Name = Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory, "OpenHoodTaskBridge.dll");
+                redirected.Write(test);
+                var type = Assembly.Load(test.ToArray()).GetType("ScriptCore.Simulator", true);
+                return (Action<uint>)Delegate.CreateDelegate(typeof(Action<uint>),
+                    System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type), type.GetMethod("Sleep"));
+            }
+        }
+    }
+
+    private static void VerifyImportedSleep()
+    {
+        var sleep = SleepAdapter();
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        current.SetValue(null, scope);
+        try
+        {
+            foreach (ulong id in new ulong[] { 61, 62 })
+            {
+                var task = Restore(id, -1);
+                bool returned = false;
+                Action destroy = () => Require((int)remove.Invoke(null, new object[] { id }) == 1,
+                    "one successful removal");
+                task.AfterResume = () =>
+                {
+                    if (id == 61)
+                        destroy();
+                    sleep(id == 61 ? uint.MaxValue : 5U);
+                    returned = true;
+                };
+                if (id == 62)
+                    ManagedTaskBridge.Start(63, destroy);
+                ManagedTaskBridge.AdvanceTo(18);
+                Require(!returned && task.Resets == 1 && task.ResetTask == 0 && task.Leaves == 1,
+                    "removal must interrupt the suspended call once, with no current task");
+                Require(task.Disposals == 1 && task.LeavesAtDispose == 1, "dispose follows the interrupted call");
+            }
+            bool woke = false;
+            ManagedTaskBridge.Start(64, () => { sleep(1); woke = true; });
+            ManagedTaskBridge.AdvanceTo(18);
+            Require(!woke, "ordinary sleep yields its permit");
+            Require(ManagedTaskBridge.Wake(64) && ManagedTaskBridge.AdvanceTo(18) == 1 && woke,
+                "ordinary wake returns from the adapter");
+            VerifyThreadedChildRemoval(sleep, remove);
+        }
+        finally { current.SetValue(null, null); }
+    }
+
+    private static void VerifyThreadedChildRemoval(Action<uint> sleep, MethodInfo remove)
+    {
+        ManagedTaskBridge.EnableLegacyRegistration();
+        var update = new ScriptProxy { ExecuteType = 3 };
+        Sims3.SimIFace.Simulator.Wait = ticks => sleep(0);
+        try
+        {
+            Add(update, 0);
+            var owner = Restore(68, -1);
+            owner.AfterResume = () => remove.Invoke(null, new object[] { 68UL });
+            owner.OnDispose = () =>
+            {
+                Require(update.Entries == 1 && update.Leaves == 0, "the update yielded in its first call");
+                Destroy(update.ObjectId.mValue);
+            };
+            ManagedTaskBridge.AdvanceTo(18);
+            ManagedTaskBridge.AdvanceTo(18);
+            Require(owner.Disposals == 1 && update.Resumes == 0 && update.Resets == 1
+                && update.LeavesAtDispose == 1 && update.Disposals == 1,
+                "an owner's disposal must interrupt its threaded update before the next sleep return");
+        }
+        finally { Sims3.SimIFace.Simulator.Wait = null; }
+    }
+
     private static void VerifyDestruction(ulong id, bool sleep)
     {
         var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
@@ -187,18 +354,24 @@ public static class SavedTaskResumeTests
         var proxy = Restore(id, -1);
         var thread = (System.Threading.Thread)workers[id];
         var waiting = Restore(id + 10, -2);
+        var nested = Restore(id + 30, -2);
         var parked = (System.Threading.Thread)workers[id + 10];
         bool continued = false, woke = false, exited = false;
         current.SetValue(null, scope);
         try
         {
+            waiting.OnReset = () =>
+            {
+                Require((int)remove.Invoke(null, new object[] { id + 30 }) == 1 && nested.Resets == 0,
+                    "a nested removal must wait for the current handler to return");
+            };
             proxy.AfterResume = () =>
             {
                 try
                 {
                     Require((int)remove.Invoke(null, new object[] { id + 10 }) == 1
-                        && !workers.Contains(id + 10) && !parked.IsAlive,
-                        "deleting a different parked task joins its worker immediately");
+                        && workers.Contains(id + 10) && parked.IsAlive,
+                        "the removed stack must not run inside the deleting task");
                     Require((int)remove.Invoke(null, new object[] { id }) == 1
                         && (int)remove.Invoke(null, new object[] { id }) == 0,
                         "a running proxy can remove itself exactly once");
@@ -221,14 +394,50 @@ public static class SavedTaskResumeTests
             };
             Require(ManagedTaskBridge.AdvanceTo(18) == 1 && continued && exited && !woke,
                 "the dispatcher drains the current permit, including a final yield");
-            Require(!workers.Contains(id) && !thread.IsAlive && waiting.Resumes == 0,
-                "both saved workers have left the scope before the next dispatch");
+            Require(!workers.Contains(id) && !thread.IsAlive && !workers.Contains(id + 10)
+                && !parked.IsAlive && waiting.Resumes == 0 && waiting.Resets == 1
+                && waiting.LeavesAtDispose == 1 && waiting.Disposals == 1 && proxy.Disposals == 1
+                && nested.Resets == 1 && nested.LeavesAtDispose == 1 && nested.Resumes == 0,
+                "all removed workers have left the scope before the next dispatch");
             int starts = 0;
             ManagedTaskBridge.Start(id, () => ++starts);
             Require((int)remove.Invoke(null, new object[] { id }) == 0,
                 "a late repeated deletion cannot retire another worker");
             Require(ManagedTaskBridge.AdvanceTo(18) == 1 && starts == 1,
                 "the scheduler releases the identifier after the worker exits");
+        }
+        finally { current.SetValue(null, null); }
+    }
+
+    private static void VerifyReleaseWithoutRemoval()
+    {
+        var abandoned = Restore(65, -2);
+        var workers = (IDictionary)scope.GetType().GetField("Workers", Instance).GetValue(scope);
+        typeof(ManagedTaskBridge).GetMethod("RetireParked", Statics).Invoke(null, new object[] { 65UL, workers[65UL] });
+        Require(abandoned.Entries == 0 && abandoned.Resets == 0 && abandoned.Leaves == 0
+            && abandoned.Resumes == 0 && abandoned.Disposals == 0, "world release must not reset a removed task");
+        workers.Remove(65UL);
+    }
+
+    // Last: the bridge must keep this script failure visible to the host.
+    private static void VerifyResetFailure()
+    {
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        var pending = Restore(66, -2);
+        pending.OnReset = () => { throw new Sims3.SimIFace.ResetException(); };
+        current.SetValue(null, scope);
+        try
+        {
+            ManagedTaskBridge.Start(67, () => remove.Invoke(null, new object[] { 66UL }));
+            bool failed = false;
+            try { ManagedTaskBridge.AdvanceTo(19); }
+            catch (InvalidOperationException error)
+            {
+                failed = error.Message.Contains("Managed task 66 failed: Sims3.SimIFace.ResetException");
+            }
+            Require(failed && pending.Resets == 1 && pending.LeavesAtDispose == 1,
+                "even a second reset exception from the handler is a real script error");
         }
         finally { current.SetValue(null, null); }
     }
@@ -339,7 +548,7 @@ public static class SavedTaskResumeTests
 
     private static ScriptProxy NewProxy(ulong id, int ticks, bool invalidWord)
     {
-        var proxy = new ScriptProxy { ObjectId = new ScriptProxy.GuidValue { mValue = id } };
+        var proxy = new ScriptProxy { ObjectId = new ScriptProxy.GuidValue(id) };
         var frame = new Frame { mThisObj = proxy, mIPOffset = invalidWord ? uint.MaxValue : afterSleep };
         proxy.mSavedTaskContext = new Context
         {
