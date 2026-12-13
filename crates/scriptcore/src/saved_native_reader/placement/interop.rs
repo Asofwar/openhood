@@ -84,6 +84,7 @@ pub(crate) unsafe fn find_good_location(
     match result {
         Ok(place) => unsafe { publish(place, point, angle) },
         Err(Unsupported) => {
+            eprintln!("FGL_UNSUPPORTED {object:016X} {start:?} flags={flags:x} dir={direction} initial={initial} facings={facings:x} room={room} platform={platform} world={world_only} scale={scale} radius={radius}");
             super::super::record_unimplemented("World_FindGoodLocation");
             0
         }
