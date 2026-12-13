@@ -148,6 +148,25 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     crate::saved_routes::tests::assign_follower(&mut subject, actor);
     let previous = reader.payloads[slot].replace(SavedPayload::Route(Box::new(subject).into()));
 
+    assert_eq!(resolve(reader, u32::MAX, Query::Routable(start)), Ok(0));
+    let available = |r: &Reader, point| resolve(r, handle, Query::Routable(point));
+    assert_eq!(available(reader, start), Ok(1));
+    assert_eq!(available(reader, [16., 1., 1.]), Ok(0));
+    let old_sea = reader.routing.as_mut().unwrap().sea_level.replace(2.);
+    let Some(SavedPayload::Route(subject)) = &reader.payloads[slot] else {
+        unreachable!()
+    };
+    subject.borrow_mut().set_option(1 << 60, false, false);
+    subject.borrow_mut().set_option(2, false, true);
+    assert_eq!(available(reader, start), Ok(0));
+    subject.borrow_mut().set_option(1 << 60, true, false);
+    assert_eq!(available(reader, start), Ok(1));
+    subject.borrow_mut().set_option(1 << 60, false, false);
+    subject.borrow_mut().set_option(2, true, true);
+    assert_eq!(available(reader, start), Ok(1));
+    assert!(subject.borrow().plan_state().subpaths.is_empty());
+    reader.routing.as_mut().unwrap().sea_level = old_sea;
+
     assert_eq!(resolve(reader, u32::MAX, Query::Point(end)), Ok(0));
     assert_eq!(resolve(reader, handle, Query::Destination), Ok(0));
     assert_eq!(resolve(reader, handle, Query::Point(start)), Ok(0));

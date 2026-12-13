@@ -8,7 +8,11 @@
 use crate::route_plan::{SearchRequest, Unsupported};
 
 use super::{
-    filter::FilterWorld, point::RoutePoint, world::SavedSearchWorld, world_candidate::request_cache,
+    filter::FilterWorld,
+    planner::portal_state::{PlanParams, PortalCheckCache},
+    point::RoutePoint,
+    world::SavedSearchWorld,
+    world_candidate::{filtered_cache, request_cache},
 };
 
 fn routing_mask([primary, secondary]: [u64; 2]) -> u32 {
@@ -22,24 +26,38 @@ fn routing_mask([primary, secondary]: [u64; 2]) -> u32 {
 }
 
 impl SavedSearchWorld<'_> {
-    /// Street placement checks its origin without a route filter. A route
-    /// search supplies the request, including its routing mask and ignores.
+    /// An explicit point query uses the current route type and follower,
+    /// even before a goal exists. Street placement has no such profile.
     pub(crate) fn routable_origin(
         &self,
+        position: [f32; 3],
+        params: Option<PlanParams>,
+    ) -> Result<bool, Unsupported> {
+        let cache = params
+            .map(|p| {
+                filtered_cache(
+                    p.path_type,
+                    p.router,
+                    self.filter.options,
+                    &self.filter.ignored,
+                )
+            })
+            .unwrap_or_default();
+        self.origin_with_cache(position, cache)
+    }
+
+    fn origin_with_cache(
+        &self,
         [x, y, z]: [f32; 3],
-        request: Option<&SearchRequest<'_>>,
+        mut cache: PortalCheckCache,
     ) -> Result<bool, Unsupported> {
         self.trace_stage("filter.start_lot");
         if let Some(lot) = self.lot_containing(x, z)? {
             self.trace_stage("filter.start_level");
             let level = lot.point_level([x, y, z])?;
             let start = RoutePoint::at([x, y, z], level);
-            let cache = request.map(request_cache).unwrap_or_default();
             self.trace_stage("filter.start_footprints");
-            if !self
-                .lot_footprints_at(lot.id, &start, 0.01, true, &cache)?
-                .is_empty()
-            {
+            if !self.lot_origin_open(lot.id, &start, &mut cache)? {
                 self.trace_stage("filter.goals");
                 return Ok(false);
             }
@@ -50,7 +68,7 @@ impl SavedSearchWorld<'_> {
         }
         self.trace_stage("filter.start_map");
         let pass = self.world_point_routable(
-            routing_mask(request.map_or([0; 2], |request| request.options)),
+            routing_mask(cache.options.map_or([0; 2], |o| [o.primary, o.secondary])),
             x,
             z,
             std::f32::consts::FRAC_1_SQRT_2,
@@ -79,7 +97,7 @@ impl FilterWorld for SavedSearchWorld<'_> {
         request: &SearchRequest<'_>,
         start: &RoutePoint,
     ) -> Result<bool, Unsupported> {
-        self.routable_origin(start.xyz(), Some(request))
+        self.origin_with_cache(start.xyz(), request_cache(request))
     }
 
     fn land_code(&self, x: f32, z: f32) -> Result<u8, Unsupported> {
@@ -208,6 +226,60 @@ mod tests {
         assert_eq!(routing_mask([1 << 61, 0]), 0x5c);
         assert_eq!(routing_mask([1 << 60, 0]), 0x58);
         assert_eq!(routing_mask([1 << 61, 2]), 0x58);
+    }
+
+    #[test]
+    fn the_point_query_uses_the_current_profile_and_filter_on_an_upper_floor() {
+        use crate::route_search::{geometry::tests::Fixture, planner::portal_cost::path_type_mask};
+        let objects = NativeObjects::from_saved([]).unwrap();
+        let package = lot_package(0.0, [0, 0]);
+        let mut world =
+            SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
+        let mut lot = Fixture::on_floor(1);
+        lot.shape(3, 1, 3, 1., 0);
+        let proxy = lot.proxy(1, path_type_mask(0x2110), true);
+        lot.leaf(0, &[(proxy, u64::MAX)]);
+        world.portals = vec![(0x77, lot.lot())].into();
+        let test = |world: &SavedSearchWorld<'_>, path_type, router| {
+            world.routable_origin([0.5, 8., 0.5], Some(PlanParams { path_type, router }))
+        };
+        assert_eq!(test(&world, 0x2110, 7), Ok(false));
+        assert_eq!(test(&world, 0x2110, 101), Ok(true));
+        assert_eq!(test(&world, 0, 7), Ok(true));
+        world.filter.end_turn_ignored.push(101);
+        assert_eq!(test(&world, 0x2110, 7), Ok(false));
+        world.filter.ignored.push(101);
+        assert_eq!(test(&world, 0x2110, 7), Ok(true));
+    }
+
+    #[test]
+    fn a_relocated_passage_replaces_its_saved_mask_for_point_queries() {
+        use crate::route_search::{
+            geometry::tests::Fixture,
+            planner::tunnels::{TunnelFootprint, TUNNEL},
+        };
+        let objects = NativeObjects::from_saved([]).unwrap();
+        let package = lot_package(0., [0, 0]);
+        let mut world =
+            SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
+        let mut lot = Fixture::on_floor(1);
+        let old = lot.shape(3, 19, 8, 1., 0);
+        lot.leaf(0, &[(old, u64::MAX)]);
+        let mut tables = lot.lot();
+        tables.connectivity.removed_footprints.push(101);
+        tables.connectivity.footprints.push(TunnelFootprint {
+            id: 101,
+            lot_id: 73,
+            kind: TUNNEL,
+            level: 1,
+            class: 8,
+            cost: 1.,
+            polygon: [[0.1, 0.1], [0.3, 0.1], [0.3, 0.3], [0.1, 0.3]],
+        });
+        world.portals = vec![(0x77, tables)].into();
+        let check = |x| world.routable_origin([x, 8., 0.2], Some(PlanParams::default()));
+        assert_eq!(check(0.2), Ok(false));
+        assert_eq!(check(0.8), Ok(true));
     }
 
     #[test]

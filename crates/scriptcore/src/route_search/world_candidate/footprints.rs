@@ -212,6 +212,23 @@ impl SavedSearchWorld<'_> {
         Ok(key | u64::from(geometry_id))
     }
 
+    /// An origin check only needs a yes/no answer. Unlike handle lookups,
+    /// it can read a moved passage before it has a saved register ID.
+    pub(in crate::route_search) fn lot_origin_open(
+        &self,
+        lot: u64,
+        point: &RoutePoint,
+        cache: &mut PortalCheckCache,
+    ) -> Result<bool, Unsupported> {
+        let (_, tables) = self.lot_register(lot)?;
+        let geometry = tables.geometry.as_ref().ok_or(Unsupported)?;
+        tables.connectivity.seed_geometry(cache);
+        let probe = Probe::circle(local_xz(tables, point), 0.01);
+        Ok(geometry
+            .active_footprints_in(point.level, probe, true, cache)?
+            .is_empty())
+    }
+
     pub(in crate::route_search) fn lot_footprints_at(
         &self,
         lot: u64,

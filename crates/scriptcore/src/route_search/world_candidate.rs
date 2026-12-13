@@ -29,10 +29,23 @@ use super::{
 pub(crate) fn request_cache(
     request: &crate::route_plan::SearchRequest<'_>,
 ) -> super::planner::portal_state::PortalCheckCache {
-    let mut cache = footprints::query_cache(request.path_type, request.follower);
-    let [primary, secondary] = request.options;
+    filtered_cache(
+        request.path_type,
+        request.follower,
+        request.options,
+        &request.filter.leading_lists[1],
+    )
+}
+
+pub(super) fn filtered_cache(
+    path_type: u32,
+    follower: u64,
+    [primary, secondary]: [u64; 2],
+    ignored: &[u64],
+) -> super::planner::portal_state::PortalCheckCache {
+    let mut cache = footprints::query_cache(path_type, follower);
     cache.options = Some(super::options::RouteOptions { primary, secondary });
-    cache.ignored.clone_from(&request.filter.leading_lists[1]);
+    cache.ignored.extend_from_slice(ignored);
     cache
 }
 

@@ -505,6 +505,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u32")],
                 "i8::from(crate::saved_native_reader::with_route(_arg0, |route| route.is_active()).unwrap_or(false))",
             ),
+            ("ScriptCore.Route", "Route_IsPointRoutable") => (
+                Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(12)],
+                "i8::from(crate::saved_native_reader::route_point_routable(_arg0, crate::native::read_vector3(_arg1.0)))",
+            ),
             ("ScriptCore.Route", "Route_GetLastCompletedSegment") => (
                 Scalar("u32"), &[Scalar("u32")],
                 "crate::saved_native_reader::with_route(_arg0, |route| route.last_completed_segment()).unwrap_or(0)",
@@ -2413,6 +2417,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                     1
                                 )
                                 | ("ScriptCore.Route", "Route_ReplanFromPosition", 1)
+                                | ("ScriptCore.Route", "Route_IsPointRoutable", 1)
                                 | ("ScriptCore.World", "World_ObjectSetPosition", 1)
                                 | (
                                     "ScriptCore.World",
@@ -4563,6 +4568,12 @@ mod tests {
                 "i8",
                 json!([{"name":"route", "kind":"u32"}]),
                 "route.is_active()).unwrap_or(false)",
+            ),
+            (
+                "Route_IsPointRoutable",
+                "i8",
+                json!([{"name":"route", "kind":"u32"}, {"name":"point", "kind":"aggregate:12"}]),
+                "i8::from(crate::saved_native_reader::route_point_routable(_arg0, crate::native::read_vector3(_arg1.0)))",
             ),
             (
                 "Route_GetLastCompletedSegment",
