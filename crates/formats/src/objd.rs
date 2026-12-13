@@ -28,6 +28,8 @@ pub struct Object {
     /// in older records. TS3W keeps it apart from the internal name.
     pub instance_name: String,
     pub price: f32,
+    /// Full BuildBuyProduct fire type from the common catalog block.
+    pub fire_type: u32,
     pub show_in_catalog: bool,
     /// Instance of the catalog thumbnail override, if the record specifies one.
     pub thumbnail_instance: Option<u64>,
@@ -137,9 +139,15 @@ pub fn routing(data: &[u8]) -> Result<Routing, Error> {
     Ok(parse_catalog(data, false)?.routing())
 }
 
+/// Reads product fields for a catalog index. Material payloads are skipped,
+/// so the returned object's materials vector is empty.
+pub fn catalog_entry(data: &[u8]) -> Result<Object, Error> {
+    parse_catalog(data, false)
+}
+
 /// Reads the OBJK link and flags in one pass when indexing catalog products.
 pub fn model_link_and_routing(data: &[u8]) -> Result<(Option<Tgi>, Routing), Error> {
-    let object = parse_catalog(data, false)?;
+    let object = catalog_entry(data)?;
     Ok((object.model_link, object.routing()))
 }
 
@@ -218,7 +226,9 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     body.skip(8)?; // Niceness and crap scores.
     let show_in_catalog = body.byte()? & 1 != 0;
     let thumbnail_instance = body.long()?;
-    body.skip(15)?;
+    body.skip(1 + 4)?; // Reserved byte and environment score.
+    let fire_type = body.word()?;
+    body.skip(2 + 4)?; // Theft and repossession flags, then the next product word.
     body.skip(usize::from(common_version >= 0x0d) + usize::from(common_version >= 0x0e))?;
     if common_version >= 0x0f {
         body.skip(4)?;
@@ -280,6 +290,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         internal_name,
         instance_name,
         price,
+        fire_type,
         show_in_catalog,
         thumbnail_instance: (thumbnail_instance != 0).then_some(thumbnail_instance),
         object_flags,

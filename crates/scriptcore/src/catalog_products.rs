@@ -18,6 +18,7 @@ const GET: &str = "UserToolUtils_GetProductImpl";
 const GENERIC: &str = "UserToolUtils_ProductGenericImpl";
 const OBJECT_PRODUCT: u32 = 4;
 const PRICE: u32 = 5;
+const FIRE_TYPE: u32 = 7;
 const INSTANCE_NAME: u32 = 24;
 const WALL_PLACEMENT_FLAGS: u32 = 31;
 const PET_CANNOT_SIT_UNDER: u32 = 32;
@@ -33,6 +34,17 @@ const PRODUCT_TAG: u32 = 0x4500_0000;
 struct Product {
     key: Tgi,
     flags: objd::Routing,
+    fire_type: u32,
+}
+
+impl Product {
+    fn new(key: Tgi, object: &objd::Object) -> Self {
+        Self {
+            key,
+            flags: object.routing(),
+            fire_type: object.fire_type,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -90,16 +102,16 @@ fn index_object_links(vfs: &Vfs) -> BTreeMap<Tgi, Product> {
         let Ok(bytes) = vfs.read(&resource) else {
             continue;
         };
-        let Ok((Some(key), flags)) = objd::model_link_and_routing(&bytes) else {
+        let Ok(object) = objd::catalog_entry(&bytes) else {
+            continue;
+        };
+        let Some(key) = object.model_link else {
             continue;
         };
         if key.type_id != types::OBJK {
             continue;
         }
-        let product = Product {
-            key: resource.tgi(),
-            flags,
-        };
+        let product = Product::new(resource.tgi(), &object);
         if product.key.group & 0x0100_0000 != 0 && vfs.get(&key).is_none() {
             continue;
         }
@@ -131,10 +143,7 @@ pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32
             let Some(data) = resources::find_installed_resource(key)? else {
                 return Ok(None);
             };
-            Ok(Some(Product {
-                key,
-                flags: objd::parse(&data)?.routing(),
-            }))
+            Ok(Some(Product::new(key, &objd::parse(&data)?)))
         }),
         types::OBJK => resources::player_vfs().and_then(|vfs| {
             static LINKS: OnceLock<BTreeMap<Tgi, Product>> = OnceLock::new();
@@ -175,7 +184,12 @@ pub(crate) unsafe fn generic(
         record_unimplemented(GENERIC);
         return ptr::null_mut();
     };
-    let Some(Product { key, flags }) = products.live.get(&handle).copied() else {
+    let Some(Product {
+        key,
+        flags,
+        fire_type,
+    }) = products.live.get(&handle).copied()
+    else {
         return ptr::null_mut();
     };
     match operation {
@@ -201,6 +215,7 @@ pub(crate) unsafe fn generic(
                 None => record_unimplemented(GENERIC),
             }
         }
+        FIRE_TYPE if !word.is_null() => unsafe { word.cast::<u32>().write_unaligned(fire_type) },
         _ if !word.is_null() => match object_word(operation, flags) {
             Some(bits) => unsafe { word.cast::<u32>().write_unaligned(bits) },
             None => record_unimplemented(GENERIC),
@@ -327,6 +342,7 @@ mod tests {
             let product = Product {
                 key,
                 flags: objd::Routing::default(),
+                fire_type: 0,
             };
             (
                 products.retain(product).unwrap(),
@@ -424,7 +440,17 @@ mod tests {
             (earlier_catalog, 0),
             (missing_required_model, 0),
         ] {
-            let mut body = vec![0; 4 + 1 + 4 + 16 + 2 + 4 + 8 + 1 + 23];
+            let mut body = vec![0; 4 + 1];
+            body.extend(12u32.to_le_bytes()); // Common product version.
+            body.extend([0; 16 + 2 + 4 + 8 + 1 + 8 + 1]);
+            body.extend(2.5f32.to_le_bytes()); // Environment score.
+            let fire_type = if product == catalog {
+                0x8123_4567u32
+            } else {
+                0
+            };
+            body.extend(fire_type.to_le_bytes());
+            body.extend([0; 2 + 4]);
             body.extend(model_index.to_le_bytes());
             body.extend(0u32.to_le_bytes());
             body.extend(if product == catalog { 0x80u32 } else { 0 }.to_le_bytes());
@@ -462,21 +488,23 @@ mod tests {
         let mut group = 200u32;
         let mut kind = 300u32;
         let mut price = 400f32;
-        let result = unsafe {
-            generic(
-                handle,
-                38,
-                ptr::from_mut(&mut word).cast(),
-                ptr::from_mut(&mut id).cast(),
-                ptr::from_mut(&mut group).cast(),
-                ptr::from_mut(&mut kind).cast(),
-                ptr::from_mut(&mut price).cast(),
-            )
-        };
+        for (operation, expected) in [(7, 0x8123_4567), (38, 1)] {
+            let result = unsafe {
+                generic(
+                    handle,
+                    operation,
+                    ptr::from_mut(&mut word).cast(),
+                    ptr::from_mut(&mut id).cast(),
+                    ptr::from_mut(&mut group).cast(),
+                    ptr::from_mut(&mut kind).cast(),
+                    ptr::from_mut(&mut price).cast(),
+                )
+            };
+            assert!(result.is_null());
+            assert_eq!(word, expected);
+            assert_eq!((id, group, kind, price), (100, 200, 300, 400.0));
+        }
         PRODUCTS.lock().unwrap().live.remove(&handle);
-        assert!(result.is_null());
-        assert_eq!(word, 1);
-        assert_eq!((id, group, kind, price), (100, 200, 300, 400.0));
         Ok(())
     }
 
