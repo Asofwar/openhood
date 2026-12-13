@@ -128,5 +128,32 @@ fn the_camera_switches_bodies_without_restarting_a_live_clip() -> anyhow::Result
     assert_eq!(b.clip_instance, c.clip_instance);
     assert_eq!([a.seconds, b.seconds, c.seconds], [0.125, 0.25, 0.375]);
     assert!(start[2] > 0. && hidden[2] > start[2] && end[2] > hidden[2]);
+
+    // Reset is addressed by the owner GUID and does not stop the Route payload.
+    use crate::saved_native_reader::reset_steering;
+    set_travel_interval(guid, 0.25);
+    reset_steering(0);
+    reset_steering(guid + 1);
+    assert_eq!(runs().unwrap()[0].id, run.id);
+    reset_steering(guid);
+    reset_steering(guid);
+    assert!(runs().unwrap().is_empty());
+    run.play(4, 0.125, &mut |_| panic!("detached run emitted an event"))
+        .unwrap();
+    let mut readers = READERS.lock().unwrap();
+    let r = readers.active.as_mut().unwrap();
+    assert_eq!(transform(r, guid).unwrap().position, end);
+    assert_eq!(r.routes.intervals[&guid].interval, 0.25);
+    let Some(SavedPayload::Route(payload)) = r.payloads[0].as_ref() else {
+        unreachable!()
+    };
+    assert!(payload.borrow().is_active());
+    let tracks = r
+        .components
+        .get_mut(&guid)
+        .unwrap()
+        .animation_mut()
+        .unwrap();
+    assert!(!tracks.owns_route(run.id));
     Ok(())
 }

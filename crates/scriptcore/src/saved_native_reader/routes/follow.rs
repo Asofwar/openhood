@@ -259,15 +259,8 @@ fn start(
     };
     drop(route);
     route_animation::set_body(reader, guid, body == Body::Simple);
-    if let Some(previous) = reader.routes.followers.insert(guid, follower) {
-        if let Some(tracks) = reader
-            .components
-            .get_mut(&guid)
-            .and_then(|c| c.animation_mut())
-        {
-            tracks.release_route(previous.run);
-        }
-    }
+    detach(reader, guid);
+    reader.routes.followers.insert(guid, follower);
     Ok(true)
 }
 
@@ -327,16 +320,44 @@ fn stop(reader: &mut Reader, handle: u32, mode: i32) -> bool {
     if request.is_some() {
         return route.stop_following(request, mode);
     }
-    if let Some(previous) = reader.routes.followers.remove(&guid) {
-        if let Some(tracks) = reader
-            .components
-            .get_mut(&guid)
-            .and_then(|c| c.animation_mut())
-        {
-            tracks.release_route(previous.run);
-        }
+    let stopped = route.stop_following(None, mode);
+    detach(reader, guid);
+    stopped
+}
+
+/// Drop this run's controller, path and avoidance state without sending an event.
+fn detach(reader: &mut Reader, guid: u64) {
+    let Some(previous) = reader.routes.followers.remove(&guid) else {
+        return;
+    };
+    if let Some(tracks) = reader
+        .components
+        .get_mut(&guid)
+        .and_then(|c| c.animation_mut())
+    {
+        tracks.release_route(previous.run);
     }
-    route.stop_following(None, mode)
+}
+
+/// Resetting Steering leaves the Route payload and travelling clock intact.
+pub(crate) fn reset_steering(guid: u64) {
+    if guid == 0 {
+        return;
+    }
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h))
+        .is_some_and(|object| object.spatial.steering)
+    {
+        detach(reader, guid);
+    }
 }
 
 fn update_path<T>(
