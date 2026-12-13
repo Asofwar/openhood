@@ -1,5 +1,5 @@
 use oh_formats::{
-    audio_ealayer3::{decode, Error},
+    audio_ealayer3::{decode, decode_stream, Error},
     audio_snr,
 };
 use proptest::prelude::*;
@@ -155,6 +155,84 @@ fn the_pcm_block_opens_the_sound_and_the_lead_in_is_skipped() {
 }
 
 #[test]
+fn streamed_blocks_keep_decoder_state_and_skip_the_last_blocks_zero_padding() {
+    let (snr, sns) = split_sample(123);
+    let audio = decode_stream(&snr, &sns).unwrap();
+    assert_eq!(
+        (audio.channels, audio.sample_rate, audio.loop_start),
+        (1, 44_100, None)
+    );
+    assert_eq!(audio.samples.len(), 1000);
+    assert_eq!(audio.samples[0], 123. / 32768.);
+    assert!(audio.samples[47..].iter().all(|&s| s == 0.));
+    assert_eq!(decode(&snr).unwrap_err(), Error::Unsupported);
+    for size in 0..sns.len() {
+        assert!(decode_stream(&snr, &sns[..size]).is_err(), "{size}");
+    }
+    let mut corrupt = sns.clone();
+    *corrupt.last_mut().unwrap() = 1;
+    assert!(decode_stream(&snr, &corrupt).is_err());
+    let mut early = sns.clone();
+    early[0] = 0x80;
+    assert!(decode_stream(&snr, &early).is_err());
+    let mut missing = sns;
+    let second = u32::from_be_bytes(missing[..4].try_into().unwrap()) as usize;
+    missing[second] = 0;
+    assert!(decode_stream(&snr, &missing).is_err());
+}
+
+fn split_sample(first: i16) -> (Vec<u8>, Vec<u8>) {
+    let mut inline = Snr {
+        channels: 1,
+        rate: 44_100,
+        frames: 1000,
+        looping: false,
+        granules: 6,
+        head: vec![first; 47],
+    }
+    .bytes();
+    let head = silent_frame(0, 1, 0, false, 0).len()
+        + silent_frame(0xee, 1, 0, true, 0).len()
+        + 8
+        + 2 * 47;
+    let rest = inline.split_off(16 + head);
+    let mut sns = inline.split_off(8);
+    inline[4] |= 0x40;
+    sns[..4].copy_from_slice(&(8 + head as u32).to_be_bytes());
+    sns[4..8].copy_from_slice(&47_u32.to_be_bytes());
+    let end = (sns.len() + 8 + rest.len()).next_multiple_of(64);
+    sns.extend((0x8000_0000 | (end - sns.len()) as u32).to_be_bytes());
+    sns.extend(953_u32.to_be_bytes());
+    sns.extend(rest);
+    sns.resize(end, 0);
+    (inline, sns)
+}
+
+#[test]
+fn a_streamed_loop_restarts_the_decoder_at_the_header_offset() {
+    let (mut snr, mut sns) = split_sample(10);
+    snr[4] |= 0x20;
+    snr.extend([0; 8]);
+    let audio = decode_stream(&snr, &sns).unwrap();
+    assert_eq!(audio.loop_start, Some(0));
+    assert_eq!(audio.samples.len(), 1000);
+    let offset = sns.len() as u32;
+    snr[4..8].copy_from_slice(&(0x6000_0000_u32 | 2000).to_be_bytes());
+    snr[8..12].copy_from_slice(&1000_u32.to_be_bytes());
+    snr[12..].copy_from_slice(&offset.to_be_bytes());
+    sns.extend(split_sample(15).1);
+    let audio = decode_stream(&snr, &sns).unwrap();
+    assert_eq!(audio.loop_start, Some(1000));
+    assert_eq!(audio.samples.len(), 2000);
+    assert_eq!(audio.samples[0], 10. / 32768.);
+    assert_eq!(audio.samples[1000], 15. / 32768.);
+    for invalid in [0, offset - 1, offset + 1, u32::MAX] {
+        snr[12..].copy_from_slice(&invalid.to_be_bytes());
+        assert!(decode_stream(&snr, &sns).is_err());
+    }
+}
+
+#[test]
 fn refuses_what_it_cannot_place_or_decode() {
     let base = Snr {
         channels: 1,
@@ -230,5 +308,8 @@ proptest! {
         bytes.extend(&payload);
         let _ = decode(&bytes);
         let _ = decode(&payload);
+        bytes[4] |= 0x40;
+        let _ = decode_stream(&bytes[..8], &payload);
+        let _ = decode_stream(&payload, &bytes);
     }
 }

@@ -4,7 +4,7 @@
 
 /// Windows animated pointer resources from the installed game's PE data.
 pub mod animated_cursor;
-/// Resident EA Layer 3 audio stored in SNR resources.
+/// EA Layer 3 audio stored in SNR resources or paired SNR and SNS resources.
 pub mod audio_ealayer3;
 /// Ambient sound layers of a world and their per-world lists.
 pub mod audio_layers;
