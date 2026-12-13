@@ -11,6 +11,10 @@ use crate::{
     record_native_call,
 };
 
+mod extents;
+pub(crate) use extents::query as extents;
+pub(super) use extents::PlantFrame;
+
 const ENABLE: &str = "World_ObjectEnableFootprint";
 const IS_ENABLED: &str = "World_ObjectIsFootprintEnabled";
 const RESET: &str = "World_ObjectResetFootprintState";
@@ -194,7 +198,37 @@ fn with_footprint<R>(
     entry: &'static str,
     apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> Option<R>,
 ) -> Lookup<R> {
-    let pending = {
+    with_component(
+        guid,
+        entry,
+        |_| true,
+        |reader, _| {
+            let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
+                return None;
+            };
+            apply(
+                state,
+                ShapeContext {
+                    routing: reader.routing.as_mut(),
+                    pose: reader.world.world_pose(guid),
+                    created: reader.dynamic.contains_key(&guid),
+                },
+            )
+        },
+    )
+}
+
+/// Check the required components before looking up resources. Queries
+/// that also need the current transform and location read them under the
+/// same lock as the loaded outlines. When saved flags cannot be joined,
+/// only a geometry query can use the temporary outlines.
+fn with_component<R>(
+    guid: u64,
+    entry: &'static str,
+    requires: impl FnOnce(&oh_world::native_objects::NativeObjectState) -> bool,
+    apply: impl FnOnce(&mut super::Reader, Option<&FootprintState>) -> Option<R>,
+) -> Lookup<R> {
+    let (mount, pending) = {
         let Ok(mut readers) = READERS.lock() else {
             return Lookup::Absent;
         };
@@ -205,58 +239,60 @@ fn with_footprint<R>(
             .world
             .handle_for_guid(guid)
             .and_then(|handle| reader.world.get(handle))
-            .is_some_and(|object| object.spatial.footprint);
+            .is_some_and(|object| object.spatial.footprint && requires(object));
         if !has_component {
             return Lookup::Absent;
         }
-        match reader.footprints.get(&guid) {
-            Some(ObjectFootprint::Saved(saved)) => Some(Err(saved.clone())),
-            Some(ObjectFootprint::Created(keys, registered)) => Some(Ok((*keys, *registered))),
+        let pending = match reader.footprints.get(&guid) {
+            Some(ObjectFootprint::Saved(saved)) => Some(saved.resources),
+            Some(ObjectFootprint::Created(keys, _)) => Some(*keys),
             Some(ObjectFootprint::Loaded(_)) => None,
             Some(ObjectFootprint::Unavailable) | None => {
                 *reader.unimplemented.entry(entry).or_default() += 1;
                 return Lookup::Unknown;
             }
-        }
-    };
-    let loaded = pending.map(|pending| {
-        let state = match pending {
-            Err(saved) => footprints::load(saved),
-            Ok((keys, registered)) => footprints::load_created(keys).map(|state| {
-                state.map(|mut state| {
-                    state.registered = registered;
-                    state
-                })
-            }),
         };
-        match state {
-            Ok(Some(state)) => ObjectFootprint::Loaded(state),
-            Ok(None) | Err(_) => ObjectFootprint::Unavailable,
-        }
-    });
+        (reader.handle, pending)
+    };
+    let loaded = pending.map(footprints::read_resources);
     let Ok(mut readers) = READERS.lock() else {
         return Lookup::Absent;
     };
-    let Some(reader) = readers.active.as_mut() else {
+    let Some(reader) = readers.active.as_mut().filter(|r| r.handle == mount) else {
         return Lookup::Absent;
     };
+    let mut outlines = None;
     if let Some(loaded) = loaded {
-        reader.footprints.insert(guid, loaded);
+        let Some(current) = reader.footprints.get_mut(&guid) else {
+            return Lookup::Absent;
+        };
+        if let Ok(resources) = loaded {
+            let resources = resources.each_ref().map(Option::as_ref);
+            let state = match current {
+                ObjectFootprint::Saved(saved) => {
+                    let state = FootprintState::new(saved.clone(), resources);
+                    if state.is_none() {
+                        // This never replaces the saved flags. A later enable
+                        // request must still validate the saved list lengths.
+                        outlines = FootprintState::created(saved.resources, resources);
+                    }
+                    state
+                }
+                ObjectFootprint::Created(keys, active) => FootprintState::created(*keys, resources)
+                    .map(|mut state| {
+                        state.registered = *active;
+                        state
+                    }),
+                _ => None,
+            };
+            if let Some(state) = state {
+                *current = ObjectFootprint::Loaded(state);
+            }
+        } else if !matches!(current, ObjectFootprint::Loaded(_)) {
+            *current = ObjectFootprint::Unavailable;
+        }
     }
-    let pose = reader.world.world_pose(guid);
-    let created = reader.dynamic.contains_key(&guid);
-    let answer = match reader.footprints.get_mut(&guid) {
-        Some(ObjectFootprint::Loaded(state)) => apply(
-            state,
-            ShapeContext {
-                routing: reader.routing.as_mut(),
-                pose,
-                created,
-            },
-        ),
-        _ => None,
-    };
-    match answer {
+    match apply(reader, outlines.as_ref()) {
         Some(answer) => Lookup::Known(answer),
         None => {
             *reader.unimplemented.entry(entry).or_default() += 1;

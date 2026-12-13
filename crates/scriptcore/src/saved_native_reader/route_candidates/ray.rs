@@ -8,7 +8,9 @@ use oh_world::native_objects::rotate_vector;
 
 use super::super::{
     ambience::Shown,
-    display_level, index_node,
+    display_level,
+    footprints::PlantFrame,
+    index_node,
     line_of_sight::{
         self as los, IndexItem, Shape, SightHit, SightWorld, ENABLED, LINE_OF_SIGHT_MASK,
     },
@@ -36,6 +38,8 @@ type Lift = Option<(u64, i32)>;
 pub(in crate::saved_native_reader) struct Tree {
     key: Tgi,
     instances: Vec<(Point, f32)>,
+    /// FTPT polygons also need each instance's rotation in the owner's frame.
+    pub(in crate::saved_native_reader) footprint: Option<Box<[PlantFrame]>>,
 }
 
 impl Tree {
@@ -56,7 +60,11 @@ impl Tree {
                 instances.push((relative, plant.instance_factor));
             }
         }
-        Self { key, instances }
+        Self {
+            key,
+            instances,
+            footprint: PlantFrame::group(group),
+        }
     }
 
     fn items(&self, state: BodyState, shape: speedtree::Collision) -> Vec<IndexItem> {
@@ -524,6 +532,7 @@ mod tests {
                 instance: 1,
             },
             instances: vec![([0.; 3], 1.), ([2., 1., -3.], 0.5)],
+            footprint: None,
         };
         let pose = BodyState {
             position: [10., 2., 30.],

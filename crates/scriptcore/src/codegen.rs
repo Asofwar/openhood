@@ -2416,6 +2416,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Scalar("i8")],
                 "crate::saved_native_reader::footprints::enable_import(_arg0, _arg1, _arg2 != 0)",
             ),
+            ("ScriptCore.World", "World_ObjectGetFootprintExtents") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Pointer, Pointer],
+                "unsafe { crate::native::write_footprint_extents(_arg0, _arg1, _arg2, _arg3, _arg4) }",
+            ),
             ("ScriptCore.World", "World_ObjectIsFootprintEnabled") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u32")],
                 "crate::saved_native_reader::footprints::is_enabled(_arg0, _arg1)",
@@ -7007,6 +7011,27 @@ mod tests {
                 .contains(&format!("vector3_argument(_arg{vector}.0)")));
             assert!(generated.aliases.is_empty());
         }
+    }
+
+    #[test]
+    fn named_footprint_extents_bind_both_vectors_and_the_signed_level() {
+        let name = "World_ObjectGetFootprintExtents";
+        let mut declaration = import(0x0600_0001, "Sims3Common.dll", name, "i8");
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name":"owner", "kind":"u64"},
+            {"name":"name", "kind":"u32"},
+            {"name":"min", "kind":"ptr"},
+            {"name":"max", "kind":"ptr"},
+            {"name":"level", "kind":"ptr"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.aliases.is_empty());
+        assert!(generated
+            .rust_source
+            .contains("crate::native::write_footprint_extents(_arg0, _arg1, _arg2, _arg3, _arg4)"));
+        assert!(!generated.rust_source.contains("record_initialization_stub"));
     }
 
     #[test]

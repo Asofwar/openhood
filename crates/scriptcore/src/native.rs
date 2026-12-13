@@ -574,6 +574,30 @@ pub(super) unsafe fn find_place_on_road(
     1
 }
 
+/// Non-null pointers must have room for two Vector2 values and a signed
+/// byte, respectively. Mono may pass unaligned or aliased output fields.
+pub(super) unsafe fn write_footprint_extents(
+    guid: u64,
+    name: u32,
+    min: *mut core::ffi::c_void,
+    max: *mut core::ffi::c_void,
+    level: *mut core::ffi::c_void,
+) -> i8 {
+    let Some(result) = crate::saved_native_reader::footprints::extents(guid, name) else {
+        return 0;
+    };
+    if !level.is_null() {
+        unsafe { level.cast::<i8>().write_unaligned(result.level) };
+    }
+    if !min.is_null() {
+        unsafe { min.cast::<[f32; 2]>().write_unaligned(result.min) };
+    }
+    if !max.is_null() {
+        unsafe { max.cast::<[f32; 2]>().write_unaligned(result.max) };
+    }
+    i8::from(result.found)
+}
+
 /// Writes the scoped saved location supported by the reader.
 ///
 /// Non-null pointers must be writable out parameters supplied by Mono.

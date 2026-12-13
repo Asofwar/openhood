@@ -204,6 +204,19 @@ impl FootprintState {
             .map(|(shape, _)| shape.points.as_slice())
     }
 
+    /// The bounds query combines both lists in order, even when the
+    /// corresponding flags are clear. An empty named polygon still counts.
+    #[cfg(native_stubs)]
+    pub(crate) fn named_areas(&self, name: u32) -> impl Iterator<Item = (&[[f32; 2]], i8)> {
+        self.lists.iter().flat_map(move |list| {
+            list.names
+                .iter()
+                .zip(&list.shapes)
+                .filter(move |(&key, _)| key == name)
+                .map(|(_, shape)| (shape.points.as_slice(), shape.level))
+        })
+    }
+
     /// The Sim fallback is used only when neither list contains an
     /// enabled placement area, regardless of registration or floor.
     #[cfg(native_stubs)]
@@ -290,7 +303,7 @@ pub(crate) fn load_created(resources: [Option<Tgi>; 2]) -> anyhow::Result<Option
 }
 
 #[cfg(native_stubs)]
-fn read_resources(keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<Footprint>; 2]> {
+pub(crate) fn read_resources(keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<Footprint>; 2]> {
     use crate::{resources, save_resource_scope};
     use anyhow::{ensure, Context};
 
