@@ -63,6 +63,13 @@ pub(in crate::saved_native_reader) struct Follower {
 }
 
 impl Follower {
+    pub(super) fn stop_distance(&self) -> Option<f32> {
+        match self.body {
+            Body::Animated => self.animation.stop_distance(),
+            _ => None,
+        }
+    }
+
     fn request(&mut self) -> Option<&mut StopRequest> {
         let path = self.paths.get(self.index)?;
         (!path.nodes.is_empty()).then_some(&mut self.stop)
@@ -190,6 +197,15 @@ fn start(
     // Only Sim bodies switch with visibility. Vehicles do not depend on the camera.
     let animated = kind == 1 && super::super::camera::steering_visible(reader, guid)?;
     let body = Body::select(kind, animated);
+    if reader.routes.trace.is_some() {
+        let [style, age, gender, species] = route_animation::decode_spec(spec);
+        let path = &plan.subpaths[index];
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_BODY slot={slot} follower={guid:016X} kind={kind} body={body:?} visible={animated} flags={flags:08X} options={options:016X} style={style:08X} age={age:08X} gender={gender:08X} species={species:08X} index={index} length={} nodes={} rotation={:?}",
+            path.length, path.nodes.len(), path.rotation
+        );
+    }
     if body == Body::Paddleboat {
         // This controller follows a separate predicted trajectory.
         return Err(Unsupported);
@@ -216,7 +232,7 @@ fn start(
         body == Body::Simple,
         Some(options),
     )?;
-    let mut motion = motion::Motion::new(body, &animation, options);
+    let mut motion = motion::Motion::new(body, &animation, options)?;
     motion.setup(reader, guid)?;
     let progress = plan.progress.get(index).copied().unwrap_or_default();
     motion.resume_at(progress.distance);
@@ -243,7 +259,15 @@ fn start(
     };
     drop(route);
     route_animation::set_body(reader, guid, body == Body::Simple);
-    reader.routes.followers.insert(guid, follower);
+    if let Some(previous) = reader.routes.followers.insert(guid, follower) {
+        if let Some(tracks) = reader
+            .components
+            .get_mut(&guid)
+            .and_then(|c| c.animation_mut())
+        {
+            tracks.release_route(previous.run);
+        }
+    }
     Ok(true)
 }
 
@@ -303,7 +327,15 @@ fn stop(reader: &mut Reader, handle: u32, mode: i32) -> bool {
     if request.is_some() {
         return route.stop_following(request, mode);
     }
-    reader.routes.followers.remove(&guid);
+    if let Some(previous) = reader.routes.followers.remove(&guid) {
+        if let Some(tracks) = reader
+            .components
+            .get_mut(&guid)
+            .and_then(|c| c.animation_mut())
+        {
+            tracks.release_route(previous.run);
+        }
+    }
     route.stop_following(None, mode)
 }
 

@@ -1,4 +1,4 @@
-//! The unblended cycle queried before starting a Sim follower.
+//! Locomotion profiles and named controllers used at route start.
 
 use std::{
     collections::BTreeMap,
@@ -18,15 +18,21 @@ use super::{
 };
 use crate::clip_ids;
 
+mod animated;
 mod cycle;
+mod fit;
+mod timeline;
+pub(super) use animated::Animated;
+use animated::Member;
 use cycle::Cycle;
+pub(in crate::saved_native_reader) use timeline::{Request, Timeline};
 
 #[cfg(test)]
 mod tests;
 
 const HUMAN: u32 = 0x100;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Profile {
     age: u32,
     gender: u32,
@@ -89,14 +95,31 @@ impl Profile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Start,
+    Cycle,
+    Stop,
+    Emergency,
+    Step,
+    Turn,
+    SpeedInto,
+    SlowOutOf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Variant {
+    style: u32,
     profile: Profile,
-    cycle: Option<Arc<Cycle>>,
+    fixed_pose: bool,
+    phases: BTreeMap<Phase, usize>,
 }
 
 #[derive(Default)]
 struct Table {
     styles: BTreeMap<u32, Vec<Variant>>,
+    cycles: Vec<Cycle>,
+    progressions: Vec<Vec<Member>>,
 }
 
 fn name_hash(name: &str) -> u32 {
@@ -126,28 +149,55 @@ fn clip_key(name: &str, products: u32) -> Result<Tgi, Unsupported> {
     })
 }
 
-fn resolve(
-    cycles: &mut BTreeMap<u32, Arc<Cycle>>,
-    name: &str,
-    products: u32,
-    exists: &impl Fn(Tgi) -> bool,
-) -> Arc<Cycle> {
-    let hash = name_hash(name);
-    if let Some(cycle) = cycles.get(&hash) {
-        return Arc::clone(cycle);
-    }
-    let key = clip_key(name, products)
-        .ok()
-        .filter(|&key| !name.eq_ignore_ascii_case("null") && exists(key));
-    let cycle = Arc::new(Cycle::direct(key));
-    // A successful direct lookup also registers the name for later variants.
-    if key.is_some() {
-        cycles.insert(hash, Arc::clone(&cycle));
-    }
-    cycle
-}
-
 impl Table {
+    fn variant(
+        &mut self,
+        style: u32,
+        row: locomotion::Variant,
+        names: &mut BTreeMap<u32, usize>,
+        exists: &impl Fn(Tgi) -> bool,
+    ) -> Variant {
+        let mut variant = Variant {
+            style,
+            profile: Profile::row(&row),
+            fixed_pose: row.disable_pose_modification,
+            phases: BTreeMap::new(),
+        };
+        for (phase, name) in [
+            (Phase::Start, row.start),
+            (Phase::Cycle, row.cycle),
+            (Phase::Stop, row.stop),
+            (Phase::Emergency, row.emergency_stop),
+            (Phase::Step, row.step),
+            (Phase::Turn, row.turn),
+            (Phase::SpeedInto, row.speed_into),
+            (Phase::SlowOutOf, row.slow_out_of),
+        ] {
+            let Some(name) = name else { continue };
+            let hash = name_hash(&name);
+            if let Some(&index) = names.get(&hash) {
+                variant.phases.insert(phase, index);
+                continue;
+            }
+            let null = name.eq_ignore_ascii_case("null");
+            let key = clip_key(&name, row.products)
+                .ok()
+                .filter(|&key| !null && exists(key));
+            // Only the optional emergency phase lets a failed resource
+            // lookup fall through to an inherited controller.
+            if key.is_none() && !null && phase == Phase::Emergency {
+                continue;
+            }
+            let index = self.cycles.len();
+            self.cycles.push(Cycle::direct(key));
+            variant.phases.insert(phase, index);
+            if key.is_some() {
+                names.insert(hash, index);
+            }
+        }
+        variant
+    }
+
     fn load(vfs: &Vfs, products: u32) -> Result<Self, Unsupported> {
         let entry = vfs.get(&locomotion::KEY).ok_or(Unsupported)?;
         let bytes = vfs.read(&entry).map_err(|_| Unsupported)?;
@@ -160,7 +210,7 @@ impl Table {
         exists: impl Fn(Tgi) -> bool,
     ) -> Result<Self, Unsupported> {
         let mut table = Self::default();
-        let mut cycles = BTreeMap::<u32, Arc<Cycle>>::new();
+        let mut names = BTreeMap::new();
         for section in locomotion::parse(bytes).map_err(|_| Unsupported)? {
             match section {
                 Section::Controller(mut controller) if controller.products & products != 0 => {
@@ -178,32 +228,32 @@ impl Table {
                         controller.clips.retain(|clip| {
                             clip_key(&clip.name, clip.products).map_or(true, &exists)
                         });
-                        cycles.insert(
-                            name_hash(&controller.name),
-                            Arc::new(Cycle::controller(controller)),
-                        );
+                        names.insert(name_hash(&controller.name), table.cycles.len());
+                        table.cycles.push(Cycle::controller(controller));
                     }
                 }
                 Section::Style(style) if style.products & products != 0 => {
+                    let style_id = style.name.as_deref().map_or(0, name_hash);
                     let mut rows = Vec::new();
                     for row in style.variants.into_iter().filter(|v| v.direction.is_none()) {
-                        let cycle = row
-                            .cycle
-                            .as_deref()
-                            .map(|name| resolve(&mut cycles, name, row.products, &exists));
-                        rows.push(Variant {
-                            profile: Profile::row(&row),
-                            cycle,
-                        });
+                        rows.push(table.variant(style_id, row, &mut names, &exists));
                     }
-                    table
-                        .styles
-                        .insert(style.name.as_deref().map_or(0, name_hash), rows);
+                    table.styles.insert(style_id, rows);
                 }
+                Section::Progression(chain) => table
+                    .progressions
+                    .push(chain.into_iter().map(Member::from).collect()),
                 _ => {}
             }
         }
         Ok(table)
+    }
+
+    fn choose(&self, style: u32, requested: Profile) -> Option<&Variant> {
+        self.styles
+            .get(&style)?
+            .iter()
+            .min_by_key(|row| requested.score(row.profile))
     }
 
     fn speed(
@@ -212,30 +262,35 @@ impl Table {
         measure: impl Fn(Tgi, bool) -> Result<Motion, Unsupported>,
     ) -> Result<f32, Unsupported> {
         let requested = Profile::requested(spec);
-        let select = |style| {
-            self.styles
-                .get(&style)?
-                .iter()
-                .min_by_key(|row| requested.score(row.profile))?
-                .cycle
-                .as_ref()
-        };
+        let select = |style| self.choose(style, requested)?.phases.get(&Phase::Cycle);
         let cycle = select(spec[0]).or_else(|| select(0));
-        cycle.map_or(Ok(5.), |cycle| cycle.speed(measure))
+        cycle.map_or(Ok(5.), |&index| self.cycles[index].speed(measure))
     }
 }
 
 /// The product mask and the player's VFS are fixed for a mounted process.
-pub(super) fn speed(spec: [u32; 4]) -> Result<f32, Unsupported> {
-    static TABLE: OnceLock<Result<Table, Unsupported>> = OnceLock::new();
+fn table() -> Result<&'static Arc<Table>, Unsupported> {
+    static TABLE: OnceLock<Result<Arc<Table>, Unsupported>> = OnceLock::new();
     let products = crate::resources::installed_product_flags();
     if products == 0 {
         return Err(Unsupported);
     }
     let vfs = crate::resources::player_vfs().map_err(|_| Unsupported)?;
     TABLE
-        .get_or_init(|| Table::load(vfs, products))
+        .get_or_init(|| Table::load(vfs, products).map(Arc::new))
         .as_ref()
-        .map_err(|_| Unsupported)?
-        .speed(spec, clip_speed::motion)
+        .map_err(|_| Unsupported)
+}
+
+pub(super) fn speed(spec: [u32; 4]) -> Result<f32, Unsupported> {
+    table()?.speed(spec, clip_speed::motion)
+}
+
+pub(super) fn animated(
+    spec: [u32; 4],
+    flags: u32,
+    rear: f32,
+    previous: Option<&Animated>,
+) -> Result<Animated, Unsupported> {
+    table()?.animated(spec, flags, rear, previous, clip_speed::motion)
 }

@@ -16,6 +16,8 @@ type Register = extern "system" fn(*mut c_void) -> i32;
 type Finished = extern "system" fn(u64) -> i32;
 static CALLBACKS: OnceLock<(Register, Finished)> = OnceLock::new();
 
+pub(in crate::saved_native_reader) const ROUTE_PRIORITY: u32 = 10_000;
+
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "system" fn oh_animation_enable_finished(
@@ -161,6 +163,8 @@ impl Actor {
 /// request replaces the one pending successor, leaving the current pose intact.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Track {
+    // A route controller already sampled this priority for the current tick.
+    route: Option<u64>,
     current: Option<Actor>,
     next: Option<Actor>,
     // The SACS actor holds only a weak reference. Finishing or replacing
@@ -224,13 +228,47 @@ impl AnimationTracks {
     fn replace(&mut self, priority: u32, actor: Option<Actor>, clip: Option<Tgi>) {
         let track = Track {
             current: actor,
-            next: None,
-            sacs: None,
+            ..Track::default()
         };
         if let Some(previous) = self.playback.tracks.insert(priority, track) {
             self.playback.finished += previous.cancellations();
         }
         replace_sample(&mut self.samples, &mut self.occupied, priority, clip);
+    }
+
+    pub(in crate::saved_native_reader) fn owns_route(&self, run: u64) -> bool {
+        self.playback
+            .tracks
+            .get(&ROUTE_PRIORITY)
+            .is_some_and(|track| track.route == Some(run))
+    }
+
+    /// Install each controller only once. A yielding PlayAnimation call may
+    /// enqueue a successor between two route updates.
+    pub(in crate::saved_native_reader) fn route_samples(&mut self, run: u64, pose: &[SimSampleV1]) {
+        if !self.owns_route(run) {
+            let track = Track {
+                route: Some(run),
+                ..Track::default()
+            };
+            if let Some(previous) = self.playback.tracks.insert(ROUTE_PRIORITY, track) {
+                self.playback.finished += previous.cancellations();
+            }
+        }
+        self.occupied.insert(ROUTE_PRIORITY);
+        let mut updated = self.samples.to_vec();
+        updated.retain(|sample| sample.priority != ROUTE_PRIORITY);
+        updated.extend_from_slice(pose);
+        updated.sort_by_key(|sample| sample.priority);
+        self.samples = updated.into();
+    }
+
+    pub(in crate::saved_native_reader) fn release_route(&mut self, run: u64) {
+        if let Some(track) = self.playback.tracks.get_mut(&ROUTE_PRIORITY) {
+            if track.route == Some(run) {
+                track.route = None;
+            }
+        }
     }
 
     pub(super) fn hold(&mut self, priority: u32, key: Tgi) {
@@ -313,6 +351,9 @@ impl AnimationTracks {
 
     pub(in crate::saved_native_reader) fn advance(&mut self, seconds: f32) {
         for (&priority, track) in &mut self.playback.tracks {
+            if track.route.is_some() {
+                continue;
+            }
             // A track tests remaining time before forwarding the interval to
             // its actor. The last evaluation survives as the held pose.
             if let Some(current) = &mut track.current {

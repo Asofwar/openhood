@@ -13,7 +13,7 @@ fn reads_only_direct_motion_records_in_document_order() {
         <Variant age="child" gender="female" species="cat" cycle="slide"/>
         <Variant direction="up" productflags="16"/>
       </Style>
-      <WalkstyleProgressions><Progression><Style name="ignore"/></Progression></WalkstyleProgressions>
+      <Other><Progression><Style name="ignore"/></Progression></Other>
       <Defaults><Variant/></Defaults>
     </LocomotionConfig>"#;
     let sections = parse(input).unwrap();
@@ -48,6 +48,52 @@ fn reads_only_direct_motion_records_in_document_order() {
     assert_eq!(defaults.name, None);
     assert_eq!(defaults.products, 1);
     assert_eq!(defaults.variants[0].cycle, None);
+}
+
+#[test]
+fn stores_animation_phases_and_keeps_progression_references_separate() {
+    let sections = parse(
+        br#"<LocomotionConfig>
+      <MoveController name="one" rig="body" classifiers="md">
+        <Clip name="side" move_side="left" turn_side="right"/>
+      </MoveController>
+      <WalkstyleProgressions>
+        <Progression productflags="8">
+          <Style name="first" skipFor="cd, cc"/>
+          <Style name="second"></Style>
+        </Progression>
+        <Other><Style name="hidden"/></Other>
+        <Progression/>
+      </WalkstyleProgressions>
+      <Style name="first">
+        <Variant start="begin" cycle="repeat" stop="end" emergency_stop="brake"
+           speedinto="fast" slowoutof="slow" step="one" turn="pivot" disablePoseModification="false"/>
+      </Style>
+    </LocomotionConfig>"#,
+    )
+    .unwrap();
+    let [Section::Controller(controller), Section::Progression(chain), Section::Progression(empty), Section::Style(style)] =
+        sections.as_slice()
+    else {
+        panic!("unexpected sections")
+    };
+    assert_eq!(controller.clips[0].move_side, Some(Side::Left));
+    assert_eq!(controller.clips[0].turn_side, Some(Side::Right));
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0].name, "first");
+    assert_eq!(chain[0].skip_for.as_deref(), Some("cd, cc"));
+    assert_eq!(chain[1].name, "second");
+    assert_eq!(chain[1].skip_for, None);
+    assert!(empty.is_empty());
+    let variant = &style.variants[0];
+    assert_eq!(variant.start.as_deref(), Some("begin"));
+    assert_eq!(variant.stop.as_deref(), Some("end"));
+    assert_eq!(variant.emergency_stop.as_deref(), Some("brake"));
+    assert_eq!(variant.speed_into.as_deref(), Some("fast"));
+    assert_eq!(variant.slow_out_of.as_deref(), Some("slow"));
+    assert_eq!(variant.step.as_deref(), Some("one"));
+    assert_eq!(variant.turn.as_deref(), Some("pivot"));
+    assert!(variant.disable_pose_modification);
 }
 
 #[test]

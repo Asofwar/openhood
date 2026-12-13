@@ -19,6 +19,14 @@ pub const KEY: oh_dbpf::Tgi = oh_dbpf::Tgi {
 pub enum Section {
     Controller(Controller),
     Style(Style),
+    Progression(Vec<StyleRef>),
+}
+
+/// One step of a walkstyle progression, before age and species filtering.
+#[derive(Debug)]
+pub struct StyleRef {
+    pub name: String,
+    pub skip_for: Option<String>,
 }
 
 /// Group of motion clips and the axes used to select among them.
@@ -45,6 +53,7 @@ pub struct Clip {
     pub products: u32,
     pub mirror: bool,
     pub pivot: bool,
+    pub move_side: Option<Side>,
     pub turn_side: Option<Side>,
     pub allow_blend_up: bool,
 }
@@ -57,7 +66,7 @@ pub struct Style {
     pub variants: Vec<Variant>,
 }
 
-/// Variant selectors and the optional motion cycle reference.
+/// Variant selectors and optional motion references used at route start.
 #[derive(Debug)]
 pub struct Variant {
     pub age: Option<String>,
@@ -65,7 +74,15 @@ pub struct Variant {
     pub species: Option<String>,
     pub direction: Option<String>,
     pub products: u32,
+    pub start: Option<String>,
     pub cycle: Option<String>,
+    pub stop: Option<String>,
+    pub emergency_stop: Option<String>,
+    pub step: Option<String>,
+    pub turn: Option<String>,
+    pub speed_into: Option<String>,
+    pub slow_out_of: Option<String>,
+    pub disable_pose_modification: bool,
 }
 
 /// Structural or field errors without a copy of the source document.
@@ -101,6 +118,14 @@ impl Attributes {
 
     fn required(&mut self, name: &str) -> Result<String, Error> {
         self.take(name).ok_or(Error::Missing)
+    }
+
+    fn side(&mut self, name: &str) -> Option<Side> {
+        match self.take(name).as_deref() {
+            Some("left") => Some(Side::Left),
+            Some("right") => Some(Side::Right),
+            _ => None,
+        }
     }
 
     fn products(&mut self, inherited: u32) -> Result<u32, Error> {
@@ -148,11 +173,8 @@ impl Attributes {
                         products: self.products(controller.products)?,
                         mirror: self.take("mirror").is_some(),
                         pivot: self.take("is_pivot").is_some(),
-                        turn_side: match self.take("turn_side").as_deref() {
-                            Some("left") => Some(Side::Left),
-                            Some("right") => Some(Side::Right),
-                            _ => None,
-                        },
+                        move_side: self.side("move_side"),
+                        turn_side: self.side("turn_side"),
                         allow_blend_up: self.take("allow_blend_up").as_deref() != Some("false"),
                     });
                 }
@@ -163,7 +185,19 @@ impl Attributes {
                 species: self.take("species"),
                 direction: self.take("direction"),
                 products: self.products(style.products)?,
+                start: self.take("start"),
                 cycle: self.take("cycle"),
+                stop: self.take("stop"),
+                emergency_stop: self.take("emergency_stop"),
+                step: self.take("step"),
+                turn: self.take("turn"),
+                speed_into: self.take("speedinto"),
+                slow_out_of: self.take("slowoutof"),
+                disable_pose_modification: self.take("disablePoseModification").is_some(),
+            }),
+            (Section::Progression(chain), b"Style") => chain.push(StyleRef {
+                name: self.required("name")?,
+                skip_for: self.take("skipFor"),
             }),
             _ => {}
         }
@@ -180,6 +214,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Section>, Error> {
     let mut reader = Reader::from_str(text.strip_prefix('\u{feff}').unwrap_or(text));
     let mut rows = Vec::new();
     let mut section = None;
+    let mut in_progressions = false;
     let mut depth = 0usize;
     let mut root = false;
     loop {
@@ -197,12 +232,19 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Section>, Error> {
                     }
                     0 => root = true,
                     1 => {
+                        in_progressions = open && tag.name().as_ref() == b"WalkstyleProgressions";
                         section = attributes.section(tag.name().as_ref())?;
                         if !open {
                             rows.extend(section.take());
                         }
                     }
-                    2 => {
+                    2 if in_progressions && tag.name().as_ref() == b"Progression" => {
+                        section = Some(Section::Progression(Vec::new()));
+                        if !open {
+                            rows.extend(section.take());
+                        }
+                    }
+                    d if d == 2 + usize::from(in_progressions) => {
                         if let Some(parent) = &mut section {
                             attributes.child(parent, tag.name().as_ref())?;
                         }
@@ -213,7 +255,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Section>, Error> {
             }
             Event::End(_) => {
                 depth = depth.checked_sub(1).ok_or(Error::Invalid)?;
-                if depth == 1 {
+                if depth == 1 + usize::from(in_progressions) {
                     rows.extend(section.take());
                 }
             }

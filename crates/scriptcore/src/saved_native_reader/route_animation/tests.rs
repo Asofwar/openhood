@@ -69,6 +69,7 @@ fn bicycle_uses_live_steering_and_leaves_sacs_drivers_alone() {
     assert_eq!(state.age_species(), 0);
     let spec = [0x0102_0304u32, 2, 0x2000, 0x400];
     let bytes = std::array::from_fn(|i| spec[i / 4].to_le_bytes()[i % 4]);
+    assert_eq!(decode_spec(bytes), spec);
     apply(reader, guid, &mut state, bytes, 0, true, None).unwrap();
     assert_eq!(state.spec, spec);
     assert_eq!(state.age_species(), 0x402);

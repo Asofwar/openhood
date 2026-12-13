@@ -175,7 +175,7 @@ fn only_the_paddleboat_steers_its_front_with_the_prediction() {
         let mut animation = Animation::default();
         animation.speed = 1.;
         animation.acceleration = 4.;
-        let mut motion = Motion::new(body, &animation, options);
+        let mut motion = Motion::new(body, &animation, options).unwrap();
         assert_eq!(motion.distance(), 0.);
         let progress = motion
             .step(&corner(), 0.25, None, [0., 0., -2.], [0., 0., 0., 1.])
@@ -190,4 +190,17 @@ fn only_the_paddleboat_steers_its_front_with_the_prediction() {
     close(step(Body::Paddleboat, 1 << 53), direct);
     let d = 0.25 / (0.25f32 * 0.25 + 0.05 * 0.05).sqrt();
     close(step(Body::Paddleboat, 0), [0.25 * d, 0., 0.05 * d]);
+}
+
+#[test]
+fn animated_motion_uses_the_last_valid_span_at_a_corner_and_never_extrapolates() {
+    let mut p = Prediction::new(&Animation::default(), 0);
+    p.points = vec![[0., 0., -3.], [0.; 3], [0., 0., 1.], [2., 0., 1.]];
+    p.first = 1;
+    assert_eq!(p.travel(1.), Some(([0., 0., 1.], [0., 0., 1.])));
+    assert_eq!(p.travel(1.5), Some(([0.5, 0., 1.], [1., 0., 0.])));
+    assert_eq!(p.travel(3.), Some(([2., 0., 1.], [1., 0., 0.])));
+    assert_eq!(p.travel(3.01), None);
+    p.bypass = true;
+    assert_eq!(p.travel(1.), None);
 }

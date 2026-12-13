@@ -7,7 +7,7 @@ fn start_motion(body: Body, speed: f32, acceleration: f32) -> Motion {
     let mut animation = Animation::default();
     animation.speed = speed;
     animation.acceleration = acceleration;
-    Motion::new(body, &animation, 0)
+    Motion::new(body, &animation, 0).unwrap()
 }
 
 fn straight(length: f32) -> RoutingPath {
@@ -164,3 +164,5 @@ fn a_missing_path_does_not_consume_the_initial_projection() {
         .unwrap();
     assert_eq!(step.distance, 2.25);
 }
+
+mod animated;

@@ -173,6 +173,27 @@ impl Prediction {
         Ok(())
     }
 
+    /// Root motion consumes complete spans and the first enclosing endpoint.
+    /// Falling off the forecast returns control to the original path.
+    pub(super) fn travel(&self, mut left: f32) -> Option<(Point, Point)> {
+        if self.bypass {
+            return None;
+        }
+        for pair in self.points.get(self.first..)?.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            let span = length(from, to);
+            if span <= f32::EPSILON {
+                continue;
+            }
+            left -= span;
+            if left <= 0. {
+                let t = (-left / span).clamp(0., 1.);
+                return Some((advance(to, delta(to, from), t), unit(from, to)));
+            }
+        }
+        None
+    }
+
     /// Distances before the current reference do not participate in motion.
     pub(super) fn target(&self, distance: f32) -> Option<Point> {
         let active = self.points.get(self.first..)?;
