@@ -297,6 +297,95 @@ fn tgi(bytes: &mut Vec<u8>, key: Tgi) {
     bytes.extend(key.instance.to_le_bytes());
 }
 
+fn cached<'a>(
+    parts: &'a [(Tgi, u32, Vec<u16>)],
+    face_blends: &'a [(Tgi, f32)],
+) -> presets::BuilderOutfit<'a> {
+    presets::BuilderOutfit {
+        uniform_components: 0x10ab_1234_5678_9def,
+        age_gender_species: 0x1180_2410,
+        skin_tone: key(types::TONE, 40),
+        skin_tone_index: 0.25,
+        morph_weights: [0.5, 0.75, 0.0, 0.125],
+        secondary_normal_map_weights: [0.125, 0.625],
+        hair_colors: [0xff80_1000, 0xff04_0506, 0xff08_090a],
+        num_curls: 4.5,
+        curl_pixel_radius: 1.125,
+        fur_map: key(types::DDS, 30),
+        parts,
+        face_blends,
+    }
+}
+
+#[test]
+fn builder_outfit_roundtrips_the_wide_directory_and_empty_xml_slots() {
+    let part = key(types::CASP, 11);
+    let xml: Vec<_> = "<preset value='Ω🌱'/>".encode_utf16().collect();
+    let parts = [(part, 3, xml.clone()), (part, 3, Vec::new())];
+    let blends = [(key(types::FACE, 5), 0.0), (key(types::PET_BLEND, 7), -0.5)];
+    let source = cached(&parts, &blends);
+    let bytes = source.encode().unwrap();
+    let parsed = presets::parse_simo(&bytes).unwrap();
+    assert_eq!(parsed.version, 21);
+    assert_eq!(parsed.uniform_components, source.uniform_components);
+    assert_eq!(parsed.appearance.age_gender_species(), 0x2410);
+    assert_eq!(parsed.appearance.skin_tone, Some(source.skin_tone));
+    assert_eq!(
+        parsed.appearance.skin_tone_position,
+        Some(source.skin_tone_index)
+    );
+    assert_eq!(parsed.appearance.body_weights, Some([0.5, 0.75, 0.0]));
+    assert_eq!(parsed.appearance.morph_d, Some(0.125));
+    assert_eq!(parsed.appearance.muscle, Some(0.125));
+    assert_eq!(parsed.appearance.breast, Some(0.625));
+    assert_eq!(parsed.appearance.hair_colors, Some(source.hair_colors));
+    assert_eq!(parsed.appearance.num_curls, Some(4.5));
+    assert_eq!(parsed.appearance.curl_pixel_radius, Some(1.125));
+    assert_eq!(parsed.appearance.fur_map, Some(source.fur_map));
+    assert_eq!(parsed.xml.len(), 2);
+    assert_eq!(
+        parsed.xml[0].xml_utf16le,
+        xml.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()
+    );
+    assert!(parsed.xml[1].xml_utf16le.is_empty());
+    assert_eq!(parsed.parts.len(), 2);
+    for slot in &parsed.parts {
+        assert_eq!(slot.key, Some(part));
+        assert_eq!(slot.category, Some(3));
+        assert_eq!(slot.material_pairs, [[None, None]; 5]);
+    }
+    assert_eq!(parsed.face_blends.len(), 1);
+    assert_eq!(parsed.face_blends[0].key, Some(blends[1].0));
+    assert_eq!(parsed.face_blends[0].weight, -0.5);
+    let mut directory = 4u16.to_le_bytes().to_vec();
+    igt(&mut directory, source.skin_tone);
+    igt(&mut directory, part);
+    directory.extend([0; 16]);
+    igt(&mut directory, blends[1].0);
+    assert!(bytes.ends_with(&directory));
+}
+
+#[test]
+fn builder_outfit_checks_counts_and_uses_indices_beyond_one_byte() {
+    let mut parts = (0..255)
+        .map(|i| (key(types::CASP, i), 1, Vec::new()))
+        .collect::<Vec<_>>();
+    let mut blends = (0..255)
+        .map(|i| (key(types::FACE, i), 0.25))
+        .collect::<Vec<_>>();
+    let bytes = cached(&parts, &blends).encode().unwrap();
+    let value = presets::parse_simo(&bytes).unwrap();
+    assert_eq!(value.parts[254].key, Some(parts[254].0));
+    assert_eq!(value.face_blends[254].key, Some(blends[254].0));
+    parts.push(parts[0].clone());
+    blends.push(blends[0]);
+    assert!(cached(&parts, &[]).encode().is_err());
+    assert!(cached(&[], &blends).encode().is_err());
+    let mut invalid = cached(&[], &[]);
+    invalid.curl_pixel_radius = f32::NAN;
+    assert!(invalid.encode().is_err());
+}
+
 proptest! {
     #[test]
     fn malformed_presets_do_not_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {

@@ -4,6 +4,9 @@ use oh_dbpf::Tgi;
 
 use crate::{character_materials, types};
 
+mod builder;
+pub use builder::BuilderOutfit;
+
 /// Failure while reading a dependency-bearing record.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -50,6 +53,7 @@ pub struct OutfitPart {
 #[derive(Debug)]
 pub struct Outfit {
     pub version: u32,
+    pub uniform_components: u64,
     pub appearance: Appearance,
     pub parts: Vec<OutfitPart>,
     pub face_blends: Vec<FaceBlend>,
@@ -96,6 +100,7 @@ pub struct Appearance {
     pub species: Option<u32>,
     /// Slider values for the heavy, fit and thin body blends respectively.
     pub body_weights: Option<[f32; 3]>,
+    pub morph_d: Option<f32>,
     pub skin_tone: Option<Tgi>,
     pub skin_tone_position: Option<f32>,
     pub hair_tone: Option<Tgi>,
@@ -103,6 +108,8 @@ pub struct Appearance {
     pub hair_colors: Option<[u32; 3]>,
     pub muscle: Option<f32>,
     pub breast: Option<f32>,
+    pub num_curls: Option<f32>,
+    pub curl_pixel_radius: Option<f32>,
     pub fur_map: Option<Tgi>,
 }
 
@@ -322,17 +329,21 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
     }
     Ok(Outfit {
         version: 7,
+        uniform_components: u64::MAX,
         appearance: Appearance {
             age,
             gender,
             species: Some(species),
             body_weights: None,
+            morph_d: None,
             skin_tone,
             skin_tone_position: None,
             hair_tone,
             hair_colors: None,
             muscle: None,
             breast: None,
+            num_curls: None,
+            curl_pixel_radius: None,
             fur_map: None,
         },
         parts,
@@ -362,6 +373,17 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
     let mut dependencies: Vec<_> = keys.iter().copied().flatten().collect();
     let mut body = Reader(body, "SIMO body");
     let (xml, binary_presets) = read_outfit_prefix(&mut body, version)?;
+    let uniform_components = if version >= 14 {
+        let mask = u64::from_le_bytes(body.array()?);
+        if version < 19 && mask != u64::MAX {
+            // The old high flags were moved up twelve positions.
+            (mask & 0x0000_ffff_ffff_ffff) | ((mask & 0xffff_0000_0000_0000) << 12)
+        } else {
+            mask
+        }
+    } else {
+        u64::MAX
+    };
     let appearance = read_appearance(&mut body, version, &keys)?;
     dependencies.extend(appearance.fur_map);
 
@@ -400,6 +422,7 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
     }
     Ok(Outfit {
         version,
+        uniform_components,
         appearance,
         parts,
         face_blends,
@@ -444,9 +467,6 @@ fn read_outfit_prefix(
                 .ok_or(Error::Invalid("SIMO prefix word count"))?,
         )?;
     }
-    if version >= 14 {
-        body.skip(8)?;
-    }
     Ok((presets, binary))
 }
 
@@ -479,9 +499,12 @@ fn read_appearance(
         body.float("SIMO fitness")?,
         body.float("SIMO body weight")?,
     ];
-    if version >= 9 {
+    if version == 9 {
         body.skip(4)?;
     }
+    let morph_d = (version >= 10)
+        .then(|| body.word().map(f32::from_bits))
+        .transpose()?;
     let age = body.word()?;
     let gender = body.word()?;
     let species = body.word()?;
@@ -499,12 +522,15 @@ fn read_appearance(
         gender,
         species: Some(species),
         body_weights: Some(body_weights),
+        morph_d,
         skin_tone,
         skin_tone_position: Some(skin_tone_position),
         hair_tone,
         hair_colors: None,
         muscle: None,
         breast: None,
+        num_curls: None,
+        curl_pixel_radius: None,
         fur_map: None,
     };
     match version {
@@ -519,7 +545,8 @@ fn read_appearance(
             }
             appearance.hair_colors = Some([body.word()?, body.word()?, body.word()?]);
             if version >= 19 {
-                body.skip(8)?;
+                appearance.num_curls = Some(f32::from_bits(body.word()?));
+                appearance.curl_pixel_radius = Some(f32::from_bits(body.word()?));
             }
             if version >= 20 {
                 appearance.fur_map = body.tgi()?;

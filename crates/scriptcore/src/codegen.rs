@@ -814,6 +814,14 @@ fn native_forwarder(
                 Scalar("u32"), &[AbiKind::Aggregate(16)],
                 "crate::resources::sim_outfit_load(_arg0.0)",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitUncacheImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(16)],
+                "crate::outfit_cache::uncache(_arg0.0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitAddRefImpl") => (
+                Void, &[AbiKind::Aggregate(16)],
+                "crate::outfit_cache::add_ref(_arg0.0);",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_GetRigKeyImpl") => (
                 AbiKind::Aggregate(16), &[Scalar("u32")],
                 "NativeAggregate16(crate::saved_native_reader::sim_rig_key(_arg0))",
@@ -911,6 +919,26 @@ fn native_forwarder(
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetPartPresetImpl") => (
                 Void, &[Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString],
                 "crate::sim_builder::parts::set_preset(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) });",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderCacheOutfitImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u32"), AbiKind::WideString, Scalar("u64"), Scalar("i32")],
+                "NativeAggregate16(crate::sim_builder::cache::save(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) }, _arg2, _arg3 != 0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetSecondaryNormalMapWeightImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32"), Scalar("f32")],
+                "crate::sim_builder::set_secondary_normal_map_weight(_arg0, _arg1, _arg2);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetHairBaseColorImpl") => (
+                Void, &[Scalar("u32"), AbiKind::Aggregate(12)],
+                "crate::sim_builder::set_hair_color(_arg0, 0, crate::native::read_vector3(_arg1.0));",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetHairHaloLowColorImpl") => (
+                Void, &[Scalar("u32"), AbiKind::Aggregate(12)],
+                "crate::sim_builder::set_hair_color(_arg0, 1, crate::native::read_vector3(_arg1.0));",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetHairHaloHighColorImpl") => (
+                Void, &[Scalar("u32"), AbiKind::Aggregate(12)],
+                "crate::sim_builder::set_hair_color(_arg0, 2, crate::native::read_vector3(_arg1.0));",
             ),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetTextureSizeImpl") => (
                 Void, &[Scalar("u32"), Scalar("u32")],

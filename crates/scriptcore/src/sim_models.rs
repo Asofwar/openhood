@@ -778,17 +778,21 @@ pub(crate) mod tests {
     fn outfit(parts: Vec<Tgi>) -> Outfit {
         Outfit {
             version: 21,
+            uniform_components: u64::MAX,
             appearance: Appearance {
                 age: 0x20,
                 gender: 1,
                 species: Some(0x100),
                 body_weights: None,
+                morph_d: None,
                 skin_tone: None,
                 skin_tone_position: None,
                 hair_tone: None,
                 hair_colors: None,
                 muscle: None,
                 breast: None,
+                num_curls: None,
+                curl_pixel_radius: None,
                 fur_map: None,
             },
             parts: parts

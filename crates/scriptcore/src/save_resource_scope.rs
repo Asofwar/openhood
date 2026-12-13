@@ -25,11 +25,18 @@ struct SavedWorld {
     /// manager names it (`Package::vt+0x28` without its directory).
     #[cfg_attr(not(native_stubs), allow(dead_code))]
     file_name: Option<String>,
-    /// Outfits of the Sim service stream, read on first use.
-    outfits: Arc<OnceLock<SavedOutfits>>,
+    /// The Sim service starts with restored outfits and owns new CAS entries.
+    outfits: Arc<OnceLock<Mutex<OutfitTable>>>,
 }
 
 pub(crate) type SavedOutfits = HashMap<Tgi, Arc<[u8]>>;
+type OutfitTable = HashMap<Tgi, CachedOutfit>;
+
+struct CachedOutfit {
+    bytes: Arc<[u8]>,
+    #[cfg(native_stubs)]
+    references: u32,
+}
 
 static SAVED_WORLD: Mutex<Option<SavedWorld>> = Mutex::new(None);
 
@@ -147,25 +154,77 @@ pub(crate) fn contains(key: &Tgi) -> bool {
     }) || saved_outfit(key).is_some()
 }
 
-/// A saved Sim's outfit. TS3W's Sim service reads the outfit chunks and
-/// registers each outfit under its SIMO key (`0x5EF7F0`, `0x5EED90`), so the
-/// key resolves although the world package holds no SIMO resource.
+/// Restored and newly built outfits share the world's Sim service.
+/// Their SIMO keys resolve even without standalone entries in the package.
 fn saved_outfit(key: &Tgi) -> Option<Arc<[u8]>> {
     if key.type_id != types::SIMO {
         return None;
     }
+    with_outfits(|outfits, _| outfits.get(key).map(|outfit| Arc::clone(&outfit.bytes)))?
+}
+
+fn with_outfits<R>(read: impl FnOnce(&mut OutfitTable, &Arc<Package>) -> R) -> Option<R> {
     let mounted = SAVED_WORLD.lock().ok()?;
     let world = mounted.as_ref()?;
-    if let Some(outfits) = world.outfits.get() {
-        return outfits.get(key).cloned();
-    }
     let package = Arc::clone(&world.package);
     let outfits = Arc::clone(&world.outfits);
     drop(mounted);
-    outfits
-        .get_or_init(|| saved_outfits_or_none(&package))
-        .get(key)
-        .cloned()
+    let cache = outfits.get_or_init(|| {
+        let entries = saved_outfits_or_none(&package)
+            .into_iter()
+            .map(|(key, bytes)| {
+                (
+                    key,
+                    CachedOutfit {
+                        bytes,
+                        #[cfg(native_stubs)]
+                        references: 0,
+                    },
+                )
+            })
+            .collect();
+        Mutex::new(entries)
+    });
+    let mut entries = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    Some(read(&mut entries, &package))
+}
+
+/// Keep dynamic keys disjoint from the package, restored outfits and other builders.
+#[cfg(native_stubs)]
+pub(crate) fn add_outfit(package: &Arc<Package>, key: Tgi, bytes: Vec<u8>) -> Result<()> {
+    let bytes = Arc::from(bytes);
+    with_outfits(|outfits, owner| {
+        ensure!(Arc::ptr_eq(owner, package), "outfit world was unloaded");
+        let std::collections::hash_map::Entry::Vacant(slot) = outfits.entry(key) else {
+            anyhow::bail!("outfit key {key} is already registered");
+        };
+        slot.insert(CachedOutfit {
+            bytes,
+            references: 0,
+        });
+        Ok(())
+    })
+    .context("no active world for the outfit")?
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn retain_outfit(key: &Tgi) {
+    if key.type_id == types::SIMO {
+        with_outfits(|outfits, _| {
+            if let Some(outfit) = outfits.get_mut(key) {
+                outfit.references = outfit.references.wrapping_add(1);
+            }
+        });
+    }
+}
+
+/// Explicit removal is independent of the Sim service's save reference count.
+#[cfg(native_stubs)]
+pub(crate) fn uncache_outfit(key: &Tgi) -> bool {
+    key.type_id == types::SIMO
+        && with_outfits(|outfits, _| outfits.remove(key))
+            .flatten()
+            .is_some()
 }
 
 /// The saved outfits of a world package, or none with a log line when its
@@ -216,7 +275,7 @@ fn read_saved_outfits(package: &Package) -> Result<SavedOutfits> {
 /// Keys of one type in the mounted save world.
 #[cfg(native_stubs)]
 pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
-    SAVED_WORLD.lock().map_or_else(
+    let mut keys = SAVED_WORLD.lock().map_or_else(
         |_| Vec::new(),
         |mounted| {
             mounted.as_ref().map_or_else(Vec::new, |world| {
@@ -229,7 +288,11 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
                     .collect()
             })
         },
-    )
+    );
+    if type_id == types::SIMO {
+        with_outfits(|outfits, _| keys.extend(outfits.keys().copied()));
+    }
+    keys
 }
 
 /// Clones the active package for a query that reads several related resources.

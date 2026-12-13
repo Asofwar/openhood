@@ -106,6 +106,8 @@ mod object_audio;
 #[allow(unsafe_code)]
 mod object_factory;
 #[cfg(native_stubs)]
+mod outfit_cache;
+#[cfg(native_stubs)]
 mod photo_resource;
 #[cfg(any(native_stubs, test))]
 mod pond_water;

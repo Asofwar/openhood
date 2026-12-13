@@ -8,6 +8,8 @@ use std::{
 use crate::resource_handle;
 
 pub(crate) mod blends;
+pub(crate) mod cache;
+mod hair;
 pub(crate) mod parts;
 
 const ALL_ATLASES: u32 = 0x1f;
@@ -20,6 +22,8 @@ struct Builder {
     age_gender_species: u32,
     skin_tone: [u8; 16],
     skin_tone_index: f32,
+    secondary_normal_map_weights: [f32; 2],
+    hair_colors: [Option<u32>; 3],
     texture_size: u32,
     use_compression: bool,
     cache_atlases: bool,
@@ -68,6 +72,13 @@ impl Builder {
 
 static BUILDERS: Mutex<BTreeMap<u32, Builder>> = Mutex::new(BTreeMap::new());
 
+/// CAS names and texture keys use bits 16..48 of the full LCG product.
+pub(super) fn next_random(state: &mut u32) -> u32 {
+    let product = u64::from(*state) * 0x41c6_4e6d + 0x3039;
+    *state = product as u32;
+    (product >> 16) as u32
+}
+
 pub(crate) fn create() -> u32 {
     let handle = resource_handle::allocate();
     if handle != 0 {
@@ -115,6 +126,22 @@ pub(crate) fn set_skin_tone_index(handle: u32, index: f32) {
         b.skin_tone_index = index;
         b.dirty_atlases[0] |= ALL_ATLASES;
         b.dirty |= 0x102;
+    });
+}
+
+pub(crate) fn set_secondary_normal_map_weight(handle: u32, index: u32, weight: f32) {
+    with(handle, |b| {
+        if let Some(slot) = b.secondary_normal_map_weights.get_mut(index as usize) {
+            *slot = weight;
+            b.dirty |= 0x1_0000;
+        }
+    });
+}
+
+pub(crate) fn set_hair_color(handle: u32, slot: usize, color: [f32; 3]) {
+    with(handle, |b| {
+        b.hair_colors[slot] = Some(hair::pack(color));
+        b.dirty |= 0x104;
     });
 }
 
@@ -266,6 +293,27 @@ mod tests {
         }
         assert_eq!(texture_size(other), 512);
         free(other);
+    }
+
+    #[test]
+    fn surface_properties_survive_a_part_clear_and_do_not_touch_atlas_masks() {
+        let h = create();
+        set_secondary_normal_map_weight(h, u32::MAX, 1.);
+        assert!(!is_dirty(h));
+        set_secondary_normal_map_weight(h, 0, -0.5);
+        set_secondary_normal_map_weight(h, 1, 1.25);
+        set_hair_color(h, 1, [1., 0., 0.5]);
+        set_hair_color(h, 2, [0., 1., 0.]);
+        with(h, |b| {
+            assert_eq!(b.dirty_atlases, [0; 2]);
+            assert_eq!(b.dirty, 0x1_0104);
+        });
+        parts::clear(h, true, std::ptr::null_mut());
+        with(h, |b| {
+            assert_eq!(b.secondary_normal_map_weights, [-0.5, 1.25]);
+            assert_eq!(b.hair_colors, [None, Some(0xffff_0080), Some(0xff00_ff00)]);
+        });
+        free(h);
     }
 
     #[test]
