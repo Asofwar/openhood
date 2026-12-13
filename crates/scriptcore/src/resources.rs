@@ -298,7 +298,7 @@ pub(crate) fn managed_key(bytes: [u8; 16]) -> Tgi {
     }
 }
 
-fn managed_key_bytes(key: Option<Tgi>) -> [u8; 16] {
+pub(crate) fn managed_key_bytes(key: Option<Tgi>) -> [u8; 16] {
     let mut bytes = [0; 16];
     if let Some(key) = key {
         bytes[..4].copy_from_slice(&key.type_id.to_le_bytes());
