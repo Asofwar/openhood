@@ -1176,6 +1176,9 @@ fn native_forwarder(
                 Scalar("i32"), &[AbiKind::WideString, Scalar("i32")],
                 "crate::device_config::get_property(unsafe { crate::wide_path(_arg0) }, _arg1)",
             ),
+            ("ScriptCore.DownloadContent", "DownloadContent_GenerateGUIDImpl") => (
+                Scalar("u64"), &[], "crate::download_content::generate_guid()",
+            ),
             ("ScriptCore.World", "World_IsEditInGameFromWBModeImpl") => (Scalar("i8"), &[], "0"),
             ("ScriptCore.World", "World_GetLotLocationImpl") => (
                 Scalar("u64"), &[AbiKind::Aggregate(12), Pointer, Scalar("i32")],
@@ -3316,6 +3319,13 @@ mod tests {
                 "void",
                 json!([{"name":"outfit","kind":"aggregate:16"},{"name":"id","kind":"u64"},{"name":"ready","kind":"ptr"},{"name":"callback","kind":"ptr"}]),
                 "component_queries::outfit::set(_arg0.0,_arg1,_arg2)",
+            ),
+            (
+                "ScriptCore.DownloadContent",
+                "DownloadContent_GenerateGUIDImpl",
+                "u64",
+                json!([]),
+                "crate::download_content::generate_guid()",
             ),
             (
                 "ScriptCore.DeviceConfig",
