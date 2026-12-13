@@ -121,7 +121,7 @@ fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported>
 
 fn blocked(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {
     let actor = &reader.routes.followers[&guid];
-    if actor.body != Body::Simple {
+    if !matches!(actor.body, Body::Simple | Body::Animated) {
         return Ok(false);
     }
     let Some(SavedPayload::Route(route)) = reader.payloads.get(actor.slot).and_then(Option::as_ref)
@@ -155,6 +155,73 @@ fn publish_distance(
     Ok(())
 }
 
+fn trace_visibility(
+    reader: &Reader,
+    guid: u64,
+    actor: &Follower,
+    visible: Result<bool, Unsupported>,
+) {
+    let tracks = reader.components.get(&guid).and_then(|c| c.samples());
+    let samples = tracks
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| {
+            format!(
+                "{}:{:08X}:{:016X}@{}",
+                s.priority, s.clip_group, s.clip_instance, s.seconds
+            )
+        })
+        .collect::<Vec<_>>();
+    let _ = writeln!(
+        std::io::stderr(),
+        "ROUTE_VISIBILITY slot={} follower={guid:016X} body={:?} visible={visible:?} speed={} distance={} tracks=[{}]",
+        actor.slot, actor.body, actor.animation.speed, actor.motion.distance(), samples.join(",")
+    );
+}
+
+fn refresh_visibility(reader: &mut Reader, guid: u64) -> Result<(), Unsupported> {
+    if !reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h))
+        .is_some_and(|object| object.spatial.steering_kind == 1)
+    {
+        return Ok(());
+    }
+    let actor = &reader.routes.followers[&guid];
+    let visible = camera::steering_visible(reader, guid);
+    if reader.routes.trace.is_some() {
+        trace_visibility(reader, guid, actor, visible);
+    }
+    let next = Body::select(1, visible?);
+    if next == actor.body {
+        return Ok(());
+    }
+    let mut animation = actor.animation.clone();
+    let mut motion = if next == Body::Animated {
+        animation.enable_animated(actor.flags)?;
+        let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
+        actor.motion.show(
+            &animation,
+            actor.options,
+            path,
+            transform(reader, guid)?.position,
+        )?
+    } else {
+        actor
+            .motion
+            .hide(&animation, actor.options, actor.stop.mode.is_none())
+    };
+    motion.setup(reader, guid)?;
+    let actor = reader.routes.followers.get_mut(&guid).ok_or(Unsupported)?;
+    actor.body = next;
+    actor.motion = motion;
+    actor.animation = animation;
+    route_animation::set_body(reader, guid, next == Body::Simple);
+    Ok(())
+}
+
 fn changes(reader: &mut Reader, guid: u64, seconds: f32) -> Result<Vec<[u32; 2]>, Unsupported> {
     let actor = &reader.routes.followers[&guid];
     let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
@@ -184,18 +251,57 @@ fn advance(
     let actor = &reader.routes.followers[&guid];
     let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
     let mut motion = actor.motion.clone();
+    let owned = reader
+        .components
+        .get_mut(&guid)
+        .and_then(|c| c.animation_mut())
+        .is_some_and(|tracks| tracks.owns_route(actor.run));
+    motion.reconcile(owned);
     if actor.body != Body::Simple {
         motion.controller_index(path)?;
     }
     let p = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation)?;
     let lost = placement::apply(reader, guid, p.position, p.rotation)?;
     let actor = reader.routes.followers.get_mut(&guid).ok_or(Unsupported)?;
+    if let Some(samples) = motion.take_samples() {
+        if reader.routes.trace.is_some() {
+            if let Some(track) = motion.timeline().and_then(|line| line.trace()) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "ROUTE_TRACK slot={} follower={guid:016X} body={:?} phase={} clock={} duration={} mirror={} clip_mirrors={:?} rate={} gain={}",
+                    actor.slot, actor.body, track.phase, track.clock, track.duration, track.mirror,
+                    track.constituents, track.rate, track.gain
+                );
+            }
+        }
+        reader
+            .components
+            .get_mut(&guid)
+            .and_then(|c| c.animation_mut())
+            .ok_or(Unsupported)?
+            .route_samples(actor.run, &samples);
+    }
+    if motion.detached_idle() {
+        if let Some(tracks) = reader
+            .components
+            .get_mut(&guid)
+            .and_then(|c| c.animation_mut())
+        {
+            tracks.release_route(actor.run);
+        }
+    }
     actor.motion = motion;
     publish_distance(&mut reader.payloads, actor, p.distance)?;
     let notice = if p.stopped {
         Some(Notice::Stopped(2))
     } else if p.finished {
-        Some(Notice::Stopped(3))
+        Some(Notice::Stopped(
+            if actor.body == Body::Animated && actor.index + 1 == actor.paths.len() {
+                6
+            } else {
+                3
+            },
+        ))
     } else if reader
         .routes
         .intervals
@@ -293,7 +399,11 @@ impl Run {
         seconds: f32,
         send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
     ) -> Result<(), Unsupported> {
-        if self.with(|r| blocked(r, self.guid))? == Some(true) {
+        if self.with(|r| {
+            refresh_visibility(r, self.guid)?;
+            blocked(r, self.guid)
+        })? == Some(true)
+        {
             self.report(Notice::Obstructed, send)?;
         }
         let Some(changes) = self.with(|r| changes(r, self.guid, seconds))? else {
@@ -341,6 +451,13 @@ impl Run {
                     .then(|| self.event(r, Notice::Destination))
                     .transpose()?;
                 route_animation::clear_body(r, self.guid);
+                if let Some(tracks) = r
+                    .components
+                    .get_mut(&self.guid)
+                    .and_then(|c| c.animation_mut())
+                {
+                    tracks.release_route(self.id);
+                }
                 r.routes.followers.remove(&self.guid);
                 Ok(event)
             })?;

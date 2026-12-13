@@ -1,0 +1,291 @@
+use super::*;
+use crate::saved_native_reader::route_animation::{
+    clip_speed::{interval, Motion},
+    locomotion::clip_key,
+};
+use oh_formats::clip::{Channel, Clip, Key, Values};
+
+fn resource(key: Tgi) -> Result<Clip<'static>, Unsupported> {
+    let end = if key == clip_key("x_step", 1)? {
+        0.25
+    } else {
+        1.
+    };
+    let keys = [0, 1, 2, 3, 4]
+        .into_iter()
+        .map(|frame| Key {
+            frame,
+            flags: 0,
+            value: [0., 0., end * f32::from(frame) * 0.25],
+        })
+        .collect();
+    Ok(Clip {
+        name: "",
+        frame_count: 5,
+        seconds_per_frame: 0.125,
+        channels: vec![Channel {
+            joint: 0x2af0_a8ae,
+            values: Values::Translation(keys),
+        }],
+    })
+}
+
+fn measure(key: Tgi, mirror: bool) -> Result<Motion, Unsupported> {
+    interval(&resource(key)?, mirror, 0., 0.5)?.measure()
+}
+
+fn timeline(flags: u32) -> Timeline {
+    let xml=br#"<LocomotionConfig><Defaults><Variant start="x_start" cycle="x_cycle" stop="x_stop" turn="x_turn" step="x_step"/></Defaults></LocomotionConfig>"#;
+    let table = Arc::new(Table::read(xml, 1, |_| true).unwrap());
+    let body = table
+        .animated([0, 32, 4096, 0x100], flags, 0., None, measure)
+        .unwrap();
+    Timeline::build(table, body, measure, resource).unwrap()
+}
+
+fn request(remaining: f32) -> Request {
+    Request {
+        remaining,
+        step: remaining,
+        ..Default::default()
+    }
+}
+
+impl Timeline {
+    pub(in crate::saved_native_reader) fn synthetic(flags: u32) -> Self {
+        timeline(flags)
+    }
+}
+
+#[test]
+fn start_repeat_stop_and_the_terminal_sample_are_distinct_frames() {
+    let mut line = timeline(3);
+    for (i, phase) in [Phase::Start, Phase::Cycle, Phase::Stop]
+        .into_iter()
+        .enumerate()
+    {
+        let result = line.frame(request(3. - i as f32), 0.5).unwrap().unwrap();
+        assert_eq!(result.phase, phase);
+        assert_eq!(result.samples[0].seconds, 0.5);
+        assert!((result.delta.position[2] - 1.).abs() < 1e-6);
+    }
+    assert!(line.frame(request(0.), 0.1).unwrap().is_none());
+}
+
+#[test]
+fn no_start_or_stop_at_the_ends_of_a_continuous_route() {
+    let mut line = timeline(0);
+    assert_eq!(
+        line.frame(request(1.), 0.5).unwrap().unwrap().phase,
+        Phase::Cycle
+    );
+    assert!(line.frame(request(0.), 0.1).unwrap().is_none());
+}
+
+#[test]
+fn entry_and_exit_turns_have_different_angular_boundaries() {
+    for (angle, expected) in [(2., Phase::Start), (2.1, Phase::Turn)] {
+        let mut line = timeline(3);
+        let program = Arc::get_mut(&mut line.program).unwrap();
+        program.base.profile.species = 0x300;
+        program.profile.variant.profile.species = 0x300;
+        let mut input = request(3.);
+        input.initial_turn = f32::to_radians(angle);
+        assert_eq!(line.frame(input, 0.05).unwrap().unwrap().phase, expected);
+    }
+    for (angle, expected) in [
+        (15., Phase::Start),
+        (15.1, Phase::Turn),
+        (-90., Phase::Turn),
+    ] {
+        let mut line = timeline(3);
+        let mut input = request(3.);
+        input.initial_turn = f32::to_radians(angle);
+        assert_eq!(line.frame(input, 0.05).unwrap().unwrap().phase, expected);
+    }
+    for sign in [-1., 1.] {
+        let mut input = request(0.);
+        input.final_turn = sign * 2f32.to_radians();
+        let mut line = timeline(3);
+        assert_eq!(line.frame(input, 0.05).unwrap().unwrap().phase, Phase::Turn);
+        input.final_turn = sign * 1.99f32.to_radians();
+        let mut line = timeline(3);
+        assert!(line.frame(input, 0.05).unwrap().is_none());
+    }
+}
+
+#[test]
+fn hidden_time_can_finish_the_current_clip_without_restarting_it() {
+    let mut line = timeline(3);
+    let opening = line.frame(request(6.), 0.125).unwrap().unwrap();
+    assert_eq!(opening.phase, Phase::Start);
+    assert_eq!(line.hidden(0.125).unwrap().unwrap()[0].seconds, 0.25);
+    line.restore();
+    let resumed = line.frame(request(4.75), 0.125).unwrap().unwrap();
+    assert_eq!(resumed.phase, Phase::Start);
+    assert_eq!(resumed.samples[0].seconds, 0.375);
+    line.hidden(0.25).unwrap();
+    line.restore();
+    assert_eq!(
+        line.frame(request(2.), 0.125).unwrap().unwrap().phase,
+        Phase::Cycle
+    );
+}
+
+#[test]
+fn tiny_remainders_are_handled_without_a_zero_length_cycle() {
+    let mut line = timeline(3);
+    assert!(line.frame(request(0.03809), 0.1).unwrap().is_none());
+    let mut line = timeline(3);
+    assert_eq!(
+        line.frame(request(0.0381), 0.1).unwrap().unwrap().phase,
+        Phase::Step
+    );
+}
+
+impl Timeline {
+    pub(in crate::saved_native_reader) fn test_animation(
+        flags: u32,
+    ) -> crate::saved_native_reader::route_animation::Animation {
+        crate::saved_native_reader::route_animation::Animation {
+            animated: Some(timeline(flags).program.profile.clone()),
+            speed: 2.,
+            ..Default::default()
+        }
+    }
+}
+
+#[test]
+fn tracing_reports_mirrored_root_movement_only_on_an_active_track() {
+    let xml=br#"<LocomotionConfig><MoveController name="matched" classifiers="d" rig="x"><Clip name="x_cycle" mirror="true"/></MoveController><Defaults><Variant cycle="matched"/></Defaults></LocomotionConfig>"#;
+    let table = Arc::new(Table::read(xml, 1, |_| true).unwrap());
+    let body = table
+        .animated([0, 32, 4096, 0x100], 0, 0., None, measure)
+        .unwrap();
+    let mut line = Timeline::build(table, body, measure, resource).unwrap();
+    assert!(line.trace().is_none());
+    line.frame(request(1.), 0.125).unwrap().unwrap();
+    let trace = line.trace().unwrap();
+    assert!(trace.mirror);
+    assert_eq!(trace.constituents, [true]);
+    assert_eq!(trace.clock, 0.125);
+    assert_eq!(trace.duration, 0.5);
+    assert_eq!(trace.phase, "Cycle");
+}
+
+fn chain(high: Option<&str>, low: bool) -> Timeline {
+    let alternate = high
+        .map(|name| format!(r#"emergency_stop="{name}""#))
+        .unwrap_or_default();
+    let base = if low {
+        r#"emergency_stop="x_low_stop""#
+    } else {
+        ""
+    };
+    let xml = format!(
+        r#"<LocomotionConfig>
+      <WalkstyleProgressions><Progression>
+        <Style name="low"/><Style name="high"/>
+      </Progression></WalkstyleProgressions>
+      <MoveController name="empty" classifiers="d" rig="x"></MoveController>
+      <Defaults><Variant cycle="x_base" step="x_step"/></Defaults>
+      <Style name="low"><Variant start="x_start" stop="x_stop" turn="x_open" {base}/></Style>
+      <Style name="high"><Variant cycle="x_cycle" speedinto="x_fast" slowoutof="x_slow" turn="x_arrive" stop="x_high_stop" {alternate}/></Style>
+    </LocomotionConfig>"#
+    );
+    let table = Arc::new(Table::read(xml.as_bytes(), 1, |_| true).unwrap());
+    let style = super::super::name_hash("high");
+    let body = table
+        .animated([style, 32, 4096, 0x100], 3, 0., None, measure)
+        .unwrap();
+    Timeline::build(table, body, measure, resource).unwrap()
+}
+
+fn expect_clip(frame: Frame, name: &str) {
+    assert_eq!(
+        frame.samples[0].clip_instance,
+        clip_key(name, 1).unwrap().instance
+    );
+}
+
+#[test]
+fn immediate_stops_overlay_the_current_style_on_the_base_before_selecting_a_phase() {
+    for (high, low, mode, expected) in [
+        (Some("x_rapid"), true, 0, "x_rapid"),
+        (None, true, 0, "x_low_stop"),
+        (Some("empty"), true, 0, "x_high_stop"),
+        (None, false, 0, "x_high_stop"),
+        (Some("x_rapid"), true, 1, "x_high_stop"),
+    ] {
+        let mut line = chain(high, low);
+        expect_clip(line.frame(request(5.), 0.5).unwrap().unwrap(), "x_start");
+        expect_clip(line.frame(request(4.), 0.5).unwrap().unwrap(), "x_fast");
+        expect_clip(line.frame(request(3.), 0.125).unwrap().unwrap(), "x_cycle");
+        let input = Request {
+            stop: Some(mode),
+            ..request(2.75)
+        };
+        expect_clip(line.frame(input, 0.5).unwrap().unwrap(), expected);
+        assert!(line.frame(input, 0.125).unwrap().is_none());
+    }
+}
+
+#[test]
+fn normal_stop_returns_to_the_base_style_before_finishing() {
+    let mut line = chain(Some("x_rapid"), true);
+    for remaining in [5., 4., 3.] {
+        line.frame(request(remaining), 0.5).unwrap().unwrap();
+    }
+    let input = Request {
+        stop: Some(2),
+        ..request(2.)
+    };
+    expect_clip(line.frame(input, 0.5).unwrap().unwrap(), "x_slow");
+    expect_clip(line.frame(input, 0.5).unwrap().unwrap(), "x_stop");
+    assert!(line.frame(input, 0.125).unwrap().is_none());
+}
+
+#[test]
+fn excess_after_a_stop_starts_another_pass_using_the_base_cycle() {
+    let mut line = chain(Some("x_rapid"), true);
+    for remaining in [8., 7., 6., 5., 4., 3., 2., 1.] {
+        line.frame(request(remaining), 0.5).unwrap().unwrap();
+    }
+    let mut exactly = line.clone();
+    let threshold = line.program.profile.step_length * line.program.profile.max_scale;
+    assert!((threshold - 0.25).abs() < f32::EPSILON);
+    let mut above = line.clone();
+    expect_clip(
+        exactly.frame(request(threshold), 0.125).unwrap().unwrap(),
+        "x_step",
+    );
+    expect_clip(
+        above
+            .frame(request(f32::from_bits(threshold.to_bits() + 1)), 0.125)
+            .unwrap()
+            .unwrap(),
+        "x_start",
+    );
+    expect_clip(line.frame(request(3.), 0.5).unwrap().unwrap(), "x_start");
+    expect_clip(line.frame(request(2.), 0.5).unwrap().unwrap(), "x_base");
+    expect_clip(line.frame(request(1.), 0.5).unwrap().unwrap(), "x_stop");
+    assert!(line.frame(request(3.), 0.125).is_err());
+}
+
+#[test]
+fn opening_turn_uses_the_first_style_and_arrival_uses_the_requested_style() {
+    let mut line = chain(Some("x_rapid"), true);
+    let start = Request {
+        initial_turn: 1.,
+        ..request(5.)
+    };
+    expect_clip(line.frame(start, 0.5).unwrap().unwrap(), "x_open");
+    for remaining in [5., 4., 3., 2., 1.] {
+        line.frame(request(remaining), 0.5).unwrap().unwrap();
+    }
+    let arrival = Request {
+        final_turn: -1.,
+        ..request(0.)
+    };
+    expect_clip(line.frame(arrival, 0.5).unwrap().unwrap(), "x_arrive");
+}

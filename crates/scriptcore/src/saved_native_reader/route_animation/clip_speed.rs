@@ -23,22 +23,44 @@ const IDENTITY: Rotation = [0., 0., 0., 1.];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Motion {
+    /// Unrounded end-to-end displacement in metres.
+    pub(super) length: f32,
     /// Controller distance in metres, rounded to the nearest centimetre.
     pub(super) distance: f32,
+    /// Direction of movement relative to the initial forward axis.
+    pub(super) heading: f32,
     /// Signed controller turn, quantized to whole degrees, stored in radians.
     pub(super) angle: f32,
     /// Metres per second from the unrounded length.
     pub(super) speed: f32,
+    /// A blend needs both components of the original movement and its timing.
+    pub(super) delta: Option<Delta>,
 }
 
-pub(super) fn motion(clip: Tgi, mirror: bool) -> Result<Motion, Unsupported> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Delta {
+    pub(super) seconds: f32,
+    pub(super) position: Point,
+    pub(super) rotation: Rotation,
+}
+
+fn data(clip: Tgi) -> Result<std::borrow::Cow<'static, [u8]>, Unsupported> {
     if clip.type_id != types::CLIP {
         return Err(Unsupported);
     }
-    let bytes = crate::object_factory::catalog_resource(clip)
+    crate::object_factory::catalog_resource(clip)
         .map_err(|_| Unsupported)?
-        .ok_or(Unsupported)?;
-    motion_from_bytes(&bytes, mirror)
+        .ok_or(Unsupported)
+}
+
+pub(super) fn root(key: Tgi) -> Result<Clip<'static>, Unsupported> {
+    let bytes = data(key)?;
+    let clip = clip::parse_root_motion(&bytes).map_err(|_| Unsupported)?;
+    Ok(Clip { name: "", ..clip })
+}
+
+pub(super) fn motion(clip: Tgi, mirror: bool) -> Result<Motion, Unsupported> {
+    motion_from_bytes(&data(clip)?, mirror)
 }
 
 pub(super) fn motion_from_bytes(bytes: &[u8], mirror: bool) -> Result<Motion, Unsupported> {
@@ -133,7 +155,7 @@ fn squared_length([x, y, z]: Point) -> f32 {
     (z * z + y * y) + x * x
 }
 
-fn evaluate(clip: &Clip<'_>, mirror: bool) -> Result<Motion, Unsupported> {
+pub(super) fn evaluate(clip: &Clip<'_>, mirror: bool) -> Result<Motion, Unsupported> {
     let duration = (f32::from(clip.frame_count) - 1.) * clip.seconds_per_frame;
     if !duration.is_finite() {
         return Err(Unsupported);
@@ -144,8 +166,25 @@ fn evaluate(clip: &Clip<'_>, mirror: bool) -> Result<Motion, Unsupported> {
             ..Motion::default()
         });
     }
-    let beginning = Frame::default();
-    let end = Frame::at(duration, clip.seconds_per_frame);
+    interval(clip, mirror, 0., duration)?.measure()
+}
+
+pub(super) fn interval(
+    clip: &Clip<'_>,
+    mirror: bool,
+    from: f32,
+    to: f32,
+) -> Result<Delta, Unsupported> {
+    let duration = (f32::from(clip.frame_count) - 1.) * clip.seconds_per_frame;
+    if !duration.is_finite()
+        || !(0. ..=duration).contains(&from)
+        || !(from..=duration).contains(&to)
+    {
+        return Err(Unsupported);
+    }
+    let beginning = Frame::at(from, clip.seconds_per_frame);
+    let end = Frame::at(to, clip.seconds_per_frame);
+    let mut origin_position = [0.; 3];
     let mut orientation = IDENTITY;
     let mut start = NativeTransform {
         position: [0.; 3],
@@ -156,6 +195,7 @@ fn evaluate(clip: &Clip<'_>, mirror: bool) -> Result<Motion, Unsupported> {
     for channel in &clip.channels {
         match &channel.values {
             Values::Translation(keys) => {
+                origin_position = Frame::default().translation(keys)?;
                 start.position = beginning.translation(keys)?;
                 finish.position = end.translation(keys)?;
             }
@@ -175,7 +215,7 @@ fn evaluate(clip: &Clip<'_>, mirror: bool) -> Result<Motion, Unsupported> {
     let inverse = reciprocal(dot(origin, origin));
     let rotation = conjugate(origin).map(|v| v * inverse);
     let reference = NativeTransform {
-        position: rotate_vector(rotation, start.position).map(|v| -v),
+        position: rotate_vector(rotation, origin_position).map(|v| -v),
         rotation,
         parent: None,
     };
@@ -200,26 +240,77 @@ fn evaluate(clip: &Clip<'_>, mirror: bool) -> Result<Motion, Unsupported> {
         movement.rotation[1] = -movement.rotation[1];
         movement.rotation[2] = -movement.rotation[2];
     }
-    let length = squared_length(movement.position).sqrt();
-    let speed = length / duration;
-    let angle = turn(movement.rotation);
-    if !speed.is_finite() || !angle.is_finite() {
-        return Err(Unsupported);
-    }
-    let centimetres = (f64::from(length) * 100. + 0.5).floor();
-    Ok(Motion {
-        distance: (centimetres * f64::from(0.01f32)) as f32,
-        angle,
-        speed,
+    Ok(Delta {
+        seconds: to - from,
+        position: movement.position,
+        rotation: movement.rotation,
     })
+}
+
+impl Delta {
+    /// The duration is rounded once after interpolation. Positions and
+    /// quaternions accumulate in single precision in child order.
+    pub(super) fn blend(self, rhs: Self, weight: f32) -> Result<Self, Unsupported> {
+        if !(0. ..=1.).contains(&weight) {
+            return Err(Unsupported);
+        }
+        let left = 1. - weight;
+        let total = left + weight;
+        let position =
+            std::array::from_fn(|i| (self.position[i] * left + rhs.position[i] * weight) / total);
+        let first = self.rotation.map(|v| v * left);
+        let sign = if dot(first, rhs.rotation) < 0. {
+            -weight
+        } else {
+            weight
+        };
+        let rotation = unit(
+            std::array::from_fn(|i| (first[i] + rhs.rotation[i] * sign) / total),
+            2,
+        )?;
+        let a = f64::from(self.seconds);
+        let seconds = (a + (f64::from(rhs.seconds) - a) * f64::from(weight)) as f32;
+        Ok(Self {
+            seconds,
+            position,
+            rotation,
+        })
+    }
+
+    pub(super) fn measure(self) -> Result<Motion, Unsupported> {
+        let length = squared_length(self.position).sqrt();
+        let speed = length / self.seconds;
+        let angle = turn(self.rotation);
+        let centimetres = (f64::from(length) * 100. + 0.5).floor();
+        let heading = if centimetres > 0. {
+            direction(self.position)
+        } else {
+            0.
+        };
+        if !speed.is_finite() || !angle.is_finite() || !heading.is_finite() {
+            return Err(Unsupported);
+        }
+        Ok(Motion {
+            length,
+            distance: (centimetres * f64::from(0.01f32)) as f32,
+            heading,
+            angle,
+            speed,
+            delta: Some(self),
+        })
+    }
 }
 
 /// Compare the initial forward axis with the final horizontal heading.
 /// Preserve the direction around the half-turn and the order of rounding.
 fn turn(rotation: Rotation) -> f32 {
-    let forward = [0., 0., 1.];
-    let mut heading = rotate_vector(rotation, forward);
+    let mut heading = rotate_vector(rotation, [0., 0., 1.]);
     heading[1] = 0.;
+    direction(heading)
+}
+
+fn direction(heading: Point) -> f32 {
+    let forward = [0., 0., 1.];
     let normalize = |v: Point, steps| {
         let gain = inverse_sqrt(squared_length(v), steps);
         v.map(|x| x * gain)

@@ -395,3 +395,57 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
         .is_empty());
     Ok(())
 }
+
+fn walk_samples(t: f32) -> [SimSampleV1; 2] {
+    [2, 3].map(|id| SimSampleV1 {
+        priority: ROUTE_PRIORITY,
+        clip_instance: id,
+        seconds: t,
+        weight: 0.5,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn root_motion_publishes_one_clock_and_preserves_the_other_tracks() {
+    let mut tracks = AnimationTracks::default();
+    tracks.hold(3, key(1));
+    tracks.play(ROUTE_PRIORITY, actor(4, 1., true));
+    tracks.hold(ROUTE_PRIORITY + 1, key(5));
+    tracks.route_samples(6, &walk_samples(0.1));
+    assert_eq!(tracks.take_finished(), 1);
+    let initial = Arc::clone(&tracks.samples);
+    assert_eq!(&initial[1..3], &walk_samples(0.1));
+    tracks.play(ROUTE_PRIORITY, actor(9, 1., true));
+    tracks.advance(0.125);
+    tracks.route_samples(6, &walk_samples(0.2));
+    tracks.advance(0.125);
+    assert_eq!(tracks.take_finished(), 0);
+    assert_eq!(tracks.samples.len(), 4);
+    assert_eq!(tracks.samples[0].clip_instance, 1);
+    assert_eq!(tracks.samples[3].clip_instance, 5);
+    assert_eq!(&tracks.samples[1..3], &walk_samples(0.2));
+    assert_eq!(&initial[1..3], &walk_samples(0.1));
+    tracks.release_route(6);
+    tracks.advance(0.125);
+    assert_eq!(tracks.samples.len(), 3);
+    assert_eq!(tracks.samples[1].clip_instance, 9);
+    assert_eq!(tracks.samples[1].seconds, 0.125);
+}
+
+#[test]
+fn cancellation_removes_the_route_token_and_late_release_does_not_hit_a_replacement() {
+    let mut tracks = AnimationTracks::default();
+    tracks.route_samples(1, &walk_samples(0.1));
+    tracks.route_samples(2, &walk_samples(0.2));
+    tracks.release_route(1);
+    assert!(tracks.owns_route(2));
+    tracks.hold(ROUTE_PRIORITY, key(7));
+    assert!(!tracks.owns_route(2));
+    tracks.release_route(2);
+    assert_eq!(tracks.samples[0].clip_instance, 7);
+    tracks.route_samples(3, &walk_samples(0.3));
+    tracks.stop_all();
+    assert!(!tracks.owns_route(3));
+    assert!(tracks.samples.is_empty());
+}

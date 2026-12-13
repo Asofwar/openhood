@@ -50,7 +50,15 @@ pub(super) fn near_end(
         .and_then(|handle| reader.world.get(handle))
         .ok_or(Unsupported)?;
     let threshold = match object.spatial.steering_kind {
-        1 => 2.,  // Simple body, initial movement multiplier of one.
+        1 => {
+            let stop = reader
+                .routes
+                .followers
+                .get(&guid)
+                .and_then(|f| f.stop_distance())
+                .unwrap_or(1.);
+            (2. * stop).max(1.5)
+        }
         4 => 15., // Paddleboat, no multiplier component.
         _ => return Ok(false),
     };

@@ -42,7 +42,7 @@ fn rejects_non_clip_keys_before_loading_resources() {
 #[test]
 fn stationary_and_zero_duration_cycles_have_different_speeds() {
     let mut clip = cycle(vec![]);
-    assert_eq!(evaluate(&clip, false), Ok(Motion::default()));
+    assert_eq!(evaluate(&clip, false).unwrap().speed, 0.);
     for count in [0, 1] {
         clip.frame_count = count;
         assert_eq!(evaluate(&clip, false).unwrap().speed, 1.);
@@ -60,7 +60,54 @@ fn speed_uses_the_whole_displacement_and_ignores_the_intermediate_path() {
     assert_eq!(result.distance, 13.);
     assert!((result.speed - 26.).abs() <= 4e-6);
     assert_eq!(result.angle.to_bits(), 0);
-    assert_eq!(evaluate(&clip, true), Ok(result));
+    let mirror = evaluate(&clip, true).unwrap();
+    assert_eq!(mirror.heading, -result.heading);
+    assert_eq!(
+        mirror,
+        Motion {
+            heading: mirror.heading,
+            delta: mirror.delta,
+            ..result
+        }
+    );
+}
+
+#[test]
+fn interval_uses_the_orientation_at_its_start_and_the_clips_original_origin() {
+    let clip = cycle(vec![
+        Values::Translation(vec![
+            key(0, [5., 0., 7.]),
+            key(2, [9., 0., 7.]),
+            key(3, [11., 0., 7.]),
+            key(4, [13., 0., 7.]),
+        ]),
+        Values::Rotation(vec![key(0, yaw(40.)), key(2, yaw(90.)), key(4, yaw(115.))]),
+    ]);
+    let delta = interval(&clip, false, 0.25, 0.3125).unwrap();
+    assert!((delta.position[2] - 1.).abs() < 1e-5);
+    assert!(delta.position[0].abs() < 1e-5);
+    let reflected = interval(&clip, true, 0.25, 0.5).unwrap();
+    assert_eq!(turn(reflected.rotation), -25f32.to_radians());
+    assert!(interval(&clip, false, 0.325, 0.25).is_err());
+}
+
+#[test]
+fn opposite_movements_cancel_and_opposite_quaternion_signs_reinforce() {
+    let first = Delta {
+        seconds: 0.25,
+        position: [1., 0., 0.],
+        rotation: yaw(15.),
+    };
+    let second = Delta {
+        seconds: 0.75,
+        position: [-1., 0., 0.],
+        rotation: yaw(15.).map(|x| -x),
+    };
+    let blended = first.blend(second, 0.5).unwrap();
+    assert_eq!(blended.seconds, 0.5);
+    assert_eq!(blended.position, [0.; 3]);
+    assert_eq!(turn(blended.rotation), 15f32.to_radians());
+    assert_eq!(blended.measure().unwrap().speed, 0.);
 }
 
 #[test]
@@ -72,6 +119,27 @@ fn only_the_controller_distance_is_rounded_to_centimetres() {
     let result = evaluate(&clip, false).unwrap();
     assert_eq!(result.distance, 1.23);
     assert!((result.speed - 2.462).abs() < 1e-6);
+    assert_eq!(result.length / 0.5, result.speed);
+}
+
+#[test]
+fn movement_heading_includes_vertical_displacement_before_side_selection() {
+    let moving = |position, mirror| {
+        evaluate(
+            &cycle(vec![Values::Translation(vec![
+                key(0, [0.; 3]),
+                key(4, position),
+            ])]),
+            mirror,
+        )
+        .unwrap()
+    };
+    let side = moving([1., 0., 0.], false);
+    assert_eq!(side.angle, 0.);
+    assert_eq!(side.heading, 90f32.to_radians());
+    assert_eq!(moving([1., 0., 0.], true).heading, -side.heading);
+    assert_eq!(moving([0., 1., 1.], false).heading, 45f32.to_radians());
+    assert_eq!(moving([-0.004, 0., 0.], false).heading.to_bits(), 0);
 }
 
 #[test]
@@ -160,7 +228,9 @@ fn installed_motion_channels_produce_finite_speeds_and_turns() -> anyhow::Result
         let reflected = motion_from_bytes(&bytes, true)
             .unwrap_or_else(|_| panic!("invalid mirror {}", entry.tgi()));
         assert!(result.angle.abs() <= PI && result.speed >= 0.);
+        assert!(result.heading.abs() <= PI);
         assert_eq!(result.speed, reflected.speed);
+        assert_eq!(result.length, reflected.length);
         assert_eq!(result.distance, reflected.distance);
         active += 1;
         moving += usize::from(result.distance > 0.);

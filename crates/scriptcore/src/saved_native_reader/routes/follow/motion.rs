@@ -3,8 +3,10 @@
 
 use super::{route_animation::Animation, Body, Reader, RoutingPath, Unsupported};
 use crate::route_search::planner::path::{advance::Cursor, segments};
+use crate::sim_frame::SimSampleV1;
 use oh_world::native_objects::slot_rotation;
 
+mod animated;
 mod prediction;
 mod simple;
 #[cfg(test)]
@@ -28,13 +30,14 @@ fn orientation([dx, dy, dz]: [f32; 3]) -> [f32; 4] {
 pub(super) struct Motion {
     pub(super) cursor: Cursor,
     drive: Drive,
+    retained: Option<Box<animated::Animated>>,
 }
 
 #[derive(Clone)]
 enum Drive {
     Vehicle(vehicle::Vehicle),
     Simple(simple::Simple),
-    Animated,
+    Animated(Box<animated::Animated>),
     Rail,
 }
 
@@ -52,7 +55,11 @@ pub(super) struct Progress {
 }
 
 impl Motion {
-    pub(super) fn new(body: Body, animation: &Animation, options: u64) -> Self {
+    pub(super) fn new(
+        body: Body,
+        animation: &Animation,
+        options: u64,
+    ) -> Result<Self, Unsupported> {
         let prediction = || prediction::Prediction::new(animation, options);
         let drive = match body {
             Body::Bicycle | Body::Car | Body::Paddleboat => Drive::Vehicle(vehicle::Vehicle::new(
@@ -61,25 +68,113 @@ impl Motion {
                 animation.acceleration,
                 (body == Body::Paddleboat).then(prediction),
             )),
-            Body::Simple => Drive::Simple(simple::Simple::new(
-                animation.speed,
+            Body::Simple => Self::simple(animation, options),
+            Body::Animated => Drive::Animated(Box::new(animated::Animated::new(
+                animation.timeline()?,
                 animation.rear(),
-                Some(prediction()),
-            )),
-            Body::Animated => Drive::Animated,
+                options,
+                prediction(),
+            ))),
             Body::Rail => Drive::Rail,
         };
-        Self {
+        Ok(Self {
             cursor: Cursor::default(),
             drive,
+            retained: None,
+        })
+    }
+
+    fn simple(animation: &Animation, options: u64) -> Drive {
+        Drive::Simple(simple::Simple::new(
+            animation.speed,
+            animation.rear(),
+            Some(prediction::Prediction::new(animation, options)),
+        ))
+    }
+
+    pub(super) fn hide(&self, animation: &Animation, options: u64, retain: bool) -> Self {
+        let retained = match &self.drive {
+            Drive::Animated(body) if retain => Some(body.clone()),
+            _ => None,
+        };
+        let mut motion = Self {
+            cursor: self.cursor,
+            drive: Self::simple(animation, options),
+            retained,
+        };
+        motion.resume_at(self.distance());
+        motion
+    }
+
+    pub(super) fn show(
+        &self,
+        animation: &Animation,
+        options: u64,
+        path: &RoutingPath,
+        position: [f32; 3],
+    ) -> Result<Self, Unsupported> {
+        let mut next = if let Some(mut body) = self.retained.clone() {
+            body.timeline.restore();
+            Self {
+                cursor: self.cursor,
+                drive: Drive::Animated(body),
+                retained: None,
+            }
+        } else {
+            let mut motion = Self::new(Body::Animated, animation, options)?;
+            motion.cursor = self.cursor;
+            motion
+        };
+        let mut distance = self.distance();
+        if self
+            .retained
+            .as_ref()
+            .is_some_and(|body| !body.timeline.playing())
+        {
+            distance = distance.max(next.cursor.distance_at(path, position)?);
         }
+        next.resume_at(distance);
+        Ok(next)
+    }
+
+    pub(super) fn timeline(&self) -> Option<&super::route_animation::Timeline> {
+        match &self.drive {
+            Drive::Animated(body) => Some(&body.timeline),
+            _ => self.retained.as_ref().map(|body| &body.timeline),
+        }
+    }
+
+    fn track(&mut self) -> Option<&mut animated::Animated> {
+        match &mut self.drive {
+            Drive::Animated(body) => Some(body),
+            _ => self.retained.as_deref_mut(),
+        }
+    }
+
+    pub(super) fn take_samples(&mut self) -> Option<Vec<SimSampleV1>> {
+        self.track()?.samples.take()
+    }
+
+    pub(super) fn reconcile(&mut self, owned: bool) {
+        if !owned {
+            if let Some(body) = self.track().filter(|body| body.timeline.playing()) {
+                body.timeline.interrupted();
+            }
+        }
+    }
+
+    pub(super) fn detached_idle(&self) -> bool {
+        self.retained
+            .as_ref()
+            .is_some_and(|body| !body.timeline.playing())
     }
 
     pub(super) fn setup(&mut self, reader: &Reader, guid: u64) -> Result<(), Unsupported> {
         match &mut self.drive {
             Drive::Vehicle(vehicle) => vehicle.setup(reader, guid),
             Drive::Simple(simple) => simple.setup(reader, guid),
-            Drive::Animated | Drive::Rail => Err(Unsupported),
+            Drive::Animated(body) => body.setup(reader, guid),
+            Drive::Rail => Err(Unsupported),
         }
     }
 
@@ -88,7 +183,8 @@ impl Motion {
         match &mut self.drive {
             Drive::Simple(simple) => simple.resume_at(distance),
             Drive::Vehicle(vehicle) => vehicle.resume_at(distance),
-            Drive::Animated | Drive::Rail => {}
+            Drive::Animated(body) => body.distance = distance,
+            Drive::Rail => {}
         }
     }
 
@@ -96,15 +192,15 @@ impl Motion {
         match &self.drive {
             Drive::Simple(simple) => simple.distance(),
             Drive::Vehicle(vehicle) => vehicle.distance(),
-            // Setup rejects these bodies before they accumulate distance.
-            Drive::Animated | Drive::Rail => 0.,
+            Drive::Animated(body) => body.distance,
+            Drive::Rail => 0.,
         }
     }
 
-    /// The vehicle controller samples the path before body integration,
+    /// Vehicle and animated controllers sample the path before body integration,
     /// including before the front is first projected onto it.
     pub(super) fn controller_index(&mut self, path: &RoutingPath) -> Result<usize, Unsupported> {
-        if !matches!(self.drive, Drive::Vehicle(_)) {
+        if !matches!(self.drive, Drive::Vehicle(_) | Drive::Animated(_)) {
             return Err(Unsupported);
         }
         Ok(self.cursor.pose_at(path, self.distance())?.index)
@@ -126,8 +222,14 @@ impl Motion {
             Drive::Vehicle(vehicle) => {
                 vehicle.step(cursor, path, seconds, stop, position, rotation)
             }
-            Drive::Simple(simple) => simple.step(cursor, path, seconds, stop, position, rotation),
-            Drive::Animated | Drive::Rail => Err(Unsupported),
+            Drive::Simple(simple) => {
+                if let Some(body) = &mut self.retained {
+                    body.samples = body.timeline.hidden(seconds)?;
+                }
+                simple.step(cursor, path, seconds, stop, position, rotation)
+            }
+            Drive::Animated(body) => body.step(cursor, path, seconds, stop, position, rotation),
+            Drive::Rail => Err(Unsupported),
         }
     }
 }

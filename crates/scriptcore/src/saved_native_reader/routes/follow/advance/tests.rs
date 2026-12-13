@@ -212,3 +212,5 @@ pub(in crate::saved_native_reader) fn check_mounted_motion(handle: u32, guid: u6
     r.routes.intervals.remove(&guid);
     r.query_revision = revision;
 }
+
+mod animated;

@@ -292,3 +292,9 @@ fn missing_projection_is_unsupported_only_when_a_real_view_is_needed() -> anyhow
     assert!(!can_post_load(mounted.handle()));
     Ok(())
 }
+
+impl Visibility {
+    pub(in crate::saved_native_reader) fn test_view(&mut self) {
+        self.projection = Some(projection());
+    }
+}

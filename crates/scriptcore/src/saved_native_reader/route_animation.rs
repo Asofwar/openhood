@@ -5,6 +5,7 @@ use crate::route_plan::Unsupported;
 
 mod clip_speed;
 mod locomotion;
+pub(super) use locomotion::{Request, Timeline};
 
 const ROUTE_BACKWARDS: u32 = 1 << 2;
 const KEEP_REAR_OFFSET: u64 = 1 << 45;
@@ -44,11 +45,27 @@ impl Dimensions {
 pub(super) struct Animation {
     spec: [u32; 4],
     dimensions: Option<Dimensions>,
+    animated: Option<locomotion::Animated>,
     pub(super) speed: f32,
     pub(super) acceleration: f32,
 }
 
 impl Animation {
+    pub(super) fn stop_distance(&self) -> Option<f32> {
+        self.animated.as_ref().map(|p| p.stop_threshold)
+    }
+
+    pub(super) fn timeline(&self) -> Result<Timeline, Unsupported> {
+        Timeline::new(self.animated.clone().ok_or(Unsupported)?)
+    }
+
+    pub(super) fn enable_animated(&mut self, flags: u32) -> Result<(), Unsupported> {
+        if self.animated.is_none() {
+            self.animated = Some(locomotion::animated(self.spec, flags, self.rear(), None)?);
+        }
+        Ok(())
+    }
+
     /// Raw lookup mask shared by steering and route obstacle queries.
     pub(super) fn age_species(&self) -> u32 {
         self.spec[1] | self.spec[3]
@@ -68,6 +85,14 @@ impl Animation {
     }
 }
 
+/// Decode style, age, gender and species using the route's wire order.
+pub(super) fn decode_spec(spec: [u8; 16]) -> [u32; 4] {
+    std::array::from_fn(|index| {
+        let start = index * 4;
+        u32::from_le_bytes(spec[start..start + 4].try_into().unwrap())
+    })
+}
+
 /// The reader is already locked during BeginFollowing. Vehicle bodies do not
 /// expose the animated Sim interface, even when their host has SACS drivers.
 pub(super) fn apply(
@@ -85,13 +110,9 @@ pub(super) fn apply(
         .world
         .vehicle_route_settings(guid)
         .ok_or(Unsupported)?;
-    let spec = std::array::from_fn(|index| {
-        let start = index * 4;
-        u32::from_le_bytes(spec[start..start + 4].try_into().unwrap())
-    });
+    let spec = decode_spec(spec);
     let speed = match object.spatial.steering_kind {
-        1 if simple => locomotion::speed(spec)?,
-        1 => return Err(Unsupported),
+        1 => locomotion::speed(spec)?,
         _ => settings.speed,
     };
     let mut next = Animation {
@@ -104,6 +125,15 @@ pub(super) fn apply(
         .map_err(|_| Unsupported)?
         .map(|source| Dimensions::new(source, flags, route_options))
         .or(animation.dimensions);
+    if object.spatial.steering_kind == 1 && !simple {
+        let rear = next.rear();
+        next.animated = Some(locomotion::animated(
+            spec,
+            flags,
+            rear,
+            animation.animated.as_ref(),
+        )?);
+    }
     *animation = next;
     Ok(())
 }
