@@ -21,6 +21,10 @@ use crate::name_guid_lookup::NameGuidLookup;
 use crate::save_resource_scope;
 use oh_vfs::{GameInstall, Vfs};
 
+mod cas_catalog;
+mod cas_defaults;
+pub(crate) use cas_catalog::select_cas_part;
+
 const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const PRODUCT_PACKS: [&str; 20] = [
     "EP1", "SP1", "EP2", "SP2", "EP3", "SP3", "EP4", "SP4", "EP5", "SP5", "EP6", "SP6", "SP7",
@@ -280,7 +284,7 @@ pub(crate) fn command_line_switch(flag: &str) -> *mut c_void {
     task_string(&units, 0u16).map_or(null_mut(), |value| value.cast())
 }
 
-/// `CASUtils_CASPartLoadImpl` (`0x5A86A0` -> `0x5A7650`) returns the 72-byte
+/// `CASUtils_CASPartLoadImpl` returns the 72-byte
 /// `CASPart` of a key found in the CAS part catalog.
 pub(crate) fn cas_part_load(resource_key: [u8; 16]) -> [u8; 72] {
     cas_part(managed_key(resource_key))
@@ -304,26 +308,16 @@ fn managed_key_bytes(key: Option<Tgi>) -> [u8; 16] {
     bytes
 }
 
-/// The TS3W catalog (`0x5AEDF0`) holds the CASP resources of the mounted
-/// packages under their full keys and is searched (`0x5AEEC0`) with the group
-/// cut to its top byte, so only that key can match.
 fn cas_part(key: Tgi) -> [u8; 72] {
     if key.type_id != types::CASP {
         return [0; 72];
     }
-    let catalog_key = Tgi {
-        group: key.group & 0xFF00_0000,
-        ..key
-    };
-    let casp = player_vfs().ok().and_then(|vfs| {
-        let entry = vfs.get(&catalog_key)?;
-        vfs.read(&entry).ok()
-    });
-    cas_part_record(key, casp.as_deref())
+    cas_catalog::installed()
+        .and_then(|catalog| catalog.lookup(key))
+        .unwrap_or([0; 72])
 }
 
-/// Lays out `CASPart` as `0x5A5020` fills it from a catalog entry: the
-/// requested key, then the CASP fields read by `0x5B2290`.
+/// The requested key followed by the catalog fields in managed order.
 fn cas_part_record(key: Tgi, casp: Option<&[u8]>) -> [u8; 72] {
     use oh_formats::casp::{self, Role};
     let mut part = [0; 72];
@@ -494,11 +488,16 @@ pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
     installed_resource_exists(key)
 }
 
+fn resource_packages(type_id: u32) -> Option<&'static Vfs> {
+    if type_id == types::CASP {
+        return player_vfs().ok();
+    }
+    XML_RESOURCES.get().map(|resources| &resources.vfs)
+}
+
 pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
     (key.type_id != XML && save_resource_scope::contains(key))
-        || XML_RESOURCES
-            .get()
-            .is_some_and(|resources| resources.vfs.get(key).is_some())
+        || resource_packages(key.type_id).is_some_and(|packages| packages.get(key).is_some())
 }
 
 pub(crate) fn read_saved_lot(lot_key: Tgi) -> Result<()> {
@@ -605,13 +604,13 @@ fn lpstr_resource(resources: &XmlResources, key: Tgi) -> Result<*const u8> {
 /// Every key of a type that `resource_exists` finds: the installed packages
 /// and, except for XML, the mounted save world.
 pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
-    let mut keys: Vec<Tgi> = XML_RESOURCES.get().map_or_else(Vec::new, |resources| {
-        resources
-            .vfs
-            .iter_type(type_id)
-            .map(|row| row.tgi())
-            .collect()
-    });
+    // A part search enumerates every mounted CASP key, even if the part
+    // cannot be used by this installation's product mask.
+    let mut keys: Vec<Tgi> = resource_packages(type_id)
+        .into_iter()
+        .flat_map(|vfs| vfs.iter_type(type_id))
+        .map(|row| row.tgi())
+        .collect();
     if type_id != XML {
         keys.extend(save_resource_scope::keys_of_type(type_id));
     }
