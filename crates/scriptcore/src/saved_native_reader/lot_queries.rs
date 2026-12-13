@@ -50,6 +50,24 @@ fn interior_point(world: &SavedSearchWorld<'_>, lot: &LotView) -> Result<[f32; 3
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn level_height(x: f32, z: f32, level: i32) -> f32 {
+    let read = || {
+        let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
+        let readers = super::READERS.lock().map_err(|_| Unsupported)?;
+        let Some(reader) = readers.active.as_ref() else {
+            return Ok(0.);
+        };
+        with_world(reader, package.as_deref(), |world| {
+            world.floor_height_at(x, z, level, false)
+        })
+    };
+    read().unwrap_or_else(|_| {
+        super::record_unimplemented("World_GetLevelHeightImpl");
+        super::OUTSIDE_WORLD_HEIGHT
+    })
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn point_inside(id: u64) -> [f32; 3] {
     lot_query(id, "World_LotGetPtInsideImpl", interior_point)
 }
@@ -133,6 +151,55 @@ mod tests {
     use super::*;
     use crate::route_search::world_lot::tests::lot_package;
     use oh_world::native_objects::NativeObjects;
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn level_height_uses_the_signed_floor_then_bare_terrain() -> anyhow::Result<()> {
+        use crate::{
+            route_search::{geometry::tests::Fixture, height::terrain::Terrain},
+            save_resource_scope::mount_saved_world,
+            saved_native_reader::{
+                routes::direct_test::flat_ground, SavedNativeReader, TEST_WORLD,
+            },
+            saved_world_routing::routing_fixture,
+        };
+
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(level_height(1., 1., 1), 0.);
+
+        let _resources = mount_saved_world(lot_package(1.25, [0; 2]).into(), None, None)?;
+        let mut routing = routing_fixture(0, false);
+        let mut location = Fixture::on_floor(0).bytes();
+        // Match the lot id in the synthetic height package.
+        location[20..28].copy_from_slice(&0x77_u64.to_le_bytes());
+        routing
+            .lots
+            .push(oh_formats::lot_routing::parse(&location)?.placement());
+        let (ground, map) = flat_ground();
+        routing.terrain = Terrain::read(&ground, &ground, &map)?;
+        routing.heightmap = map;
+        routing.extents = Some([0., 0., 16., 16.]);
+        routing.sea_level = Some(99.);
+        let _reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            Some(routing),
+        )?;
+
+        for (level, height) in [(-1, 3.25), (0, 6.25), (1, 8.), (3, 14.)] {
+            assert_eq!(level_height(1., 1., level), height, "level {level}");
+        }
+        assert_eq!(level_height(2.005, 1., 1), 8.);
+        assert_eq!(level_height(2.02, 1., 1), 1.);
+        assert_eq!(level_height(16., 1., 1), -100.);
+        Ok(())
+    }
 
     #[test]
     fn wall_focus_caches_the_world_point_and_the_containing_lot_floor() {
