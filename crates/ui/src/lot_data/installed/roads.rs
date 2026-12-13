@@ -4,18 +4,22 @@
 //! the reference noon capture shows an 8 m carriageway with 2 m sidewalks, and stock
 //! lot edges on Sunset Valley lie exactly 6 m from the nearest centreline.
 
-use std::{f32::consts::PI, path::Path};
+mod network;
+
+use std::{collections::BTreeMap, f32::consts::PI, path::Path};
 
 use anyhow::{ensure, Context, Result};
 use glam::{Vec2, Vec3};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
-    lot::world_roads::{self, Curve, Roads},
+    lot::world_roads::Curve,
     rcol::{Mesh, MeshPart},
     texture, types,
 };
 use oh_render::preview::{prepare_mesh, PixelLayout, PreparedMesh, PreparedTexture};
 use oh_vfs::Vfs;
+
+use network::Network;
 
 /// Centreline to curb.
 const HALF_CARRIAGEWAY: f32 = 4.;
@@ -48,8 +52,8 @@ pub(in crate::lot_data) fn is_sidewalk(part: usize) -> bool {
 
 pub(in crate::lot_data) struct PreparedRoads {
     pub mesh: PreparedMesh,
-    /// Marked carriageway, plain asphalt and sidewalk, matching the draw ranges.
-    pub textures: [PreparedTexture; 3],
+    /// Marked carriageway, plain asphalt and sidewalk per visible set, in draw order.
+    pub textures: Vec<PreparedTexture>,
 }
 
 impl PreparedRoads {
@@ -69,7 +73,7 @@ pub(in crate::lot_data) fn load(
     heading: f32,
 ) -> Result<Option<PreparedRoads>> {
     let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
-    let roads = world_roads::parse(&super::resource(
+    let roads = Network::read(&super::resource(
         &package,
         Tgi {
             type_id: types::WORLD_ROADS,
@@ -77,34 +81,33 @@ pub(in crate::lot_data) fn load(
             instance: 1,
         },
     )?)?;
-    // Observed order: asphalt, sidewalk, curb corner, blank, lane markings, placeholder.
-    ensure!(
-        roads.materials.len() >= 5,
-        "world roads lack the asphalt, sidewalk and marking textures"
-    );
     let heights = Heights::read(&package)?;
     let frame = Frame::new(origin, heading);
-    let Some(mesh) = build(&roads, &|point| heights.at(point), frame)? else {
+    let Some((mesh, sets)) = build(&roads, &|point| heights.at(point), frame)? else {
         return Ok(None);
     };
-    let read = |key: Tgi| -> Result<Vec<u8>> {
+    let read = |key: Tgi| {
+        if let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) {
+            return package
+                .read(entry)
+                .with_context(|| format!("read {key} in selected world"));
+        }
         let resource = vfs.get(&key).with_context(|| format!("missing {key}"))?;
-        Ok(vfs
-            .read(&resource)
-            .with_context(|| format!("read {key}"))?
-            .into_owned())
+        vfs.read(&resource).with_context(|| format!("read {key}"))
     };
-    let asphalt = read(roads.materials[0].texture)?;
-    let sidewalk = read(roads.materials[1].texture)?;
-    let markings = read(roads.materials[4].texture)?;
-    Ok(Some(PreparedRoads {
-        mesh,
-        textures: [
+    let mut textures = Vec::with_capacity(sets.len() * 3);
+    for id in sets {
+        let keys = roads.textures(id)?;
+        let asphalt = read(keys.asphalt)?;
+        let sidewalk = read(keys.sidewalk)?;
+        let markings = read(keys.markings)?;
+        textures.extend([
             carriageway_texture(&asphalt, &markings).context("compose carriageway")?,
             rgba(&asphalt, 0).context("decode asphalt")?,
             rgba(&sidewalk, 0).context("decode sidewalk")?,
-        ],
-    }))
+        ]);
+    }
+    Ok(Some(PreparedRoads { mesh, textures }))
 }
 
 #[derive(Clone, Copy)]
@@ -201,7 +204,8 @@ struct Builder {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
-    parts: [Vec<u32>; 3],
+    set: u16,
+    parts: BTreeMap<u16, [Vec<u32>; 3]>,
 }
 
 impl Builder {
@@ -215,7 +219,7 @@ impl Builder {
             return;
         }
         let face = if up > 0. { [a, b, c] } else { [a, c, b] };
-        self.parts[part].extend(face);
+        self.parts.entry(self.set).or_default()[part].extend(face);
     }
 
     fn quad(&mut self, part: usize, [a, b, c, d]: [u32; 4]) {
@@ -223,13 +227,14 @@ impl Builder {
         self.triangle(part, [a, c, d]);
     }
 
-    fn finish(self) -> Result<Option<PreparedMesh>> {
-        if self.parts.iter().all(Vec::is_empty) {
+    fn finish(self) -> Result<Option<(PreparedMesh, Vec<u16>)>> {
+        if self.parts.is_empty() {
             return Ok(None);
         }
+        let sets = self.parts.keys().copied().collect();
         let mut indices = Vec::new();
         let mut parts = Vec::new();
-        for part in self.parts {
+        for part in self.parts.into_values().flatten() {
             let start = indices.len();
             indices.extend(part);
             parts.push(MeshPart {
@@ -248,7 +253,7 @@ impl Builder {
             parts,
             ..Default::default()
         })
-        .map(Some)
+        .map(|mesh| Some((mesh, sets)))
     }
 }
 
@@ -303,23 +308,23 @@ fn near(curve: &Curve, centre: Vec2, radius: f32) -> bool {
 
 /// Builds the carriageway, junction and sidewalk draw ranges near `frame.origin`.
 fn build(
-    roads: &Roads,
+    roads: &Network,
     height: &dyn Fn(Vec2) -> f32,
     frame: Frame,
-) -> Result<Option<PreparedMesh>> {
+) -> Result<Option<(PreparedMesh, Vec<u16>)>> {
     let surface = Surface { height, frame };
     let mut builder = Builder::default();
-    let curves: Vec<&Curve> = roads
-        .roads
-        .iter()
-        .filter(|curve| near(curve, frame.origin, RADIUS))
-        .collect();
-    for curve in &curves {
-        span(&surface, &mut builder, curve);
+    let mut curves = Vec::new();
+    for (curve, set) in &roads.roads {
+        if near(curve, frame.origin, RADIUS) {
+            builder.set = *set;
+            span(&surface, &mut builder, curve);
+            curves.push(curve);
+        }
     }
-    for node in &roads.nodes[..roads.road_nodes] {
-        let centre = Vec2::from_array(node.position);
+    for &(centre, set) in &roads.nodes {
         if centre.distance(frame.origin) <= RADIUS + JUNCTION_REACH {
+            builder.set = set;
             junction(&surface, &mut builder, centre, &curves);
         }
     }
@@ -501,14 +506,19 @@ fn carriageway_texture(asphalt: &[u8], markings: &[u8]) -> Result<PreparedTextur
     let tile = rgba(asphalt, level)?;
     let marks = rgba(markings, 0)?;
     ensure!(
-        tile.size == [tile_pixels; 2] && marks.size[0] == side && marks.size[1] > 0,
+        tile.size == [tile_pixels; 2]
+            && marks.size[0] > 0
+            && side.is_multiple_of(marks.size[0])
+            && marks.size[1] > 0,
         "unexpected asphalt or lane marking size"
     );
+    // Keep a marking strip's aspect ratio when its width is below the output width.
+    let scale = side / marks.size[0];
     let mut data = Vec::with_capacity((side * side * 4) as usize);
     for y in 0..side {
         for x in 0..side {
             let base = ((y % tile_pixels) * tile_pixels + x % tile_pixels) as usize * 4;
-            let mark = ((y % marks.size[1]) * side + x) as usize * 4;
+            let mark = ((y / scale % marks.size[1]) * marks.size[0] + x / scale) as usize * 4;
             let alpha = f32::from(marks.data[mark + 3]) / 255.;
             for channel in 0..3 {
                 let under = f32::from(tile.data[base + channel]);
@@ -529,7 +539,7 @@ fn carriageway_texture(asphalt: &[u8], markings: &[u8]) -> Result<PreparedTextur
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oh_formats::lot::world_roads::Node;
+    use oh_formats::lot::world_roads;
 
     fn straight(from: [f32; 2], to: [f32; 2]) -> Curve {
         let [a, b] = [Vec2::from_array(from), Vec2::from_array(to)];
@@ -539,25 +549,23 @@ mod tests {
     }
 
     /// A four-way junction at (100, 100) with 40 m arms.
-    fn crossing() -> Roads {
+    fn crossing() -> Network {
         let centre = Vec2::splat(100.);
         let roads = [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y]
             .map(|direction| {
-                straight(
-                    (centre + direction * JUNCTION_REACH).to_array(),
-                    (centre + direction * 40.).to_array(),
+                (
+                    straight(
+                        (centre + direction * JUNCTION_REACH).to_array(),
+                        (centre + direction * 40.).to_array(),
+                    ),
+                    1,
                 )
             })
             .to_vec();
-        Roads {
-            nodes: vec![Node {
-                position: centre.to_array(),
-                links: 4,
-            }],
-            road_nodes: 1,
+        Network {
+            nodes: vec![(centre, 1)],
             roads,
-            walkways: Vec::new(),
-            materials: Vec::new(),
+            sets: Vec::new(),
         }
     }
 
@@ -576,9 +584,10 @@ mod tests {
     fn spans_use_the_measured_cross_section_and_face_up() -> Result<()> {
         let mut roads = crossing();
         roads.roads.truncate(1);
-        roads.road_nodes = 0;
+        roads.nodes.clear();
         let frame = Frame::new([100., 8., 100.], 0.);
-        let mesh = build(&roads, &flat, frame)?.context("no mesh")?;
+        let (mesh, sets) = build(&roads, &flat, frame)?.context("no mesh")?;
+        assert_eq!(sets, [1]);
         let carriageway = part_points(&mesh, CARRIAGEWAY);
         let sidewalk = part_points(&mesh, SIDEWALK);
         assert!(carriageway
@@ -611,7 +620,7 @@ mod tests {
     #[test]
     fn crossings_fill_the_square_with_rounded_curb_returns() -> Result<()> {
         let frame = Frame::new([100., 10., 100.], 0.);
-        let mesh = build(&crossing(), &flat, frame)?.context("no mesh")?;
+        let (mesh, _) = build(&crossing(), &flat, frame)?.context("no mesh")?;
         let junction = part_points(&mesh, JUNCTION);
         assert!(!junction.is_empty());
         // Asphalt never leaves the 12 m square, and its corners stay sidewalk.
@@ -633,13 +642,41 @@ mod tests {
     fn dead_ends_square_off_and_far_roads_are_skipped() -> Result<()> {
         let mut roads = crossing();
         roads.roads.truncate(1);
-        let mesh = build(&roads, &flat, Frame::new([100., 10., 100.], 0.))?.context("no mesh")?;
+        let (mesh, _) =
+            build(&roads, &flat, Frame::new([100., 10., 100.], 0.))?.context("no mesh")?;
         let junction = part_points(&mesh, JUNCTION);
         assert!(junction
             .iter()
             .any(|p| (p.x + HALF_CARRIAGEWAY).abs() < 1e-3));
         let far = Frame::new([100. + 2. * RADIUS, 10., 100.], 0.);
         assert!(build(&roads, &flat, far)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_junction_keeps_all_arms_across_material_boundaries() -> Result<()> {
+        let mut roads = crossing();
+        roads.roads[0].1 = 2;
+        roads.nodes[0].1 = 2;
+        roads.roads.push((straight([500., 500.], [540., 500.]), 3));
+        let frame = Frame::new([100., 10., 100.], 0.);
+        let (mesh, sets) = build(&roads, &flat, frame)?.context("no mesh")?;
+        let (uniform, _) = build(&crossing(), &flat, frame)?.context("no mesh")?;
+        assert_eq!(sets, [1, 2]);
+        assert_eq!(mesh.parts.len(), 6);
+        assert_eq!(mesh.triangles.len(), uniform.triangles.len());
+        assert!(mesh.parts[JUNCTION].is_empty());
+        assert_eq!(
+            part_points(&mesh, 3 + JUNCTION),
+            part_points(&uniform, JUNCTION)
+        );
+        assert!(part_points(&mesh, 3 + CARRIAGEWAY)
+            .iter()
+            .all(|p| p.x >= JUNCTION_REACH));
+        assert_eq!(
+            mesh.parts[CARRIAGEWAY].len(),
+            3 * mesh.parts[3 + CARRIAGEWAY].len()
+        );
         Ok(())
     }
 
@@ -654,6 +691,78 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires OPENHOOD_TEST_WORLD pointing at the installed Aurora Skies.world"]
+    fn installed_aurora_streets_use_world_textures_at_the_saved_lot() -> Result<()> {
+        let path =
+            std::env::var_os("OPENHOOD_TEST_WORLD").context("missing OPENHOOD_TEST_WORLD")?;
+        let world = Path::new(&path);
+        let package = Package::open(world)?;
+        let bytes = super::super::resource(
+            &package,
+            Tgi {
+                type_id: types::LDES,
+                group: 0,
+                instance: 0xae66_0050_4969_0af0,
+            },
+        )?;
+        let lot = oh_formats::lot::parse_description(&bytes)?;
+        let dir = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(Vec::new(), &dir.path().join("empty.idx"))?;
+        let streets =
+            load(world, &vfs, lot.origin, lot.heading)?.context("missing Aurora streets")?;
+        assert_eq!(streets.mesh.parts.len(), 3);
+        assert_eq!(streets.textures.len(), 3);
+        assert_eq!(streets.textures[CARRIAGEWAY].size, [CARRIAGEWAY_PIXELS; 2]);
+        assert_eq!(streets.textures[SIDEWALK].size, [512; 2]);
+        assert!(!streets.mesh.triangles.is_empty());
+        eprintln!(
+            "Aurora street parts={} vertices={} triangles={} texture bytes={}",
+            streets.mesh.parts.len(),
+            streets.mesh.vertices.len(),
+            streets.mesh.triangles.len() / 3,
+            streets.texture_bytes()
+        );
+        // A second view looks at a transition between the two authored surfaces.
+        let bytes = super::super::resource(
+            &package,
+            Tgi {
+                type_id: types::WORLD_ROADS,
+                group: 0,
+                instance: 1,
+            },
+        )?;
+        let roads = Network::read(&bytes)?;
+        assert_eq!(
+            (roads.roads.len(), roads.nodes.len(), roads.sets.len()),
+            (94, 26, 2)
+        );
+        let centre = roads
+            .nodes
+            .iter()
+            .map(|(centre, _)| *centre)
+            .find(|&centre| {
+                [1, 2].into_iter().all(|id| {
+                    roads
+                        .roads
+                        .iter()
+                        .any(|(curve, set)| *set == id && near(curve, centre, RADIUS))
+                })
+            })
+            .context("no visible texture transition")?;
+        let both = load(world, &vfs, [centre.x, 0., centre.y], 0.)?
+            .context("no streets at the transition")?;
+        assert_eq!(both.mesh.parts.len(), 6);
+        assert_eq!(both.textures.len(), 6);
+        assert!(!both.mesh.parts[CARRIAGEWAY].is_empty());
+        assert!(!both.mesh.parts[3 + CARRIAGEWAY].is_empty());
+        for part in [CARRIAGEWAY, JUNCTION, SIDEWALK] {
+            assert!(both.textures[3 + part].data == streets.textures[part].data);
+        }
+        assert!(both.textures[CARRIAGEWAY].data != streets.textures[CARRIAGEWAY].data);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with an installed base world"]
     fn installed_monotone_sidewalk_meets_the_lot_edge() -> Result<()> {
         use oh_formats::lot;
@@ -663,14 +772,15 @@ mod tests {
         let world =
             PathBuf::from(&root).join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
         let package = Package::open(&world)?;
-        let roads = world_roads::parse(&super::super::resource(
+        let bytes = super::super::resource(
             &package,
             Tgi {
                 type_id: types::WORLD_ROADS,
                 group: 0,
                 instance: 1,
             },
-        )?)?;
+        )?;
+        let roads = world_roads::parse(&bytes)?;
         assert_eq!(
             (
                 roads.road_nodes,
@@ -692,7 +802,9 @@ mod tests {
         let lot = lot::parse_description(&descriptor)?;
         let heights = Heights::read(&package)?;
         let frame = Frame::new(lot.origin, lot.heading);
-        let mesh = build(&roads, &|point| heights.at(point), frame)?.context("no streets")?;
+        let (mesh, sets) = build(&Network::read(&bytes)?, &|point| heights.at(point), frame)?
+            .context("no streets")?;
+        assert_eq!(sets, [1]);
         // The street in front of the lot: its sidewalk ends on the lot's x = 0 edge.
         let sidewalk = part_points(&mesh, SIDEWALK);
         let [width, depth] = lot.dimensions.map(|side| side as f32);
@@ -708,7 +820,11 @@ mod tests {
                 .any(|p| p.x > 0.05 && p.x < width - 0.05 && p.z > 0.05 && p.z < depth - 0.05));
         }
         let install = oh_vfs::GameInstall::discover(Path::new(&root))?;
-        let vfs = Vfs::new(install.sources().to_vec())?;
+        let dir = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(
+            install.sources().to_vec(),
+            &dir.path().join("installed.idx"),
+        )?;
         let prepared = load(&world, &vfs, lot.origin, lot.heading)?.context("no streets")?;
         assert_eq!(prepared.textures[0].size, [CARRIAGEWAY_PIXELS; 2]);
         assert_eq!(prepared.textures[2].size, [512; 2]);
