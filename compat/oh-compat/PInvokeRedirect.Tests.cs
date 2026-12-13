@@ -80,6 +80,7 @@ internal static class PInvokeRedirectTests
         CheckXmlResult(marshaler);
         CheckWideStringResult("CASUtils", "CASUtils_CompoundBlendGetNameImpl", 1);
         CheckWideStringResult("UIManager", "UIManager_GetStringPropertyImpl", 2);
+        CheckWideStringResult("CASUtils", "CASUtils_FacialBlendGetNameImpl", 1);
         CheckWideStringResult("GameUtils", "GameUtils_WorldFileSearchGetCurrentImpl", 1);
         CheckCameraFollowEvent();
         CheckSlotNamesResult();

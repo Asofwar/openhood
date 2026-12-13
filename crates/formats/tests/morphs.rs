@@ -38,6 +38,8 @@ fn named_blends_resolve_the_inline_geometry_and_indexed_keys() {
     words(&mut body, &[1, 4, 1, 0x1048, 0.5f32.to_bits(), 0, 0]);
     let blend = keyed(8, &body, &[proxy], 8);
     let parsed = morphs::parse_blend(&blend).unwrap();
+    assert_eq!(parsed.name, [u16::from(b'X')]);
+    assert_eq!(parsed.blend_type, 2);
     assert_eq!(parsed.geometry, Some(geometry));
     assert_eq!(parsed.regions[0].geometry[0].target, Some(proxy));
     assert_eq!(parsed.regions[0].geometry[0].amount, 0.5);
@@ -53,6 +55,51 @@ fn named_blends_resolve_the_inline_geometry_and_indexed_keys() {
         morphs::parse_unit(&keyed(3, &unit, &[key(types::FACE)], 0)).unwrap(),
         [Some(key(types::FACE))]
     );
+}
+
+#[test]
+fn fur_blends_use_the_unbiased_table_size_and_have_no_direct_key() {
+    let name: Vec<_> = "Ω".repeat(64).encode_utf16().collect();
+    let mut body = vec![0x80, 1];
+    body.extend(name.iter().copied().flat_map(u16::to_be_bytes));
+    words(&mut body, &[7, 1, 0x800, 0, 1, 0x3420, 1f32.to_bits(), 0]);
+    let target = key(types::BONE_DELTA);
+    let bytes = keyed(7, &body, &[target], 0);
+    let parsed = morphs::parse_blend(&bytes).unwrap();
+    assert_eq!(parsed.name, name);
+    assert_eq!(parsed.blend_type, 7);
+    assert_eq!(parsed.geometry, None);
+    assert_eq!(parsed.regions[0].bones[0].target, Some(target));
+    assert!(morphs::parse_blend(&keyed(7, &body, &[target], 8)).is_err());
+    for end in 0..bytes.len() {
+        assert!(morphs::parse_blend(&bytes[..end]).is_err());
+    }
+}
+
+#[test]
+fn early_blends_store_keys_inside_each_contribution() {
+    for version in 3u32..=6 {
+        let mut bytes = version.to_le_bytes().to_vec();
+        bytes.push(0);
+        words(&mut bytes, &[11, 1, 8, 1, 0x1004, 0]);
+        tgi(&mut bytes, key(types::VPXY));
+        words(&mut bytes, &[1, 0x2004, 1f32.to_bits()]);
+        tgi(&mut bytes, key(types::BONE_DELTA));
+        let blend = morphs::parse_blend(&bytes).unwrap();
+        assert!(blend.name.is_empty());
+        assert_eq!(blend.blend_type, 11);
+        assert_eq!(blend.geometry, None);
+        assert_eq!(blend.regions[0].geometry[0].target, Some(key(types::VPXY)));
+        assert_eq!(
+            blend.regions[0].bones[0].target,
+            Some(key(types::BONE_DELTA))
+        );
+        for end in 0..bytes.len() {
+            assert!(morphs::parse_blend(&bytes[..end]).is_err());
+        }
+    }
+    assert!(morphs::parse_blend(&[3, 0, 0, 0, 1, 0]).is_err());
+    assert!(morphs::parse_blend(&[9, 0, 0, 0]).is_err());
 }
 
 #[test]

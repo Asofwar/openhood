@@ -234,7 +234,7 @@ fn vector(data: &[u8], index: i64) -> Result<[f32; 3], Error> {
     }))
 }
 
-/// One indexed geometry or skeletal blend reference.
+/// One geometry or skeletal blend reference.
 #[derive(Debug)]
 pub struct Reference {
     pub applicability: u32,
@@ -242,7 +242,7 @@ pub struct Reference {
     pub target: Option<Tgi>,
 }
 
-/// Indexed contributions grouped by the declared body or face region.
+/// Contributions grouped by the declared body or face region.
 #[derive(Debug)]
 pub struct BlendRegion {
     pub region: u32,
@@ -250,44 +250,72 @@ pub struct BlendRegion {
     pub bones: Vec<Reference>,
 }
 
-/// The inline BGEO and optional indexed references of a FACE or BBLN.
+/// A facial, body, expression or fur blend with region-specific references.
 #[derive(Debug)]
 pub struct Blend {
+    /// Original UTF-16 code units, without an implicit terminator.
+    pub name: Vec<u16>,
+    pub blend_type: u32,
     pub geometry: Option<Tgi>,
     pub regions: Vec<BlendRegion>,
 }
 
-/// Reads the version 8 FACE, BBLN and pet blend reference layout.
+/// Versions 3–6 store each TGI inline. Version 7 indexes the keys, and
+/// version 8 adds a direct geometry key before the regions.
 pub fn parse_blend(data: &[u8]) -> Result<Blend, Error> {
     if data == [0] {
         return Err(Error::Placeholder);
     }
-    let (mut body, keys) = keyed(data, "FACE/BBLN", 8, 8)?;
+    let kind = "FACE/BBLN";
+    let mut header = Reader::new(data, kind);
+    let version = header.word()?;
+    let (mut body, keys) = match version {
+        3..=6 => (header, None),
+        7 | 8 => {
+            let bias = if version == 8 { 8 } else { 0 };
+            let (body, keys) = keyed(header, kind, bias)?;
+            (body, Some(keys))
+        }
+        _ => return Err(Error::Version { kind, version }),
+    };
     let name_length = string_length(&mut body)?;
     if name_length % 2 != 0 {
         return Err(Error::Invalid("blend name byte count"));
     }
-    body.skip(name_length)?;
-    body.skip(4)?;
-    let direct = read_tgi(&mut body)?;
+    let name = body
+        .take(name_length)?
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    let blend_type = body.word()?;
+    let geometry = if version == 8 {
+        let direct = read_tgi(&mut body)?;
+        (direct.type_id != 0).then_some(direct)
+    } else {
+        None
+    };
     let mut regions = Vec::new();
     for _ in 0..body.count()? {
         regions.push(BlendRegion {
             region: body.word()?,
-            geometry: read_references(&mut body, &keys)?,
-            bones: read_references(&mut body, &keys)?,
+            geometry: read_references(&mut body, keys.as_deref())?,
+            bones: read_references(&mut body, keys.as_deref())?,
         });
     }
     end(&body)?;
     Ok(Blend {
-        geometry: (direct.type_id != 0).then_some(direct),
+        name,
+        blend_type,
+        geometry,
         regions,
     })
 }
 
 /// Reads the ordered FACE indices from a version 3 FBLN control.
 pub fn parse_unit(data: &[u8]) -> Result<Vec<Option<Tgi>>, Error> {
-    let (mut body, keys) = keyed(data, "FBLN", 3, 0)?;
+    let mut header = Reader::new(data, "FBLN");
+    version(&mut header, "FBLN", 3)?;
+    let (mut body, keys) = keyed(header, "FBLN", 0)?;
     body.skip(8)?; // Name hash.
     let mut references = Vec::new();
     for _ in 0..body.count()? {
@@ -299,13 +327,10 @@ pub fn parse_unit(data: &[u8]) -> Result<Vec<Option<Tgi>>, Error> {
 }
 
 fn keyed<'a>(
-    data: &'a [u8],
+    mut header: Reader<'a>,
     kind: &'static str,
-    expected: u32,
     size_bias: usize,
 ) -> Result<(Reader<'a>, Vec<Tgi>), Error> {
-    let mut header = Reader::new(data, kind);
-    version(&mut header, kind, expected)?;
     let offset = header.count()?;
     let size = header.count()?;
     let body_size = offset
@@ -356,7 +381,7 @@ fn string_length(reader: &mut Reader<'_>) -> Result<usize, Error> {
     Err(Error::Invalid("blend name length"))
 }
 
-fn read_references(reader: &mut Reader<'_>, keys: &[Tgi]) -> Result<Vec<Reference>, Error> {
+fn read_references(reader: &mut Reader<'_>, keys: Option<&[Tgi]>) -> Result<Vec<Reference>, Error> {
     let mut references = Vec::new();
     for _ in 0..reader.count()? {
         let applicability = reader.word()?;
@@ -367,7 +392,13 @@ fn read_references(reader: &mut Reader<'_>, keys: &[Tgi]) -> Result<Vec<Referenc
         references.push(Reference {
             applicability,
             amount,
-            target: lookup(keys, reader.word()?)?,
+            target: match keys {
+                Some(keys) => lookup(keys, reader.word()?)?,
+                None => {
+                    let key = read_tgi(reader)?;
+                    (key.type_id != 0).then_some(key)
+                }
+            },
         });
     }
     Ok(references)

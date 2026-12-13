@@ -57,6 +57,7 @@ resource_types! {
     OBJS = 0x06B9_81ED => "OBJS",
     LOT_TERRAIN_PAINT = 0x06DC_847E => "Lot terrain paint",
     PET_BLEND = 0x0A03_7DDA => "PetBlend",
+    FUR_BLEND = 0x93D8_4841 => "FurBlend",
     BLEND_UNIT = 0xB52F_5055 => "FBLN",
     LOT_ROOF = 0x11E3_2896 => "Lot roof",
     STBL = 0x2205_57DA => "STBL",
