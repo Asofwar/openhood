@@ -62,6 +62,7 @@ public static class BootTraceTests
         VerifySavedStackAttachment();
         VerifySavedQuery();
         VerifyCreatedProxyRegistration();
+        VerifyCreationReports();
         VerifyCatalogTaskPublication();
         VerifySavedSpatialTargets(fixture);
         return 0;
@@ -752,6 +753,82 @@ public static class BootTraceTests
         finally { current.SetValue(null, null); }
     }
 
+    private sealed class CreationFixture
+    {
+        internal Action During;
+        public void PostLoad() { During(); }
+        public bool CreateLogic(string name)
+        {
+            During();
+            return name == "valid";
+        }
+    }
+
+    private static void VerifyCreationReports()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var observer = typeof(BootTrace).GetNestedType("ScriptErrorObserver", BindingFlags.NonPublic);
+        var create = observer.GetMethod("CreateLogic", instance);
+        Require(create != null, "observe a script error even when creation returns success");
+        var api = typeof(CreationFixture).GetMethod("CreateLogic");
+        Func<CreationFixture, string, ulong, bool> invoke = (proxy, name, guid) =>
+            (bool)create.Invoke(Activator.CreateInstance(observer, instance, null, new object[] { proxy }, null),
+                new object[] { api, name, guid });
+        var parent = new CreationFixture();
+        var child = new CreationFixture();
+        int forwarded = 0;
+        Action<object, Exception> existing = (source, error) => ++forwarded;
+        ScriptCore.ExceptionTrap.OnScriptError = existing;
+        var previous = Console.Error;
+        var output = new System.IO.StringWriter();
+        try
+        {
+            Console.SetError(output);
+            child.During = () =>
+            {
+                ScriptCore.ExceptionTrap.OnScriptError(new object(), new Exception("unrelated"));
+                ScriptCore.ExceptionTrap.OnScriptError(child, new Exception("child cause"));
+            };
+            parent.During = () =>
+            {
+                Require(!invoke(child, "invalid", 2), "retain a false creation result");
+                ScriptCore.ExceptionTrap.OnScriptError(parent, new Exception("parent cause"));
+            };
+            Require(invoke(parent, "valid", 0xbc00000000000001), "retain a true creation result");
+            string text = output.ToString();
+            Require(forwarded == 3 && text.Contains("child cause") && text.Contains("parent cause")
+                && !text.Contains("unrelated") && text.Contains("BC00000000000001") && text.Contains("0000000000000002"),
+                "report the current proxy with its complete identifier and preserve stock listeners");
+            parent.During = () => { throw new ArgumentException("failed init"); };
+            bool threw = false;
+            try { invoke(parent, "valid", 3); }
+            catch (TargetInvocationException ex) { threw = ex.GetBaseException() is ArgumentException; }
+            Require(threw && ScriptCore.ExceptionTrap.OnScriptError == existing,
+                "detach the temporary observer on an exceptional exit");
+            Action<object, Exception> added = (source, error) => forwarded += 10;
+            var savedCause = new InvalidOperationException("saved cause");
+            parent.During = () =>
+            {
+                ScriptCore.ExceptionTrap.OnScriptError += added;
+                ScriptCore.ExceptionTrap.OnScriptError(parent, savedCause);
+            };
+            bool reported = false;
+            try
+            {
+                observer.GetMethod("PostLoad", instance).Invoke(
+                    Activator.CreateInstance(observer, instance, null, new object[] { parent }, null), null);
+            }
+            catch (TargetInvocationException ex) { reported = ex.GetBaseException() == savedCause; }
+            Require(reported && forwarded == 14 && ScriptCore.ExceptionTrap.OnScriptError == existing + added,
+                "surface saved proxy errors without dropping listeners registered inside PostLoad");
+        }
+        finally
+        {
+            Console.SetError(previous);
+            ScriptCore.ExceptionTrap.OnScriptError = null;
+        }
+    }
+
     private static void VerifyCreatedProxyRegistration()
     {
         const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
@@ -1017,6 +1094,11 @@ namespace Sims3.SimIFace.CAS
 
 namespace ScriptCore
 {
+    public static class ExceptionTrap
+    {
+        public static Action<object, Exception> OnScriptError;
+    }
+
     public enum ScriptExecuteType
     {
         InitFailed,
