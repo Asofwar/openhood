@@ -18,6 +18,8 @@ enum Resource {
 struct SavedWorld {
     package: Arc<Package>,
     entries: HashMap<Tgi, usize>,
+    #[cfg(native_stubs)]
+    household_thumbnails: crate::household_thumbnails::Index,
     photos: HashMap<Tgi, Resource>,
     identity: Option<WorldIdentity>,
     sky_times: Option<SkyTimes>,
@@ -89,6 +91,12 @@ pub(crate) fn mount_saved_world(
             "saved world contains duplicate resource keys"
         );
     }
+    #[cfg(native_stubs)]
+    let household_thumbnails = entries
+        .get(&crate::household_thumbnails::VALIDATION)
+        .and_then(|&index| package.read(&package.entries()[index]).ok())
+        .and_then(|bytes| crate::household_thumbnails::Index::parse(&bytes))
+        .unwrap_or_default();
     {
         let mut mounted = SAVED_WORLD
             .lock()
@@ -97,6 +105,8 @@ pub(crate) fn mount_saved_world(
         *mounted = Some(SavedWorld {
             package,
             entries,
+            #[cfg(native_stubs)]
+            household_thumbnails,
             photos: HashMap::new(),
             identity,
             sky_times,
@@ -105,6 +115,34 @@ pub(crate) fn mount_saved_world(
         });
     }
     Ok(SavedWorldMount { _guard: () })
+}
+
+/// Update only the in-memory index. Held images and the package stay intact.
+#[cfg(native_stubs)]
+pub(crate) fn invalidate_household_images(package: &Arc<Package>, keys: &[Tgi]) {
+    let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(world) = mounted
+        .as_mut()
+        .filter(|world| Arc::ptr_eq(package, &world.package))
+    else {
+        return;
+    };
+    for &key in keys {
+        if crate::household_thumbnails::is_image(key) && world.household_thumbnails.invalidate(key)
+        {
+            world.entries.remove(&key);
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn household_image_evicted(key: Tgi) -> bool {
+    crate::household_thumbnails::is_image(key)
+        && SAVED_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|world| world.household_thumbnails.evicted(&key))
 }
 
 /// Records the file name of the mounted world package.

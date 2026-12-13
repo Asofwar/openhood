@@ -161,6 +161,12 @@ pub extern "system" fn oh_save_has_pending_sacs() -> i32 {
     i32::from(saved_native_reader::has_pending_sacs())
 }
 
+/// Release the managed thumbnail delegates before the live host exits.
+#[no_mangle]
+pub extern "system" fn oh_save_stop_thumbnails() {
+    crate::thumbnail_manager::shutdown();
+}
+
 pub(super) fn read_objects(
     stream: &SaveStream,
     native_reader: Option<&SavedNativeReader>,

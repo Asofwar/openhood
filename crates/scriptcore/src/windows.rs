@@ -32,7 +32,10 @@ use images::{
 };
 pub(crate) use resolution::{physical_area_into, update_resolution};
 pub(crate) use text::text_auto_size;
-pub(crate) use thumbnails::{process_thumbnails, thumbnail_image};
+pub(crate) use thumbnails::{
+    cancel_household_invalidations, invalidate_household_images, process_thumbnails,
+    thumbnail_image,
+};
 
 use grid::{
     grid_generic_events, GridState, GRID_CELL_GUTTER_PROPERTY, GRID_CLIP_GUTTER_PROPERTY,
