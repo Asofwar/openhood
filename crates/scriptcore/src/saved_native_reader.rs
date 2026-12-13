@@ -197,6 +197,8 @@ pub(crate) struct Reader {
     pub(crate) locations: HashMap<u64, SavedPlacedLocation>,
     #[cfg(native_stubs)]
     room_markers: crate::room_markers::RoomMarkers,
+    #[cfg(native_stubs)]
+    floor_features: HashMap<u64, rooms::features::Grid>,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
     /// Native objects that remain alive after losing their script binding.
@@ -641,6 +643,8 @@ impl SavedNativeReader {
             locations,
             #[cfg(native_stubs)]
             room_markers: crate::room_markers::RoomMarkers::default(),
+            #[cfg(native_stubs)]
+            floor_features: HashMap::new(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]

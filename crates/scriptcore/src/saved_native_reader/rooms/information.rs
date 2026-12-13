@@ -2,10 +2,9 @@
 //! puddles and damage belong to an entire tile, including a split tile.
 
 use anyhow::{anyhow, Context, Result};
-use oh_dbpf::Tgi;
-use oh_formats::{lot, types};
+use oh_formats::lot;
 
-use super::{resource, sectors, Lot, Tile};
+use super::{features::Grid, resource, sectors, Lot, Tile};
 use crate::route_search::world_lot::{LotPoint, LotView};
 
 #[derive(Default)]
@@ -80,25 +79,11 @@ fn flags(lot: &Lot<'_>, view: &LotView, tile: Tile) -> Result<u32> {
     Ok(u32::from(outside) | (u32::from(deck) << 1) | (u32::from(water) << 2))
 }
 
-pub(super) fn read(lot: &Lot<'_>, room: i16, definition: i32) -> Result<[u8; 24]> {
+pub(super) fn read(lot: &Lot<'_>, features: &Grid, room: i16, definition: i32) -> Result<[u8; 24]> {
     let bytes = lot.grid(definition)?;
     let grid = lot::room_grid::parse(&bytes)?;
     let [width, depth] = grid.size;
     let view = LotView::read(lot.package, lot.id).context("missing room lot")?;
-    let state = |group| {
-        resource(
-            lot.package,
-            Tgi {
-                type_id: types::LOT_GRID,
-                group,
-                instance: lot.id,
-            },
-        )
-    };
-    let states = state(0x0033_3e35)?;
-    let states = states.as_deref().map(lot::parse_floor_flags).transpose()?;
-    let masks = state(0x0033_3e36)?;
-    let masks = masks.as_deref().map(lot::PuddleMask::parse).transpose()?;
     let patterns = resource(lot.package, lot::floors::floor_pattern_key(lot.id))?;
     let patterns = patterns
         .as_deref()
@@ -139,17 +124,9 @@ pub(super) fn read(lot: &Lot<'_>, room: i16, definition: i32) -> Result<[u8; 24]
                         counts.carpet += u32::from(carpet);
                     }
                 }
-                if let Some(states) = &states {
-                    let state = states.sample(layer, x, z).context("missing floor state")?;
-                    counts.burnt += u32::from(state & 2 != 0);
-                    if state & 1 != 0 {
-                        let wet = match &masks {
-                            None => true,
-                            Some(m) => m.sample(layer, x, z).context("missing puddle mask")? != 0,
-                        };
-                        counts.puddles += u32::from(wet);
-                    }
-                }
+                let point = [xz[0], xz[1], level];
+                counts.burnt += u32::from(features.has(point, 2, u16::MAX));
+                counts.puddles += u32::from(features.has(point, 1, u16::MAX));
             }
         }
     }

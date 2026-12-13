@@ -1,5 +1,6 @@
 //! Queries on a mounted lot's portal tables and room grids.
 
+pub(crate) mod features;
 mod finishes;
 mod information;
 #[cfg(test)]
@@ -32,14 +33,14 @@ use crate::{
 fn query<T: Default>(
     name: &'static str,
     lot: u64,
-    f: impl FnOnce(&Reader, &Package) -> Result<T>,
+    f: impl FnOnce(&mut Reader, &Package) -> Result<T>,
 ) -> T {
     let run = || -> Result<T> {
         let package = crate::save_resource_scope::active_package()?;
-        let readers = READERS
+        let mut readers = READERS
             .lock()
             .map_err(|_| anyhow!("saved reader lock poisoned"))?;
-        let Some(reader) = readers.active.as_ref().filter(|r| r.lot_ids.contains(&lot)) else {
+        let Some(reader) = readers.active.as_mut().filter(|r| r.lot_ids.contains(&lot)) else {
             return Ok(T::default());
         };
         f(reader, package.as_deref().context("missing lot resources")?)
@@ -158,6 +159,7 @@ pub(crate) fn connected(lot: u64, room: i32, level: i32) -> *mut c_void {
 struct Lot<'a> {
     package: &'a Package,
     id: u64,
+    version: u16,
     dimensions: [u32; 2],
     levels: [i32; 2],
 }
@@ -174,6 +176,7 @@ impl<'a> Lot<'a> {
         Ok(Self {
             package,
             id,
+            version: desc.version,
             dimensions: desc.dimensions,
             levels: desc.level_range,
         })
@@ -316,7 +319,13 @@ pub(crate) fn inside(id: u64, level: i32, definition: i32) -> *mut c_void {
 }
 
 pub(crate) fn information(id: u64, room: i32, definition: i32) -> [u8; 24] {
-    query("World_GetInformationAboutRoomImpl", id, |_, package| {
-        information::read(&Lot::read(package, id)?, room as i16, definition)
-    })
+    query(
+        "World_GetInformationAboutRoomImpl",
+        id,
+        |reader, package| {
+            let lot = Lot::read(package, id)?;
+            let grid = features::mounted(reader, package, id)?;
+            information::read(&lot, grid, room as i16, definition)
+        },
+    )
 }

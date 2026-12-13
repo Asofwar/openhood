@@ -2091,6 +2091,18 @@ fn native_forwarder(
                 AbiKind::Aggregate(24), &[Scalar("u64"), Scalar("i32"), Scalar("i32")],
                 "NativeAggregate24(crate::saved_native_reader::rooms::information(_arg0, _arg1, _arg2))",
             ),
+            ("ScriptCore.World", "World_SetFloorFeaturesImpl") => (
+                Void, &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), Scalar("i8"), Scalar("u16")],
+                "crate::saved_native_reader::rooms::features::set(_arg0, _arg1.0, _arg2, _arg3 != 0, _arg4);",
+            ),
+            ("ScriptCore.World", "World_HasFloorFeaturesImpl") => (
+                Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), Scalar("u16")],
+                "crate::saved_native_reader::rooms::features::has(_arg0, _arg1.0, _arg2, _arg3)",
+            ),
+            ("ScriptCore.World", "World_GetFloorFeatureMaskImpl") => (
+                Scalar("u16"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
+                "crate::saved_native_reader::rooms::features::mask(_arg0, _arg1.0)",
+            ),
             ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
                 "crate::saved_native_reader::add_object_to_managers(_arg0, _arg1, crate::native::read_vector3(_arg2.0), crate::native::read_vector3(_arg4.0))",
@@ -2846,6 +2858,20 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                         return format!(
                             "serde_json::json!(unsafe {{ crate::saved_native_reader::placement_pqi::vector::<{index}>(_arg{index}) }})"
                         );
+                    }
+                    if index == 1
+                        && *kind == AbiKind::Aggregate(12)
+                        && import.row.class == "ScriptCore.World"
+                        && matches!(
+                            import.row.entry_point.as_str(),
+                            "World_GetWorldPositionImpl"
+                                | "World_SetFloorFeaturesImpl"
+                                | "World_HasFloorFeaturesImpl"
+                                | "World_GetFloorFeatureMaskImpl"
+                        )
+                        && !is_secret(&argument.name)
+                    {
+                        return "crate::native::lot_location_argument(_arg1.0)".to_owned();
                     }
                     if *kind == AbiKind::Aggregate(12)
                         && matches!(
@@ -3851,6 +3877,11 @@ mod tests {
             declaration["arguments"] = arguments;
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(body), "{entry}");
+            if entry == "World_GetWorldPositionImpl" {
+                assert!(generated
+                    .rust_source
+                    .contains("crate::native::lot_location_argument(_arg1.0)"));
+            }
             assert!(
                 !generated.rust_source.contains("record_initialization_stub"),
                 "{entry}"
@@ -6202,6 +6233,24 @@ mod tests {
                 "connected",
             ),
             (
+                "SetFloorFeatures",
+                "void",
+                &["u64", "aggregate:12", "i32", "i8", "u16"],
+                "features::set",
+            ),
+            (
+                "HasFloorFeatures",
+                "i8",
+                &["u64", "aggregate:12", "i32", "u16"],
+                "features::has",
+            ),
+            (
+                "GetFloorFeatureMask",
+                "u16",
+                &["u64", "aggregate:12", "i32"],
+                "features::mask",
+            ),
+            (
                 "GetInsideRoomsAtLevel",
                 "ptr",
                 &["u64", "i32", "i32"],
@@ -6244,6 +6293,9 @@ mod tests {
                 &generated.rust_source
             };
             assert!(body.contains(&target), "{name}");
+            if method.starts_with("features::") {
+                assert!(body.contains("crate::native::lot_location_argument(_arg1.0)"));
+            }
         }
     }
 
