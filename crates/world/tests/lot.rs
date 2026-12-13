@@ -27,6 +27,26 @@ fn character_snapshot_validates_updates_and_clears_on_lot_replacement() {
     assert!(scene.character(1).is_none());
 }
 
+#[test]
+fn ground_edits_preserve_characters_and_reject_mismatched_grids() -> anyhow::Result<()> {
+    let mut scene = LotScene::default();
+    scene.replace_json(&serde_json::to_vec(&fixture())?)?;
+    scene.publish_character(CharacterFrame {
+        id: 2,
+        tick: 3,
+        level: 1,
+        position: [0.; 3],
+        palette: vec![[0.; 16]],
+    })?;
+    let heights = [1., 2., 3., 4., 5., 6.];
+    scene.set_ground_heights([2, 1], &heights)?;
+    assert!(scene.set_ground_heights([1, 2], &heights).is_err());
+    assert!(scene.set_ground_heights([2, 1], &[f32::NAN; 6]).is_err());
+    assert_eq!(scene.snapshot().unwrap().terrain.heights, heights);
+    assert_eq!(scene.character(2).unwrap().tick, 3);
+    Ok(())
+}
+
 fn fixture() -> Value {
     json!({
         "version": 1,

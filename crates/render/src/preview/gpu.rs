@@ -179,6 +179,23 @@ pub enum MirrorMode {
 }
 
 impl GpuMesh {
+    /// Refresh a fixed lot grid while retaining its indices, material bindings
+    /// and terrain paint textures. The updated bounds also feed scene picking.
+    pub fn update_terrain_vertices(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
+        ensure!(
+            mesh.vertices.len() == self.vertex_count && mesh.parts == self.draws,
+            "terrain edit changed mesh topology"
+        );
+        self.vertex = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Edited lot vertices"),
+            contents: bytemuck::cast_slice(&mesh.vertices),
+            usage: BufferUsages::VERTEX,
+        });
+        self.center = mesh.center.into();
+        self.radius = mesh.radius;
+        Ok(())
+    }
+
     /// Sets room lighting on a stream already transformed into lot coordinates.
     /// Pass ambient RGB, direct RGB and the light direction, in that order.
     /// A missing light restores the shared outdoor transform.

@@ -1284,6 +1284,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("u64"), Pointer, Pointer],
                 "unsafe { crate::native::find_special_lot_location(_arg0, _arg1, _arg2, _arg3, _arg4) }",
             ),
+            ("ScriptCore.World", "World_LotSetTerrainHeightImpl") => (
+                Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
+                "crate::saved_native_reader::lot_terrain::set_height(_arg0, _arg1, _arg2, _arg3)",
+            ),
             ("ScriptCore.World", "World_GetLevelHeightImpl") => (
                 Scalar("f32"), &[Scalar("f32"), Scalar("f32"), Scalar("i32")],
                 "crate::saved_native_reader::lot_queries::level_height(_arg0, _arg1, _arg2)",
@@ -3833,6 +3837,18 @@ mod tests {
                 "f32",
                 json!([{"name": "x", "kind": "f32"}, {"name": "z", "kind": "f32"}, {"name": "level", "kind": "i32"}]),
                 "lot_queries::level_height(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_LotSetTerrainHeightImpl",
+                "void",
+                json!([
+                    {"name":"lot", "kind":"u64"},
+                    {"name":"x", "kind":"f32"},
+                    {"name":"z", "kind":"f32"},
+                    {"name":"height", "kind":"f32"}
+                ]),
+                "lot_terrain::set_height(_arg0, _arg1, _arg2, _arg3)",
             ),
             (
                 "ScriptCore.World",

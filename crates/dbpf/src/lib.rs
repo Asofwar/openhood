@@ -2,7 +2,7 @@
 //!
 //! See `docs/architecture.md` for where this crate sits in the layer stack.
 
-use std::{borrow::Cow, fmt, io, path::Path, str::FromStr};
+use std::{borrow::Cow, collections::BTreeMap, fmt, io, path::Path, str::FromStr, sync::Arc};
 
 use thiserror::Error;
 
@@ -153,8 +153,9 @@ impl Backing {
 /// A read-only DBPF 2.0 container with a parsed resource index.
 #[derive(Debug)]
 pub struct Package {
-    backing: Backing,
-    entries: Vec<IndexEntry>,
+    backing: Arc<Backing>,
+    entries: Arc<[IndexEntry]>,
+    replacements: BTreeMap<(u32, Tgi), Arc<[u8]>>,
 }
 
 impl Package {
@@ -183,12 +184,51 @@ impl Package {
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         let entries = parse_index(bytes)?;
         let backing = Backing::Owned(bytes.to_vec());
-        Ok(Self { backing, entries })
+        Ok(Self::from_parts(backing, entries))
     }
 
     fn new(backing: Backing) -> Result<Self> {
         let entries = parse_index(backing.as_slice())?;
-        Ok(Self { backing, entries })
+        Ok(Self::from_parts(backing, entries))
+    }
+
+    fn from_parts(backing: Backing, entries: Vec<IndexEntry>) -> Self {
+        Self {
+            backing: Arc::new(backing),
+            entries: entries.into(),
+            replacements: BTreeMap::new(),
+        }
+    }
+
+    /// Makes a snapshot with new decoded contents for existing entries by index.
+    /// The backing store, original index and unchanged resources are shared.
+    /// Replacements have the same decoded size. Only [`Self::read`] sees them,
+    /// while [`Self::raw`] always addresses the original stored stream.
+    pub fn with_replacements(
+        &self,
+        edits: impl IntoIterator<Item = (usize, Vec<u8>)>,
+    ) -> Result<Self> {
+        let mut replacements = self.replacements.clone();
+        for (index, bytes) in edits {
+            let entry = self
+                .entries
+                .get(index)
+                .ok_or(DbpfError::OutOfBounds("entry"))?;
+            if !entry.has_stream() {
+                return Err(DbpfError::NoResourceStream(entry.tgi));
+            }
+            if bytes.len() != entry.mem_size as usize {
+                return Err(DbpfError::InvalidIndex(
+                    "replacement size differs from entry",
+                ));
+            }
+            replacements.insert((entry.offset, entry.tgi), bytes.into());
+        }
+        Ok(Self {
+            backing: self.backing.clone(),
+            entries: self.entries.clone(),
+            replacements,
+        })
     }
 
     /// Returns the entries in their on-disk index order.
@@ -210,6 +250,9 @@ impl Package {
     pub fn read(&self, entry: &IndexEntry) -> Result<Cow<'_, [u8]>> {
         if !entry.has_stream() {
             return Err(DbpfError::NoResourceStream(entry.tgi));
+        }
+        if let Some(bytes) = self.replacements.get(&(entry.offset, entry.tgi)) {
+            return Ok(Cow::Borrowed(bytes));
         }
         let raw = self.raw(entry)?;
         if !entry.compressed {

@@ -9,6 +9,29 @@ fn empty_package_has_no_index() {
 }
 
 #[test]
+fn decoded_resource_snapshots_preserve_raw_storage_and_previous_reads() {
+    let key = Tgi {
+        type_id: 7,
+        group: 1,
+        instance: 9,
+    };
+    let mut writer = PackageWriter::new();
+    writer.add(key, &[1; 64], true).unwrap();
+    writer.add(key, &[2; 64], false).unwrap();
+    let base = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    let first = base.with_replacements([(0, vec![3; 64])]).unwrap();
+    let second = first.with_replacements([(1, vec![4; 64])]).unwrap();
+    for (package, values) in [(&base, [1, 2]), (&first, [3, 2]), (&second, [3, 4])] {
+        for (entry, value) in package.entries().iter().zip(values) {
+            assert_eq!(&*package.read(entry).unwrap(), &[value; 64]);
+            assert_eq!(package.raw(entry).unwrap(), base.raw(entry).unwrap());
+        }
+    }
+    assert!(second.with_replacements([(2, vec![0; 64])]).is_err());
+    assert!(second.with_replacements([(0, vec![0; 63])]).is_err());
+}
+
+#[test]
 fn writer_uses_shared_key_fields_and_writes_storage_metadata() {
     let first = Tgi {
         type_id: 0x1234,
