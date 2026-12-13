@@ -2605,6 +2605,7 @@ fn stage_native_world(
                         object.model_material,
                         object.visual_state,
                     )
+                    .with_saved_visibility(object.visual_state_flags.unwrap_or_default())
                 },
             );
         }

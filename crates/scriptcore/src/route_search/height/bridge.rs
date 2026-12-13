@@ -82,7 +82,7 @@ pub(crate) fn footprint_holds(
                 .ok_or(Unsupported)?;
             &loaded
         }
-        ObjectFootprint::Created(keys) => {
+        ObjectFootprint::Created(keys, _) => {
             loaded = crate::footprints::load_created(*keys)
                 .map_err(|_| Unsupported)?
                 .ok_or(Unsupported)?;

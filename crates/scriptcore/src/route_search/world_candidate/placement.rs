@@ -219,7 +219,10 @@ impl SavedSearchWorld<'_> {
                     .ok_or(Unsupported)?;
                 &pending
             }
-            Some(ObjectFootprint::Created(keys)) => {
+            Some(ObjectFootprint::Created(keys, registered)) => {
+                if registered_only && !registered {
+                    return Ok(Projection::default());
+                }
                 pending = footprints::load_created(*keys)
                     .map_err(|_| Unsupported)?
                     .ok_or(Unsupported)?;

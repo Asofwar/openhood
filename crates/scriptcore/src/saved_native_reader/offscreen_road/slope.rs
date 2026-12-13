@@ -105,7 +105,7 @@ pub(super) fn limit(
                 .ok_or(Unsupported)?;
             Some(&pending)
         }
-        Some(ObjectFootprint::Created(keys)) => {
+        Some(ObjectFootprint::Created(keys, _)) => {
             pending = load_created(*keys)
                 .map_err(|_| Unsupported)?
                 .ok_or(Unsupported)?;

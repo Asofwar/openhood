@@ -28,9 +28,64 @@ pub(crate) const ENABLE_CHANGED: i32 = 2;
 pub(crate) enum ObjectFootprint {
     Saved(SavedFootprint),
     /// A component created with its object, with the OBJK resource keys.
-    Created([Option<oh_dbpf::Tgi>; 2]),
+    Created([Option<oh_dbpf::Tgi>; 2], bool),
     Loaded(FootprintState),
     Unavailable,
+}
+
+/// Registration is a component flag. Looking it up doesn't require reading
+/// either of the optional shape resources.
+pub(super) fn registered(
+    reader: &mut super::Reader,
+    guid: u64,
+    entry: &'static str,
+) -> Option<bool> {
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    match reader.footprints.get(&guid) {
+        Some(ObjectFootprint::Saved(state)) => Some(state.registered),
+        Some(ObjectFootprint::Loaded(state)) => Some(state.registered),
+        Some(ObjectFootprint::Created(_, active)) => Some(*active),
+        None if !object.spatial.footprint => None,
+        None | Some(ObjectFootprint::Unavailable) => {
+            super::record_unimplemented_in(reader, entry);
+            None
+        }
+    }
+}
+
+pub(super) fn set_registered(reader: &mut super::Reader, guid: u64, enabled: bool) {
+    if registered(reader, guid, "World_ObjectSetHiddenFlags") != Some(!enabled) {
+        return;
+    }
+    match reader.footprints.get_mut(&guid) {
+        Some(ObjectFootprint::Saved(state)) => state.registered = enabled,
+        Some(ObjectFootprint::Loaded(state)) => state.registered = enabled,
+        Some(ObjectFootprint::Created(_, active)) => *active = enabled,
+        _ => return,
+    }
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    let Some(routing) = reader.routing.as_mut() else {
+        return;
+    };
+    if reader.unmanaged.contains_key(&guid) {
+        return;
+    }
+    // Carrying an object suppresses its routing outline independently of
+    // the object's own registration bit.
+    let mut owner = guid;
+    while let Some(parent) = reader
+        .world
+        .handle_for_guid(owner)
+        .and_then(|h| reader.world.get(h)?.transform?.parent)
+        .and_then(|p| reader.world.get(reader.world.handle_for_guid(p.guid)?))
+    {
+        if parent.spatial.sim {
+            routing.set_footprint_registration(guid, false);
+            return;
+        }
+        owner = parent.guid;
+    }
+    routing.set_footprint_registration(guid, enabled);
 }
 
 enum Lookup<R> {
@@ -118,7 +173,7 @@ pub(crate) fn set_created(object: super::StagedObject, resources: [Option<oh_dbp
     {
         reader
             .footprints
-            .insert(object.guid, ObjectFootprint::Created(resources));
+            .insert(object.guid, ObjectFootprint::Created(resources, true));
     }
 }
 
@@ -151,7 +206,7 @@ fn with_footprint<R>(
         }
         match reader.footprints.get(&guid) {
             Some(ObjectFootprint::Saved(saved)) => Some(Err(saved.clone())),
-            Some(ObjectFootprint::Created(keys)) => Some(Ok(*keys)),
+            Some(ObjectFootprint::Created(keys, registered)) => Some(Ok((*keys, *registered))),
             Some(ObjectFootprint::Loaded(_)) => None,
             // Every created object records its OBJK component, if any.
             None if created => return Lookup::Absent,
@@ -164,7 +219,12 @@ fn with_footprint<R>(
     let loaded = pending.map(|pending| {
         let state = match pending {
             Err(saved) => footprints::load(saved),
-            Ok(keys) => footprints::load_created(keys),
+            Ok((keys, registered)) => footprints::load_created(keys).map(|state| {
+                state.map(|mut state| {
+                    state.registered = registered;
+                    state
+                })
+            }),
         };
         match state {
             Ok(Some(state)) => ObjectFootprint::Loaded(state),

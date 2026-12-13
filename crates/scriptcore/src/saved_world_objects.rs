@@ -99,6 +99,8 @@ pub(crate) struct SavedWorldObject {
     #[cfg(native_stubs)]
     pub(crate) delayed_outfit: Option<Tgi>,
     pub(crate) visual_state: Option<(u32, u32)>,
+    #[cfg(native_stubs)]
+    pub(crate) visual_state_flags: Option<u16>,
     /// Saved Footprint component state; `None` without the component or with an unknown key ordinal.
     #[cfg(native_stubs)]
     pub(crate) footprint: Option<crate::footprints::SavedFootprint>,
@@ -427,6 +429,8 @@ fn join_placement(
             .filter(|k| k.type_id != 0),
         visual_state: placement.visual_state,
         #[cfg(native_stubs)]
+        visual_state_flags: placement.visual_state_flags,
+        #[cfg(native_stubs)]
         footprint: placement.footprint.and_then(|footprint| {
             let key = |ordinal| resolve_key(keys, ordinal).ok();
             Some(crate::footprints::SavedFootprint {
@@ -732,6 +736,11 @@ mod tests {
                 (components.contains(&visual) || components.contains(&shown)).then_some((3, 4))
             );
             let has_visual_state = components.iter().any(|part| part.0 == visual.0);
+            #[cfg(native_stubs)]
+            assert_eq!(
+                object.visual_state_flags,
+                has_visual_state.then_some(u16::from(components.contains(&shown)))
+            );
             assert_eq!(
                 object.spatial.query_visible,
                 components.contains(&shown) || !has_visual_state

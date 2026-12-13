@@ -115,12 +115,13 @@ pub(super) fn forget(reader: &mut Reader, guid: u64) {
 /// A created model only becomes visible once the scene pump consumes its
 /// registration and the managed constructor has committed the reservation.
 pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
-    let draw = reader.world.model_draw_state(guid);
+    let visible = reader
+        .world
+        .model_draw_state(guid)
+        .map(|node| node.in_default_scene && !node.hidden);
     match reader.dynamic.get(&guid) {
-        Some(object) => {
-            object.published && object.hidden == 0 && draw.is_some_and(|node| node.in_default_scene)
-        }
-        None => draw.map_or(true, |node| node.in_default_scene),
+        Some(object) => object.published && visible == Some(true),
+        None => visible.unwrap_or(true),
     }
 }
 
@@ -181,7 +182,7 @@ mod tests {
         };
         let appearance = Appearance {
             model_source: Some(key),
-            ..Appearance::from_catalog(true, false)
+            ..Appearance::from_catalog(true, true)
         };
         let object = reader::stage_object(catalog, Some(key), None, true, appearance)?;
         configure(
@@ -345,9 +346,14 @@ mod tests {
         assert!(frame(29).unwrap().is_empty());
         pump();
         assert_eq!(before, frame(29).unwrap());
-        reader::set_dynamic_hidden(guid, 2);
+        reader::set_object_hidden(guid, 2);
+        pump();
+        assert_eq!(before, frame(29).unwrap());
+        reader::set_object_hidden(guid, 4);
+        pump();
         assert!(frame(29).unwrap().is_empty());
-        reader::set_dynamic_hidden(guid, 0);
+        reader::set_object_hidden(guid, 0);
+        pump();
         use std::sync::atomic::{AtomicBool, Ordering};
         static VISITED_UNLOCKED: AtomicBool = AtomicBool::new(false);
         extern "system" fn collect(_: *mut std::ffi::c_void, _: *const CreatedModelV1) {

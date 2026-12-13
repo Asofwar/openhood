@@ -25,6 +25,85 @@ fn children(world: &NativeObjects, owner: u64, slot: u32) -> Vec<u64> {
 }
 
 #[test]
+fn parent_visibility_uses_the_immediate_parent_and_propagates_only_changed_bits() -> Result<()> {
+    use crate::native_objects::appearance::Appearance;
+    let mut world = NativeObjects::from_saved_with_slots(
+        [
+            owner(1),
+            child(2, 1, SEAT, [1, 0]),
+            child(3, 2, SEAT, [0, 1]),
+            child(4, 1, SEAT, [0, 0]),
+            child(5, 4, SEAT, [0, 0]),
+        ],
+        [((1, SEAT), SLOT)],
+    )?;
+    let model = Appearance::from_catalog(true, true);
+    world.restore_appearance(1, model.with_saved_visibility(0x810));
+    for id in [2, 3, 5] {
+        world.restore_appearance(id, model);
+    }
+    assert!(world.object_hidden(1));
+    assert!(!world.reset_parent_visibility(0));
+    assert!(!world.reset_parent_visibility(4));
+    assert!(!world.reset_parent_visibility(5));
+    assert!(world.reset_parent_visibility(2));
+    assert!(!world.object_hidden(2));
+    assert!(!world.model_draw_state(2).unwrap().hidden);
+    world.advance_material_blends(0.);
+    for id in [2, 3] {
+        assert!(world.model_draw_state(id).unwrap().hidden);
+        assert!(
+            world
+                .get(world.handle_for_guid(id).unwrap())
+                .unwrap()
+                .spatial
+                .query_visible
+        );
+    }
+    let revision = world.revision();
+    assert!(!world.reset_parent_visibility(2));
+    assert_eq!(world.revision(), revision);
+    assert!(world.detach_from_parent(2).unwrap());
+    world.advance_material_blends(0.);
+    for id in [2, 3, 5] {
+        assert!(!world.model_draw_state(id).unwrap().hidden);
+    }
+    Ok(())
+}
+
+#[test]
+fn parent_visibility_is_independent_of_self_hiding_and_the_scene_only_gate() -> Result<()> {
+    use crate::native_objects::appearance::Appearance;
+    let mut bare = owner(3);
+    bare.transform = None;
+    let mut world = NativeObjects::from_saved([owner(1), child(2, 1, SEAT, [0, 0]), bare])?;
+    let model = Appearance::from_catalog(true, true);
+    world.restore_appearance(1, model.with_saved_visibility(0x11));
+    world.restore_appearance(2, model.with_saved_visibility(0x801));
+    world.restore_appearance(3, model.with_saved_visibility(0x801));
+    assert!(!world.reset_parent_visibility(3));
+    assert!(world.reset_parent_visibility(2));
+    world.advance_material_blends(0.);
+    assert!(world.model_draw_state(1).unwrap().hidden);
+    assert!(!world.model_draw_state(2).unwrap().hidden);
+    assert!(world.set_object_visible(2, false));
+    assert!(world.set_object_visible(1, false));
+    assert!(world.set_object_visible(1, true));
+    assert!(world.object_hidden(2));
+    assert!(!world.reset_parent_visibility(2));
+    world.advance_material_blends(0.);
+    assert!(world.model_draw_state(2).unwrap().hidden);
+    assert!(
+        !world
+            .get(world.handle_for_guid(2).unwrap())
+            .unwrap()
+            .spatial
+            .query_visible
+    );
+    Ok(())
+}
+
+#[test]
 fn list_keeps_attachment_order_and_skips_other_slots_bones_and_grandchildren() -> Result<()> {
     let high = 0xdead_0000_8765_0000;
     let mut world = NativeObjects::from_saved([
@@ -110,10 +189,16 @@ fn detach_without_a_resolved_pose_keeps_the_live_link() -> Result<()> {
 
 #[test]
 fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> Result<()> {
+    use crate::native_objects::appearance::Appearance;
     let mut world = NativeObjects::from_saved([owner(1), child(2, 1, SEAT, [1, 0])])?;
+    world.restore_appearance(
+        1,
+        Appearance::from_catalog(true, true).with_saved_visibility(0x810),
+    );
     let first = world.insert_dynamic(object(3, None))?;
     let second = world.insert_dynamic(object(4, None))?;
     for guid in [3, 4] {
+        world.restore_appearance(guid, Appearance::from_catalog(false, true));
         assert!(world.insert_effect(guid, Effect::new("fixture".into())));
     }
     let mut offset = NativeTransform {
@@ -132,6 +217,15 @@ fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> R
     };
     assert!(world.attach_effect_to_saved_slot(4, offset, frame));
     assert!(world.attach_effect_to_saved_slot(3, offset, frame));
+    assert!(!world.effect(4).unwrap().hidden);
+    world.advance_material_blends(0.);
+    assert!(world.effect(4).unwrap().hidden);
+    assert!(!world.object_hidden(4));
+    assert!(world.set_object_visible(1, true));
+    world.advance_material_blends(0.);
+    assert!(!world.effect(3).unwrap().hidden);
+    assert!(!world.effect(4).unwrap().hidden);
+    assert!(world.set_object_visible(1, false));
     offset.position[1] = 0.5;
     assert!(!world.attach_effect_to_saved_slot(4, offset, frame));
     assert_eq!(children(&world, 1, SEAT), [2, 4, 3]);
@@ -152,6 +246,8 @@ fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> R
     assert!(!world.attach_effect_to_saved_slot(4, offset, frame));
     let position = world.world_pose(4).unwrap().position;
     assert_eq!(world.detach_from_parent(4), Some(true));
+    world.advance_material_blends(0.);
+    assert!(!world.effect(4).unwrap().hidden);
     assert_eq!(world.world_pose(4).unwrap().position, position);
     assert_eq!(world.get(second).unwrap().transform.unwrap().parent, None);
     assert!(children(&world, 1, 8).is_empty());
