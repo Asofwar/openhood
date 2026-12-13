@@ -3,6 +3,10 @@ mod controls;
 
 use anyhow::Result;
 use controls::Control;
+
+pub(super) fn combo_regions(window: &Window) -> [[f32; 4]; 7] {
+    Control::read(window).regions([[0.; 2]; 7])
+}
 use oh_dbpf::Tgi;
 use std::sync::Arc;
 
@@ -287,8 +291,8 @@ impl WindowRegistry {
         exists: &dyn Fn(&Tgi) -> bool,
     ) -> Snapshot {
         let mut parts = Vec::new();
-        let state = control.state;
         'component: for &component in control.order() {
+            let state = control.part_state(component);
             if requested.is_some_and(|index| index != component) {
                 continue;
             }
@@ -429,6 +433,9 @@ impl WindowRegistry {
             {
                 return Some(self.drawable_layers(Control::read(window), object, None, exists));
             }
+            if let Some(object) = self.popup_drawable(handle) {
+                return Some(self.drawable_layers(Control::read(window), object, None, exists));
+            }
             Some(Snapshot::default())
         } else if let Some(key) = self.registered_key(handle) {
             Some(Snapshot {
@@ -474,6 +481,25 @@ pub(crate) fn image_layers(handle: u32) -> Option<Vec<UiImageV1>> {
         crate::resources::image_resource_exists(key) == Some(true)
     })?;
     Some(snapshot.position())
+}
+
+/// Hit testing must use the same atlas dimensions as the painter. Read
+/// resource dimensions only after releasing the window registry.
+pub(super) fn scrollbar_regions(
+    windows: &std::sync::Mutex<WindowRegistry>,
+    handle: u32,
+) -> Option<[[f32; 4]; 7]> {
+    let (control, parts) = {
+        let r = lock(windows);
+        let control = Control::read(r.windows.get(&handle)?);
+        let parts = r
+            .snapshot(handle, &|key| {
+                crate::resources::image_resource_exists(key) == Some(true)
+            })?
+            .parts;
+        (control, parts)
+    };
+    control.image_regions(&parts)
 }
 
 pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option<()>> {

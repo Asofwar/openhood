@@ -254,13 +254,13 @@ impl Face {
     }
 }
 
-struct Sheet {
+pub(super) struct Sheet {
     faces: Vec<Face>,
     styles: BTreeMap<u32, Style>,
 }
 
 impl Sheet {
-    fn load(locale: &str, read: impl Fn(Tgi) -> Option<Vec<u8>>) -> Result<Self> {
+    pub(super) fn load(locale: &str, read: impl Fn(Tgi) -> Option<Vec<u8>>) -> Result<Self> {
         let bytes =
             read(resource(STYLESHEET, sheet_name(locale))).context("missing UI stylesheet")?;
         let text = std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}');
@@ -276,7 +276,7 @@ impl Sheet {
         })
     }
 
-    fn metrics(&self, id: u32) -> Option<TextMetrics<'_>> {
+    pub(super) fn metrics(&self, id: u32) -> Option<TextMetrics<'_>> {
         let style = self.styles.get(&id)?;
         let face = self
             .faces
@@ -378,7 +378,7 @@ impl<'a> TextMetrics<'a> {
         i32::try_from(index + 1).unwrap_or(-1)
     }
 
-    fn measure(&self, text: &str, width: Option<f32>) -> Option<f32> {
+    pub(super) fn measure(&self, text: &str, width: Option<f32>) -> Option<f32> {
         let width = width.map(|width| {
             if self.word_wrap == 0 {
                 f32::INFINITY

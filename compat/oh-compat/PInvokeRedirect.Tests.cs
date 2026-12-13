@@ -81,6 +81,7 @@ internal static class PInvokeRedirectTests
         CheckWideStringResult("CASUtils", "CASUtils_CompoundBlendGetNameImpl", 1);
         CheckWideStringResult("CASUtils", "CASUtils_PartDataGetPresetImpl", 2);
         CheckWideStringResult("UIManager", "UIManager_GetStringPropertyImpl", 2);
+        CheckWideStringResult("UIManager", "UIManager_ComboBoxGetValueImpl", 2);
         CheckWideStringResult("CASUtils", "CASUtils_FacialBlendGetNameImpl", 1);
         CheckWideStringResult("CASUtils", "CASUtils_SimOutfitGetPartPresetImpl", 2);
         CheckWideStringResult("DownloadContent", "DownloadContent_GetExportBinPackageNamesImpl", 0);

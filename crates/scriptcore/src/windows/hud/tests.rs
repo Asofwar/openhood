@@ -30,6 +30,41 @@ fn handles(registry: &WindowRegistry) -> Vec<u32> {
 }
 
 #[test]
+fn closed_combo_paints_the_selected_label_with_layout_colors_and_insets() {
+    let mut r = screen();
+    let (handle, _) = r.create(COMBO_BOX_CLASS).unwrap();
+    r.insert_child(MAIN_WINDOW, handle).unwrap();
+    let w = r.attach_instance(handle).unwrap();
+    w.actual = Some([0., 0., 125., 26.]);
+    w.properties.extend([
+        (combo::FLAGS, PropertyValue::Unsigned(6)),
+        (
+            combo::COLORS,
+            PropertyValue::ControlColors([0xff12_3456; 8]),
+        ),
+        (0xaf58_f7dc, PropertyValue::Rect([3., 1., 8., 4.])),
+        (0xaf58_f7dd, PropertyValue::Unsigned(0xff94_6541)),
+        (
+            COMBO_VALUE_LIST_PROPERTY,
+            PropertyValue::TextList(vec!["первый".into(), "второй".into()]),
+        ),
+    ]);
+    let windows = Mutex::new(r);
+    combo::select(&windows, &|_| 0, handle, 1);
+    let mut r = lock(&windows);
+    let item = snapshot(&r).unwrap().pop().unwrap();
+    assert_eq!(item.caption, "второй");
+    assert_eq!(item.window.text_border, [5., 2., 10., 5.]);
+    assert_eq!(item.window.text_color, 0xff12_3456);
+    assert_eq!(item.window.overflow, 2);
+    r.windows.get_mut(&handle).unwrap().flags &= !2;
+    assert_eq!(
+        snapshot(&r).unwrap().pop().unwrap().window.text_color,
+        0xff94_6541
+    );
+}
+
+#[test]
 fn client_resize_moves_a_nested_control_and_the_pointer_target_together() {
     let mut registry = WindowRegistry::new();
     let base = [0., 0., 1024., 768.];

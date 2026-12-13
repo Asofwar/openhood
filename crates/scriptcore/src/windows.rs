@@ -1,5 +1,6 @@
 //! Window identity for the headless managed bootstrap.
 
+pub(crate) mod combo;
 mod cursor;
 mod custom;
 mod effects;
@@ -287,6 +288,7 @@ struct Window {
     draw_state: u32,
     /// The grid's scroll and selection state.
     grid: GridState,
+    combo: Option<Box<combo::State>>,
 }
 
 impl Window {
@@ -549,8 +551,8 @@ enum PropertyValue {
     Text(String),
     /// A string array field such as the `ValueList` of a combo box.
     TextList(Vec<String>),
-    /// State-dependent caption colours of a button.
-    ButtonColors([u32; 8]),
+    /// State-dependent colours of a button or a selection list.
+    ControlColors([u32; 8]),
     /// A window drawable object from the layout.
     Drawable(Box<DrawableObject>),
 }
@@ -595,7 +597,13 @@ impl Window {
         // `Dialog` also starts dirty (`+0x254`) and sets flag 4.
         let dirty = matches!(
             class,
-            BUTTON_CLASS | 0x03aa_4138 | GRID_CLASS | SCROLLBAR_CLASS | DIALOG_CLASS | 0x03aa_4148
+            BUTTON_CLASS
+                | 0x03aa_4138
+                | GRID_CLASS
+                | SCROLLBAR_CLASS
+                | DIALOG_CLASS
+                | 0x03aa_4148
+                | COMBO_BOX_CLASS
         );
         let properties = if class == SCROLLBAR_CLASS {
             SCROLLBAR_DEFAULTS
@@ -645,6 +653,7 @@ impl Window {
             scroll_target: 0,
             draw_state: 0,
             grid: GridState::default(),
+            combo: (class == COMBO_BOX_CLASS).then(Box::default),
         }
     }
 }
@@ -1658,7 +1667,9 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                     }
                     Some(Frame::FieldValues {
                         property, values, ..
-                    }) if tag.name().as_ref() == b"value" && *property != hud::BUTTON_COLORS => {
+                    }) if tag.name().as_ref() == b"value"
+                        && !matches!(*property, hud::BUTTON_COLORS | combo::COLORS) =>
+                    {
                         match layout_strings::value(tag, lookup)? {
                             None if open => Frame::ProcedureValue(String::new()),
                             value => {
@@ -1741,13 +1752,13 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                 }) => graph.steps.push(LayoutStep::Field {
                     node,
                     property,
-                    value: if property == hud::BUTTON_COLORS {
+                    value: if matches!(property, hud::BUTTON_COLORS | combo::COLORS) {
                         let mut colors = [0; 8];
                         for (color, value) in colors.iter_mut().zip(values) {
-                            *color =
-                                number(value.trim().as_bytes()).context("invalid button colour")?;
+                            *color = number(value.trim().as_bytes())
+                                .context("invalid control colour")?;
                         }
-                        PropertyValue::ButtonColors(colors)
+                        PropertyValue::ControlColors(colors)
                     } else {
                         PropertyValue::TextList(values)
                     },
@@ -1910,7 +1921,7 @@ fn window_property(
     if open && (property == DRAWABLE_PROPERTY || !images::auxiliary_owners(property).is_empty()) {
         return Ok(Frame::DrawableField { node, property });
     }
-    if property == hud::BUTTON_COLORS && open {
+    if matches!(property, hud::BUTTON_COLORS | combo::COLORS) && open {
         return Ok(Frame::FieldValues {
             node,
             property,
@@ -2263,46 +2274,6 @@ const COMBO_ADD: u32 = 0;
 /// orientation 1 and of any other orientation.
 const SCROLLBAR_IDS: [u32; 2] = [0x8ef2_4284, 0x8ef2_4283];
 const COMBO_COUNT: u32 = 6;
-
-/// `UIManager_ComboBoxGenericImpl` operates on `ComboBox.ValueList`. A window
-/// lacking the combo box interface returns 0. An unknown window or operation
-/// returns `None`.
-fn combo_box_generic_with(
-    registry: &mut WindowRegistry,
-    handle: u32,
-    operation: u32,
-    text: Option<String>,
-) -> Option<i32> {
-    let window = registry.windows.get_mut(&handle)?;
-    if window.class != COMBO_BOX_CLASS {
-        return Some(0);
-    }
-    let values = match window.properties.get_mut(&COMBO_VALUE_LIST_PROPERTY) {
-        Some(PropertyValue::TextList(values)) => Some(values),
-        Some(_) => return None,
-        None => None,
-    };
-    let count = values.as_ref().map_or(0, |values| values.len());
-    match operation {
-        // Append via slot `0x20` and return the count from slot `0x3C` minus
-        // one.
-        COMBO_ADD => {
-            let text = text?;
-            match values {
-                Some(values) => values.push(text),
-                None => {
-                    window.properties.insert(
-                        COMBO_VALUE_LIST_PROPERTY,
-                        PropertyValue::TextList(vec![text]),
-                    );
-                }
-            }
-            Some(count as i32)
-        }
-        COMBO_COUNT => Some(count as i32),
-        _ => None,
-    }
-}
 
 /// `UIManager_SetupScrollbarsImpl` finds direct children with the scroll bar
 /// interface (`0x2EF0C885`). Orientation 1 at `+0x280` selects id
@@ -2739,10 +2710,6 @@ fn remove_hook_with(registry: &mut WindowRegistry, id: u32) -> bool {
     true
 }
 
-pub(crate) fn combo_box_generic(handle: u32, operation: u32, text: Option<String>) -> Option<i32> {
-    combo_box_generic_with(&mut lock(&WINDOWS), handle, operation, text)
-}
-
 /// `UIManager_GridGenericImpl` passes `a`, `b`, `c` and `f` by reference.
 ///
 /// # Safety
@@ -2947,6 +2914,12 @@ fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option
     match property {
         FLAGS_PROPERTY => Some(window.flags),
         ID_PROPERTY => Some(window.id),
+        combo::ALIGNMENT | combo::FLAGS if window.class == COMBO_BOX_CLASS => {
+            Some(window.word_or(property, 1))
+        }
+        combo::VISIBLE_COUNT if window.class == COMBO_BOX_CLASS => {
+            Some(window.word_or(property, u32::MAX))
+        }
         CURSOR_PROPERTY if !window.properties.contains_key(&property) => Some(0),
         DRAW_STATE_PROPERTY => window.state_word(),
         BUTTON_STATE_PROPERTY if family(window) == Family::Button => window.state_word(),
@@ -3017,6 +2990,7 @@ pub(crate) unsafe fn write_rect(out: *mut core::ffi::c_void, rect: [f32; 4]) {
 /// except for `TextEdit`. Other overrides require class-specific handling.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
+    Combo,
     Window,
     TextEdit,
     Button,
@@ -3039,6 +3013,7 @@ fn family(window: &Window) -> Family {
         GRID_CLASS => Family::Grid,
         SCROLLBAR_CLASS => Family::Scrollbar,
         DIALOG_CLASS => Family::Dialog,
+        COMBO_BOX_CLASS => Family::Combo,
         _ => Family::Other,
     }
 }
@@ -3079,6 +3054,9 @@ fn plain_field(window: &Window, property: u32) -> Option<(Owner, FieldKind)> {
             (Owner::DirtyLayout, Word)
         }
         0x6f43_fccd if family == Family::Text => (Owner::Window, Word),
+        combo::ALIGNMENT | combo::FLAGS | combo::VISIBLE_COUNT if family == Family::Combo => {
+            (Owner::DirtyLayout, Word)
+        }
         0xeec2_b000 | 0xeec2_b009 | 0xeec2_b00a | 0xeec2_b00b if family == Family::Grid => {
             (Owner::DirtyLayout, Word)
         }
@@ -3207,7 +3185,11 @@ pub(crate) unsafe fn set_rect_float_from(
 /// `UIManager_SetUInt32PropertyImpl` returns false for unsupported windows or
 /// properties.
 pub(crate) fn set_uint32_property(handle: u32, property: u32, value: u32) -> bool {
-    set_uint32_with(&WINDOWS, &send_to_script, handle, property, value)
+    let result = set_uint32_with(&WINDOWS, &send_to_script, handle, property, value);
+    if result && property == FLAGS_PROPERTY && value & 1 == 0 {
+        input::close_hidden_combo();
+    }
+    result
 }
 
 fn set_uint32_with(
@@ -3399,7 +3381,7 @@ fn store_area(
         Family::Window | Family::Text | Family::TextEdit | Family::Grid => false,
         // For scroll bars and dialogs, slot `0x94` calls the class's slot
         // `0x9C` first.
-        Family::Button | Family::Scrollbar | Family::Dialog => true,
+        Family::Button | Family::Scrollbar | Family::Dialog | Family::Combo => true,
         Family::Other => return false,
     };
     if window.attached && area_reaches_procedures(&registry, handle) {
@@ -4236,24 +4218,37 @@ mod tests {
         let mut registry = WindowRegistry::new();
         let (combo, _) = registry.create(COMBO_BOX_CLASS).unwrap();
         let (plain, _) = registry.create(WINDOW_CLASS).unwrap();
-        let mut call = |handle, operation, text: Option<&str>| {
-            combo_box_generic_with(&mut registry, handle, operation, text.map(str::to_owned))
+        let windows = Mutex::new(registry);
+        let call = |handle, operation, text: Option<&str>| {
+            combo::invoke(
+                &windows,
+                &|_| 0,
+                handle,
+                operation,
+                0,
+                text.map(str::to_owned),
+            )
         };
-        assert_eq!(call(combo, COMBO_COUNT, Some("")), Some(0));
-        assert_eq!(call(combo, COMBO_ADD, Some("a")), Some(0));
-        assert_eq!(call(combo, COMBO_ADD, Some("b")), Some(1));
-        assert_eq!(call(combo, COMBO_COUNT, Some("")), Some(2));
-        assert_eq!(call(plain, COMBO_COUNT, Some("")), Some(0));
-        assert_eq!(call(combo, 3, Some("")), None);
-        assert_eq!(call(0xdead, COMBO_COUNT, Some("")), None);
-        registry.windows.get_mut(&combo).unwrap().properties.insert(
-            COMBO_VALUE_LIST_PROPERTY,
-            PropertyValue::TextList(vec!["x".into()]),
-        );
-        assert_eq!(
-            combo_box_generic_with(&mut registry, combo, COMBO_ADD, Some("y".into())),
-            Some(1)
-        );
+        assert_eq!(call(combo, COMBO_COUNT, Some("")), 0);
+        assert_eq!(call(combo, COMBO_ADD, Some("a")), 0);
+        assert_eq!(call(combo, COMBO_ADD, Some("b")), 1);
+        assert_eq!(call(combo, COMBO_COUNT, Some("")), 2);
+        assert_eq!(call(plain, COMBO_COUNT, Some("")), 0);
+        assert_eq!(call(combo, 3, Some("")), 1);
+        assert_eq!(call(combo, COMBO_COUNT, Some("")), 0);
+        assert_eq!(call(combo, 8, Some("")), 1);
+        assert_eq!(call(combo, 7, Some("")), 0);
+        assert_eq!(call(0xdead, COMBO_COUNT, Some("")), 0);
+        lock(&windows)
+            .windows
+            .get_mut(&combo)
+            .unwrap()
+            .properties
+            .insert(
+                COMBO_VALUE_LIST_PROPERTY,
+                PropertyValue::TextList(vec!["x".into()]),
+            );
+        assert_eq!(call(combo, COMBO_ADD, Some("y")), 1);
     }
 
     #[test]

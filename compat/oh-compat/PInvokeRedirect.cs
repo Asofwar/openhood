@@ -404,7 +404,8 @@ namespace OpenHood.Compat
                 "EAText_GetMoneyString",
                 "EAText_GetNumberString",
                 "EAText_GetTimeString");
-            AdjustStringReturns(module, "ScriptCore.UIManager", 2, "UIManager_GetStringPropertyImpl");
+            AdjustStringReturns(module, "ScriptCore.UIManager", 2,
+                "UIManager_GetStringPropertyImpl", "UIManager_ComboBoxGetValueImpl");
             AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName");
             AdjustStringReturns(module, "ScriptCore.World", 2, "World_GetFloorSurfaceTypeImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 1, "CASUtils_FacialBlendGetNameImpl");

@@ -36,7 +36,7 @@ impl Router<'_> {
     }
 
     fn command(&self, handle: u32, click: bool) {
-        let mut event = {
+        let event = {
             let r = lock(self.windows);
             let Some(w) = r.windows.get(&handle).filter(|w| w.attached) else {
                 return;
@@ -62,21 +62,7 @@ impl Router<'_> {
                 area: [0.; 4],
             }
         };
-        // The source's own procedures receive the command first. Unhandled
-        // messages continue at the parent, keeping the original destination.
-        loop {
-            if self.handled(event) {
-                return;
-            }
-            let parent = lock(self.windows)
-                .windows
-                .get(&event.window)
-                .and_then(|w| w.parent);
-            let Some(parent) = parent else {
-                return;
-            };
-            event.window = parent;
-        }
+        command(self.windows, self.callback, event);
     }
 
     fn click(&self, handle: u32) {

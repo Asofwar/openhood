@@ -2729,7 +2729,11 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_ComboBoxGenericImpl") => (
             Scalar("i32"),
             &[Scalar("u32"), Scalar("u32"), Scalar("i32"), AbiKind::WideString],
-            "unsafe { crate::native::combo_box_generic(_arg0, _arg1, _arg3) }",
+            "unsafe { crate::native::combo_box_generic(_arg0, _arg1, _arg2, _arg3) }",
+        ),
+        ("ScriptCore.UIManager", "UIManager_ComboBoxGetValueImpl") => (
+            Pointer, &[Scalar("u32"), Scalar("i32")],
+            "crate::windows::combo::get_value(_arg0, _arg1)",
         ),
         ("ScriptCore.UIManager", "UIManager_GridGenericImpl") => (
             Scalar("i8"),
@@ -5908,7 +5912,13 @@ mod tests {
                     {"name": "i", "kind": "i32"},
                     {"name": "v", "kind": "wstr"}
                 ]),
-                "unsafe { crate::native::combo_box_generic(_arg0, _arg1, _arg3) }",
+                "unsafe { crate::native::combo_box_generic(_arg0, _arg1, _arg2, _arg3) }",
+            ),
+            (
+                "UIManager_ComboBoxGetValueImpl",
+                "ptr",
+                json!([{"name": "h", "kind": "u32"}, {"name": "i", "kind": "i32"}]),
+                "crate::windows::combo::get_value(_arg0, _arg1)",
             ),
             (
                 "UIManager_GridGenericImpl",

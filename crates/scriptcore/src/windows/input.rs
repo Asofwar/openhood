@@ -3,6 +3,7 @@ use super::*;
 use crate::ui_frame::{LivePointerV1, UiMouseV1};
 
 mod button;
+mod combo_box;
 mod focus;
 mod hit;
 #[cfg(test)]
@@ -10,6 +11,10 @@ mod tests;
 
 pub(crate) use focus::{get_capture, get_focus, release_capture, set_capture, set_focus};
 pub(super) use hit::window_at;
+
+pub(super) fn close_hidden_combo() {
+    router().close_hidden_combo();
+}
 
 const MOUSE: usize = 1;
 const DOWN: u32 = UiMouseV1::DOWN;
@@ -38,6 +43,7 @@ struct Slot {
 pub(super) struct Input {
     slots: [Slot; 10],
     queue: Vec<UiMouseV1>,
+    popup: Option<Box<combo_box::Popup>>,
 }
 
 impl Input {
@@ -77,6 +83,27 @@ fn router() -> Router<'static> {
     }
 }
 
+/// The source's own procedures receive a control command first. Unhandled
+/// messages continue at the parent, keeping the original destination.
+pub(super) fn command(
+    windows: &Mutex<WindowRegistry>,
+    callback: &dyn Fn(UiEvent) -> i32,
+    mut event: UiEvent,
+) {
+    let router = Router { windows, callback };
+    loop {
+        if router.handled(event) {
+            return;
+        }
+        let parent = lock(windows)
+            .windows
+            .get(&event.window)
+            .and_then(|w| w.parent);
+        let Some(parent) = parent else { return };
+        event.window = parent;
+    }
+}
+
 impl Router<'_> {
     /// The recipient and both non-null wrappers each own a separate reference.
     /// The managed callback can release, detach or replace its target.
@@ -101,6 +128,7 @@ impl Router<'_> {
 
     fn pointer(&self, input: UiMouseV1) {
         if input.kind == UiMouseV1::CANCEL {
+            self.close_combo(None);
             self.focus(MOUSE, None);
             self.capture(MOUSE, None, false);
             let mut r = lock(self.windows);
@@ -127,6 +155,9 @@ impl Router<'_> {
                 root_size,
                 scene,
             });
+        }
+        if self.combo_pointer(input, point, hit) {
+            return;
         }
         self.focus(MOUSE, hit);
         let slot = self.slot(MOUSE);
@@ -163,7 +194,7 @@ impl Router<'_> {
                 third: input.modifiers,
                 area: [x, y, 0., 0.],
             };
-            if self.handled(event) || self.button(window, input.kind) {
+            if self.handled(event) || self.button(window, input.kind) || self.combo_control(event) {
                 return;
             }
             let r = lock(self.windows);
@@ -235,6 +266,7 @@ pub(super) fn detach(
     handle: u32,
 ) {
     let router = Router { windows, callback };
+    router.detach_combo(handle);
     let slots = lock(windows).input.slots;
     for (context, slot) in slots.into_iter().enumerate() {
         if slot.capture == Some(handle) {
