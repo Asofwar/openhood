@@ -421,3 +421,5 @@ impl AnimationTracks {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::saved_native_reader) use tests::resource as fixture_clip;

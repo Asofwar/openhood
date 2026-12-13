@@ -146,6 +146,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     scene_clock: std::time::Instant,
     #[cfg(native_stubs)]
+    menu_state: menu::State,
+    #[cfg(native_stubs)]
     particle_scene: swarm::Scene,
     #[cfg(native_stubs)]
     applied_camera: Option<crate::saved_camera::SavedCameraView>,
@@ -327,7 +329,11 @@ mod route_animation;
 #[cfg(native_stubs)]
 pub(crate) use route_animation::minimum_locomotion_distance;
 #[cfg(native_stubs)]
+pub(crate) mod menu;
+#[cfg(native_stubs)]
 mod routes;
+#[cfg(native_stubs)]
+pub use menu::pie_menu;
 pub(crate) mod sacs;
 #[cfg(native_stubs)]
 pub(crate) use routes::{
@@ -606,6 +612,8 @@ impl SavedNativeReader {
             sound_frame: 0,
             #[cfg(native_stubs)]
             scene_clock: std::time::Instant::now(),
+            #[cfg(native_stubs)]
+            menu_state: menu::State::default(),
             #[cfg(native_stubs)]
             particle_scene: swarm::Scene::default(),
             #[cfg(native_stubs)]

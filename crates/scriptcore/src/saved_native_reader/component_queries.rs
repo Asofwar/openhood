@@ -18,6 +18,7 @@ pub(crate) mod outfit;
 pub(crate) mod playback;
 
 const SIM_POSE_PROCESSING: u32 = 1 << 10;
+pub(super) const PIE_MENU_POSE: u32 = 1 << 12;
 const LOOK_ATS_HIDDEN: u32 = 1 << 13;
 const RUNS_IN_REALTIME: u32 = 1 << 31;
 const DISCONTINUOUS_PARENTING_OFF: u32 = 1 << 17;
@@ -150,6 +151,12 @@ impl SavedComponents {
         self.animation.as_mut()
     }
 
+    pub(super) fn install_menu_pose(&mut self) {
+        if let Some(tracks) = self.animation_mut() {
+            tracks.set_flag(PIE_MENU_POSE, true);
+        }
+    }
+
     pub(super) fn apply_sacs(&mut self, change: crate::saved_sacs::TrackChange) -> bool {
         use crate::saved_sacs::TrackChange;
         let Some(tracks) = self.animation.as_mut() else {
@@ -207,7 +214,6 @@ impl SavedComponents {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn animation_flags(&self) -> Option<u32> {
         self.animation.as_ref().map(|tracks| tracks.flags)
     }

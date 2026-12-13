@@ -1199,6 +1199,14 @@ fn native_forwarder(
                 Void, &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::outfit::complete(_arg0);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_AddPieMenuTweakEvalNode") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::menu::install(_arg0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SetPieMenuHeadScale") => (
+                Void, &[Scalar("f32")],
+                "crate::saved_native_reader::menu::set_scale(_arg0);",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_InitSceneImpl") => (
                 Void, &[Scalar("u32"), Pointer],
                 "crate::windows::scene::init(_arg0, _arg1);",
@@ -3566,6 +3574,20 @@ mod tests {
                 "void",
                 json!([{"name":"id","kind":"u64"}]),
                 "component_queries::outfit::complete(_arg0)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_AddPieMenuTweakEvalNode",
+                "void",
+                json!([{"name":"id","kind":"u64"}]),
+                "saved_native_reader::menu::install(_arg0)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_SetPieMenuHeadScale",
+                "void",
+                json!([{"name":"scale","kind":"f32"}]),
+                "saved_native_reader::menu::set_scale(_arg0)",
             ),
             (
                 "ScriptCore.CASUtils",

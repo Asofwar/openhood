@@ -239,7 +239,7 @@ pub(crate) use native::{
     ansi_argument, bstr_argument, record_native_call, wide_argument, wide_path,
 };
 #[cfg(native_stubs)]
-pub use saved_native_reader::saved_time_bone_rotation;
+pub use saved_native_reader::{pie_menu, saved_time_bone_rotation};
 
 static TRACE_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 

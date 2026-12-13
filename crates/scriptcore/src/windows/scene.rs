@@ -73,13 +73,19 @@ pub(crate) fn init(handle: u32, callback: *mut c_void) {
 }
 
 pub(crate) fn setup_head(handle: u32, x: f32, y: f32) {
-    if let Some(scene) = lock(&WINDOWS)
-        .windows
-        .get_mut(&handle)
-        .and_then(|w| w.scene.as_mut())
+    let target = [-x, y];
     {
-        scene.head = Some([-x, y]);
+        let mut registry = lock(&WINDOWS);
+        let Some(scene) = registry
+            .windows
+            .get_mut(&handle)
+            .and_then(|w| w.scene.as_mut())
+        else {
+            return;
+        };
+        scene.head = Some(target);
     }
+    saved_native_reader::menu::set_target(target);
 }
 
 pub(crate) fn loaded(handle: u32) -> i8 {

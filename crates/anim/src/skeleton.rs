@@ -5,6 +5,8 @@ use glam::{Affine3A, Mat4, Quat, Vec3};
 use oh_formats::{morphs::BoneDelta, rig::Rig};
 use serde::{Deserialize, Serialize};
 
+mod menu;
+
 /// Local translation in metres, XYZW rotation, and positive per-axis scale.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]

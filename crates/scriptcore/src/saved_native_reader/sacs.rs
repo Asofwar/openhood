@@ -86,7 +86,7 @@ fn commit(reader: &mut Reader, frame: &mut Frame) {
     }
 }
 
-fn deliver(frame: Frame) {
+pub(super) fn deliver(frame: Frame) {
     #[cfg(native_stubs)]
     for guid in frame.changed {
         if !super::component_queries::playback::dispatch_finished(guid) {
@@ -184,10 +184,7 @@ pub(crate) fn request_state(
         let result = item.request(actor, state, flags, &mut frame);
         let scheduled = item.needs_update();
         if scheduled && flags & ENSURE_ANIMATION != 0 {
-            reader
-                .pending_sacs_entries
-                .retain(|previous| *previous != handle);
-            advance_driver(reader, handle, &mut frame);
+            advance_now(reader, handle, &mut frame);
         } else if scheduled {
             schedule(reader, handle);
         }
@@ -196,6 +193,27 @@ pub(crate) fn request_state(
     };
     deliver(frame);
     result
+}
+
+fn advance_now(reader: &mut Reader, handle: u32, frame: &mut Frame) {
+    reader
+        .pending_sacs_entries
+        .retain(|previous| *previous != handle);
+    advance_driver(reader, handle, frame);
+}
+
+/// A private head scene requests the first matching graph's already queued
+/// pose even on a paused frame. It never enters or requests a state itself.
+#[cfg(native_stubs)]
+pub(super) fn ensure_animation(reader: &mut Reader, handle: u32) -> Frame {
+    let mut frame = Frame::default();
+    if reader.pending_sacs_entries.contains(&handle)
+        || driver(reader, handle).is_some_and(|item| item.needs_update())
+    {
+        advance_now(reader, handle, &mut frame);
+        commit(reader, &mut frame);
+    }
+    frame
 }
 
 pub(crate) fn update_sacs() -> usize {

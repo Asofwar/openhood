@@ -9,7 +9,7 @@ fn key(instance: u64) -> Tgi {
     }
 }
 
-fn resource(frames: u16, step: f32) -> Vec<u8> {
+pub(in crate::saved_native_reader) fn resource(frames: u16, step: f32) -> Vec<u8> {
     let mut body = Vec::from(*b"_pilC3S_");
     for word in [
         2,
