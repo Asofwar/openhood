@@ -11,6 +11,26 @@ const UNTOUCHED: Snapshot = Snapshot {
     cas_id: 6,
 };
 
+pub(in crate::windows) fn publish_sim(registry: &Mutex<WindowRegistry>, object: u64) {
+    let pointer = lock(registry).cursor.pointer.unwrap();
+    let sample = ScenePickV1 {
+        pointer,
+        kind: kind::SIM,
+        object,
+        world: [11., 8., 23.],
+        cas_id: 7,
+    };
+    assert_eq!(publish(registry, sample), 1);
+}
+
+pub(in crate::windows) fn current_hit(
+    registry: &Mutex<WindowRegistry>,
+    scene: u32,
+) -> ([i32; 2], u64) {
+    let hit = read(registry, scene);
+    (hit.point, hit.object)
+}
+
 #[allow(unsafe_code)]
 fn read(registry: &Mutex<WindowRegistry>, handle: u32) -> Snapshot {
     let mut value = UNTOUCHED;

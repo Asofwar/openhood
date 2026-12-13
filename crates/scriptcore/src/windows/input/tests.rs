@@ -224,6 +224,67 @@ fn press_mode_and_toggle_respect_command_id_and_disable_state() {
 }
 
 #[test]
+fn scene_messages_read_the_last_displayed_pick_and_capture_across_the_hud() {
+    let windows = Mutex::new(WindowRegistry::new());
+    lock(&windows).windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some([0., 0., 100., 100.]);
+    let scene = init_scene_with(&windows, &|_| {}, 100, 100).unwrap();
+    let hud = child(
+        &mut lock(&windows),
+        MAIN_WINDOW,
+        BUTTON_CLASS,
+        [0., 30., 40., 70.],
+    );
+    let events = RefCell::new(Vec::new());
+    let callback = |e: UiEvent| {
+        let hit = pick::tests::current_hit(&windows, e.window);
+        events
+            .borrow_mut()
+            .push((e.kind, e.area, e.argument, e.third, hit));
+        assert_eq!((e.window, e.source, e.destination), (scene, 0, scene));
+        let control = Router {
+            windows: &windows,
+            callback: &|_| 0,
+        };
+        match e.kind {
+            DOWN => control.capture(MOUSE, Some(scene), false),
+            UP => control.release(MOUSE, scene),
+            _ => (),
+        }
+        1
+    };
+    let router = Router {
+        windows: &windows,
+        callback: &callback,
+    };
+    router.pointer(mouse(MOVE, 0.75));
+    assert!(events.borrow().is_empty());
+    lock(&windows)
+        .windows
+        .get_mut(&scene)
+        .unwrap()
+        .events
+        .extend([MOVE, DOWN, UP]);
+    router.pointer(mouse(MOVE, 0.5));
+    let object = 0xfedc_ba98_7654_3210;
+    pick::tests::publish_sim(&windows, object);
+    assert!(!lock(&windows).hud_press([0.75, 0.5]));
+    router.pointer(mouse(DOWN, 0.75));
+    assert_eq!(router.slot(MOUSE).capture, Some(scene));
+    router.pointer(mouse(UP, 0.25));
+    assert_eq!(router.slot(MOUSE).capture, None);
+    router.pointer(mouse(MOVE, 0.25));
+    assert_eq!(router.slot(MOUSE).focus, Some(hud));
+    assert_eq!(
+        events.take(),
+        [
+            (MOVE, [50., 50., 0., 0.], 0, 1, ([-1, -1], 0)),
+            (DOWN, [75., 50., 0., 0.], 1000, 9, ([50, 50], object)),
+            (UP, [25., 50., 0., 0.], 1000, 1, ([50, 50], object)),
+        ]
+    );
+}
+
+#[test]
 fn a_scene_click_is_not_an_hud_drag_but_capture_owns_the_next_press() {
     let (windows, scene, b) = panel();
     lock(&windows).windows.get_mut(&scene).unwrap().custom = SCENE_CUSTOM_CONTROL;

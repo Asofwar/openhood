@@ -137,14 +137,8 @@ impl Router<'_> {
                 None => return,
             },
         };
-        if slot.capture.is_none()
-            && lock(self.windows)
-                .windows
-                .get(&target)
-                .is_some_and(|w| w.custom == SCENE_CUSTOM_CONTROL)
-        {
-            return;
-        }
+        // The scene is also a registered window. Its handlers own capture and
+        // read the most recently displayed pick independently of this event.
         if slot.capture.is_none() && input.kind == DOWN {
             {
                 let mut r = lock(self.windows);
