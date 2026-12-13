@@ -542,8 +542,23 @@ impl LotView {
         self.deck.is_deck([x, z], level)
     }
 
+    /// Inside the closed lot bounds an approach point must land on an actual
+    /// tile sector. The far edges are in the lot but have no tile of their own.
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn supports_slot(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+        if !self.contains(point) || self.layer(level).is_none() {
+            return Ok(true);
+        }
+        if point.x >= self.width as f32 || point.z >= self.depth as f32 {
+            return Ok(false);
+        }
+        let tile = [point.x.floor() as i32, point.z.floor() as i32];
+        let sector = super::height::foundation::sector_mask([point.x.fract(), point.z.fract()]);
+        Ok(self.placement_floor(tile, level, sector)? && !self.curved_pool(point, level)?)
+    }
+
     /// All sectors touched by the placement polygon need a supporting floor.
-    #[cfg(native_stubs)]
+    #[cfg(any(native_stubs, test))]
     pub(crate) fn placement_floor(
         &self,
         tile: [i32; 2],

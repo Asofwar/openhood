@@ -1,9 +1,31 @@
-//! Native world manager lists, layer descriptors and lot platform owners.
+//! Native world manager lists, layer descriptors and lot pool and platform owners.
 
 use super::{skip_utf16, Error, Reader};
 
 /// Resource keyed by a lot instance, group zero.
 pub const PLATFORMS_TYPE: u32 = 0x0a29_d05f;
+
+/// Pool manager keyed by a lot instance, group zero.
+pub const POOLS_TYPE: u32 = 0x065b_8b38;
+
+/// Owners in signed pool ID order. A later row for the same ID replaces its owner.
+pub fn pool_owners(bytes: &[u8]) -> Result<Vec<u64>, Error> {
+    let mut reader = Reader::new(bytes, "pool manager");
+    let version = reader.word()?;
+    let count = reader.count()?;
+    let tail = usize::from(version == 6);
+    if count.checked_mul(14).and_then(|n| n.checked_add(tail)) != Some(reader.remaining().len()) {
+        return Err(Error::Invalid("pool manager length"));
+    }
+    let mut owners = std::collections::BTreeMap::new();
+    for _ in 0..count {
+        let pool = i16::from_le_bytes(reader.array()?);
+        reader.skip(4)?;
+        owners.insert(pool, u64::from_le_bytes(reader.array()?));
+    }
+    reader.skip(tail)?;
+    Ok(owners.into_values().collect())
+}
 
 /// Platform manager version 1, retaining owner IDs in serialized order.
 pub fn platform_owners(bytes: &[u8]) -> Result<Vec<u64>, Error> {
@@ -92,6 +114,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pool_rows_replace_duplicate_ids_and_only_version_six_has_a_tail() {
+        let wide = 0x1234_5678_90ab_cdefu64;
+        let mut bytes = [7u32, 3].map(u32::to_le_bytes).concat();
+        for (id, owner) in [(1i16, 900), (-2, wide), (1, 100)] {
+            bytes.extend(id.to_le_bytes());
+            bytes.extend([0xa5; 4]);
+            bytes.extend(owner.to_le_bytes());
+        }
+        assert_eq!(pool_owners(&bytes).unwrap(), [wide, 100]);
+        for end in 0..bytes.len() {
+            assert!(pool_owners(&bytes[..end]).is_err());
+        }
+        bytes[0] = 6;
+        assert!(pool_owners(&bytes).is_err());
+        bytes.push(1);
+        assert_eq!(pool_owners(&bytes).unwrap(), [wide, 100]);
+        bytes[0] = 7;
+        assert!(pool_owners(&bytes).is_err());
+    }
+
+    #[test]
     fn platform_rows_keep_wide_guids_and_reject_incomplete_payloads() {
         let owners = [0x1234_5678_90ab_cdefu64, 1234];
         let mut bytes = [1u32, 2].map(u32::to_le_bytes).concat();
@@ -129,6 +172,7 @@ mod tests {
             let _ = roots(&bytes);
             let _ = children(&bytes);
             let _ = platform_owners(&bytes);
+            let _ = pool_owners(&bytes);
         }
     }
 }

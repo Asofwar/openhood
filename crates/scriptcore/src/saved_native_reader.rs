@@ -354,7 +354,7 @@ pub(crate) use routes::{
     },
     obstruction::{
         idle_at_current_location, route_destination_obstruction, route_point_obstruction,
-        route_point_routable, route_sim_obstruction,
+        route_point_routable, route_sim_obstruction, slot_obstruction,
     },
     route_start_argument,
 };
@@ -6936,6 +6936,7 @@ mod tests {
         assert_eq!(stop_all_animation(0), -9);
         #[cfg(native_stubs)]
         for id in [0, guid + 1, guid] {
+            assert_eq!(slot_obstruction(id, 0, true, [0, 0], 17, 0, false), 8);
             assert_eq!(
                 idle_at_current_location(id, || panic!("unexpected array read"), 0.25, 0x2110),
                 0

@@ -1706,6 +1706,11 @@ fn native_forwarder(
                 Scalar("u32"), &[Scalar("u64"), Pointer, Scalar("f32"), Scalar("u32")],
                 "crate::saved_native_reader::idle_at_current_location(_arg0, || unsafe { crate::native::object_ids(_arg1) }, _arg2, _arg3)",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_IsSlotUnobstructed") => (
+                Scalar("i32"),
+                &[Scalar("u64"), Scalar("u32"), Scalar("i8"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("i8")],
+                "crate::saved_native_reader::slot_obstruction(_arg0, _arg1, _arg2 != 0, [_arg3, _arg4], _arg5, _arg6, _arg7 != 0)",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_RoutingBlockerCheck2d") => (
                 Scalar("i32"),
                 &[AbiKind::Aggregate(8), Scalar("i32"), AbiKind::Aggregate(8), Scalar("i32"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u32")],
@@ -4586,6 +4591,32 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::saved_native_reader::idle_at_current_location(_arg0, || unsafe { crate::native::object_ids(_arg1) }, _arg2, _arg3)"));
+    }
+
+    #[test]
+    fn binds_slot_obstruction_without_narrowing_the_slot_or_option_masks() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_IsSlotUnobstructed",
+            "i32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([
+            {"name": "object", "kind": "u64"},
+            {"name": "slot", "kind": "u32"},
+            {"name": "checkForSims", "kind": "i8"},
+            {"name": "options", "kind": "u64"},
+            {"name": "options2", "kind": "u64"},
+            {"name": "ignore", "kind": "u64"},
+            {"name": "ags", "kind": "u32"},
+            {"name": "exit", "kind": "i8"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "slot_obstruction(_arg0, _arg1, _arg2 != 0, [_arg3, _arg4], _arg5, _arg6, _arg7 != 0)"
+        ));
     }
 
     #[test]

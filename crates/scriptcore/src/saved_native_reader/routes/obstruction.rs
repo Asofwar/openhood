@@ -5,6 +5,7 @@ use super::{
     ground_height, Reader, RouteFilter, SavedPayload, SavedRoute, SavedSearchWorld, Unsupported,
 };
 use crate::route_search::planner::{path::RoutingPath, portal_state::PlanParams};
+use crate::route_search::SearchWorld;
 use crate::saved_native_reader::{record_unimplemented_in, READERS};
 
 mod waiting;
@@ -180,6 +181,41 @@ fn run(handle: u32, query: Query, name: &'static str) -> u64 {
     resolve(reader, handle, query).unwrap_or_else(|Unsupported| {
         record_unimplemented_in(reader, name);
         0
+    })
+}
+
+/// Test one routing slot without creating or reusing a route. The ignored
+/// object is a separate reference, never the follower of the temporary filter.
+pub(crate) fn slot_obstruction(
+    object: u64,
+    name: u32,
+    check_for_sims: bool,
+    options: [u64; 2],
+    ignored: u64,
+    path_type: u32,
+    is_exit: bool,
+) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 8;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 8;
+    };
+    if !reader.world.slot_enabled(object, name) {
+        return 8;
+    }
+    let filter = RouteFilter {
+        options,
+        ..Default::default()
+    };
+    query_world(reader, filter, |world| {
+        let code = world.direct_slot(object, name, check_for_sims, ignored, path_type, is_exit)?;
+        world.world_failure()?;
+        Ok(code)
+    })
+    .unwrap_or_else(|Unsupported| {
+        record_unimplemented_in(reader, "RouteManager_IsSlotUnobstructed");
+        8
     })
 }
 
