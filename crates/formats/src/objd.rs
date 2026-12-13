@@ -306,6 +306,37 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     })
 }
 
+/// Visual proxies for one tile, a single step, and the side cap or railing post.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModularModels {
+    pub tile: Option<Tgi>,
+    pub step: Option<Tgi>,
+    pub trim: Option<Tgi>,
+}
+
+/// Reads the first three model links in the type-specific catalog tail.
+pub fn parse_modular_models(kind: u32, data: &[u8]) -> Result<ModularModels, Error> {
+    let (version, body, keys) = keyed(data, false)?;
+    let length = match (kind, version) {
+        (types::STAIR_STYLE, 3) => 28,
+        (types::RAILING_STYLE, 3) => 12,
+        _ => return Err(Error::Invalid("modular stair catalog type or version")),
+    };
+    let mut fields = catalog_tail(body, length)?;
+    let mut proxy = || {
+        let key = lookup(&keys, fields.count()?)?;
+        if key.is_some_and(|key| key.type_id != types::VPXY) {
+            return Err(Error::Invalid("modular stair model proxy"));
+        }
+        Ok(key)
+    };
+    Ok(ModularModels {
+        tile: proxy()?,
+        step: proxy()?,
+        trim: proxy()?,
+    })
+}
+
 /// Shape and fallback materials from a version-two Catalog Roof Style resource.
 #[derive(Debug, Clone, Copy)]
 pub struct RoofStyle {
@@ -876,6 +907,38 @@ impl<'a> Reader<'a> {
                     .ok_or(Error::Invalid("Complate string token"))?,
             )),
             _ => Ok(ComplateString::Token(tag)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod modular_tests {
+    use super::*;
+
+    #[test]
+    fn independent_style_tails_use_indices_and_allow_a_missing_trim() {
+        let mut fields = vec![2, 0, u32::MAX];
+        for kind in [types::RAILING_STYLE, types::STAIR_STYLE] {
+            if kind == types::STAIR_STYLE {
+                fields.extend([4, 6, 8, 10]);
+            }
+            let mut words = vec![3, 4 + 4 * fields.len() as u32, 52];
+            words.extend(&fields);
+            words.push(3);
+            for id in 0..3 {
+                words.extend([types::VPXY, 5, id, 1]);
+            }
+            let mut data: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let models = parse_modular_models(kind, &data).unwrap();
+            assert_eq!(models.tile.unwrap().instance, (1 << 32) + 2);
+            assert_eq!(models.step.unwrap().instance, 1 << 32);
+            assert_eq!(models.trim, None);
+            data[12] = 3;
+            assert!(parse_modular_models(kind, &data).is_err());
+            data[12] = 2;
+            let last = data.len() - 16;
+            data[last..last + 4].copy_from_slice(&types::OBJD.to_le_bytes());
+            assert!(parse_modular_models(kind, &data).is_err());
         }
     }
 }

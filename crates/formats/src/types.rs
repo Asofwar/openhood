@@ -70,6 +70,8 @@ resource_types! {
     WORLD_TERRAIN_MESH = 0xAE39_399F => "World terrain mesh",
     WORLD_ROADS = 0x9063_660E => "World roads",
     LOT_OBJECTS = 0x4D1A_5589 => "Lot object placements",
+    STAIR_STYLE = 0x049C_A4CD => "Catalog modular stairs",
+    RAILING_STYLE = 0x04C5_8103 => "Catalog modular railings",
     ROOF_STYLE = 0x91ED_BD3E => "Catalog roof style",
     LOT_GRID = 0xB125_533A => "Lot grid",
     LOT_WALL_ATTRIBUTES = 0xB142_2971 => "Lot wall edge attributes",

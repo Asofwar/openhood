@@ -708,6 +708,7 @@ fn prepare_open_lot(
             world_ground = Some(ground);
         }
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
+        structure_issues.extend(parts.stairs.apply(&mut lot, &vfs, &mut object_appearance));
         lot_lighting_lowest_level = parts.lowest_level;
         lot_lighting_display_level = parts.display_level;
         if let Some(rooms) = parts.rooms {

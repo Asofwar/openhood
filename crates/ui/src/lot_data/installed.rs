@@ -30,6 +30,7 @@ pub(super) mod room_lights;
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;
+mod stairs;
 pub(super) mod terrain_lod;
 pub(crate) mod vegetation;
 mod wall_lighting;
@@ -115,6 +116,7 @@ pub(super) struct CatalogParts {
     pub wall_geometry: Status,
     pub world_ground: Option<world_ground::WorldGround>,
     pub object_appearance: ObjectAppearance,
+    pub stairs: stairs::Stairs,
     pub finishes: finishes::Bindings,
     pub ground_floors: finishes::GroundFloorGeometry,
     /// The world a saved neighborhood overrides, for resources the save leaves out.
@@ -255,7 +257,19 @@ pub(super) fn read_lot_with_ground_context(
     };
     ground_floors.elevations.append(&mut elevated_floor_heights);
     let upper_ids: Vec<_> = upper_edges.iter().map(|edge| edge.id).collect();
-    let finishes = match finishes::inspect(&package, key, &spec, &upper_ids) {
+    let mut stairs = stairs::read(
+        &package,
+        key,
+        &spec,
+        &heights,
+        descriptor.level_range[0],
+        &mut issues,
+    )
+    .unwrap_or_else(|error| {
+        issues.push(format!("World lot modular stairs: {error:#}"));
+        stairs::Stairs::default()
+    });
+    let finishes = match finishes::inspect(&package, key, &spec, &upper_ids, &mut stairs) {
         Ok(bindings) => {
             issues.push(format!(
                 "Lot finish programs identified for {} wall sides and {} floor cells",
@@ -353,6 +367,7 @@ pub(super) fn read_lot_with_ground_context(
             wall_geometry,
             world_ground,
             object_appearance: object_recipes,
+            stairs,
             finishes,
             ground_floors,
             base_world: base_world.map(Path::to_path_buf),
