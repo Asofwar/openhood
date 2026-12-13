@@ -106,6 +106,7 @@ impl NativeObjects {
             }
             if let Some(dynamic) = self.dynamic.get_mut(&handle) {
                 dynamic.pose = Some(NativeWorldPose::from_affine(pose.matrix));
+                dynamic.indexed = Some(pose.indexed);
             } else {
                 self.world_poses[(handle - self.first_handle) as usize] = Some(pose);
             }

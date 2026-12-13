@@ -26,7 +26,7 @@ fn facing([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
 
 /// Spatial queries traverse each node from the newest insertion to the oldest.
 #[cfg(native_stubs)]
-fn reindex(reader: &mut Reader, guid: u64) {
+pub(super) fn reindex(reader: &mut Reader, guid: u64) {
     if let Some(index) = reader.spatial_guids.iter().position(|&id| id == guid) {
         reader.spatial_guids.remove(index);
         reader.spatial_guids.push(guid);

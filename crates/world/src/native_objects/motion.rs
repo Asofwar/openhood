@@ -63,6 +63,20 @@ impl SavedPose {
     }
 }
 
+/// Motion within the physics tolerance accumulates relative to the last
+/// insertion, independently of the smaller visual transform tolerance.
+pub(super) fn index_pose(old: Option<NativeTransform>, next: NativeTransform) -> NativeTransform {
+    old.filter(|previous| {
+        previous.rotation == next.rotation
+            && previous
+                .position
+                .into_iter()
+                .zip(next.position)
+                .all(|(a, b)| (b - a).abs() <= 0.01)
+    })
+    .unwrap_or(next)
+}
+
 impl NativeObjects {
     // The index reflects the loaded hierarchy. A child can since have left
     // its slot, so both direct motion and route motion check the live link.
@@ -89,6 +103,16 @@ impl NativeObjects {
     pub fn saved_spatial_transform(&self, guid: u64) -> Option<NativeTransform> {
         let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
         self.world_poses.get(index)?.map(|pose| pose.indexed)
+    }
+
+    /// The stored physics placement of a saved object or a detached live root.
+    pub fn spatial_transform(&self, guid: u64) -> Option<NativeTransform> {
+        let handle = self.handle_for_guid(guid)?;
+        if let Some(place) = self.dynamic.get(&handle) {
+            self.get(handle)?.world_transform()?;
+            return place.indexed;
+        }
+        self.saved_spatial_transform(guid)
     }
 
     /// Apply a Location update without transferring the entity to another manager.
@@ -141,17 +165,11 @@ impl NativeObjects {
         for (handle, owner, mut pose) in changes {
             let index = (handle - self.first_handle) as usize;
             if let Some(old) = self.world_poses[index] {
-                if owner != guid
-                    || (old.indexed.rotation == world.rotation
-                        && old
-                            .indexed
-                            .position
-                            .into_iter()
-                            .zip(world.position)
-                            .all(|(previous, next)| (next - previous).abs() <= 0.01))
-                {
-                    pose.indexed = old.indexed;
-                }
+                pose.indexed = if owner == guid {
+                    index_pose(Some(old.indexed), world)
+                } else {
+                    old.indexed
+                };
             }
             self.world_poses[index] = Some(pose);
         }

@@ -104,7 +104,6 @@ pub(super) fn remove(reader: &mut Reader, guid: u64) {
     }
     reader.animation_rigs.remove(&guid);
     reader.spatial_shapes.remove(&guid);
-    reader.spatial_guids.retain(|&candidate| candidate != guid);
     reader.reset_requests.remove(&guid);
     super::release_sacs_drivers(reader, guid);
     sim_models::forget(guid);
@@ -235,6 +234,7 @@ mod tests {
         reader::scene_entry::configure(
             actor,
             reader::scene_entry::Receivers {
+                physics: request().physics,
                 audio: false,
                 effect: false,
                 tree: false,

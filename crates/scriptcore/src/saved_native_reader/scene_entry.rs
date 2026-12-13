@@ -6,6 +6,7 @@ use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READ
 use crate::model_frame::{CreatedModelV1, CreatedModelV2, SlotModelV1};
 
 pub(crate) struct Receivers {
+    pub(crate) physics: bool,
     pub(crate) audio: bool,
     pub(crate) effect: bool,
     pub(crate) tree: bool,
@@ -35,7 +36,8 @@ pub(crate) fn configure(object: StagedObject, receivers: Receivers) -> Result<()
                 // script constructor. Transform also requests Audio.
                 receivers.audio || dynamic.has_transform,
                 receivers.effect,
-                receivers.tree
+                receivers.tree,
+                receivers.physics
             ),
         "scene receiver reservation changed"
     );
@@ -125,6 +127,7 @@ pub(super) fn location(reader: &Reader, guid: u64) -> Option<&SavedPlacedLocatio
 }
 
 pub(super) fn forget(reader: &mut Reader, guid: u64) {
+    reader.spatial_guids.retain(|&candidate| candidate != guid);
     reader.unmanaged.remove(&guid);
     reader.scene_entries.retain(|(owner, _), _| *owner != guid);
 }
@@ -266,6 +269,7 @@ mod tests {
         configure(
             object,
             Receivers {
+                physics: false,
                 audio: false,
                 effect,
                 tree: false,

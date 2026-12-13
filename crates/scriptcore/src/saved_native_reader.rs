@@ -2269,7 +2269,6 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.spatial_shapes.remove(&guid);
     reader.tree_bounds.remove(&guid);
-    reader.spatial_guids.retain(|candidate| *candidate != guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.footprints.remove(&guid);
     reader.components.remove(&guid);
@@ -2359,9 +2358,7 @@ pub(crate) fn world_object_set_position(guid: u64, position: [f32; 3], _level: i
             dynamic.audio_active = false;
             reader.sounds.deactivate(guid);
             reader.world.queue_model_scene_exit(guid);
-            if reader.spatial_shapes.contains_key(&guid) {
-                reader.spatial_guids.retain(|&candidate| candidate != guid);
-            }
+            reader.spatial_guids.retain(|&candidate| candidate != guid);
             return;
         }
     }
@@ -2414,14 +2411,9 @@ pub(crate) fn add_object_to_managers(
             return None;
         }
         dynamic.manager = Some(manager);
-        if reader.world.get(handle).is_some_and(|object| {
-            object.spatial.sim && object.spatial.physics_visible_for_los.is_some()
-        }) && !reader.spatial_guids.contains(&guid)
-        {
-            reader.spatial_guids.push(guid);
-        }
         reader.manager_adds += 1;
         dynamic.manager_order = reader.manager_adds;
+        index_created_body(reader, handle, guid);
         Some(scene_entry::enter(
             reader,
             guid,
@@ -2440,6 +2432,19 @@ pub(crate) fn add_object_to_managers(
     drop(readers);
     resume_object_sounds(world, guid, pending);
     1
+}
+
+/// The Physics component inserts its body when the manager accepts the
+/// object, independently of scene entry and simulator publication.
+#[cfg(native_stubs)]
+fn index_created_body(reader: &mut Reader, handle: u32, guid: u64) {
+    if reader.world.get(handle).is_some_and(|object| {
+        let spatial = object.spatial;
+        spatial.physics_visible_for_los.is_some() && (spatial.sim || spatial.model)
+    }) && !reader.spatial_guids.contains(&guid)
+    {
+        reader.spatial_guids.push(guid);
+    }
 }
 
 #[cfg(native_stubs)]
@@ -3215,6 +3220,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
         reader.sounds.deactivate(guid);
     }
     reader.world.queue_model_scene_exit(guid);
+    reader.spatial_guids.retain(|&candidate| candidate != guid);
     reader.unmanaged.insert(guid, false);
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
@@ -4516,6 +4522,7 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
         return;
     }
     let previous = reader.world.world_pose(guid).map(|pose| pose.position);
+    let indexed = reader.world.spatial_transform(guid);
     if let Some(placed) = move_onto_lot(reader, guid, handle, previous, position) {
         if !placed {
             record_unimplemented_in(reader, "Objects_SetPosition");
@@ -4567,6 +4574,9 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
         true
     });
     if supported {
+        if reader.world.spatial_transform(guid) != indexed {
+            motion::reindex(reader, guid);
+        }
         if let Some(pose) = reader.world.world_pose(guid) {
             reader
                 .sounds
@@ -4643,6 +4653,7 @@ fn move_onto_lot(
         dynamic.manager = Some(lot);
         dynamic.manager_order = order;
     }
+    motion::reindex(reader, guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.insert(
         guid,
@@ -4677,13 +4688,14 @@ pub(crate) fn set_object_rotation(guid: u64, angle: f32) {
         .dynamic
         .get(&guid)
         .is_some_and(|dynamic| dynamic.has_transform)
-        && reader.world.set_dynamic_location_flags(handle, 0x10)
-        && reader
-            .world
-            .set_dynamic_rotation(handle, rotation)
-            .is_some();
-    if !supported {
-        record_unimplemented_in(reader, "Objects_SetRotation");
+        && reader.world.set_dynamic_location_flags(handle, 0x10);
+    match supported
+        .then(|| reader.world.set_dynamic_rotation(handle, rotation))
+        .flatten()
+    {
+        Some(true) => motion::reindex(reader, guid),
+        Some(false) => {}
+        None => record_unimplemented_in(reader, "Objects_SetRotation"),
     }
 }
 
@@ -4765,6 +4777,7 @@ fn detach_in_world_group(reader: &mut Reader, guid: u64) -> bool {
         if let Some(dynamic) = reader.dynamic.get_mut(&child) {
             dynamic.manager = Some(global);
             dynamic.manager_order = reader.manager_adds;
+            index_created_body(reader, handle, child);
         }
     }
     true
@@ -5768,8 +5781,11 @@ fn add_unindexed_range_candidates(
         .dynamic
         .iter()
         .filter_map(|(&guid, dynamic)| {
-            (dynamic.manager.is_some() && !indexed(guid) && !reader.world.object_hidden(guid))
-                .then_some(guid)
+            (dynamic.manager.is_some()
+                && !indexed(guid)
+                && !reader.unmanaged.contains_key(&guid)
+                && !reader.world.object_hidden(guid))
+            .then_some(guid)
         })
         .filter(|&guid| sight::unshaped_in_range(reader, guid, center, radius).is_none())
         .collect();

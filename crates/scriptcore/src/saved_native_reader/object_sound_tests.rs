@@ -90,6 +90,7 @@ fn create_model(transform: bool, audio: bool) -> Result<u64> {
     scene_entry::configure(
         object,
         scene_entry::Receivers {
+            physics: false,
             audio,
             effect: false,
             tree: false,

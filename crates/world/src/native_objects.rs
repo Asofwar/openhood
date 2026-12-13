@@ -379,6 +379,9 @@ type SavedChildren = HashMap<u32, Vec<(u32, Affine)>>;
 struct DynamicObject {
     entity: Entity,
     pose: Option<NativeWorldPose>,
+    // Preserve the original quaternion. Converting back from a world matrix
+    // can move a box centre across an inclusive sphere boundary.
+    indexed: Option<NativeTransform>,
 }
 
 /// Owns saved and dynamically created native ECS entities for one world.
@@ -480,8 +483,8 @@ impl NativeObjects {
         object
             .validate_frames()
             .context("invalid dynamic object placement")?;
-        let pose = object
-            .world_transform()
+        let indexed = object.world_transform();
+        let pose = indexed
             .map(affine)
             .filter(finite_matrix)
             .map(NativeWorldPose::from_affine);
@@ -489,7 +492,14 @@ impl NativeObjects {
         let guid = object.guid;
         let entity = self.world.spawn(object).id();
         self.by_guid.insert(guid, handle);
-        self.dynamic.insert(handle, DynamicObject { entity, pose });
+        self.dynamic.insert(
+            handle,
+            DynamicObject {
+                entity,
+                pose,
+                indexed,
+            },
+        );
         Ok(handle)
     }
 
@@ -500,6 +510,7 @@ impl NativeObjects {
         audio: bool,
         effect: bool,
         tree: bool,
+        physics: bool,
     ) -> bool {
         let Some(object) = self.dynamic.get(&handle) else {
             return false;
@@ -510,6 +521,7 @@ impl NativeObjects {
         state.audio = audio;
         state.spatial.effect = effect;
         state.spatial.tree = tree;
+        state.spatial.physics_visible_for_los = physics.then_some(true);
         self.bump_revision();
         true
     }
@@ -565,6 +577,7 @@ impl NativeObjects {
             return false;
         };
         state.group = group;
+        object.indexed = transform.or_else(|| state.world_transform());
         let mut detached = None;
         if let Some(transform) = transform {
             let previous = state.transform.and_then(|pose| pose.parent);
@@ -1164,6 +1177,7 @@ impl NativeObjects {
         if motion::translated(transform.position, position) {
             transform.position = position;
             dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
+            dynamic.indexed = Some(motion::index_pose(dynamic.indexed, transform));
             state.group_origin = [0.; 3];
             state.group_heading = 0.;
             state.destination_frame = Some(NativeGroupFrame::default());
@@ -1190,6 +1204,7 @@ impl NativeObjects {
         }
         transform.rotation = rotation;
         dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
+        dynamic.indexed = Some(transform);
         state.group_origin = [0.; 3];
         state.group_heading = 0.;
         state.destination_frame = Some(NativeGroupFrame::default());
@@ -1590,9 +1605,14 @@ mod tests {
             world.handle_for_guid(1).unwrap(),
             true,
             true,
+            true,
             true
         ));
-        assert!(world.configure_dynamic_receivers(handle, true, false, true));
+        assert!(world.configure_dynamic_receivers(handle, true, false, true, true));
+        assert_eq!(
+            world.get(handle).unwrap().spatial.physics_visible_for_los,
+            Some(true)
+        );
         let object = world.get(handle).unwrap();
         assert!(object.audio && object.spatial.tree && !object.spatial.effect);
         assert!(world.queue_model_scene_entry(2));
@@ -2130,6 +2150,32 @@ mod tests {
             world.saved_spatial_transform(1).unwrap().position,
             [0.01; 3]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn created_body_accumulates_position_changes_and_keeps_the_supplied_rotation() -> Result<()> {
+        let mut world = NativeObjects::from_saved([])?;
+        let handle = world.insert_dynamic(object(3, None))?;
+        assert!(world.set_dynamic_position(handle, [0.; 3]));
+        for offset in [0.006, 0.01] {
+            assert!(world.set_dynamic_position(handle, [offset; 3]));
+            assert_eq!(world.spatial_transform(3).unwrap().position, [0.; 3]);
+        }
+        assert_eq!(world.world_pose(3).unwrap().position, [0.01; 3]);
+        assert!(world.set_dynamic_position(handle, [0.012, 0., 0.]));
+        assert_eq!(
+            world.spatial_transform(3).unwrap().position,
+            [0.012, 0., 0.]
+        );
+        let rotation = [0., 0.375_f32.sin(), 0., 0.375_f32.cos()];
+        assert!(world.set_dynamic_position(handle, [0.009, 0., 0.]));
+        assert_eq!(world.set_dynamic_rotation(handle, rotation), Some(true));
+        let body = world.spatial_transform(3).unwrap();
+        assert_eq!(body.position, [0.009, 0., 0.]);
+        assert_eq!(body.rotation, rotation);
+        assert!(world.remove_dynamic(handle));
+        assert!(world.spatial_transform(3).is_none());
         Ok(())
     }
 
