@@ -1,0 +1,347 @@
+//! Sample a requested HUD pose independently of a resident Sim's world animation.
+use super::*;
+use oh_formats::{audio_tuning::name_hash, types};
+use oh_render::preview::{CameraView, RenderTarget};
+use oh_scriptcore::ui_image_frame::{UiImageKeyV1, UiImageV1, PRIVATE_THUMBNAIL};
+
+#[cfg(test)]
+mod tests;
+
+const PETS: u32 = 9 << 27;
+const CAMERAS: Tgi = Tgi {
+    type_id: 0x1f88_6ead,
+    group: 0,
+    instance: 0xfc32_fec8_a22c_d8ed,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::saved_scene) struct ModelId {
+    pub(in crate::saved_scene) handle: u32,
+    pub(in crate::saved_scene) guid: u64,
+    pub(in crate::saved_scene) outfit: Tgi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::saved_scene) struct Request {
+    model: ModelId,
+    world: u32,
+    key: UiImageKeyV1,
+    private: Option<u32>,
+    age_gender: u32,
+    pose: i32,
+    camera: i32,
+    pub(in crate::saved_scene) extent: [u32; 2],
+}
+
+impl Request {
+    pub(in crate::saved_scene) fn new(layer: &UiImageV1, models: &[ModelId]) -> Option<Self> {
+        if layer.thumbnail_state != 3
+            || layer.source.type_id != types::SIMO
+            || layer.key.type_id & !3 != 0x0580_a2cc
+            || layer.key.instance != layer.source.instance
+            || !matches!(layer.camera, 0 | 1)
+            || !matches!(layer.pose, 0..=5)
+            || layer.technique != 0
+            || layer.material != 0
+            || !(layer.geometry == 0 || layer.geometry == name_hash("thumbnail"))
+            || layer.extent.iter().any(|n| !(1..=512).contains(n))
+            || !matches!(
+                layer.age_gender & 0xcf00,
+                0 | 0x100 | 0x200 | 0x300 | 0x400 | 0x500 | 0x600 | 0x700
+            )
+        {
+            return None;
+        }
+        let model = *models.iter().find(|m| {
+            m.guid == layer.template
+                && m.outfit.type_id == layer.source.type_id
+                && m.outfit.group == layer.source.group
+                && m.outfit.instance == layer.source.instance
+        })?;
+        Some(Self {
+            model,
+            world: layer.world,
+            key: layer.key,
+            private: (layer.flags & PRIVATE_THUMBNAIL != 0 || layer.live_update != 0)
+                .then_some(layer.image),
+            age_gender: layer.age_gender,
+            pose: layer.pose,
+            camera: layer.camera,
+            extent: layer.extent,
+        })
+    }
+}
+
+fn clip(flags: u32, pose: i32, exists: impl Fn(&Tgi) -> bool) -> Result<Tgi> {
+    let age = flags & 0x7f;
+    let age_prefix = match age {
+        1 => "b",
+        2 => "p",
+        4 => "c",
+        _ => "a",
+    };
+    let species = match flags & 0xcf00 {
+        0 | 0x100 => "",
+        0x200 => "h",
+        0x300 => "c",
+        0x400 => "d",
+        0x500 if age <= 4 => "d",
+        0x500 => "l",
+        0x600 => "b",
+        0x700 => "r",
+        _ => anyhow::bail!("unsupported portrait species"),
+    };
+    let human = species.is_empty();
+    let (family, mood, fallback) = if human {
+        let mood = match pose {
+            0 => "neutral",
+            1 => "happy",
+            2 => "sad",
+            3 => "angry",
+            4 => "stressed",
+            5 => "uncomfortable",
+            _ => anyhow::bail!("unsupported Sim portrait pose"),
+        };
+        ("portraitPose", mood, "solo_thumbnailPose_standing_x")
+    } else {
+        let mood = match pose {
+            0 => "neutral",
+            1 => "happy",
+            2 | 4 | 5 => "unhappy",
+            3 => "angry",
+            _ => anyhow::bail!("unsupported pet portrait pose"),
+        };
+        ("petNeeds_facePose", mood, "petNeeds_facePose_neutral_x")
+    };
+    let key = |suffix: &str| -> Result<Tgi> {
+        let name = format!("{age_prefix}{species}_{suffix}");
+        Ok(Tgi {
+            type_id: types::CLIP,
+            group: if human { 0 } else { PETS },
+            instance: abi::clip_instance_from_name(&name).context("invalid portrait CLIP name")?,
+        })
+    };
+    if !human || age != 1 {
+        let requested = key(&format!("{family}_{mood}_x"))?;
+        if exists(&requested) {
+            return Ok(requested);
+        }
+    }
+    let key = key(fallback)?;
+    ensure!(exists(&key), "portrait clip and fallback unavailable");
+    Ok(key)
+}
+
+fn camera_section(flags: u32, camera: i32) -> (Tgi, String) {
+    let species = match flags & 0xcf00 {
+        0x200 => "Horse",
+        0x300 => "Cat",
+        0x400 => "Dog",
+        0x500 => "LittleDog",
+        0x600 => "Deer",
+        0x700 => "Raccoon",
+        _ => return (CAMERAS, "DefaultSimHead".into()),
+    };
+    let age = if flags & 0x7f == 4 { "Child" } else { "Adult" };
+    let bust = if camera == 1 && !matches!(flags & 0xcf00, 0x600 | 0x700) {
+        "Bust"
+    } else {
+        ""
+    };
+    (
+        Tgi {
+            group: PETS,
+            ..CAMERAS
+        },
+        format!("{species}{age}Head{bust}"),
+    )
+}
+
+fn vector<const N: usize>(value: &str) -> Result<[f32; N]> {
+    let mut values = value
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .context("invalid camera vector")?
+        .split(',');
+    let mut result = [0.; N];
+    for n in &mut result {
+        *n = values
+            .next()
+            .context("short camera vector")?
+            .trim()
+            .parse::<f32>()?;
+        ensure!(n.is_finite(), "non-finite camera vector");
+    }
+    ensure!(values.next().is_none(), "long camera vector");
+    Ok(result)
+}
+
+fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<CameraView> {
+    let mut active = false;
+    let mut scale = 1f32;
+    let mut direction = None;
+    let mut up = Vec3::Y;
+    let mut offset = Vec3::ZERO;
+    let mut fov = None;
+    let mut near = [0.1, 1.0];
+    let mut far = [0.1, 1000.0];
+    let mut fit = false;
+    for line in std::str::from_utf8(ini)?
+        .trim_start_matches('\u{feff}')
+        .lines()
+    {
+        let line = line.split(';').next().unwrap_or_default().trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            active = name.trim().eq_ignore_ascii_case(section);
+        } else if active {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "view" => direction = Some(Vec3::from_array(vector(value)?)),
+                "up" => up = Vec3::from_array(vector(value)?),
+                "position" => offset = Vec3::from_array(vector(value)?),
+                "fov" => fov = Some(value.parse::<f32>()?.to_radians()),
+                "scalemodifier" => scale = value.parse()?,
+                "nearcliprange" => near = vector(value)?,
+                "farcliprange" => far = vector(value)?,
+                "positionfromscale" => fit = value.eq_ignore_ascii_case("true"),
+                "type" => ensure!(
+                    value.eq_ignore_ascii_case("perspective"),
+                    "unsupported portrait projection"
+                ),
+                _ => {}
+            }
+        }
+    }
+    ensure!(
+        fit && scale > 0. && up == Vec3::Y && near[0] <= near[1] && far[0] <= far[1],
+        "invalid portrait camera {section}"
+    );
+    let direction = direction
+        .and_then(Vec3::try_normalize)
+        .context("missing camera view")?;
+    let fov = fov.context("missing portrait field of view")?;
+    let target = if section.eq_ignore_ascii_case("DefaultSimHead") {
+        jaw
+    } else {
+        jaw + offset
+    };
+    // Bounds are a cube centered on the animated jaw, with 0.15-unit half edges.
+    let radius = Vec3::splat(0.15).length();
+    let distance = radius / (0.5 * fov).sin() * scale;
+    let eye = target - direction * distance;
+    let depths = [
+        ((distance - radius) * 0.99).clamp(near[0], near[1]),
+        ((distance + radius) * 1.01).clamp(far[0], far[1]),
+    ];
+    CameraView::look_at_with_horizontal_fov(
+        eye.into(),
+        target.into(),
+        size[0] as f32 / size[1] as f32,
+        depths,
+        fov,
+    )
+}
+
+impl Scene {
+    pub(in crate::saved_scene) fn publish_models(&self, models: &mut Vec<ModelId>) {
+        models.clear();
+        models.extend(self.actors.iter().map(|(&handle, actor)| ModelId {
+            handle,
+            guid: actor.guid,
+            outfit: actor.outfit,
+        }));
+    }
+
+    pub(in crate::saved_scene) fn portrait(
+        &self,
+        request: Request,
+        lot: &mut OpenLot,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+    ) -> Result<Vec<u8>> {
+        let model = request.model;
+        let actor = self
+            .actors
+            .get(&model.handle)
+            .filter(|a| a.guid == model.guid && a.outfit == model.outfit)
+            .context("portrait model is no longer resident")?;
+        let pipelines = self.pipelines.as_ref().context("missing Sim pipelines")?;
+        let vfs = lot.asset_vfs();
+        let key = clip(request.age_gender, request.pose, |key| {
+            vfs.get(key).is_some()
+        })?;
+        let sample = SimSampleV1 {
+            clip_instance: key.instance,
+            clip_group: key.group,
+            weight: 1.,
+            ..Default::default()
+        };
+        let rig = &actor.rig;
+        let pose = abi::pose::sample_pose(&rig.skeleton, &[sample], &rig.adjustments, |key| {
+            read(vfs, key)
+        })?;
+        let joint = rig
+            .skeleton
+            .slot(name_hash("b__Jaw__"))
+            .context("no jaw in portrait rig")?;
+        let jaw = pose.world()[joint].w_axis.truncate();
+        let (key, section) = camera_section(request.age_gender, request.camera);
+        let view = camera(&read(vfs, key)?, &section, jaw, request.extent)?;
+        let mut palette = pose.skinning().to_vec();
+        palette.push(Mat4::IDENTITY);
+        let skin = pipelines.skinning.separate_pose(gpu.0, &actor.skin);
+        pipelines.skinning.dispatch(gpu.0, gpu.1, &skin, &palette)?;
+        let mesh = lot
+            .actor_mesh_mut(model.handle)
+            .context("missing portrait geometry")?;
+        let target = RenderTarget::new(gpu.0, request.extent);
+        preview.draw_portrait(gpu.0, gpu.1, &target, mesh, &skin, &view)?;
+        readback(gpu, &target)
+    }
+}
+
+// The UI may apply several original masks to one render. Read RGBA once,
+// respecting the transfer row pitch even for small or non-square portraits.
+fn readback((device, queue): Gpu<'_>, target: &RenderTarget) -> Result<Vec<u8>> {
+    let [width, height] = target.size;
+    let row = width * 4;
+    let pitch = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Portrait pixels"),
+        mapped_at_creation: false,
+        size: u64::from(pitch) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let texture = target.color.texture();
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &output,
+            layout: wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(pitch),
+                ..Default::default()
+            },
+        },
+        texture.size(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    encoder.map_buffer_on_submit(&output, wgpu::MapMode::Read, .., move |status| {
+        let _ = tx.send(status);
+    });
+    let submission = queue.submit([encoder.finish()]);
+    device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: None,
+    })?;
+    rx.recv()??;
+    let data = output.slice(..).get_mapped_range()?;
+    let mut pixels = Vec::with_capacity((row * height) as usize);
+    for line in data.chunks_exact(pitch as usize) {
+        pixels.extend_from_slice(&line[..row as usize]);
+    }
+    Ok(pixels)
+}

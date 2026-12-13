@@ -95,8 +95,7 @@ pub(crate) fn instance_for_ages(base: u64, actor_age: u32, target_age: u32) -> u
 }
 
 /// Resolves a named movement clip using the age codes embedded in its prefix.
-#[cfg(any(native_stubs, test))]
-pub(crate) fn clip_instance_from_name(name: &str) -> Option<u64> {
+pub fn clip_instance_from_name(name: &str) -> Option<u64> {
     let age = |part: &str| {
         AGES.iter()
             .find(|entry| entry.0 == part.as_bytes())

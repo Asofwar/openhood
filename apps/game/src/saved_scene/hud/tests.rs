@@ -509,3 +509,92 @@ fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn generated_portraits_share_pixels_across_masks_and_expire_with_the_model() -> Result<()> {
+    use super::super::sims::portrait::ModelId;
+    use oh_scriptcore::ui_image_frame::PRIVATE_THUMBNAIL;
+    let mut cache = portraits::Cache::default();
+    let outfit = oh_dbpf::Tgi {
+        type_id: oh_formats::types::SIMO,
+        group: 3,
+        instance: 5,
+    };
+    let model = ModelId {
+        handle: 9,
+        guid: 12,
+        outfit,
+    };
+    let mut image = UiImageV1 {
+        image: 17,
+        world: 1,
+        template: 12,
+        pose: 1,
+        age_gender: 0x2110,
+        key: Key {
+            type_id: 0x0580_a2cc,
+            group: 1,
+            instance: 5,
+        },
+        source: Key {
+            type_id: outfit.type_id,
+            group: 3,
+            instance: 5,
+        },
+        thumbnail_state: 3,
+        extent: [2; 2],
+        ..Default::default()
+    };
+    let source = Source {
+        bytes,
+        ..Source::empty_fixture()
+    };
+    let ctx = egui::Context::default();
+    let renders = Cell::new(0);
+    READS.set(0);
+    let mut result = None;
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        result = Some((|| -> Result<()> {
+            let get = |cache: &mut portraits::Cache, image: &UiImageV1| {
+                cache.texture(image, ui.painter(), &source, 1024, |_| {
+                    renders.set(renders.get() + 1);
+                    Ok(vec![255; 16])
+                })
+            };
+            assert!(matches!(
+                get(&mut cache, &image)?,
+                portraits::State::Unresolved
+            ));
+            cache.models.push(model);
+            let id = |state| match state {
+                portraits::State::Ready(texture) => texture.id(),
+                _ => panic!("missing generated portrait"),
+            };
+            let original = id(get(&mut cache, &image)?);
+            image.mask = KEY;
+            let masked = id(get(&mut cache, &image)?);
+            assert_ne!(original, masked);
+            cache.finish_frame();
+            image.image += 1;
+            assert_eq!(id(get(&mut cache, &image)?), masked);
+            assert_eq!(READS.get(), 1);
+            assert_eq!(renders.get(), 1);
+            image.flags = PRIVATE_THUMBNAIL;
+            assert_ne!(id(get(&mut cache, &image)?), masked);
+            image.image += 1;
+            let private = id(get(&mut cache, &image)?);
+            assert_eq!(id(get(&mut cache, &image)?), private);
+            assert_eq!(renders.get(), 3);
+            image.flags = 0;
+            cache.models[0].handle += 1;
+            assert_ne!(id(get(&mut cache, &image)?), masked);
+            cache.finish_frame();
+            cache.finish_frame();
+            let _ = get(&mut cache, &image)?;
+            assert_eq!(renders.get(), 5);
+            Ok(())
+        })());
+    });
+    output.textures_delta.clear();
+    result.unwrap()
+}

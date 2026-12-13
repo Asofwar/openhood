@@ -201,7 +201,7 @@ pub(super) struct Variant {
     pub(super) key: Tgi,
     pub(super) extent: [u32; 2],
     pub(super) texture: [u32; 2],
-    cache: bool,
+    pub(super) cache: bool,
     pub(super) state: State,
 }
 

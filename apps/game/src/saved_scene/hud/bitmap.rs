@@ -6,12 +6,24 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui::ColorImage;
 use image::{ImageFormat, ImageReader, Limits};
 
+#[derive(Clone)]
 pub(super) struct Bitmap {
     size: [usize; 2],
     pixels: Vec<u8>,
 }
 
 impl Bitmap {
+    pub(super) fn rgba([width, height]: [u32; 2], pixels: Vec<u8>) -> Result<Self> {
+        ensure!(
+            u64::from(width) * u64::from(height) * 4 == pixels.len() as u64,
+            "incomplete portrait pixels"
+        );
+        Ok(Self {
+            size: [width as usize, height as usize],
+            pixels,
+        })
+    }
+
     pub(super) fn decode(type_id: u32, bytes: &[u8], max_side: u32) -> Result<Option<Self>> {
         // Shipped packages use a one-byte resource for an intentionally empty slot.
         if bytes == [0] {

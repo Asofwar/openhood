@@ -110,6 +110,7 @@ impl Drop for ManualCamera {
 #[derive(Default)]
 pub(super) struct Viewport {
     pub(super) scene_hidden: bool,
+    pub(super) portrait_models: Vec<super::sims::portrait::ModelId>,
     image: Option<(RenderTarget, egui::TextureId)>,
     camera: Option<LotCamera>,
     pose: Option<SavedCameraView>,
@@ -421,6 +422,7 @@ impl LiveApp<'_> {
         let ticks = self.driver.advance(speed)?;
         let (seconds, scene_hidden) = {
             let viewport = self.surface.lock()?;
+            self.hud.set_portrait_models(&viewport.portrait_models);
             let seconds = viewport
                 .completed_seconds
                 .context("the active lot did not deliver a timed live frame")?;

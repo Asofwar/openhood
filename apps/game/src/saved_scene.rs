@@ -396,6 +396,7 @@ struct FrameRequest {
 
 enum SceneRequest {
     Frame(FrameRequest),
+    Portrait(sims::portrait::Request, Sender<Result<Vec<u8>>>),
     Window(
         hud::Source,
         window::ManualCamera,
@@ -405,6 +406,21 @@ enum SceneRequest {
     Detail(DetailRequest),
     Nodes(DetailRequest),
     Evict(u64),
+}
+
+/// The HUD runs after the scene update and never holds a surface or script
+/// lock while waiting for the worker. A cache hit bypasses this queue.
+fn render_portrait(request: sims::portrait::Request) -> Result<Vec<u8>> {
+    let sender = REQUESTS
+        .lock()
+        .ok()
+        .and_then(|active| active.as_ref().map(|r| r.sender.clone()))
+        .context("saved renderer unavailable for a portrait")?;
+    let (reply, result) = mpsc::channel();
+    sender
+        .send(SceneRequest::Portrait(request, reply))
+        .context("submit portrait")?;
+    result.recv().context("receive portrait")?
 }
 
 #[derive(Clone)]
@@ -473,6 +489,20 @@ impl SavedSceneWorker {
                                 renderer.window = Some(window);
                                 Ok(live)
                             });
+                            let _ = reply.send(result);
+                        }
+                        SceneRequest::Portrait(request, reply) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                let renderer = saved_renderer(&mut renderer)?;
+                                let (_, lot, sims) = renderer.lots.get_mut(&active_lot)
+                                    .context("missing active portrait lot")?;
+                                let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                let pixels = sims.portrait(request, lot, (&renderer.device, &renderer.queue), &renderer.preview);
+                                if let Some(error) = pollster::block_on(validation.pop()) {
+                                    return Err(error).context("validate portrait GPU work");
+                                }
+                                pixels
+                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("portrait renderer panicked")));
                             let _ = reply.send(result);
                         }
                         SceneRequest::Frame(request) => {
@@ -904,6 +934,7 @@ impl SavedSceneRenderer {
         };
         if let Some(viewport) = &mut viewport {
             viewport.scene_hidden = !scene_visible;
+            sims.publish_models(&mut viewport.portrait_models);
             viewport.report(&frame, live.and_then(|(_, seconds)| seconds));
         }
         Ok(frame)

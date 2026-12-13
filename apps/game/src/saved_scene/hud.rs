@@ -23,6 +23,7 @@ mod cursor;
 mod drawable;
 mod geometry;
 mod mouse;
+mod portraits;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -188,6 +189,7 @@ struct Counts {
 
 pub(super) struct Layer {
     source: Source,
+    portraits: portraits::Cache,
     textures: HashMap<(Key, Key), Texture>,
     images: Vec<UiImageV1>,
     fonts: text::Fonts,
@@ -197,6 +199,11 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    pub(super) fn set_portrait_models(&mut self, models: &[super::sims::portrait::ModelId]) {
+        self.portraits.models.clear();
+        self.portraits.models.extend_from_slice(models);
+    }
+
     pub(super) fn for_window(mut source: Source, interactive: bool) -> Self {
         if !interactive {
             source.pointer = None;
@@ -208,6 +215,7 @@ impl Layer {
     pub(super) fn new(source: Source) -> Self {
         Self {
             source,
+            portraits: Default::default(),
             textures: HashMap::new(),
             images: Vec::new(),
             fonts: Default::default(),
@@ -260,6 +268,7 @@ impl Layer {
             self.paint_cursor(ui, viewport, pos, cursor, limit)?;
         }
         // Old handles drop when a window disappears or changes its image.
+        self.portraits.finish_frame();
         self.textures
             .retain(|_, texture| std::mem::take(&mut texture.used));
         if self.last.replace(counts) != Some(counts) {
@@ -351,17 +360,14 @@ impl Frame<'_> {
                     self.counts.pending += 1;
                     layer.placeholder
                 }
-                3 => {
-                    self.counts.needs_render += 1;
-                    layer.placeholder
-                }
+                3 => layer.placeholder,
                 4 => {
                     self.counts.failed += 1;
                     layer.placeholder
                 }
                 other => anyhow::bail!("unknown thumbnail state {other}"),
             };
-            if key != Key::default() {
+            if key != Key::default() || layer.thumbnail_state == 3 {
                 self.draw_image(&painter, &plane, window.color, &layer, key, false)?;
             } else if layer.class_id == drawable::DIALOG && layer.index == 0 {
                 let color = tint(layer.background_color, window.color);
@@ -405,7 +411,30 @@ impl Frame<'_> {
             return Ok(());
         }
         let mask = if glow { Key::default() } else { layer.mask };
-        if let Some(handle) = self.layer.texture(painter, key, mask, self.limit)? {
+        let mut portrait = None;
+        if !glow && layer.thumbnail_state == 3 {
+            match self.layer.portraits.texture(
+                layer,
+                painter,
+                &self.layer.source,
+                self.limit,
+                super::render_portrait,
+            )? {
+                portraits::State::Ready(handle) => portrait = Some(handle),
+                portraits::State::Unresolved => self.counts.needs_render += 1,
+                portraits::State::MissingMask => {
+                    self.counts.absent += 1;
+                    return Ok(());
+                }
+                portraits::State::Failed => self.counts.failed += 1,
+            }
+        }
+        let texture = match portrait.as_ref() {
+            Some(handle) => Some(handle),
+            None if key == Key::default() => return Ok(()),
+            None => self.layer.texture(painter, key, mask, self.limit)?,
+        };
+        if let Some(handle) = texture {
             let mut paint = drawable::Paint {
                 plane,
                 color,
