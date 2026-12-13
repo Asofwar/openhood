@@ -1298,6 +1298,11 @@ fn emitter_axes(e: &ParticleRecord, frame: &Frame) -> [[f32; 3]; 2] {
     let placed = |v: [f32; 3]| -> [f32; 3] {
         std::array::from_fn(|r| (0..3).map(|c| frame.local[r][c] * v[c]).sum())
     };
+    if e.align_mode == 6 {
+        // Cylindrical sprites keep the emitter's local up axis. The view
+        // supplies their horizontal axis when the render packet is consumed.
+        return [[1., 0., 0.], [0., 0., 1.]].map(|axis| world_vector(frame, placed(axis)));
+    }
     let [x, y, z] = world_vector(frame, placed(direction));
     let dir = if e.align_mode == 1 {
         [-x, z, y]
@@ -1559,6 +1564,19 @@ mod tests {
         eye: [0.; 3],
         forward: [0., 0., 1.],
     };
+
+    #[test]
+    fn cylindrical_sprites_keep_the_transformed_emitter_up_axis() {
+        let mut e = row(0);
+        e.emitter.align_mode = 6;
+        assert_eq!(emitter_axes(&e, &FRAME)[1], [0., 1., 0.]);
+        let frame = Frame {
+            local: [[0., 0., 1., 5.], [0., 1., 0., 3.], [-1., 0., 0., 7.]],
+            pose: [[0., 0., 1., 4.], [0., 1., 0., 2.], [-1., 0., 0., 6.]],
+            ..FRAME
+        };
+        assert_eq!(emitter_axes(&e, &frame)[1], [0., 0., 1.]);
+    }
 
     fn run(e: &mut Emitter, steps: &[f32]) -> Result<Vec<(usize, bool)>> {
         let (mut rng, mut host) = (ParticleRandom::new(1), TestHost::default());

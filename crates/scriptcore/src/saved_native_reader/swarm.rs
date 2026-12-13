@@ -10,6 +10,7 @@ mod emitter;
 mod graph;
 mod meta;
 mod sequence;
+mod trace;
 
 use oh_world::native_objects::{
     appearance::Appearance,
@@ -181,6 +182,7 @@ type Sources = HashMap<String, Result<Option<Arc<LoadedParticleEffect>>, String>
 
 #[derive(Default)]
 pub(super) struct Scene {
+    traced: std::sync::OnceLock<()>,
     view: Option<graph::View>,
     instances: BTreeMap<u64, Instance>,
     failed_starts: HashMap<u64, String>,
@@ -434,6 +436,7 @@ fn particle_frame() -> Option<(
     let mut snapshot = Vec::new();
     let mut models = Vec::new();
     let mut incomplete = false;
+    let mut groups = None;
     {
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
@@ -533,6 +536,20 @@ fn particle_frame() -> Option<(
                 ));
             }
         }
+        if !snapshot.is_empty() {
+            reader.particle_scene.traced.get_or_init(|| {
+                if std::env::var_os("OPENHOOD_PARTICLE_TRACE").is_some_and(|v| v == "1") {
+                    groups = Some(trace::collect(
+                        &reader.particle_scene,
+                        &reader.world,
+                        &snapshot,
+                    ));
+                }
+            });
+        }
+    }
+    if let Some(groups) = groups {
+        trace::report(groups);
     }
     Some((snapshot, models, incomplete))
 }

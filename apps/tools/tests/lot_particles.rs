@@ -70,7 +70,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
         objects: None,
     };
     let mut particles = ParticlePass::new(&device);
-    let mut render = |heights: &[f32]| -> Result<Vec<[u8; 4]>> {
+    let mut render_lit = |heights: &[f32], light: Option<[f32; 3]>| -> Result<Vec<[u8; 4]>> {
         let sprites: Vec<_> = heights
             .iter()
             .map(|&height| ParticleSprite {
@@ -79,6 +79,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
                 size: [0.5; 2],
                 rotation: 0.,
                 velocity_basis: None,
+                light,
                 color: [r, g, b, 0.5],
                 uv: [0., 0., 1., 1.],
             })
@@ -100,12 +101,17 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
         )?;
         support::read_texture(&device, &queue, target.color.texture())
     };
+    let mut render = |heights: &[f32]| render_lit(heights, None);
     let base = render(&[])?;
     assert_eq!(render(&[-0.5])?, base);
     let once = render(&[0.5])?;
     let twice = render(&[0.5, 0.5])?;
     let near = render(&[1.])?;
     let near_then_far = render(&[1., 0.5])?;
+    let green = render_lit(&[0.5], Some([0., 1., 0.]))?;
+    for ((pixel, floor), unlit) in green.iter().zip(&base).zip(&once) {
+        assert_eq!(*pixel, [floor[0], unlit[1], floor[2], unlit[3]]);
+    }
     let changed = once
         .iter()
         .zip(&base)
@@ -169,6 +175,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
             position: [2., 0.5, 2.],
             size: [0.5; 2],
             rotation: 0.,
+            light: None,
             velocity_basis: Some(ParticleVelocityBasis {
                 axes: [[1., 0., 0.], [0., 0., 1.]],
                 velocity: [speed, 0., 0.],
