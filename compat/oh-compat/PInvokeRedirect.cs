@@ -138,6 +138,8 @@ namespace OpenHood.Compat
                     "System.Int32[]", VariantType.I4, typeof(RouteRoomMarshaler));
                 AdjustArrayParameter(module, "ScriptCore.RouteManager", "RouteManager_IsOkToIdleAtCurrentLocation", 4, 1,
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.World", "World_TestObjectPlacementPQI", 5, 2,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustArrayParameter(module, "ScriptCore.World", "World_CapturePhoto", 3, 1,
                     "Sims3.SimIFace.ObjectGuid[]", VariantType.None, typeof(PhotoBridge));
                 AdjustWeatherSettings(module);

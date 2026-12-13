@@ -576,3 +576,99 @@ fn one_exempt_area_relaxes_the_tile_test_but_not_the_other_areas_at_the_centre()
         assert_eq!(first(), [0.5, 5., 0.5]);
     });
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn placement_pqi_tests_the_supplied_pose_and_only_skips_matching_guids() {
+    use crate::footprints::SavedFootprint;
+    use crate::saved_native_reader::{footprints::ObjectFootprint, placement_pqi};
+    use std::ptr::null;
+
+    with_lot(|_| {
+        // The Sim has an attached effect and a footprint component with no areas.
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .footprints
+            .insert(
+                9,
+                ObjectFootprint::Saved(SavedFootprint {
+                    registered: true,
+                    angle: Some(0.),
+                    resources: [None; 2],
+                    states: Default::default(),
+                }),
+            );
+        let at = |point: [f32; 3], ignored: Option<u64>| {
+            let mut ids = 1_i32.to_ne_bytes().to_vec();
+            ids.extend(ignored.unwrap_or_default().to_ne_bytes());
+            let rotation = [0_f32, 0., 0., 1.];
+            let list = if ignored.is_some() {
+                ids.as_ptr().cast()
+            } else {
+                null()
+            };
+            unsafe {
+                placement_pqi::test(9, 0, list, point.as_ptr().cast(), rotation.as_ptr().cast())
+            }
+        };
+        let spot = [1.5, 5., 0.5];
+        assert_eq!(at(spot, None), 1);
+        // The adjacent tile has no floor. A search for another spot would succeed.
+        assert_eq!(at([2.5, 5., 0.5], None), 0);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get_mut(&8) else {
+                unreachable!()
+            };
+            assert!(state.enable(3, true));
+        }
+        assert_eq!(at(spot, None), 0);
+        assert_eq!(at(spot, Some((1 << 40) | 8)), 0);
+        assert_eq!(at(spot, Some(8)), 1);
+        let supported = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .is_empty();
+        assert!(supported);
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn placement_pqi_distinguishes_missing_inputs_from_unsupported_constraints() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    with_lot(|_| {
+        let point = [1.5_f32, 5., 1.5];
+        let pointer = point.as_ptr().cast();
+        let bad_count = -1_i32;
+        let bad = std::ptr::addr_of!(bad_count).cast();
+        unsafe {
+            assert_eq!(placement_pqi::test(u64::MAX, 0, bad, pointer, null()), 0);
+            assert_eq!(placement_pqi::test(7, 0, bad, null(), null()), 0);
+            assert_eq!(placement_pqi::test(7, 0, null(), pointer, null()), 1);
+            assert_eq!(placement_pqi::test(7, 0x200, null(), pointer, null()), 0);
+            assert_eq!(placement_pqi::test(7, 0, bad, pointer, null()), 0);
+        }
+        let count = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .get("World_TestObjectPlacementPQI")
+            .copied();
+        assert_eq!(count, Some(2));
+    });
+}

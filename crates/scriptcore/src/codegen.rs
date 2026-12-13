@@ -1272,6 +1272,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Scalar("f32"), Pointer, Pointer],
                 "unsafe { crate::saved_native_reader::offscreen_road::find(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5) }",
             ),
+            ("ScriptCore.World", "World_TestObjectPlacementPQI") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Pointer, Pointer],
+                "unsafe { crate::saved_native_reader::placement_pqi::test(_arg0, _arg1, _arg2, _arg3, _arg4) }",
+            ),
             ("ScriptCore.World", "World_FindGoodLocation") => (
                 Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), Scalar("i32"), Scalar("u32"), Scalar("u32"), Scalar("i32"), Scalar("i32"), Pointer, Pointer, Pointer, Pointer, Scalar("i8"), Scalar("i32"), Scalar("f32")],
                 "unsafe { crate::saved_native_reader::placement::find_good_location(_arg0, crate::native::read_vector3(_arg1.0), _arg2, _arg3, _arg4, _arg5, _arg6, _arg7, _arg8, _arg9, _arg10, _arg11, _arg12 != 0, _arg13, _arg14) }",
@@ -2833,6 +2837,16 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                         return "crate::saved_native_reader::route_start_argument(_arg0, _arg1.0)"
                             .to_owned();
                     }
+                    if matches!(index, 3 | 4)
+                        && *kind == AbiKind::Pointer
+                        && import.native_body.is_some()
+                        && import.row.class == "ScriptCore.World"
+                        && import.row.entry_point == "World_TestObjectPlacementPQI"
+                    {
+                        return format!(
+                            "serde_json::json!(unsafe {{ crate::saved_native_reader::placement_pqi::vector::<{index}>(_arg{index}) }})"
+                        );
+                    }
                     if *kind == AbiKind::Aggregate(12)
                         && matches!(
                             (
@@ -4117,6 +4131,33 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg1.0)"));
+    }
+
+    #[test]
+    fn placement_pqi_uses_an_input_array_and_two_by_reference_arguments() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "World_TestObjectPlacementPQI",
+            "i8",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name":"object","kind":"u64"}, {"name":"options","kind":"u32"},
+            {"name":"ignore","kind":"ptr"}, {"name":"position","kind":"ptr"},
+            {"name":"orientation","kind":"ptr"}
+        ]);
+        let source = generate_stubs(&json!([declaration]).to_string())
+            .unwrap()
+            .rust_source;
+        assert!(source.contains(
+            "saved_native_reader::placement_pqi::test(_arg0, _arg1, _arg2, _arg3, _arg4)"
+        ));
+        assert!(source.contains("placement_pqi::vector::<3>(_arg3)"));
+        assert!(source.contains("placement_pqi::vector::<4>(_arg4)"));
+        assert!(!source.contains("placement_pqi::vector::<2>"));
+        assert!(!source.contains("record_initialization_stub"));
     }
 
     #[test]

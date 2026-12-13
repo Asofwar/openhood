@@ -1,6 +1,8 @@
 //! Project a search radius onto connected streets and prefer places outside the camera.
 
 mod actors;
+#[cfg(native_stubs)]
+pub(super) use actors::followers_allow;
 pub(super) mod slope;
 
 #[cfg(test)]

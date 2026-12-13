@@ -114,6 +114,23 @@ fn bounds(reader: &mut Reader, guid: u64) -> Result<Option<Bounds>> {
     else {
         return Ok(None);
     };
+    let model = local_bounds(reader, object)?;
+    let [x_axis, y_axis, z_axis, origin] = transform_rows(pose);
+    let mut result = transformed(model, |[x, y, z]| {
+        std::array::from_fn(|i| x * x_axis[i] + y * y_axis[i] + z * z_axis[i] + origin[i])
+    });
+    if object.spatial.sim {
+        result[1][1] += 1.;
+    }
+    Ok(Some(result))
+}
+
+/// The Model component's current box before any world or display transform.
+pub(super) fn local_bounds(
+    reader: &Reader,
+    object: &oh_world::native_objects::NativeObjectState,
+) -> Result<Bounds> {
+    let guid = object.guid;
     // A placement carries its own local box, even for a Sim without a
     // model resource. Replacing the model can supply a new box later.
     let model = match reader.world.saved_model_bounds(guid) {
@@ -140,14 +157,7 @@ fn bounds(reader: &mut Reader, guid: u64) -> Result<Option<Bounds>> {
         model.iter().flatten().all(|value| value.is_finite()),
         "non-finite model bounds"
     );
-    let [x_axis, y_axis, z_axis, origin] = transform_rows(pose);
-    let mut result = transformed(model, |[x, y, z]| {
-        std::array::from_fn(|i| x * x_axis[i] + y * y_axis[i] + z * z_axis[i] + origin[i])
-    });
-    if object.spatial.sim {
-        result[1][1] += 1.;
-    }
-    Ok(Some(result))
+    Ok(model)
 }
 
 /// Fill both corners in world coordinates only when the target has bounds.

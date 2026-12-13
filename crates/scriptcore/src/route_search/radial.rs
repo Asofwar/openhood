@@ -425,8 +425,8 @@ impl<W: RadialWorld> Generator<'_, '_, W> {
     }
 }
 
-/// Test whether the direction from the center falls inside the cone.
-fn within_cone(axis: [f32; 4], side: [f32; 4], cone_angle: f32) -> bool {
+/// Signed angle between normalized directions around the Y axis.
+pub(crate) fn signed_angle(axis: [f32; 4], side: [f32; 4]) -> f32 {
     let dot = axis[2] * side[2] + axis[1] * side[1] + axis[0] * side[0];
     // `maxps`/`minps`: a NaN product becomes -1, which `clamp` would not do.
     #[allow(clippy::manual_clamp)]
@@ -445,7 +445,12 @@ fn within_cone(axis: [f32; 4], side: [f32; 4], cone_angle: f32) -> bool {
     if difference > 0.5 {
         fraction -= 1.0;
     }
-    let mut wrapped = fraction * TWO_PI;
+    fraction * TWO_PI
+}
+
+/// Test whether the direction from the center falls inside the cone.
+fn within_cone(axis: [f32; 4], side: [f32; 4], cone_angle: f32) -> bool {
+    let mut wrapped = signed_angle(axis, side);
     if wrapped > PI {
         wrapped -= TWO_PI;
     }
