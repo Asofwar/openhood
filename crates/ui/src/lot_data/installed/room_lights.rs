@@ -152,20 +152,52 @@ pub(in crate::lot_data) fn installed_lights(vfs: &Vfs, key: Tgi) -> Lookup {
         .map_or(Lookup::Unreadable, |bytes| parse(&bytes))
 }
 
-/// NoLight is the four-direction fill for objects in dim rooms. The key is the
-/// FNV-1 of the lower-case INI name without its extension.
-pub(in crate::lot_data) fn installed_no_light_rig(vfs: &Vfs) -> Result<Vec<RigLight>> {
+/// The key is the FNV-1 of the lower-case INI name without its extension.
+fn installed_rigs(vfs: &Vfs) -> Result<std::borrow::Cow<'_, [u8]>> {
     let key = Tgi {
         type_id: 0x1f88_6ead,
         group: 0,
         instance: 0xb835_0818_0dd9_e97f,
     };
     let entry = vfs.get(&key).context("missing CustomLightRigging.ini")?;
-    let bytes = vfs.read(&entry)?;
+    vfs.read(&entry)
+}
+
+/// NoLight is the four-direction fill for objects in dim rooms.
+pub(in crate::lot_data) fn installed_no_light_rig(vfs: &Vfs) -> Result<Vec<RigLight>> {
+    let bytes = installed_rigs(vfs)?;
     no_light_rig(std::str::from_utf8(&bytes)?)
 }
 
+/// The private Sim scene has its own pixel and vertex light banks.
+pub fn pie_menu_lights(vfs: &Vfs) -> Result<oh_render::preview::HeadLights> {
+    let bytes = installed_rigs(vfs)?;
+    menu_lights(std::str::from_utf8(&bytes)?)
+}
+
+fn menu_lights(text: &str) -> Result<oh_render::preview::HeadLights> {
+    let mut lights = oh_render::preview::HeadLights::default();
+    for (base, prefix) in [(0, ""), (4, "vertex")] {
+        for (i, light) in light_rig(text, "[PieMenu]", prefix)?
+            .into_iter()
+            .enumerate()
+        {
+            let [x, y, z] = light.direction;
+            let [r, g, b] = light.color;
+            lights.directions[base + i] = [x, y, z, 0.];
+            lights.colors[base + i] = [r, g, b, 0.];
+        }
+    }
+    Ok(lights)
+}
+
 fn no_light_rig(text: &str) -> Result<Vec<RigLight>> {
+    let rig = light_rig(text, "[NoLight]", "")?;
+    ensure!(!rig.is_empty(), "empty [NoLight] rig");
+    Ok(rig)
+}
+
+fn light_rig(text: &str, section: &str, prefix: &str) -> Result<Vec<RigLight>> {
     let mut fields = BTreeMap::new();
     let mut selected = false;
     for line in text.trim_start_matches('\u{feff}').lines() {
@@ -175,13 +207,14 @@ fn no_light_rig(text: &str) -> Result<Vec<RigLight>> {
             .unwrap_or_default()
             .trim();
         if line.starts_with('[') {
-            selected = line.eq_ignore_ascii_case("[NoLight]");
+            selected = line.eq_ignore_ascii_case(section);
         } else if selected {
             if let Some((key, value)) = line.split_once('=') {
                 fields.insert(key.trim().to_ascii_lowercase(), value.trim());
             }
         }
     }
+    ensure!(!fields.is_empty(), "missing {section} lighting profile");
     let vector = |s: &str| -> Result<Vec3> {
         let components = s
             .strip_prefix('(')
@@ -204,11 +237,11 @@ fn no_light_rig(text: &str) -> Result<Vec<RigLight>> {
     };
     let mut rig = Vec::new();
     for i in 0..4 {
-        let Some(color) = fields.get(&format!("color{i}")) else {
+        let Some(color) = fields.get(&format!("{prefix}color{i}")) else {
             continue;
         };
         let intensity: f32 = fields
-            .get(&format!("intensity{i}"))
+            .get(&format!("{prefix}intensity{i}"))
             .copied()
             .unwrap_or("1")
             .parse()?;
@@ -219,7 +252,7 @@ fn no_light_rig(text: &str) -> Result<Vec<RigLight>> {
         }
         let direction = vector(
             fields
-                .get(&format!("direction{i}"))
+                .get(&format!("{prefix}direction{i}"))
                 .context("missing light direction")?,
         )?
         .try_normalize()
@@ -229,7 +262,6 @@ fn no_light_rig(text: &str) -> Result<Vec<RigLight>> {
             color: color.to_array(),
         });
     }
-    ensure!(!rig.is_empty(), "empty [NoLight] rig");
     Ok(rig)
 }
 
@@ -598,6 +630,20 @@ mod tests {
     use std::collections::BTreeMap;
 
     use oh_world::lot_lighting::LightingCell;
+
+    #[test]
+    fn menu_lights_use_only_their_own_profile_and_keep_the_two_banks_distinct() {
+        let source = "[NoLight]\nColor0=(9,9,9)\n[PieMenu]\n\
+            direction1=(0,4,0)\nColor1=(1,0,0)\nIntensity1=0.25\n\
+            VertexDirection2=(0,0,-2)\nVertexColor2=(0,0,1)\n\
+            VertexIntensity2=2\n[Other]\nColor0=(2,2,2)";
+        let lights = menu_lights(source).unwrap();
+        assert_eq!(lights.directions[0], [0., 1., 0., 0.]);
+        assert_eq!(lights.directions[4], [0., 0., -1., 0.]);
+        assert_eq!(lights.colors[0], [0.25, 0., 0., 0.]);
+        assert_eq!(lights.colors[4], [0., 0., 2., 0.]);
+        assert!(menu_lights("[NoLight]").is_err());
+    }
 
     #[test]
     fn no_light_rig_normalizes_the_four_numbered_directions_and_applies_intensity() {

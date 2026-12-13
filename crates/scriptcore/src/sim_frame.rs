@@ -166,5 +166,37 @@ pub type VisitSimFrameV2 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV2>, *mut c_void) -> i32;
 pub const SYMBOL_V2: &[u8] = b"oh_saved_visit_sim_frame_v2\0";
 
+/// Private scene fit for one age and species. The field of view is in degrees.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiSimCameraV1 {
+    pub horizontal_fov: f32,
+    pub scale: f32,
+    pub half_edge: f32,
+    pub lift: f32,
+    pub depths: [f32; 2],
+}
+
+/// One actor's private scene in the interaction menu. Size is in local
+/// window units. The render extent includes its ancestors' transforms.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiSimHeadV1 {
+    pub window: u32,
+    pub size: [f32; 2],
+    pub extent: [u32; 2],
+    pub age_gender_species: u32,
+    pub camera: UiSimCameraV1,
+    pub pie: pose::PieMenuV1,
+}
+
+/// Both pointers and all nested arrays are borrowed for this call only.
+pub type UiSimSinkV1 = extern "system" fn(*mut c_void, *const SimActorV2, *const UiSimHeadV1);
+/// Visits visible head scenes in HUD order and actors in attachment order.
+/// Returns the actor count or a negative value on failure.
+pub type VisitUiSimFrameV1 =
+    extern "system" fn(Option<NeedSimModelV1>, Option<UiSimSinkV1>, *mut c_void) -> i32;
+pub const UI_SIM_SYMBOL_V1: &[u8] = b"oh_visit_ui_sim_frame_v1\0";
+
 #[cfg(any(native_stubs, test))]
 pub(crate) mod publish;

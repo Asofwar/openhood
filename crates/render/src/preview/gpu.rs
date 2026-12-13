@@ -12,6 +12,7 @@ use crate::character_material::{ComposedMaterial, ComposedTexture, Map, Material
 use crate::gpu_texture::{image, upload};
 
 mod drop_shadow;
+mod heads;
 mod particle_jet;
 mod picking;
 mod scene;
@@ -19,6 +20,7 @@ mod sea;
 mod skinning;
 mod terrain_paint;
 mod world_terrain;
+pub use heads::{HeadDraw, HeadLights, HeadPipeline};
 pub use picking::{PickSample, PickedGeometry, ScenePicker};
 pub use scene::{
     BurntFloor, BurntMaterial, BurntVertex, IndicatorDraw, ParticlePass, ParticleSprite,

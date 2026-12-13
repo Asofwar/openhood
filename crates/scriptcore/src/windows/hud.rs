@@ -160,14 +160,16 @@ impl Window {
         screen: Rect,
     ) -> Option<Item> {
         let [width, height] = layer.size;
-        // SceneMgrWindow submits a scene command without the base Window paint.
-        // Children still participate in the HUD traversal.
-        if self.scene_manager || layer.color >> 24 == 0 || width <= 0.0 || height <= 0.0 {
+        if layer.color >> 24 == 0 || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        // Scene windows only submit their own scene, never the base paint.
+        if self.scene_manager && !self.scene.as_ref().is_some_and(|s| s.draws_head()) {
             return None;
         }
         let drawable = self.properties.contains_key(&DRAWABLE_PROPERTY);
         let button = family(self) == Family::Button;
-        let fill = if button && drawable {
+        let fill = if self.scene_manager || button && drawable {
             0
         } else {
             self.word_or(FILL_COLOR, 0)
@@ -178,7 +180,7 @@ impl Window {
             }
             _ => "",
         };
-        if fill == 0 && !drawable && caption.is_empty() {
+        if !self.scene_manager && fill == 0 && !drawable && caption.is_empty() {
             return None;
         }
         let (local_clip, clip) = layer.clips(ancestors, screen)?;
@@ -268,6 +270,44 @@ fn snapshot(registry: &WindowRegistry) -> Option<Vec<Item>> {
     Some(items)
 }
 
+pub(super) fn head_windows(registry: &WindowRegistry) -> Vec<scene::HeadWindow> {
+    let mut heads = Vec::new();
+    let Some(screen) = display_area(registry) else {
+        return heads;
+    };
+    if !registry
+        .windows
+        .values()
+        .any(|w| w.scene.as_ref().is_some_and(|s| s.draws_head()))
+    {
+        return heads;
+    }
+    walk_windows(
+        registry,
+        screen,
+        None,
+        None,
+        |handle, window, layer, ancestors| {
+            let Some(scene) = &window.scene else { return };
+            let Some(item) = window.hud_item(handle, layer, ancestors, screen) else {
+                return;
+            };
+            let [origin, right, _, bottom] = item.window.corners;
+            let extent =
+                [right, bottom].map(|p| (p[0] - origin[0]).hypot(p[1] - origin[1]).round() as u32);
+            if !extent.contains(&0) {
+                heads.push(scene::HeadWindow {
+                    handle,
+                    objects: scene.objects.clone(),
+                    size: layer.size,
+                    extent,
+                });
+            }
+        },
+    );
+    heads
+}
+
 pub(super) fn window_at(registry: &WindowRegistry, point: [f32; 2]) -> Option<u32> {
     let screen = display_area(registry)?;
     let handle = collect_windows(registry, screen, Some(point), None, None);
@@ -334,6 +374,28 @@ fn collect_windows(
     cursor: Option<(u32, [f32; 2])>,
     mut items: Option<&mut Vec<Item>>,
 ) -> u32 {
+    walk_windows(
+        registry,
+        screen,
+        pointer,
+        cursor,
+        |handle, window, layer, ancestors| {
+            if let Some(output) = &mut items {
+                if let Some(item) = window.hud_item(handle, layer, ancestors, screen) {
+                    output.push(item);
+                }
+            }
+        },
+    )
+}
+
+fn walk_windows(
+    registry: &WindowRegistry,
+    screen: Rect,
+    pointer: Option<[f32; 2]>,
+    cursor: Option<(u32, [f32; 2])>,
+    mut visit: impl FnMut(u32, &Window, Layer, &[Layer]),
+) -> u32 {
     let mut hover = 0;
     let overlay = registry.cursor.active_window();
     let mut ancestors: Vec<Layer> = Vec::new();
@@ -399,11 +461,7 @@ fn collect_windows(
             }
             layer.pointer_children = window.flags & 0x1000 == 0 && (!clip || inside);
         }
-        if let Some(output) = &mut items {
-            if let Some(item) = window.hud_item(handle, layer, &ancestors, screen) {
-                output.push(item);
-            }
-        }
+        visit(handle, window, layer, &ancestors);
         ancestors.push(layer);
         // The first child is foremost. Popping this stack starts at the back.
         stack.extend(window.children.iter().map(|&child| (child, depth + 1)));

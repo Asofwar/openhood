@@ -307,6 +307,32 @@ fn scene_manager_draws_its_scene_separately_and_keeps_its_children() -> Result<(
     assert_eq!(class_id_with(&registry, scene), CUSTOM_PROXY_CLASSES[0]);
     assert_eq!(registry.windows[&scene].custom, 91);
     assert!(events.borrow().contains(&load_event(LOAD_EVENT, scene)));
+    registry.windows.get_mut(&scene).unwrap().scene = Some(Box::new(scene::Scene {
+        objects: vec![0x1_0000_0001, 5],
+        head: None,
+    }));
+    assert!(head_windows(&registry).is_empty());
+    registry
+        .windows
+        .get_mut(&scene)
+        .unwrap()
+        .scene
+        .as_mut()
+        .unwrap()
+        .head = Some([-2., 3.]);
+    let frame = snapshot(&registry).unwrap();
+    assert_eq!(frame.len(), 2);
+    assert_eq!(frame[0].window.handle, scene);
+    assert_eq!(frame[0].window.fill_color, 0);
+    assert_eq!(frame[1].window.handle, overlay);
+    let heads = head_windows(&registry);
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0].handle, scene);
+    assert_eq!(heads[0].objects, [0x1_0000_0001, 5]);
+    assert_eq!(heads[0].size, [100., 60.]);
+    assert_eq!(heads[0].extent, [100, 60]);
+    registry.windows.get_mut(&scene).unwrap().flags &= !1;
+    assert!(head_windows(&registry).is_empty());
     Ok(())
 }
 

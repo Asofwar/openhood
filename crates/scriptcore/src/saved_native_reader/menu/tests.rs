@@ -222,6 +222,7 @@ fn scale_changes_only_the_mask_and_resets_with_the_world() -> anyhow::Result<()>
 
 fn fixture() -> Profile {
     Profile {
+        camera: None,
         axes: [2., 3.],
         depth: 19.,
         eye_limit: 0.45,

@@ -486,6 +486,11 @@ fn renders_the_requested_system_face_after_registration() -> Result<()> {
 #[test]
 #[ignore = "requires a wgpu adapter, renders only synthetic controls into an offscreen texture"]
 fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
+    check_composite(false)?;
+    check_composite(true)
+}
+
+fn check_composite(with_head: bool) -> Result<()> {
     use eframe::egui_wgpu::{Renderer, ScreenDescriptor};
     use oh_render::preview::{wgpu, RenderTarget};
 
@@ -504,6 +509,29 @@ fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
         bytes,
         ..Source::empty_fixture()
     });
+    if with_head {
+        let head = RenderTarget::new(device, [2, 2]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &head.color,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        queue.submit([encoder.finish()]);
+        let heads = [(10, head.color)].into();
+        layer.heads.update(device, &mut renderer, &heads);
+        let id = layer.heads.id(10).unwrap();
+        assert!(renderer.texture(&id).is_some());
+        layer.heads.update(device, &mut renderer, &heads);
+        assert_eq!(layer.heads.id(10), Some(id));
+    }
     let ctx = egui::Context::default();
     let rect = geometry::rect([0., 0., 320., 180.]);
     let input = egui::RawInput {
@@ -570,7 +598,13 @@ fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
     assert_eq!(pixels[49], [0, 0, 255, 255]);
     assert_eq!(pixels[180], [0, 0, 255, 255]);
     for x in [50, 100, 179] {
-        let expected = [115u8, 135, 115, 255];
+        // A private scene replaces both the red fill and the regular image
+        // of the first control. The translucent green overlay stays on top.
+        let expected = if with_head {
+            [88u8, 80, 87, 255]
+        } else {
+            [115, 135, 115, 255]
+        };
         let pixel = pixels[x];
         assert!(
             pixel
@@ -579,6 +613,13 @@ fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
                 .all(|(a, b)| a.abs_diff(b) <= 3),
             "{x}: {pixel:?}"
         );
+    }
+    if let Some(id) = layer.heads.id(10) {
+        layer
+            .heads
+            .update(device, &mut renderer, &Default::default());
+        assert!(renderer.texture(&id).is_none());
+        assert!(layer.heads.id(10).is_none());
     }
     Ok(())
 }
