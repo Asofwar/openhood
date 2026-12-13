@@ -116,13 +116,22 @@ fn slot_frame(guid: u64, name: u32) -> Result<Option<[[f32; 4]; 4]>> {
     let Some((key, pose)) = saved_native_reader::object_slot_pose(guid) else {
         return Ok(None);
     };
+    let Some(slot) = find_slot_resource(key, |bytes| {
+        Ok(lot::parse_slot_table(bytes)?.named_slot(name).copied())
+    })?
+    .flatten() else {
+        return Ok(None);
+    };
     let pose = pose.context("unresolved slot owner pose")?;
-    let local = read_slot_resource(key, |bytes| {
-        lot::parse_slot_table(bytes)?
-            .static_placement_matrix(name)
-            .context("unresolved static slot matrix")
-    })?;
-    let frame = pose.transform_affine(local);
+    let mut local = crate::route_search::world_slots::local_matrix(&slot);
+    // Water-relative containment slots override local Y after the RSLT adjustment.
+    if slot.flags.unwrap_or_default() & 0x0080_0000 != 0 {
+        let sea = saved_native_reader::ponds::with_water(|world| world.routing.sea_level)
+            .flatten()
+            .context("missing water-relative slot sea level")?;
+        local[3][1] = sea - pose.position[1];
+    }
+    let frame = pose.transform_affine(std::array::from_fn(|axis| local.map(|row| row[axis])));
     ensure!(
         frame.iter().flatten().all(|value| value.is_finite()),
         "non-finite world slot matrix"
@@ -138,15 +147,32 @@ fn slot_frame(guid: u64, name: u32) -> Result<Option<[[f32; 4]; 4]>> {
     })))
 }
 
-pub(super) fn slot_position(guid: u64, name: u32, floor_query: u32, _option: u8) -> [f32; 3] {
-    match slot_frame(guid, name) {
-        Ok(Some(frame)) if floor_query == 0 => [frame[3][0], frame[3][1], frame[3][2]],
-        Ok(None) => [0.0; 3],
-        _ => {
-            saved_native_reader::record_unimplemented("Slots_GetPositionOfSlotImpl");
-            [0.0; 3]
-        }
-    }
+pub(super) fn slot_position(
+    guid: u64,
+    name: u32,
+    age_gender_species: u32,
+    is_exit_slot: u8,
+) -> [f32; 3] {
+    let position = || -> Result<[f32; 3]> {
+        let Some(frame) = slot_frame(guid, name)? else {
+            return Ok([0.0; 3]);
+        };
+        let [x, y, z, _] = saved_native_reader::rooms::portal_slot(
+            guid,
+            frame[3],
+            age_gender_species,
+            is_exit_slot != 0,
+        )?;
+        Ok([x, y, z])
+    };
+    position().unwrap_or_else(|error| {
+        saved_native_reader::record_unimplemented("Slots_GetPositionOfSlotImpl");
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Cannot resolve slot {name:08X} on {guid:016X}: {error:#}"
+        );
+        [0.0; 3]
+    })
 }
 
 pub(super) fn slot_matrix(guid: u64, name: u32) -> [u8; 64] {
@@ -322,20 +348,34 @@ mod tests {
     }
 
     /// Builds a one-chunk RCOL holding one routing, containment or FX row.
-    fn table(name: u32, bone: u32, [routing, containment, fx]: [u32; 3]) -> Vec<u8> {
+    fn table(name: u32, bone: u32, counts: [u32; 3]) -> Vec<u8> {
+        adjusted_table(name, bone, counts, 0, None)
+    }
+
+    fn adjusted_table(
+        name: u32,
+        bone: u32,
+        [routing, containment, fx]: [u32; 3],
+        flags: u32,
+        offset: Option<[f32; 6]>,
+    ) -> Vec<u8> {
         let mut chunk = b"RSLT".to_vec();
         for word in [4u32, routing, containment, fx, 0, 0, name, bone] {
             chunk.extend_from_slice(&word.to_le_bytes());
         }
         if containment != 0 {
-            chunk.extend_from_slice(&0u32.to_le_bytes());
+            chunk.extend_from_slice(&flags.to_le_bytes());
         }
         for value in [
             1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.5, 0.0, 0.0, 1.0, 0.0,
         ] {
             chunk.extend_from_slice(&value.to_le_bytes());
         }
-        chunk.extend_from_slice(&0u32.to_le_bytes());
+        chunk.extend_from_slice(&u32::from(offset.is_some()).to_le_bytes());
+        if let Some(offset) = offset {
+            chunk.extend(0u32.to_le_bytes());
+            chunk.extend(offset.into_iter().flat_map(f32::to_le_bytes));
+        }
         let mut bytes = Vec::new();
         for word in [
             3,
@@ -354,6 +394,77 @@ mod tests {
         }
         bytes.extend_from_slice(&chunk);
         bytes
+    }
+
+    #[test]
+    fn slot_position_keeps_the_world_point_without_a_portal() -> Result<()> {
+        use crate::saved_native_reader::{
+            add_object_to_managers, stage_object, SavedNativeReader, TEST_WORLD,
+        };
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot_key = |i: usize| Tgi {
+            type_id: lot::RSLT_TYPE,
+            group: 0,
+            instance: 3 + i as u64,
+        };
+        let mut writer = PackageWriter::new();
+        let offset = Some([2.0, 1.5, 3.0, 0.0, 0.0, 0.0]);
+        let rows = [
+            (table(7, 3, [1, 0, 0]), [4.0, 8.5, 2.0]),
+            (adjusted_table(7, 0, [0, 0, 1], 0, offset), [6.0, 10.0, 5.0]),
+            (
+                adjusted_table(7, 0, [0, 1, 0], 0x0080_0000, offset),
+                [6.0, 13.0, 5.0],
+            ),
+        ];
+        for (i, (bytes, _)) in rows.iter().enumerate() {
+            writer.add(slot_key(i), bytes, false)?;
+        }
+        let package = Package::from_bytes(writer.finish()?)?;
+        let _mount = save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let mut routing = crate::saved_world_routing::routing_fixture(0, false);
+        routing.sea_level = Some(13.0);
+        let reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            Some(routing),
+        )?;
+        for (i, (_, expected)) in rows.into_iter().enumerate() {
+            let key = slot_key(i);
+            let target = stage_object(
+                Tgi {
+                    type_id: oh_formats::types::OBJK,
+                    ..key
+                },
+                None,
+                Some(Some(key)),
+                None,
+                true,
+                Appearance::from_catalog(false, false),
+            )?;
+            assert_eq!(
+                add_object_to_managers(target.guid, 1, [4.0, 6.0, 2.0], [0.0, 0.0, 1.0]),
+                1
+            );
+            for (ags, exit) in [(0, 0), (0x2108, 0), (0x2108, 1)] {
+                assert_eq!(slot_position(target.guid, 7, ags, exit), expected);
+            }
+            let matrix = slot_matrix(target.guid, 7);
+            assert_eq!(matrix[48..60], expected.map(f32::to_le_bytes).concat());
+            assert_eq!(slot_position(target.guid, 0, 0x2108, 0), [0.0; 3]);
+            assert_eq!(slot_position(target.guid, 8, 0x2108, 0), [0.0; 3]);
+        }
+        assert!(reader.unsupported_calls()?.is_empty());
+        Ok(())
     }
 
     #[test]

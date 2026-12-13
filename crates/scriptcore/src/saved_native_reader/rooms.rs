@@ -128,6 +128,40 @@ fn portals<T: Default>(
     f(&map)
 }
 
+/// Resolve a slot against the current portal table of its owner's lot.
+/// An unplaced owner, like a world without lot routing, keeps the world point.
+pub(crate) fn portal_slot(
+    object: u64,
+    point: [f32; 4],
+    age_gender_species: u32,
+    is_exit: bool,
+) -> Result<[f32; 4]> {
+    if age_gender_species == 0 {
+        return Ok(point);
+    }
+    let package = crate::save_resource_scope::active_package()?;
+    let readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("saved reader lock poisoned"))?;
+    let Some(reader) = readers.active.as_ref() else {
+        return Ok(point);
+    };
+    let Some(location) = reader.locations.get(&object) else {
+        return Ok(point);
+    };
+    if reader.routing.is_none() || !reader.lot_ids.contains(&location.lot) {
+        return Ok(point);
+    }
+    let package = package.as_deref().context("missing slot lot resources")?;
+    let snapped = portals(reader, package, location.lot, |map| {
+        map.world
+            .portal_slot(point, object, age_gender_species, is_exit)
+            .map(Some)
+            .map_err(|_| anyhow!("cannot resolve portal slot"))
+    })?;
+    Ok(snapped.unwrap_or(point))
+}
+
 pub(crate) fn front_door(lot: u64, mode: u32) -> u64 {
     query("World_GetLotFrontDoorImpl", lot, |reader, package| {
         portals(reader, package, lot, |map| Ok(map.lot.front_door(mode)))
