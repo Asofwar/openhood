@@ -345,10 +345,8 @@ fn cas_part_record(key: Tgi, casp: Option<&[u8]>) -> [u8; 72] {
     part
 }
 
-const SIM_OUTFIT_HANDLE: u32 = 0x3500_0000;
-
 /// Each handle keeps the parsed flags, resolved rig and part keys until its owner frees it.
-static SIM_OUTFITS: Mutex<(u32, Vec<LoadedOutfit>)> = Mutex::new((0, Vec::new()));
+static SIM_OUTFITS: Mutex<Vec<LoadedOutfit>> = Mutex::new(Vec::new());
 
 struct LoadedOutfit {
     handle: u32,
@@ -407,14 +405,11 @@ fn register_sim_outfit(flags: u32, rig: Option<Tgi>, parts: Vec<Option<Tgi>>) ->
     let Ok(mut outfits) = SIM_OUTFITS.lock() else {
         return 0;
     };
-    let (next, loaded) = &mut *outfits;
-    *next = (*next + 1) & 0x00FF_FFFF;
-    if *next == 0 {
-        *next = 1;
+    let handle = crate::resource_handle::allocate();
+    if handle == 0 {
+        return 0;
     }
-    let handle = SIM_OUTFIT_HANDLE | *next;
-    loaded.retain(|entry| entry.handle != handle);
-    loaded.push(LoadedOutfit {
+    outfits.push(LoadedOutfit {
         handle,
         flags,
         rig,
@@ -424,12 +419,8 @@ fn register_sim_outfit(flags: u32, rig: Option<Tgi>, parts: Vec<Option<Tgi>>) ->
 }
 
 fn with_sim_outfit<R>(handle: u32, read: impl FnOnce(&LoadedOutfit) -> R) -> Option<R> {
-    if handle & 0xFF00_0000 != SIM_OUTFIT_HANDLE {
-        return None;
-    }
     let outfits = SIM_OUTFITS.lock().ok()?;
     outfits
-        .1
         .iter()
         .find(|entry| entry.handle == handle)
         .map(read)
@@ -458,7 +449,10 @@ pub(crate) fn sim_outfit_part(handle: u32, index: u32) -> [u8; 72] {
 /// `CASUtils_SimOutfitFreeImpl`.
 pub(crate) fn sim_outfit_free(handle: u32) {
     if let Ok(mut outfits) = SIM_OUTFITS.lock() {
-        outfits.1.retain(|entry| entry.handle != handle);
+        if let Some(index) = outfits.iter().position(|entry| entry.handle == handle) {
+            outfits.swap_remove(index);
+            crate::resource_handle::release(handle);
+        }
     }
 }
 

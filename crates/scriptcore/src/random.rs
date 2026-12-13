@@ -30,13 +30,13 @@ pub(super) fn next_double() -> f64 {
         .next_double()
 }
 
-struct ScriptRandom {
+pub(super) struct ScriptRandom {
     words: [u32; WORDS],
     index: usize,
 }
 
 impl ScriptRandom {
-    fn seeded(seed: u32) -> Self {
+    pub(super) fn seeded(seed: u32) -> Self {
         let mut x = seed | 1;
         let words = std::array::from_fn(|_| {
             let next = x.wrapping_mul(69_069);
@@ -51,6 +51,10 @@ impl ScriptRandom {
     }
 
     fn next_double(&mut self) -> f64 {
+        f64::from(self.next_u32() as i32) / 4_294_967_296.0 + 0.5
+    }
+
+    pub(super) fn next_u32(&mut self) -> u32 {
         if self.index == WORDS {
             for i in 0..WORDS {
                 let pair =
@@ -66,7 +70,7 @@ impl ScriptRandom {
         value ^= (value << 7) & 0x9d2c_5680;
         value ^= (value << 15) & 0xefc6_0000;
         value ^= value >> 18;
-        f64::from(value as i32) / 4_294_967_296.0 + 0.5
+        value
     }
 }
 
