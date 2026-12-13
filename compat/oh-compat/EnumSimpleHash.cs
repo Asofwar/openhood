@@ -8,7 +8,7 @@ using Mono.Cecil.Cil;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Hashes an enumeration value by the name of its constant.</summary>
+    /// <summary>Resolves an enumeration constant and its name hash.</summary>
     /// <remarks>
     /// The rule is described in <c>docs/scriptcore/Simulator.md</c>. Reflection
     /// over the managed type is only available here, so the rewriter calls this
@@ -16,16 +16,18 @@ namespace OpenHood.Compat
     /// </remarks>
     public static class EnumSimpleHash
     {
-        private const string Entry = "MonoScriptHost_GetEnumSimpleHash";
-
         /// <summary>
-        /// Hashes the name of the first constant equal to the value within the
-        /// underlying width, or the value's lowercase hexadecimal text.
+        /// Resolve within the underlying width. The original table overwrites
+        /// aliases in field order. Its fallback formats the entire input word.
         /// </summary>
+        public static string Name(Type type, ulong value)
+        {
+            return ConstantName(type, value) ?? value.ToString("x", CultureInfo.InvariantCulture);
+        }
+
         public static uint Hash(Type type, ulong value)
         {
-            string name = ConstantName(type, value);
-            return Fnv1(name ?? value.ToString("x", CultureInfo.InvariantCulture));
+            return Fnv1(Name(type, value));
         }
 
         private static string ConstantName(Type type, ulong value)
@@ -33,12 +35,20 @@ namespace OpenHood.Compat
             if (type == null || !type.IsEnum)
                 return null;
             ulong mask = Mask(Enum.GetUnderlyingType(type));
-            foreach (FieldInfo field in type.GetFields(BindingFlags.Public | BindingFlags.Static))
+            FieldInfo match = null;
+            const System.Reflection.FieldAttributes special = System.Reflection.FieldAttributes.SpecialName
+                | System.Reflection.FieldAttributes.RTSpecialName;
+            foreach (FieldInfo field in type.GetFields(BindingFlags.Public | BindingFlags.NonPublic
+                | BindingFlags.Static | BindingFlags.DeclaredOnly))
             {
-                if (field.IsLiteral && (Bits(field.GetRawConstantValue()) & mask) == (value & mask))
-                    return field.Name;
+                if (!field.IsLiteral || field.Name == "value__"
+                    || ((field.Attributes & special) != 0 && field.Name == "_Deleted"))
+                    continue;
+                if ((Bits(field.GetRawConstantValue()) & mask) == (value & mask)
+                    && (match == null || field.MetadataToken > match.MetadataToken))
+                    match = field;
             }
-            return null;
+            return match == null ? null : match.Name;
         }
 
         private static ulong Mask(Type underlying)
@@ -85,27 +95,40 @@ namespace OpenHood.Compat
             return hash;
         }
 
-        /// <summary>Points the managed wrapper of the native import at <see cref="Hash"/>.</summary>
+        /// <summary>Redirect both wrappers while the original enum type is available.</summary>
         public static bool Redirect(ModuleDefinition module)
         {
             if (module.Assembly.Name.Name != "ScriptCore")
                 return false;
             var simulator = module.GetType("ScriptCore.Simulator");
-            var wrapper = simulator == null ? null : simulator.Methods.SingleOrDefault(method =>
-                method.Name == "GetEnumSimpleHash" && method.HasBody && method.Parameters.Count == 2);
+            if (simulator == null)
+                return false;
+            bool name = RedirectWrapper(simulator, "Name", "System.String");
+            bool hash = RedirectWrapper(simulator, "Hash", "System.UInt32");
+            return name || hash;
+        }
+
+        private static bool RedirectWrapper(TypeDefinition simulator, string operation, string result)
+        {
+            string name = "GetEnumSimple" + operation;
+            var parameters = new[] { "System.Type", "System.UInt64" };
+            var wrapper = simulator.Methods.SingleOrDefault(method =>
+                method.Name == name && !method.IsStatic && method.HasBody
+                && method.ReturnType.FullName == result
+                && method.Parameters.Select(parameter => parameter.ParameterType.FullName).SequenceEqual(parameters));
             if (wrapper == null)
                 return false;
             var body = wrapper.Body.Instructions;
-            if (body.Count != 4 || body[2].OpCode != OpCodes.Call || body[3].OpCode != OpCodes.Ret)
+            if (body.Count != 4 || body[0].OpCode != OpCodes.Ldarg_1 || body[1].OpCode != OpCodes.Ldarg_2
+                || body[2].OpCode != OpCodes.Call || body[3].OpCode != OpCodes.Ret)
                 return false;
             var native = body[2].Operand as MethodDefinition;
             if (native == null || native.DeclaringType != simulator || !native.IsStatic || !native.IsPInvokeImpl
-                || native.PInvokeInfo.EntryPoint != Entry
-                || native.ReturnType.FullName != "System.UInt32"
-                || !native.Parameters.Select(parameter => parameter.ParameterType.FullName)
-                    .SequenceEqual(new[] { "System.Type", "System.UInt64" }))
+                || native.PInvokeInfo.EntryPoint != "MonoScriptHost_" + name
+                || native.ReturnType.FullName != result
+                || !native.Parameters.Select(parameter => parameter.ParameterType.FullName).SequenceEqual(parameters))
                 return false;
-            body[2].Operand = module.ImportReference(typeof(EnumSimpleHash).GetMethod("Hash"));
+            body[2].Operand = simulator.Module.ImportReference(typeof(EnumSimpleHash).GetMethod(operation));
             return true;
         }
     }

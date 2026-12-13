@@ -9,6 +9,8 @@ use crate::saved_sacs::{Bridge, Frame, SavedDriver};
 
 #[cfg(any(native_stubs, test))]
 pub(crate) mod acquire;
+#[cfg_attr(native_stubs, allow(unsafe_code))]
+pub(crate) mod composite;
 
 const REQUEST: &str = "SACS_RequestStateImpl";
 const ENSURE_ANIMATION: u32 = 0x200;

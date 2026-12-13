@@ -1622,6 +1622,14 @@ fn native_forwarder(
                 Void, &[Scalar("u32"), Scalar("u32"), AbiKind::WideString],
                 "crate::saved_native_reader::sacs::set_text(_arg0, _arg1, unsafe { crate::native::read_string(_arg2, usize::MAX) });",
             ),
+            ("ScriptCore.SACS", "SACS_SetParamCompositeImpl") => (
+                Void, &[Scalar("u32"), AbiKind::WideString, AbiKind::WideString, Scalar("u32")],
+                "unsafe { crate::saved_native_reader::sacs::composite::set(_arg0, _arg1, _arg2, _arg3) }",
+            ),
+            ("ScriptCore.SACS", "SACS_SetParamCompositeStringValImpl") => (
+                Void, &[Scalar("u32"), AbiKind::WideString, AbiKind::WideString, AbiKind::WideString],
+                "unsafe { crate::saved_native_reader::sacs::composite::set_string(_arg0, _arg1, _arg2, _arg3) }",
+            ),
             ("ScriptCore.SACS", "SACS_GetNumParamsImpl") => (
                 Scalar("u32"), &[Scalar("u32")],
                 "crate::saved_native_reader::with_driver(_arg0, |driver| driver.num_params()).unwrap_or_default()",
@@ -6246,6 +6254,20 @@ mod tests {
                 "void",
                 vec!["u32", "u32", "wstr"],
                 "sacs::set_text(_arg0, _arg1, unsafe { crate::native::read_string(_arg2, usize::MAX) }",
+            ),
+            (
+                "SACS",
+                "SACS_SetParamCompositeImpl",
+                "void",
+                vec!["u32", "wstr", "wstr", "u32"],
+                "sacs::composite::set(_arg0, _arg1, _arg2, _arg3)",
+            ),
+            (
+                "SACS",
+                "SACS_SetParamCompositeStringValImpl",
+                "void",
+                vec!["u32", "wstr", "wstr", "wstr"],
+                "sacs::composite::set_string(_arg0, _arg1, _arg2, _arg3)",
             ),
             (
                 "SACS",

@@ -179,7 +179,7 @@ fn graph() -> Arc<GraphDefinitions> {
     Arc::new(GraphDefinitions {
         name: 12,
         actors: [22].into(),
-        parameters: [(1, 23)].into(),
+        parameters: [(1, 23), (0x1dc8_5dfc, 8)].into(),
         states: Default::default(),
         empty_states: Default::default(),
         play_states: Default::default(),
@@ -250,6 +250,44 @@ fn cached(host: u64, key: Tgi) -> u32 {
         |_| unreachable!(),
         Some(|_| unreachable!()),
     )
+}
+
+#[cfg(native_stubs)]
+#[test]
+#[allow(unsafe_code)]
+fn composite_parameters_update_only_declared_slots_on_each_driver() -> Result<()> {
+    use crate::saved_native_reader::{load_object, sacs::composite};
+
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let saved = load_object(world.handle(), 0);
+    let runtime = cached(HOST, key(1));
+    let x: Vec<_> = "X\0".encode_utf16().collect();
+    let age: Vec<_> = "Age\0ignored".encode_utf16().collect();
+    let text: Vec<_> = "0x2B\0".encode_utf16().collect();
+    let param = |handle| with_driver(handle, |driver| driver.param(0x1dc8_5dfc));
+    for handle in [saved, runtime] {
+        assert_eq!(param(handle), Some(8));
+        // All inputs are live, terminated UTF-16 buffers or null.
+        unsafe {
+            composite::set(handle, x.as_ptr(), age.as_ptr(), 31);
+            composite::set(handle, std::ptr::null(), age.as_ptr(), 19);
+        }
+        assert_eq!(param(handle), Some(31));
+        unsafe { composite::set_string(handle, x.as_ptr(), age.as_ptr(), text.as_ptr()) };
+        assert_eq!(param(handle), Some(0x76d7_def5));
+        unsafe { composite::set_string(handle, x.as_ptr(), age.as_ptr(), std::ptr::null()) };
+        assert_eq!(param(handle), Some(0x811c_9dc5));
+        unsafe { composite::set(handle, x.as_ptr(), age.as_ptr(), 0) };
+        assert_eq!(param(handle), Some(8));
+        release_object(handle, u32::from(DRIVER_TAG));
+        unsafe { composite::set(handle, x.as_ptr(), age.as_ptr(), 1) };
+        assert_eq!(param(handle), None);
+    }
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
 }
 
 #[test]
