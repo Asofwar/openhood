@@ -24,7 +24,7 @@ pub mod world_ground;
 pub mod world_mesh;
 pub mod world_roads;
 pub use placements::{
-    parse_placement_prefix, parse_placements, AnimationSample, ParentSlot, Placement,
+    parse_placement_prefix, parse_placements, AnimationSample, ModelBounds, ParentSlot, Placement,
     PlacementFootprint, PlacementLocation, PlacementPrefix, PlacementScript, PlacementTransform,
     Placements, PlantGroup, PlantInstance, SACS_COMPONENT,
 };

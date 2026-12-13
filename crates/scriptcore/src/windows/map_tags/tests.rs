@@ -282,6 +282,25 @@ fn culling_checks_the_inclusive_expanded_bounds_and_both_depth_limits() {
 }
 
 #[test]
+fn world_anchors_keep_the_scene_projection_on_a_differently_sized_ui() {
+    let frame = Frame::from_view(view(0.)).unwrap();
+    let point = [1., 5., 0.];
+    let ui = [0., 0., 800., 600.];
+    let wide = [0., 0., 1280., 720.];
+    let projected = frame.project(point, ui, Some(1280. / 720.));
+    let actual = [projected[0] * 1280. / 800., projected[1] * 720. / 600.];
+    let expected = frame.project(point, wide, None);
+    for (a, e) in actual.into_iter().zip(expected) {
+        assert!((a - e).abs() < 1e-4, "{actual:?} vs {expected:?}");
+    }
+    assert_eq!(
+        frame.project(point, ui, Some(4. / 3.)),
+        frame.project(point, ui, None)
+    );
+    assert_eq!(frame.project([0., 4., 0.], ui, Some(2.)), [400., 300.]);
+}
+
+#[test]
 fn a_fixed_binding_translates_the_window_and_preserves_layout_coordinates() {
     let (mut windows, handle) = with_window();
     let binding = world_point([0., 4., 0.]);
@@ -289,7 +308,7 @@ fn a_fixed_binding_translates_the_window_and_preserves_layout_coordinates() {
     windows.bind(handle, true, Some(binding));
     windows.project_binding(handle, true, [80., 45.]).unwrap();
     assert_eq!(
-        frame.project([0., 4., 0.], windows.screen().unwrap()),
+        frame.project([0., 4., 0.], windows.screen().unwrap(), None),
         [80., 45.]
     );
     assert_eq!(windows.windows[&handle].actual, Some([5., 6., 25., 16.]));

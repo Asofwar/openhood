@@ -1,8 +1,11 @@
 //! World-space extents used to place a map tag on an object or a lot.
 
-use super::{display_pose, record_unimplemented_in, sight, transform_rows, Reader, READERS};
+use super::{
+    display_pose, record_unimplemented_in, sight, transform_rows, Reader, VisualBinding, READERS,
+};
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::Tgi;
+use oh_formats::lot::ModelBounds;
 use std::ffi::c_void;
 
 mod lots;
@@ -58,6 +61,31 @@ fn model_bounds(key: Option<Tgi>) -> Result<Bounds> {
     unresolved_proxy(crate::resources::player_vfs()?, proxy)
 }
 
+/// On scene entry the model only reloads the proxy if its state requests
+/// it or the catalog was refreshed. A missing proxy keeps the saved box.
+fn restored_bounds(
+    saved: ModelBounds,
+    binding: Option<VisualBinding>,
+    model: Option<Tgi>,
+    catalog: impl FnOnce() -> Result<Tgi>,
+    load: impl FnOnce(Tgi) -> Result<Option<Bounds>>,
+) -> Result<Bounds> {
+    let key = match binding {
+        Some(VisualBinding::Unresolved) => return Err(anyhow!("ambiguous model signatures")),
+        Some(VisualBinding::RefreshPrimary) => Some(catalog()?),
+        _ if saved.proxy_state == u8::MAX => model,
+        _ => None,
+    };
+    let Some(key) = key.filter(|key| key.type_id != 0) else {
+        return Ok(saved.corners);
+    };
+    let proxy = Tgi {
+        type_id: oh_formats::types::VPXY,
+        ..key
+    };
+    Ok(load(proxy)?.unwrap_or(saved.corners))
+}
+
 fn bounds(reader: &mut Reader, guid: u64) -> Result<Option<Bounds>> {
     let Some(object) = reader
         .world
@@ -86,7 +114,32 @@ fn bounds(reader: &mut Reader, guid: u64) -> Result<Option<Bounds>> {
     else {
         return Ok(None);
     };
-    let model = model_bounds(reader.world.model_bounds_source(guid).or(object.visual))?;
+    // A placement carries its own local box, even for a Sim without a
+    // model resource. Replacing the model can supply a new box later.
+    let model = match reader.world.saved_model_bounds(guid) {
+        Some(saved) => restored_bounds(
+            saved,
+            reader.visual_bindings.get(&guid).copied(),
+            reader.world.saved_model_source(guid),
+            || {
+                crate::time_controller::catalog_proxy(
+                    object.catalog.context("missing primary catalog")?,
+                    &mut crate::object_factory::saved_or_catalog,
+                )
+            },
+            |key| {
+                Ok(crate::object_factory::saved_or_catalog(key)?
+                    .as_deref()
+                    .map(oh_formats::objd::parse_vpxy_bounds)
+                    .transpose()?)
+            },
+        )?,
+        None => model_bounds(reader.world.model_bounds_source(guid).or(object.visual))?,
+    };
+    ensure!(
+        model.iter().flatten().all(|value| value.is_finite()),
+        "non-finite model bounds"
+    );
     let [x_axis, y_axis, z_axis, origin] = transform_rows(pose);
     let mut result = transformed(model, |[x, y, z]| {
         std::array::from_fn(|i| x * x_axis[i] + y * y_axis[i] + z * z_axis[i] + origin[i])

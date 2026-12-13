@@ -91,12 +91,19 @@ impl Frame {
         [self.right, self.up, self.forward].map(|[a, b, c]| (z * c + y * b) + x * a)
     }
 
-    pub(super) fn project(&self, point: Vector, [left, top, right, bottom]: Rect) -> Point {
+    pub(super) fn project(
+        &self,
+        point: Vector,
+        [left, top, right, bottom]: Rect,
+        scene_aspect: Option<f32>,
+    ) -> Point {
         let [x, y, depth] = self.coordinates(point);
         let width = right - left;
         let height = bottom - top;
         let half_width = (WORLD_FOV * 0.5).tan();
-        let half_height = half_width / (width / height);
+        // Project in the scene camera first. The HUD maps its own coordinates
+        // onto the viewport after applying offsets, collisions and clipping.
+        let half_height = half_width / scene_aspect.unwrap_or(width / height);
         let depth = depth.max(1e-5);
         [
             (1. + x / half_width / depth) * width * 0.5,
@@ -282,14 +289,15 @@ pub(super) fn refresh_with(
     let Some(frame) = view().and_then(Frame::from_view) else {
         return true;
     };
+    let scene_aspect = crate::device_config::render_size().map(|[w, h]| w as f32 / h as f32);
     let mut supported = true;
     for (handle, binding) in pending {
         let projected = match binding.target {
-            Target::World(position) => Some(frame.project(position, screen)),
+            Target::World(position) => Some(frame.project(position, screen, scene_aspect)),
             Target::Object(guid, offset) => match lookup(guid) {
                 Ok(ObjectPose::At(point)) => {
                     let position = std::array::from_fn(|i| point[i] + offset[i]);
-                    Some(frame.project(position, screen))
+                    Some(frame.project(position, screen, scene_aspect))
                 }
                 Ok(ObjectPose::Missing) if simulation => None,
                 Ok(_) if simulation || binding.map_tag => Some([0.; 2]),

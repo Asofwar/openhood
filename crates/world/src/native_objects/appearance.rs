@@ -1,4 +1,5 @@
 use bevy_ecs::component::Component;
+use oh_formats::lot::ModelBounds;
 
 use super::NativeObjects;
 
@@ -86,9 +87,10 @@ pub struct CatalogMaterials {
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Appearance {
     pub model_source: Option<oh_dbpf::Tgi>,
-    /// The VPXY whose bounds the Model component last loaded into `+0x60`
-    /// when `World_ObjectSetModel` changed its key (`0x94A7E0`). `None`
-    /// keeps the bounds of the object's own visual proxy.
+    /// The Model component restores its local bounds even with a null model key.
+    pub saved_model_bounds: Option<ModelBounds>,
+    /// The VPXY whose bounds the Model component last loaded on a model
+    /// change. Without one the initial or restored bounds remain active.
     pub bounds_source: Option<oh_dbpf::Tgi>,
     pub material: Option<u32>,
     pub visual: Option<VisualState>,
@@ -157,6 +159,7 @@ impl Appearance {
     pub fn from_saved(material: Option<u32>, visual: Option<(u32, u32)>) -> Self {
         Self {
             model_source: None,
+            saved_model_bounds: None,
             bounds_source: None,
             material,
             visual: visual.map(|(geometry, argb)| VisualState {
@@ -658,6 +661,7 @@ impl NativeObjects {
         appearance.model_source = Some(key);
         // Bounds that cannot be read leave the previous ones in place.
         if bounds.is_some() {
+            appearance.saved_model_bounds = None;
             appearance.bounds_source = bounds;
         }
         // A new MODL may fail to resolve. Never fall back to the previous LOD's bindings.
@@ -668,6 +672,13 @@ impl NativeObjects {
             draw.revision = draw.revision.wrapping_add(1);
         }
         Some(true)
+    }
+
+    /// Local corners read from the placement until a new model supplies its own.
+    pub fn saved_model_bounds(&self, owner: u64) -> Option<ModelBounds> {
+        self.world
+            .get::<Appearance>(self.entity_for_handle(self.handle_for_guid(owner)?)?)?
+            .saved_model_bounds
     }
 
     /// The VPXY a model change took the Model component's bounds from.

@@ -84,6 +84,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) model_material: Option<u32>,
     pub(crate) model_source: Option<Tgi>,
     #[cfg(native_stubs)]
+    pub(crate) model_bounds: Option<lot::ModelBounds>,
+    #[cfg(native_stubs)]
     pub(crate) animation_rig: Option<Tgi>,
     #[cfg(native_stubs)]
     pub(crate) animation_has_controllers: bool,
@@ -399,6 +401,8 @@ fn join_placement(
         lighting_dimmer: placement.lighting_dimmer,
         model_material: placement.model_material,
         #[cfg(native_stubs)]
+        model_bounds: placement.model_bounds,
+        #[cfg(native_stubs)]
         animation_rig: placement
             .animation_ref
             .map(|ordinal| resolve_key(keys, ordinal))
@@ -693,6 +697,7 @@ mod tests {
         let mut model_body = [0; 48];
         model_body[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
         model_body[16..20].copy_from_slice(&123u32.to_le_bytes());
+        model_body[37..41].copy_from_slice(&3.5f32.to_le_bytes());
         let model = (0x2954_e734, 14, &model_body[..]);
         let visual = (0x50b3_d17c, 8, &[0, 0, 3, 0, 0, 0, 4, 0, 0, 0][..]);
         let shown = (0x50b3_d17c, 8, &[1, 0, 3, 0, 0, 0, 4, 0, 0, 0][..]);
@@ -730,6 +735,14 @@ mod tests {
             assert_eq!(
                 object.model_material,
                 components.contains(&model).then_some(123)
+            );
+            #[cfg(native_stubs)]
+            assert_eq!(
+                object.model_bounds,
+                components.contains(&model).then_some(lot::ModelBounds {
+                    proxy_state: 0,
+                    corners: [[0.; 3], [0., 3.5, 0.]],
+                })
             );
             assert_eq!(
                 object.visual_state,

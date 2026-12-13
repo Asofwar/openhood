@@ -2604,6 +2604,7 @@ fn stage_native_world(
                 object.guid,
                 oh_world::native_objects::appearance::Appearance {
                     model_source: object.model_source,
+                    saved_model_bounds: object.model_bounds,
                     ..oh_world::native_objects::appearance::Appearance::from_saved(
                         object.model_material,
                         object.visual_state,

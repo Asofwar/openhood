@@ -125,6 +125,15 @@ pub struct PlacementScript<'a> {
     pub task_stack_index: i32,
 }
 
+/// The local box and the state byte that controls its refresh on scene entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelBounds {
+    /// A value of 255 requests a fresh visual proxy if the Model has a key.
+    pub proxy_state: u8,
+    /// Lower and upper corners in the Model component's local coordinates.
+    pub corners: [[f32; 3]; 2],
+}
+
 /// Decoded data and original bytes of one placement record.
 #[derive(Debug)]
 pub struct Placement<'a> {
@@ -157,6 +166,8 @@ pub struct Placement<'a> {
     pub model_material: Option<u32>,
     /// Model component resource ordinals loaded into native +8, +0x18 and +0x28.
     pub model_keys: Option<[u16; 3]>,
+    /// Bounds saved with the Model component, including a point at the origin.
+    pub model_bounds: Option<ModelBounds>,
     /// Resource ordinal stored by the native Animation component.
     pub animation_ref: Option<u16>,
     /// Saved controller slots in the Animation component's version 1 table.
@@ -350,6 +361,7 @@ impl<'a> Placements<'a> {
             let mut model_preset = None;
             let mut model_material = None;
             let mut model_keys = None;
+            let mut model_bounds = None;
             let mut animation_ref = None;
             let mut animation_controller_count = 0;
             let mut animation_tracks = Vec::new();
@@ -377,13 +389,12 @@ impl<'a> Placements<'a> {
                         })
                         .map_err(Error::from),
                     (0x2954_e734, 14 | 16) => {
-                        read_model(&mut reader, version, keys, &mut texture_recipes).map(
-                            |(preset, material, keys)| {
-                                model_preset = preset;
-                                model_material = Some(material);
-                                model_keys = Some(keys);
-                            },
-                        )
+                        read_model(&mut reader, version, keys, &mut texture_recipes).map(|model| {
+                            model_preset = model.preset;
+                            model_material = Some(model.material);
+                            model_keys = Some(model.keys);
+                            model_bounds = Some(model.bounds);
+                        })
                     }
                     (0x50b3_d17c, 8) => reader
                         .array::<10>()
@@ -486,6 +497,7 @@ impl<'a> Placements<'a> {
                 model_preset,
                 model_material,
                 model_keys,
+                model_bounds,
                 animation_ref,
                 animation_controller_count,
                 animation_tracks,
@@ -794,12 +806,19 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
     Ok(reader.skip(trailing)?)
 }
 
+struct PlacementModel<'a> {
+    preset: Option<CompositorPreset<'a>>,
+    material: u32,
+    keys: [u16; 3],
+    bounds: ModelBounds,
+}
+
 fn read_model<'a>(
     reader: &mut Reader<'a>,
     version: u16,
     keys: &KeyTable<'_>,
     texture_recipes: &mut Vec<(Tgi, &'a [u8])>,
-) -> Result<(Option<CompositorPreset<'a>>, u32, [u16; 3]), Error> {
+) -> Result<PlacementModel<'a>, Error> {
     let key_type = |index| keys.keys.get(&index).map_or(0, |key| key.type_id);
     let model_keys = [
         u16::from_le_bytes(reader.array()?),
@@ -836,8 +855,21 @@ fn read_model<'a>(
         .filter(|preset| !preset.material.is_empty());
     reader.skip(4)?;
     let material = reader.word()?;
-    reader.skip(if version == 14 { 28 } else { 29 })?;
-    Ok((model_preset, material, model_keys))
+    let [proxy_state] = reader.array()?;
+    let mut corners = [[0.; 3]; 2];
+    for coordinate in corners.as_flattened_mut() {
+        *coordinate = f32::from_le_bytes(reader.array()?);
+    }
+    reader.skip(if version == 14 { 3 } else { 4 })?;
+    Ok(PlacementModel {
+        preset: model_preset,
+        material,
+        keys: model_keys,
+        bounds: ModelBounds {
+            proxy_state,
+            corners,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -873,6 +905,51 @@ mod tests {
             bytes.extend(version.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn model_corners_follow_the_material_and_do_not_consume_the_next_placement() {
+        let component = 0x2954_e734;
+        let bounds = [[-2.0_f32, 0.25, -3.], [1.25, 3.5, 2.5]];
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        for version in [14, 16] {
+            let mut records = record(41, &[component]);
+            records.extend([0; 16]);
+            records.extend(0x1234_5678_u32.to_le_bytes());
+            records.push(0xa4);
+            records.extend(bounds.into_iter().flatten().flat_map(f32::to_le_bytes));
+            records.extend([1, 0, 1]);
+            if version == 16 {
+                records.push(1);
+            }
+            records.extend(record(42, &[]));
+            records.extend([0; 4]);
+            let data = without_trailer(&records, 2, &[(component, version)]);
+            let mut rows = Vec::new();
+            parse_placements(&data)
+                .unwrap()
+                .read_records(&keys, |p| {
+                    rows.push((p.prefix.id, p.model_material, p.model_bounds))
+                })
+                .unwrap();
+            assert_eq!(
+                rows,
+                [
+                    (
+                        41,
+                        Some(0x1234_5678),
+                        Some(ModelBounds {
+                            proxy_state: 0xa4,
+                            corners: bounds,
+                        })
+                    ),
+                    (42, None, None)
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1225,6 +1302,7 @@ mod tests {
             model_preset: None,
             model_material: None,
             model_keys: None,
+            model_bounds: None,
             animation_ref: None,
             animation_controller_count: 0,
             animation_tracks: Vec::new(),
@@ -1285,7 +1363,7 @@ mod tests {
         let mut found = Vec::new();
         assert!(read_model(&mut reader, 16, &keys, &mut found)
             .unwrap()
-            .0
+            .preset
             .is_none());
         assert_eq!(found, [(recipe, &data[start..end])]);
         assert_eq!(reader.remaining(), [0xff]);
@@ -1367,7 +1445,7 @@ mod tests {
         // An empty design preset is consumed and then dropped, as the viewer has no material for it.
         assert!(read_model(&mut reader, 16, &keys, &mut Vec::new())
             .unwrap()
-            .0
+            .preset
             .is_none());
         assert_eq!(reader.remaining(), [0xcb]);
     }
