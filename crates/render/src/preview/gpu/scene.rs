@@ -10,7 +10,7 @@ use super::{
     RenderTarget, SpecialPipelines, COLOR, DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
-use crate::preview::TerrainFog;
+use crate::preview::{TerrainFog, TerrainLightProbe};
 
 mod bloom;
 mod diffuse_probe;
@@ -474,6 +474,9 @@ impl SceneRenderer {
                 0.,
             ],
             sun_color: Vec3::from_array(camera.sun_color()).extend(1.).to_array(),
+            terrain_probe: camera
+                .terrain_light_probe()
+                .map_or([[0.; 4]; 7], terrain_probe_parameters),
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),
@@ -947,4 +950,20 @@ fn draw_batches_with_casters(
             draw(pass, batch.mesh, None, instances, regular);
         }
     }
+}
+
+fn terrain_probe_parameters(probe: TerrainLightProbe) -> [[f32; 4]; 7] {
+    let rgb = |color: [f32; 3], w: f32| [color[0], color[1], color[2], w];
+    let [horizon_toward, horizon_away] = probe.horizon;
+    let [sky_toward, sky_away] = probe.sky;
+    let [top, bottom] = probe.dome;
+    [
+        rgb(horizon_toward, 1.),
+        rgb(horizon_away, probe.saturation),
+        rgb(sky_toward, probe.intensity),
+        rgb(sky_away, probe.ambient_scale),
+        rgb(probe.toward_sun, 0.),
+        rgb(top, 0.),
+        rgb(bottom, 0.),
+    ]
 }

@@ -17,9 +17,9 @@ use oh_render::{
         wgpu, CameraView, GammaCurve, GpuImage, GpuMesh, MirrorMode, PendingSceneTiming,
         PreparedMesh, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
         SceneProbe, SceneRenderer, SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch,
-        TerrainFog, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, ViewFrustum,
-        WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
-        WorldTerrainPaint,
+        TerrainFog, TerrainLightProbe, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame,
+        ViewFrustum, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
+        WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -193,6 +193,7 @@ pub struct LotCamera {
     clear_noon_gamma: Option<GammaCurve>,
     clear_noon_bloom: Option<(bool, f32)>,
     clear_noon_sun: Option<[f32; 3]>,
+    clear_noon_terrain_probe: Option<TerrainLightProbe>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -249,6 +250,7 @@ impl LotCamera {
             clear_noon_gamma: None,
             clear_noon_bloom: None,
             clear_noon_sun: None,
+            clear_noon_terrain_probe: None,
         }
     }
 
@@ -340,6 +342,9 @@ impl LotCamera {
                 }
                 if let Some(sun) = self.clear_noon_sun {
                     view = view.with_sun_color(sun);
+                }
+                if let Some(probe) = self.clear_noon_terrain_probe {
+                    view = view.with_terrain_light_probe(probe);
                 }
                 if let Some(curve) = self.clear_noon_gamma {
                     view = view.with_gamma_curve(curve);
@@ -2208,6 +2213,26 @@ impl OpenLot {
                 }
             }
         })();
+        self.start.clear_noon_terrain_probe = match (|| -> Result<Option<TerrainLightProbe>> {
+            let Some(dome) = installed::daylight::clear_noon_probe_dome(&root)? else {
+                return Ok(None);
+            };
+            let sky = installed::daylight::clear_noon_sky(&root, self.probe_yaw)?;
+            let [horizon_dark, horizon_light, sky_dark, sky_light] = sky.colors;
+            Ok(Some(TerrainLightProbe::stock(
+                [horizon_light, horizon_dark],
+                [sky_light, sky_dark],
+                sky.toward_sun,
+                dome,
+            )))
+        })() {
+            Ok(probe) => probe,
+            Err(error) => {
+                self.structure_issues
+                    .push(format!("Clear-noon terrain light map: {error:#}"));
+                None
+            }
+        };
         self.start.clear_noon_sky = match sky {
             Ok(sky) => Some(sky),
             Err(error) => {
