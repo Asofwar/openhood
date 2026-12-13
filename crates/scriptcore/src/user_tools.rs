@@ -5,9 +5,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-const GENERIC: &str = "UserToolUtils_UserToolGenericImpl";
+pub(super) const GENERIC: &str = "UserToolUtils_UserToolGenericImpl";
 
-/// `[0x11ED780]`, the user tool manager `0xCF1800` builds and keeps.
+/// The manager owns the current host tool. The world owns its play mode.
 static MANAGER: Mutex<Option<Manager>> = Mutex::new(None);
 
 type CloseTool = extern "system" fn();
@@ -17,12 +17,10 @@ struct Manager {
     close_current: Option<CloseTool>,
 }
 
-/// `[0x1182C20]`, the view mode the lot renderer reads; 400 in the image.
+/// Global view mode read by the lot renderer.
 static VIEW_MODE: AtomicU32 = AtomicU32::new(400);
 
-/// `UserToolUtils_InitUserToolManagerImpl` (`0xCE6F30`): a new manager
-/// replaces the previous one; its tunables and multipliers start at their
-/// defaults and it listens for five tool messages (`0xCEF5C0`).
+/// Replacing the manager leaves the world's mode and tool selection intact.
 pub(crate) fn init_manager() {
     replace_manager(Some(Manager::default()));
 }
@@ -69,10 +67,8 @@ pub(crate) fn on_close() {
     }
 }
 
-/// `UserToolUtils_UserToolGenericImpl` (`0xCEBCE0`) for the tool switches:
-/// operations 300–302 set the world's tool (`0xC62C80`), 400 and 401 post
-/// the view mode message `0x69DB35E` (`0xC62CF0`). Nothing happens without a
-/// manager.
+/// Play mode, world tool and view mode are independent switches. Only the
+/// operation number is used for these branches of UserToolGenericImpl.
 pub(crate) fn generic(operation: u32) {
     if MANAGER
         .lock()
@@ -82,8 +78,8 @@ pub(crate) fn generic(operation: u32) {
         return;
     }
     match tool_switch(operation) {
+        Some(Switch::Mode(mode)) => crate::saved_native_reader::set_play_mode(mode),
         Some(Switch::Tool(tool)) => crate::saved_native_reader::set_world_tool(tool),
-        // Only the lot renderer reads the mode (`0xAA2B30`); a headless world has none.
         Some(Switch::View(mode)) => {
             if crate::saved_native_reader::world_mounted() {
                 VIEW_MODE.store(mode, Ordering::Release);
@@ -93,16 +89,50 @@ pub(crate) fn generic(operation: u32) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PlayMode {
+    #[default]
+    Live,
+    Build,
+    Buy,
+    AddSim,
+    Blueprint,
+}
+
+impl PlayMode {
+    fn editor(self) -> bool {
+        matches!(self, Self::Build | Self::Buy | Self::Blueprint)
+    }
+
+    /// An unchanged mode sends no messages. Live and AddSim differ only
+    /// in the view notification. Refuse changes that need editor or scene
+    /// handlers before committing any part of the transition.
+    pub(super) fn select(&mut self, next: Self, has_view: bool) -> bool {
+        if *self == next {
+            return true;
+        }
+        if has_view || self.editor() || next.editor() {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Switch {
+    Mode(PlayMode),
     Tool(u32),
     View(u32),
 }
 
-/// The jump table at `0xCEBFF8` sends 300–302 to the tool setter and
-/// 400–401 to the view message; every other operation has its own branch.
 fn tool_switch(operation: u32) -> Option<Switch> {
     match operation {
+        200 => Some(Switch::Mode(PlayMode::Live)),
+        201 => Some(Switch::Mode(PlayMode::Build)),
+        202 => Some(Switch::Mode(PlayMode::Buy)),
+        203 => Some(Switch::Mode(PlayMode::AddSim)),
+        204 => Some(Switch::Mode(PlayMode::Blueprint)),
         300..=302 => Some(Switch::Tool(operation)),
         400 | 401 => Some(Switch::View(operation)),
         _ => None,
@@ -112,9 +142,38 @@ fn tool_switch(operation: u32) -> Option<Switch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::saved_native_reader::{can_post_load, SavedNativeReader, TEST_WORLD};
+
+    #[test]
+    fn live_mode_is_already_active_after_the_tool_and_view_switches() -> anyhow::Result<()> {
+        let _guard = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+        shutdown_manager();
+        let mounted = SavedNativeReader::mount(
+            oh_world::native_objects::NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        generic(201);
+        assert!(can_post_load(mounted.handle()));
+        init_manager();
+        generic(300);
+        generic(400);
+        generic(200);
+        generic(200);
+        assert!(can_post_load(mounted.handle()));
+        generic(201);
+        shutdown_manager();
+        assert!(!can_post_load(mounted.handle()));
+        Ok(())
+    }
 
     #[test]
     fn on_close_releases_only_the_current_tool_and_keeps_the_manager() {
+        let _guard = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
         static CLOSES: AtomicU32 = AtomicU32::new(0);
         extern "system" fn close() {
             CLOSES.fetch_add(1, Ordering::Relaxed);
@@ -138,12 +197,47 @@ mod tests {
     }
 
     #[test]
-    fn only_the_tool_and_view_switches_are_modelled() {
+    fn switches_keep_play_mode_separate_from_tool_and_view() {
+        use PlayMode::*;
+        assert_eq!(PlayMode::default(), Live);
+        for (operation, mode) in [
+            (200, Live),
+            (201, Build),
+            (202, Buy),
+            (203, AddSim),
+            (204, Blueprint),
+        ] {
+            assert_eq!(tool_switch(operation), Some(Switch::Mode(mode)));
+            let mut current = mode;
+            assert!(current.select(mode, true));
+            assert_eq!(current, mode);
+        }
+        assert_eq!(tool_switch(199), None);
+        assert_eq!(tool_switch(205), None);
         assert_eq!(tool_switch(300), Some(Switch::Tool(300)));
         assert_eq!(tool_switch(302), Some(Switch::Tool(302)));
         assert_eq!(tool_switch(303), None);
         assert_eq!(tool_switch(401), Some(Switch::View(401)));
         assert_eq!(tool_switch(402), None);
         assert_eq!(tool_switch(100), None);
+    }
+
+    #[test]
+    fn mode_changes_require_all_their_receivers() {
+        use PlayMode::*;
+        let mut mode = Live;
+        assert!(!mode.select(AddSim, true));
+        assert_eq!(mode, Live);
+        assert!(mode.select(AddSim, false));
+        assert_eq!(mode, AddSim);
+        for editor in [Build, Buy, Blueprint] {
+            assert!(!mode.select(editor, false));
+            assert_eq!(mode, AddSim);
+            let mut active = editor;
+            assert!(!active.select(Live, false));
+            assert_eq!(active, editor);
+        }
+        assert!(mode.select(Live, false));
+        assert_eq!(mode, Live);
     }
 }
