@@ -1,0 +1,324 @@
+//! In-game CAS builder state. See docs/scriptcore/SimBuilder.md.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+};
+
+use oh_dbpf::Tgi;
+
+use crate::resource_handle;
+
+const ALL_ATLASES: u32 = 0x1f;
+const TEXTURE_SETTINGS: u32 = 0x4f00;
+const FACE: u32 = 0x5000;
+const FUR: u32 = 0x2_0000;
+
+#[derive(Default)]
+struct Builder {
+    age_gender_species: u32,
+    skin_tone: [u8; 16],
+    skin_tone_index: f32,
+    texture_size: u32,
+    use_compression: bool,
+    cache_atlases: bool,
+    wait_for_textures: bool,
+    morph_weights: [f32; 4],
+    num_curls: f32,
+    curl_pixel_radius: f32,
+    fur_map: [u8; 16],
+    facial_blends: BTreeMap<Tgi, f32>,
+    dirty: u32,
+    dirty_atlases: [u32; 2],
+    rig_dirty: bool,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            texture_size: 512,
+            ..Self::default()
+        }
+    }
+
+    fn invalidate_atlases(&mut self, changes: u32) {
+        self.dirty_atlases = [ALL_ATLASES; 2];
+        self.dirty |= changes;
+    }
+
+    fn set_age_gender_species(&mut self, flags: u32) {
+        // Implicit human and explicit human are equivalent only for comparison.
+        let identity = |flags: u32| {
+            let species = match flags & 0xcf00 {
+                0 => 0x100,
+                other => other,
+            };
+            (flags & 0x307f) | species
+        };
+        if identity(self.age_gender_species) != identity(flags) {
+            self.dirty |= 0x2000;
+        }
+        self.age_gender_species = flags;
+        self.invalidate_atlases(0x4700);
+    }
+}
+
+static BUILDERS: Mutex<BTreeMap<u32, Builder>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn create() -> u32 {
+    let handle = resource_handle::allocate();
+    if handle != 0 {
+        BUILDERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(handle, Builder::new());
+    }
+    handle
+}
+
+pub(crate) fn free(handle: u32) {
+    let removed = BUILDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&handle);
+    if removed.is_some() {
+        resource_handle::release(handle);
+    }
+}
+
+fn with<R: Default>(handle: u32, apply: impl FnOnce(&mut Builder) -> R) -> R {
+    BUILDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&handle)
+        .map(apply)
+        .unwrap_or_default()
+}
+
+pub(crate) fn set_age_gender_species(handle: u32, flags: u32) {
+    with(handle, |b| b.set_age_gender_species(flags));
+}
+
+pub(crate) fn set_skin_tone(handle: u32, key: [u8; 16]) {
+    with(handle, |b| {
+        b.skin_tone = key;
+        b.dirty_atlases[0] |= ALL_ATLASES;
+        b.dirty |= 0x101;
+    });
+}
+
+pub(crate) fn set_skin_tone_index(handle: u32, index: f32) {
+    with(handle, |b| {
+        b.skin_tone_index = index;
+        b.dirty_atlases[0] |= ALL_ATLASES;
+        b.dirty |= 0x102;
+    });
+}
+
+pub(crate) fn set_texture_size(handle: u32, size: u32) {
+    with(handle, |b| {
+        b.texture_size = size;
+        b.invalidate_atlases(TEXTURE_SETTINGS);
+    });
+}
+
+pub(crate) fn texture_size(handle: u32) -> u32 {
+    with(handle, |b| b.texture_size)
+}
+
+pub(crate) fn set_use_compression(handle: u32, value: bool) {
+    with(handle, |b| {
+        if value != b.use_compression {
+            b.use_compression = value;
+            b.invalidate_atlases(TEXTURE_SETTINGS);
+        }
+    });
+}
+
+pub(crate) fn use_compression(handle: u32) -> bool {
+    with(handle, |b| b.use_compression)
+}
+
+pub(crate) fn set_wait_for_textures(handle: u32, value: bool) {
+    with(handle, |b| b.wait_for_textures = value);
+}
+
+pub(crate) fn wait_for_textures(handle: u32) -> bool {
+    with(handle, |b| b.wait_for_textures)
+}
+
+pub(crate) fn set_cache_atlases(handle: u32, value: bool) {
+    with(handle, |b| b.cache_atlases = value);
+}
+
+pub(crate) fn set_morph_weight(handle: u32, slot: usize, weight: f32) {
+    with(handle, |b| {
+        b.morph_weights[slot] = weight;
+        b.dirty |= 0x10 << slot;
+    });
+}
+
+pub(crate) fn morph_weight(handle: u32, slot: usize) -> f32 {
+    with(handle, |b| b.morph_weights[slot])
+}
+
+pub(crate) fn set_num_curls(handle: u32, value: f32) {
+    with(handle, |b| {
+        b.num_curls = value;
+        b.dirty |= FUR;
+    });
+}
+
+pub(crate) fn num_curls(handle: u32) -> f32 {
+    with(handle, |b| b.num_curls)
+}
+
+pub(crate) fn set_curl_pixel_radius(handle: u32, value: f32) {
+    with(handle, |b| {
+        b.curl_pixel_radius = value;
+        b.dirty |= FUR;
+    });
+}
+
+pub(crate) fn curl_pixel_radius(handle: u32) -> f32 {
+    with(handle, |b| b.curl_pixel_radius)
+}
+
+pub(crate) fn set_fur_map(handle: u32, key: [u8; 16]) {
+    with(handle, |b| {
+        b.fur_map = key;
+        b.dirty |= FUR;
+    });
+}
+
+pub(crate) fn fur_map(handle: u32) -> [u8; 16] {
+    with(handle, |b| b.fur_map)
+}
+
+pub(crate) fn clear_facial_blends(handle: u32) {
+    with(handle, |b| {
+        b.facial_blends.clear();
+        b.dirty |= FACE;
+    });
+}
+
+pub(crate) fn is_dirty(handle: u32) -> bool {
+    with(handle, |b| b.dirty != 0)
+}
+
+pub(crate) fn is_rig_dirty(handle: u32) -> bool {
+    with(handle, |b| b.rig_dirty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_outfit_fields_are_owned_by_one_builder_until_free() {
+        let builder = create();
+        let other = create();
+        assert_eq!(builder >> 24, 0x35);
+        assert_ne!(other, builder);
+        assert_eq!(texture_size(builder), 512);
+        assert!(!is_dirty(builder));
+        assert!(!is_rig_dirty(builder));
+        assert!(!use_compression(builder));
+        set_use_compression(builder, true);
+        for flags in [0x10, 0x2010, 0x2210] {
+            set_age_gender_species(builder, flags);
+        }
+        set_texture_size(builder, 1024);
+        clear_facial_blends(builder);
+        let skin = std::array::from_fn(|i| (i + 1) as u8);
+        set_skin_tone(builder, skin);
+        set_skin_tone_index(builder, 0.25);
+        set_num_curls(builder, 1.375);
+        set_curl_pixel_radius(builder, 1.25);
+        set_age_gender_species(builder, 0x2210);
+        assert_eq!(texture_size(builder), 1024);
+        assert!(use_compression(builder));
+        assert_eq!(num_curls(builder), 1.375);
+        assert_eq!(curl_pixel_radius(builder), 1.25);
+        assert!(is_dirty(builder));
+        assert!(!is_rig_dirty(builder));
+        with(builder, |b| {
+            assert_eq!(b.age_gender_species, 0x2210);
+            assert_eq!(b.skin_tone, skin);
+            assert_eq!(b.skin_tone_index, 0.25);
+            assert_eq!(b.dirty_atlases, [0x1f; 2]);
+            assert_eq!(b.dirty, 0x2_7f03);
+        });
+        assert!(!is_dirty(other));
+        assert_eq!(num_curls(other), 0.0);
+        free(builder);
+        free(builder);
+        set_texture_size(builder, 1);
+        for invalid in [0, builder, other ^ 0x0100_0000] {
+            assert_eq!(texture_size(invalid), 0);
+            assert!(!is_dirty(invalid));
+            assert!(!use_compression(invalid));
+            assert_eq!(num_curls(invalid), 0.);
+            assert_eq!(fur_map(invalid), [0; 16]);
+        }
+        assert_eq!(texture_size(other), 512);
+        free(other);
+    }
+
+    #[test]
+    fn identity_comparison_treats_implicit_human_as_explicit_without_rewriting_flags() {
+        let mut b = Builder::new();
+        for (flags, delta) in [
+            (0x100, 0x4700),
+            (0x10000, 0x4700),
+            (0x400, 0x6700),
+            (0x401, 0x6700),
+            (0x2401, 0x6700),
+            (0x2401, 0x4700),
+        ] {
+            b.dirty = 0;
+            b.set_age_gender_species(flags);
+            assert_eq!(b.age_gender_species, flags);
+            assert_eq!(b.dirty, delta);
+        }
+    }
+
+    #[test]
+    fn invalidation_distinguishes_texture_settings_from_independent_channels() {
+        let h = create();
+        set_use_compression(h, false);
+        set_wait_for_textures(h, true);
+        set_cache_atlases(h, true);
+        assert!(wait_for_textures(h));
+        assert!(with(h, |b| b.cache_atlases));
+        assert!(!is_dirty(h));
+        set_texture_size(h, 512);
+        assert_eq!(with(h, |b| b.dirty), 0x4f00);
+        with(h, |b| {
+            b.dirty = 0;
+            b.dirty_atlases = [0; 2];
+        });
+        for (i, weight) in [-1., 0., 0.75, 2.].into_iter().enumerate() {
+            set_morph_weight(h, i, weight);
+            assert_eq!(morph_weight(h, i), weight);
+        }
+        assert_eq!(with(h, |b| b.dirty), 0xf0);
+        set_fur_map(h, [7; 16]);
+        assert_eq!(fur_map(h), [7; 16]);
+        assert_eq!(with(h, |b| b.dirty), 0x2_00f0);
+        set_skin_tone_index(h, -1.5);
+        assert_eq!(with(h, |b| b.dirty_atlases), [0x1f, 0]);
+        let blend = Tgi {
+            type_id: 2,
+            group: 4,
+            instance: 9,
+        };
+        with(h, |b| {
+            b.facial_blends.insert(blend, 0.7);
+        });
+        clear_facial_blends(h);
+        assert!(with(h, |b| b.facial_blends.is_empty()));
+        assert_eq!(with(h, |b| b.dirty), 0x2_51f2);
+        free(h);
+    }
+}

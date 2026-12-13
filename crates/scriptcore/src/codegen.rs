@@ -814,6 +814,122 @@ fn native_forwarder(
                 AbiKind::Aggregate(72), &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i8")],
                 "NativeAggregate72(crate::resources::select_cas_part(_arg0, _arg1, _arg2, _arg3 != 0))",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderCreateImpl") => (
+                Scalar("u32"), &[],
+                "crate::sim_builder::create()",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderFreeImpl") => (
+                Void, &[Scalar("u32")],
+                "crate::sim_builder::free(_arg0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetAgeGenderSpeciesImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32")],
+                "crate::sim_builder::set_age_gender_species(_arg0, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetSkinToneImpl") => (
+                Void, &[Scalar("u32"), AbiKind::Aggregate(16)],
+                "crate::sim_builder::set_skin_tone(_arg0, _arg1.0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetSkinToneIndexImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::sim_builder::set_skin_tone_index(_arg0, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderClearFacialBlendsImpl") => (
+                Void, &[Scalar("u32")],
+                "crate::sim_builder::clear_facial_blends(_arg0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetTextureSizeImpl") => (
+                Void, &[Scalar("u32"), Scalar("u32")],
+                "crate::sim_builder::set_texture_size(_arg0, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetTextureSizeImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::sim_builder::texture_size(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetUseCompressionImpl") => (
+                Void, &[Scalar("u32"), Scalar("i8")],
+                "crate::sim_builder::set_use_compression(_arg0, _arg1 != 0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetUseCompressionImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::sim_builder::use_compression(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetCacheAtlasesImpl") => (
+                Void, &[Scalar("u32"), Scalar("i8")],
+                "crate::sim_builder::set_cache_atlases(_arg0, _arg1 != 0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetWaitForTexturesImpl") => (
+                Void, &[Scalar("u32"), Scalar("i8")],
+                "crate::sim_builder::set_wait_for_textures(_arg0, _arg1 != 0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetWaitForTexturesImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::sim_builder::wait_for_textures(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetNumCurlsImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::sim_builder::set_num_curls(_arg0, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetNumCurlsImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::sim_builder::num_curls(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetCurlPixelRadiusImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::sim_builder::set_curl_pixel_radius(_arg0, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetCurlPixelRadiusImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::sim_builder::curl_pixel_radius(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetFurMapImpl") => (
+                Void, &[Scalar("u32"), AbiKind::Aggregate(16)],
+                "crate::sim_builder::set_fur_map(_arg0, _arg1.0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetFurMapImpl") => (
+                AbiKind::Aggregate(16), &[Scalar("u32")],
+                "NativeAggregate16(crate::sim_builder::fur_map(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetMorphWeightAImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::sim_builder::set_morph_weight(_arg0, 0, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetMorphWeightAImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::sim_builder::morph_weight(_arg0, 0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetMorphWeightBImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::sim_builder::set_morph_weight(_arg0, 1, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetMorphWeightBImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::sim_builder::morph_weight(_arg0, 1)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetMorphWeightCImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::sim_builder::set_morph_weight(_arg0, 2, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetMorphWeightCImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::sim_builder::morph_weight(_arg0, 2)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetMorphWeightDImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::sim_builder::set_morph_weight(_arg0, 3, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetMorphWeightDImpl") => (
+                Scalar("f32"), &[Scalar("u32")],
+                "crate::sim_builder::morph_weight(_arg0, 3)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetIsDirtyImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::sim_builder::is_dirty(_arg0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetIsRigDirtyImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "i8::from(crate::sim_builder::is_rig_dirty(_arg0))",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_CASPartLoadImpl") => (
                 AbiKind::Aggregate(72), &[AbiKind::Aggregate(16)],
                 "NativeAggregate72(crate::resources::cas_part_load(_arg0.0))",
@@ -2711,6 +2827,56 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::saved_native_reader::detach_from_parent(_arg0)"));
+    }
+
+    #[test]
+    fn sim_builder_bindings_validate_the_managed_argument_widths() {
+        for (method, result, kinds, body) in [
+            ("Create", "u32", vec![], "create()"),
+            (
+                "SetUseCompression",
+                "void",
+                vec!["u32", "i8"],
+                "set_use_compression(_arg0, _arg1 != 0)",
+            ),
+            (
+                "SetSkinTone",
+                "void",
+                vec!["u32", "aggregate:16"],
+                "set_skin_tone(_arg0, _arg1.0)",
+            ),
+            (
+                "SetNumCurls",
+                "void",
+                vec!["u32", "f32"],
+                "set_num_curls(_arg0, _arg1)",
+            ),
+            (
+                "GetMorphWeightD",
+                "f32",
+                vec!["u32"],
+                "morph_weight(_arg0, 3)",
+            ),
+            ("Free", "void", vec!["u32"], "free(_arg0)"),
+        ] {
+            let name = format!("CASUtils_SimBuilder{method}Impl");
+            let mut declaration = import(0x0600_0001, "Sims3Common", &name, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.CASUtils");
+            declaration["arguments"] = Value::Array(
+                kinds
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, kind)| json!({"name":format!("v{i}"), "kind": kind}))
+                    .collect(),
+            );
+            let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+            assert!(generated
+                .rust_source
+                .contains(&format!("crate::sim_builder::{body}")));
+            declaration["result"] = json!("u64");
+            assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+        }
     }
 
     #[test]
