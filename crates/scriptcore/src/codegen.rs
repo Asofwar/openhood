@@ -323,6 +323,10 @@ fn native_forwarder(
                 Pointer, &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer, Pointer],
                 "unsafe { crate::catalog_products::generic(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5, _arg6) }",
             ),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_CheckObjectPlacementImpl") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32")],
+                "crate::catalog_products::check_object_placement(_arg0, _arg1)",
+            ),
             ("ScriptCore.NameGuidMapService", "NameGuidMapService_GetGuidByNameHash") => (
                 Scalar("u64"), &[Scalar("u64")],
                 "crate::resources::guid_by_name_hash(_arg0)",
@@ -3673,6 +3677,13 @@ mod tests {
                     {"name": "value", "kind": "ptr"},
                 ]),
                 "catalog_products::generic(_arg0, _arg1, _arg2, _arg3, _arg4, _arg5, _arg6)",
+            ),
+            (
+                "ScriptCore.UserToolUtils",
+                "UserToolUtils_CheckObjectPlacementImpl",
+                "i8",
+                json!([{"name": "product", "kind": "u32"}, {"name": "surface", "kind": "u32"}]),
+                "catalog_products::check_object_placement(_arg0, _arg1)",
             ),
             (
                 "ScriptCore.UserToolUtils",
