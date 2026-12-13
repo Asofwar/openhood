@@ -1422,6 +1422,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("f32")],
                 "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::Acceleration(_arg1));",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_CalculateMinimumDistanceForLocomotionAnimSpec") => (
+                Scalar("f32"), &[Scalar("u64"), AbiKind::Aggregate(16)],
+                "crate::saved_native_reader::minimum_locomotion_distance(_arg0, _arg1.0)",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_SetFadePriority") => (
                 Void, &[Scalar("u64"), Scalar("u32")],
                 "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::FadePriority(_arg1));",
@@ -2798,6 +2802,14 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                 .map(|(index, (kind, argument))| {
                     if index == 1
                         && *kind == AbiKind::Aggregate(16)
+                        && import.row.class == "ScriptCore.RouteManager"
+                        && import.row.entry_point
+                            == "RouteManager_CalculateMinimumDistanceForLocomotionAnimSpec"
+                    {
+                        return "serde_json::json!(_arg1.0)".to_owned();
+                    }
+                    if index == 1
+                        && *kind == AbiKind::Aggregate(16)
                         && import.arguments.first() == Some(&AbiKind::Scalar("u32"))
                         && import.row.class == "ScriptCore.Route"
                         && import.row.entry_point == "Route_BeginFollowingRouteAnimationSpec"
@@ -3990,6 +4002,27 @@ mod tests {
             )));
             assert!(!generated.rust_source.contains("record_initialization_stub"));
         }
+    }
+
+    #[test]
+    fn binds_minimum_locomotion_distance_to_owner_and_animation_spec() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "RouteManager_CalculateMinimumDistanceForLocomotionAnimSpec",
+            "f32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.RouteManager");
+        declaration["arguments"] = json!([
+            {"name": "owner", "kind": "u64"},
+            {"name": "spec", "kind": "aggregate:16"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("minimum_locomotion_distance(_arg0, _arg1.0)"));
+        assert!(!generated.rust_source.contains("record_unimplemented"));
     }
 
     #[test]

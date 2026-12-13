@@ -122,6 +122,11 @@ impl SavedComponents {
             .is_some_and(AnimationTracks::has_live_pose)
     }
 
+    #[cfg(native_stubs)]
+    pub(super) fn has_animation_component(&self) -> bool {
+        self.animation.is_some()
+    }
+
     pub(super) fn animation_mut(&mut self) -> Option<&mut AnimationTracks> {
         self.animation.as_mut()
     }

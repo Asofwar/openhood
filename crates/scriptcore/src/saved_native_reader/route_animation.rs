@@ -93,6 +93,24 @@ pub(super) fn decode_spec(spec: [u8; 16]) -> [u32; 4] {
     })
 }
 
+/// This query does not need an active route or mutate the current body.
+pub(crate) fn minimum_locomotion_distance(owner: u64, spec: [u8; 16]) -> f32 {
+    let has_animation = super::READERS.lock().is_ok_and(|readers| {
+        readers
+            .active
+            .as_ref()
+            .and_then(|reader| reader.components.get(&owner))
+            .is_some_and(super::component_queries::SavedComponents::has_animation_component)
+    });
+    if !has_animation {
+        return 0.;
+    }
+    locomotion::minimum_distance(decode_spec(spec)).unwrap_or_else(|_| {
+        super::record_unimplemented("RouteManager_CalculateMinimumDistanceForLocomotionAnimSpec");
+        0.
+    })
+}
+
 /// The reader is already locked during BeginFollowing. Vehicle bodies do not
 /// expose the animated Sim interface, even when their host has SACS drivers.
 pub(super) fn apply(

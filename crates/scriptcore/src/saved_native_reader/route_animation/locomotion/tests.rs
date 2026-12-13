@@ -371,6 +371,60 @@ fn sample(key: Tgi, mirror: bool) -> Result<Motion, Unsupported> {
 }
 
 #[test]
+fn minimum_locomotion_distance_excludes_cycles_and_uses_the_unscaled_step() {
+    let table = fixture(
+        r#"
+        <Defaults><Variant start="x_start" stop="x_stop" step="NULL" cycle="x_unknown"/></Defaults>
+        <Style name="small"><Variant step="x_step" disablePoseModification="1"/></Style>
+        <Style name="tiny"><Variant disablePoseModification="1"/></Style>
+        "#,
+    );
+    assert_eq!(table.minimum_distance([0; 4], sample), Ok(1.625));
+    let spec = |style| [name_hash(style), 32, 4096, HUMAN];
+    assert_eq!(table.minimum_distance(spec("small"), sample), Ok(0.25));
+    assert_eq!(
+        table.minimum_distance(spec("tiny"), sample),
+        Ok(3.25 * 0.001)
+    );
+    assert_eq!(table.minimum_distance(spec("other"), sample), Ok(1.625));
+    assert_eq!(Table::default().minimum_distance([0; 4], sample), Ok(0.));
+    assert_eq!(table.minimum_distance([0; 4], |_, _| panic!()), Ok(1.625));
+    assert_eq!(
+        super::super::minimum_locomotion_distance(u64::MAX, [0; 16]),
+        0.
+    );
+}
+
+#[test]
+fn minimum_locomotion_distance_measures_only_the_requested_progression_prefix() {
+    let table = fixture(
+        r#"
+        <WalkstyleProgressions>
+          <Progression><Style name="walk"/><Style name="run" skipFor="cd"/>
+            <Style name="sprint"/><Style name="faster"/></Progression>
+        </WalkstyleProgressions>
+        <Defaults><Variant step="NULL"/></Defaults>
+        <Style name="walk"><Variant start="x_start" stop="x_stop" slowoutof="x_unknown"/></Style>
+        <Style name="run"><Variant speedinto="x_step" slowoutof="x_transition"/></Style>
+        <Style name="sprint"><Variant start="x_fast" speedinto="x_side" slowoutof="x_start"/></Style>
+        <Style name="faster"><Variant speedinto="x_unknown"/></Style>
+        "#,
+    );
+    let spec = [name_hash("sprint"), 32, 4096, HUMAN];
+    assert_eq!(
+        table.minimum_distance(spec, sample),
+        Ok((3.25 + 1. + 2.625) * 0.5)
+    );
+    let dog = [name_hash("sprint"), 4, 4096, 0x400];
+    assert_eq!(
+        table.minimum_distance(dog, sample),
+        Ok((3.25 + 2.625) * 0.5)
+    );
+    let next = [name_hash("faster"), 32, 4096, HUMAN];
+    assert_eq!(table.minimum_distance(next, sample), Err(Unsupported));
+}
+
+#[test]
 fn animated_body_measures_full_clips_and_uses_the_last_designated_distance_pivot() {
     let table = fixture(
         r#"
@@ -588,6 +642,10 @@ fn installed_cycle_keys_and_root_motion() -> anyhow::Result<()> {
     let mut with_progression = 0;
     let mut unresolved = 0;
     for &spec in &requests {
+        let minimum = table
+            .minimum_distance(spec, measure)
+            .unwrap_or_else(|_| panic!("unresolved minimum for profile {spec:X?}"));
+        assert!(minimum >= 0., "invalid minimum for profile {spec:X?}");
         let body = table
             .animated(spec, 3, 0., None, measure)
             .unwrap_or_else(|_| panic!("unresolved animated profile {spec:X?}"));

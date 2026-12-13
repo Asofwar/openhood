@@ -311,6 +311,8 @@ pub(crate) mod rooms;
 #[cfg(native_stubs)]
 mod route_animation;
 #[cfg(native_stubs)]
+pub(crate) use route_animation::minimum_locomotion_distance;
+#[cfg(native_stubs)]
 mod routes;
 pub(crate) mod sacs;
 #[cfg(native_stubs)]
