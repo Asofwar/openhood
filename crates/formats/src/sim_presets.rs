@@ -154,7 +154,7 @@ pub struct FaceBlend {
     pub weight: f32,
 }
 
-/// A version 15 or later embedded UTF-16LE material preset.
+/// An embedded UTF-16LE material preset.
 #[derive(Debug)]
 pub struct OutfitXml {
     /// Slot in the combined list of text and compiled presets.
@@ -320,7 +320,7 @@ pub fn parse_simo(data: &[u8]) -> Result<Outfit, Error> {
 }
 
 fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
-    body.skip(12)?;
+    let body_weights = read_body_weights(&mut body)?;
     let age = body.word()?;
     let gender = body.word()?;
     let species = body.word()?;
@@ -329,8 +329,10 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
     let mut dependencies = Vec::new();
     dependencies.extend(skin_tone);
     dependencies.extend(hair_tone);
-    body.skip(8)?;
+    let skin_tone_position = body.float("SIMO skin tone position")?;
+    body.skip(4)?; // Legacy hair tone position.
     let mut parts = Vec::new();
+    let mut xml = Vec::new();
     for _ in 0..body.byte()? {
         let key = body.tgi()?;
         dependencies.extend(key);
@@ -340,14 +342,15 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
             dependencies.extend(pair.into_iter().flatten());
             material_pairs.push(pair);
         }
-        let category = Some(body.word()?);
+        xml.push(read_xml_preset(&mut body, parts.len())?);
         parts.push(OutfitPart {
             key,
-            category,
+            category: None,
             material_pairs,
         });
     }
-    body.short()?;
+    let face_blends = read_blends(&mut body, 7, &[])?;
+    dependencies.extend(face_blends.iter().filter_map(|blend| blend.key));
     if !body.0.is_empty() {
         return Err(Error::Invalid("SIMO v7 record length"));
     }
@@ -358,10 +361,10 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
             age,
             gender,
             species: Some(species),
-            body_weights: None,
+            body_weights: Some(body_weights),
             morph_d: None,
             skin_tone,
-            skin_tone_position: None,
+            skin_tone_position: Some(skin_tone_position),
             hair_tone,
             hair_colors: None,
             muscle: None,
@@ -371,8 +374,8 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
             fur_map: None,
         },
         parts,
-        face_blends: Vec::new(),
-        xml: Vec::new(),
+        face_blends,
+        xml,
         binary_presets: Vec::new(),
         preset_keys: Vec::new(),
         dependencies,
@@ -396,7 +399,7 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
         .collect::<Result<Vec<_>, _>>()?;
     let mut dependencies: Vec<_> = keys.iter().copied().flatten().collect();
     let mut body = Reader(body, "SIMO body");
-    let (xml, binary_presets) = read_outfit_prefix(&mut body, version)?;
+    let (mut xml, binary_presets) = read_outfit_prefix(&mut body, version)?;
     let uniform_components = if version >= 14 {
         let mask = u64::from_le_bytes(body.array()?);
         if version < 19 && mask != u64::MAX {
@@ -414,7 +417,7 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
     let mut parts = Vec::new();
     for _ in 0..body.byte()? {
         let key = indexed(&mut body, &keys, wide, "CAS part")?;
-        let category = (version >= 14).then(|| body.word()).transpose()?;
+        let category = (version >= 13).then(|| body.word()).transpose()?;
         let mut material_pairs = Vec::new();
         for _ in 0..body.byte()? {
             material_pairs.push([
@@ -422,25 +425,16 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
                 indexed(&mut body, &keys, wide, "material")?,
             ]);
         }
+        if version == 8 {
+            xml.push(read_xml_preset(&mut body, parts.len())?);
+        }
         parts.push(OutfitPart {
             key,
             category,
             material_pairs,
         });
     }
-    if body.byte()? != 0 {
-        return Err(Error::Invalid("SIMO separator"));
-    }
-    let mut face_blends = Vec::new();
-    for _ in 0..body.byte()? {
-        face_blends.push(FaceBlend {
-            key: indexed(&mut body, &keys, wide, "face part")?,
-            weight: body.float("SIMO face weight")?,
-        });
-    }
-    if version < 10 {
-        body.skip(4)?;
-    }
+    let face_blends = read_blends(&mut body, version, &keys)?;
     if !body.0.is_empty() {
         return Err(Error::Invalid("SIMO body length"));
     }
@@ -461,36 +455,59 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
     })
 }
 
+fn read_blends(
+    body: &mut Reader<'_>,
+    version: u32,
+    keys: &[Option<Tgi>],
+) -> Result<Vec<FaceBlend>, Error> {
+    if body.byte()? != 0 {
+        return Err(Error::Invalid("SIMO separator"));
+    }
+    let mut face_blends = Vec::new();
+    for _ in 0..body.byte()? {
+        let key = if version == 7 {
+            body.tgi()?
+        } else {
+            indexed(body, keys, version >= 21, "face part")?
+        };
+        if version < 16 {
+            body.skip(4)?; // Obsolete per-blend field.
+        }
+        face_blends.push(FaceBlend {
+            key,
+            weight: body.float("SIMO face weight")?,
+        });
+    }
+    Ok(face_blends)
+}
+
+fn read_xml_preset(body: &mut Reader<'_>, part_index: usize) -> Result<OutfitXml, Error> {
+    let len = body
+        .count()?
+        .checked_mul(2)
+        .ok_or(Error::Invalid("SIMO XML preset length"))?;
+    Ok(OutfitXml {
+        part_index,
+        marker: 0,
+        xml_utf16le: body.take(len)?.to_vec(),
+    })
+}
+
 fn read_outfit_prefix(
     body: &mut Reader<'_>,
     version: u32,
 ) -> Result<(Vec<OutfitXml>, Vec<BinaryPreset>), Error> {
     let mut presets = Vec::new();
     let mut binary = Vec::new();
-    if version >= 15 {
+    if version >= 9 {
         for part_index in 0..body.count()? {
-            let marker = body.byte()?;
+            let marker = if version >= 15 { body.byte()? } else { 0 };
             if marker != 0 {
                 binary.push(read_binary_preset(body, marker, part_index)?);
-                continue;
+            } else {
+                presets.push(read_xml_preset(body, part_index)?);
             }
-            let units = body.count()?;
-            let len = units
-                .checked_mul(2)
-                .ok_or(Error::Invalid("SIMO XML preset length"))?;
-            presets.push(OutfitXml {
-                part_index,
-                marker,
-                xml_utf16le: body.take(len)?.to_vec(),
-            });
         }
-    } else if version >= 9 {
-        let words = body.count()?;
-        body.skip(
-            words
-                .checked_mul(4)
-                .ok_or(Error::Invalid("SIMO prefix word count"))?,
-        )?;
     }
     Ok((presets, binary))
 }
@@ -519,30 +536,31 @@ fn read_binary_preset(
     })
 }
 
+fn read_body_weights(body: &mut Reader<'_>) -> Result<[f32; 3], Error> {
+    Ok([
+        body.float("SIMO body weight")?,
+        body.float("SIMO fitness")?,
+        body.float("SIMO body weight")?,
+    ])
+}
+
 fn read_appearance(
     body: &mut Reader<'_>,
     version: u32,
     keys: &[Option<Tgi>],
 ) -> Result<Appearance, Error> {
-    let body_weights = [
-        body.float("SIMO body weight")?,
-        body.float("SIMO fitness")?,
-        body.float("SIMO body weight")?,
-    ];
-    if version == 9 {
-        body.skip(4)?;
-    }
+    let body_weights = read_body_weights(body)?;
     let morph_d = (version >= 10)
         .then(|| body.word().map(f32::from_bits))
         .transpose()?;
     let age = body.word()?;
     let gender = body.word()?;
     let species = body.word()?;
-    if version >= 9 {
+    if version >= 13 {
         body.skip(4)?;
     }
     let skin_tone = indexed(body, keys, version >= 21, "skin tone")?;
-    let hair_tone = (version == 8)
+    let hair_tone = (version <= 10)
         .then(|| indexed(body, keys, false, "hair tone"))
         .transpose()?
         .flatten();
@@ -563,25 +581,24 @@ fn read_appearance(
         curl_pixel_radius: None,
         fur_map: None,
     };
-    match version {
-        8 => body.skip(4)?,
-        9..=13 => body.skip(1)?,
-        _ => {
-            if version >= 17 {
-                appearance.muscle = Some(body.float("SIMO muscle weight")?);
-            }
-            if version >= 18 {
-                appearance.breast = Some(body.float("SIMO breast weight")?);
-            }
-            appearance.hair_colors = Some([body.word()?, body.word()?, body.word()?]);
-            if version >= 19 {
-                appearance.num_curls = Some(f32::from_bits(body.word()?));
-                appearance.curl_pixel_radius = Some(f32::from_bits(body.word()?));
-            }
-            if version >= 20 {
-                appearance.fur_map = body.tgi()?;
-            }
-        }
+    if version <= 10 {
+        body.skip(4)?; // Legacy hair tone position.
+    }
+    if version >= 17 {
+        appearance.muscle = Some(body.float("SIMO muscle weight")?);
+    }
+    if version >= 18 {
+        appearance.breast = Some(body.float("SIMO breast weight")?);
+    }
+    if version >= 12 {
+        appearance.hair_colors = Some([body.word()?, body.word()?, body.word()?]);
+    }
+    if version >= 19 {
+        appearance.num_curls = Some(f32::from_bits(body.word()?));
+        appearance.curl_pixel_radius = Some(f32::from_bits(body.word()?));
+    }
+    if version >= 20 {
+        appearance.fur_map = body.tgi()?;
     }
     Ok(appearance)
 }

@@ -7,6 +7,7 @@ use oh_formats::objd::material_xml;
 use oh_formats::sim_presets::Appearance;
 
 use super::{managed_key, managed_key_bytes, task_string, with_sim_outfit};
+use crate::compound_blend::EXCLUDED_INSTANCE;
 
 /// A matching CASP can occur more than once. Only the first exact key is queried.
 pub(crate) fn preset_units(handle: u32, key: Tgi) -> Option<Vec<u16>> {
@@ -104,7 +105,11 @@ pub(crate) fn blend_count(handle: u32) -> u32 {
 pub(crate) fn blend(handle: u32, index: u32) -> [u8; 24] {
     with_sim_outfit(handle, |loaded| {
         let mut bytes = [0; 24];
-        if let Some(entry) = loaded.data.face_blends.get(index as usize) {
+        if let Some(entry) = loaded.data.face_blends.get(index as usize).filter(|entry| {
+            entry
+                .key
+                .is_some_and(|key| key.type_id != 0 && key.instance != EXCLUDED_INSTANCE)
+        }) {
             bytes[..16].copy_from_slice(&managed_key_bytes(entry.key));
             bytes[16..20].copy_from_slice(&entry.weight.to_le_bytes());
         }

@@ -873,7 +873,7 @@ pub(crate) mod tests {
         words(&mut bytes, &[face.type_id, face.group]);
         bytes.extend(face.instance.to_le_bytes());
         bytes.push(0);
-        words(&mut bytes, &[3]);
+        words(&mut bytes, &[0]); // Empty inline preset.
         bytes.extend(0u16.to_le_bytes());
         let mut writer = PackageWriter::new();
         writer.add(simo, &bytes, true)?;

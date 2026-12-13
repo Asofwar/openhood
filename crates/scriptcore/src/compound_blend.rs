@@ -11,8 +11,8 @@ use oh_formats::types;
 
 use crate::{resource_handle, resources, save_resource_scope};
 
-// The compound preset reader excludes this instance regardless of group and type.
-const EXCLUDED_INSTANCE: u64 = 0xb4f4_a465_070d_fd80;
+// Compound presets omit this instance. Outfits keep its slot but clear its contents.
+pub(crate) const EXCLUDED_INSTANCE: u64 = 0xb4f4_a465_070d_fd80;
 
 type Blends = HashMap<u32, CompoundBlend>;
 static BLENDS: LazyLock<Mutex<Blends>> = LazyLock::new(Mutex::default);

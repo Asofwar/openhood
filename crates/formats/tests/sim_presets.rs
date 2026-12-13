@@ -215,25 +215,116 @@ fn version_fifteen_has_xml_prefix_and_one_byte_indices() {
 }
 
 #[test]
+fn early_indexed_outfits_keep_tones_morphs_and_preset_positions() {
+    let tone = key(types::TONE, 3);
+    let hair = key(types::HAIR_TONE, 4);
+    let part = key(types::CASP, 5);
+    let face = key(types::FACE, 6);
+    for version in 8..=15u32 {
+        let mut body = Vec::new();
+        if version >= 9 {
+            body.extend(1u32.to_le_bytes());
+            if version >= 15 {
+                body.push(0);
+            }
+            body.extend(4u32.to_le_bytes());
+            body.extend("<p/>".encode_utf16().flat_map(u16::to_le_bytes));
+        }
+        if version >= 14 {
+            body.extend(0x0001_0000_0000_0008_u64.to_le_bytes());
+        }
+        for weight in [0.1f32, 0.2, 0.3] {
+            body.extend(weight.to_le_bytes());
+        }
+        if version >= 10 {
+            body.extend(0.4f32.to_le_bytes());
+        }
+        for word in [0x20u32, 0x1000, 0x100] {
+            body.extend(word.to_le_bytes());
+        }
+        if version >= 13 {
+            body.extend(2u32.to_le_bytes());
+        }
+        body.push(0);
+        if version <= 10 {
+            body.push(1);
+        }
+        body.extend(0.625f32.to_le_bytes());
+        if version <= 10 {
+            body.extend(0.75f32.to_le_bytes());
+        }
+        let colors = [0xff80_0040u32, 0xffff_0040, 0xff00_0040];
+        if version >= 12 {
+            body.extend(colors.into_iter().flat_map(u32::to_le_bytes));
+        }
+        body.extend([1, 2]);
+        if version >= 13 {
+            body.extend(5u32.to_le_bytes());
+        }
+        body.push(0);
+        if version == 8 {
+            body.extend(4u32.to_le_bytes());
+            body.extend("<p/>".encode_utf16().flat_map(u16::to_le_bytes));
+        }
+        body.extend([0, 1, 3]);
+        body.extend(7u32.to_le_bytes());
+        body.extend((-0.5f32).to_le_bytes());
+        let mut bytes = version.to_le_bytes().to_vec();
+        bytes.extend((body.len() as u32).to_le_bytes());
+        bytes.extend(body);
+        bytes.push(4);
+        for k in [tone, hair, part, face] {
+            igt(&mut bytes, k);
+        }
+        let outfit =
+            presets::parse_simo(&bytes).unwrap_or_else(|e| panic!("version {version}: {e}"));
+        let a = &outfit.appearance;
+        assert_eq!(a.body_weights, Some([0.1, 0.2, 0.3]));
+        assert_eq!(a.morph_d, (version >= 10).then_some(0.4));
+        assert_eq!(a.age_gender_species(), 0x1120);
+        assert_eq!(a.skin_tone, Some(tone));
+        assert_eq!(a.hair_tone, (version <= 10).then_some(hair));
+        assert_eq!(a.skin_tone_position, Some(0.625));
+        assert_eq!(a.hair_colors, (version >= 12).then_some(colors));
+        assert_eq!(outfit.parts[0].category, (version >= 13).then_some(5));
+        assert_eq!(outfit.parts[0].key, Some(part));
+        assert_eq!(outfit.face_blends[0].key, Some(face));
+        assert_eq!(outfit.face_blends[0].weight, -0.5);
+        assert_eq!(outfit.xml_preset(0).unwrap().xml_utf16le, b"<\0p\0/\0>\0");
+        assert_eq!(
+            outfit.uniform_components,
+            if version >= 14 {
+                0x1000_0000_0000_0008
+            } else {
+                u64::MAX
+            }
+        );
+    }
+}
+
+#[test]
 fn reads_version_seven_inline_casp_and_tones() {
     let mut bytes = 7u32.to_le_bytes().to_vec();
-    bytes.extend([0; 12]);
+    bytes.extend([0.5f32, 0.875, 0.25].into_iter().flat_map(f32::to_le_bytes));
     bytes.extend(0x20u32.to_le_bytes());
     bytes.extend(0x1000u32.to_le_bytes());
     bytes.extend(0x10000u32.to_le_bytes());
     igt(&mut bytes, key(types::TONE, 3));
     igt(&mut bytes, key(types::HAIR_TONE, 4));
-    bytes.extend([0; 8]);
+    bytes.extend(0.625f32.to_le_bytes());
+    bytes.extend(0.125f32.to_le_bytes());
     bytes.push(1);
     tgi(&mut bytes, key(types::CASP, 1));
     bytes.push(1);
     tgi(&mut bytes, key(types::TXTC, 2));
     bytes.extend([0; 16]);
-    bytes.extend(5u32.to_le_bytes());
+    bytes.extend(4u32.to_le_bytes());
+    bytes.extend("<p/>".encode_utf16().flat_map(u16::to_le_bytes));
     bytes.extend(0u16.to_le_bytes());
     let outfit = presets::parse_simo(&bytes).unwrap();
     assert_eq!(outfit.parts[0].key, Some(key(types::CASP, 1)));
-    assert_eq!(outfit.parts[0].category, Some(5));
+    assert_eq!(outfit.parts[0].category, None);
+    assert_eq!(outfit.xml_preset(0).unwrap().xml_utf16le, b"<\0p\0/\0>\0");
     assert_eq!(
         outfit.parts[0].material_pairs,
         [[Some(key(types::TXTC, 2)), None]]
@@ -241,8 +332,8 @@ fn reads_version_seven_inline_casp_and_tones() {
     assert!(outfit.dependencies.contains(&key(types::HAIR_TONE, 4)));
     assert_eq!(outfit.appearance.skin_tone, Some(key(types::TONE, 3)));
     assert_eq!(outfit.appearance.hair_tone, Some(key(types::HAIR_TONE, 4)));
-    assert_eq!(outfit.appearance.skin_tone_position, None);
-    assert_eq!(outfit.appearance.body_weights, None);
+    assert_eq!(outfit.appearance.skin_tone_position, Some(0.625));
+    assert_eq!(outfit.appearance.body_weights, Some([0.5, 0.875, 0.25]));
     assert_eq!(outfit.appearance.age, 0x20);
     assert_eq!(outfit.appearance.gender, 0x1000);
     assert_eq!(outfit.appearance.species, Some(0x10000));

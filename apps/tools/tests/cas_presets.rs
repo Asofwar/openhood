@@ -111,8 +111,10 @@ fn legacy_outfit(part: Tgi) -> Vec<u8> {
     bytes.extend(part.group.to_le_bytes());
     bytes.extend(part.instance.to_le_bytes());
     bytes.push(0); // No material pairs.
-    bytes.extend(5u32.to_le_bytes());
-    bytes.extend([0, 0]);
+    let preset = "<preset/>";
+    bytes.extend((preset.encode_utf16().count() as u32).to_le_bytes());
+    bytes.extend(preset.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes.extend([0, 0]); // Separator and an empty blend list.
     bytes
 }
 
