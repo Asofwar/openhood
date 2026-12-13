@@ -46,6 +46,23 @@ impl ObjectFollow {
     }
 }
 
+pub(super) const MAIN_CONTROLLER: u32 = 1;
+
+/// The camera manager selects Main at startup. Map view and manual navigation
+/// change this controller's view without selecting another controller.
+pub(crate) fn controller_type() -> u32 {
+    READERS
+        .lock()
+        .ok()
+        .and_then(|readers| {
+            readers
+                .active
+                .as_ref()
+                .map(|reader| reader.camera_controller_type)
+        })
+        .unwrap_or(MAIN_CONTROLLER)
+}
+
 /// The original getter reads the mode flag on the active controller. Neither
 /// the eye-target distance nor the object being followed determines this mode.
 pub(crate) fn is_map_view_mode_enabled() -> i8 {
@@ -417,6 +434,33 @@ mod tests {
     use oh_world::native_objects::{
         NativeGroupFrame, NativeObjectState, NativeObjects, NativeTransform,
     };
+
+    #[test]
+    fn controller_type_belongs_to_the_world_and_is_independent_of_map_mode() -> anyhow::Result<()> {
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(controller_type(), 1);
+        let world = NativeObjects::from_saved([])?;
+        let mount =
+            SavedNativeReader::mount(world, [], vec![], 13, vec![], Default::default(), None)?;
+        assert_eq!(controller_type(), 1);
+        READERS.lock().unwrap().active.as_mut().unwrap().camera_map = true;
+        assert_eq!(controller_type(), 1);
+        for kind in [5, 8, 0] {
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_mut()
+                .unwrap()
+                .camera_controller_type = kind;
+            assert_eq!(controller_type(), kind);
+        }
+        drop(mount);
+        assert_eq!(controller_type(), 1);
+        Ok(())
+    }
 
     pub(super) fn object(guid: u64, position: Option<[f32; 3]>) -> NativeObjectState {
         NativeObjectState {

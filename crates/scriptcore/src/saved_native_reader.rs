@@ -152,6 +152,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     camera_visibility: camera::Visibility,
     #[cfg(native_stubs)]
+    camera_controller_type: u32,
+    #[cfg(native_stubs)]
     camera_follow: Option<camera::ObjectFollow>,
     /// Last distinct world point sent to the cutaway controller.
     #[cfg(native_stubs)]
@@ -608,6 +610,8 @@ impl SavedNativeReader {
             applied_camera: None,
             #[cfg(native_stubs)]
             camera_visibility: camera::Visibility::load(),
+            #[cfg(native_stubs)]
+            camera_controller_type: camera::MAIN_CONTROLLER,
             #[cfg(native_stubs)]
             camera_follow: None,
             #[cfg(native_stubs)]
