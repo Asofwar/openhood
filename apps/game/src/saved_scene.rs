@@ -759,6 +759,24 @@ fn saved_renderer(
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+fn frame_light(
+    live: bool,
+    cached: &mut Option<bool>,
+    load: impl FnOnce() -> Result<Option<bool>>,
+) -> SceneLight {
+    let mut light = SceneLight::default();
+    if live {
+        light.shadows = *cached.get_or_insert_with(|| match load() {
+            Ok(value) => value.unwrap_or(light.shadows),
+            Err(error) => {
+                eprintln!("Could not select live scene shadows: {error:#}");
+                light.shadows
+            }
+        });
+    }
+    light
+}
+
 struct SavedSceneRenderer {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -769,6 +787,7 @@ struct SavedSceneRenderer {
     renderer: SceneRenderer,
     target: RenderTarget,
     lots: BTreeMap<u64, (u64, OpenLot, sims::Scene)>,
+    live_shadows: Option<bool>,
     particles: particles::SceneParticles,
     frames: u64,
 }
@@ -800,6 +819,7 @@ impl SavedSceneRenderer {
             renderer,
             target,
             lots: BTreeMap::new(),
+            live_shadows: None,
             particles: Default::default(),
             frames: 0,
         })
@@ -920,7 +940,13 @@ impl SavedSceneRenderer {
             )
         });
         lot.set_wall_cutaway_focus(wall_focus);
-        let light = SceneLight::default();
+        let light = frame_light(live.is_some(), &mut self.live_shadows, || {
+            let Some(user) = std::env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty())
+            else {
+                return Ok(None);
+            };
+            oh_assets::camera_profile::render_shadows_enabled(game, Path::new(&user))
+        });
         let particle_pass = match live {
             Some((sources, _world_seconds)) => self.particles.prepare(
                 sources.particles,
@@ -1001,6 +1027,33 @@ static INSTALLED_SCENE_TEST: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_shadow_selection_is_cached_and_does_not_leak_into_other_frames() {
+        let default = SceneLight::default();
+        let mut cached = None;
+        let standalone = frame_light(false, &mut cached, || unreachable!());
+        assert_eq!(standalone.shadows, default.shadows);
+        assert!(cached.is_none());
+        let live = frame_light(true, &mut cached, || Ok(Some(!default.shadows)));
+        assert_ne!(live.shadows, default.shadows);
+        assert_eq!(live.toward_light, default.toward_light);
+        assert_eq!(live.timestamps, default.timestamps);
+        assert_eq!(
+            frame_light(true, &mut cached, || unreachable!()).shadows,
+            live.shadows
+        );
+        assert_eq!(
+            frame_light(false, &mut cached, || unreachable!()).shadows,
+            default.shadows
+        );
+    }
+
+    #[test]
+    fn missing_live_shadow_property_preserves_the_scene_default() {
+        let light = frame_light(true, &mut None, || Ok(None));
+        assert_eq!(light.shadows, SceneLight::default().shadows);
+    }
 
     #[test]
     fn wall_focus_requires_the_same_lot_and_rendered_floor() {
