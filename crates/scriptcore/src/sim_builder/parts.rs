@@ -132,7 +132,6 @@ mod tests {
             b.age_gender_species = 0x120;
             b.skin_tone = [5; 16];
             b.skin_tone_index = 0.5;
-            b.facial_blends.insert(managed_key([6; 16]), 0.75);
             b.morph_weights = [1., 2., 3., 4.];
             b.texture_size = 2048;
             b.use_compression = true;

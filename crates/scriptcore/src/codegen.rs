@@ -866,6 +866,14 @@ fn native_forwarder(
                 Void, &[Scalar("u32")],
                 "crate::sim_builder::clear_facial_blends(_arg0);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetFacialBlendImpl") => (
+                Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(16), Scalar("f32")],
+                "i8::from(crate::sim_builder::blends::set(_arg0, _arg1.0, _arg2))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetFacialBlendImpl") => (
+                Scalar("f32"), &[Scalar("u32"), AbiKind::Aggregate(16)],
+                "crate::sim_builder::blends::get(_arg0, _arg1.0)",
+            ),
             // Both managed overloads are bound to one receiver. It reads
             // the builder and key only, regardless of the optional tbIndex.
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderAddPartImpl") if arguments.len() == 3 => (
