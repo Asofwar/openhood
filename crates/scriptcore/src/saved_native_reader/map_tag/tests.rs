@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     route_search::world_lot::tests::lot_package,
-    save_resource_scope::mount_saved_world,
+    save_resource_scope::{mount_saved_world, SavedWorldMount},
     saved_native_reader::{can_post_load, SavedLotBinding, SavedNativeReader, TEST_WORLD},
 };
 use oh_world::native_objects::{
@@ -10,6 +10,11 @@ use oh_world::native_objects::{
 
 const LOT: u64 = 0x77;
 const SIM: u64 = 0xabcd_0000_0000_0002;
+const PROXY: Tgi = Tgi {
+    type_id: oh_formats::types::VPXY,
+    group: 0,
+    instance: 12,
+};
 
 fn object(guid: u64) -> NativeObjectState {
     NativeObjectState {
@@ -107,36 +112,148 @@ fn missing_components_never_fall_through_to_a_lot_or_write_either_vector() -> an
     Ok(())
 }
 
-#[test]
-fn a_saved_proxy_rotates_about_the_model_origin_before_the_sim_offset() -> anyhow::Result<()> {
-    let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
-    let visual = oh_dbpf::Tgi {
-        type_id: oh_formats::types::VPXY,
-        group: 0,
-        instance: 12,
-    };
+fn mount_proxy(bounds: [f32; 6]) -> Result<SavedWorldMount> {
     let mut proxy = b"VPXY".to_vec();
     proxy.extend([4_u32, 30, 0].into_iter().flat_map(u32::to_le_bytes));
     proxy.extend([0, 2]);
-    proxy.extend(
-        [-1_f32, 0., -2., 3., 4., 1.]
-            .into_iter()
-            .flat_map(f32::to_le_bytes),
-    );
+    proxy.extend(bounds.into_iter().flat_map(f32::to_le_bytes));
     let mut writer = oh_dbpf::PackageWriter::new();
-    writer.add(visual, &proxy, false)?;
-    let _resources = mount_saved_world(
+    writer.add(PROXY, &proxy, false)?;
+    mount_saved_world(
         oh_dbpf::Package::from_bytes(writer.finish()?)?.into(),
         None,
         None,
-    )?;
+    )
+}
+
+#[test]
+fn a_sim_with_a_point_proxy_gets_only_the_sim_offset() -> Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+    let _resources = mount_proxy([0.; 6])?;
     let mut sim = object(SIM);
-    sim.visual = Some(visual);
+    sim.visual = Some(PROXY);
+    let reader = mount(vec![sim])?;
+    assert_eq!(query(SIM), (1, [[12., 4., -8.], [12., 5., -8.]]));
+    assert!(can_post_load(reader.handle()));
+    Ok(())
+}
+
+fn restore_sim(proxy_state: u8, model_source: Option<Tgi>, corners: Bounds) {
+    use oh_world::native_objects::appearance::Appearance;
+
+    let mut readers = READERS.lock().unwrap();
+    readers.active.as_mut().unwrap().world.restore_appearance(
+        SIM,
+        Appearance {
+            saved_model_bounds: Some(ModelBounds {
+                proxy_state,
+                corners,
+            }),
+            model_source,
+            ..Appearance::from_saved(Some(0), None)
+        },
+    );
+}
+
+#[test]
+fn restored_model_bounds_survive_a_null_key_and_a_failed_model_change() -> Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+    let _resources = mount_proxy([0.; 6])?;
+    let mut sim = object(SIM);
+    sim.visual = Some(PROXY);
+    let reader = mount(vec![sim])?;
+    let bounds = [[-1., 0., -0.5], [1., 1.5, 0.5]];
+    restore_sim(0, None, bounds);
+    let change = |instance, loaded| {
+        let model = Tgi {
+            type_id: oh_formats::types::MODL,
+            instance,
+            ..PROXY
+        };
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        assert_eq!(world.set_model_source(SIM, model, loaded), Some(true));
+    };
+    let restored = (1, [[11., 4., -8.5], [13., 6.5, -7.5]]);
+    assert_eq!(query(SIM), restored);
+    change(27, None);
+    assert_eq!(query(SIM), restored);
+    change(PROXY.instance, Some(PROXY));
+    assert_eq!(query(SIM), (1, [[12., 4., -8.], [12., 5., -8.]]));
+    assert!(can_post_load(reader.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_requested_proxy_refresh_requires_a_model_key_and_replaces_the_saved_corners() -> Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+    let _resources = mount_proxy([-1., -2., -3., 1., 2., 3.])?;
+    let reader = mount(vec![object(SIM)])?;
+    let model = Tgi {
+        type_id: oh_formats::types::MODL,
+        ..PROXY
+    };
+    let point = (1, [[12., 4., -8.], [12., 5., -8.]]);
+    restore_sim(0xff, None, [[0.; 3]; 2]);
+    assert_eq!(query(SIM), point);
+    restore_sim(0xfe, Some(model), [[0.; 3]; 2]);
+    assert_eq!(query(SIM), point);
+    restore_sim(0xff, Some(model), [[0.; 3]; 2]);
+    assert_eq!(query(SIM), (1, [[11., 2., -11.], [13., 7., -5.]]));
+    assert!(can_post_load(reader.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_catalog_refresh_uses_its_new_key_and_preserves_the_box_when_the_proxy_is_missing() -> Result<()>
+{
+    let saved = ModelBounds {
+        proxy_state: 0,
+        corners: [[-2.; 3], [3.; 3]],
+    };
+    let primary = Tgi {
+        type_id: oh_formats::types::MODL,
+        ..PROXY
+    };
+    let old = Tgi {
+        instance: 99,
+        ..primary
+    };
+    for loaded in [Some([[0.; 3]; 2]), None] {
+        let bounds = restored_bounds(
+            saved,
+            Some(VisualBinding::RefreshPrimary),
+            Some(old),
+            || Ok(primary),
+            |proxy| {
+                assert_eq!(proxy, PROXY);
+                Ok(loaded)
+            },
+        )?;
+        assert_eq!(bounds, loaded.unwrap_or(saved.corners));
+    }
+    assert!(restored_bounds(
+        saved,
+        Some(VisualBinding::Unresolved),
+        Some(old),
+        || unreachable!(),
+        |_| unreachable!(),
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn a_saved_proxy_rotates_about_the_model_origin_before_the_sim_offset() -> anyhow::Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+    let _resources = mount_proxy([-1., 0., -2., 3., 4., 1.])?;
+    let mut sim = object(SIM);
+    sim.visual = Some(PROXY);
     sim.transform.as_mut().unwrap().rotation = [1., 0., 0., 0.];
     let mut model = object(3);
     model.visual = Some(oh_dbpf::Tgi {
         type_id: oh_formats::types::MODL,
-        ..visual
+        ..PROXY
     });
     let reader = mount(vec![sim, model])?;
     assert_eq!(query(SIM), (1, [[11., 0., -9.], [15., 5., -6.]]));

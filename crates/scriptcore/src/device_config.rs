@@ -17,6 +17,15 @@ struct DisplayMode {
 #[cfg(native_stubs)]
 static DISPLAY: Mutex<Option<DisplayMode>> = Mutex::new(None);
 
+/// The live 3D render target can have a different aspect from the UI layout.
+#[cfg(native_stubs)]
+pub(crate) fn render_size() -> Option<[u32; 2]> {
+    DISPLAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|mode| [mode.width, mode.height])
+}
+
 /// The frame producer owns the current mode. A reader sees a single resize
 /// even when the simulation and the window are on different threads.
 #[cfg(native_stubs)]
@@ -333,10 +342,13 @@ mod tests {
         };
         publish(640, 360, 0, 0);
         assert_eq!(read(), ([640, 360, 0], [0, 0xa5]));
+        assert_eq!(render_size(), Some([640, 360]));
         publish(2560, 1440, 144, 1);
         assert_eq!(read(), ([2560, 1440, 144], [1, 0xa5]));
+        assert_eq!(render_size(), Some([2560, 1440]));
         publish(0, 0, 0, 0);
         assert_eq!(read(), ([u32::MAX; 3], [0xa5; 2]));
+        assert_eq!(render_size(), None);
     }
 
     const RULES: &str = "seti cardLevel 1\noption SimQuality\n  setOption x 1\n\toption   SnowEnabled \n# option Hidden\n";
