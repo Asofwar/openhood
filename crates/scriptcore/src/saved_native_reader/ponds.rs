@@ -129,6 +129,11 @@ impl WaterWorld for SavedWater<'_> {
     }
 }
 
+/// An absent world and a world without a sea have distinct return values.
+pub(crate) fn sea_level() -> f32 {
+    with_water(|world| world.sea_level().unwrap_or(pond_water::NO_WATER)).unwrap_or(0.)
+}
+
 /// Runs a query against the mounted save's water.
 pub(crate) fn with_water<T>(query: impl FnOnce(&SavedWater<'_>) -> T) -> Option<T> {
     let package = crate::save_resource_scope::active_package().ok()?;
@@ -324,4 +329,28 @@ pub(crate) unsafe fn pond_level(x: f32, z: f32, level: *mut core::ffi::c_void) -
         unsafe { level.cast::<f32>().write_unaligned(value) };
     }
     i8::from(found.is_some())
+}
+
+#[test]
+fn sea_level_distinguishes_no_manager_dry_world_and_water() {
+    let _guard = super::TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(sea_level(), 0.);
+    for level in [None, Some(-4.25), Some(0.), Some(17.125)] {
+        let mut routing = crate::saved_world_routing::routing_fixture(0, false);
+        routing.sea_level = level;
+        let _world = super::SavedNativeReader::mount(
+            NativeObjects::from_saved([]).unwrap(),
+            [],
+            Vec::new(),
+            0x99,
+            Vec::new(),
+            Default::default(),
+            Some(routing),
+        )
+        .unwrap();
+        assert_eq!(sea_level(), level.unwrap_or(-100.));
+    }
+    assert_eq!(sea_level(), 0.);
 }
