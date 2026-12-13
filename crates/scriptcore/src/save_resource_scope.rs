@@ -194,7 +194,7 @@ fn with_outfits<R>(read: impl FnOnce(&mut OutfitTable, &Arc<Package>) -> R) -> O
 pub(crate) fn add_outfit(package: &Arc<Package>, key: Tgi, bytes: Vec<u8>) -> Result<()> {
     let bytes = Arc::from(bytes);
     with_outfits(|outfits, owner| {
-        ensure!(Arc::ptr_eq(owner, package), "outfit world was unloaded");
+        ensure!(owner.shares_backing(package), "outfit world was unloaded");
         let std::collections::hash_map::Entry::Vacant(slot) = outfits.entry(key) else {
             anyhow::bail!("outfit key {key} is already registered");
         };
@@ -346,7 +346,7 @@ pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, bytes: Vec<u8>) ->
         .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
     let world = mounted
         .as_mut()
-        .filter(|world| Arc::ptr_eq(&world.package, package))
+        .filter(|world| world.package.shares_backing(package))
         .context("photo capture world was unloaded")?;
     while world.entries.contains_key(&key)
         || world.photos.contains_key(&key)

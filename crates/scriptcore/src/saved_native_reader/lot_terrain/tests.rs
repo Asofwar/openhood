@@ -160,6 +160,38 @@ fn floor_coverage_rim_and_height_limits_refuse_edits_without_an_unsupported_call
 }
 
 #[test]
+fn grid_snapshots_keep_the_same_world_for_pending_resource_writers() -> Result<()> {
+    let base = Arc::new(package(false)?);
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let resources = mount_saved_world(base.clone(), None, None)?;
+    let reader = mount()?;
+    let photo = Tgi {
+        type_id: types::DDS,
+        group: 1,
+        instance: 1,
+    };
+    let outfit = Tgi {
+        type_id: types::SIMO,
+        group: 0,
+        instance: 2,
+    };
+    set_height(ID, 1., 1., 4.);
+    assert!(!Arc::ptr_eq(&base, &active_package()?.unwrap()));
+    save_resource_scope::add_photo(&base, photo, vec![1])?;
+    save_resource_scope::add_outfit(&base, outfit, vec![2])?;
+    // Grid writes still require the current snapshot.
+    assert!(save_resource_scope::replace_grids(&base, []).is_err());
+    drop(reader);
+    drop(resources);
+    let _other = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    assert!(save_resource_scope::add_photo(&base, photo, vec![1]).is_err());
+    assert!(save_resource_scope::add_outfit(&base, outfit, vec![2]).is_err());
+    Ok(())
+}
+
+#[test]
 fn malformed_water_grid_cannot_publish_a_partial_edit() -> Result<()> {
     let package = package(false)?;
     let index = package
