@@ -958,6 +958,30 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u32")],
                 "i8::from(crate::sim_builder::is_rig_dirty(_arg0))",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_FacialBlendLoadImpl") => (
+                Scalar("u32"), &[AbiKind::Aggregate(16)],
+                "crate::facial_blend::load(_arg0.0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_FacialBlendGetNameImpl") => (
+                Pointer, &[Scalar("u32")],
+                "crate::facial_blend::name(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_FacialBlendGetBlendTypeImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::facial_blend::blend_type(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_FacialBlendGetRegionFlagsImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::facial_blend::region_flags(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_FacialBlendSupportsAgeGenderSpeciesImpl") => (
+                Scalar("i8"), &[Scalar("u32"), Scalar("u32")],
+                "i8::from(crate::facial_blend::supports(_arg0, _arg1))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_FacialBlendFreeImpl") => (
+                Void, &[Scalar("u32")],
+                "crate::facial_blend::free(_arg0);",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_CASPartLoadImpl") => (
                 AbiKind::Aggregate(72), &[AbiKind::Aggregate(16)],
                 "NativeAggregate72(crate::resources::cas_part_load(_arg0.0))",
@@ -3803,6 +3827,47 @@ mod tests {
         assert!(generated.rust_source.contains(
             "NativeAggregate72(crate::resources::select_cas_part(_arg0, _arg1, _arg2, _arg3 != 0))"
         ));
+    }
+
+    #[test]
+    fn binds_every_facial_blend_query_with_its_resource_abi() {
+        let handle = json!([{"name": "handle", "kind": "u32"}]);
+        for (operation, result, arguments, call) in [
+            (
+                "Load",
+                "u32",
+                json!([{"name": "key", "kind": "aggregate:16"}]),
+                "load(_arg0.0)",
+            ),
+            ("GetName", "ptr", handle.clone(), "name(_arg0)"),
+            ("GetBlendType", "u32", handle.clone(), "blend_type(_arg0)"),
+            (
+                "GetRegionFlags",
+                "u32",
+                handle.clone(),
+                "region_flags(_arg0)",
+            ),
+            (
+                "SupportsAgeGenderSpecies",
+                "i8",
+                json!([{"name":"handle","kind":"u32"},{"name":"flags","kind":"u32"}]),
+                "supports(_arg0, _arg1)",
+            ),
+            ("Free", "void", handle, "free(_arg0);"),
+        ] {
+            let entry = format!("CASUtils_FacialBlend{operation}Impl");
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", &entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.CASUtils");
+            declaration["arguments"] = arguments;
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(
+                generated
+                    .rust_source
+                    .contains(&format!("crate::facial_blend::{call}")),
+                "{entry}"
+            );
+        }
     }
 
     #[test]

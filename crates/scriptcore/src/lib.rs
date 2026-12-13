@@ -80,6 +80,8 @@ mod display_levels;
 mod ea_text;
 #[cfg(any(native_stubs, test))]
 mod estimates;
+#[cfg(native_stubs)]
+mod facial_blend;
 #[cfg(any(native_stubs, test))]
 mod footprints;
 #[cfg(native_stubs)]
