@@ -160,7 +160,9 @@ impl Window {
         screen: Rect,
     ) -> Option<Item> {
         let [width, height] = layer.size;
-        if layer.color >> 24 == 0 || width <= 0.0 || height <= 0.0 {
+        // SceneMgrWindow submits a scene command without the base Window paint.
+        // Children still participate in the HUD traversal.
+        if self.scene_manager || layer.color >> 24 == 0 || width <= 0.0 || height <= 0.0 {
             return None;
         }
         let drawable = self.properties.contains_key(&DRAWABLE_PROPERTY);

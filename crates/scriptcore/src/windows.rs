@@ -88,6 +88,7 @@ const CAPTION_CHANGE: i32 = 2;
 const BUTTON_CLASS: u32 = 0xeeef_e2c3;
 /// `Sims3IconButton` in layouts.
 const ICON_BUTTON_CLASS: u32 = 0x0625_69a8;
+const SCENE_MANAGER_CLASS: u32 = 0x0396_1f13;
 const TEXT_CLASS: u32 = 0x6f15_f51b;
 const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
 const GRID_CLASS: u32 = 0x6f1f_1aa6;
@@ -230,6 +231,8 @@ struct Window {
     class: u32,
     /// Icon buttons report the ordinary button class but paint three parts.
     icon_button: bool,
+    /// Scene windows report the custom window class but submit a 3D view.
+    scene_manager: bool,
     /// `UIManager_GetCustomControlIDImpl` (`0x77A660`).
     custom: u32,
     /// Created by a factory that the script registered for this class id
@@ -616,6 +619,7 @@ impl Window {
                 },
             class,
             icon_button: false,
+            scene_manager: false,
             custom: 0,
             factory: false,
             loaded: false,
@@ -1032,10 +1036,12 @@ impl WindowRegistry {
         let factory = self.factories.contains(&class);
         let mut window = Window::new(match class {
             ICON_BUTTON_CLASS if !factory => BUTTON_CLASS,
+            SCENE_MANAGER_CLASS if !factory => CUSTOM_PROXY_CLASSES[0],
             class => class,
         });
         window.factory = factory;
         window.icon_button = !factory && class == ICON_BUTTON_CLASS;
+        window.scene_manager = !factory && class == SCENE_MANAGER_CLASS;
         if window.factory {
             // `0x7E2900`: a factory window's custom control id is its class.
             window.custom = class;
@@ -3672,7 +3678,9 @@ fn init_scene_with(
     let scene = {
         let mut registry = lock(windows);
         let (scene, _) = registry.create(CUSTOM_PROXY_CLASSES[0])?;
-        registry.windows.get_mut(&scene)?.custom = SCENE_CUSTOM_CONTROL;
+        let window = registry.windows.get_mut(&scene)?;
+        window.custom = SCENE_CUSTOM_CONTROL;
+        window.scene_manager = true;
         scene
     };
     // Slot `0xDC` (`0x514FA0`) and slot `0xF0` (`0x5150B0`) of the main

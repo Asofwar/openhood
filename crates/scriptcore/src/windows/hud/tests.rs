@@ -230,6 +230,58 @@ fn a_script_callback_can_query_the_registry_and_change_the_next_frame() {
 }
 
 #[test]
+fn scene_manager_draws_its_scene_separately_and_keeps_its_children() -> Result<()> {
+    let graph = parse_layout(
+        br#"<graph class="Layout" type="Layout">
+        <object cls="SceneMgrWindow" clsid="0x03961f13" id="1">
+            <prop propid="0xeec1b005" type="rectf" value="10,20,110,80" />
+            <prop propid="0xeec1b006" type="uint32" value="0xff0000ff" />
+            <prop propid="0xeec1b007" type="object">
+                <object cls="FrameDrawable" clsid="0x030d54b9" />
+            </prop>
+            <prop propid="0x03aa2000" type="uint32" value="91" />
+        </object>
+    </graph>"#,
+    )?;
+    let windows = Mutex::new(screen());
+    let events = RefCell::new(Vec::new());
+    let layout = build_layout(
+        &windows,
+        &|e| events.borrow_mut().push(e),
+        &graph,
+        Some(MAIN_WINDOW),
+    )
+    .unwrap();
+    let mut registry = lock(&windows);
+    let scene = registry.exported_window(layout, 1).unwrap();
+    let overlay = child(&mut registry, scene, [0., 0., 5., 5.]);
+    let frame = snapshot(&registry).unwrap();
+    assert_eq!(frame.len(), 1);
+    assert_eq!(frame[0].window.handle, overlay);
+    assert_eq!(frame[0].window.corners[0], [10., 20.]);
+    assert_eq!(frame[0].window.fill_color, 0xff00_00ff);
+    assert_eq!(window_at(&registry, [40., 40.]), Some(scene));
+    assert_eq!(registry.windows[&scene].word_or(FILL_COLOR, 0), 0xff00_00ff);
+    assert!(registry.windows[&scene]
+        .properties
+        .contains_key(&DRAWABLE_PROPERTY));
+    assert_eq!(class_id_with(&registry, scene), CUSTOM_PROXY_CLASSES[0]);
+    assert_eq!(registry.windows[&scene].custom, 91);
+    assert!(events.borrow().contains(&load_event(LOAD_EVENT, scene)));
+    Ok(())
+}
+
+#[test]
+fn a_script_factory_takes_precedence_over_the_scene_manager_class() {
+    let mut registry = screen();
+    registry.factories.insert(SCENE_MANAGER_CLASS);
+    let (handle, factory) = registry.create(SCENE_MANAGER_CLASS).unwrap();
+    assert!(factory);
+    assert_eq!(class_id_with(&registry, handle), SCENE_MANAGER_CLASS);
+    assert!(!registry.windows[&handle].scene_manager);
+}
+
+#[test]
 fn button_caption_respects_state_colours_and_the_pressed_text_offset() -> Result<()> {
     let graph = parse_layout(
         br#"<graph class="Layout" type="Layout">
@@ -296,6 +348,7 @@ fn installed_ui_frame_uses_actual_areas_in_the_player_layouts() -> Result<()> {
             let packet = &item.window;
             let entry = &registry.windows[&packet.handle];
             assert!(entry.attached);
+            assert!(!entry.scene_manager);
             assert_eq!(packet.root_size, [1366.0, 768.0]);
             assert!(packet.clip[0] < packet.clip[2] && packet.clip[1] < packet.clip[3]);
             let [width, height] = packet.size;
