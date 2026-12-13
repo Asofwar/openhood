@@ -16,6 +16,7 @@ pub mod model_frame;
 pub mod parallel;
 pub mod particle_frame;
 pub mod saved_camera;
+pub mod scene_pick;
 pub mod sim_frame;
 pub mod ui_frame;
 pub mod ui_image_frame;

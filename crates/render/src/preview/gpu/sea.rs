@@ -77,7 +77,7 @@ impl SeaMaterialSource<'_> {
 }
 
 pub(super) struct SeaSurface {
-    binding: BindGroup,
+    pub(super) binding: BindGroup,
 }
 
 pub(super) fn layout(device: &Device) -> BindGroupLayout {

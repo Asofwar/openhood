@@ -11,11 +11,13 @@ use super::{
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload};
 
+mod picking;
 mod scene;
 mod sea;
 mod skinning;
 mod terrain_paint;
 mod world_terrain;
+pub use picking::{PickSample, PickedGeometry, ScenePicker};
 pub use scene::{
     ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PreparedTerrainShadow,
     SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch,
@@ -1589,6 +1591,24 @@ impl PreviewRenderer {
         }
     }
 
+    fn solid_binding<'a>(
+        &'a self,
+        mesh: &'a GpuMesh,
+        part: usize,
+        use_bloom: bool,
+    ) -> &'a BindGroup {
+        if mesh.is_baked_lot {
+            mesh.baked_lot_parts.get(part).and_then(Option::as_ref)
+        } else if use_bloom {
+            mesh.bloom_parts.get(part).and_then(Option::as_ref)
+        } else {
+            None
+        }
+        .or_else(|| mesh.lighting_parts.get(part).and_then(Option::as_ref))
+        .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
+        .unwrap_or(&self.neutral)
+    }
+
     fn draw_solid(
         &self,
         pass: &mut RenderPass<'_>,
@@ -1625,16 +1645,7 @@ impl PreviewRenderer {
                     return;
                 }
             }
-            let binding = if mesh.is_baked_lot {
-                mesh.baked_lot_parts.get(part).and_then(Option::as_ref)
-            } else if use_bloom {
-                mesh.bloom_parts.get(part).and_then(Option::as_ref)
-            } else {
-                None
-            }
-            .or_else(|| mesh.lighting_parts.get(part).and_then(Option::as_ref))
-            .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
-            .unwrap_or(&self.neutral);
+            let binding = self.solid_binding(mesh, part, use_bloom);
             pass.set_bind_group(1, binding, &[]);
             instances.encode(pass, &mesh.draws[part]);
         };

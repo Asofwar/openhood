@@ -1,0 +1,329 @@
+use std::collections::BTreeMap;
+
+use anyhow::{ensure, Context, Result};
+use glam::{Quat, Vec3};
+use oh_render::preview::{
+    wgpu, CameraView, PickedGeometry, PreviewRenderer, SceneBatches, ScenePicker, SceneProbe,
+};
+
+use super::{installed::roads, OpenLot, StructureKind};
+
+/// Geometry submitted to the active lot view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneHitKind {
+    Terrain,
+    Floor,
+    Wall,
+    Roof,
+    Object,
+    Sim,
+    Street,
+    Sidewalk,
+    Water,
+    Exterior,
+}
+
+/// The first surface along the cursor ray, in Y-up world coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneHit {
+    pub world_pos: [f32; 3],
+    pub guid: u64,
+    pub kind: SceneHitKind,
+    pub cas_id: i32,
+    pub distance: f32,
+    pub level: Option<i32>,
+}
+
+impl SceneHit {
+    fn from_lot(
+        origin: [f32; 3],
+        heading: f32,
+        eye: [f32; 3],
+        point: [f32; 3],
+        (kind, guid, level): (SceneHitKind, u64, Option<i32>),
+    ) -> Self {
+        let point = Vec3::from_array(point);
+        let world = Vec3::from_array(origin) + Quat::from_rotation_y(heading) * point;
+        Self {
+            world_pos: world.to_array(),
+            distance: Vec3::from_array(eye).distance(point),
+            kind,
+            guid,
+            level,
+            cas_id: -1,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Surface {
+    LotTerrain,
+    Shell,
+    Structure,
+    Actor(u32),
+    WorldTerrain,
+    Neighbor(Option<u64>),
+    Street,
+    Sea,
+}
+
+#[derive(Default)]
+pub(super) struct ScenePicking {
+    lot: Option<u64>,
+    pub(super) actors: BTreeMap<u32, (u64, i32)>,
+    cursor: Option<[f32; 2]>,
+    submitted_eye: Option<[f32; 3]>,
+    surfaces: Vec<Surface>,
+    placements: Vec<usize>,
+    picker: Option<ScenePicker>,
+}
+
+impl ScenePicking {
+    pub(super) fn new(lot: Option<u64>) -> Self {
+        Self {
+            lot,
+            ..Default::default()
+        }
+    }
+
+    fn request(&mut self, cursor: Option<[f32; 2]>) {
+        self.cursor =
+            cursor.filter(|uv| self.lot.is_some() && uv.iter().all(|x| (0.0..1.0).contains(x)));
+        self.begin_frame();
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.submitted_eye = None;
+        self.surfaces.clear();
+        self.placements.clear();
+    }
+
+    pub(super) fn surface(&mut self, surface: Surface) {
+        if self.cursor.is_some() {
+            self.surfaces.push(surface);
+        }
+    }
+
+    pub(super) fn world_terrain(&mut self, count: usize) {
+        if self.cursor.is_some() {
+            self.surfaces.resize(count, Surface::WorldTerrain);
+        }
+    }
+
+    pub(super) fn placements(&mut self) -> Option<&mut Vec<usize>> {
+        self.cursor.map(|_| &mut self.placements)
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        view: (&CameraView, [u32; 2], Option<&SceneProbe>),
+        batches: &SceneBatches<'_>,
+    ) -> Result<()> {
+        let Some(cursor) = self.cursor.take() else {
+            return Ok(());
+        };
+        ensure!(
+            self.surfaces.len() == batches.surfaces.len()
+                && self.placements.len()
+                    == batches.objects.as_ref().map_or(0, |o| o.transforms.len()),
+            "pick metadata does not match visible geometry"
+        );
+        let picker = self
+            .picker
+            .get_or_insert_with(|| ScenePicker::new(gpu.0, preview));
+        picker.submit(gpu, preview, view, batches, cursor)?;
+        self.submitted_eye = Some(view.0.eye());
+        Ok(())
+    }
+}
+
+impl OpenLot {
+    /// Arm the next visible view. Coordinates start at the upper left.
+    pub fn set_pick_cursor(&mut self, cursor: Option<[f32; 2]>) {
+        self.picking.request(cursor);
+    }
+
+    /// Connect the short-lived character stream to its simulation identity.
+    pub fn set_actor_pick_owner(&mut self, id: u32, guid: u64, level: i32) {
+        self.picking.actors.insert(id, (guid, level));
+    }
+
+    /// Read the last submitted view after its GPU work has completed.
+    pub fn picked(&self) -> Result<Option<SceneHit>> {
+        let state = &self.picking;
+        let Some(eye) = state.submitted_eye else {
+            return Ok(None);
+        };
+        let Some(sample) = state
+            .picker
+            .as_ref()
+            .context("missing scene picker")?
+            .sample()?
+        else {
+            return Ok(None);
+        };
+        let origin = self.world_origin.context("missing pick world transform")?;
+        let owner = self
+            .picked_owner(sample.geometry)
+            .context("missing picked geometry owner")?;
+        Ok(Some(SceneHit::from_lot(
+            origin,
+            self.probe_yaw,
+            eye,
+            sample.position,
+            owner,
+        )))
+    }
+
+    fn picked_owner(&self, geometry: PickedGeometry) -> Option<(SceneHitKind, u64, Option<i32>)> {
+        use SceneHitKind as Kind;
+        let state = &self.picking;
+        let signed = |level| self.lot_lighting_lowest_level.checked_add_unsigned(level);
+        Some(match geometry {
+            PickedGeometry::Instance(index) => {
+                let (owner, level) = self.objects.pick_owner(*state.placements.get(index)?)?;
+                (Kind::Object, owner, signed(level))
+            }
+            PickedGeometry::Surface { index, part } => match *state.surfaces.get(index)? {
+                Surface::LotTerrain => (Kind::Terrain, state.lot?, None),
+                Surface::WorldTerrain => (Kind::Terrain, 0, None),
+                Surface::Shell => (Kind::Exterior, state.lot?, None),
+                Surface::Neighbor(id) => (Kind::Exterior, id.unwrap_or_default(), None),
+                Surface::Sea => (Kind::Water, 0, None),
+                Surface::Street if roads::is_sidewalk(part) => (Kind::Sidewalk, 0, None),
+                Surface::Street => (Kind::Street, 0, None),
+                Surface::Actor(id) => {
+                    let &(guid, level) = state.actors.get(&id)?;
+                    (Kind::Sim, guid, Some(level))
+                }
+                Surface::Structure => {
+                    let structure = self.structures()?.parts().get(part)?;
+                    let kind = match structure.kind {
+                        StructureKind::Floor => Kind::Floor,
+                        StructureKind::Wall | StructureKind::Gable => Kind::Wall,
+                        StructureKind::Roof => Kind::Roof,
+                    };
+                    // Wall graph edges and floor ranges are local indices, not GUIDs.
+                    (kind, 0, signed(structure.level))
+                }
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_live_actor_uses_its_guid_and_one_cursor_request_cannot_leak_to_the_next_frame(
+    ) -> Result<()> {
+        use super::super::{demo, open_courtyard, BuildingView, LotFrameOptions, RoofVisibility};
+        use oh_render::preview::{
+            prepare_mesh, CascadeSettings, RenderTarget, SceneLight, SceneRenderer,
+        };
+
+        let api = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(api.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let gpu = (&device, &queue);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(
+            &device,
+            &preview,
+            CascadeSettings {
+                resolution: 64,
+                ..Default::default()
+            },
+        )?;
+        let target = RenderTarget::new(&device, [65, 65]);
+        let mut lot = open_courtyard(demo::courtyard(), gpu, &preview)?;
+        lot.world_origin = Some([100., 8., 200.]);
+        lot.picking = ScenePicking::new(Some(1));
+        let triangle = prepare_mesh(&oh_formats::rcol::Mesh {
+            positions: vec![[-1., 19., 0.], [1., 19., 0.], [0., 21., 0.]],
+            normals: vec![[0., 0., 1.]; 3],
+            uvs: vec![[0.5; 2]; 3],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        })?;
+        let materials = preview.bind_images(std::iter::empty());
+        lot.set_actor_mesh(7, preview.upload(&device, &triangle, &materials, &[None])?);
+        lot.set_actor_pick_owner(7, 1 << 43, -1);
+        let camera = CameraView::look_at([0., 20., 2.], [0., 20., 0.], 1., [0.1, 4.])?;
+        let options = LotFrameOptions {
+            view: BuildingView::Exterior,
+            roofs: RoofVisibility::Hidden,
+            light: SceneLight {
+                shadows: false,
+                ..Default::default()
+            },
+        };
+        let draw = |lot: &mut OpenLot| -> Result<_> {
+            lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            lot.picked()
+        };
+        assert_eq!(draw(&mut lot)?, None);
+        assert!(lot.picking.picker.is_none());
+        lot.set_pick_cursor(Some([0.5; 2]));
+        let hit = draw(&mut lot)?.context("missing actor pick")?;
+        assert_eq!(
+            (hit.kind, hit.guid, hit.level),
+            (SceneHitKind::Sim, 1 << 43, Some(-1))
+        );
+        assert_eq!(hit.world_pos, [100., 28., 200.]);
+        assert_eq!(draw(&mut lot)?, None);
+        lot.set_actor_visible(7, false);
+        lot.set_pick_cursor(Some([0.5; 2]));
+        assert_eq!(draw(&mut lot)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_cursor_inside_a_world_view_records_owners() {
+        let mut state = ScenePicking::new(None);
+        state.request(Some([0.25, 0.25]));
+        assert!(state.placements().is_none());
+        let mut state = ScenePicking::new(Some(3));
+        for cursor in [
+            None,
+            Some([-0.01, 0.]),
+            Some([0., 1.]),
+            Some([f32::NAN, 0.5]),
+        ] {
+            state.request(cursor);
+            state.surface(Surface::Street);
+            assert!(state.surfaces.is_empty());
+            assert!(state.placements().is_none());
+        }
+        state.request(Some([0., 0.]));
+        state.surface(Surface::Street);
+        assert!(state.placements().is_some());
+        assert_eq!(state.surfaces.len(), 1);
+        state.request(None);
+        assert!(state.surfaces.is_empty());
+        assert!(state.picker.is_none());
+    }
+
+    #[test]
+    fn world_point_inverts_the_displayed_lot_heading_and_preserves_signed_level() {
+        let hit = SceneHit::from_lot(
+            [11., 3., 9.],
+            std::f32::consts::FRAC_PI_2,
+            [0., 3., 4.],
+            [2., 3., 4.],
+            (SceneHitKind::Object, 1 << 43, Some(-2)),
+        );
+        assert_eq!(hit.guid, 1 << 43);
+        assert_eq!(hit.cas_id, -1);
+        assert_eq!(hit.level, Some(-2));
+        assert_eq!(hit.distance, 2.);
+        for (actual, expected) in hit.world_pos.into_iter().zip([15., 6., 7.]) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+    }
+}

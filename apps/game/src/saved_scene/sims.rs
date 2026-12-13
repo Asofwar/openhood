@@ -333,6 +333,7 @@ impl Scene {
             lot.actor_mesh_mut(id)
                 .context("missing Sim GPU geometry")?
                 .set_room_light(gpu.0, gpu.1, light)?;
+            lot.set_actor_pick_owner(id, input.guid, input.level);
             lot.set_actor_visible(id, true);
         }
         self.current = stats;

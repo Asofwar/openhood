@@ -655,7 +655,7 @@ fn prepare_batches(queue: &Queue, scene: &SceneBatches<'_>) -> Result<()> {
     Ok(())
 }
 
-fn color_pass<'a>(
+pub(super) fn color_pass<'a>(
     encoder: &'a mut CommandEncoder,
     color: &TextureView,
     depth: &TextureView,

@@ -577,6 +577,10 @@ impl Instance {
         self.has_billboard_frames != 0
     }
 
+    pub(super) fn transform_radius(&self, radius: f32) -> f32 {
+        self.transform.position_scale[3].abs() * radius
+    }
+
     /// Applies the same transform used by the vertex shader.
     pub fn transform_point(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
         let [sin, cos] = self.transform.sin_cos;
