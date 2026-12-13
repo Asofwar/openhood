@@ -1,8 +1,32 @@
 //! Read the same immutable SIMO snapshot for package, save and builder outfits.
 
+use std::{ffi::c_void, ptr::null_mut, sync::Arc};
+
+use oh_dbpf::Tgi;
+use oh_formats::objd::material_xml;
 use oh_formats::sim_presets::Appearance;
 
-use super::{managed_key_bytes, with_sim_outfit};
+use super::{managed_key, managed_key_bytes, task_string, with_sim_outfit};
+
+/// A matching CASP can occur more than once. Only the first exact key is queried.
+pub(crate) fn preset_units(handle: u32, key: Tgi) -> Option<Vec<u16>> {
+    // Preserve the snapshot across concurrent Free without holding the table
+    // lock during material decoding, XML generation or allocation.
+    let data = with_sim_outfit(handle, |loaded| Arc::clone(&loaded.data))?;
+    let index = data.parts.iter().position(|part| part.key == Some(key))?;
+    let text = if let Some(xml) = data.xml_preset(index) {
+        material_xml(&xml.xml_utf16le)
+    } else {
+        data.compiled_preset_xml(index).ok()??
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+pub(crate) fn part_preset(handle: u32, key: [u8; 16]) -> *mut c_void {
+    preset_units(handle, managed_key(key))
+        .and_then(|text| task_string(&text, 0u16).ok())
+        .map_or(null_mut(), |p| p.cast())
+}
 
 fn appearance<T: Default>(handle: u32, read: impl FnOnce(&Appearance) -> Option<T>) -> T {
     with_sim_outfit(handle, |loaded| read(&loaded.data.appearance))
@@ -71,3 +95,6 @@ pub(crate) fn blend(handle: u32, index: u32) -> [u8; 24] {
     })
     .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests;

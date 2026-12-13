@@ -66,7 +66,27 @@ pub struct Outfit {
 }
 
 impl Outfit {
-    /// Preset slots line up with parts only for a complete homogeneous list.
+    /// Look up the original XML slot even if other slots use compiled materials.
+    pub fn xml_preset(&self, part_index: usize) -> Option<&OutfitXml> {
+        self.xml.iter().find(|slot| slot.part_index == part_index)
+    }
+
+    /// Serialize a compiled slot in the outfit's original preset order.
+    /// Missing, text and empty slots have no compiled material. The outfit's
+    /// own key table takes precedence over any keys stored after the block.
+    pub fn compiled_preset_xml(&self, index: usize) -> Result<Option<Vec<u16>>, Error> {
+        let Some(slot) = self
+            .binary_presets
+            .iter()
+            .find(|slot| slot.part_index == index)
+        else {
+            return Ok(None);
+        };
+        crate::objd::compiled_preset_xml(&slot.data, &self.preset_keys)
+            .map_err(|_| Error::Invalid("SIMO binary material"))
+    }
+
+    /// The renderer currently accepts a complete homogeneous list only.
     pub fn material(
         &self,
         index: usize,
@@ -137,6 +157,8 @@ pub struct FaceBlend {
 /// A version 15 or later embedded UTF-16LE material preset.
 #[derive(Debug)]
 pub struct OutfitXml {
+    /// Slot in the combined list of text and compiled presets.
+    pub part_index: usize,
     /// Raw prefix byte; zero selects the XML form.
     pub marker: u8,
     pub xml_utf16le: Vec<u8>,
@@ -148,6 +170,8 @@ const BINARY_PRESET: u16 = 0x42;
 /// A version 15 or later compiled material preset (nonzero prefix byte).
 #[derive(Debug)]
 pub struct BinaryPreset {
+    /// Slot in the combined list of text and compiled presets.
+    pub part_index: usize,
     pub marker: u8,
     /// Property block, starting with its own u32 format word.
     pub data: Vec<u8>,
@@ -444,10 +468,10 @@ fn read_outfit_prefix(
     let mut presets = Vec::new();
     let mut binary = Vec::new();
     if version >= 15 {
-        for _ in 0..body.count()? {
+        for part_index in 0..body.count()? {
             let marker = body.byte()?;
             if marker != 0 {
-                binary.push(read_binary_preset(body, marker)?);
+                binary.push(read_binary_preset(body, marker, part_index)?);
                 continue;
             }
             let units = body.count()?;
@@ -455,6 +479,7 @@ fn read_outfit_prefix(
                 .checked_mul(2)
                 .ok_or(Error::Invalid("SIMO XML preset length"))?;
             presets.push(OutfitXml {
+                part_index,
                 marker,
                 xml_utf16le: body.take(len)?.to_vec(),
             });
@@ -471,7 +496,11 @@ fn read_outfit_prefix(
 }
 
 /// A u16 marker 0x42, a u32 block size, the block, then a u32 count of 16-byte keys.
-fn read_binary_preset(body: &mut Reader<'_>, marker: u8) -> Result<BinaryPreset, Error> {
+fn read_binary_preset(
+    body: &mut Reader<'_>,
+    marker: u8,
+    part_index: usize,
+) -> Result<BinaryPreset, Error> {
     if body.short()? != BINARY_PRESET {
         return Err(Error::Invalid("SIMO binary preset marker"));
     }
@@ -483,6 +512,7 @@ fn read_binary_preset(body: &mut Reader<'_>, marker: u8) -> Result<BinaryPreset,
         key_records.push(body.array()?);
     }
     Ok(BinaryPreset {
+        part_index,
         marker,
         data,
         key_records,

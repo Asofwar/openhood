@@ -145,11 +145,33 @@ fn reads_current_outfit_and_checks_wide_material_indices() {
 }
 
 #[test]
+fn mixed_prefix_preserves_slot_indices_for_both_material_forms() {
+    let mut parsed = presets::parse_simo(&outfit(0)).unwrap();
+    assert_eq!(parsed.xml_preset(0).unwrap().part_index, 0);
+    assert!(parsed.xml_preset(1).is_none());
+    assert!(parsed.compiled_preset_xml(0).unwrap().is_none());
+    assert!(parsed.compiled_preset_xml(usize::MAX).unwrap().is_none());
+    assert_eq!(parsed.binary_presets[0].part_index, 1);
+    assert!(parsed.compiled_preset_xml(1).is_err());
+    let mut data = 4u32.to_le_bytes().to_vec();
+    parsed.binary_presets[0].data.clone_from(&data);
+    assert!(parsed.compiled_preset_xml(1).unwrap().is_none());
+    data.extend([0, 0x19, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    parsed.binary_presets[0].data = data;
+    parsed.binary_presets[0].key_records.push([0; 16]);
+    let xml = parsed.compiled_preset_xml(1).unwrap().unwrap();
+    assert!(String::from_utf16(&xml).unwrap().contains(&format!(
+        r#"<complate name="Face" reskey="key:{}"/>"#,
+        key(types::CASP, 1)
+    )));
+}
+
+#[test]
 fn compiled_materials_require_unambiguous_slot_order_and_keys() {
     let mut parsed = presets::parse_simo(&outfit(0)).unwrap();
     assert!(
         parsed.material(0).is_none(),
-        "mixed prefix has no slot order"
+        "renderer requires a complete homogeneous prefix"
     );
     assert_eq!(parsed.preset_keys[0], Some(key(types::CASP, 1)));
     parsed.xml.clear();

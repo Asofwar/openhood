@@ -73,6 +73,47 @@ pub(crate) fn store_model_outfit(key: Tgi, casp: Tgi) -> Result<()> {
 }
 
 #[test]
+fn sim_outfit_preset_queries_copy_utf16_from_the_first_exact_part() -> Result<()> {
+    use crate::resources::outfit::preset_units;
+    let _world = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let base = Tgi {
+        type_id: types::CASP,
+        group: 1,
+        instance: 17,
+    };
+    let target = Tgi { group: 2, ..base };
+    let empty = Tgi { group: 3, ..base };
+    let mut parts = [part(base), part(target), part(target), part(empty)];
+    parts[0].preset = "other group".encode_utf16().collect();
+    parts[1].preset =
+        r#"<preset><complate name="Test"><value key="Label" value="Ω🌱"/></complate></preset>"#
+            .encode_utf16()
+            .collect();
+    parts[2].preset = "second match".encode_utf16().collect();
+    let package = Arc::new(Package::from_bytes(PackageWriter::new().finish()?)?);
+    let _scope = save_resource_scope::mount_saved_world(package, None, None)?;
+    store(KEY, fixture(&parts))?;
+    let outfit_key = resources::managed_key_bytes(Some(KEY));
+    let handle = resources::sim_outfit_load(outfit_key);
+    assert_ne!(handle, 0);
+    assert_eq!(uncache(outfit_key), 1);
+    let query = |part| preset_units(handle, part);
+    assert!(query(empty).is_none());
+    assert!(query(Tgi {
+        instance: 18,
+        ..target
+    })
+    .is_none());
+    let units = query(target).expect("matching preset");
+    resources::sim_outfit_free(handle);
+    assert!(query(target).is_none());
+    let xml = String::from_utf16(&units)?;
+    assert!(xml.starts_with("<?xml"));
+    assert!(xml.contains(r#"<value key="Label" value="Ω🌱"/>"#));
+    Ok(())
+}
+
+#[test]
 fn sim_outfit_getters_share_package_and_builder_semantics() -> Result<()> {
     use crate::resources::outfit::*;
     let _world = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
