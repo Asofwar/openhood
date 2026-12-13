@@ -1349,6 +1349,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
                 "crate::saved_native_reader::lot_terrain::set_height(_arg0, _arg1, _arg2, _arg3)",
             ),
+            ("ScriptCore.World", "World_IsCameraRoutableImpl") => (
+                Scalar("i8"), &[Scalar("f32"), Scalar("f32")],
+                "i8::from(crate::saved_native_reader::lot_queries::camera_routable(_arg0, _arg1))",
+            ),
             ("ScriptCore.World", "World_GetLevelHeightImpl") => (
                 Scalar("f32"), &[Scalar("f32"), Scalar("f32"), Scalar("i32")],
                 "crate::saved_native_reader::lot_queries::level_height(_arg0, _arg1, _arg2)",
@@ -3993,6 +3997,13 @@ mod tests {
                 "i8",
                 json!([{"name": "object", "kind": "u64"}, {"name": "near", "kind": "u64"}, {"name": "lot", "kind": "u64"}, {"name": "position", "kind": "ptr"}, {"name": "rotation", "kind": "ptr"}]),
                 "find_special_lot_location(_arg0, _arg1, _arg2, _arg3, _arg4)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsCameraRoutableImpl",
+                "i8",
+                json!([{"name": "x", "kind": "f32"}, {"name": "z", "kind": "f32"}]),
+                "lot_queries::camera_routable(_arg0, _arg1)",
             ),
             (
                 "ScriptCore.World",
