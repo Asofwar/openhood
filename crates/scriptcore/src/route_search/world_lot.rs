@@ -172,6 +172,31 @@ impl LotView {
         })
     }
 
+    /// Transform the centre of a signed lot tile at the requested storey.
+    pub(crate) fn world_tile_center(
+        &self,
+        [tile_x, tile_z]: [i32; 2],
+        level: i8,
+        terrain: impl FnOnce([f32; 2]) -> f32,
+    ) -> Result<[f32; 3], Unsupported> {
+        let x = tile_x as f32 + 0.5;
+        let z = tile_z as f32 + 0.5;
+        let point = LotPoint { x, y: 0., z };
+        let y = if self.contains(point) {
+            self.floor(point, i32::from(level))? as f32
+        } else {
+            let height = terrain(self.world_xz([x, z]));
+            (height - self.origin[1]) + 3.0 * f32::from(level)
+        };
+        // The vector transform adds the origin before the sine terms. The
+        // terrain lookup above uses the other rounding order of world_xz.
+        Ok([
+            (self.cos * x + self.origin[0]) + self.sin * z,
+            y + self.origin[1],
+            (self.cos * z + self.origin[2]) - self.sin * x,
+        ])
+    }
+
     /// Test the closed bounds `0 <= x <= width` and `0 <= z <= depth`.
     pub(crate) fn contains(&self, point: LotPoint) -> bool {
         let width = self.width as i32 as f32;
@@ -671,6 +696,35 @@ pub(crate) mod tests {
         assert_eq!(
             lot.corners(),
             [[4., 20.], [10., 20.], [10., 17.], [4., 17.]]
+        );
+    }
+
+    #[test]
+    fn world_tile_center_interpolates_local_floors_before_rotation() {
+        let mut lot = view(2., [0; 2]);
+        lot.origin = [10., 5., 20.];
+        lot.sin = 1.;
+        lot.cos = 0.;
+        let point = |level| lot.world_tile_center([0, 1], level, |_| unreachable!());
+        assert_eq!(point(0), Ok([11.5, 6., 19.5]));
+        assert_eq!(point(-2), Ok([11.5, 0., 19.5]));
+        assert_eq!(point(3), Ok([11.5, 14., 19.5]));
+    }
+
+    #[test]
+    fn world_tile_center_outside_uses_terrain_and_signed_level_without_clamping() {
+        let mut lot = view(0., [0; 2]);
+        lot.heights = None;
+        assert_eq!(
+            lot.world_tile_center([-1, 2], -1, |coords| {
+                assert_eq!(coords, [-0.5, 2.5]);
+                17.5
+            }),
+            Ok([-0.5, 14.5, 2.5])
+        );
+        assert_eq!(
+            lot.world_tile_center([0, 0], 0, |_| unreachable!()),
+            Err(Unsupported)
         );
     }
 
