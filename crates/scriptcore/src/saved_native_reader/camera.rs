@@ -1,9 +1,12 @@
-use crate::saved_camera::{ManualCameraView, SavedCameraView, ScreenCameraPlanes};
+use crate::saved_camera::{
+    ManualCameraView, SavedCameraFrame, SavedCameraView, ScreenCameraPlanes,
+};
 
 use super::{record_initialization_stub, record_unimplemented_in, Reader, READERS};
 use std::sync::OnceLock;
 
 pub(crate) mod map;
+pub(crate) mod shake;
 pub(super) mod transition;
 mod visibility;
 pub(crate) use visibility::distant_clip_planes;
@@ -341,6 +344,34 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v1(out: *mut SavedCameraView)
         return 0;
     };
     unsafe { out.write_unaligned(view) };
+    1
+}
+
+/// Copies the script pose and the current lens displacement atomically.
+///
+/// # Safety
+///
+/// A non-null `out` must be writable for one `SavedCameraFrame`.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_get_saved_camera_v2(out: *mut SavedCameraFrame) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return 0;
+    };
+    let Some(pose) = reader.applied_camera else {
+        return 0;
+    };
+    let frame = SavedCameraFrame {
+        pose,
+        projection_offset: reader.camera_shake.offset,
+    };
+    unsafe { out.write_unaligned(frame) };
     1
 }
 

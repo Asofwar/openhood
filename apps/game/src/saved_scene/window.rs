@@ -18,8 +18,8 @@ use oh_ui::{
 };
 
 use super::{
-    hud, sims::Focus, CompletedSavedFrame, SavedCameraView, SavedSceneRenderer, Status,
-    WgpuSetupExisting,
+    hud, sims::Focus, CompletedSavedFrame, SavedCameraFrame, SavedCameraView, SavedSceneRenderer,
+    Status, WgpuSetupExisting,
 };
 
 /// Shared only by the window and the saved-lot render worker. Detail requests
@@ -139,9 +139,11 @@ impl Viewport {
     pub(super) fn prepare(
         &mut self,
         lot: &OpenLot,
-        pose: Option<SavedCameraView>,
+        frame: Option<SavedCameraFrame>,
         focus: Option<Focus>,
     ) -> Result<(&RenderTarget, CameraView, BuildingView)> {
+        // An optical displacement alone must not reset a user's free camera.
+        let pose = frame.map(|frame| frame.pose);
         let (target, _) = self
             .image
             .as_ref()
@@ -212,6 +214,8 @@ impl Viewport {
                 .context("active lot has no camera")?
                 .view(target.size)?,
         };
+        let camera =
+            camera.with_projection_offset(frame.map_or([0.; 2], |f| f.projection_offset))?;
         if let Some(manual) = &mut self.manual {
             let view = if self.free_camera {
                 let (eye, target) = lot

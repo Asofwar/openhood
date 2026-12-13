@@ -161,6 +161,8 @@ pub(crate) struct Reader {
     camera_map: bool,
     #[cfg(native_stubs)]
     camera_transition: camera::transition::Transition,
+    #[cfg(native_stubs)]
+    camera_shake: camera::shake::Shake,
     /// Camera mode tuning the scripts loaded, by `Camera_LoadTuning` type.
     #[cfg(native_stubs)]
     camera_tuning: BTreeMap<u32, camera::CameraTuning>,
@@ -607,6 +609,8 @@ impl SavedNativeReader {
             camera_map: false,
             #[cfg(native_stubs)]
             camera_transition: camera::transition::Transition::default(),
+            #[cfg(native_stubs)]
+            camera_shake: camera::shake::Shake::default(),
             #[cfg(native_stubs)]
             camera_tuning: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -3111,6 +3115,7 @@ pub(crate) fn process_sound_completions() {
             reader.world.advance_material_blends(seconds);
             target_lost = camera::update_follow(reader);
             zoom_event = camera::map::advance(reader, seconds);
+            camera::shake::advance(reader, seconds);
             swarm::attachment::refresh(reader);
             let global = reader.global_object_group;
             let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());

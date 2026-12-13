@@ -1,6 +1,6 @@
 //! Applied world-space camera pose for the live game renderer.
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct SavedCameraView {
     pub eye: [f32; 3],
@@ -11,6 +11,19 @@ pub struct SavedCameraView {
 pub type GetSavedCameraV1 = unsafe extern "C" fn(*mut SavedCameraView) -> i32;
 
 pub const GET_SAVED_CAMERA_SYMBOL_V1: &[u8] = b"openhood_get_saved_camera_v1\0";
+
+/// One coherent scene sample. Offset is the position of the projection
+/// window's centre in the camera plane at unit depth, in right/up order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct SavedCameraFrame {
+    pub pose: SavedCameraView,
+    pub projection_offset: [f32; 2],
+}
+
+pub type GetSavedCameraV2 = unsafe extern "C" fn(*mut SavedCameraFrame) -> i32;
+
+pub const GET_SAVED_CAMERA_SYMBOL_V2: &[u8] = b"openhood_get_saved_camera_v2\0";
 
 /// Inward-facing unit planes in world coordinates. A point is inside a plane
 /// when the dot product with its first three entries plus the fourth is nonnegative.

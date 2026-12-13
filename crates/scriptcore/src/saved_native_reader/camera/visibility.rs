@@ -47,7 +47,12 @@ impl Projection {
         })
     }
 
-    fn frustum(self, camera: SavedCameraView, map: bool) -> Option<ScreenCameraPlanes> {
+    fn frustum(
+        self,
+        camera: SavedCameraView,
+        map: bool,
+        [x, y]: [f32; 2],
+    ) -> Option<ScreenCameraPlanes> {
         let direction = difference(camera.target, camera.eye);
         let focus = length(direction);
         let [near, far] = if map {
@@ -75,10 +80,10 @@ impl Projection {
             planes: [
                 plane(forward, near),
                 plane(forward.map(|v| -v), -far),
-                side(right, horizontal, 1.),
-                side(right, horizontal, -1.),
-                side(up, vertical, 1.),
-                side(up, vertical, -1.),
+                side(right, horizontal - x, 1.),
+                side(right, horizontal + x, -1.),
+                side(up, vertical - y, 1.),
+                side(up, vertical + y, -1.),
             ],
         };
         valid(planes).then_some(planes)
@@ -139,10 +144,12 @@ impl Visibility {
     fn script_view(
         &self,
         camera: SavedCameraView,
-        map: bool,
+        reader: &Reader,
     ) -> Result<ScreenCameraPlanes, Unsupported> {
         self.projection
-            .and_then(|projection| projection.frustum(camera, map))
+            .and_then(|projection| {
+                projection.frustum(camera, reader.camera_map, reader.camera_shake.offset)
+            })
             .ok_or(Unsupported)
     }
 }
@@ -266,7 +273,7 @@ pub(in crate::saved_native_reader) fn sphere_on_screen(
     let visibility = &reader.camera_visibility;
     let view = match (visibility.manual, reader.applied_camera) {
         (Some(manual), _) => manual,
-        (None, Some(camera)) => visibility.script_view(camera, reader.camera_map)?,
+        (None, Some(camera)) => visibility.script_view(camera, reader)?,
         (None, None) => return Ok(false),
     };
     if !center.into_iter().all(f32::is_finite) || !radius.is_finite() || radius < 0. {
@@ -286,9 +293,7 @@ pub(super) fn steering_visible(reader: &Reader, guid: u64) -> Result<bool, Unsup
     if !sphere.in_steering_range(camera.eye) {
         return Ok(false);
     }
-    let view = reader
-        .camera_visibility
-        .script_view(camera, reader.camera_map)?;
+    let view = reader.camera_visibility.script_view(camera, reader)?;
     Ok(sphere.intersects(view))
 }
 

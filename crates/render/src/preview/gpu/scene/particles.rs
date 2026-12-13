@@ -36,15 +36,12 @@ pub struct ParticleVelocityBasis {
 impl ParticleVelocityBasis {
     /// Camera-aligned Swarm basis. U increases opposite Q, V opposite P.
     pub fn camera_axes(camera: &CameraView) -> Result<[[f32; 3]; 2]> {
-        let axes = Mat4::from_cols_array_2d(&camera.matrix).transpose();
-        let right = axes
-            .x_axis
-            .truncate()
+        // An off-centre lens shifts the image without rotating billboards.
+        let [right, up] = camera.view_axes;
+        let right = right
             .try_normalize()
             .context("invalid particle camera X axis")?;
-        let up = axes
-            .y_axis
-            .truncate()
+        let up = up
             .try_normalize()
             .context("invalid particle camera Y axis")?;
         Ok([(-right).to_array(), up.to_array()])
@@ -323,6 +320,15 @@ impl ParticlePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_camera_axes_do_not_rotate_with_projection_offset() -> Result<()> {
+        let view = CameraView::look_at([2., 4., 3.], [5., 1., -7.], 1.8, [0.2, 80.])?;
+        let axes = ParticleVelocityBasis::camera_axes(&view)?;
+        let shifted = view.with_projection_offset([0.08, -0.07])?;
+        assert_eq!(ParticleVelocityBasis::camera_axes(&shifted)?, axes);
+        Ok(())
+    }
 
     #[test]
     fn ribbon_uv_runs_along_the_path_and_preserves_both_edge_colors() {

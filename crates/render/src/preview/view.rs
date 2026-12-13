@@ -228,6 +228,7 @@ pub struct CameraView {
     eye: [f32; 3],
     target: [f32; 3],
     pub(super) matrix: [[f32; 4]; 4],
+    pub(super) view_axes: [Vec3; 2],
     pub(super) direction: Vec3,
     pub(super) aspect: f32,
     pub(super) fov_y: f32,
@@ -347,11 +348,13 @@ impl CameraView {
         depths: [f32; 2],
         matrix: Mat4,
     ) -> Self {
+        let rows = matrix.transpose();
         let matrix = matrix.to_cols_array_2d();
         Self {
             eye: eye.to_array(),
             target: target.to_array(),
             matrix,
+            view_axes: [rows.x_axis.truncate(), rows.y_axis.truncate()],
             direction,
             aspect,
             fov_y,
@@ -363,6 +366,29 @@ impl CameraView {
             bloom_high_resolution: None,
             sun_color: None,
         }
+    }
+
+    /// Moves the perspective window right and up at unit depth. The scene
+    /// moves in the opposite direction. The eye, focus and pose axes stay put.
+    pub fn with_projection_offset(mut self, offset: [f32; 2]) -> Result<Self> {
+        if offset == [0.; 2] {
+            return Ok(self);
+        }
+        let height = 2. * (self.fov_y * 0.5).tan();
+        let extent = [height * self.aspect, height];
+        let shift: [f32; 2] = std::array::from_fn(|i| {
+            let low = offset[i] - 0.5 * extent[i];
+            let high = low + extent[i];
+            (high + low) / (high - low)
+        });
+        // Subtract the optical centre from clip XY before division by W.
+        for column in &mut self.matrix {
+            column[0] -= shift[0] * column[3];
+            column[1] -= shift[1] * column[3];
+        }
+        self.frustum = ViewFrustum::from_projection(self.matrix);
+        ensure!(self.frustum.is_some(), "invalid camera projection offset");
+        Ok(self)
     }
 
     /// Enables terrain fog in the main color pass for this camera.
@@ -620,6 +646,36 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_offset_preserves_pose_and_depth_and_shifts_the_frustum() -> Result<()> {
+        let camera = CameraView::look_at_with_horizontal_fov(
+            [0.; 3],
+            [0., 0., -10.],
+            2.,
+            [0.25, 30.],
+            std::f32::consts::FRAC_PI_2,
+        )?;
+        let matrix = camera.matrix;
+        let camera = camera.with_projection_offset([0.; 2])?;
+        assert_eq!(camera.matrix, matrix);
+        assert!(!camera.sphere_visible([11., 0., -10.], 0.));
+        let camera = camera.with_projection_offset([0.25, -0.125])?;
+        assert_eq!(camera.eye(), [0.; 3]);
+        assert_eq!(camera.target(), [0., 0., -10.]);
+        assert!(camera.sphere_visible([11., 0., -10.], 0.));
+        assert!(!camera.sphere_visible([-9., 0., -10.], 0.));
+        for depth in [1., 10.] {
+            let point = Vec4::new(0., 0., -depth, 1.);
+            let before = Mat4::from_cols_array_2d(&matrix) * point;
+            let after = Mat4::from_cols_array_2d(&camera.matrix) * point;
+            assert_eq!([after.z, after.w], [before.z, before.w]);
+            assert!((after.x / after.w + 0.25).abs() < 1e-6);
+            assert!((after.y / after.w - 0.25).abs() < 1e-6);
+        }
+        assert!(camera.with_projection_offset([f32::NAN, 0.]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn meteor_transform_carries_a_full_basis_without_room_lighting() {

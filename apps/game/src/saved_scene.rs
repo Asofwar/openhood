@@ -19,8 +19,8 @@ use oh_scriptcore::{
     lot_focus::{GetLotFocusV1, LotFocusV1, GET_LOT_FOCUS_SYMBOL_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
     saved_camera::{
-        GetSavedCameraV1, GetWallCutawayFocusV1, SavedCameraView, GET_SAVED_CAMERA_SYMBOL_V1,
-        GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
+        GetSavedCameraV2, GetWallCutawayFocusV1, SavedCameraFrame, SavedCameraView,
+        GET_SAVED_CAMERA_SYMBOL_V2, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
     SavedLotSelection,
@@ -92,7 +92,7 @@ struct LiveSceneSources {
     pick: pick::Source,
     focus: GetLotFocusV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
-    camera: GetSavedCameraV1,
+    camera: GetSavedCameraV2,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
     submission: Option<SubmissionMarker>,
@@ -115,8 +115,8 @@ impl LiveSceneSources {
             )
         }
         .context("find the live clock frame visitor")?;
-        // SAFETY: the DLL's versioned camera export writes one SavedCameraView.
-        let camera = *unsafe { library.get::<GetSavedCameraV1>(GET_SAVED_CAMERA_SYMBOL_V1) }
+        // SAFETY: the DLL's versioned camera export writes one SavedCameraFrame.
+        let camera = *unsafe { library.get::<GetSavedCameraV2>(GET_SAVED_CAMERA_SYMBOL_V2) }
             .context("find the active world camera")?;
         // SAFETY: the versioned export traces a borrowed batch in the active reader.
         let photo_trace = *unsafe {
@@ -164,16 +164,13 @@ impl LiveSceneSources {
         }
     }
 
-    fn applied_camera(self) -> Result<Option<SavedCameraView>> {
-        let mut pose = SavedCameraView {
-            eye: [0.; 3],
-            target: [0.; 3],
-        };
+    fn applied_camera(self) -> Result<Option<SavedCameraFrame>> {
+        let mut frame = SavedCameraFrame::default();
         // SAFETY: the output lives through this synchronous call and the worker
         // is joined before the library containing the export can be released.
-        match unsafe { (self.camera)(&mut pose) } {
+        match unsafe { (self.camera)(&mut frame) } {
             0 => Ok(None),
-            1 => Ok(Some(pose)),
+            1 => Ok(Some(frame)),
             status => anyhow::bail!("cannot read the saved camera (status {status})"),
         }
     }
@@ -883,7 +880,7 @@ impl SavedSceneRenderer {
         lot.set_focus_visibility(focus.map_or(true, |state| {
             state.visible(lot_id, lot.houseboat, focused_houseboat)
         }));
-        let pose = match live {
+        let frame = match live {
             Some((sources, Some(_))) => sources.applied_camera()?,
             _ => None,
         };
@@ -923,10 +920,12 @@ impl SavedSceneRenderer {
         lot.set_slot_models(&self.device, &self.preview, &slots, &mut created)?;
         lot.set_created_models(&self.device, &created)?;
         let (target, camera, view) = if let Some(viewport) = &mut viewport {
-            viewport.prepare(lot, pose, focus)?
+            viewport.prepare(lot, frame, focus)?
         } else {
-            let camera = match pose {
-                Some(pose) => lot.view_from_world_pose(pose.eye, pose.target, self.target.size)?,
+            let camera = match frame {
+                Some(frame) => lot
+                    .view_from_world_pose(frame.pose.eye, frame.pose.target, self.target.size)?
+                    .with_projection_offset(frame.projection_offset)?,
                 None => lot.start.view(self.target.size)?,
             };
             (&self.target, camera, BuildingView::Exterior)
