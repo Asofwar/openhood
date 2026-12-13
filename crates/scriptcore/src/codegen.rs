@@ -1015,6 +1015,10 @@ fn native_forwarder(
                 Pointer, &[AbiKind::WideString],
                 "crate::hair_color::extract(unsafe { crate::native::read_string(_arg0, usize::MAX) })",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_InjectHairColorsImpl") => (
+                Pointer, &[Scalar("u32"), AbiKind::Aggregate(72), AbiKind::WideString, Pointer],
+                "crate::hair_color::inject(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) }, unsafe { crate::native::color_words(_arg3) })",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_ApplyPresetToPartImpl") => (
                 Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(72), AbiKind::WideString],
                 "i8::from(crate::sim_builder::apply_preset::apply(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) }))",
@@ -3183,6 +3187,27 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::saved_native_reader::detach_from_parent(_arg0)"));
+    }
+
+    #[test]
+    fn hair_color_injection_forwards_the_builder_part_preset_and_counted_words() {
+        let mut row = import(
+            0x0600_0012,
+            "Sims3Common.dll",
+            "CASUtils_InjectHairColorsImpl",
+            "ptr",
+        );
+        row["assembly"] = json!("ScriptCore");
+        row["class"] = json!("ScriptCore.CASUtils");
+        row["arguments"] = json!([
+            {"name":"builder","kind":"u32"}, {"name":"part","kind":"aggregate:72"},
+            {"name":"preset","kind":"wstr"}, {"name":"colors","kind":"ptr"}
+        ]);
+        let generated = generate_stubs(&json!([row]).to_string()).unwrap();
+        let source = generated.rust_source;
+        assert!(source.contains("crate::hair_color::inject(_arg0, _arg1.0,"));
+        assert!(source.contains("crate::native::read_string(_arg2, usize::MAX)"));
+        assert!(source.contains("crate::native::color_words(_arg3)"));
     }
 
     #[test]

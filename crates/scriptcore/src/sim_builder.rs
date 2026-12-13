@@ -114,6 +114,10 @@ fn with<R: Default>(handle: u32, apply: impl FnOnce(&mut Builder) -> R) -> R {
         .unwrap_or_default()
 }
 
+pub(crate) fn is_live(handle: u32) -> bool {
+    with(handle, |_| true)
+}
+
 pub(crate) fn set_age_gender_species(handle: u32, flags: u32) {
     with(handle, |b| b.set_age_gender_species(flags));
 }

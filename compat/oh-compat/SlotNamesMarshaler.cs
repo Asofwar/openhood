@@ -26,7 +26,7 @@ namespace OpenHood.Compat
                 return bytes;
             if (cookie == "object-ids")
                 return objects;
-            if (cookie == "slot-input")
+            if (cookie == "slot-input" || cookie == "color-input")
                 return input;
             if (cookie == "slot-children")
                 return children;
@@ -41,7 +41,7 @@ namespace OpenHood.Compat
         public object MarshalNativeToManaged(IntPtr buffer)
         {
             if (IsInput)
-                throw new NotSupportedException("Route array arguments are input only.");
+                throw new NotSupportedException("Array arguments are input only.");
             if (buffer == IntPtr.Zero)
                 return null;
             try

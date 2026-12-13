@@ -12,7 +12,9 @@ use oh_formats::{
     types,
 };
 
-use super::{next_random, parts::Material, with, BUILDERS};
+#[cfg(test)]
+use super::with;
+use super::{next_random, parts::Material, BUILDERS};
 use crate::resources;
 use template::Template;
 
@@ -36,11 +38,15 @@ pub(crate) fn apply(handle: u32, part: [u8; 72], xml: Option<Vec<u16>>) -> bool 
     let Some(xml) = xml else {
         return false;
     };
+    apply_design(handle, part, &xml)
+}
+
+pub(crate) fn apply_design(handle: u32, part: [u8; 72], xml: &[u16]) -> bool {
     let key = resources::managed_key(part[..16].try_into().expect("CASPart key"));
     apply_with(
         handle,
         key,
-        &xml,
+        xml,
         |key| {
             let vfs = resources::player_vfs().ok()?;
             let data = vfs.read(&vfs.get(&key)?).ok()?;
@@ -69,7 +75,7 @@ fn apply_with(
     load: impl Fn(Tgi) -> Option<CompNode>,
     occupied: impl Fn(&Tgi) -> bool,
 ) -> bool {
-    if !with(handle, |_| true) {
+    if !super::is_live(handle) {
         return false;
     }
     // Load all templates without holding the builder lock.

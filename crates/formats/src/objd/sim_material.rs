@@ -9,7 +9,7 @@ use super::{ComplateString, Error, Reader};
 use crate::character_materials::{Complate, Pattern};
 
 mod xml;
-pub use xml::{material_value_words, material_xml};
+pub use xml::{material_value_words, material_xml, replace_material_colors};
 
 struct Node {
     template: Option<Tgi>,
