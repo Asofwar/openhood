@@ -43,7 +43,23 @@ internal static class CasModelBridgeTests
             throw new Exception("Model callback missed the original 64-bit owner.");
         if ((IntPtr)Call("Retain", IntPtr.Zero) != IntPtr.Zero)
             throw new Exception("Unexpected delegate for the immediate path.");
-        Console.WriteLine("Model callback lifetime and cancellation passed.");
+        last = 0;
+        Action<ulong, object, int, bool> cleared = (id, result, type, reset) =>
+        {
+            if (result is bool && !(bool)result && type == 4 && !reset)
+                last = id;
+        };
+        IntPtr pointer = Marshal.GetIUnknownForObject(cleared);
+        try
+        {
+            if ((int)Call("Cleared", pointer, actor) != 1 || last != actor)
+                throw new Exception("Wrong SimBuilder clear result type or task identity.");
+        }
+        finally
+        {
+            Marshal.Release(pointer);
+        }
+        Console.WriteLine("Model callback lifetime, cancellation and SimBuilder clear passed.");
         return 0;
     }
 }
