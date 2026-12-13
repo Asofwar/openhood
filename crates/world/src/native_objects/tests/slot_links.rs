@@ -188,6 +188,32 @@ fn detach_without_a_resolved_pose_keeps_the_live_link() -> Result<()> {
 }
 
 #[test]
+fn parent_destruction_releases_bone_and_slot_children_and_resolves_their_subtrees() -> Result<()> {
+    let mut world = NativeObjects::from_saved_with_slots(
+        [
+            owner(1),
+            child(2, 1, SEAT, [0, 1]),
+            child(3, 2, SEAT, [1, 0]),
+            child(4, 1, SEAT, [1, 0]),
+        ],
+        [((1, SEAT), SLOT), ((2, SEAT), SLOT)],
+    )?;
+    assert_eq!(world.detach_from_parent(2), None);
+    assert!(world.world_pose(3).is_none());
+    assert_eq!(world.slot_occupant(1, SEAT), Some(4));
+    assert_eq!(world.release_children(1), Some(vec![2, 4]));
+    assert_eq!(world.slot_occupant(1, SEAT), None);
+    assert_eq!(world.slot_occupant(2, SEAT), Some(3));
+    assert!(world.remove_saved_leaf(world.handle_for_guid(1).unwrap()));
+    assert_eq!(world.world_pose(2).unwrap().position, [1., 2., 3.]);
+    assert_eq!(world.world_pose(4).unwrap().position, [1., 2., 3.]);
+    assert_eq!(world.world_pose(3).unwrap().position, [4., 6., 3.]);
+    assert_eq!(world.set_saved_position(2, [0.; 3]), Some(true));
+    assert_eq!(world.world_pose(3).unwrap().position, [3., 4., 0.]);
+    Ok(())
+}
+
+#[test]
 fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> Result<()> {
     use crate::native_objects::appearance::Appearance;
     let mut world = NativeObjects::from_saved([owner(1), child(2, 1, SEAT, [1, 0])])?;

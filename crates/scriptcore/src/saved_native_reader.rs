@@ -2245,6 +2245,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     );
     let remove_proxy = object.managed_record.is_some();
     let sacs = object.sacs;
+    slot_links::release_children(reader, guid)?;
     ensure!(
         reader.world.remove_saved_leaf(handle),
         "saved object has attached children"

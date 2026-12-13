@@ -398,6 +398,12 @@ impl Scene {
         Ok(())
     }
 
+    pub(super) fn forget_attachment(&mut self, guid: u64) {
+        if let Some(instance) = self.instances.get_mut(&guid) {
+            instance.attachment = None;
+        }
+    }
+
     pub(super) fn release_pose(&self, world: &NativeObjects, guid: u64) -> Option<ParticlePose> {
         let effect = world.effect(guid)?;
         let instance = self.instances.get(&guid)?;

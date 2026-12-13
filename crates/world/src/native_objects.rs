@@ -1302,16 +1302,20 @@ fn resolve_world_poses(
                 if parent.flags[1] != 0 {
                     return None;
                 }
-                let holder = poses[index_for(parent.guid)].as_ref()?;
                 let slot = by_slot.get(&(parent.guid, parent.slot_hash))?.as_ref()?;
-                let pose = holder.child(slot, local);
-                if finite_matrix(&pose.matrix) {
+                // An unresolved ancestor can leave its own slot when its parent
+                // is destroyed. Keep the static edges below it for that update.
+                let pose = poses[index_for(parent.guid)].map(|holder| holder.child(slot, local));
+                if pose
+                    .as_ref()
+                    .map_or(true, |pose| finite_matrix(&pose.matrix))
+                {
                     children
                         .entry(by_guid[&parent.guid])
                         .or_default()
                         .push((by_guid[&guid], *slot));
                 }
-                Some(pose)
+                pose
             })
             .filter(|pose| finite_matrix(&pose.matrix));
     }

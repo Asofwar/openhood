@@ -90,11 +90,32 @@ fn own_location(reader: &Reader, guid: u64) -> Option<SavedPlacedLocation> {
     Some(SavedPlacedLocation { lot, level, room })
 }
 
+#[cfg(native_stubs)]
+pub(super) fn release_children(reader: &mut Reader, owner: u64) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let children = reader
+        .world
+        .release_children(owner)
+        .context("cannot release the destroyed object's slot links")?;
+    for guid in children {
+        after_detach(reader, guid);
+    }
+    Ok(())
+}
+
 pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
     if !reader.world.detach_from_parent(guid)? {
         return Some(false);
     }
+    after_detach(reader, guid);
+    Some(true)
+}
+
+fn after_detach(reader: &mut Reader, guid: u64) {
     reader.query_revision = reader.query_revision.wrapping_add(1);
+    #[cfg(native_stubs)]
+    reader.particle_scene.forget_attachment(guid);
     let placed = own_location(reader, guid);
     #[cfg(native_stubs)]
     let seasons = crate::resources::installed_product_flags() & 0x8000 != 0;
@@ -130,7 +151,6 @@ pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
             );
         }
     }
-    Some(true)
 }
 
 #[cfg(test)]
