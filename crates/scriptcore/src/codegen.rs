@@ -1776,6 +1776,11 @@ fn native_forwarder(
                 &[AbiKind::Aggregate(16)],
                 "crate::resources::resource_exists(_arg0.0)",
             ),
+            ("ScriptCore.World", "World_DeleteTravelDBResource") => (
+                Scalar("i8"),
+                &[AbiKind::Aggregate(16)],
+                "crate::photo_resource::delete(_arg0.0)",
+            ),
             ("ScriptCore.UIManager", "UIManager_GetSaveGameMetadataImpl") => (
                 Pointer,
                 &[AbiKind::WideString, Pointer, Pointer],
@@ -3623,6 +3628,13 @@ mod tests {
                 "void",
                 json!([{"name":"window", "kind":"u32"}, {"name":"height", "kind":"i32"}]),
                 "crate::windows::text_auto_size(_arg0, _arg1 != 0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_DeleteTravelDBResource",
+                "i8",
+                json!([{"name":"key", "kind":"aggregate:16"}]),
+                "crate::photo_resource::delete(_arg0.0)",
             ),
         ] {
             let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);

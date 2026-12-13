@@ -9,10 +9,16 @@ use oh_formats::{saved_outfits, types};
 
 use crate::{sky_time::SkyTimes, world_name::WorldIdentity};
 
+#[derive(Clone)]
+enum Resource {
+    Bytes(Arc<[u8]>),
+    Entry(Arc<Package>, usize),
+}
+
 struct SavedWorld {
     package: Arc<Package>,
     entries: HashMap<Tgi, usize>,
-    photos: HashMap<Tgi, Arc<[u8]>>,
+    photos: HashMap<Tgi, Resource>,
     identity: Option<WorldIdentity>,
     sky_times: Option<SkyTimes>,
     /// File name of the package the world was read from, as TS3W's resource
@@ -35,6 +41,31 @@ impl Drop for SavedWorldMount {
     fn drop(&mut self) {
         let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
         *mounted = None;
+    }
+}
+
+#[cfg(native_stubs)]
+impl SavedWorldMount {
+    /// Retain only indexed memory photographs. Decoding runs on first access.
+    pub(crate) fn add_travel_photos(&self, package: Arc<Package>) -> Result<()> {
+        let mut mounted = SAVED_WORLD
+            .lock()
+            .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
+        let world = mounted
+            .as_mut()
+            .context("no active world for travel photos")?;
+        for (index, entry) in package.entries().iter().enumerate() {
+            if crate::photo_resource::is_photo(&entry.tgi)
+                && entry.has_stream()
+                && !world.entries.contains_key(&entry.tgi)
+            {
+                world
+                    .photos
+                    .entry(entry.tgi)
+                    .or_insert_with(|| Resource::Entry(package.clone(), index));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -210,6 +241,16 @@ pub(crate) fn active_package() -> Result<Option<Arc<Package>>> {
     Ok(mounted.as_ref().map(|world| Arc::clone(&world.package)))
 }
 
+/// Remove only a key from the live travel database. In-flight reads own their data.
+#[cfg(native_stubs)]
+pub(crate) fn delete_photo(key: &Tgi) -> bool {
+    SAVED_WORLD.lock().is_ok_and(|mut mounted| {
+        mounted
+            .as_mut()
+            .is_some_and(|world| world.photos.remove(key).is_some())
+    })
+}
+
 /// Publish the complete image atomically in the world that requested it.
 #[cfg(native_stubs)]
 pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, bytes: Vec<u8>) -> Result<Tgi> {
@@ -227,7 +268,7 @@ pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, bytes: Vec<u8>) ->
     {
         key.instance = key.instance.wrapping_add(1);
     }
-    world.photos.insert(key, data);
+    world.photos.insert(key, Resource::Bytes(data));
     Ok(key)
 }
 
@@ -240,26 +281,22 @@ pub(crate) fn with_resource<R>(
         let mounted = SAVED_WORLD
             .lock()
             .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
-        if let Some(photo) = mounted
-            .as_ref()
-            .and_then(|world| world.photos.get(key))
-            .cloned()
-        {
-            drop(mounted);
-            return read(&photo).map(Some);
-        }
         mounted.as_ref().and_then(|world| {
             world
                 .entries
                 .get(key)
-                .map(|&index| (Arc::clone(&world.package), index))
+                .map(|&index| Resource::Entry(Arc::clone(&world.package), index))
+                .or_else(|| world.photos.get(key).cloned())
         })
     };
-    let Some((package, index)) = resource else {
-        return saved_outfit(key).map(|bytes| read(&bytes)).transpose();
-    };
-    let bytes = package.read(&package.entries()[index])?;
-    read(&bytes).map(Some)
+    match resource.or_else(|| saved_outfit(key).map(Resource::Bytes)) {
+        Some(Resource::Entry(package, index)) => {
+            let bytes = package.read(&package.entries()[index])?;
+            read(&bytes).map(Some)
+        }
+        Some(Resource::Bytes(bytes)) => read(&bytes).map(Some),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]

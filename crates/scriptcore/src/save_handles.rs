@@ -250,6 +250,9 @@ fn read_saved_objects(id: u32) -> Result<()> {
         }
     };
     let mount = save_resource_scope::mount_saved_world(package, world_identity, sky_times)?;
+    if let Some(travel) = slot.travel_database() {
+        mount.add_travel_photos(travel)?;
+    }
     save_resource_scope::set_file_name(slot.active_world_file_name());
     if let Some(staged) = &native_reader {
         if let Err(error) = staged
