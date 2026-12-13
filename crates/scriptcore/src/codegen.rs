@@ -1176,6 +1176,19 @@ fn native_forwarder(
                 Scalar("i32"), &[AbiKind::WideString, Scalar("i32")],
                 "crate::device_config::get_property(unsafe { crate::wide_path(_arg0) }, _arg1)",
             ),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetExportBinPackageNamesImpl") => (
+                Pointer, &[], "crate::download_content::export_bin::list()",
+            ),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetExportBinPackageInfoImpl") => (
+                Pointer, &[AbiKind::WideString],
+                "crate::download_content::export_bin::info(unsafe { crate::wide_path(_arg0) })",
+            ),
+            ("ScriptCore.DownloadContent", "DownloadContent_RefreshExportBin") => (
+                Void, &[], "crate::download_content::export_bin::refresh();",
+            ),
+            ("ScriptCore.DownloadContent", "DownloadContent_IsAnyExportBinPackageHiddenImpl") => (
+                Scalar("i32"), &[], "i32::from(crate::download_content::export_bin::has_hidden())",
+            ),
             ("ScriptCore.DownloadContent", "DownloadContent_SetSimSavedCallbackImpl") => (
                 Void, &[Pointer], "crate::download_content::set_sim_saved_callback(_arg0);",
             ),
@@ -3322,6 +3335,34 @@ mod tests {
                 "void",
                 json!([{"name":"outfit","kind":"aggregate:16"},{"name":"id","kind":"u64"},{"name":"ready","kind":"ptr"},{"name":"callback","kind":"ptr"}]),
                 "component_queries::outfit::set(_arg0.0,_arg1,_arg2)",
+            ),
+            (
+                "ScriptCore.DownloadContent",
+                "DownloadContent_GetExportBinPackageNamesImpl",
+                "ptr",
+                json!([]),
+                "crate::download_content::export_bin::list()",
+            ),
+            (
+                "ScriptCore.DownloadContent",
+                "DownloadContent_GetExportBinPackageInfoImpl",
+                "ptr",
+                json!([{"name":"name","kind":"wstr"}]),
+                "crate::download_content::export_bin::info(unsafe { crate::wide_path(_arg0) })",
+            ),
+            (
+                "ScriptCore.DownloadContent",
+                "DownloadContent_RefreshExportBin",
+                "void",
+                json!([]),
+                "crate::download_content::export_bin::refresh()",
+            ),
+            (
+                "ScriptCore.DownloadContent",
+                "DownloadContent_IsAnyExportBinPackageHiddenImpl",
+                "i32",
+                json!([]),
+                "i32::from(crate::download_content::export_bin::has_hidden())",
             ),
             (
                 "ScriptCore.DownloadContent",

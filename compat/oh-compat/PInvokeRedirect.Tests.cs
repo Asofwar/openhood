@@ -83,6 +83,8 @@ internal static class PInvokeRedirectTests
         CheckWideStringResult("UIManager", "UIManager_GetStringPropertyImpl", 2);
         CheckWideStringResult("CASUtils", "CASUtils_FacialBlendGetNameImpl", 1);
         CheckWideStringResult("CASUtils", "CASUtils_SimOutfitGetPartPresetImpl", 2);
+        CheckWideStringResult("DownloadContent", "DownloadContent_GetExportBinPackageNamesImpl", 0);
+        CheckWideStringResult("DownloadContent", "DownloadContent_GetExportBinPackageInfoImpl", 1);
         CheckWideStringResult("GameUtils", "GameUtils_WorldFileSearchGetCurrentImpl", 1);
         CheckCameraFollowEvent();
         CheckSlotNamesResult();

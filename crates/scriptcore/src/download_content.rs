@@ -8,6 +8,10 @@ use std::sync::{
 };
 
 #[cfg(native_stubs)]
+pub(crate) mod export_bin;
+mod package_info;
+
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod host;
 
