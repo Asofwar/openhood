@@ -4,7 +4,7 @@
 
 `OpenHood.Compat.AssemblyRewriter.Rewrite(byte[])` перенаправляет ссылку `[System]Sims3.Collections.PriorityQueue` на `oh-compat`. Остальные ссылки на `System` сохраняются. Метод работает с потоками в памяти и возвращает исходные байты, если целевой ссылки нет. Загружайте `Mono.Cecil.dll` и `oh-compat.dll` до обработки зависимых сборок. `RegisterDependency(byte[])` передаёт Cecil метаданные зависимостей из памяти. После обработки `ClearDependencies()` освобождает временные метаданные. `VerifyDependencies(byte[])` принимает простое имя в UTF-8 и проверяет разрешение ссылок уже загруженной сборки. `VerifyRewrite(byte[])` проверяет, в какие типы и члены разрешились перенаправленные токены.
 
-`EnumSimpleHash` заменяет нативный импорт `MonoScriptHost_GetEnumSimpleHash` в обёртке `ScriptCore.Simulator.GetEnumSimpleHash`: хэш считается по имени константы через отражение. [Правило](../../docs/scriptcore/Simulator.md)
+`EnumSimpleHash` получает через отражение имя константы для `ScriptCore.Simulator.GetEnumSimpleName` и считает по нему хэш для `GetEnumSimpleHash`. [Правило поиска](../../docs/scriptcore/Simulator.md#имя-и-хэш-значения-перечисления)
 
 `MintLayout` по телу CIL вычисляет позиции слов, которые транслятор Steam 1.67.2 присваивает инструкциям, и позицию возврата из каждого вызова. По ним сохранённый `mIPOffset` сопоставляется с вызовом CIL. [Правила](../../docs/scriptcore/TaskFrame.md#модель-позиций-слов-mint)
 
