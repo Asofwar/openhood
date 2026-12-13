@@ -28,6 +28,10 @@ internal static class LegacyTaskTests
     [DllImport("OpenHoodTaskBridge", EntryPoint = "Simulator_DestroyObjectImpl", ExactSpelling = true)]
     private static extern void Remove(ulong id);
 
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "Simulator_GetTaskImpl", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.CustomMarshaler, MarshalTypeRef = typeof(OpaqueReferenceMarshaler))]
+    private static extern Sims3.SimIFace.ITask Find(ulong id, bool preInit);
+
     [DllImport("OpenHoodTaskBridge", EntryPoint = "Simulator_DisableScriptImpl", ExactSpelling = true)]
     private static extern void Disable(ulong id);
 
@@ -64,6 +68,33 @@ internal static class LegacyTaskTests
     public static int Main()
     {
         ManagedTaskBridge.EnableLegacyRegistration();
+        // A non-simulating interaction target must still have a retrievable proxy.
+        const ulong fixedId = 0x123400000007UL;
+        var target = new Actor { ExecuteType = 1, ObjectId = new Sims3.SimIFace.TaskId(fixedId) };
+        Add(target, fixedId);
+        Require(ReferenceEquals(Find(fixedId, false), target), "missing pending interaction target");
+        Require(ReferenceEquals(Find(fixedId, true), target), "missing pre-init interaction target");
+        var duplicate = new Actor { ExecuteType = 1 };
+        Add(duplicate, fixedId);
+        Require(duplicate.ObjectId.Value == 0 && ReferenceEquals(Find(fixedId, false), target),
+            "duplicate registration replaced a live target");
+        var passive = new Actor { ExecuteType = 1 };
+        Add(passive, 0);
+        Require(passive.ObjectId.Value != 0 && ReferenceEquals(Find(passive.ObjectId.Value, false), passive),
+            "allocated passive task missing");
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(target.Calls == 0 && passive.Calls == 0, "non-simulating task was dispatched");
+        Require(ReferenceEquals(Find(fixedId, false), target), "interaction target lost after publication");
+        Remove(fixedId);
+        Remove(fixedId);
+        Require(ReferenceEquals(Find(fixedId, false), target), "removed before processing pending removals");
+        Disable(passive.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(Find(fixedId, false) == null && Find(fixedId, true) == null
+            && Find(passive.ObjectId.Value, false) == null, "retired task still visible");
+        Require(target.Disposals == 1 && target.Stops == 0 && passive.Disposals == 1,
+            "non-simulating task cleanup");
+
         var timer = new Actor { ExecuteType = 4 };
         float elapsed = 0;
         bool released = false;
@@ -77,6 +108,7 @@ internal static class LegacyTaskTests
         };
         Add(timer, 0);
         Require(timer.ObjectId.Value != 0, "unassigned task");
+        Require(ReferenceEquals(Find(timer.ObjectId.Value, false), timer), "timer missing after add");
         ManagedTaskBridge.AdvanceTo(0);
         Require(timer.Calls == 1 && !released, "failed first poll");
         elapsed = 0.25f;
@@ -89,12 +121,14 @@ internal static class LegacyTaskTests
         ManagedTaskBridge.AdvanceTo(0);
         Require(timer.Calls == 3 && ManagedTaskBridge.Now() == 0, "destroyed task ran again");
         Require(timer.Stops == 0 && timer.Disposals == 1, "self-removal cleanup");
+        Require(Find(timer.ObjectId.Value, false) == null, "retired timer still visible");
 
         var once = new Actor { ExecuteType = 2, Step = () => { } };
         Add(once, 0);
         ManagedTaskBridge.AdvanceTo(0);
         ManagedTaskBridge.AdvanceTo(0);
         Require(once.Calls == 1, "one-shot task repeated");
+        Require(ReferenceEquals(Find(once.ObjectId.Value, false), once), "finished one-shot lost");
         Remove(once.ObjectId.Value);
         ManagedTaskBridge.AdvanceTo(0);
         Require(once.Calls == 1 && once.Disposals == 1 && once.Stops == 0,
@@ -118,8 +152,9 @@ internal static class LegacyTaskTests
         Require(notification.Calls == 0 && notification.Disposals == 1, "disable then destroy cleanup");
 
         const ulong id = 0x100000001UL;
-        var retired = new Actor { ObjectId = new Sims3.SimIFace.TaskId(id), ExecuteType = 4, Step = () => { } };
+        var retired = new Actor { ExecuteType = 4, Step = () => { } };
         Add(retired, id);
+        Require(retired.ObjectId.Value == id, "explicit task ID was not assigned");
         ManagedTaskBridge.AdvanceTo(0);
         Remove(retired.ObjectId.Value);
         Remove(retired.ObjectId.Value);
@@ -150,6 +185,7 @@ internal static class LegacyTaskTests
             throw new InvalidOperationException("removed task reached its deadline in the same pass");
         }};
         Add(threaded, 0);
+        Require(ReferenceEquals(Find(threaded.ObjectId.Value, false), threaded), "missing threaded task");
         ManagedTaskBridge.StartManaged(() => Remove(threaded.ObjectId.Value));
         ManagedTaskBridge.AdvanceTo(6);
         Require(threaded.Calls == 1 && threaded.Disposals == 1, "remove before a due wake in the same pass");

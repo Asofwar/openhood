@@ -17,6 +17,8 @@ type LegacyRegistration = extern "system" fn(*mut c_void, u64) -> i32;
 static LEGACY_REGISTRATION: OnceLock<LegacyRegistration> = OnceLock::new();
 type LegacyRemoval = extern "system" fn(u64) -> i32;
 static LEGACY_REMOVAL: OnceLock<LegacyRemoval> = OnceLock::new();
+type LegacyLookup = extern "system" fn(u64) -> *mut c_void;
+static LEGACY_LOOKUP: OnceLock<LegacyLookup> = OnceLock::new();
 type TickPublisher = extern "system" fn(u64) -> i32;
 static TICK_PUBLISHER: OnceLock<TickPublisher> = OnceLock::new();
 
@@ -147,6 +149,21 @@ pub(crate) fn remove_legacy_proxy(id: u64) -> Result<bool, ()> {
     }
 }
 
+/// Registers the lookup for ITask instances added directly by Simulator.AddObject.
+#[no_mangle]
+pub extern "system" fn oh_task_set_legacy_lookup(callback: Option<LegacyLookup>) -> i32 {
+    native(ERROR, || match callback {
+        Some(callback) if LEGACY_LOOKUP.set(callback).is_ok() => 1,
+        _ => ERROR,
+    })
+}
+
+pub(crate) fn legacy_proxy(id: u64) -> *mut c_void {
+    LEGACY_LOOKUP
+        .get()
+        .map_or(std::ptr::null_mut(), |lookup| lookup(id))
+}
+
 /// Installs the managed clock publisher for the process lifetime.
 ///
 /// The callback returns one on success and must neither call the scheduler
@@ -161,9 +178,14 @@ pub extern "system" fn oh_task_set_tick_publisher(callback: Option<TickPublisher
 
 /// Forwards a COM proxy borrowed from the legacy caller for this synchronous call.
 pub(crate) fn oh_task_add_legacy_proxy(proxy: *mut c_void, id: u64) -> i32 {
-    native(ERROR, || match LEGACY_REGISTRATION.get() {
-        Some(register) if !proxy.is_null() => register(proxy, id),
-        _ => ERROR,
+    native(ERROR, || {
+        if id != 0 && crate::simulator_table::contains_world_task(id) {
+            return 0;
+        }
+        match LEGACY_REGISTRATION.get() {
+            Some(register) if !proxy.is_null() => register(proxy, id),
+            _ => ERROR,
+        }
     })
 }
 

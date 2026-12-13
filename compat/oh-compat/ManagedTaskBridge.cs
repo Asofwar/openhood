@@ -18,6 +18,7 @@ namespace OpenHood.Compat
         private static readonly StringBuilder trace = new StringBuilder();
         private static readonly LegacyRegistration legacyRegistration = RegisterLegacy;
         private static readonly LegacyRemoval legacyRemoval = RemoveLegacy;
+        private static readonly LegacyLookup legacyLookup = FindLegacy;
         private static readonly Dictionary<ulong, LegacyTask> legacyTasks = new Dictionary<ulong, LegacyTask>();
         private static readonly Queue<ulong> pendingRemovals = new Queue<ulong>();
         private static readonly Queue<ulong> pendingIdleRemovals = new Queue<ulong>();
@@ -42,6 +43,9 @@ namespace OpenHood.Compat
         private delegate int LegacyRemoval(ulong id);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr LegacyLookup(ulong id);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int TickPublisher(ulong tick);
 
         /// <summary>Registers the managed callback used to accept locally loaded task proxies.</summary>
@@ -51,6 +55,8 @@ namespace OpenHood.Compat
             RequireSuccess(Native.SetLegacyRegistration(callback), "bind legacy registration");
             RequireSuccess(Native.SetLegacyRemoval(Marshal.GetFunctionPointerForDelegate(legacyRemoval)),
                 "bind legacy removal");
+            RequireSuccess(Native.SetLegacyLookup(Marshal.GetFunctionPointerForDelegate(legacyLookup)),
+                "bind legacy lookup");
             return true;
         }
 
@@ -187,10 +193,25 @@ namespace OpenHood.Compat
                 {
                     if (allocateId)
                         id = checked((ulong)++nextManagedId);
-                    status = legacyTasks.ContainsKey(id) ? 0
-                        : createdExecution != 0 ? Native.RegisterCreated(id, createdExecution)
-                        : legacyTask != null && legacyTask.Repeat ? Native.RegisterIdle(id) : Native.Register(id);
+                    if (legacyTasks.ContainsKey(id))
+                        status = 0;
+                    // ExecuteType.None owns an immediately visible proxy but no worker.
+                    else if (legacyTask != null && legacyTask.Simulate == null)
+                    {
+                        assignId(id);
+                        legacyTasks.Add(id, legacyTask);
+                        worker = null;
+                        return id;
+                    }
+                    else
+                        status = createdExecution != 0 ? Native.RegisterCreated(id, createdExecution)
+                            : legacyTask != null && legacyTask.Repeat ? Native.RegisterIdle(id) : Native.Register(id);
                 } while (allocateId && status == 0);
+                if (status == 0 && legacyTask != null)
+                {
+                    worker = null;
+                    return 0;
+                }
                 RequireSuccess(status, "register");
                 try
                 {
@@ -599,6 +620,24 @@ namespace OpenHood.Compat
             }
         }
 
+        private static IntPtr FindLegacy(ulong id)
+        {
+            try
+            {
+                lock (dispatchSync)
+                {
+                    LegacyTask task;
+                    return legacyTasks.TryGetValue(id, out task)
+                        ? OpaqueReferenceMarshaler.TransferResult(task.Target) : IntPtr.Zero;
+                }
+            }
+            catch (Exception error)
+            {
+                ReportFailure(id, error);
+                return IntPtr.Zero;
+            }
+        }
+
         private static int RemoveLegacy(ulong id)
         {
             try
@@ -642,7 +681,7 @@ namespace OpenHood.Compat
                     task = legacyTasks[id];
                 }
                 bool inCall = task.InCall;
-                bool reset = RetireRemoved(id, task.Worker);
+                bool reset = task.Worker != null && RetireRemoved(id, task.Worker);
                 try
                 {
                     if (inCall && !reset)
@@ -667,7 +706,7 @@ namespace OpenHood.Compat
                 if (proxy == IntPtr.Zero)
                     throw new ArgumentException("Expected an IUnknown task proxy.", "proxy");
 
-                // The caller owns the incoming IUnknown. The action retains its managed target.
+                // The caller owns the incoming IUnknown. The registry holds the managed target.
                 object task = Marshal.GetObjectForIUnknown(proxy);
                 foreach (Type contract in task.GetType().GetInterfaces())
                 {
@@ -678,26 +717,16 @@ namespace OpenHood.Compat
                     if (simulate == null || simulate.ReturnType != typeof(void))
                         break;
 
-                    var action = (Action)Delegate.CreateDelegate(typeof(Action), task, simulate);
                     int execution = Convert.ToInt32(contract.GetProperty("ExecuteType").GetValue(task, null));
-                    LegacyTask legacyTask = null;
-                    if (execution >= 2 && execution <= 4)
+                    if (execution < 1 || execution > 4)
+                        throw new InvalidOperationException("Invalid ITask execution mode.");
+                    var legacyTask = new LegacyTask { Target = (IDisposable)task };
+                    if (execution != 1)
                     {
-                        legacyTask = new LegacyTask
-                        {
-                            Repeat = execution == 4,
-                            Simulate = action,
-                            Stop = (Action)Delegate.CreateDelegate(typeof(Action), task,
-                                contract.GetMethod("Stop", Type.EmptyTypes)),
-                            Target = (IDisposable)task
-                        };
-                        action = legacyTask.Run;
-                    }
-                    Thread worker;
-                    if (id != 0)
-                    {
-                        StartCore(id, action, null, out worker, legacyTask: legacyTask);
-                        return 1;
+                        legacyTask.Repeat = execution == 4;
+                        legacyTask.Simulate = (Action)Delegate.CreateDelegate(typeof(Action), task, simulate);
+                        legacyTask.Stop = (Action)Delegate.CreateDelegate(typeof(Action), task,
+                            contract.GetMethod("Stop", Type.EmptyTypes));
                     }
 
                     PropertyInfo objectId = contract.GetProperty("ObjectId");
@@ -706,18 +735,19 @@ namespace OpenHood.Compat
                     object previous = objectId.GetValue(task, null);
                     try
                     {
-                        StartCore(0, action, assigned =>
+                        Thread worker;
+                        ulong registered = StartCore(id, legacyTask.Run, assigned =>
                         {
                             object guid = Activator.CreateInstance(objectId.PropertyType, new object[] { assigned });
                             objectId.SetValue(task, guid, null);
                         }, out worker, legacyTask: legacyTask);
+                        return registered == 0 ? 0 : 1;
                     }
                     catch
                     {
                         objectId.SetValue(task, previous, null);
                         throw;
                     }
-                    return 1;
                 }
                 throw new InvalidOperationException("Task proxy did not expose ITask.Simulate().");
             }
@@ -864,6 +894,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_set_legacy_removal", ExactSpelling = true)]
             internal static extern int SetLegacyRemoval(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_task_set_legacy_lookup", ExactSpelling = true)]
+            internal static extern int SetLegacyLookup(IntPtr callback);
 
             [DllImport(Module, EntryPoint = "oh_task_set_tick_publisher", ExactSpelling = true)]
             internal static extern int SetTickPublisher(IntPtr callback);

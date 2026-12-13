@@ -5307,7 +5307,9 @@ pub(crate) fn object_resource_key(guid: u64) -> [u8; 16] {
 #[cfg(native_stubs)]
 pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {
     if !can_get_proxy(guid, pre_init != 0) {
-        return std::ptr::null_mut();
+        // Standalone tasks have no world record. Both regular and pre-init
+        // lookups see their proxies as soon as AddObject registers them.
+        return crate::tasks::legacy_proxy(guid);
     }
     // The scoped world lock is released before entering managed code.
     PROXY_LOOKUP
