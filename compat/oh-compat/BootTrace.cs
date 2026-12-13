@@ -342,6 +342,7 @@ namespace OpenHood.Compat
             SacsEventBridge.Enable();
             Stage("bind animation completion");
             AnimationPlaybackBridge.Enable();
+            CasModelBridge.Enable();
             Stage("bind camera follow events");
             CameraFollowBridge.Enable();
             Stage("bind sound finished callbacks");

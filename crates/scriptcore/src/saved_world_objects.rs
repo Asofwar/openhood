@@ -95,6 +95,9 @@ pub(crate) struct SavedWorldObject {
     /// Outfit key of the Sim component; `None` without the component or for a null key.
     #[cfg(native_stubs)]
     pub(crate) sim_outfit: Option<Tgi>,
+    /// Second Sim key, waiting for the script to complete or abort the swap.
+    #[cfg(native_stubs)]
+    pub(crate) delayed_outfit: Option<Tgi>,
     pub(crate) visual_state: Option<(u32, u32)>,
     /// Saved Footprint component state; `None` without the component or with an unknown key ordinal.
     #[cfg(native_stubs)]
@@ -413,6 +416,11 @@ fn join_placement(
             .transpose()
             .context("saved Sim outfit reference")?
             .flatten(),
+        #[cfg(native_stubs)]
+        delayed_outfit: placement.sim_outfit_refs.and_then(|[_, delayed]| {
+            // A failed lookup leaves the newly created component's key null.
+            resolve_key(keys, delayed).ok().flatten()
+        }),
         model_source: placement
             .model_keys
             .and_then(|ordinals| keys.keys.get(&ordinals[0]).copied())
@@ -566,13 +574,19 @@ mod tests {
             false,
         )?;
         let mut keys = vec![3, 0, 0];
-        put_word(&mut keys, 2);
+        put_word(&mut keys, 4);
         put_word(&mut keys, CATALOG.type_id);
         put_word(&mut keys, CATALOG.group);
         keys.extend_from_slice(&CATALOG.instance.to_le_bytes());
         keys.extend_from_slice(&[0, 0]);
         keys.extend_from_slice(&[0; 16]);
         keys.extend_from_slice(&[1, 0]);
+        for ordinal in [2u16, 3] {
+            put_word(&mut keys, types::SIMO);
+            put_word(&mut keys, 7);
+            keys.extend_from_slice(&(0x1_0000_0000u64 + u64::from(ordinal)).to_le_bytes());
+            keys.extend(ordinal.to_le_bytes());
+        }
         writer.add(
             Tgi {
                 type_id: LOT_KEYS,
@@ -583,6 +597,28 @@ mod tests {
             false,
         )?;
         Ok(Package::from_bytes(writer.finish()?)?)
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn current_and_delayed_sim_outfits_resolve_independently() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let key = |ordinal: u64| {
+            Some(Tgi {
+                type_id: types::SIMO,
+                group: 7,
+                instance: 0x1_0000_0000 + ordinal,
+            })
+        };
+        for (ordinal, expected) in [(3, key(3)), (2, key(2)), (1, None), (99, None)] {
+            let body = [2, 0, ordinal, 0];
+            let package = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, &[(0x2270_6efa, 0, &body)])?;
+            let objects = parse(&package, &graph)?.objects;
+            assert_eq!(objects[0].sim_outfit, key(2));
+            assert_eq!(objects[0].delayed_outfit, expected);
+        }
+        Ok(())
     }
 
     #[test]

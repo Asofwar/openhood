@@ -235,7 +235,7 @@ mod tests {
         let mut server = AssetServer::new(vfs, 1, 1 << 20)?;
         character_assembly::register(&mut server)?;
         // Deliver even the cancelled work to check that a late completion is harmless.
-        let queued = [jobs.try_recv()?, jobs.try_recv()?];
+        let queued = [jobs.try_recv()?.sim, jobs.try_recv()?.sim];
         assert!(queued.iter().all(|job| job.bytes.is_some()));
         assert_eq!(sim_models::assemble(&server, owner, &queued).built, 2);
         assert_eq!(guids(), [18, guid]);

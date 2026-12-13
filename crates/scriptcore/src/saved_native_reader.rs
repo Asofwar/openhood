@@ -831,6 +831,8 @@ impl Drop for SavedNativeReader {
             }
             drop(removed);
             #[cfg(native_stubs)]
+            crate::sim_models::swap::callbacks::dispatch();
+            #[cfg(native_stubs)]
             crate::simulator_table::release(self.handle);
         }
     }
@@ -1796,7 +1798,11 @@ pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>
             return None;
         }
         let placed = scene_entry::location(reader, guid).filter(|p| p.lot == lot)?;
-        let handle = reader.world.handle_for_guid(guid)?;
+        let object = reader.world.handle_for_guid(guid)?;
+        let handle = match state {
+            crate::sim_models::State::Built(model) => model.frame_handle,
+            _ => object,
+        };
         Some(crate::sim_frame::publish::Node {
             guid,
             handle,

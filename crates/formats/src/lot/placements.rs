@@ -167,7 +167,7 @@ pub struct Placement<'a> {
     pub animation_samples: Vec<AnimationSample>,
     /// NOBJ indices of the drivers listed by the SACS component (`0x94EBC0`).
     pub sacs_drivers: Vec<i32>,
-    /// Key ordinals stored by the Sim component: the current outfit and a second key.
+    /// Key ordinals of the current and delayed outfits in the Sim component.
     pub sim_outfit_refs: Option<[u16; 2]>,
     /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
     pub visual_state: Option<(u32, u32)>,
