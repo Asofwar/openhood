@@ -110,6 +110,8 @@ pub(crate) struct ColorLod {
     pub source: Tgi,
     pub id: u32,
     pub key: Tgi,
+    /// Authored groups with a color slot, in prepared part order.
+    pub source_groups: Box<[Option<usize>]>,
     pub mesh: PreparedMesh,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
@@ -286,6 +288,13 @@ pub(crate) fn load_geometry(
             let mirror_parts = (0..mesh.parts.len())
                 .filter(|&index| lod.mesh.part_shader(index) == Some(rcol::FLAT_MIRROR_SHADER))
                 .collect();
+            let source_groups = lod
+                .mesh
+                .part_groups
+                .iter()
+                .enumerate()
+                .map(|(part, &group)| accepts_preset(part).then_some(group))
+                .collect();
             let fullbright_parts: Box<[_]> = (0..mesh.parts.len())
                 .map(|index| {
                     let texture = lod.mesh.part_full_bright_texture(index)?;
@@ -367,6 +376,7 @@ pub(crate) fn load_geometry(
                 source: model,
                 id: lod.id,
                 key: lod.key,
+                source_groups,
                 mesh,
                 colors,
                 fullbright_parts,
@@ -559,6 +569,7 @@ mod tests {
                             jet.material.texture.as_slice()
                         );
                         assert!(!lod.placement_diffuse[jet.part]);
+                        assert!(lod.source_groups[jet.part].is_none());
                         lods += 1;
                     }
                 }

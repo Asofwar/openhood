@@ -1947,7 +1947,7 @@ mod indicators;
 mod photo;
 mod picking;
 mod terrain_update;
-pub use super::objects::ClockPose;
+pub use super::objects::{ClockPose, ObjectMaterial};
 pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
@@ -2050,6 +2050,19 @@ impl OpenLot {
             .rooms
             .floor(level_id, [center[0], center[2]])?;
         source.object_light(level_id, room, center, owner)
+    }
+
+    /// IDs of the saved models in this lot, including linked placements.
+    pub fn material_owners(&self) -> &[u64] {
+        self.objects.material_owners()
+    }
+
+    /// A complete snapshot. Absent entries resume using their saved color preset.
+    pub fn set_object_materials(&mut self, materials: &[ObjectMaterial]) {
+        self.objects.set_object_materials(materials);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_object_materials(materials);
+        }
     }
 
     /// Updates the lot node shared by the main view and exterior lighting probe.

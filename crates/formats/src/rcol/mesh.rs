@@ -65,6 +65,8 @@ pub struct Mesh {
     pub texture_refs: Vec<Tgi>,
     /// Mesh groups with their index ranges and material bindings.
     pub parts: Vec<MeshPart>,
+    /// Original MLOD ordinals for decoded parts. Fully empty groups have no part.
+    pub part_groups: Vec<usize>,
     /// Default shader hashes by decoded part ordinal. May be empty for generated geometry.
     pub part_shaders: Vec<Option<u32>>,
     /// DropShadow's extra texture-coordinate component by vertex, trailing zeros omitted.
@@ -128,7 +130,7 @@ impl Mesh {
 
 pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
     let mut mesh = Mesh::default();
-    for group in mlod::parse(data)? {
+    for (ordinal, group) in mlod::parse(data)?.into_iter().enumerate() {
         if group.vertex_count == 0 && group.primitive_count == 0 {
             continue;
         }
@@ -216,6 +218,7 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             .extend(material.materials.iter().copied());
         mesh.texture_refs
             .extend(material.textures.iter().map(|binding| binding.texture));
+        mesh.part_groups.push(ordinal);
         mesh.part_shaders.push(material.surface.shader);
         if let Some(indicator) = material.surface.indicator {
             mesh.indicators.push((mesh.parts.len(), indicator));

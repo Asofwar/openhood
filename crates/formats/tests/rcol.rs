@@ -141,6 +141,25 @@ fn decodes_triangle_with_private_chunks_and_delayed_texture() {
 }
 
 #[test]
+fn a_skipped_empty_group_does_not_renumber_material_slots() {
+    let input = triangle();
+    let graph = rcol::parse(&input).unwrap();
+    let mut chunks: Vec<_> = graph
+        .chunks
+        .iter()
+        .map(|chunk| (chunk.tgi.type_id, chunk.data.to_vec()))
+        .collect();
+    let mut lod = tagged(b"MLOD", &[0x201, 2, 88]);
+    push(&mut lod, &[0; 22]);
+    lod.extend_from_slice(&chunks[0].1[12..]);
+    chunks[0].1 = lod;
+    let rebuilt = container(1, &chunks, &[key(types::DDS, 100)]);
+    let mesh = rcol::parse(&rebuilt).unwrap().decode_mesh().unwrap();
+    assert_eq!(mesh.parts.len(), 1);
+    assert_eq!(mesh.part_groups, [1]);
+}
+
+#[test]
 fn resolves_external_model_lods_without_loading_during_parse() {
     let mut modl = tagged(b"MODL", &[0x102, 1]);
     push(&mut modl, &[0; 9]);
