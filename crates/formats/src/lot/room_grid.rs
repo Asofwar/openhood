@@ -49,8 +49,8 @@ pub struct RoomIndex {
 
 /// Reads both label lists from a Room Index in stored order.
 ///
-/// TS3W reads the two lists from version 7 on (`0xB53751`); older indexes
-/// hold none and the native loader rebuilds them.
+/// TS3W reads both lists from version 7 onward. Older indexes omit the
+/// lists, so the loader rebuilds them.
 pub fn parse_index(bytes: &[u8]) -> Result<RoomIndex, Error> {
     let mut reader = Reader::new(bytes, "lot room index");
     let version = u16::from_le_bytes(reader.array()?);
@@ -119,8 +119,8 @@ mod tests {
         saved[0] = 13;
         let saved = parse_index(&saved).unwrap();
         assert_eq!((saved.exterior, saved.large), (index.exterior, index.large));
-        // TS3W reads both lists for every version from 7 on (`0xB53751`), so world (9)
-        // and save (13) versions as well as 8, 10, 12 and 14 share the layout.
+        // TS3W reads both lists from version 7 onward. World (9) and save (13)
+        // versions share this layout with versions 8, 10, 12 and 14.
         for version in [7, 8, 10, 12, 14] {
             let mut later = bytes;
             later[0] = version;

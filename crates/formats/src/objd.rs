@@ -174,7 +174,7 @@ pub fn catalog_blocks_snow(data: &[u8]) -> Result<bool, Error> {
 }
 
 /// TS3W builds a lot's greenhouse around an object whose catalog entry has
-/// bit 17 of the secondary flags (`0xB01FC0`).
+/// bit 17 of the secondary flags.
 pub fn catalog_marks_greenhouse(data: &[u8]) -> Result<bool, Error> {
     Ok(parse_catalog(data, false)?.secondary_flags & (1 << 17) != 0)
 }
@@ -403,9 +403,9 @@ pub fn parse_objk(data: &[u8]) -> Result<Option<Tgi>, Error> {
 
 /// Name hashes of the two Footprint resource properties of an OBJK.
 ///
-/// TS3W looks the properties up by the FNV-1 32-bit hash of the lowercased
-/// name (`0x945E90`): `footprintKey` gives the placement resource. No shipped
-/// OBJK names the second, slot resource, so it is matched by hash alone.
+/// TS3W looks up each property by the FNV-1 32-bit hash of its lowercased
+/// name. `footprintKey` gives the placement resource. No shipped OBJK names
+/// the second resource (slots), so the loader matches it by hash alone.
 pub const OBJK_FOOTPRINT_PROPERTIES: [u32; 2] = [0xff0f_8907, 0x389c_ed06];
 
 /// Reads the Footprint resources a version 7 OBJK names, placement first.

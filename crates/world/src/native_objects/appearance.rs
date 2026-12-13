@@ -23,7 +23,7 @@ enum SceneAction {
     Opacity(OpacityMessage),
 }
 
-/// VisualState opacity message `048A2325` (`0x95F580`, posted by `0x960870`):
+/// VisualState posts opacity message `048A2325` to the scene with
 /// the fade duration, the force flag, the start colour (the RGB with the
 /// alpha of the third argument, which `World_ObjectSetOpacity` passes as 0)
 /// and the target colour.
@@ -44,7 +44,7 @@ pub struct ModelDrawState {
     /// Visibility from the object, its parent and the scene gates, independent of registration.
     pub hidden: bool,
     pub propagate_fade: bool,
-    /// Scene model flag `0x20` (`0x6FD430`): the model keeps full opacity instead of fading.
+    /// Scene model flag `0x20` keeps the model fully opaque during fades.
     pub never_fade: bool,
     /// Named shader property switches and visual override effects of the scene model.
     pub shader_switches: std::collections::BTreeMap<u32, bool>,
@@ -105,7 +105,7 @@ pub struct VisualState {
     /// VisualState bit `0x200`, set by `World_ObjectSetNeverFade`.
     pub never_fade: bool,
     /// VisualState bit `0x40`: the object lies on the world's active lot.
-    /// The loader clears it; the lot object walks set it (`0x960F90`).
+    /// The loader clears it. The lot object traversal sets it.
     pub on_active_lot: bool,
     /// The ghost look last requested: its type, then the Sim's age, gender
     /// and species. A type above zero sets the ghost flag (`0x10000`).
@@ -211,8 +211,8 @@ impl Appearance {
             }
             Command::Opacity { target, duration } => {
                 if let Some(visual) = self.visual.as_mut() {
-                    // 0x95F580 rounds to even at the f32 exponent used by the native
-                    // quantizer. Retain the three existing color channels.
+                    // The VisualState opacity quantizer rounds ties to even at its f32
+                    // exponent. Keep the three existing color channels.
                     let packed = (target * 0.99609375 + 49152.)
                         .to_bits()
                         .wrapping_sub(0x47400000) as i32;
@@ -267,8 +267,8 @@ impl NativeObjects {
             .is_some_and(|a| a.visual.is_some())
     }
 
-    /// `World_ObjectSetGhostState` (`0x78D0F0` -> `0x95F6E0`): stores the
-    /// ghost look in VisualState. The original also sends it to the scene
+    /// `World_ObjectSetGhostState` stores the ghost look in VisualState.
+    /// The original also sends it to the scene
     /// as message `0x22`. Returns `false` without a VisualState.
     pub fn set_ghost_state(
         &mut self,
@@ -299,11 +299,9 @@ impl NativeObjects {
         self.set_fade_flag(owner, enabled, FadeFlag::Propagate)
     }
 
-    /// `World_ObjectSetNeverFade` (`0x78CD20`, `0x95F4D0`) toggles VisualState bit
-    /// `0x200`, which the loader also clears. The scene stores it as model flag `0x20`.
-    /// `0x960F90`: stores VisualState bit `0x40`. A change resends the
-    /// object's visibility state to the scene (`0x9601D0`). `None` without
-    /// a VisualState, otherwise whether the bit changed.
+    /// Stores VisualState bit `0x40`. A change resends the object's visibility
+    /// state to the scene. Returns `None` without a VisualState, otherwise
+    /// whether the bit changed.
     pub fn set_on_active_lot(&mut self, owner: u64, on: bool) -> Option<bool> {
         self.bump_revision();
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
@@ -325,6 +323,8 @@ impl NativeObjects {
         Some(self.world.get::<Appearance>(entity)?.visual?.on_active_lot)
     }
 
+    /// `World_ObjectSetNeverFade` toggles VisualState bit `0x200`, which the
+    /// loader also clears. The scene stores it as model flag `0x20`.
     pub fn set_never_fade(&mut self, owner: u64, enabled: bool) -> bool {
         self.bump_revision();
         self.set_fade_flag(owner, enabled, FadeFlag::Never)
@@ -362,12 +362,11 @@ impl NativeObjects {
         true
     }
 
-    /// Scene branches of message `0x24` that store a fixup effect on a
-    /// model: `0x6FF5D8` turns on `Renderer/AlienFixupLOD` (`0x0CD37D4A`)
-    /// without values; `0x6FF641` replaces `Renderer/TanFixupLOD`
-    /// (`0x2463AE7D`) with nine coloration values and the female flag;
-    /// `0x6FF6C4` replaces the frosted glass property (`0x0D646E03`) when
-    /// no values are given.
+    /// Scene message `0x24` updates a model's fixup effect. With no values,
+    /// it enables `Renderer/AlienFixupLOD` (`0x0CD37D4A`) or replaces the
+    /// frosted glass property (`0x0D646E03`), depending on the property key.
+    /// `Renderer/TanFixupLOD` (`0x2463AE7D`) takes nine coloration values
+    /// and the female flag.
     pub fn set_visual_fixup(
         &mut self,
         owner: u64,
@@ -640,7 +639,7 @@ impl NativeObjects {
     }
 
     /// The Model component's key at `+8`, as `World_ObjectSetModel` compares
-    /// it (`0x78C8C7`). `None` when the object has no Model component,
+    /// it. `None` when the object has no Model component,
     /// `Some(false)` when the key is already the current one.
     pub fn set_model_source(
         &mut self,

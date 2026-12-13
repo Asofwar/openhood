@@ -1,7 +1,6 @@
 //! Kind 2 Swarm components: every particle carries a named child visual.
 //!
-//! The runtime follows the TS3W 1.67.2 metaparticle instance (vtable
-//! `0x103E150`); `docs/formats/swarm.md` describes the behaviour in prose.
+//! `docs/formats/swarm.md` describes the TS3W 1.67.2 metaparticle component.
 //! Particles live in the Swarm basis of the owning effect, after the
 //! component's own placement has been applied.
 
@@ -49,7 +48,7 @@ const SUPPORTED: u64 = BURST
     | ATTRACTOR_ORIGIN
     | KILL_ON_CYCLE
     | CLAMP_TO_CYCLE;
-/// Flags that select the substepped integrator (`0x8E8680`).
+/// Flags that select the substepped integrator.
 const DETAILED_MOTION: u64 = (1 << 12) | (1 << 13) | (1 << 20) | (1 << 23) | (1 << 25);
 
 /// Rejects authored features that this runtime does not reproduce.
@@ -150,7 +149,7 @@ pub(super) struct Walk {
 }
 
 impl Walk {
-    /// `0x921D20`.
+    /// Initializes the walk from the emission direction and schedules its first turn.
     pub(super) fn new(
         desc: &RandomWalk,
         direction: [f32; 3],
@@ -195,7 +194,7 @@ impl Walk {
         }
     }
 
-    /// `0x921990`.
+    /// Chooses the next turn interval, force and angles, then applies the stored turn offset.
     pub(super) fn reroll(&mut self, desc: &RandomWalk, rng: &mut ParticleRandom) {
         const TAU: f32 = std::f32::consts::TAU;
         self.timer += rng.uniform(desc.time);
@@ -233,7 +232,7 @@ impl Walk {
         }
     }
 
-    /// `0x921BF0`.
+    /// Adds the horizontal and vertical components of the random walk to the force.
     pub(super) fn apply(&self, force: &mut [f32; 3]) {
         let (v, h) = (self.vertical, self.horizontal);
         if v == 0. {
@@ -384,7 +383,7 @@ impl Meta {
         &self.effect.metaparticles[self.index]
     }
 
-    /// `0x8E5050` with a zero argument.
+    /// Starts a fresh emission cycle with the zero argument used by scripts.
     pub(super) fn start(&mut self, rng: &mut ParticleRandom) {
         if self.component.is_none() {
             return;
@@ -404,11 +403,10 @@ impl Meta {
             0.
         };
         self.hard_stop = false;
-        // A start from a script passes a zero argument, which never prerolls:
-        // `0x8E5050` keeps the preroll flag only for a nonzero argument.
+        // Only a nonzero start argument would preserve the preroll flag.
     }
 
-    /// `0x8EAD50`.
+    /// Stops emission. A hard stop also ends active children and lingering visuals.
     pub(super) fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
         self.hard_stop = hard;
         self.stopping = !hard;
@@ -429,7 +427,7 @@ impl Meta {
         self.active
     }
 
-    /// `0x8EB410`.
+    /// Advances existing particles before emitting new ones and updating their children.
     pub(super) fn advance(
         &mut self,
         mut dt: f32,
@@ -507,7 +505,7 @@ impl Meta {
         Ok(())
     }
 
-    /// `0x8E8680`: advances one particle; `false` once it has died.
+    /// Advances one particle and returns `false` when it dies.
     #[allow(clippy::needless_range_loop)]
     fn step(&mut self, index: usize, dt: f32, rng: &mut ParticleRandom) -> Result<bool> {
         let effect = self.effect.clone();
@@ -516,7 +514,7 @@ impl Meta {
         let attractor = self.attractor;
         let particle = &mut self.particles[index];
         if m.flags & DETAILED_MOTION == 0 && m.drag * dt <= 0.05 {
-            // `0x8E4BC0`: one trapezoidal step.
+            // Use one trapezoidal step for simple motion.
             particle.age += dt;
             if particle.age >= particle.lifetime {
                 return Ok(false);
@@ -530,7 +528,7 @@ impl Meta {
             }
             return Ok(true);
         }
-        // `0x8E80D0`: substeps of at most a fifteenth of a second.
+        // Limit each motion substep to a fifteenth of a second.
         particle.age += dt;
         if particle.age >= particle.lifetime {
             return Ok(false);
@@ -558,7 +556,7 @@ impl Meta {
                 f[axis] += m.global_force[axis];
             }
             if m.flags & ATTRACTOR != 0 {
-                // `0x921DF0` with the unit weight set by the origin flag.
+                // The attractor origin flag gives the radial force unit weight.
                 let delta: [f32; 3] = std::array::from_fn(|i| attractor[i] - particle.position[i]);
                 let squared = delta.iter().map(|v| v * v).sum::<f32>();
                 if squared > 0. {
@@ -597,7 +595,7 @@ impl Meta {
         }
     }
 
-    /// `0x8E9400`: initializes a new particle; `None` when it cannot live.
+    /// Initializes a particle and returns `None` if it cannot live.
     fn spawn(
         &mut self,
         frame: &Frame,
@@ -701,7 +699,7 @@ impl Meta {
         Ok(())
     }
 
-    /// `0x8EA860`.
+    /// Stops the child visual and starts any death effect unless this is a hard stop.
     fn die(
         &mut self,
         particle: Particle,
@@ -772,7 +770,7 @@ impl Meta {
         Ok(())
     }
 
-    /// `0x8EAE10`: births spread over the cycle by the rate curve.
+    /// Distributes births over the emission cycle according to the rate curve.
     fn continuous(
         &mut self,
         mut remaining: f32,
@@ -837,7 +835,7 @@ impl Meta {
         Ok(())
     }
 
-    /// `0x8EB190`: one burst per cycle boundary.
+    /// Emits one burst per cycle boundary.
     fn burst(
         &mut self,
         dt: f32,
@@ -884,7 +882,7 @@ impl Meta {
         Ok(())
     }
 
-    /// `0x8EAC40`: tops the population up to the authored count.
+    /// Brings the live particle count up to the authored target.
     fn maintain(
         &mut self,
         dt: f32,
@@ -906,7 +904,7 @@ impl Meta {
         Ok(())
     }
 
-    /// `0x8E7600`: places, tints and advances each particle's child visual.
+    /// Places, tints and advances each particle's child visual.
     fn update_children(
         &mut self,
         dt: f32,
@@ -968,7 +966,7 @@ impl Meta {
     }
 }
 
-/// `0x8C4130`: a curve evaluated at `t` without clamping the key index.
+/// Evaluates a curve at `t` without clamping the key index.
 pub(super) fn sample(curve: &[f32], t: f32, fallback: f32) -> f32 {
     match curve {
         [] => fallback,
@@ -993,7 +991,7 @@ pub(super) fn sample_color(curve: &[[f32; 3]], t: f32) -> [f32; 3] {
     })
 }
 
-/// `0x8E4700`: the polynomial arctangent used for headings.
+/// Polynomial arctangent used to compute headings.
 pub(super) fn fast_atan2(y: f32, x: f32) -> f32 {
     use std::f32::consts::FRAC_PI_4;
     let ay = y.abs() + 1e-10;
@@ -1011,7 +1009,7 @@ pub(super) fn fast_atan2(y: f32, x: f32) -> f32 {
     }
 }
 
-/// `0x8D97A0`: one draw per axis.
+/// Samples a point in the box with one random draw per axis.
 pub(super) fn box_sample(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) -> [f32; 3] {
     let x = rng.uniform([lo[0], hi[0]]);
     let y = rng.uniform([lo[1], hi[1]]);
@@ -1019,7 +1017,7 @@ pub(super) fn box_sample(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) -
     [x, y, z]
 }
 
-/// `0x92BEB0`: box draws until one falls inside the inscribed ellipsoid.
+/// Draws points from the box until one falls inside the inscribed ellipsoid.
 pub(super) fn ellipsoid(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) -> [f32; 3] {
     let centre: [f32; 3] = std::array::from_fn(|i| (lo[i] + hi[i]) * 0.5);
     let inverse: [f32; 3] = std::array::from_fn(|i| {
@@ -1041,7 +1039,7 @@ pub(super) fn ellipsoid(lo: [f32; 3], hi: [f32; 3], rng: &mut ParticleRandom) ->
     }
 }
 
-/// `0x92C0F0`: rejection sampling of a torus of the given tube width.
+/// Samples a torus of the given tube width by rejection.
 pub(super) fn torus(lo: [f32; 3], hi: [f32; 3], width: f32, rng: &mut ParticleRandom) -> [f32; 3] {
     loop {
         let x = (rng.unit() * 2. - 1.) as f32;
@@ -1097,7 +1095,7 @@ fn heading_frame(turns: f32) -> [[f32; 3]; 3] {
     [[c, s, 0.], [-s, c, 0.], [0., 0., 1.]]
 }
 
-/// `0x8E5DC0` for alignments 2 to 4: an axis follows the velocity.
+/// Alignment modes 2 to 4 orient one axis along the velocity.
 pub(super) fn velocity_frame(mode: u8, velocity: [f32; 3]) -> [[f32; 3]; 3] {
     let length = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
     let mut d = velocity;
@@ -1116,7 +1114,7 @@ pub(super) fn velocity_frame(mode: u8, velocity: [f32; 3]) -> [[f32; 3]; 3] {
     };
     match mode {
         2 => {
-            // `0x92C320`: X follows the velocity.
+            // X follows the velocity.
             let flat = (d[0] * d[0] + d[1] * d[1]).sqrt();
             if flat > 0. {
                 let y = [-d[1] / flat, d[0] / flat, 0.];
@@ -1126,7 +1124,7 @@ pub(super) fn velocity_frame(mode: u8, velocity: [f32; 3]) -> [[f32; 3]; 3] {
             }
         }
         3 => {
-            // `0x92C220`: Y follows the velocity.
+            // Y follows the velocity.
             let flat = (d[1] * d[1] + d[0] * d[0]).sqrt();
             if flat > 0. {
                 let x = [d[1] / flat, -d[0] / flat, 0.];
@@ -1136,7 +1134,7 @@ pub(super) fn velocity_frame(mode: u8, velocity: [f32; 3]) -> [[f32; 3]; 3] {
             }
         }
         _ => {
-            // `0x92C430`: Z follows the velocity.
+            // Z follows the velocity.
             if d[0].abs() > d[1].abs() {
                 let n = (d[0] * d[0] + d[2] * d[2]).sqrt();
                 let x = [d[2] / n, 0., -d[0] / n];

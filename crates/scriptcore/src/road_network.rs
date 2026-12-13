@@ -390,14 +390,12 @@ fn line_may_hold([start, end]: [[f32; 2]; 2], point: [f32; 2]) -> bool {
     dot(gap, gap) <= reach * reach
 }
 
-/// Road width (`0x1184464`) and sidewalk width (`0x1184468`) of the road
-/// placement offsets.
+/// Widths of the road and sidewalk used to offset placements from the road axis.
 const ROAD_WIDTH: f32 = 6.;
 const SIDEWALK_WIDTH: f32 = 1.;
-/// Smallest squared tangent length that still gives a direction
-/// (`0xFBAA24`).
+/// Minimum squared length for a usable tangent direction.
 const MIN_TANGENT_SQUARED: f32 = 1e-6;
-/// Roads examined after the box sort (`0xB7C9AE`).
+/// Number of roads to examine after ordering their bounding boxes by distance.
 const NEAREST_CANDIDATES: usize = 5;
 
 /// One Newton step after `rsqrtps`, repeated; the seed here is the exact
@@ -428,7 +426,7 @@ fn unit_tangent([x, z]: [f32; 2]) -> [f32; 2] {
 }
 
 /// The rotation of the row-vector basis with rows `R`, `U` and `D` as a
-/// quaternion `(x, y, z, w)`, as `0xC7AC8C..0xC7AEAC` builds it.
+/// quaternion `(x, y, z, w)`.
 fn basis_quaternion(right: [f32; 3], up: [f32; 3], back: [f32; 3]) -> [f32; 4] {
     let [m00, m10, m20] = right;
     let [m01, m11, m21] = up;
@@ -454,8 +452,8 @@ fn basis_quaternion(right: [f32; 3], up: [f32; 3], back: [f32; 3]) -> [f32; 4] {
     }
 }
 
-/// Distance from a point to a curve's widened box along X plus along Z
-/// (`0xB7AF54`), the order key of the road search.
+/// Ranks roads by the sum of the X and Z gaps from the point to the
+/// curve's widened bounding box.
 fn box_gap(curve: &Curve, point: [f32; 2]) -> f32 {
     let gap = |axis: usize| {
         if curve.min[axis] > point[axis] {
@@ -469,8 +467,8 @@ fn box_gap(curve: &Curve, point: [f32; 2]) -> f32 {
     gap(1) + gap(0)
 }
 
-/// `std::_Adjust_heap` and `_Push_heap` of the TS3W runtime (`0xB79FF0`,
-/// `0xB78F40`): a max-heap by `key`, a tie going to the right child.
+/// Restores the max-heap by `key`, choosing the right child on ties
+/// to match the order of `std::_Adjust_heap` and `_Push_heap`.
 fn adjust_heap(items: &mut [usize], mut hole: usize, bottom: usize, value: usize, key: &[f32]) {
     let top = hole;
     let mut child = 2 * hole + 2;
@@ -497,8 +495,8 @@ fn adjust_heap(items: &mut [usize], mut hole: usize, bottom: usize, value: usize
     items[hole] = value;
 }
 
-/// `std::partial_sort` (`0xB7AF00`): the `middle` smallest first in order,
-/// the rest in the order the heap leaves them.
+/// Matches `std::partial_sort` by sorting the `middle` smallest items first
+/// and leaving the remaining items in the order produced by the heap.
 fn partial_sort(items: &mut [usize], middle: usize, key: &[f32]) {
     if middle >= 2 {
         let mut hole = (middle - 2) / 2 + 1;
@@ -554,7 +552,7 @@ impl Curve {
         )
     }
 
-    /// `0xB77770`: the nearest point within `reach` of `point`, its
+    /// The nearest point within `reach` of `point`, its
     /// parameter clamped to the segment, and its distance.
     fn within(&self, point: [f32; 2], reach: f32) -> Option<(f32, f32)> {
         let inside = point[0] >= self.min[0] - reach
@@ -573,9 +571,9 @@ impl Curve {
 }
 
 impl Roads {
-    /// `0xB7C930`: the road nearest `point` among the five whose boxes are
-    /// nearest, and the parameter there. Kind 3 asks for sidewalks, which
-    /// the road list (`+0x30`) does not hold.
+    /// Tests up to five leading candidates by box distance and returns the
+    /// nearest road and its curve parameter. Kind 3 requests sidewalks,
+    /// which the road list at `+0x30` excludes.
     fn nearest_road(&self, point: [f32; 2], kind: u32) -> Option<(usize, f32)> {
         let key: Vec<f32> = self
             .roads
@@ -587,7 +585,7 @@ impl Roads {
             partial_sort(&mut order, NEAREST_CANDIDATES - 1, &key);
             NEAREST_CANDIDATES
         } else {
-            // Insertion sort (`0xB78D10`): stable.
+            // Preserve the original insertion order for equal distances.
             order.sort_by(|a, b| {
                 key[*a]
                     .partial_cmp(&key[*b])
@@ -640,8 +638,8 @@ impl Roads {
         }
     }
 
-    /// Distance of the place from the road's axis by placement kind
-    /// (`0xC7A649`); kind 4 on a road keeps to the sidewalk beside it.
+    /// Distance from the road axis depends on placement kind.
+    /// Kind 4 on a road keeps to the sidewalk beside it.
     fn lane_offset(kind: u32) -> f32 {
         match kind {
             0 => (ROAD_WIDTH - SIDEWALK_WIDTH * 2.) * 0.5,
@@ -653,10 +651,9 @@ impl Roads {
         }
     }
 
-    /// `0xC7A570` without an object to place: the side of the nearest
-    /// connected road nearest `position`, at the ground height, facing
-    /// along the road. `Ok(None)` is TS3W's "no place"; `Err(())` means a
-    /// ground height OpenHood cannot give.
+    /// For a request without an object, use the nearer side of the nearest road
+    /// if it is connected. Place at ground height facing along the road.
+    /// `Ok(None)` means no place was found. `Err(())` means ground height is unavailable.
     pub(crate) fn place_on_road(
         &self,
         position: [f32; 3],

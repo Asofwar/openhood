@@ -2,18 +2,18 @@
 //!
 //! See `docs/scriptcore/World.md`, section «Освещение комнат участка».
 
-/// Per-detail values from the tables at `0xFF36A0`..`0xFF36F4`.
+/// Parameters for each level of room lighting detail.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Detail {
-    /// Lightmap texels per lot cell side (`0xFF36AC`).
+    /// Lightmap texels per lot cell side.
     pub texels_per_cell: u32,
-    /// Doubles the lightmap width (`0xFF36A0`).
+    /// Doubles the lightmap width.
     pub double_width: bool,
-    /// Second per-detail flag (`0xFF36A4`).
+    /// Second per-detail flag, enabling soft wall occlusion.
     pub second_flag: bool,
-    /// Value from `0xFF36B8`.
+    /// Additional per-detail value retained from the lighting table.
     pub b8: u32,
-    /// Base of the room light threshold (`0xFF36F4`).
+    /// Base of the room light threshold.
     pub threshold_base: f32,
 }
 
@@ -42,20 +42,20 @@ pub const DETAILS: [Detail; 3] = [
     },
 ];
 
-/// Pass flags `0x6A8CE0(k)` (`0xFF36C4`) and `0x6A8D00(k)` (`0xFF36D0`),
-/// indexed by `detail + 3k`.
+/// Occlusion flags for walls and objects, respectively. Each table
+/// uses `detail + 3k` for pass `k`.
 const PASS_FLAGS: [[u8; 12]; 2] = [
     [0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 1],
     [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 1, 1],
 ];
 
 impl Detail {
-    /// Room light threshold `0x6A8E50`: the base times 3/255.
+    /// The room light threshold is the base times 3/255.
     pub fn light_threshold(self) -> f32 {
         self.threshold_base * f32::from_bits(0x3C40_C0C1)
     }
 
-    /// Lightmap size `0x6A8D60` for a fixed block or a lot of the given cells.
+    /// Lightmap size for a fixed block or a lot of the given cell dimensions.
     pub fn texture_size(self, fixed: bool, width: u32, height: u32) -> [u32; 2] {
         let wide = if self.double_width { 2 } else { 1 } * self.texels_per_cell;
         if fixed {
@@ -69,14 +69,14 @@ impl Detail {
     }
 }
 
-/// Pass flag `k` of `0x6A8CE0` (`second == false`) or `0x6A8D00`.
+/// Occlusion flag of pass `k` for walls (`second == false`) or objects.
 pub fn pass_flag(detail: usize, k: usize, second: bool) -> bool {
     PASS_FLAGS[usize::from(second)]
         .get(detail + 3 * k)
         .is_some_and(|flag| *flag != 0)
 }
 
-/// `0x6A8C40`: the next power of two from 16, at most 2048.
+/// Round up to a power of two between 16 and 2048.
 pub fn texture_extent(value: u32) -> u32 {
     [16, 32, 64, 128, 256, 512, 1024]
         .into_iter()
@@ -84,13 +84,13 @@ pub fn texture_extent(value: u32) -> u32 {
         .unwrap_or(2048)
 }
 
-/// `0xAE4D80`: whether the renderer accepts a shown level for a lot whose
+/// Whether the renderer accepts a shown level for a lot whose
 /// levels run from `lowest` to `highest`.
 pub fn accepts_shown_level(level: i32, lowest: i32, highest: i32) -> bool {
     level >= lowest && level <= highest.saturating_add(1)
 }
 
-/// Target detail of a room (`0x69E710`).
+/// Target lighting detail of a room.
 ///
 /// `sunny` is the room flag `+0x18`: room 0 or a room in `mSunnyRoomIDs`.
 /// Only a room of an active solver whose own class is 0 (the shown level,
@@ -121,15 +121,15 @@ fn detail_class(level: i32, shown: i32, sunny: bool) -> u32 {
     }
 }
 
-/// Whether a lighting room lets detail stage `0x14` finish (`0x69F540(0)`).
+/// Whether a room lets detail stage `0x14` finish when the native readiness
+/// check receives 0.
 ///
-/// `applied` means its state `+0x104` is no longer 4, the value the
-/// constructor `0x6A20D0` gives it.
+/// `applied` means the room has left its initial state 4 at `+0x104`.
 pub fn room_ready(level: i32, shown: i32, sunny: bool, applied: bool) -> bool {
     level > shown || (sunny && level < 0) || (level < shown && !sunny) || applied
 }
 
-/// A lighting solver of one lot level as `0x6A5B50` checks it.
+/// Fields used to check whether one lot level's lighting solver is ready.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Solver {
     /// `+0x81`: the solver created at least one light tile.
@@ -141,7 +141,7 @@ pub struct Solver {
 }
 
 impl Solver {
-    /// `0x6A5B50` for the given readiness of its lighting rooms.
+    /// Check the solver's tiles, textures and room readiness.
     pub fn ready(self, mut rooms_ready: impl Iterator<Item = bool>) -> bool {
         if !self.has_tiles {
             return true;
@@ -153,13 +153,13 @@ impl Solver {
     }
 }
 
-/// Lighting settings `+0x190` (`0x11D0A60`): distance attenuation scale.
+/// Distance attenuation scale in lighting settings (`+0x190`).
 pub const ATTENUATION: f32 = 1.0;
-/// Lighting settings `+0x198` (`0x11D0A68`): light value scale.
+/// Light value scale in lighting settings (`+0x198`).
 pub const LIGHT_SCALE: f32 = 0.075;
-/// `0x11D1160`: upper bound of a light's scalar value.
+/// Upper bound of a light's scalar value.
 pub const LIGHT_LIMIT: f32 = 2.0;
-/// `0x11D11A0`: slope of a shaded lamp's shade edge.
+/// Slope at the edge of a shaded lamp's shade.
 pub const SHADE_SLOPE: f32 = 5.0;
 
 pub(crate) type V3 = [f32; 3];
@@ -229,20 +229,20 @@ impl Light {
         (unit, d2, cos)
     }
 
-    /// `BareBulb` evaluate `0x6BDE90`.
+    /// Evaluate a `BareBulb` at the sample.
     pub fn bare_bulb(self, p: V3, n: V3, wrap: f32) -> V3 {
         let (_, d2, cos) = self.toward(p, n, wrap);
         scale(self.color, self.scalar(cos, d2))
     }
 
-    /// `Spot` evaluate `0x6BFFB0` with its cone term `0x6BDA10`.
+    /// Evaluate a `Spot` using its cone term.
     pub fn spot(self, p: V3, n: V3, wrap: f32, cone: SpotCone) -> V3 {
         let (unit, d2, cos) = self.toward(p, n, wrap);
         let t = cone.edge(scale(unit, -1.0));
         scale(self.color, self.scalar(cos, d2) * t)
     }
 
-    /// `ShadedLamp` evaluate `0x6BE1C0` with its shade term `0x6BC940`.
+    /// Evaluate a `ShadedLamp` using its shade term.
     pub fn shaded_lamp(self, p: V3, n: V3, wrap: f32, shade: LampShade) -> V3 {
         let (unit, d2, cos) = self.toward(p, n, wrap);
         let tint = shade.tint(scale(unit, -1.0), 1.0);
@@ -261,7 +261,7 @@ impl Light {
         self.scalar(1.0, distance * distance)
     }
 
-    /// `Tube` evaluate `0x6BFA70` with its nearest vector `0x6BD100`.
+    /// Evaluate a `Tube` using the vector to the closest point on its axis.
     pub fn tube(self, p: V3, n: V3, wrap: f32, tube: TubeAxis) -> V3 {
         let (unit, value) = self.tube_nearest(p, tube);
         let cos = (dot(unit, n) * (1.0 - wrap) + wrap).max(0.0);
@@ -288,7 +288,7 @@ impl Light {
         (scale(u, -r), self.unlit_scalar(distance))
     }
 
-    /// `RectArea` (`0x6BFBA0`) or `DiscArea` (`0x6BFDC0`) evaluate.
+    /// Evaluate a `RectArea` or `DiscArea` light at the sample.
     pub fn area(self, p: V3, area: AreaShape) -> V3 {
         let diff = self.area_offset(p, area);
         let d2 = dot(diff, diff);
@@ -364,21 +364,21 @@ pub enum AreaExtent {
     },
 }
 
-/// Lighting settings `+0x1B0` (`0x11D0A80`): window depth softening.
+/// Window depth softening in lighting settings (`+0x1B0`).
 pub const WINDOW_SOFTEN: f32 = 1.0;
-/// Lighting settings `+0x1B8` (`0x11D0A88`): window sky light scale.
+/// Window sky light scale in lighting settings (`+0x1B8`).
 pub const WINDOW_SKY_SCALE: f32 = 5.0;
-/// Lighting settings `+0x1C0` (`0x11D0A90`): window sky light range.
+/// Window sky light range in lighting settings (`+0x1C0`).
 pub const WINDOW_RANGE: f32 = 15.0;
-/// Lighting settings `+0x1D0` (`0x11D0AA0`): sky factor with the sun hidden.
+/// Sky factor with the sun hidden in lighting settings (`+0x1D0`).
 pub const WINDOW_SKY_HIDDEN_SUN: f32 = 1.5;
-/// Lighting settings `+0x1D8` (`0x11D0AA8`): sky factor with the sun visible.
+/// Sky factor with the sun visible in lighting settings (`+0x1D8`).
 pub const WINDOW_SKY_VISIBLE_SUN: f32 = 1.0;
-/// Lighting settings `+0x1E0` (`0x11D0AB0`): sun shaft scale.
+/// Sun shaft scale in lighting settings (`+0x1E0`).
 pub const SUN_SHAFT_SCALE: f32 = 64.0;
-/// Lighting settings `+0x1F0` (`0x11D0AC0`): ground colour under a window.
+/// Ground colour under a window in lighting settings (`+0x1F0`).
 pub const WINDOW_GROUND: V3 = [0.2, 0.25, 0.2];
-/// Lighting settings `+0x218` (`0x11D0AE8`): sky colour saturation.
+/// Sky colour saturation in lighting settings (`+0x218`).
 pub const WINDOW_SATURATION: f32 = 0.5;
 
 /// Two Newton steps after `rcpps`, seeded with the exact value.
@@ -408,11 +408,11 @@ pub struct Window {
     pub enabled: bool,
     /// `CircleWindow` instead of `RectWindow`.
     pub circle: bool,
-    /// Sun state from `0x6BE900`.
+    /// Sun state computed for this window.
     pub sun: WindowSun,
 }
 
-/// Window sun state written by `0x6BE900`.
+/// Sunlight and sky inputs prepared for a window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowSun {
     /// Window transmission before multiplication by the current sky and sun.
@@ -430,9 +430,9 @@ pub struct WindowSun {
 }
 
 impl WindowSun {
-    /// `0x6BE900` (or `0x6BF320` with `circle`) for a sun direction and
-    /// colour, window axes, tint `+0x1C0` and the sky colours for keys 3 and
-    /// 2 (`None` without `WorldManager`).
+    /// Compute the sun state for a rectangular or circular (`circle`) window
+    /// from the sun direction and colour, the window axes, tint `+0x1C0`
+    /// and sky colours for keys 3 and 2 (`None` without `WorldManager`).
     pub fn new(
         axes: [V3; 3],
         direction: V3,
@@ -486,7 +486,7 @@ impl Window {
         (v, q)
     }
 
-    /// Neighbour room term `0x6BEEC0`.
+    /// Light contributed by the neighbouring room.
     pub fn room_term(self, q: V3) -> V3 {
         if q[2] <= 0.0 {
             return [0.0; 3];
@@ -500,7 +500,7 @@ impl Window {
         scale(self.color, factor)
     }
 
-    /// Sky term `0x6BE440`.
+    /// Light contributed by the sky.
     pub fn sky_term(self, q: V3) -> V3 {
         if q[2] <= 0.0 {
             return [0.0; 3];
@@ -533,7 +533,7 @@ impl Window {
         out
     }
 
-    /// Sun shaft term `0x6BEBF0`: colour and coverage.
+    /// Colour and coverage of the sun shaft.
     pub fn sun_shaft(self, q: V3) -> (V3, f32) {
         let none = ([0.0; 3], 0.0);
         if (!self.circle && self.shaft < 0.0001) || q[2] <= 0.0 || !self.sun.visible {
@@ -566,8 +566,8 @@ impl Window {
         (scale(self.sun.color, SUN_SHAFT_SCALE * coverage), coverage)
     }
 
-    /// `RectWindow` (`0x6BEFD0`) or `CircleWindow` (`0x6BF880`) evaluate;
-    /// `open` is the virtual `+0x1C(1)`.
+    /// Evaluate a `RectWindow` or `CircleWindow` at the sample.
+    /// `open` is the result of virtual method `+0x1C(1)`.
     pub fn evaluate(self, p: V3, n: V3, wrap: f32, open: bool) -> V3 {
         if !self.enabled || (self.circle && open) {
             return [0.0; 3];
@@ -590,9 +590,9 @@ impl Window {
     }
 }
 
-/// Lighting settings `+0x2C8` (`0x11D0B98`): height term weight.
+/// Height term weight in lighting settings (`+0x2C8`).
 pub const HEIGHT_WEIGHT: f32 = 0.16;
-/// Lighting settings `+0x2D0` (`0x11D0BA0`): brightness to alpha scale.
+/// Brightness to alpha scale in lighting settings (`+0x2D0`).
 pub const ALPHA_SCALE: f32 = 1.0;
 
 /// Pass data the texel shader reads: floor height (first field) and the
@@ -605,7 +605,7 @@ pub struct PassAmbient {
     pub color: Option<V3>,
 }
 
-/// Brightness compression `0x69EC40`.
+/// Compress brightness after summing light contributions.
 pub fn compress(s: V3) -> V3 {
     let third = 1.0 / 3.0_f32;
     let l = (s[2] * third + s[1] * third) + s[0] * third;
@@ -617,8 +617,8 @@ pub fn compress(s: V3) -> V3 {
     scale(s, k)
 }
 
-/// Texel colour of `0x6A31D0` after the light sum `sum` for a sample at
-/// height `y`: RGB and alpha, each at most 1.
+/// Convert the light sum `sum` at sample height `y` to a texel colour.
+/// Each RGB channel and alpha are at most 1.
 pub fn shade_texel(sum: V3, y: f32, sunny: bool, room_scale: f32, pass: PassAmbient) -> [f32; 4] {
     if sunny {
         return [sum[0].min(1.0), sum[1].min(1.0), sum[2].min(1.0), 0.0];
@@ -636,7 +636,7 @@ pub fn shade_texel(sum: V3, y: f32, sunny: bool, room_scale: f32, pass: PassAmbi
     [r[0].min(1.0), r[1].min(1.0), r[2].min(1.0), alpha.min(1.0)]
 }
 
-/// `0x60CD10`: pack `(r, g, b, a)` into `0xAARRGGBB`, rounding `v · 255`
+/// Pack `(r, g, b, a)` into `0xAARRGGBB`, rounding `v · 255`
 /// to the nearest even integer.
 pub fn pack_argb(c: [f32; 4]) -> u32 {
     let byte = |v: f32| -> u32 {
@@ -648,9 +648,9 @@ pub fn pack_argb(c: [f32; 4]) -> u32 {
     edx | byte(c[2])
 }
 
-/// Light sum `0x69FD60`: each light's colour at the sample, skipped when
-/// the room threshold `+0x63C` exceeds its channel sum, then scaled by the
-/// visibility the room's occluder tests return (`None` hides the light).
+/// Sum light colours at the sample. Skip a light if its channel sum is below
+/// the room threshold `+0x63C`. Scale the rest by the visibility returned by
+/// the room's occluder tests (`None` hides the light).
 pub fn sum_lights(
     colors: impl IntoIterator<Item = V3>,
     threshold: f32,
@@ -762,7 +762,7 @@ fn channel_sum(c: V3) -> f32 {
 }
 
 impl RoomLight {
-    /// Virtual `+0x24` (`0x9691E0`): the position `+0x120` rays start from.
+    /// Virtual method `+0x24` returns the ray origin at `+0x120`.
     pub fn origin(&self) -> V3 {
         match self.shape {
             LightShape::Window(window, _) => window.position,
@@ -991,9 +991,9 @@ pub(crate) fn object_lighting(
     }
 }
 
-/// `0x6A31D0` after the sums: each sample's texel, shaded and packed, is
-/// stored at `atlas[v·stride + u]` (`+0x20`, `+0x22`). `ambient` is the
-/// call's last flag, which adds the pass colour.
+/// Shade and pack each sample's light sum, then store its texel at
+/// `atlas[v·stride + u]` (`+0x20`, `+0x22`). The last flag, `ambient`,
+/// adds the pass colour.
 #[allow(clippy::too_many_arguments)]
 pub fn write_chunk(
     atlas: &mut [u32],
@@ -1034,10 +1034,10 @@ pub struct RoomPass<'a> {
     pub detail: usize,
 }
 
-/// Step 2 (`0x6A3A30`): every chunk of every part (`+0xD8`) in order,
-/// pass flags `0x6A8CE0(3)` and `0x6A8D00(3)`, shaded with the wall
-/// pass `+0x640` and no ambient; then the smoothing `0x69F650` over the
-/// parts' blocks.
+/// Step 2 processes every chunk of every part (`+0xD8`) in order. Use
+/// `pass_flag(d, 3, false)` for walls and `pass_flag(d, 3, true)` for
+/// objects. Shade with wall pass `+0x640` and no ambient contribution,
+/// then smooth the parts' blocks.
 pub fn light_walls(
     parts: &[WallPart],
     room: RoomPass,
@@ -1119,12 +1119,12 @@ pub struct Sample {
 }
 
 impl WallPart {
-    /// Chunk count `0x6AB0D0`.
+    /// Number of sample chunks covering this part.
     pub fn chunks(self) -> u32 {
         self.rows * 3
     }
 
-    /// Sample `0x6ABDD0` for wall texel `(x, y)` at detail `d`.
+    /// Sample for wall texel `(x, y)` at detail `d`.
     pub fn sample(self, d: usize, x: u32, y: u32) -> Sample {
         let detail = self.details[d];
         let up = 3.0 * y as f32 / detail.size[1] as f32;
@@ -1143,7 +1143,7 @@ impl WallPart {
         }
     }
 
-    /// Samples of chunk `i` at detail `d` (`0x6AC070`), row by row.
+    /// Samples of chunk `i` at detail `d`, row by row.
     pub fn chunk_samples(self, i: u32, d: usize) -> Vec<Sample> {
         let detail = self.details[d];
         let (col, row) = (i % 3, i / 3);
@@ -1160,8 +1160,8 @@ impl WallPart {
     }
 }
 
-/// Wall part offsets from the cell corner by kind (`0x6AB280`):
-/// `(x, z)` added to the cell, and whether the normal turns the other way.
+/// Wall part offsets from the cell corner by kind. Each entry gives
+/// `(x, z)` added to the cell and whether to flip the normal.
 const PART_OFFSETS: [(f32, f32, bool); 8] = [
     (0.0, 0.05, false),
     (0.0, 0.95, true),
@@ -1173,7 +1173,7 @@ const PART_OFFSETS: [(f32, f32, bool); 8] = [
     (0.0, 0.0353, false),
 ];
 
-/// Cell steps along a wall of each kind (`0xFF3788`, `0xFF37A8`).
+/// Cell steps along a wall of each kind.
 pub const PART_STEPS: [(i32, i32); 8] = [
     (1, 0),
     (1, 0),
@@ -1185,8 +1185,8 @@ pub const PART_STEPS: [(i32, i32); 8] = [
     (1, 1),
 ];
 
-/// Wall normal from the wall direction `v` and up, lane by lane as
-/// `0x6AB280` crosses them.
+/// Compute the wall normal lane by lane from the cross product
+/// of wall direction `v` and the up vector.
 fn part_normal(v: V3, flip: bool) -> V3 {
     let n = normalize(v);
     let u = [0.0, 1.0, 0.0];
@@ -1206,9 +1206,9 @@ fn part_normal(v: V3, flip: bool) -> V3 {
 }
 
 impl WallPart {
-    /// `0x6AB280`: a wall of `n` cells of `kind` from lot cell `cell` at
-    /// floor `height`, with `texels` per cell at each detail (`0xFF36AC`)
-    /// and lot matrix `m` (`+0xF8` of the solver). Atlas origins start at 0.
+    /// Build a wall of `n` cells of `kind` from lot cell `cell` at floor
+    /// `height`, using `texels` per cell at each detail and the lot matrix
+    /// `m` (`+0xF8` of the solver). Atlas origins start at 0.
     pub fn new(
         kind: u32,
         cell: [u32; 2],
@@ -1254,7 +1254,7 @@ impl WallPart {
         }
     }
 
-    /// The wall occluder `0x6ABD10` builds for this part (`0x69ACE0`).
+    /// Build the wall occluder for this part.
     pub fn occluder(&self, skippable: bool, m: [V3; 4]) -> WallOccluder {
         let normal = [self.normal[0], self.normal[1], self.normal[2]];
         WallOccluder::new(
@@ -1270,7 +1270,7 @@ impl WallPart {
     }
 }
 
-/// `0x6AB1B0`: the edge key of a wall of `kind` between room-local cells
+/// The edge key of a wall of `kind` between room-local cells
 /// `a` and `b`. Both sides of one wall get the same key: kind 1 moves the
 /// edge one cell along `z`, kind 2 along `x`. Bytes from low: least `x`,
 /// least `z`, greatest `x`, greatest `z`.
@@ -1285,12 +1285,12 @@ pub fn wall_edge_key(kind: u32, a: [i32; 2], b: [i32; 2]) -> u32 {
     (z1 & 0xFF) << 24 | (x1 & 0xFF) << 16 | (z0 & 0xFF) << 8 | (x0 & 0xFF)
 }
 
-/// Strip sizes of `Lighting/WallTexelPool` by detail (`0xFF36DC`, `0xFF36E8`).
+/// Strip sizes of `Lighting/WallTexelPool` by detail.
 pub const POOL_SIZES: [[u32; 2]; 3] = [[256, 128], [512, 256], [1024, 512]];
 
-/// `Lighting/WallTexelPool` (`0x6A90E0`, `0x6AC4F0`): wall texels of one
-/// detail, shared by every room of the level, in strips one wall high
-/// (`3t + 1`, `t` from `0xFF36AC`).
+/// `Lighting/WallTexelPool` holds wall texels for one detail across all
+/// rooms of a level. Each strip is one wall high (`3t + 1` texels, with
+/// `t` the number of texels per cell side).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WallTexelPool {
     width: u32,
@@ -1299,7 +1299,7 @@ pub struct WallTexelPool {
 }
 
 impl WallTexelPool {
-    /// An empty pool for `detail` (`0x6AC350`).
+    /// An empty pool for `detail`.
     pub fn new(detail: usize) -> Self {
         let [width, height] = POOL_SIZES[detail];
         let strip = 3 * DETAILS[detail].texels_per_cell + 1;
@@ -1323,10 +1323,9 @@ impl WallTexelPool {
         ])
     }
 
-    /// `0x6AC480` (`0x6AC3E0`): the first strip with `width` texels left;
-    /// when none has, the pool starts over and tries once more, and a
-    /// wall wider than a strip gets the empty rectangle. Returns the first
-    /// and last texel, `x` then `y`.
+    /// Choose the first strip with `width` texels left. If none fits, start
+    /// the pool over and try once more. A wall wider than a strip gets the
+    /// empty rectangle. Returns the first and last texel, `x` then `y`.
     pub fn place(&mut self, width: u32) -> [u32; 4] {
         if let Some(rect) = self.try_place(width) {
             return rect;
@@ -1337,13 +1336,13 @@ impl WallTexelPool {
 }
 
 impl WallPart {
-    /// `0x6AC000` with `0x6A94A0`: the part takes pool texels when layer 2
-    /// is set in a room with flag `+0x18`, layer 1 otherwise.
+    /// Whether the part needs pool texels. Test layer 2 in rooms with
+    /// flag `+0x18` and layer 1 in other rooms.
     pub fn takes_texels(&self, room_flag: bool) -> bool {
         self.layers[if room_flag { 2 } else { 1 }]
     }
 
-    /// `0x6AB0E0`: places each detail in its pool (`0x69E660`).
+    /// Place each detail in its own wall texel pool.
     pub fn place(&mut self, pools: &mut [WallTexelPool; 3]) {
         for (detail, pool) in self.details.iter_mut().zip(pools) {
             detail.rect = pool.place(detail.size[0]);
@@ -1351,12 +1350,12 @@ impl WallPart {
         }
     }
 
-    /// `0x6ABF10`: whether the occluder of this part may be skipped
-    /// (`+0xEC & 1`). The edge key goes into `seen`, which a room solve
-    /// clears (`0x6A1DE0`); a key already there means the wall's other side
-    /// came first. Otherwise the part is skippable when both ends lie off
-    /// the room's inner cells `1..size − 1`. `corner` is the room corner
-    /// `+0x1C`, `+0x24`, `size` its `+0xC0`, `+0xC4`.
+    /// Whether to skip this part's occluder (`+0xEC & 1`). Each room solve
+    /// clears `seen` before inserting edge keys. A duplicate key means the
+    /// other side of this wall came first. Otherwise the part is skippable
+    /// if both ends lie outside the room's inner cells `1..size − 1`.
+    /// The room stores `corner` at `+0x1C`, `+0x24` and `size` at
+    /// `+0xC0`, `+0xC4`.
     pub fn skippable(
         &self,
         seen: &mut std::collections::HashSet<u32>,
@@ -1391,12 +1390,12 @@ pub struct LightingCell {
 }
 
 impl LightingCell {
-    /// `0x6A9760`: any triangle belongs to `room`.
+    /// Whether any triangle belongs to `room`.
     pub fn in_room(&self, room: u32) -> bool {
         self.rooms.contains(&room)
     }
 
-    /// `0x6A9890`: the triangles a wall of `kind` faces belong to `room`.
+    /// Whether the triangles facing a wall of `kind` belong to `room`.
     pub fn faces_room(&self, kind: u32, room: u32) -> bool {
         let [a, b, c, d] = self.rooms.map(|r| r == room);
         match kind {
@@ -1414,8 +1413,8 @@ impl LightingCell {
 }
 
 impl LightingCell {
-    /// `0x6A4910` through `0x6A9500`: set or clear the bit of wall `kind`
-    /// in every layer, then copy the masks into the cell (`+0x48`).
+    /// Set or clear the bit of wall `kind` in every layer, then copy the
+    /// masks into the cell (`+0x48`).
     pub fn set_wall(&mut self, kind: u32, layers: [bool; 7]) {
         let bit = 1u16 << kind;
         for (mask, on) in self.masks.iter_mut().zip(layers) {
@@ -1428,7 +1427,7 @@ impl LightingCell {
     }
 }
 
-/// `0x6A43B0`: the wall kind of a cell side type, 0 for unknown types.
+/// Wall kind for a cell side type, or 0 for unknown types.
 pub fn wall_kind(side: u32) -> u32 {
     match side {
         1 => 3,
@@ -1455,8 +1454,8 @@ pub struct CellSide {
     pub side: u32,
 }
 
-/// `0xC46EF0` then `0xC4B770`: the side a wall from `a` to `b` (lot
-/// corners `(x, z)`) covers, and the same side seen from the other cell.
+/// Both sides covered by a wall between lot corners `a` and `b` in
+/// `(x, z)` coordinates, one side as seen from each adjacent cell.
 pub fn wall_sides(a: [i32; 2], b: [i32; 2], level: i8) -> [CellSide; 2] {
     let [xa, za] = a;
     let [xb, zb] = b;
@@ -1519,14 +1518,14 @@ pub struct CatalogWall {
     pub flags: u32,
     /// `+0x94`.
     pub shape: u32,
-    /// The wall is `Platform` (`0xC8B3F0`).
+    /// The wall is `Platform`.
     pub platform: bool,
-    /// The wall is `Pool` or `Fountain` (`0xC5BE80(…, 1)`).
+    /// The wall is `Pool` or `Fountain` under the native test with argument 1.
     pub pool_or_fountain: bool,
 }
 
 impl CatalogWall {
-    /// `0xC4B460`: wall category; `Platform` is 4, otherwise by type.
+    /// `Platform` has category 4. Other walls use the category of their type.
     pub fn category(self) -> u32 {
         if self.platform {
             return 4;
@@ -1542,11 +1541,11 @@ impl CatalogWall {
         }
     }
 
-    /// Lighting layers `0xC58B50` hands `0x6A4910`: flag bits `0x400`,
-    /// `0x2000`, `0x4000`, `0x8000` (`0x10781DC`), layer 0 off when an
-    /// end of a category 2 (`Attic`) wall is not under a roof of its level
-    /// (`outside`, `0xBE8880`), layer 4 for category 2,
-    /// layer 5 for `+0x94 == 7`, layer 6 for pool and fountain walls.
+    /// Build the cell's lighting layers from flag bits `0x400`, `0x2000`,
+    /// `0x4000` and `0x8000`. Disable layer 0 when an end of a category 2
+    /// (`Attic`) wall is outside the roof on its level (`outside`). Set layer
+    /// 4 for category 2, layer 5 for `+0x94 == 7` and layer 6 for pool and
+    /// fountain walls.
     pub fn layers(self, outside: bool) -> [bool; 7] {
         let mut layers = [false; 7];
         for (i, bit) in [0x400, 0x2000, 0x4000, 0x8000].into_iter().enumerate() {
@@ -1795,8 +1794,8 @@ pub fn roof_diagonal(p: [f32; 2], q: [f32; 2], point: [f32; 2], line: u8) -> boo
     }
 }
 
-/// `0xADB2E0`: triangle rooms of a cell from its four room-grid labels,
-/// sign-extended as `0x6A86F0` receives them.
+/// Sign-extend the cell's four room-grid labels to get the triangle room
+/// ids used by the level solver.
 pub fn cell_rooms(labels: [u16; 4]) -> [u32; 4] {
     labels.map(|l| l as i16 as i32 as u32)
 }
@@ -1818,7 +1817,7 @@ pub struct RoomCells<'a> {
 }
 
 impl RoomCells<'_> {
-    /// `0x69EF70`: the room's cell at local `(x, y)`, if in the room.
+    /// Room cell at local `(x, y)`, if it lies in the room.
     pub fn local(&self, x: i64, y: i64) -> Option<LightingCell> {
         if x < 0 || y < 0 || x >= i64::from(self.size[0]) || y >= i64::from(self.size[1]) {
             return None;
@@ -1832,7 +1831,7 @@ impl RoomCells<'_> {
     }
 }
 
-/// A wall part `0x6A2490` found: local cell, length and layers.
+/// A contiguous wall part with its first local cell, length and layers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WallRun {
     /// Wall kind.
@@ -1841,12 +1840,12 @@ pub struct WallRun {
     pub cell: [u32; 2],
     /// Length in cells.
     pub n: u32,
-    /// Layers with the wall bit (`0x6AA1C0`).
+    /// Layers that carry this wall's bit.
     pub layers: [bool; 7],
 }
 
-/// `0x6A26C0`: the room's wall parts, kinds 0, 1, 3, 2, 6, 7, 4, 5 in turn.
-/// For each kind (`0x6A2490`) rows run from the top when the kind steps
+/// Collect the room's wall parts in kind order 0, 1, 3, 2, 6, 7, 4, 5.
+/// For each kind, rows run from the top when the kind steps
 /// `y` up and from the bottom otherwise; a run starts at each cell with
 /// the kind's bit and not yet covered, and grows while the cells stay in
 /// the room, face it and carry the same bit in every layer.
@@ -1902,7 +1901,7 @@ pub fn wall_runs(room: RoomCells) -> Vec<WallRun> {
     runs
 }
 
-/// A floor tile as `0x6AABE0` lays out its `N × N` sample points.
+/// A floor tile with an `N × N` grid of sample points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FloorTile {
     /// Atlas texel origin `(u, v)`.
@@ -1928,7 +1927,7 @@ fn add(a: V3, b: V3) -> V3 {
 }
 
 impl FloorTile {
-    /// `M · (x, y, z)` in the lane order of `0x6AABE0`.
+    /// Evaluate `M · (x, y, z)` by adding the x and y terms before z.
     fn apply(self, x: f32, y: f32, z: f32) -> V3 {
         let [r0, r1, r2] = self.matrix;
         add(add(scale(r0, x), scale(r1, y)), scale(r2, z))
@@ -1980,7 +1979,7 @@ impl FloorTile {
     }
 }
 
-/// A floor pass record of step 0 (`0x6AA120`) as the cell walk reads it.
+/// Floor pass record built in step 0 for the cell traversal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FloorPass {
     /// `+0`: 9 for floors, 10 for ceilings; the cell mask bit it needs.
@@ -2015,13 +2014,13 @@ pub struct FloorCell {
     pub sunny: [bool; 4],
     /// `+0x8A`, `+0x8C` of each triangle.
     pub texels: [[u16; 2]; 4],
-    /// `+0xCC`, set by `0x6A0430` near the room's lights.
+    /// `+0xCC`, set for cells near the room's lights.
     pub near_light: bool,
 }
 
-/// Floor triangle texel cursor of a detail record (`+0x20`, built by
-/// `0x6A8F30`): `(t + 2)`-texel blocks, row by row, in the right half of a
-/// double-width lightmap.
+/// The floor triangle texel cursor at `+0x20` in a detail record visits
+/// `(t + 2)`-texel blocks row by row in the right half of a double-width
+/// lightmap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FloorCursor {
     col: u32,
@@ -2034,7 +2033,7 @@ pub struct FloorCursor {
 }
 
 impl FloorCursor {
-    /// `0x6A8F30` for a lot of `width` by `height` cells.
+    /// Create a floor cursor for a lot of `width` by `height` cells.
     pub fn new(detail: usize, width: u32, height: u32) -> Self {
         let d = DETAILS[detail];
         let t = d.texels_per_cell;
@@ -2051,7 +2050,7 @@ impl FloorCursor {
         }
     }
 
-    /// `0x6A8E70`: the next block corner; wraps to the first block when full.
+    /// Return the next block corner, wrapping to the first block when full.
     pub fn alloc(&mut self) -> [u32; 2] {
         if (self.col + 1) * self.step + self.x0 > self.x_end {
             self.row += 1;
@@ -2070,7 +2069,7 @@ impl FloorCursor {
     }
 }
 
-/// `0x6A4FA0`: the floor texels of cell `(x, z)` start apart when a
+/// Floor texels of cell `(x, z)` start apart when a
 /// neighbour's first mask has a diagonal bit: `(x−1, z)` or `(x, z−1)` bit 4,
 /// `(x+1, z)` or `(x, z−1)` bit 6.
 pub fn diagonal_neighbour(mask: impl Fn(i32, i32) -> Option<u16>, [x, z]: [i32; 2]) -> bool {
@@ -2078,9 +2077,9 @@ pub fn diagonal_neighbour(mask: impl Fn(i32, i32) -> Option<u16>, [x, z]: [i32; 
     bit((x - 1, z), 0x10) || bit((x, z - 1), 0x10) || bit((x + 1, z), 0x40) || bit((x, z - 1), 0x40)
 }
 
-/// `0x6AA480(cursor, apart, 4)` at rebuild: triangle texels `+0x8A`,
-/// `+0x8C` of tile `(x, z)` from its first mask. Group 0 lies on the cell
-/// grid, other groups take a cursor block each, one texel inside it.
+/// Rebuild triangle texels `+0x8A` and `+0x8C` for tile `(x, z)` from its
+/// first mask and `apart` flag with 4 texels per cell. Group 0 lies on the
+/// cell grid. Each other group starts one texel inside its own cursor block.
 pub fn triangle_texels(
     mask0: u16,
     apart: bool,
@@ -2100,8 +2099,9 @@ pub fn triangle_texels(
         group[2] += next;
         group[3] = f + next;
     }
-    // Five slots: TS3W keeps four, so group 4 reads the return address
-    // `0x6A7E73` as its column and the never-set column of group 0 as its row.
+    // Use five slots to reproduce the four-slot layout in TS3W. Group 4
+    // takes its column from the low word of the saved return address and
+    // its row from the unused column of group 0.
     let mut cols = [0u32, 0, 0, 0, 0x7E73];
     let mut rows = [0u32; 5];
     let mut out = [[0u16; 2]; 4];
@@ -2122,8 +2122,8 @@ pub fn triangle_texels(
     out
 }
 
-/// `0x6AA9D0`: descriptors of a tile by triangle texel for `room`, as
-/// texel origin and the main and anti-diagonal nudges.
+/// Group a tile's triangles by texel for `room`. Each descriptor holds
+/// the texel origin and both diagonal nudges.
 pub fn triangle_groups(tile: &FloorCell, room: u32) -> Vec<([i32; 2], [f32; 2], [f32; 2])> {
     const A: [i32; 4] = [0, 1, 0, -1];
     const B: [i32; 4] = [-1, 0, 1, 0];
@@ -2154,8 +2154,8 @@ pub fn triangle_groups(tile: &FloorCell, room: u32) -> Vec<([i32; 2], [f32; 2], 
     out
 }
 
-/// The floor tiles a pass makes for cell `(x, z)` of `room`
-/// (`0x6A3500`, `0x6A37F0`, `0x6A36B0`), with room matrix `m`.
+/// Build floor tiles for cell `(x, z)` of `room` using the pass and room
+/// matrix `m`.
 pub fn pass_cell_tiles(
     pass: &FloorPass,
     room: u32,
@@ -2218,8 +2218,8 @@ pub fn pass_cell_tiles(
     }
 }
 
-/// `0x6A3B80`: one floor pass over its rectangle, `x` outer and `z`
-/// inner, each tile lit and written like a wall chunk (`0x6A31D0`).
+/// Traverse one floor pass rectangle with `x` outermost and `z` innermost.
+/// Light and write each tile like a wall chunk.
 pub fn light_pass(
     pass: &FloorPass,
     room: RoomPass,
@@ -2268,11 +2268,11 @@ pub fn light_pass(
     }
 }
 
-/// Smallest light factor a sample still receives (`0x106D6CC`, `0xFF31AC`).
+/// Smallest light factor a sample still receives.
 pub const VISIBLE_MIN: f32 = 0.01;
-/// Height the wall height test puts in place of the ray offset (`0x1158A50`).
+/// Height used in place of the ray offset in the wall height test.
 pub const OCCLUDER_BASE: f32 = 1.0;
-/// Junction tolerance `0x106E33C`.
+/// Tolerance for joining wall endpoints.
 pub const JUNCTION_TOLERANCE: f32 = 0.1;
 
 /// `((x·r0 + r3) + y·r1) + z·r2`.
@@ -2283,7 +2283,7 @@ fn transform(m: [V3; 4], p: V3) -> V3 {
     )
 }
 
-/// A wall occluder (`0x69ACE0`, endpoints from `0x69A460`).
+/// Wall occluder built from a wall part's endpoints.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WallOccluder {
     /// Segments `(start, end, start − end)`: the wall `+0x40`, the wall
@@ -2297,7 +2297,7 @@ pub struct WallOccluder {
     pub skippable: bool,
     /// `+0xEC & 2`: soft hits also pass the height test.
     pub height_test: bool,
-    /// Walls meeting the start and the end, `+0xE4` and `+0xE8` (`0x69D720`).
+    /// Walls meeting the start and the end, `+0xE4` and `+0xE8`.
     pub junctions: [u32; 2],
 }
 
@@ -2349,8 +2349,8 @@ impl WallOccluder {
         }
     }
 
-    /// `0x69AA90`: where the ray `p0 → p1` crosses `segment` (0 the wall,
-    /// 1 and 2 the extended ones) in the XZ plane, as the parameter along it.
+    /// Find the parameter along `segment` where the ray `p0 → p1` crosses it
+    /// in the XZ plane. Segment 0 is the wall, 1 and 2 are its extensions.
     pub fn intersect(&self, segment: usize, p0: V3, p1: V3) -> Option<f32> {
         let [a, _, e] = self.segments[segment];
         let d = sub(p1, p0);
@@ -2379,13 +2379,13 @@ impl WallOccluder {
         Some(u)
     }
 
-    /// `0x69A8C0`: light passing a soft wall hit near its ends.
+    /// Fraction of light passing a soft wall hit near an endpoint.
     pub fn transmission(&self, u: f32) -> f32 {
         let x = (0.5 - (u - 0.5).abs()) * self.length / 0.5;
         1.0 - if (x - 1.0).is_sign_negative() { x } else { 1.0 }
     }
 
-    /// `0x69A940`: `p` is within the tolerance of an end in the XZ plane.
+    /// Whether `p` lies within the tolerance of an endpoint in the XZ plane.
     fn touches_end(&self, p: V3) -> bool {
         self.segments[0][..2].iter().any(|&end| {
             let v = sub(p, end);
@@ -2393,7 +2393,7 @@ impl WallOccluder {
         })
     }
 
-    /// `0x69A9F0`: `p` lies on the wall.
+    /// Whether `p` lies on the wall.
     fn contains(&self, p: V3) -> bool {
         let [a, b, _] = self.segments[0];
         let (pa, pb) = (sub(p, a), sub(p, b));
@@ -2401,8 +2401,8 @@ impl WallOccluder {
     }
 }
 
-/// `0x69D720`: counts the walls meeting each end, 1 per shared end and 100
-/// per wall passing through it, the wall itself included.
+/// Count walls meeting each end, including the wall itself. Add 1 per shared
+/// end and 100 per wall passing through that end.
 pub fn count_junctions(walls: &mut [WallOccluder]) {
     for i in 0..walls.len() {
         for end in 0..2 {
@@ -2420,9 +2420,8 @@ pub fn count_junctions(walls: &mut [WallOccluder]) {
     }
 }
 
-/// `0x69D4C0` as lighting calls it: the light factor the walls in `list`
-/// leave on the ray from the light `p0` to the sample `p1`, or `None` when
-/// no wall is hit.
+/// Light factor left by walls in `list` on the ray from the light `p0` to
+/// the sample `p1`, or `None` if the ray hits no wall.
 pub fn trace_walls(
     walls: &[WallOccluder],
     list: &[usize],
@@ -2473,8 +2472,7 @@ pub struct OccluderCluster {
 }
 
 impl OccluderCluster {
-    /// `0x69E310`: the cluster of one object's occluders, around the box of
-    /// their bound points.
+    /// Group one object's occluders around the bounding box of their points.
     pub fn new(occluders: &[ObjectOccluder], members: Vec<usize>) -> Self {
         let (mut low, mut high) = ([16_777_216.0f32; 3], [-16_777_216.0f32; 3]);
         for &m in &members {
@@ -2499,7 +2497,7 @@ impl OccluderCluster {
     }
 }
 
-/// Mean position of a chunk's samples (`0x69F1E0`).
+/// Mean position of a chunk's samples.
 pub fn sample_centroid(samples: &[Sample]) -> V3 {
     let mut sum = [0.0; 3];
     for s in samples {
@@ -2509,17 +2507,17 @@ pub fn sample_centroid(samples: &[Sample]) -> V3 {
     [sum[0] / n, sum[1] / n, sum[2] / n]
 }
 
-/// `0x69DFF0`: walls on the way from the chunk centre to the light, by the
-/// wall extended by 0.7072 (`0x6A30B0` builds one list per light).
+/// Build one list per light of walls between the chunk centre and the light.
+/// Test each wall with an extension of 0.7072.
 pub fn chunk_walls(walls: &[WallOccluder], center: V3, light: V3) -> Vec<usize> {
     (0..walls.len())
         .filter(|&j| walls[j].intersect(2, center, light).is_some())
         .collect()
 }
 
-/// `0x69E070` with `0x69D880`: clusters the line from the chunk centre to
-/// the light passes, kept when the light is inside them or they lie on the
-/// chunk side of it (`0x6A3140` builds one list per light).
+/// Build one list per light of clusters intersected by the line from the
+/// chunk centre to the light. Keep a cluster if it contains the light or
+/// lies on the chunk's side of the light.
 pub fn chunk_clusters(clusters: &[OccluderCluster], center: V3, light: V3) -> Vec<usize> {
     let d = sub(light, center);
     let dd = dot(d, d);
@@ -2541,9 +2539,8 @@ pub fn chunk_clusters(clusters: &[OccluderCluster], center: V3, light: V3) -> Ve
         .collect()
 }
 
-/// `0x69D910` as lighting calls it: the product of the transmissions of the
-/// object occluders whose cluster the line `p0 → p1` passes; stops once it
-/// is at most [`VISIBLE_MIN`].
+/// Multiply the transmissions of object occluders in clusters crossed by
+/// the line `p0 → p1`. Stop when the product is at most [`VISIBLE_MIN`].
 pub fn trace_objects(
     clusters: &[OccluderCluster],
     list: &[usize],
@@ -2573,7 +2570,7 @@ pub fn trace_objects(
     visible
 }
 
-/// Smallest `|N·d|` a ray needs to cross an occluder plane (`0x11D0240`).
+/// Smallest `|N·d|` a ray needs to cross an occluder plane.
 pub const PLANE_PARALLEL: f32 = 0.0001;
 
 /// `maxps a, b`.
@@ -2594,7 +2591,7 @@ fn minps(a: f32, b: f32) -> f32 {
     }
 }
 
-/// `0x69B4C0`: the segment `p0 → p1` (`d = p1 − p0`, `r = 1/(N·d)`) against
+/// Intersect `p0 → p1` (`d = p1 − p0`, `r = 1/(N·d)`) with
 /// the plane through `point`. Writes the hit relative to `point` whenever
 /// the hit is not behind `p0`, even when it lies past `p1`.
 fn cross_plane(normal: V3, point: V3, p0: V3, p1: V3, d: V3, r: f32, out: &mut V3) -> bool {
@@ -2608,7 +2605,7 @@ fn cross_plane(normal: V3, point: V3, p0: V3, p1: V3, d: V3, r: f32, out: &mut V
     far.partial_cmp(&0.0) != Some(std::cmp::Ordering::Less)
 }
 
-/// `0x69B590` (one plane) and `0x69B650` (two parallel planes).
+/// Intersect a segment with one plane or two parallel planes.
 fn cross_planes(normal: V3, points: &[V3], p0: V3, p1: V3, outs: &mut [V3]) -> bool {
     let d = sub(p1, p0);
     let dn = dot(normal, d);
@@ -2667,8 +2664,8 @@ pub enum ObjectOccluder {
 }
 
 impl ObjectOccluder {
-    /// Light passing the shape between `p0` and `p1`: virtual method `+0x14`
-    /// (`0x69BEA0` for rectangles, `0x69C1A0` for discs).
+    /// Virtual method `+0x14` gives the light passing a rectangle or disc
+    /// between `p0` and `p1`.
     pub fn transmission(&self, p0: V3, p1: V3) -> f32 {
         match *self {
             Self::Rect {
@@ -2747,9 +2744,9 @@ fn normalize(v: V3) -> V3 {
 }
 
 impl ObjectOccluder {
-    /// A `LITE` rectangle record in lot space `m` (`0x69AD80`): corner
-    /// `corner` (words 1–3), normal (4–6), axes `u` (7–9) and `v` (10–12),
-    /// whose lengths are the reciprocal sizes, slab thickness (13).
+    /// Convert a `LITE` rectangle to lot space `m`. The record stores
+    /// `corner` (words 1–3), normal (4–6), axes `u` (7–9) and `v` (10–12)
+    /// and slab thickness (13). Axis lengths are the reciprocal sizes.
     pub fn rect(corner: V3, normal: V3, u: V3, v: V3, thickness: f32, m: [V3; 4]) -> Self {
         let normal = rotate(m, normalize(normal));
         let size = |a: V3| rcp2(dot(a, a).sqrt());
@@ -2778,7 +2775,7 @@ impl ObjectOccluder {
         }
     }
 
-    /// A `LITE` disc record in lot space `m` (`0x69BA30`): centre (words
+    /// A `LITE` disc record in lot space `m` with centre (words
     /// 1–3), normal (4–6), squared radius (7), slab thickness (13).
     pub fn disc(center: V3, normal: V3, radius_squared: f32, thickness: f32, m: [V3; 4]) -> Self {
         let c = transform(m, center);
@@ -2813,8 +2810,8 @@ impl ObjectOccluder {
 }
 
 impl ObjectOccluder {
-    /// Points virtual method `+0x20` adds to a bounding box (`0x69B1D0`,
-    /// `0x69B830`).
+    /// Points that virtual method `+0x20` adds to the bounding box of a
+    /// rectangle or disc.
     pub fn bound_points(&self) -> Vec<V3> {
         match *self {
             Self::Rect {
@@ -2945,7 +2942,7 @@ pub fn marker_rect(points: &[V3]) -> [u32; 4] {
     r
 }
 
-/// Smoothing passes over a finished level-2 lightmap (`0x1158B1C`).
+/// Smoothing passes over a finished level-2 lightmap.
 pub const LIGHTMAP_SMOOTH_PASSES: u32 = 2;
 
 /// Per-byte average rounding up: `(a | b) − ((a ^ b) >> 1 & 0x7F7F7F7F)`.
@@ -2953,8 +2950,8 @@ fn average_up(a: u32, b: u32) -> u32 {
     (a | b).wrapping_sub((a ^ b) >> 1 & 0x7f7f_7f7f)
 }
 
-/// One part's pass of `0x69F650` (the default branch, `0x11D02E4 == 0`):
-/// a `[1, 2, 1]` filter along rows, then down columns, in place over the
+/// Smooth a single part using the default filter mode 0. Apply the
+/// `[1, 2, 1]` filter in place along rows and then down columns over the
 /// inclusive texel rectangle `[x0, y0, x1, y1]` of an atlas `stride` texels
 /// wide.
 pub fn smooth_region(atlas: &mut [u32], stride: usize, region: [u32; 4]) {
@@ -2987,7 +2984,7 @@ pub fn smooth_region(atlas: &mut [u32], stride: usize, region: [u32; 4]) {
     }
 }
 
-/// `0x69F650`: [`LIGHTMAP_SMOOTH_PASSES`] passes over every part's region.
+/// Apply [`LIGHTMAP_SMOOTH_PASSES`] passes over every part's region.
 pub fn smooth_lightmap(atlas: &mut [u32], stride: usize, regions: &[[u32; 4]]) {
     for _ in 0..LIGHTMAP_SMOOTH_PASSES {
         for &region in regions {
@@ -2996,14 +2993,14 @@ pub fn smooth_lightmap(atlas: &mut [u32], stride: usize, regions: &[[u32; 4]]) {
     }
 }
 
-/// Least colour sum a light needs to join a room (`0x10459E4`).
+/// Least colour sum a light needs to join a room.
 pub const LIGHT_MIN_COLOR: f32 = 0.003;
 
-/// `0x6C7820`: a registered light joins the room when its entry is in the
-/// room (`+0x1C`), the owner has flag `+0x90 & 2`, the light emits
-/// (`+0x100 & 0x20`), its colour `+0xE0` sums to at least
-/// [`LIGHT_MIN_COLOR`] (`0x6BC520`) and its kind `+0xB0` is at least 3; an
-/// owner with `+0x90 & 4` only gives bare bulbs (kind 11).
+/// A registered light joins the room when its entry belongs to that room
+/// (`+0x1C`), its owner has flag `+0x90 & 2`, the light emits (`+0x100 & 0x20`),
+/// its colour `+0xE0` sums to at least [`LIGHT_MIN_COLOR`] and its kind
+/// `+0xB0` is at least 3. Owners with `+0x90 & 4` only supply bare bulbs
+/// (kind 11).
 pub fn room_takes_light(
     entry_room: u32,
     room: u32,
@@ -3033,12 +3030,11 @@ pub struct RoomOccluders<'a> {
     pub objects: &'a [ObjectOccluder],
 }
 
-/// `0x6A31D0` up to the light sum: for every sample of a chunk, the sum of
-/// `0x69FD60` over the room's lights (`+0xC8`) at points `lights`, with
-/// `color(light, sample)` as virtual `+0x4C`. `passes` are the two pass
-/// flags: walls, then objects. With a pass flag and at least 4 samples the
-/// occluder lists are picked per light from the chunk centre; otherwise
-/// every wall and cluster is tested.
+/// Sum contributions at each chunk sample from room lights (`+0xC8`) at
+/// positions `lights`. `color(light, sample)` corresponds to virtual method
+/// `+0x4C`. The two `passes` flags control wall and object occlusion in that
+/// order. With a pass enabled and at least 4 samples, choose occluders per
+/// light from the chunk centre. Otherwise test every wall and cluster.
 pub fn light_chunk(
     samples: &[Sample],
     lights: &[V3],
@@ -3085,8 +3081,8 @@ pub fn light_chunk(
         .collect()
 }
 
-/// `0x69FC40`/`0x69FCE0` in `0x69FD60`: the light factor after the wall and
-/// object passes, `None` when the light is hidden.
+/// Light factor after the wall and object passes, or `None` if the light
+/// is hidden.
 pub fn light_visibility(walls: Option<f32>, objects: Option<f32>) -> Option<f32> {
     let mut k = 1.0f32;
     for v in [walls, objects].into_iter().flatten() {

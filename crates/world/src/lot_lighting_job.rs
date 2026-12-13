@@ -22,14 +22,14 @@ use crate::lot_lighting_ambient::{
     BASE_HEIGHT_START,
 };
 
-/// Polls before a prepared room starts solving (`+0x168 = 5`, `0x69EB00`).
+/// Polls before a prepared room starts solving (`+0x168 = 5`).
 pub const START_POLLS: u32 = 5;
-/// Frame budget of the room solves in the ordinary game (`0xADB120`).
+/// Time available for room lighting in a normal game frame.
 pub const FRAME_BUDGET: Duration = Duration::from_millis(1000);
-/// Floor and ceiling pass vectors `0x11D0390` and `0x11D03A0`.
+/// Normals for the floor and ceiling passes, respectively.
 const UP: V3 = [0.0, 1.0, 0.0];
 const DOWN: V3 = [0.0, -1.0, 0.0];
-/// Ceiling lift `0xFF32C4`.
+/// Height of the ceiling above the floor.
 const CEILING_LIFT: f32 = 3.0;
 
 /// One lot level as its solver (`LightingSolver`) is built from the lot.
@@ -45,7 +45,7 @@ pub struct LevelInput {
     pub matrix: [V3; 4],
     /// `y` of the solver origin `+0xD0`.
     pub origin_y: f32,
-    /// Lights of each room (`+0xC8`, `0x6C7010`).
+    /// Lights registered for each room (`+0xC8`).
     pub lights: BTreeMap<u32, Vec<RoomLight>>,
     /// Object occluders of the level, which [`LevelInput::clusters`] index.
     pub occluders: Vec<ObjectOccluder>,
@@ -125,10 +125,10 @@ pub struct LotLightingJob {
 }
 
 impl LotLightingJob {
-    /// Builds the solvers (`0xADC300`, `0x6A7CF0`) and their rooms. `sunny`
-    /// is `mSunnyRoomIDs`; room 0 is always sunny (`0x6A6320`). `active`
-    /// is the solver flag `+0x288`, `global_detail` the global level
-    /// `0x1158B00`, `shown` the renderer's shown level `+0x29C`.
+    /// Builds each level's lighting solver and its rooms. `sunny` lists
+    /// `mSunnyRoomIDs`. Room 0 is always sunny. `active` is the solver flag
+    /// `+0x288`, `global_detail` the global lighting detail, and `shown` the
+    /// level displayed by the renderer (`+0x29C`).
     pub fn new(
         levels: Vec<LevelInput>,
         sunny: &BTreeSet<u32>,
@@ -167,7 +167,7 @@ impl LotLightingJob {
         self
     }
 
-    /// Detail stage `0x14` (`0xADBBA0`): every solver ready (`0x6A5B50`).
+    /// Detail stage `0x14` completes when every level's solver is ready.
     pub fn readiness(&self) -> Status {
         let ready = self.levels.iter().all(|level| {
             let solver = Solver {
@@ -266,9 +266,9 @@ impl LotLightingJob {
         }
     }
 
-    /// One frame (`0xADB8F0`): the messages of the last frame reach the
-    /// wall renderer (`0xC4F3C0` → `0x6A8870` → `0x69F5F0`), then rooms are
-    /// polled and solved, level by level, until `budget` runs out.
+    /// Deliver the previous frame's messages to the wall renderer, then
+    /// poll and solve rooms one level at a time until the frame's `budget`
+    /// runs out.
     pub fn frame(&mut self, budget: Duration) {
         for (level, room, result) in std::mem::take(&mut self.messages) {
             self.levels[level].rooms[room].applied = Some(result);
@@ -495,8 +495,8 @@ impl LevelJob {
     fn new(input: LevelInput, sunny: &BTreeSet<u32>) -> Self {
         let mut input = input;
         let [w, d] = input.size;
-        // `0x6A86F0`: a cell with a room that is not sunny gets the floor
-        // and ceiling bits `0x600` in every layer.
+        // A cell with a room that is not sunny gets the floor and ceiling
+        // bits `0x600` in every layer.
         let is_sunny = |r: u32| r == 0 || sunny.contains(&r);
         for cell in input.cells.iter_mut().flatten() {
             if cell.rooms.iter().any(|&r| !is_sunny(r)) {
@@ -521,7 +521,7 @@ impl LevelJob {
                 walls: Default::default(),
             })
             .collect();
-        // `0x6A7CF0`: triangle texels with the cursor of record `+0x1E0`.
+        // Allocate triangle texels with the cursor in record `+0x1E0`.
         let mut cursor = FloorCursor::new(2, w, d);
         let mask = |x: i32, z: i32| {
             if x < 0 || z < 0 || x >= w as i32 || z >= d as i32 {
@@ -573,9 +573,9 @@ impl LevelJob {
         }
     }
 
-    /// One automaton run of room `r` at `detail`: preparation (`0x6A2740`),
-    /// step 0 (`0x6A18B0`), step 2 walls (`0x6A3A30`) and the floor passes
-    /// of steps 3–7 (`0x6A3B80`).
+    /// Run the lighting stages for room `r` at `detail`. Preparation and
+    /// step 0 precede the wall pass in step 2 and the floor passes in
+    /// steps 3–7.
     fn solve(
         &mut self,
         r: usize,

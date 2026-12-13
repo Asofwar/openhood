@@ -9,13 +9,13 @@
 #![cfg_attr(not(native_stubs), allow(dead_code))]
 
 /// Horizontal reach of walls, fences, stairs and floors past the padded lot
-/// bounds. Wall boxes are 0.075 m thick on each side of a tile edge
-/// (`0xFF2ABC` in `0xB51290`); the others stand on the lot's tiles.
+/// bounds. Wall boxes extend 0.075 m on each side of a tile edge. The other
+/// shapes stand on the lot's tiles.
 pub(super) const LOT_BUILD_REACH: f32 = 1.0;
-/// Horizontal reach of roof collision fields past the padded lot bounds
-/// (`0xB98430` sizes them from the roof mesh, overhang included).
+/// Horizontal reach of roof collision fields past the padded lot bounds.
+/// The fields follow the roof mesh, including its overhang.
 pub(super) const ROOF_REACH: f32 = 10.0;
-/// Bounds a Model component starts with (`0x94AA60`).
+/// Bounds a Model component starts with.
 pub(super) const INITIAL_MODEL_BOUNDS: [[f32; 3]; 2] = [[-0.5, 0.0, -0.5], [0.5, 1.0, 0.5]];
 /// Reach of a body OpenHood cannot shape: pets and models without bounds.
 pub(super) const UNSHAPED_REACH: f32 = 50.0;
@@ -249,7 +249,7 @@ pub(super) mod bridge {
     /// Saved keys name group 0 while the installed proxies sit in group 1,
     /// so a key without an exact match takes the proxy of its instance when
     /// all mounted copies share one key.
-    /// A null key keeps the Model component's initial bounds (`0x94AA60`).
+    /// A null key keeps the Model component's initial bounds.
     pub(in crate::saved_native_reader) fn model_bounds(key: Tgi) -> Option<[[f32; 3]; 2]> {
         type Bounds = Option<[[f32; 3]; 2]>;
         static CACHE: OnceLock<Mutex<HashMap<Tgi, Bounds>>> = OnceLock::new();
@@ -388,9 +388,9 @@ pub(super) mod bridge {
 
     /// Whether the body of an object without a restored Sim shape can lie
     /// within `radius` of `query` for `Query_GetObjectsInRange`. The query
-    /// (`0x681B40`, bound flag off) measures from the record's centre and
-    /// from the centre moved down by the shape's offset; a model box has no
-    /// offset (`0x67DEE0`). `Some(false)` when the body is out of range or
+    /// with the bound flag off measures from the record's centre and from the
+    /// centre moved down by the shape's offset. A model box has no offset.
+    /// `Some(false)` when the body is out of range or
     /// absent, `None` when it may be in range or cannot be built.
     pub(crate) fn unshaped_in_range(
         reader: &Reader,
@@ -496,7 +496,7 @@ pub(super) mod bridge {
         None
     }
 
-    /// `World_CanSeeObjectImpl` (`0x78F090`).
+    /// `World_CanSeeObjectImpl` tests visibility from `eye` to the target object.
     pub(crate) fn can_see_object(eye: [f32; 3], target: u64, pass_through: bool) -> i8 {
         let answer = {
             let Ok(readers) = READERS.lock() else {

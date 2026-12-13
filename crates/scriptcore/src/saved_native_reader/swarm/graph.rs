@@ -22,7 +22,7 @@ pub(super) trait Host {
     fn building(&mut self, lot: u64) -> Result<Option<Arc<super::surface::Building>>>;
 }
 
-/// Resolves a visual started by name (`0x91AC60`). An empty or unknown name
+/// Resolves a visual started by name. An empty or unknown name
 /// gives no visual, as in TS3W. Each name's graph is built once up front so a
 /// visual the runtime cannot reproduce fails when its parent starts.
 pub(super) fn resolve(
@@ -364,7 +364,7 @@ impl Graph {
     }
 
     /// Moves particles an emitter passed on, and its wind-down, to the
-    /// emitter it is linked to (`0x8FD1B0`).
+    /// emitter it is linked to.
     fn pass_on(&mut self, index: usize, rng: Option<&mut ParticleRandom>) {
         let Some(target) = self.occurrences[index].link else {
             return;
@@ -562,10 +562,9 @@ impl Occurrence {
     }
 }
 
-/// Placement bit 0 is stored with the child (`0x91AF45`, `0x91AF5B`,
-/// `0x91AF76`) but neither the graph nor a component reads it: TS3W Steam
-/// 1.67.2 tests the child flags only for bits 1, 2, 5, 6, 9 and 11, and the
-/// command flags for bits 1 to 4.
+/// The child stores placement bit 0, but the graph and its components leave it
+/// unused. TS3W Steam 1.67.2 tests only bits 1, 2, 5, 6, 9 and 11 of the child
+/// flags and bits 1 to 4 of the command flags.
 const PLACEMENT_UNREAD: u32 = 1;
 
 fn ensure_neutral_modifiers(p: &ComponentPlacement) -> Result<()> {

@@ -45,7 +45,7 @@ pub struct ObjectLights {
 /// Words in one occluder record.
 pub const OCCLUDER_RECORD_WORDS: usize = 14;
 
-/// One occluder record as `0x6B1190` turns it into a solver occluder.
+/// One occluder record for the lighting solver.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Occluder {
     /// Kind 0, `Lighting/3DDiscOccluder`.
@@ -109,7 +109,7 @@ fn occluder(words: &[u32]) -> Occluder {
     }
 }
 
-/// Reads the LITE chunk of a light scenegraph as `0x69D0B0` does.
+/// Reads the LITE chunk of a light scenegraph.
 pub fn parse_lights(graph: &Rcol<'_>) -> Result<ObjectLights, Error> {
     let chunk = graph
         .chunks

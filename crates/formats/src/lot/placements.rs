@@ -176,7 +176,7 @@ pub struct Placement<'a> {
     pub animation_tracks: Vec<u32>,
     /// Active clips in track and transition order, excluding the pending queue.
     pub animation_samples: Vec<AnimationSample>,
-    /// NOBJ indices of the drivers listed by the SACS component (`0x94EBC0`).
+    /// NOBJ indices of the drivers listed by the SACS component.
     pub sacs_drivers: Vec<i32>,
     /// Key ordinals of the current and delayed outfits in the Sim component.
     pub sim_outfit_refs: Option<[u16; 2]>,
@@ -754,8 +754,8 @@ fn read_location(
     Ok((location, angle))
 }
 
-/// `0x94EBC0`: each row holds `columns` words the loader discards and then
-/// the NOBJ index of a driver it adds to the component's list.
+/// For each SACS row, the loader skips `columns` words and adds the
+/// following driver NOBJ index to the component's list.
 fn read_sacs(reader: &mut Reader<'_>) -> Result<Vec<i32>, Error> {
     reader.skip(2)?;
     let marker = reader.array::<1>()?[0];

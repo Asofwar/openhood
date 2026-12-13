@@ -7,7 +7,7 @@
 //! the vertical capsule case below.
 #![cfg_attr(not(test), allow(dead_code))]
 
-/// `FLT_EPSILON` at `0xFEF9A4`, the threshold for an axis-parallel ray.
+/// `FLT_EPSILON` is the threshold for an axis-parallel ray.
 const PARALLEL: f32 = f32::EPSILON;
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -24,8 +24,8 @@ fn sign(value: f32) -> f32 {
     }
 }
 
-/// Sphere at the origin (`0x676D50`): the entry root of a unit ray, which
-/// must not lie behind the origin.
+/// For a sphere at the origin, return the entry root of a unit ray only
+/// when the entry is at or ahead of the ray origin.
 fn sphere(origin: [f32; 3], direction: [f32; 3], radius: f32) -> Option<f32> {
     let b = dot(origin, direction);
     let c = dot(origin, origin) - radius * radius;
@@ -37,8 +37,8 @@ fn sphere(origin: [f32; 3], direction: [f32; 3], radius: f32) -> Option<f32> {
     (0.0 <= t).then_some(t)
 }
 
-/// Capsule along local Y (`0x6776C0`, slot 4 of the capsule vtable
-/// `0xFEFCF0`), with `radius` at `+0x60` and `half_height` at `+0x64`.
+/// Ray test for a capsule along local Y (slot 4 of the capsule vtable).
+/// The shape stores `radius` at `+0x60` and `half_height` at `+0x64`.
 ///
 /// A ray off the vertical meets the infinite cylinder at its entry root.
 /// Within the half height that root is the hit; beyond it the cap sphere on
@@ -79,10 +79,10 @@ pub(super) fn capsule(
     cap(sign(y))
 }
 
-/// Box centred at the origin (`0x677A10`, slot 4 of the box vtable
-/// `0xFEFBD4`) with half extents at `+0x60`. The slabs are clipped in X, Y,
-/// Z order; the X slab sets both bounds. An axis-parallel ray misses when
-/// its origin lies outside that slab.
+/// Ray test for a box centred at the origin (slot 4 of the box vtable).
+/// Half extents start at `+0x60`. Clip the slabs in X, Y, Z order, with the
+/// X slab setting both bounds. An axis-parallel ray misses when its origin
+/// lies outside that slab.
 pub(super) fn cuboid(origin: [f32; 3], direction: [f32; 3], half: [f32; 3]) -> Option<f32> {
     let (mut near, mut far) = (1e-10_f32, 1e10_f32);
     for axis in 0..3 {

@@ -39,7 +39,7 @@ pub(crate) struct World {
     /// The list name and pack suffixes `Audio_InitWorldImpl` reads layers with.
     layer_world: Option<String>,
     suffixes: Vec<&'static str>,
-    /// `+0x128` of the layer manager: set by `0x8632D0`, cleared by `0x862C00`.
+    /// Layer manager flag `+0x128` is set on world audio init and cleared on shutdown.
     initialized: bool,
     probes: Probes,
     curves: ListenerCurves,
@@ -106,13 +106,8 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
     }
 }
 
-/// `Audio_InitWorldImpl` (`0x8650B0` → `0x8632D0`): reads the world's
-/// layer list and creates its layers. A layer already present stays, so
-/// a repeated call adds nothing. Missing content leaves no layers; the
-/// import still answers true.
-/// `+0x27D09` of the sound manager, 1 from `0x8684C2`: the tool-change
-/// handler (`0x865260`) stores whether the new tool is 300. The 3D sound
-/// update reads it (`0x86D84D`, `0x870D5D`, `0x870E67`).
+/// The sound manager initializes `+0x27D09` to 1. On each tool change it stores
+/// whether the new tool is 300. The 3D sound update reads this flag.
 static LIVE_TOOL: AtomicBool = AtomicBool::new(true);
 
 /// Message `0x487C406` as the sound manager receives it.
@@ -133,6 +128,9 @@ impl World {
     }
 }
 
+/// `Audio_InitWorldImpl` creates layers from the world's list and preserves
+/// existing layers. Repeated calls add nothing. Missing content leaves the
+/// list empty and the import still returns true.
 pub(crate) fn init_world() -> i8 {
     let request = READERS.lock().ok().and_then(|readers| {
         let world = readers.active.as_ref()?.ambience.as_ref()?;
@@ -159,7 +157,7 @@ pub(crate) fn init_world() -> i8 {
     1
 }
 
-/// `Audio_ShutdownWorldImpl` (`0x865110` → `0x862C00`): stops every
+/// `Audio_ShutdownWorldImpl` stops every
 /// layer's voices and removes the layers until the next `InitWorld`.
 pub(crate) fn shutdown_world() {
     let Ok(mut readers) = READERS.lock() else {

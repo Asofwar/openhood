@@ -1,5 +1,5 @@
-//! Catalog deck foundation products (`316C78F2`) as far as TS3W reads
-//! their kind (`0xC93FF0`).
+//! Catalog deck foundation products (`316C78F2`) through the field that
+//! identifies the foundation kind in TS3W.
 //!
 //! See `docs/formats/catalog-foundation.md`.
 
@@ -17,7 +17,7 @@ pub enum Error {
     /// The record ends before the kind.
     #[error("truncated catalog foundation")]
     Truncated,
-    /// A version 2 or later record has no reference table (`0x99ED50`).
+    /// A version 2 or later record has no reference table.
     #[error("catalog foundation without a reference table")]
     NoReferences,
     /// Versions below 4 store the kind after the common product block.

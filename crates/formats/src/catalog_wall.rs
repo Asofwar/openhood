@@ -1,4 +1,4 @@
-//! Catalog wall products (`9151E6BC`) as TS3W reads them (`0xC9B390`).
+//! Catalog wall products (`9151E6BC`) as TS3W reads them.
 //!
 //! See `docs/formats/catalog-wall.md`.
 
@@ -7,11 +7,11 @@ use thiserror::Error;
 /// Resource type of catalog walls.
 pub const TYPE: u32 = 0x9151_E6BC;
 
-/// Instance of the `Pool` wall: FNV-1 64 of `pool` (`0xF8E3E0`).
+/// Instance of the `Pool` wall, the FNV-1 64 hash of `pool`.
 pub const POOL: u64 = 0xACCB_E77E_B1D1_8D97;
-/// Instance of the `Fountain` wall (`0xF8E410`).
+/// Instance of the `Fountain` wall.
 pub const FOUNTAIN: u64 = 0xE2E6_DC49_C73E_D2D5;
-/// Instance of the `Platform` wall (`0xF8E440`).
+/// Instance of the `Platform` wall.
 pub const PLATFORM: u64 = 0x2A6F_465F_137C_E4C0;
 
 /// The fields of a catalog wall up to the build product block.
@@ -39,7 +39,7 @@ pub enum Error {
     /// The record ends early.
     #[error("truncated catalog wall")]
     Truncated,
-    /// A version 2 record has no reference table (`0x99ED50`).
+    /// A version 2 record has no reference table.
     #[error("catalog wall without a reference table")]
     NoReferences,
     /// A string is not valid UTF-16.
@@ -78,7 +78,7 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// `0x5C70A0`: 7-bit byte length, then big-endian UTF-16 units.
+    /// Catalog text uses a 7-bit byte length followed by big-endian UTF-16 units.
     fn text(&mut self) -> Result<String, Error> {
         let mut length = 0u32;
         let mut shift = 0u32;
@@ -101,9 +101,8 @@ impl Reader<'_> {
     }
 }
 
-/// Reads a catalog wall: the wall version (with the reference table
-/// header from version 2), the build product (`0xC99820`) and its common
-/// product block (`0xC931A0`).
+/// Reads the wall version and, from version 2, the reference table header.
+/// The build product follows with its common product block.
 pub fn parse(bytes: &[u8]) -> Result<CatalogWall, Error> {
     let mut r = Reader { bytes };
     let version = r.u32()?;

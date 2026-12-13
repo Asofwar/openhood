@@ -51,16 +51,13 @@ const MAIN_WINDOW: u32 = 1;
 const WINDOW_CLASS: u32 = 0x4ec1_b8d8;
 const LAYOUT_TYPE: u32 = 0x025c_95b6;
 
-/// The window flags property, `0xEEC1B000`, at `+0x70` in the window
-/// property table (`0x114E580`).
+/// The window flags property (`0xEEC1B000`) at `+0x70`.
 const FLAGS_PROPERTY: u32 = 0xeec1_b000;
-/// The window id property, `0xEEC1B001`, at `+0x38` (`0x114E558`).
+/// The window id property `0xEEC1B001` at `+0x38`.
 const ID_PROPERTY: u32 = 0xeec1_b001;
-/// The children property, `0xEEC1B00B`: the list at `+0x210`, written by
-/// `0x5145A0`.
+/// The children property `0xEEC1B00B` populates the list at `+0x210`.
 const CHILDREN_PROPERTY: u32 = 0xeec1_b00b;
-/// The custom control id of a layout proxy window (`+0x254` in
-/// `Sims3CustomWindow`, descriptor `0x100E288`).
+/// The custom control id of a layout proxy (`+0x254` in `Sims3CustomWindow`).
 const CUSTOM_CONTROL_ID_PROPERTY: u32 = 0x03aa_2000;
 /// The independent control flags word. The managed DisposeOnDetach bit starts set.
 const CUSTOM_CONTROL_FLAGS_PROPERTY: u32 = 0x03aa_2001;
@@ -68,25 +65,25 @@ const CUSTOM_CONTROL_FLAGS_PROPERTY: u32 = 0x03aa_2001;
 const PROCEDURES_PROPERTY: u32 = 0xeec1_b00c;
 /// `Area` (`+0x50`), relative to the parent.
 const AREA_PROPERTY: u32 = 0xeec1_b005;
-/// `ShadeColor` (`+0x1FC`), set through `0x513A10`.
+/// `ShadeColor` (`+0x1FC`). Its setter requests a redraw.
 const SHADE_COLOR_PROPERTY: u32 = 0xeec1_b004;
 /// The ordinary draw-state field aliases the button's state word.
 const DRAW_STATE_PROPERTY: u32 = 0xeec1_b003;
-/// `+0x74`, set through `0x513BB0`.
+/// The field at `+0x74` also requests a redraw when set.
 const CURSOR_PROPERTY: u32 = 0xeec1_b009;
-/// `ButtonStateFlags`: the window state `+0x78` of a button (`0x518390`).
+/// `ButtonStateFlags` uses the button's window state at `+0x78`.
 const BUTTON_STATE_PROPERTY: u32 = 0xeec1_d001;
-/// The window flag a button sets once its state first changes (`0x518390`).
+/// The flag a button sets on its first state change.
 const BUTTON_STATE_FLAG: u32 = 8;
-/// The state message `0x5139B0` sends: new state, then the old one.
+/// State changes report the new state followed by the old state.
 const STATE_MESSAGE: u32 = 0x12;
-/// Sent by `0x5147D0` when window flag 1 changes: whether it is now set.
+/// A change to window flag 1 reports whether it is now set.
 const VISIBLE_MESSAGE: u32 = 0x21;
 /// `Tooltip` (`0xEEC1B00F`).
 const TOOLTIP_PROPERTY: u32 = 0xeec1_b00f;
 /// `Caption` (`0xEEC1B00A`).
 const CAPTION_PROPERTY: u32 = 0xeec1_b00a;
-/// The argument of message 0xE after a caption change (`0x515810`).
+/// The argument of message `0xE` after a caption change.
 const CAPTION_CHANGE: i32 = 2;
 const BUTTON_CLASS: u32 = 0xeeef_e2c3;
 /// `Sims3IconButton` in layouts.
@@ -96,7 +93,7 @@ const TEXT_CLASS: u32 = 0x6f15_f51b;
 const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
 const GRID_CLASS: u32 = 0x6f1f_1aa6;
 const SCROLLBAR_CLASS: u32 = 0x8ef3_7d6d;
-/// `Dialog` (constructor `0x521C60`).
+/// The `Dialog` class in layouts.
 const DIALOG_CLASS: u32 = 0x0f0b_8b73;
 /// `Value`.
 const SCROLLBAR_VALUE: u32 = 0xeec1_c001;
@@ -108,11 +105,11 @@ const SCROLLBAR_VISIBLE: u32 = 0xeec1_c004;
 const SCROLLBAR_ARROW: u32 = 0xeec1_c006;
 const SCROLLBAR_ORIENTATION: u32 = 0xeec1_c007;
 const SCROLLBAR_FLAGS: u32 = 0xeec1_c009;
-/// `ScrollbarFlags` bit 2: the target snaps to the arrow step (`0x535D3D`).
+/// `ScrollbarFlags` bit 2 snaps the target to the arrow step.
 const SCROLLBAR_SNAP: u32 = 2;
-/// The signed fields the scroll bar constructor (`0x538BD0`) sets:
-/// `Value`, `MinValue`, `TopBoundValue` 0x100, `VisibleRange` 0x10,
-/// `PageOverlap` 1, `ArrowDelta` 1, `MinThumbSize` 8 and the target.
+/// Signed scroll bar defaults include `Value`, `MinValue`, `TopBoundValue`
+/// 0x100, `VisibleRange` 0x10, `PageOverlap` 1, `ArrowDelta` 1, `MinThumbSize`
+/// 8 and the target.
 const SCROLLBAR_DEFAULTS: [(u32, i32); 8] = [
     (SCROLLBAR_VALUE, 0),
     (SCROLLBAR_MIN, 0),
@@ -123,27 +120,26 @@ const SCROLLBAR_DEFAULTS: [(u32, i32); 8] = [
     (0xeec1_c008, 8),
     (SCROLLBAR_TARGET, 0),
 ];
-/// Flags the window constructor (`0x515C80`) stores at `+0x70`.
+/// Flags the window constructor stores at `+0x70`.
 const NEW_WINDOW_FLAGS: u32 = 0x2003;
 /// A child with this flag stays ahead of children added after it.
 const LEADING_CHILD: u32 = 0x40;
-/// Layout classes that answer interface `0x3F29FC8` and keep their custom
-/// control id as a property: `Sims3CustomWindow`, `Sims3CustomButton` and
-/// `Sims3CustomDialog`. Their load hook, slot 6 (`0x782B30`, `0x782B60`,
-/// `0x782B90`), posts the custom control load event.
+/// `Sims3CustomWindow`, `Sims3CustomButton` and `Sims3CustomDialog` implement
+/// interface `0x03F29FC8` and store their custom control id as a property.
+/// Their load hook (slot 6) posts the custom control load event.
 const CUSTOM_PROXY_CLASSES: [u32; 3] = [0x03aa_4128, 0x03aa_4138, 0x03aa_4148];
 /// `UIManager.CustomControlPreLoad` and `CustomControlLoad`, which the
 /// script registers on the main window.
 const PRELOAD_EVENT: u32 = 0x0369_97e5;
 const LOAD_EVENT: u32 = 0x0369_97e6;
-/// Messages the window manager sends while it attaches a window
-/// (`0x50D9F0`): area change before the children, then attach and `0xE`.
+/// The window manager sends an area change before attaching the children, then
+/// attach and `0xE`.
 const AREA_CHANGE_MESSAGE: u32 = 0xf;
 const ATTACH_MESSAGE: u32 = 0x10;
 const ATTACHED_FOLLOW_UP_MESSAGE: u32 = 0xe;
 
-/// `UIManager_InitUIHierarchyImpl` (`0x77A130`): parent id (0 for the main
-/// window), child id and whether the child gets flag `0x40`, in call order.
+/// `UIManager_InitUIHierarchyImpl` in call order. Each entry gives the parent
+/// id (0 for the main window), child id and whether to set flag `0x40`.
 const UI_HIERARCHY: [(u32, u32, bool); 19] = [
     (0, 0x0372_D500, false),
     (0x0372_D500, 0x0372_D50C, false),
@@ -182,17 +178,16 @@ pub(crate) fn advance_ui_frame() {
     effects::advance_ui_frame();
 }
 
-/// Roots the managed bridge that forwards window events to
-/// `Sims3.UI.UIManager.ProcessEventCallback`. TS3W posts these events only
-/// while its script UI object (`0x11D6988`) exists; the headless host
-/// posts them once the bridge is rooted.
+/// Roots the bridge to `Sims3.UI.UIManager.ProcessEventCallback`. Native
+/// events require a live script UI object. The headless host starts posting
+/// events once the bridge is rooted.
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "system" fn oh_ui_enable_events(sink: Option<ScriptEventSink>) -> i32 {
     i32::from(sink.is_some_and(|sink| SCRIPT_EVENTS.set(sink).is_ok()))
 }
 
-/// One call of `0x7801E0`: the window whose script receives the event, the
+/// Each script event carries the window whose script receives the event, the
 /// event type, the source and destination windows, the three integer
 /// arguments and four floats for the window area or local pointer coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -239,12 +234,11 @@ struct Window {
     icon_button: bool,
     /// Scene windows report the custom window class but submit a 3D view.
     scene_manager: bool,
-    /// `UIManager_GetCustomControlIDImpl` (`0x77A660`).
+    /// `UIManager_GetCustomControlIDImpl`.
     custom: u32,
     /// Only a SceneWindow owns a pick record. Lookup references do not own it.
     scene_pick: Option<Box<pick::Snapshot>>,
-    /// Created by a factory that the script registered for this class id
-    /// (`0x7E3BF0`, window class `0x7E3020`).
+    /// Created by a factory that the script registered for this class id.
     factory: bool,
     /// `+0x254` of a factory window: its attach handler ran before.
     loaded: bool,
@@ -253,15 +247,15 @@ struct Window {
     layout_refs: usize,
     script_refs: usize,
     children: Vec<u32>,
-    /// Event types of the script window procedure (`0x742460`).
+    /// Event types registered with the script window procedure.
     events: BTreeSet<u32>,
     tick_slot: Option<u64>,
-    /// Script properties of a factory window (`+0x258`): property id to
-    /// value type and the getter and setter delegates (`0x7E2FB0`).
+    /// Factory window properties (`+0x258`) map each id to a value type and a
+    /// pair of accessor delegates.
     custom_properties: BTreeMap<u32, CustomProperty>,
     /// Custom layout fields in document order, drained after the first load.
     pending_properties: Vec<custom::Pending>,
-    /// Scalar fields that the layout gave (`0x54B290`), by property id.
+    /// Scalar layout fields by property id.
     properties: BTreeMap<u32, PropertyValue>,
     parent: Option<u32>,
     /// The layout gave the window procedures (`WinProcs`), such as anchoring
@@ -272,22 +266,19 @@ struct Window {
     /// The area in use (`+0x40`), in the parent's coordinates. `None` when
     /// OpenHood cannot tell it.
     actual: Option<[f32; 4]>,
-    /// A window of the UI hierarchy (`0x779FD0`), which takes its parent's
-    /// area.
+    /// A native window in the UI hierarchy inherits its parent's area.
     native: bool,
-    /// The layout dirty byte of a button (`+0x254`), grid (`+0x258`) or
-    /// scroll bar (`+0x28C`). The constructor sets it with window flag 8;
-    /// TS3W's draw pass (`0x51A450` for a button) clears both, and a later
-    /// change sets them again. The headless host draws nothing, so the
-    /// byte stays set.
+    /// Layout dirty byte for a button (`+0x254`), grid (`+0x258`) or scroll
+    /// bar (`+0x28C`). Construction sets it with window flag 8. A draw pass
+    /// clears both until the next change. The headless host never draws, so
+    /// the byte stays set.
     loaded_state: bool,
-    /// The scroll bar's clamped target (`+0x258`), 0 from the constructor
-    /// (`0x538BD0`).
+    /// The scroll bar's clamped target (`+0x258`), initially 0.
     scroll_target: i32,
     /// The draw state (`+0x78`) of a window without the button's state
     /// property: 0 from the window constructor.
     draw_state: u32,
-    /// The grid's scroll and selection state (`0x52B2D0`).
+    /// The grid's scroll and selection state.
     grid: GridState,
 }
 
@@ -315,32 +306,30 @@ impl Window {
 /// A window procedure from a layout's `WinProcs` list.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LayoutProc<E = EffectId> {
-    /// `SimpleLayout` (`0x2F418D72`): the `Anchor` bits (8 right, 4 left,
-    /// 2 bottom, 1 top), 5 from the constructor (`0x533130`).
+    /// `SimpleLayout` (`0x2F418D72`) uses `Anchor` bits 8 right, 4 left, 2
+    /// bottom and 1 top. The default is 5.
     Simple(u8),
-    /// `CenterInParentLayout` (`0x5F1863A5`): `VerticalSpacing`, 0.5 from
-    /// the constructor (`0x7E99E0`).
+    /// `CenterInParentLayout` (`0x5F1863A5`) defaults `VerticalSpacing` to
+    /// 0.5.
     Center(f32),
-    /// `HudLayout` (`0x1C9302DD`): the `Anchor` bits as in `SimpleLayout`
-    /// and `Dimensions`, the parent size the area was made for. The
-    /// constructor (`0x7E9A40`) sets 5 and 1024 by 768.
+    /// `HudLayout` (`0x1C9302DD`) uses the `SimpleLayout` anchor bits and the
+    /// design size of the parent (`Dimensions`). Defaults are `Anchor` 5 and
+    /// 1024 by 768.
     Hud { anchor: u8, dimensions: [f32; 2] },
-    /// `ProportionalLayout` (`0xAF3DF411`): the `Proportions` of the
-    /// parent's width and height added to left, top, right and bottom,
-    /// zero from the constructor (`0x5330C0`).
+    /// `ProportionalLayout` (`0xAF3DF411`) adds `Proportions` of the parent's
+    /// width and height to the left, top, right and bottom edges. All default
+    /// to zero.
     Proportional([f32; 4]),
     /// Layouts carry the initial fields. Installed procedures name a shared
     /// object whose lifetime is independent of the script's registrations.
     Effect(E),
-    /// `ScrollWindow` (`0x034DEC59`, constructor `0x7EC7D0`), which
-    /// `UIManager_SetupScrollbarsImpl` adds: the modes of the scroll bars
-    /// with ids `0x8EF24284` and `0x8EF24283` (`+0x10`, `+0x14`). It answers
-    /// flags `0x88` and ignores message 0xF (`0x7EC800`).
+    /// `UIManager_SetupScrollbarsImpl` adds `ScrollWindow` (`0x034DEC59`). It
+    /// stores the modes for bars `0x8EF24284` and `0x8EF24283` at `+0x10` and
+    /// `+0x14`, reports flags `0x88` and ignores message 0xF.
     Scroll([u32; 2]),
-    /// The trigger manager's shared procedures (`0x7F0500`): the one at
-    /// `+0x3D0` (`keys` false, flags `0x400`) that removes the window's
-    /// hooks on detach (`0x7F1090`), and the one at `+0x3D4` (`keys` true,
-    /// flags `0x40`). Neither hears message 0xF.
+    /// The trigger manager shares two procedures. The one at `+0x3D0` (`keys`
+    /// false, flags `0x400`) removes hooks on detach. The other is at `+0x3D4`
+    /// (`keys` true, flags `0x40`). Neither receives message 0xF.
     Hook { keys: bool },
     /// Any other procedure.
     Other,
@@ -414,9 +403,9 @@ impl LayoutProc<EffectFields> {
 }
 
 impl LayoutProc {
-    /// The layout's message `0xF` handler (`0x532CE0`): the procedure moves
-    /// the area by the parent's area (slot `0x14`), then the right edge is
-    /// kept at or past the left one and the bottom at or below the top.
+    /// On message `0xF`, apply the layout against the parent's area (slot
+    /// `0x14`), then clamp the right and bottom edges to keep width and height
+    /// nonnegative.
     fn apply(self, parent: [f32; 4], area: &mut [f32; 4]) -> Option<()> {
         match self {
             Self::Simple(anchor) => simple_layout(anchor, parent, area),
@@ -426,8 +415,8 @@ impl LayoutProc {
             // Message 0xF does not reach a layout handler, so nothing is
             // clamped either.
             Self::Effect(_) => return Some(()),
-            // `ScrollWindow` hears 0xF (flags `0x88 & 0x108`) and passes it
-            // on unhandled (`0x7EC800`).
+            // `ScrollWindow` receives 0xF (flags `0x88 & 0x108`) and passes it
+            // on unhandled.
             Self::Scroll(_) | Self::Hook { .. } => return Some(()),
             Self::Other => return None,
         }
@@ -441,9 +430,9 @@ impl LayoutProc {
     }
 }
 
-/// `0x532D60`, one axis: the far anchor moves the far edge by the parent's
-/// extent, and the near edge too without the near anchor; with neither
-/// anchor both edges move back by the parent's near edge.
+/// On each axis, the far anchor shifts the far edge by the parent's extent.
+/// The near edge follows unless anchored. With neither anchor, subtract the
+/// parent's near edge from both edges.
 fn simple_axis(far: bool, near: bool, parent: [f32; 2], edges: [&mut f32; 2]) {
     let [low, high] = edges;
     if far {
@@ -483,9 +472,8 @@ fn truncate(value: f32) -> i32 {
     }
 }
 
-/// `ProportionalLayout` apply (`0x532F30`): each edge moves by the
-/// parent's width or height times its proportion, in the order left,
-/// right, top, bottom.
+/// `ProportionalLayout` shifts each edge by its share of the parent's width or
+/// height, in order from left to right, then top to bottom.
 fn proportional_layout(proportions: [f32; 4], parent: [f32; 4], area: &mut [f32; 4]) {
     let width = parent[2] - parent[0];
     let height = parent[3] - parent[1];
@@ -495,10 +483,10 @@ fn proportional_layout(proportions: [f32; 4], parent: [f32; 4], area: &mut [f32;
     area[3] += height * proportions[3];
 }
 
-/// `HudLayout` apply (`0x7E9600`): nothing for an empty parent. With the
-/// right anchor (8) the right edge, and the left one unless anchored left
-/// (4), moves by the parent's width minus `Dimensions` width; the bottom
-/// anchor (2) does the same vertically, the top one (1) keeps the top.
+/// `HudLayout` skips empty parents. The right anchor (8) shifts the right edge
+/// by the parent width minus the `Dimensions` width. The left edge follows
+/// unless anchored (4). The bottom (2) and top (1) anchors do the same
+/// vertically.
 fn hud_layout(anchor: u8, dimensions: [f32; 2], parent: [f32; 4], area: &mut [f32; 4]) {
     let [left, top, right, bottom] = parent;
     if left >= right || top >= bottom {
@@ -520,9 +508,9 @@ fn hud_layout(anchor: u8, dimensions: [f32; 2], parent: [f32; 4], area: &mut [f3
     }
 }
 
-/// `0x7E9880`: an empty parent leaves the area. Otherwise the area moves by
-/// whole units: half the free width, and the free height times the
-/// spacing, less the area's near edges.
+/// `CenterInParentLayout` skips empty parents. Move by half the free width and
+/// the free height times spacing, subtracting the area's near edges and
+/// truncating to whole units.
 #[allow(clippy::cast_precision_loss)]
 fn center_layout(spacing: f32, parent: [f32; 4], area: &mut [f32; 4]) {
     if parent[0] >= parent[2] || parent[1] >= parent[3] {
@@ -596,9 +584,8 @@ impl Window {
     }
 
     fn new(class: u32) -> Self {
-        // `0x51A2F0`, `0x52B7C0`, `0x538BD0`: these constructors mark the
-        // layout dirty and set window flag 8.
-        // `Dialog` (`0x521C60`) does the same (`+0x254`) and sets flag 4.
+        // Buttons, grids and scroll bars start dirty with window flag 8.
+        // `Dialog` also starts dirty (`+0x254`) and sets flag 4.
         let dirty = matches!(
             class,
             BUTTON_CLASS | 0x03aa_4138 | GRID_CLASS | SCROLLBAR_CLASS | DIALOG_CLASS | 0x03aa_4148
@@ -684,9 +671,8 @@ struct WindowRegistry {
     input: input::Input,
     /// Each registration holds the window until replacement or removal.
     cursors: BTreeMap<u32, (u32, [i32; 2])>,
-    /// The trigger manager (`0x11D8C44`): the next id (`+0x3C8`, from 1 in
-    /// `0x7F1391`) and the hooks by id (`+0x10`): window and whether the
-    /// hook is active.
+    /// The trigger manager stores the next id (`+0x3C8`, starting at 1) and
+    /// maps each hook id to its window and active state (`+0x10`).
     next_hook: u32,
     hooks: BTreeMap<u32, (u32, bool)>,
     ticks: tick::TickList,
@@ -730,8 +716,8 @@ impl WindowRegistry {
         }
     }
 
-    /// The requested area (`+0x50`): the layout's or the last one set, zero
-    /// from the window constructor (`0x515C80`).
+    /// The requested area (`+0x50`) comes from the layout or the latest
+    /// setter. New windows default to zero.
     fn requested(&self, handle: u32) -> Option<[f32; 4]> {
         let window = self.windows.get(&handle)?;
         match window.properties.get(&AREA_PROPERTY) {
@@ -744,8 +730,8 @@ impl WindowRegistry {
         }
     }
 
-    /// `0x50CA50`: the requested area becomes the area in use. An attached
-    /// window's procedures then move it by the parent's area in use.
+    /// Start with the requested area. An attached window's procedures adjust
+    /// it against the parent's actual area.
     fn placed(&self, handle: u32) -> Option<[f32; 4]> {
         let window = self.windows.get(&handle)?;
         let mut area = self.requested(handle)?;
@@ -765,8 +751,8 @@ impl WindowRegistry {
         Some(area)
     }
 
-    /// `0x50CA50`: the requested area becomes the area in use, moved by
-    /// the procedures. A native window keeps its own area.
+    /// Store the area after applying window procedures. Native windows keep
+    /// their own area.
     fn place(&mut self, handle: u32) {
         if self
             .windows
@@ -781,10 +767,8 @@ impl WindowRegistry {
         }
     }
 
-    /// `0x513C40` and `0x514950` for one window: the area in use becomes
-    /// the requested area moved by the procedures. An attached window that
-    /// registered message `0xF` gets it with that area (`0x50CA50`). Returns
-    /// the old area in use and the message.
+    /// Place one window and return its previous area and pending event. An
+    /// attached window registered for `0xF` receives the adjusted area.
     fn place_and_notify(&mut self, handle: u32) -> Option<(Option<[f32; 4]>, Option<UiEvent>)> {
         let window = self.windows.get(&handle)?;
         let old = window.actual;
@@ -802,9 +786,8 @@ impl WindowRegistry {
         Some((old, event))
     }
 
-    /// Bit 4 of `+0x1F9`: an ancestor has window flag `0x400`. `0x513DC0`
-    /// passes it down when a child is added (`0x514FA0`) and when flags
-    /// change (`0x514340`).
+    /// Bit 4 of `+0x1F9` records window flag `0x400` on an ancestor. Propagate
+    /// it when adding a child or changing flags.
     fn ancestor_follows(&self, handle: u32) -> bool {
         let mut current = self.windows.get(&handle).and_then(|window| window.parent);
         while let Some(parent) = current {
@@ -819,13 +802,11 @@ impl WindowRegistry {
         false
     }
 
-    /// Whether a child is placed again when its parent changes size
-    /// (`0x514A5D`): window flag `0x800`, bit 4 of `+0x1F9`, or bit `0x80`
-    /// of `+0x1F8`, which `0x5152A0` sets when a procedure's flags (slot
-    /// `0x14`) have `0x100`. The layouts answer `0x108` (`0x9D7660`), the
-    /// effects other than `Grow` do not have the bit, and the script
-    /// procedure answers 0 (`0x68EC50`). `None` when an unknown procedure
-    /// decides it.
+    /// A child follows parent resizes with window flag `0x800`, bit 4 of
+    /// `+0x1F9` or bit `0x80` of `+0x1F8`. A procedure sets the last bit when
+    /// its flags (slot `0x14`) include `0x100`. Layouts report `0x108`,
+    /// effects other than `Grow` lack that bit, and the script procedure
+    /// reports 0. Return `None` if an unknown procedure decides the result.
     fn follows_resize(&self, child: u32) -> Option<bool> {
         let window = self.windows.get(&child)?;
         if window.flags & 0x800 != 0 || self.ancestor_follows(child) {
@@ -853,13 +834,11 @@ impl WindowRegistry {
         }
     }
 
-    /// The end of `0x514950` after its message. A changed size places
-    /// again the children that follow a resize; the others keep their
-    /// areas, which are in the parent's coordinates. Without a size change
-    /// the children are placed again only when bit 4 of `+0x1F9` is set
-    /// and the position changed. Returns the children to place again.
-    /// Without the window manager (`+0x30`) `0x514950` only copies the
-    /// area.
+    /// After the area message, a resize repositions only children that follow
+    /// resizes. Other areas stay relative to the parent. A move without
+    /// resizing repositions children only with bit 4 of `+0x1F9` set. Return
+    /// the children to reposition. Without a window manager (`+0x30`), only
+    /// copy the area.
     fn children_after_move(&mut self, handle: u32, old: Option<[f32; 4]>) -> Vec<u32> {
         let Some(window) = self.windows.get(&handle) else {
             return Vec::new();
@@ -914,20 +893,16 @@ impl WindowRegistry {
         }
     }
 
-    /// `0x77A850` walks the child list from its head (`+0x20C`) as many
-    /// steps as the index asks. A negative index or one past the end gives
-    /// no window.
+    /// Walk the child list from the head (`+0x20C`) by index. Negative or
+    /// out-of-range indices yield no window.
     fn child_at(&self, handle: u32, index: u32) -> Option<u32> {
         let index = usize::try_from(i32::try_from(index).ok()?).ok()?;
         self.windows.get(&handle)?.children.get(index).copied()
     }
 
-    /// `MoveDrawOrder` moves a child within its parent's list: to the front
-    /// (`0x515040`) or to the back (`0x5150B0`). Children with flag `0x40`
-    /// lead the list. To the front, a leading child goes to the head and
-    /// another child goes ahead of the first one without the flag. To the
-    /// back, a leading child goes behind the last leading child and another
-    /// child goes to the tail.
+    /// `MoveDrawOrder` moves a child to the front or back of its group.
+    /// Children with flag `0x40` always form the leading group. Moving a
+    /// regular child to the front puts it just after that group.
     fn move_draw_order(&mut self, handle: u32, front: bool) -> Option<()> {
         let parent = self.windows.get(&handle)?.parent?;
         let leading = |windows: &BTreeMap<u32, Window>, child: &u32| {
@@ -971,7 +946,7 @@ impl WindowRegistry {
         Some(handle)
     }
 
-    /// `0x514FA0` inserts ahead of the first child without flag 0x40.
+    /// Insert before the first child without flag 0x40.
     fn insert_child(&mut self, parent: u32, child: u32) -> Option<()> {
         let siblings = &self.windows.get(&parent)?.children;
         let position = siblings
@@ -992,9 +967,9 @@ impl WindowRegistry {
         Some(())
     }
 
-    /// `0x779FD0`: finds the parent (the main window for id 0, otherwise a
-    /// recursive search from it), creates a window with the parent's area,
-    /// gives it the id and flags `0x10`, `0x40` when asked, and `0x4000`.
+    /// Use the main window for parent id 0, otherwise search recursively from
+    /// it. Give the new window the parent's area, its own id, flags `0x10` and
+    /// `0x4000`, and optionally `0x40`.
     fn add_native(&mut self, parent_id: u32, id: u32, leading: bool) -> Option<u32> {
         let parent = if parent_id == 0 {
             MAIN_WINDOW
@@ -1016,8 +991,8 @@ impl WindowRegistry {
         Some(handle)
     }
 
-    /// `0x514100`: children in list order; a recursive search descends into
-    /// each child before trying the next one.
+    /// Search in child list order. Recursive searches visit each subtree
+    /// before the next sibling.
     fn child(&self, handle: u32, id: u32, recursive: bool) -> Option<u32> {
         for &child in &self.windows.get(&handle)?.children {
             if self
@@ -1036,12 +1011,10 @@ impl WindowRegistry {
         None
     }
 
-    /// The layout reader (`0x54BA10`) creates the object for its class id:
-    /// a factory window when the script registered one for it.
-    /// `Sims3IconButton` (`0x062569A8`, factory `0x101C040`, constructor
-    /// `0x7E4CB0`) is a button: it runs the button constructor (`0x51A310`)
-    /// and keeps the button's class id (`0x518040`) and setter slots; it
-    /// overrides only drawing (slot `0x24`).
+    /// The layout reader uses a registered script factory for the class id
+    /// when available. `Sims3IconButton` (`0x062569A8`) runs the button
+    /// constructor and keeps the button's class id and setters. It overrides
+    /// only drawing (slot `0x24`).
     fn create(&mut self, class: u32) -> Option<(u32, bool)> {
         let handle = self.allocate()?;
         let factory = self.factories.contains(&class);
@@ -1054,7 +1027,7 @@ impl WindowRegistry {
         window.icon_button = !factory && class == ICON_BUTTON_CLASS;
         window.scene_manager = !factory && class == SCENE_MANAGER_CLASS;
         if window.factory {
-            // `0x7E2900`: a factory window's custom control id is its class.
+            // A factory window uses its class id as its custom control id.
             window.custom = class;
         }
         let factory = window.factory;
@@ -1120,10 +1093,9 @@ impl WindowRegistry {
         }
     }
 
-    /// `UIManager_DestroyLayoutImpl` (`0x77A570`): the layout's last
-    /// reference goes, and its destructor (`0x7E8CB0`) releases the graph.
-    /// A top window that no parent holds goes with its subtree. Returns
-    /// false for a handle without a layout.
+    /// `UIManager_DestroyLayoutImpl` drops the last layout reference and
+    /// releases the graph. An unparented top window goes with its subtree.
+    /// Return false for a handle without a layout.
     fn destroy_layout(&mut self, layout: u32) -> bool {
         let Some(layout) = self.layouts.remove(&layout) else {
             return false;
@@ -1220,8 +1192,8 @@ fn window_event(handle: u32, kind: u32, argument: i32) -> UiEvent {
     }
 }
 
-/// `0x514950` after a new requested area. The message goes to the script
-/// before the children move, with no lock held.
+/// After the requested area changes, notify the script without holding the
+/// lock, before moving children.
 fn move_window(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
     let Some((old, event)) = lock(windows).place_and_notify(handle) else {
         return;
@@ -1236,8 +1208,8 @@ fn move_window(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle
     grid::resized(windows, events, handle);
 }
 
-/// `0x513C40`: the window is placed again (slot `0x94`, whose message
-/// `0xF` reaches the script), then each child.
+/// Reposition the window (slot `0x94`, message `0xF` to the script), then each
+/// child.
 fn relayout(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
     let event = lock(windows)
         .place_and_notify(handle)
@@ -1256,9 +1228,9 @@ fn relayout(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u
     }
 }
 
-/// `0x514FA0`: links the child, attaches it when the parent is attached and
-/// then runs the child's load hook (slot 6), which for a layout proxy posts
-/// the custom control load event to the main window's script.
+/// Link the child, attach it if the parent is attached, then call its load
+/// hook (slot 6). Layout proxies post the custom control load event to the
+/// main window's script.
 fn add_child(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), parent: u32, child: u32) {
     let attach_child = {
         let mut registry = lock(windows);
@@ -1278,13 +1250,11 @@ fn add_child(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), parent: 
     }
 }
 
-/// `0x50D9F0`: marks the window attached, sends area change, attaches the
-/// children, then sends attach and message `0xE` (argument -1). A factory
-/// window's own attach handler (`0x7E3C30`) posts its load event, preceded
-/// by the preload event when it ran before. The script window procedure
-/// (`0x742110`) forwards a message to the script when the window
-/// registered its type. The children are taken as they stand when the
-/// window's own messages start.
+/// Mark the window attached, send the area change, attach the children, then
+/// send attach and `0xE` (argument -1). Use the child list as it stood when
+/// the window's messages began. A factory window posts its load event on
+/// attach, with preload first on later attachments. The script procedure
+/// forwards only registered message types.
 fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
     let (children, area_change) = {
         let mut registry = lock(windows);
@@ -1300,8 +1270,8 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
         state
     };
     if area_change {
-        // `0x7801E0` passes the area that the procedures before the script
-        // procedure produced. Without procedures it is the area in use.
+        // The script sees the area produced by preceding procedures, or the
+        // actual area if there are none.
         let area = {
             let registry = lock(windows);
             registry
@@ -1349,7 +1319,7 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
     }
 }
 
-/// One step of the layout reader (`0x54BA10`, `0x54B290`) in document order.
+/// One step of the layout reader in document order.
 #[derive(Debug, PartialEq)]
 enum LayoutStep {
     Create {
@@ -1376,7 +1346,7 @@ enum LayoutStep {
         node: usize,
         format: grid::CellFormat,
     },
-    /// The children property (`0x5145A0`) once its list is read.
+    /// The children property after its list has been read.
     Children {
         parent: usize,
         children: Vec<usize>,
@@ -2006,9 +1976,8 @@ fn window_property(
     Ok(Frame::Skip)
 }
 
-/// `0x54BA10`: creates the object and, for a nonzero `id` outside
-/// `-0x10000..=-0x8001`, exports it; a later object replaces an earlier
-/// one with the same id (`0x54B6E0`).
+/// Create the object and export any nonzero `id` outside `-0x10000..=-0x8001`.
+/// The last object with a given id wins.
 fn window_object(graph: &mut LayoutGraph, tag: &BytesStart<'_>) -> Result<usize> {
     let class = attribute(tag, b"clsid")?
         .as_deref()
@@ -2043,12 +2012,9 @@ fn unsigned_number<T: TryFrom<u64>>(value: &[u8]) -> Option<T> {
     T::try_from(value).ok()
 }
 
-/// Builds the windows of a read layout as TS3W does. Each object is created
-/// in document order; a factory window posts the preload event from its
-/// constructor (`0x7E3020`). A children list is linked in reverse through
-/// `0x514FA0`, which leaves it in document order. The layout then posts the
-/// load event for its top proxy windows (`0x7E92A0`) and adds each top
-/// window to the parent (`0x54A530`).
+/// Create windows in document order. Factory constructors post preload. Link
+/// children in reverse so the resulting list keeps document order. Post load
+/// for top-level proxies before adding each top window to its parent.
 fn build_layout(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -2135,12 +2101,12 @@ pub(crate) fn main_window() -> u32 {
     MAIN_WINDOW
 }
 
-/// `UIManager_GetClassIDImpl` (`0x77A5C0`): the class of the window, which
-/// for a factory window is its custom control id (`0x7E2900`), of an
-/// effect that `UIManager_EffectListGenericImpl` handed out, or of a
-/// drawable that `UIManager_GetDrawablePropertyImpl` handed out (slot
-/// `0x14` of interface `0xEEC58382`, the layout's class id, for example
-/// `0x531AF0` for `ImageDrawable` `0xCF3C4EAE`).
+/// `UIManager_GetClassIDImpl` returns a window's class (the custom control id
+/// for a factory window), an effect's class from
+/// `UIManager_EffectListGenericImpl`, or a drawable's class from
+/// `UIManager_GetDrawablePropertyImpl`. Drawable interface `0xEEC58382`, slot
+/// `0x14`, reports the layout class id, such as `0xCF3C4EAE` for
+/// `ImageDrawable`.
 pub(crate) fn class_id(handle: u32) -> u32 {
     class_id_with(&lock(&WINDOWS), handle)
 }
@@ -2159,9 +2125,9 @@ fn class_id_with(registry: &WindowRegistry, handle: u32) -> u32 {
     )
 }
 
-/// `UIManager_GetCustomControlIDImpl` (`0x77A660`): the id of a factory
-/// window or the custom control id property of a layout proxy; 0 for an
-/// invalid handle or a standard window.
+/// `UIManager_GetCustomControlIDImpl` returns a factory window's class id or
+/// the custom control id property of a layout proxy. Invalid handles and
+/// standard windows return 0.
 pub(crate) fn custom_control_id(handle: u32) -> u32 {
     lock(&WINDOWS)
         .windows
@@ -2175,10 +2141,10 @@ pub(crate) fn destroy_window(handle: u32) {
     lock(&WINDOWS).release_result(handle);
 }
 
-/// `UIManager_InitUIHierarchyImpl` (`0x77A130`) runs only while the UI
-/// main window exists, which the headless host always has. It builds the
-/// top UI window `0x0372D500` and its layers in TS3W's order. No script
-/// window procedure exists yet, so attaching them sends nothing to script.
+/// `UIManager_InitUIHierarchyImpl` requires the main window, always present in
+/// the headless host. It builds top window `0x0372D500` and its layers in
+/// native order. Attach sends no script events because no script procedure
+/// exists yet.
 pub(crate) fn init_ui_hierarchy() {
     let mut windows = lock(&WINDOWS);
     if let Some(main) = windows.windows.get_mut(&MAIN_WINDOW) {
@@ -2189,8 +2155,8 @@ pub(crate) fn init_ui_hierarchy() {
     }
 }
 
-/// `UIManager_GetChildByIDImpl` (`0x77A7D0`) searches the children with
-/// `0x514100` and returns 0 for a handle without a live window. TS3W's
+/// `UIManager_GetChildByIDImpl` searches the children by id
+/// and returns 0 for a handle without a live window. TS3W's
 /// native UI host also gives the main window children that no script call
 /// creates, among them the scene window (`0x034B248B`). Only the scene
 /// initializer adds that window to the tree.
@@ -2200,8 +2166,8 @@ pub(crate) fn child_by_id(handle: u32, id: u32, recursive: bool) -> u32 {
     registry.retain_result(child)
 }
 
-/// `UIManager_IsWindowAttachedImpl` (`0x77AA20`): whether the window is in
-/// the window manager's tree.
+/// `UIManager_IsWindowAttachedImpl` tests membership in the window manager's
+/// tree.
 pub(crate) fn is_window_attached(handle: u32) -> bool {
     lock(&WINDOWS)
         .windows
@@ -2209,9 +2175,9 @@ pub(crate) fn is_window_attached(handle: u32) -> bool {
         .is_some_and(|window| window.attached)
 }
 
-/// `UIManager_GetChildByIndexImpl` (`0x77A850`). TS3W's main window also
-/// holds native windows that the headless host does not create, so an
-/// index into its children is answered with `None`.
+/// `UIManager_GetChildByIndexImpl` returns `None` for the main window because
+/// its child order also depends on native windows absent from the headless
+/// host.
 pub(crate) fn child_by_index(handle: u32, index: u32) -> Option<u32> {
     if handle == MAIN_WINDOW {
         return None;
@@ -2221,16 +2187,15 @@ pub(crate) fn child_by_index(handle: u32, index: u32) -> Option<u32> {
     Some(registry.retain_result(child))
 }
 
-/// `UIManager_MoveDrawOrderImpl` (`0x77ABF0`): a window without a parent
-/// stays where it is. The window manager's invalidation (`0x50AF20`)
-/// only schedules drawing.
+/// `UIManager_MoveDrawOrderImpl` leaves unparented windows in place.
+/// Invalidation only schedules drawing.
 pub(crate) fn move_draw_order(handle: u32, front: bool) {
     lock(&WINDOWS).move_draw_order(handle, front);
 }
 
-/// `UIManager_WindowScreenTransformImpl` (`0x77ADE0`): an unknown handle
-/// leaves the output. From window to screen is `0x514C20`, from screen to
-/// window `0x514DB0`. Returns false when the answer is not known.
+/// `UIManager_WindowScreenTransformImpl` converts coordinates between window
+/// and screen space. An unknown handle leaves the output untouched. Return
+/// false if the transform is unknown.
 pub(crate) fn window_screen_transform(
     handle: u32,
     point: [f32; 2],
@@ -2271,9 +2236,9 @@ pub(crate) unsafe fn window_screen_transform_into(
     known
 }
 
-/// `ComboBox` (`0x51CC00`); interface `0x2F5528D9` at `+0x250`.
+/// The `ComboBox` class implements interface `0x2F5528D9` at `+0x250`.
 const COMBO_BOX_CLASS: u32 = 0xaf55_2c4b;
-/// `ValueList`, the strings at `+0x294` (entry `0x114E768`).
+/// `ValueList` holds the strings at `+0x294`.
 const COMBO_VALUE_LIST_PROPERTY: u32 = 0xaf58_f7d1;
 const COMBO_ADD: u32 = 0;
 /// The ids `UIManager_SetupScrollbarsImpl` gives scroll bars of
@@ -2281,10 +2246,9 @@ const COMBO_ADD: u32 = 0;
 const SCROLLBAR_IDS: [u32; 2] = [0x8ef2_4284, 0x8ef2_4283];
 const COMBO_COUNT: u32 = 6;
 
-/// `UIManager_ComboBoxGenericImpl` (`0x77CA20`) for the operations of
-/// `ComboBox.ValueList` that OpenHood models. A window without the combo
-/// box interface answers 0. `None` is an operation or window the bridge
-/// does not know.
+/// `UIManager_ComboBoxGenericImpl` operates on `ComboBox.ValueList`. A window
+/// lacking the combo box interface returns 0. An unknown window or operation
+/// returns `None`.
 fn combo_box_generic_with(
     registry: &mut WindowRegistry,
     handle: u32,
@@ -2302,8 +2266,8 @@ fn combo_box_generic_with(
     };
     let count = values.as_ref().map_or(0, |values| values.len());
     match operation {
-        // Slot `0x20` (`0x51D8F0`) appends; the answer is the count from
-        // slot `0x3C` (`0x51C650`) less one.
+        // Append via slot `0x20` and return the count from slot `0x3C` minus
+        // one.
         COMBO_ADD => {
             let text = text?;
             match values {
@@ -2322,15 +2286,13 @@ fn combo_box_generic_with(
     }
 }
 
-/// `UIManager_SetupScrollbarsImpl` (`0x77B240`). Each direct child with
-/// the scroll bar interface (`0x2EF0C885`) gets id `0x8EF24284` when its
-/// orientation (`+0x280`) is 1 and `0x8EF24283` otherwise (slot `0x54`
-/// stores `+0x38`). Then the window's `ScrollWindow` procedure takes the
-/// two modes and lays out its scroll bars at once (`0x7EC9F0` ->
-/// `0x7EC1A0`, [`lay_out_scroll_bars`]). Without one, a new procedure goes
-/// in front of the others (`0x515900`). Its flags `0x88` lack the attach
-/// bit `0x400` (`0x50E5B0`), so it hears neither message 0x1000 nor attach
-/// and does nothing yet.
+/// `UIManager_SetupScrollbarsImpl` finds direct children with the scroll bar
+/// interface (`0x2EF0C885`). Orientation 1 at `+0x280` selects id
+/// `0x8EF24284`, all others `0x8EF24283`. Slot `0x54` writes the id to
+/// `+0x38`. An existing `ScrollWindow` takes both modes and calls
+/// [`lay_out_scroll_bars`] immediately. A new procedure goes first in the
+/// list. Its flags `0x88` lack the attach bit `0x400`, so it receives neither
+/// message 0x1000 nor attach and defers layout.
 fn setup_scrollbars_with(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -2350,7 +2312,7 @@ fn setup_scrollbars_with(
     for child in window.children.clone() {
         if let Some(child) = registry.windows.get_mut(&child) {
             if child.class == SCROLLBAR_CLASS {
-                // `0x7EC1A0` measures the bar with orientation 1 across.
+                // Orientation 1 measures the bar horizontally.
                 let across = scrollbar_field(child, SCROLLBAR_ORIENTATION) == 1;
                 child.id = SCROLLBAR_IDS[usize::from(!across)];
             }
@@ -2377,12 +2339,11 @@ pub(crate) fn setup_scrollbars(handle: u32, first: u32, second: u32) -> bool {
     setup_scrollbars_with(&WINDOWS, &send_to_script, handle, [first, second])
 }
 
-/// The thickness `0x7EC1A0` gives a scroll bar (`0xFF39E4`).
+/// The bar thickness used by `ScrollWindow`.
 const SCROLLBAR_THICKNESS: f32 = 18.0;
 
-/// `0x51FA00`: the union of two areas. An area with no width or no height
-/// (exact equality) gives way to the other one; the first area is tested
-/// first.
+/// Union two areas. If either has exactly zero width or height, return the
+/// other area. Check the first argument before the second.
 fn area_union(first: [f32; 4], second: [f32; 4]) -> [f32; 4] {
     let empty = |area: [f32; 4]| area[2] == area[0] || area[3] == area[1];
     if empty(first) {
@@ -2403,11 +2364,10 @@ fn area_union(first: [f32; 4], second: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Slot `0x28` of the scroll bar interface (`0x536840`): clamps the value
-/// to `TopBoundValue - VisibleRange`, then to `MinValue`. A changed value
-/// is stored and, without animation, so is the target (`+0x25C`); slot
-/// `0x9C` follows. With animation the bar sends message `0x8EF0C8DD`,
-/// which OpenHood does not model (`None`).
+/// Scroll bar slot `0x28` clamps to `TopBoundValue - VisibleRange`, then
+/// `MinValue`. Store a changed value and, without animation, the target
+/// (`+0x25C`), then call slot `0x9C`. Animation sends `0x8EF0C8DD`, which
+/// OpenHood leaves unsupported (`None`).
 fn bar_set_value(
     window: &mut Window,
     handle: u32,
@@ -2431,14 +2391,12 @@ fn bar_set_value(
     Some(())
 }
 
-/// Slots `0x30` (`MinValue`, `0x535DE0`), `0x38` (`TopBoundValue`,
-/// `0x535E20`) and `0x40` (`VisibleRange`, `0x535E70`) of the scroll bar
-/// interface. A changed field is stored and the value set again through
-/// slot `0x28`. `TopBoundValue` first moves the target through `0x535D30`
-/// and sets the value to it only when `ScrollbarFlags & 3` is 0. Otherwise
-/// a changed target needs the timed scroll, which is not modelled.
-/// `VisibleRange` also derives the page step `+0x278`, which no
-/// property shows. Slot `0x9C` follows each change.
+/// Scroll bar slots `0x30` (`MinValue`), `0x38` (`TopBoundValue`) and `0x40`
+/// (`VisibleRange`) store changes and reapply the value through slot `0x28`.
+/// `TopBoundValue` first adjusts the target and sets the value to it only when
+/// `ScrollbarFlags & 3` is 0. Otherwise a changed target requires unsupported
+/// timed scrolling. `VisibleRange` also determines the internal page step
+/// `+0x278`. Slot `0x9C` follows each change.
 fn bar_set_field(
     window: &mut Window,
     handle: u32,
@@ -2470,19 +2428,18 @@ fn bar_set_field(
     Some(())
 }
 
-/// `0x7EC1A0`, the `ScrollWindow` layout. The bars are the first direct
-/// children with ids `0x8EF24284` (across) and `0x8EF24283` (down) and
-/// the scroll bar interface; a missing bar is created (`0x538DD0`), which
-/// OpenHood does not model. The content is the union (`0x51FA00`) of the
-/// window's own size from the origin with the requested areas (slot
-/// `0x34`, `+0x50`) of the other direct children. For each axis the bar
-/// is hidden (window flag 1) in mode 1; otherwise it is shown when the
-/// content is larger than the window or the mode is 3, and then gets
-/// `MinValue` 0, `TopBoundValue` the content size, `VisibleRange` the
-/// window size (animated) and the value `|content start|`, all truncated
-/// to integers. Shown bars then get requested areas (slot `0x64`,
-/// `0x513A90`) along the right and bottom edges, 18 wide, shortened by 18
-/// when both show.
+/// `ScrollWindow` uses the first direct child with the scroll bar interface
+/// for each id, `0x8EF24284` across and `0x8EF24283` down. Native layout
+/// creates missing bars, which OpenHood does not model. Content spans the
+/// window's size from the origin and the other children's requested areas
+/// (slot `0x34`, `+0x50`).
+///
+/// Mode 1 hides the bar (window flag 1). Otherwise show it for oversized
+/// content or mode 3. Set `MinValue` to 0, `TopBoundValue` to the content
+/// size, `VisibleRange` to the window size (animated) and the value to
+/// `|content start|`, truncating to integers. Slot `0x64` places visible bars
+/// along the right and bottom edges, 18 wide and shortened by 18 when both
+/// show.
 fn lay_out_scroll_bars(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -2594,8 +2551,8 @@ fn lay_out_scroll_bars(
     true
 }
 
-/// Message 0xE (flags `8`) reaches a `ScrollWindow` procedure, which lays
-/// out its scroll bars (`0x7EC1A0`); OpenHood records that as unsupported.
+/// Message 0xE (flags `8`) asks `ScrollWindow` to lay out its bars. OpenHood
+/// records this path as unsupported.
 fn scroll_layout_unmodelled(registry: &WindowRegistry, sent: &[UiEvent]) -> bool {
     sent.iter().any(|event| {
         event.kind == ATTACHED_FOLLOW_UP_MESSAGE
@@ -2608,7 +2565,7 @@ fn scroll_layout_unmodelled(registry: &WindowRegistry, sent: &[UiEvent]) -> bool
     })
 }
 
-/// The window's drawable (`+0x204`, entry `0x114E5E4`), one object.
+/// The window's single drawable at `+0x204`.
 const DRAWABLE_PROPERTY: u32 = 0xeec1_b007;
 
 /// Registers one scalar window field or one component of a MultiDrawable.
@@ -2672,19 +2629,16 @@ pub(crate) fn drawable_property(handle: u32, property: u32, index: u32) -> Optio
     drawable_property_with(&mut lock(&WINDOWS), handle, property, index)
 }
 
-/// The trigger table types `0x7EF8B0` tries in turn for the hashed name.
+/// Trigger table types in lookup order for the hashed name.
 const TRIGGER_TYPES: [u32; 2] = [0xf0ff_5598, 0x11c2_58c0];
 
-/// `UIManager_AddTriggerHookImpl` (`0x77CC00`) -> `0x7F0E50`. The id comes
-/// first from the manager's range 1..=`u32::MAX`, skipping ids in use
-/// (`0x7F0B30`), and is used up even when the table is missing. `0x7F0C90`
-/// loads the trigger table named by the lower-case FNV-64 of the name
-/// (`0x7EF8B0`) and stores the hook; mode 0 activates it at once
-/// (`0x7EFE70`). The window then gets the shared procedure `+0x3D0`, and
-/// with mode 1 also `+0x3D4`, which then activates the hook when the
-/// window manager's slot `0x54(2)` names the window; OpenHood leaves
-/// mode 1 unsupported. A missing table answers 0. `None` is a call the
-/// bridge does not model.
+/// `UIManager_AddTriggerHookImpl` allocates a free id in `1..=u32::MAX`. A
+/// missing table consumes the id and returns 0. The manager hashes the
+/// lower-case name with FNV-64, loads the trigger table and stores the hook.
+/// Mode 0 activates it immediately. The window gets shared procedure `+0x3D0`.
+/// Mode 1 also adds `+0x3D4` to activate the hook when window manager slot
+/// `0x54(2)` names this window. OpenHood returns `None` for unsupported calls
+/// including mode 1.
 fn add_trigger_hook_with(
     registry: &mut WindowRegistry,
     handle: u32,
@@ -2712,7 +2666,7 @@ fn add_trigger_hook_with(
     }
     registry.hooks.insert(id, (handle, mode == 0));
     let window = registry.windows.get_mut(&handle)?;
-    // `0x515900` puts a procedure the window lacks in front of the others.
+    // Prepend the procedure only if the window lacks it.
     let hook = LayoutProc::Hook { keys: false };
     if !window.layouts.contains(&hook) {
         window.layouts.insert(0, hook);
@@ -2736,8 +2690,8 @@ pub(crate) fn add_trigger_hook(handle: u32, name: &str, mode: i32) -> Option<u32
     })
 }
 
-/// `UIManager_ActivateTriggerHookImpl` (`0x7F0A50`) and
-/// `DeactivateTriggerHookImpl` (`0x7F0AC0`): true for a known id.
+/// `UIManager_ActivateTriggerHookImpl` and `DeactivateTriggerHookImpl` return
+/// true for known ids.
 pub(crate) fn activate_trigger_hook(id: u32, active: bool) -> bool {
     activate_hook_with(&mut lock(&WINDOWS), id, active)
 }
@@ -2750,9 +2704,9 @@ fn activate_hook_with(registry: &mut WindowRegistry, id: u32, active: bool) -> b
         .is_some()
 }
 
-/// `UIManager_RemoveTriggerHookImpl` (`0x7F0EF0`): a known hook is
-/// deactivated, both shared procedures leave its window (slot `0x10C`)
-/// and the hook is erased; true then.
+/// `UIManager_RemoveTriggerHookImpl` deactivates a known hook, removes both
+/// shared procedures from its window (slot `0x10C`), deletes the hook and
+/// returns true.
 pub(crate) fn remove_trigger_hook(id: u32) -> bool {
     remove_hook_with(&mut lock(&WINDOWS), id)
 }
@@ -2771,8 +2725,7 @@ pub(crate) fn combo_box_generic(handle: u32, operation: u32, text: Option<String
     combo_box_generic_with(&mut lock(&WINDOWS), handle, operation, text)
 }
 
-/// `UIManager_GridGenericImpl` (`0x77C030`) with the arguments `a`, `b`,
-/// `c` and `f` passed by reference.
+/// `UIManager_GridGenericImpl` passes `a`, `b`, `c` and `f` by reference.
 ///
 /// # Safety
 ///
@@ -2818,8 +2771,7 @@ pub(crate) unsafe fn grid_generic_from(
     Some(i8::from(result))
 }
 
-/// Image types with their own reader (`0x1089780`, compared without the
-/// two low bits by `0xD63980`).
+/// Image types with dedicated readers. The lookup ignores the two low bits.
 const READER_IMAGE_TYPES: [u32; 24] = [
     0x0580_a2b4,
     0x0589_dc44,
@@ -2846,10 +2798,9 @@ const READER_IMAGE_TYPES: [u32; 24] = [
     0x85aa_4520,
     0x7461_adb0,
 ];
-/// Types that the UI image factory reads (`0x7E73D0`): DDS, PNG, JPEG and
-/// TGA.
+/// The UI image factory accepts DDS, PNG, JPEG and TGA.
 const FACTORY_IMAGE_TYPES: [u32; 4] = [0x00b2_d882, 0x2f7d_0004, 0x2f7d_0002, 0x2f7d_0006];
-/// The type that `0x77F350` builds an image for without a resource.
+/// The UI image loader builds this type without a resource.
 const BUILT_IMAGE_TYPE: u32 = 0x0cc0_ec90;
 
 /// A new image or hit mask gets a handle from the window manager's table
@@ -2867,12 +2818,11 @@ fn image_handle(instance: u64, group: u32, type_id: u32, hit_mask: bool) -> Opti
     lock(&WINDOWS).register_image(ImageObject::from_key(key, hit_mask))
 }
 
-/// `UIManager_LoadUIImageImpl` (`0x77F350`). A type with its own reader
-/// loads the resource (`0x7E8390`). Other types go to the UI image factory
-/// (`0x7E88D0`), which takes only its own types. Its stack of image
-/// replacements (`0x11658CC`) is filled and emptied by layout reading
-/// (`0x7E8DC0`, `0x7E8CB0`) and is empty when a script runs. A missing
-/// resource gives 0. `None` when the answer is not known.
+/// `UIManager_LoadUIImageImpl` uses the type's dedicated reader when
+/// available. Otherwise the UI image factory accepts only its own types.
+/// Layout reading pushes and pops image replacements, leaving the stack empty
+/// during script execution. A missing resource returns 0 and an unknown result
+/// returns `None`.
 pub(crate) fn load_ui_image(instance: u64, group: u32, type_id: u32) -> Option<u32> {
     if READER_IMAGE_TYPES.contains(&(type_id & !3)) || FACTORY_IMAGE_TYPES.contains(&type_id) {
         return image_handle(instance, group, type_id, false);
@@ -2883,9 +2833,9 @@ pub(crate) fn load_ui_image(instance: u64, group: u32, type_id: u32) -> Option<u
     Some(0)
 }
 
-/// `UIManager_LoadUIHitMaskImpl` (`0x779470`): the hit mask factory
-/// (`0x548CB0`) reads the types `0x2F7D0000` to `0x2F7D0031`. A missing
-/// resource gives 0. `None` when the answer is not known.
+/// `UIManager_LoadUIHitMaskImpl` uses the hit mask factory for types
+/// `0x2F7D0000` through `0x2F7D0031`. A missing resource returns 0 and an
+/// unknown result returns `None`.
 pub(crate) fn load_ui_hit_mask(instance: u64, group: u32, type_id: u32) -> Option<u32> {
     if hit_mask_type(type_id)? {
         return image_handle(instance, group, type_id, true);
@@ -2908,8 +2858,8 @@ pub(crate) unsafe fn read_point(point: *const core::ffi::c_void) -> [f32; 2] {
     unsafe { point.cast::<[f32; 2]>().read_unaligned() }
 }
 
-/// `UIManager_RegisterCustomControlFactoryImpl` (`0x7793C0`) registers
-/// (`0x7E29B0`) or removes (`0x7E2820`) the factory for a class id.
+/// `UIManager_RegisterCustomControlFactoryImpl` registers or removes the
+/// factory for a class id.
 pub(crate) fn register_custom_control_factory(class: u32, register: bool) {
     let mut windows = lock(&WINDOWS);
     if register {
@@ -2919,11 +2869,10 @@ pub(crate) fn register_custom_control_factory(class: u32, register: bool) {
     }
 }
 
-/// `UIManager_RegisterCustomControlDelegatesImpl` (`0x77A2A0`): only a
-/// factory window answers the custom control interface (`0x7E28E0`,
-/// `0x56BB768`); it keeps the first registration of each property.
-/// Any other handle is ignored. The layout retains the
-/// managed delegates before the caller releases its interface pointers.
+/// `UIManager_RegisterCustomControlDelegatesImpl` accepts only factory windows
+/// with the custom control interface `0x056BB768`. The first registration for
+/// each property wins. The layout retains managed delegates before the caller
+/// releases its interface pointers.
 pub(crate) fn register_custom_control_delegates(
     handle: u32,
     property: u32,
@@ -2942,15 +2891,14 @@ pub(crate) fn register_custom_control_delegates(
     lock(&WINDOWS).register_delegates(handle, property, entry);
 }
 
-/// `UIManager_RegisterEventImpl` (`0x77B150` -> `0x742460`) adds the type
-/// to the window's script window procedure. Installing that procedure on an
-/// attached window sends it an attach message (`0x515900`), which reaches
-/// no script handler: the script adds the handler after this call returns.
+/// `UIManager_RegisterEventImpl` adds an event type to the script procedure.
+/// Installing the procedure on an attached window sends an attach message
+/// before the script registers its handler, so no handler receives it.
 pub(crate) fn register_event(handle: u32, kind: u32) {
     lock(&WINDOWS).set_registration(handle, kind, true);
 }
 
-/// `UIManager_DeRegisterEventImpl` (`0x77B1A0`).
+/// `UIManager_DeRegisterEventImpl` removes the event type.
 pub(crate) fn deregister_event(handle: u32, kind: u32) {
     lock(&WINDOWS).set_registration(handle, kind, false);
 }
@@ -2959,11 +2907,10 @@ pub(crate) fn deregister_all_events(handle: u32) {
     lock(&WINDOWS).deregister_all_events(handle);
 }
 
-/// `UIManager_GetUInt32PropertyImpl` (`0x77B3C0`) reads the first four
-/// bytes of the field through the class property table (`0x5118B0`,
-/// `0x5116B0`). OpenHood knows the flags and id of every window and the
-/// 32-bit integer fields the layout gave; anything else, and every field of
-/// the main window but these, gives `None`.
+/// `UIManager_GetUInt32PropertyImpl` reads a field's first four bytes through
+/// the class property table. OpenHood knows every window's flags and id, plus
+/// 32-bit integer fields supplied by the layout. Other fields return `None`,
+/// including remaining main window fields.
 pub(crate) fn uint32_property(handle: u32, property: u32) -> Option<u32> {
     if handle == MAIN_WINDOW {
         return None;
@@ -2986,8 +2933,8 @@ fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option
         DRAW_STATE_PROPERTY => window.state_word(),
         BUTTON_STATE_PROPERTY if family(window) == Family::Button => window.state_word(),
         SHADE_COLOR_PROPERTY if !window.properties.contains_key(&property) => Some(u32::MAX),
-        // The three custom proxy classes have `CustomControlID` as a plain
-        // unsigned field (`0x100E2C4`, `0x100E58C`, `0x100E860`).
+        // All three custom proxy classes store `CustomControlID` as a plain
+        // unsigned field.
         CUSTOM_CONTROL_ID_PROPERTY if CUSTOM_PROXY_CLASSES.contains(&window.class) => {
             Some(window.custom)
         }
@@ -3028,11 +2975,10 @@ fn float_property_with(registry: &WindowRegistry, handle: u32, property: u32) ->
     }
 }
 
-/// `UIManager_GetRectFloatPropertyImpl` (`0x77B810`): a rectangle or
-/// `Borders` field that the layout gave. `Area` is the requested area
-/// (`+0x50`). Window procedures such as `SimpleLayout` change only the
-/// area in use (`+0x40`), which message `0xF` hands them, so a window with
-/// procedures answers its requested area as well.
+/// `UIManager_GetRectFloatPropertyImpl` reads a layout rectangle or `Borders`.
+/// `Area` returns the requested area (`+0x50`). Procedures such as
+/// `SimpleLayout` receive only the actual area (`+0x40`) in message `0xF` and
+/// adjust that copy.
 pub(crate) fn rect_float_property(handle: u32, property: u32) -> Option<[f32; 4]> {
     lock(&WINDOWS).rect_field(handle, property)
 }
@@ -3047,12 +2993,10 @@ pub(crate) unsafe fn write_rect(out: *mut core::ffi::c_void, rect: [f32; 4]) {
     }
 }
 
-/// How a class finishes the property setters. The interface tables of
-/// `Window`, `Text`, `TextEdit` and the custom window proxy, and the
-/// factory window (`0x101B648`), move the area with `0x514950`; a button and
-/// the custom button proxy first set flag 8 once (`0x518050`). Their
-/// caption setter is `0x515810`, except `TextEdit` (`0x541F90`). The other
-/// classes override these slots and stay unsupported.
+/// `Window`, `Text`, `TextEdit`, custom window proxies and factory windows use
+/// ordinary placement after an area change. Buttons and custom button proxies
+/// set flag 8 once before placement. These classes share a caption setter
+/// except for `TextEdit`. Other overrides require class-specific handling.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
     Window,
@@ -3081,9 +3025,9 @@ fn family(window: &Window) -> Family {
     }
 }
 
-/// A plain field of the class tables (`0xFBAA54` `Window`, `0xFBCD58`
-/// `Grid`, `0xFBE950` scroll bar, `0xFBF8E4` `Text`): an unsigned (type 9)
-/// or signed (type 5) 32-bit integer, with no accessor of its own.
+/// A `Window`, `Grid`, scroll bar or `Text` class table can expose a plain
+/// 32-bit integer, unsigned (type 9) or signed (type 5), without its own
+/// accessor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FieldKind {
     Word,
@@ -3094,12 +3038,11 @@ enum FieldKind {
 /// change hook (descriptor `+0x1C`), not the hook of the window's class.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Owner {
-    /// `0x77EA70`: refresh (`0x514340`).
+    /// Refresh the window.
     Window,
     /// Buttons, dialogs and grids mark the layout dirty once, then refresh.
     DirtyLayout,
-    /// `0x539350` -> `0x535C10`: a changed target goes through `0x535D30`,
-    /// then flag 8 once (`0x536470`) and refresh.
+    /// Apply a changed scroll target, set flag 8 once and refresh.
     Scrollbar,
 }
 
@@ -3158,11 +3101,10 @@ fn scrollbar_field(window: &Window, property: u32) -> i32 {
         .unwrap_or_default() as i32
 }
 
-/// `0x535D30`: snaps the target to the arrow step when asked, clamps it to
-/// `TopBoundValue - VisibleRange` and then to `MinValue`, and stores it in
-/// `+0x258` and `+0x25C`. A target that differs from `Value` starts the
-/// timed scroll (`+0x260`, `+0x298`), which OpenHood does not run; that
-/// case returns false.
+/// Optionally snap the target to the arrow step, clamp to
+/// `TopBoundValue - VisibleRange` and then `MinValue`, and store at `+0x258`
+/// and `+0x25C`. Return false when a target different from `Value` requires
+/// unsupported timed scrolling (`+0x260`, `+0x298`).
 fn scroll_to(window: &mut Window, target: i32) -> bool {
     let mut value = target;
     if scrollbar_field(window, SCROLLBAR_FLAGS) as u32 & SCROLLBAR_SNAP != 0 {
@@ -3185,8 +3127,7 @@ fn scroll_to(window: &mut Window, target: i32) -> bool {
     value == scrollbar_field(window, SCROLLBAR_VALUE)
 }
 
-/// `0x518050`, `0x518270`, `0x5241D0`: the first change of a button or
-/// grid sets window flag 8.
+/// The first change to a button or grid sets window flag 8.
 fn first_change_flag(window: &mut Window, handle: u32, sent: &mut Vec<UiEvent>) {
     if !window.loaded_state {
         window.loaded_state = true;
@@ -3233,7 +3174,7 @@ pub(crate) unsafe fn set_rect_float_from(
     property: u32,
     rect: *const core::ffi::c_void,
 ) {
-    // `0x77B6C5`: TS3W ignores a null rectangle.
+    // Ignore a null rectangle.
     if rect.is_null() {
         return;
     }
@@ -3245,8 +3186,8 @@ pub(crate) unsafe fn set_rect_float_from(
     }
 }
 
-/// `UIManager_SetUInt32PropertyImpl` (`0x77D570`). Returns false when the
-/// window or property is not modelled.
+/// `UIManager_SetUInt32PropertyImpl` returns false for unsupported windows or
+/// properties.
 pub(crate) fn set_uint32_property(handle: u32, property: u32, value: u32) -> bool {
     set_uint32_with(&WINDOWS, &send_to_script, handle, property, value)
 }
@@ -3270,7 +3211,7 @@ fn set_uint32_with(
     };
     let mut sent = Vec::new();
     match property {
-        // `0x77D5A4`: each changed bit through `0x5147D0`, lowest first.
+        // Apply each changed flag separately, lowest bit first.
         FLAGS_PROPERTY => {
             let mut changed = window.flags ^ value;
             while changed != 0 {
@@ -3279,14 +3220,14 @@ fn set_uint32_with(
                 set_flag(window, handle, bit, value & bit != 0, &mut sent);
             }
         }
-        // `0x513A10` and `0x513BB0` only store and redraw.
+        // Both setters only store the field and request a redraw.
         SHADE_COLOR_PROPERTY | CURSOR_PROPERTY => {
             window
                 .properties
                 .insert(property, PropertyValue::Unsigned(value));
         }
-        // `0x77D678`: only a button (`0x779DC0`, interface `0x8ED27E7A`)
-        // has the state field; the generic path finds none elsewhere.
+        // Only buttons (interface `0x8ED27E7A`) expose this state field. Other
+        // classes have no generic entry for it.
         BUTTON_STATE_PROPERTY => {
             if family(window) != Family::Button {
                 return false;
@@ -3294,8 +3235,8 @@ fn set_uint32_with(
             let Some(old) = window.state_word() else {
                 return false;
             };
-            // `0x518390` -> `0x5139B0`: a changed state is stored and sent
-            // to the window itself as message 0x12 (new, old).
+            // Store the changed state and send message 0x12 (new, old) to this
+            // window.
             if old != value {
                 window.store_state(value);
                 sent.push(UiEvent {
@@ -3307,9 +3248,8 @@ fn set_uint32_with(
             }
         }
         _ => {
-            // The generic setter (`0x511950`) writes the field in its own
-            // type and then runs the owner's change hook. The refresh (`0x514340`) sends message
-            // 0xE (-1) to an attached window.
+            // Write in the field's declared type, then call its owner's change
+            // hook. Refresh sends 0xE (-1) to an attached window.
             let Some((owner, kind)) = plain_field(window, property) else {
                 return false;
             };
@@ -3330,13 +3270,11 @@ fn set_uint32_with(
     true
 }
 
-/// Whether moving an attached window could reach a procedure that
-/// OpenHood does not model: `0x514950` sends message 0xF through
-/// `0x50CA50` and lays out the children again. A script handler of that
-/// message beside layouts is not modelled either, because the area it gets
-/// depends on the procedure order. Effects other than Grow,
-/// `ScrollWindow` and trigger procedures leave the area alone, so their order does
-/// not matter.
+/// Moving an attached window sends message 0xF and lays out children again. A
+/// script handler alongside layouts sees an area that depends on procedure
+/// order, which OpenHood cannot resolve. `ScrollWindow`, trigger procedures
+/// and all effects except `Grow` leave the area unchanged, so their order is
+/// immaterial.
 fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
     let Some(window) = registry.windows.get(&handle) else {
         return false;
@@ -3392,8 +3330,8 @@ fn set_rect_float_with(
     store_area(windows, events, handle, rect)
 }
 
-/// `CellGutter`, `Gutter` and `ClipGutter` of a grid go through the generic
-/// setter (`0x511950`) and the grid's change hook, as the plain grid fields.
+/// `CellGutter`, `Gutter` and `ClipGutter` use the same generic setter and
+/// grid change hook as plain fields.
 fn set_grid_rect(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -3427,9 +3365,8 @@ fn set_grid_rect(
     true
 }
 
-/// `0x513A90` (slot `0x64`): a changed area is stored, then `0x514950`
-/// moves the window. False when the window's class or a procedure the move
-/// reaches is not modelled.
+/// Slot `0x64` stores the changed area, then moves the window. Return false
+/// for an unsupported window class or procedure reached by the move.
 fn store_area(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -3442,8 +3379,8 @@ fn store_area(
     };
     let button = match family(window) {
         Family::Window | Family::Text | Family::TextEdit | Family::Grid => false,
-        // A scroll bar's and a dialog's slot `0x94` (`0x539230`) first run
-        // the class's slot `0x9C` (`0x536470`, `0x51F550`).
+        // For scroll bars and dialogs, slot `0x94` calls the class's slot
+        // `0x9C` first.
         Family::Button | Family::Scrollbar | Family::Dialog => true,
         Family::Other => return false,
     };
@@ -3488,10 +3425,10 @@ pub(crate) fn string_property(handle: u32, property: u32) -> *mut core::ffi::c_v
     std::ptr::null_mut()
 }
 
-/// `UIManager_SetStringPropertyImpl` (`0x77BAE0`). A changed caption is
-/// stored by `0x515810`, which sends message 0xE (2) to an attached window;
-/// `Tooltip` (`0xEEC1B00F`) takes the generic path and the `Window` refresh.
-/// Returns false when the window, class or property is not modelled.
+/// `UIManager_SetStringPropertyImpl` stores a changed caption and sends
+/// message 0xE (2) to an attached window. `Tooltip` (`0xEEC1B00F`) uses the
+/// generic setter and `Window` refresh. Unsupported windows, classes or
+/// properties return false.
 pub(crate) fn set_string_property(handle: u32, property: u32, text: String) -> bool {
     set_string_with(&WINDOWS, &send_to_script, handle, property, text)
 }
@@ -3546,10 +3483,9 @@ fn set_string_with(
     true
 }
 
-/// `0x5147D0`: sets or clears one window flag. A change on an attached
-/// window sends message 0x21 (visible) for flag 1 and then message 0xE
-/// (1, old flags, new flags). The other effects reach drawing and the
-/// pointer slots, which the headless host leaves empty.
+/// Set or clear one flag. On an attached window, changing flag 1 sends message
+/// 0x21 (visible). Every changed flag then sends 0xE (1, old flags, new
+/// flags). The headless host leaves drawing and pointer slots empty.
 fn set_flag(window: &mut Window, handle: u32, bit: u32, on: bool, sent: &mut Vec<UiEvent>) {
     let old = window.flags;
     let new = if on { old | bit } else { old & !bit };
@@ -3633,17 +3569,15 @@ fn load_layout(instance: u64, group: u32, type_id: u32, parent: Option<u32>) -> 
     build_layout(&WINDOWS, &send_to_script, &graph, parent).unwrap_or(0)
 }
 
-/// `UIManager_LoadLayoutImpl` (`0x782BC0`) reads the layout into a new
-/// layout object (`0x7E7C30`) without a parent window, then runs the load
-/// hook (slot 6) of each top window that answers interface `0x3F29FC8`.
-/// The windows stay detached until the script adds them.
+/// `UIManager_LoadLayoutImpl` reads a new layout without a parent. It calls
+/// the load hook (slot 6) on each top window implementing `0x03F29FC8`.
+/// Windows stay detached until the script adds them.
 pub(crate) fn load_layout_detached(instance: u64, group: u32, type_id: u32) -> u32 {
     load_layout(instance, group, type_id, None)
 }
 
-/// `UIManager_LoadLayoutAndAddToWindowByIDImpl` (`0x77A440`) finds the
-/// parent with a recursive id search from the main window and returns 0
-/// before reading anything when there is none.
+/// `UIManager_LoadLayoutAndAddToWindowByIDImpl` searches recursively from the
+/// main window. A missing parent returns 0 before reading the layout.
 pub(crate) fn load_layout_by_id(instance: u64, group: u32, type_id: u32, parent_id: u32) -> u32 {
     let Some(parent) = lock(&WINDOWS).child(MAIN_WINDOW, parent_id, true) else {
         return 0;
@@ -3651,8 +3585,8 @@ pub(crate) fn load_layout_by_id(instance: u64, group: u32, type_id: u32, parent_
     load_layout(instance, group, type_id, Some(parent))
 }
 
-/// `UIManager_LoadLayoutAndAddToWindowImpl` (`0x77A300`) adds the layout
-/// to the window with the given handle and returns 0 without one.
+/// `UIManager_LoadLayoutAndAddToWindowImpl` adds the layout to the given
+/// window and returns 0 without a window.
 pub(crate) fn load_layout_into(instance: u64, group: u32, type_id: u32, parent: u32) -> u32 {
     if !lock(&WINDOWS).windows.contains_key(&parent) {
         return 0;
@@ -3660,10 +3594,8 @@ pub(crate) fn load_layout_into(instance: u64, group: u32, type_id: u32, parent: 
     load_layout(instance, group, type_id, Some(parent))
 }
 
-/// `UIManager_GetWindowByExportIDImpl` (`0x77F500`): the object the
-/// layout exported under the id.
-/// The scene window's id and custom control id (`0x7EC0F0` stores the
-/// latter at `+0x254`).
+/// The scene window's id and custom control id. The latter is stored at
+/// `+0x254`.
 const SCENE_WINDOW_ID: u32 = 0x034b_248b;
 /// Scene draw commands are consumed at the render boundary. A command
 /// during an active submission cannot alter the frame already being drawn.
@@ -3694,16 +3626,15 @@ pub extern "system" fn oh_scene_draw_begin_v1() -> i32 {
 
 const SCENE_CUSTOM_CONTROL: u32 = 0x0423_6c67;
 
-/// `GameUtils_InitSceneWindowImpl` (`0xEC1600`) with the display mode's
-/// size. Returns the scene window, or None when a step is not modelled.
+/// `GameUtils_InitSceneWindowImpl` sizes the scene window to the display mode.
+/// Return the scene handle or `None` for an unsupported step.
 fn init_scene_with(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     width: i32,
     height: i32,
 ) -> Option<u32> {
-    // `0x7EC0F0`: a `SceneWindow`, whose class answers the custom window
-    // proxy (`0x3AA4128`).
+    // `SceneWindow` implements the custom window proxy (`0x03AA4128`).
     let scene = {
         let mut registry = lock(windows);
         let (scene, _) = registry.create(CUSTOM_PROXY_CLASSES[0])?;
@@ -3713,8 +3644,8 @@ fn init_scene_with(
         window.scene_pick = Some(Box::default());
         scene
     };
-    // Slot `0xDC` (`0x514FA0`) and slot `0xF0` (`0x5150B0`) of the main
-    // window.
+    // Add the scene to the main window (slot `0xDC`), then move it to the back
+    // (slot `0xF0`).
     add_child(windows, events, MAIN_WINDOW, scene);
     lock(windows).move_draw_order(scene, false);
     #[allow(clippy::cast_precision_loss)]
@@ -3722,13 +3653,13 @@ fn init_scene_with(
     if !set_rect_float_with(windows, events, scene, AREA_PROPERTY, area) {
         return None;
     }
-    // Slot `0x54` (`0x513680`) stores the id without a message.
+    // Slot `0x54` stores the id without a message.
     lock(windows).windows.get_mut(&scene)?.id = SCENE_WINDOW_ID;
     Some(scene)
 }
 
-/// `GameUtils_InitSceneWindowImpl`. The display mode (`0x60E6A0`, set by
-/// `0x60E550`) comes from `resolution` in `Options.ini`.
+/// `GameUtils_InitSceneWindowImpl` takes its display mode from `resolution` in
+/// `Options.ini`.
 pub(crate) fn init_scene_window() {
     let size = display_mode();
     let created =
@@ -3744,8 +3675,7 @@ fn display_mode() -> Option<(i32, i32)> {
         .and_then(|bytes| display_size(&String::from_utf8_lossy(&bytes)))
 }
 
-/// The main window covers the display mode from the origin, as the scene
-/// window that `0xEC1600` sizes to it.
+/// Both main and scene windows span the display mode from the origin.
 #[allow(clippy::cast_precision_loss)]
 fn display_area((width, height): (i32, i32)) -> [f32; 4] {
     [0.0, 0.0, width as f32, height as f32]
@@ -3780,8 +3710,7 @@ pub(crate) fn display_size(profile: &str) -> Option<(i32, i32)> {
     found
 }
 
-/// `UIManager_DestroyLayoutImpl` (`0x77A570`); TS3W ignores a handle
-/// without a layout.
+/// `UIManager_DestroyLayoutImpl` ignores handles without a layout.
 pub(crate) fn destroy_layout(layout: u32) {
     lock(&WINDOWS).destroy_layout(layout);
 }
@@ -3825,8 +3754,8 @@ fn shutdown_with(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), hand
     registry.release_layout_windows(graph);
 }
 
-/// `UIManager_GetParentWindowImpl` (`0x77A760`): the parent (`+0x2C`),
-/// 0 for a window without one.
+/// `UIManager_GetParentWindowImpl` returns the parent (`+0x2C`) or 0 if
+/// absent.
 pub(crate) fn parent_window(handle: u32) -> u32 {
     let mut registry = lock(&WINDOWS);
     let parent = registry
@@ -3836,9 +3765,9 @@ pub(crate) fn parent_window(handle: u32) -> u32 {
     registry.retain_result(parent)
 }
 
-/// `UIManager_AddChildImpl` (`0x77AA80`) calls the parent's `0x514FA0`,
-/// like a layout does. It does not unlink a child that has a parent;
-/// OpenHood leaves that case unsupported. Returns false then.
+/// `UIManager_AddChildImpl` uses the same parent operation as layout loading.
+/// It leaves any existing parent link intact. OpenHood returns false for that
+/// unsupported case.
 pub(crate) fn add_child_window(parent: u32, child: u32) -> bool {
     {
         let registry = lock(&WINDOWS);
@@ -3854,6 +3783,8 @@ pub(crate) fn add_child_window(parent: u32, child: u32) -> bool {
     true
 }
 
+/// `UIManager_GetWindowByExportIDImpl` returns the window exported by the
+/// layout under the requested id.
 pub(crate) fn exported_window(layout: u32, export_id: i32) -> u32 {
     let mut registry = lock(&WINDOWS);
     let window = registry.exported_window(layout, export_id);

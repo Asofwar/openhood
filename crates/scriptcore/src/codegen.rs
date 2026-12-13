@@ -1387,7 +1387,7 @@ fn native_forwarder(
                 "crate::saved_native_reader::add_portal_location_variation(_arg1, [_arg2.0, _arg3.0, _arg4.0, _arg5.0].map(crate::native::read_vector3), _arg6)",
             ),
             ("ScriptCore.World", "World_HandToolGetObjectHeld") => (
-                // Only the build and buy hand tool (game mode 4) holds objects (`0xCFE470`).
+                // Only the build and buy hand tool (game mode 4) holds objects.
                 Scalar("u64"), &[], "0",
             ),
             ("ScriptCore.RouteManager", "RouteManager_RemovePortals") => (

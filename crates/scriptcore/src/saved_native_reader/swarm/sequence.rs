@@ -1,7 +1,6 @@
 //! Kind 4 Swarm components: named visuals started one after another.
 //!
-//! The runtime follows the TS3W 1.67.2 sequence instance (vtable
-//! `0x1040810`); `docs/formats/swarm.md` describes the behaviour in prose.
+//! `docs/formats/swarm.md` describes the TS3W 1.67.2 sequence component.
 
 use std::sync::Arc;
 
@@ -69,7 +68,7 @@ impl Sequence {
         self.effect.sequences[self.index].flags
     }
 
-    /// `0x9103A0` with a zero argument: every start begins at the first element.
+    /// Script starts pass zero, so each run begins at the first element.
     pub(super) fn start(&mut self) {
         if self.visuals.is_empty() {
             self.running = false;
@@ -82,7 +81,7 @@ impl Sequence {
         self.waiting = false;
     }
 
-    /// `0x910840`.
+    /// Stops the current element. A hard stop also ends all lingering visuals.
     pub(super) fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
         if let Some(mut child) = self.current.take() {
             child.graph.stop(hard, mixer);
@@ -99,7 +98,7 @@ impl Sequence {
         self.running = false;
     }
 
-    /// `0x9103E0`.
+    /// A sequence stays active while it runs or a child visual is still winding down.
     pub(super) fn is_active(&self) -> bool {
         self.running || !self.lingering.is_empty()
     }
@@ -122,7 +121,7 @@ impl Sequence {
         self.lingering.retain(|child| child.graph.is_live());
     }
 
-    /// `0x910900`, followed by the update every started visual receives.
+    /// Advances the sequence, then updates the current visual and all lingering ones.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(
         &mut self,

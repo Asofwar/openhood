@@ -1,7 +1,6 @@
 //! Kind 1 Swarm components: particle emitters that draw sprites or models.
 //!
-//! The runtime follows the TS3W 1.67.2 particle component (vtable
-//! `0x103EDD0`); `docs/formats/swarm.md` describes the behaviour in prose.
+//! `docs/formats/swarm.md` describes the TS3W 1.67.2 particle component.
 //! Particles live in the Swarm basis of the owning effect, after the
 //! component's own placement has been applied, and are drawn through the
 //! owner's pose.
@@ -33,7 +32,7 @@ use super::surface::{Surfaces, LEVEL_FLOOR_SURFACE, PLANE_SURFACE, WALL_SURFACE}
 const STEP: f32 = 0.01;
 /// The heading of a model particle that has not been drawn yet.
 const NO_HEADING: f32 = -999.;
-/// Surface flag bit 0: particles collide with the surface (`0x92B78F`).
+/// Surface flag bit 0: particles collide with the surface.
 const SURFACE_COLLIDES: u32 = 1;
 
 const BURST: u32 = 1 << 0;
@@ -76,8 +75,8 @@ const SUPPORTED: u32 = BURST
     | RADIAL_SCREW
     | PATH_BIRTH;
 
-/// Placement flags that chain emitters: deaths of the earlier one continue in
-/// the later one (`0x91AF0E`), and the second ends the chain.
+/// Placement flags chain emitters. Retired particles pass to the next
+/// emitter and the second flag ends the chain.
 pub(super) const LINK: u32 = 1 << 1;
 pub(super) const LINK_END: u32 = 1 << 2;
 /// Placement bits this runtime accepts. Bit 3 is authored on many emitters
@@ -141,9 +140,8 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
                 || surface.id == LEVEL_FLOOR_SURFACE && surface.points.len() <= 1)
                 && surface.flags & !SURFACE_COLLIDES == 0
                 && surface.death_effect.is_empty();
-            // A plane hit kills the particle at probability 1 and never at
-            // probability 0; other values draw from the game's global
-            // generator (`0x92B7F8`).
+            // A plane hit always kills at probability 1 and never at probability 0.
+            // Intermediate probabilities require a draw from the global generator.
             let plane = surface.id == PLANE_SURFACE
                 && surface.flags == SURFACE_COLLIDES
                 && surface.points.len() == 3
@@ -213,7 +211,7 @@ pub(super) struct Emitter {
     /// Contact position and authored surface for particles killed this update.
     struck: Vec<([f32; 3], usize)>,
     /// Death visuals started at struck particles, which TS3W leaves to run
-    /// on their own (`0x92B510`).
+    /// on their own.
     lingering: Vec<Child>,
     // Per-update state.
     emit: f32,
@@ -293,7 +291,7 @@ impl Emitter {
         &self.effect.emitters[self.index]
     }
 
-    /// `0x8F40C0` with a zero argument, as every script start passes.
+    /// Script starts pass a zero argument, resetting the cycle and choosing the initial delay.
     pub(super) fn start(&mut self, rng: &mut ParticleRandom) {
         let effect = self.effect.clone();
         let e = &effect.emitters[self.index];
@@ -319,7 +317,7 @@ impl Emitter {
         };
     }
 
-    /// `0x8FE310`.
+    /// A soft stop lets existing particles finish. A hard stop retires them immediately.
     pub(super) fn stop(&mut self, hard: bool) {
         if self.active {
             if self.particles.is_empty() {
@@ -350,7 +348,7 @@ impl Emitter {
         self.particles.len()
     }
 
-    /// `0x8FD1B0`: particles a linked emitter passed on live again here.
+    /// Particles received from a linked emitter restart at zero age with a new lifetime.
     pub(super) fn receive(&mut self, particles: Vec<Particle>, rng: &mut ParticleRandom) {
         for mut particle in particles {
             particle.age = 0.;
@@ -362,7 +360,7 @@ impl Emitter {
         }
     }
 
-    /// `0x8FEFB0`.
+    /// Advances the emitter and its surface-hit visuals, including those still winding down.
     pub(super) fn advance(
         &mut self,
         dt: f32,
@@ -470,7 +468,7 @@ impl Emitter {
         Ok(())
     }
 
-    /// `0x8FEF10`: the authored delay, then one of the three emission modes.
+    /// Applies the initial delay, then emits in continuous, burst or maintain mode.
     fn emit_for(
         &mut self,
         dt: f32,
@@ -529,7 +527,7 @@ impl Emitter {
             1 => detailed(e, particle, dt, motion, frame),
             _ if e.drag * dt > 0.05 => detailed(e, particle, dt, motion, frame),
             _ => {
-                // `0x8F3520`: one trapezoidal step.
+                // One trapezoidal step uses the average of the old and new velocity.
                 particle.age += dt;
                 if particle.age >= particle.lifetime {
                     return Ok(false);
@@ -546,8 +544,8 @@ impl Emitter {
         }
     }
 
-    /// `0x8FD250`: a removed particle continues in the linked emitter when
-    /// it lived out its life or this emitter kills on each cycle.
+    /// A linked emitter receives this particle on expiry or when the current
+    /// emitter retires all particles at each cycle boundary.
     fn retire(&mut self, particle: Particle) {
         if self.linked
             && (particle.age >= particle.lifetime || self.desc().flags & KILL_ON_CYCLE != 0)
@@ -559,7 +557,7 @@ impl Emitter {
         }
     }
 
-    /// `0x8FE230`.
+    /// Retires every live particle through the usual linked-emitter handoff.
     fn kill_all(&mut self) {
         for particle in std::mem::take(&mut self.particles) {
             self.retire(particle);
@@ -604,7 +602,7 @@ impl Emitter {
         Ok(())
     }
 
-    /// `0x8FE3B0`: births spread over the cycle by the rate curve.
+    /// Distributes births over the emission cycle according to the rate curve.
     fn continuous(
         &mut self,
         mut remaining: f32,
@@ -680,7 +678,7 @@ impl Emitter {
         Ok(())
     }
 
-    /// `0x8FEAB0`: one burst per cycle boundary.
+    /// Emits one burst per cycle boundary.
     fn burst(
         &mut self,
         dt: f32,
@@ -726,7 +724,7 @@ impl Emitter {
         Ok(())
     }
 
-    /// `0x8FE010`: tops the population up to the authored count.
+    /// Brings the live particle count up to the authored target.
     fn maintain(
         &mut self,
         dt: f32,
@@ -746,7 +744,7 @@ impl Emitter {
         Ok(())
     }
 
-    /// `0x8FC540`: initializes a new particle.
+    /// Samples the initial state of a newly emitted particle.
     fn spawn(&self, frame: &Frame, view: View, rng: &mut ParticleRandom) -> Result<Particle> {
         let e = self.desc();
         let lifetime = rng.uniform(e.lifetime);
@@ -822,7 +820,7 @@ impl Emitter {
         particle.position = transform_point(&frame.local, particle.position);
         particle.velocity = rotate(&rotation, particle.velocity);
         if e.flags & STRETCH != 0 && !on_path && e.velocity_stretch != 0. && speed != 0. {
-            // `0x8FCF59`: a stretched sprite starts half its projected length
+            // A stretched sprite starts half its projected length
             // ahead, measured against the camera direction.
             let v = world_vector(frame, particle.velocity);
             let depth = v.iter().zip(view.forward).map(|(a, b)| a * b).sum::<f32>();
@@ -992,9 +990,9 @@ impl Plane {
         }
     }
 
-    /// `0x928CB0`: where a sphere of `radius` moving from `from` to `to`
-    /// touches the quad against its normal. A sphere that already overlaps
-    /// the plane from the front is pushed back to touching it.
+    /// Finds where a sphere of `radius` moving from `from` to `to` touches the
+    /// quad against its normal. A sphere that already overlaps the plane from
+    /// the front is pushed back to touching it.
     fn hit(&self, from: [f32; 3], to: [f32; 3], radius: f32) -> Option<[f32; 3]> {
         let delta: [f32; 3] = std::array::from_fn(|i| to[i] - from[i]);
         let approach = dot(self.normal, delta);
@@ -1008,9 +1006,8 @@ impl Plane {
             return None;
         }
         let point: [f32; 3] = std::array::from_fn(|i| from[i] + delta[i] * t);
-        // `0x928C30`: the touching point on the sphere with the dominant
-        // normal axis dropped, then a crossing count along the first kept
-        // axis.
+        // Drop the dominant normal axis and count crossings along the first
+        // remaining axis from the projected contact point.
         let touch: [f32; 3] = std::array::from_fn(|i| point[i] - self.normal[i] * radius);
         let flat = self.corners.map(|c| {
             let mut kept = (0..3).filter(|&i| i != self.axis).map(|i| c[i] - touch[i]);
@@ -1045,7 +1042,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// `0x8FC1E0`: substepped motion with the attractor and surfaces.
+/// Advances motion in substeps with attractor forces and surface collisions.
 fn detailed(
     e: &ParticleRecord,
     particle: &mut Particle,
@@ -1067,7 +1064,7 @@ fn detailed(
         return Ok(false);
     }
     // Without its own origin the attractor is compared with the particle
-    // offset by the owner's world position (`0x8FC301`).
+    // offset by the owner's world position.
     let owner = if e.flags & ATTRACTOR_ORIGIN == 0 {
         let t = frame.pose.map(|row| row[3]);
         [-t[0], t[2], t[1]]
@@ -1083,7 +1080,7 @@ fn detailed(
         }
         let mut f = force;
         if e.flags & ATTRACTOR != 0 {
-            // `0x921DF0`.
+            // Check the kill range before sampling radial force by normalized distance.
             let delta: [f32; 3] =
                 std::array::from_fn(|i| attractor[i] - (particle.position[i] + owner[i]));
             let squared = delta.iter().map(|v| v * v).sum::<f32>();
@@ -1125,8 +1122,8 @@ fn detailed(
     }
 }
 
-/// `0x921F20`: a path whose first point starts at time zero places the
-/// particle on it, and a timed last point sets its lifetime.
+/// A path starting at time zero places the newborn particle at its first
+/// point. A timed last point sets its lifetime.
 fn path_birth(e: &ParticleRecord, particle: &mut Particle) -> bool {
     let (Some(first), Some(last)) = (e.path.first(), e.path.last()) else {
         return false;
@@ -1142,8 +1139,8 @@ fn path_birth(e: &ParticleRecord, particle: &mut Particle) -> bool {
     true
 }
 
-/// `0x9228A0`: Hermite interpolation between the path points around the
-/// particle's age, mapped through the component placement.
+/// Interpolates the path points around the particle's age with a Hermite
+/// curve and maps the result through the component placement.
 fn path_step(e: &ParticleRecord, particle: &mut Particle, dt: f32, local: &ParticlePose) -> bool {
     particle.age += dt;
     let age = particle.age;
@@ -1168,7 +1165,7 @@ fn path_step(e: &ParticleRecord, particle: &mut Particle, dt: f32, local: &Parti
         let p = &path[k - 1];
         (p.position, p.velocity, p.time)
     } else {
-        // `0x8F3FC0`: the start is the volume centre moving along the mean
+        // The start is the volume centre moving along the mean
         // direction at the slowest speed.
         let centre = std::array::from_fn(|i| (e.emit_volume[0][i] + e.emit_volume[1][i]) * 0.5);
         let velocity = std::array::from_fn(|i| {
@@ -1218,7 +1215,7 @@ fn world_vector(frame: &Frame, v: [f32; 3]) -> [f32; 3] {
     frame.pose.map(|row| -x * row[0] + z * row[1] + y * row[2])
 }
 
-/// Draw-time screw and wiggle offsets (`0x8F9483`, `0x8E4890`).
+/// Offsets the rendered position with screw and wiggle motion.
 fn displaced(e: &ParticleRecord, mut p: [f32; 3], origin: [f32; 3], clock: f64) -> [f32; 3] {
     if e.screw_rate != 0. {
         let (dx, dy, dz) = (p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]);
@@ -1246,7 +1243,7 @@ fn displaced(e: &ParticleRecord, mut p: [f32; 3], origin: [f32; 3], clock: f64) 
     p
 }
 
-/// `0x8FA2E1`: the atlas cell of a tiled sprite, advanced by its age.
+/// Selects a tiled sprite's atlas cell by particle age.
 fn frame_uv(e: &ParticleRecord, particle: &Particle) -> [[f32; 2]; 2] {
     let [u, v] = e.texture_tiles.map(|n| u32::from(n.max(1)));
     if u <= 1 && v <= 1 {
@@ -1263,7 +1260,7 @@ fn frame_uv(e: &ParticleRecord, particle: &Particle) -> [[f32; 2]; 2] {
     [[col / u, row / v], [(col + 1.) / u, (row + 1.) / v]]
 }
 
-/// Sprite orientation axes from the mean emit direction (`0x8F865B`).
+/// Sprite orientation axes from the mean emit direction.
 fn emitter_axes(e: &ParticleRecord, frame: &Frame) -> [[f32; 3]; 2] {
     let direction: [f32; 3] =
         std::array::from_fn(|i| (e.emit_direction[0][i] + e.emit_direction[1][i]) * 0.5);
@@ -1302,8 +1299,8 @@ fn emitter_axes(e: &ParticleRecord, frame: &Frame) -> [[f32; 3]; 2] {
     })
 }
 
-/// The heading a velocity-aligned model eases towards (`0x8F7C78`): it
-/// moves a fifteenth of the way per update, divided by the authored lag.
+/// A velocity-aligned model eases its heading a fifteenth of the way towards
+/// the target per update, divided by the authored lag.
 fn smoothed_heading(e: &ParticleRecord, particle: &Particle) -> f32 {
     let rows = velocity_frame(e.align_mode, particle.velocity);
     let h = fast_atan2(rows[0][1], rows[0][0]) / std::f32::consts::TAU;
@@ -1319,7 +1316,7 @@ fn smoothed_heading(e: &ParticleRecord, particle: &Particle) -> f32 {
     previous + (h - previous) / e.extra_float / 15.
 }
 
-/// `0x8F7790`: the world transform of one model particle.
+/// Builds the world transform for one model particle.
 fn model_pose(
     e: &ParticleRecord,
     particle: &Particle,
@@ -1376,7 +1373,7 @@ fn model_pose(
     super::graph::compose(frame.pose, world)
 }
 
-/// `0x8C41C0`: a vector curve evaluated per component.
+/// Samples a vector curve independently on each axis.
 fn sample_vector(curve: &[[f32; 3]], t: f32) -> [f32; 3] {
     std::array::from_fn(|axis| {
         let channel: Vec<f32> = curve.iter().map(|key| key[axis]).collect();

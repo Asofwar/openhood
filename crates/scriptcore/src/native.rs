@@ -177,7 +177,7 @@ pub(super) unsafe fn localized_string_by_name(pointer: *const u16) -> *mut std::
     crate::game_locale::localized_string_by_name(&name)
 }
 
-/// `UIManager_SetStringPropertyImpl`; TS3W ignores a null string (`0x77BB03`).
+/// `UIManager_SetStringPropertyImpl` leaves the property unchanged for a null string.
 ///
 /// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
 pub(super) unsafe fn set_window_string(handle: u32, property: u32, pointer: *const u16) {
@@ -189,7 +189,7 @@ pub(super) unsafe fn set_window_string(handle: u32, property: u32, pointer: *con
     }
 }
 
-/// `UIManager_ComboBoxGenericImpl` (`0x77CA20`).
+/// `UIManager_ComboBoxGenericImpl` passes optional text to the selected combo box operation.
 ///
 /// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
 pub(super) unsafe fn combo_box_generic(handle: u32, operation: u32, text: *const u16) -> i32 {
@@ -201,7 +201,7 @@ pub(super) unsafe fn combo_box_generic(handle: u32, operation: u32, text: *const
     })
 }
 
-/// `UIManager_AddTriggerHookImpl` (`0x77CC00`).
+/// `UIManager_AddTriggerHookImpl` registers a named trigger for the window and mode.
 ///
 /// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
 pub(super) unsafe fn add_trigger_hook(handle: u32, name: *const u16, mode: i32) -> u32 {
@@ -319,7 +319,7 @@ pub(crate) unsafe fn create_sound(name: *const u16) -> u32 {
 }
 
 pub(crate) unsafe fn start_sound_at_position(name: *const u16, position: [f32; 3]) -> u32 {
-    // `0x863F38` copies the name into a 128-byte descriptor.
+    // The sound name shares a 128-byte descriptor with its terminator.
     let units = unsafe { read_string(name, 127) }.unwrap_or_default();
     let name = String::from_utf16_lossy(&units);
     crate::saved_native_reader::start_sound_at_position(&name, position)
@@ -352,7 +352,7 @@ pub(crate) unsafe fn appearance_name(pointer: *const u16) -> Option<u32> {
 
 pub(crate) unsafe fn effect_name(pointer: *const u16) -> Option<String> {
     let units = unsafe { read_string(pointer, 255) }?;
-    // Native 0x4FDDD0 writes a UTF-8 C string into the 256-byte descriptor.
+    // Reserve space for the terminator in the 256-byte UTF-8 effect descriptor.
     let mut value = String::from_utf16_lossy(&units);
     let mut end = value.len().min(255);
     while !value.is_char_boundary(end) {
@@ -467,9 +467,9 @@ pub(super) unsafe fn write_route_vector(
     i8::from(vector.is_some())
 }
 
-/// `Route_GetDestPoint` (`0x753950`): writes the end of the planned route and
-/// answers true, or leaves the output untouched and answers false for an
-/// unknown route or one without a valid subpath.
+/// `Route_GetDestPoint` returns true for a valid subpath and writes its
+/// endpoint if the output pointer is non-null. An unknown route or a route
+/// without a valid subpath returns false and leaves the output untouched.
 ///
 /// A non-null output must be the writable 12-byte Vector3 supplied by Mono.
 pub(super) unsafe fn write_route_dest_point(route: u32, output: *mut core::ffi::c_void) -> i8 {
@@ -509,8 +509,8 @@ pub(super) unsafe fn find_special_lot_location(
     1
 }
 
-/// `World_FindPlaceOnRoad` (`0x78B330`): a null start position answers
-/// `false`; null outputs are skipped.
+/// `World_FindPlaceOnRoad` returns `false` for a null start position
+/// and skips any null output pointers.
 ///
 /// Non-null pointers must be the Vector3 and Quaternion supplied by Mono.
 pub(super) unsafe fn find_place_on_road(

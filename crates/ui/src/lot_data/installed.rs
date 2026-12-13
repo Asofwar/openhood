@@ -590,14 +590,13 @@ fn read_walls(
 const PLATFORM_WALL_GROUP: u32 = 0x002e_7b01;
 /// Platform walls get IDs apart from the main graph's edge IDs.
 pub(super) const PLATFORM_WALL_ID: u32 = 0x8000_0000;
-/// `0xC5C9D0` height mode 6, chosen for wall category 4 (`0xC4DCA3`).
+/// Height mode 6 for walls in render category 4.
 const PLATFORM_WALL_HEIGHT: f32 = 0.1875;
 
-/// Every edge of the platform graph is drawn with the catalog wall
-/// `Platform` (`0xC5AE4D`). Its type 9 puts it in render category 4 with
-/// pool walls (`0xC4B460`), whose sides run from the floor of their level to
-/// 0.1875 m above it at each end (`0xC51A80`, `0xC5CB50`). Returns the
-/// number of edges left out.
+/// Every edge of the platform graph uses the catalog wall `Platform`.
+/// Its type 9 puts it in render category 4 with pool walls. At each end,
+/// the sides extend from the floor of their level to 0.1875 m above it.
+/// Returns the number of edges left out.
 fn add_platform_walls(
     graph: &lot::Walls,
     lowest_level: i32,

@@ -21,8 +21,8 @@ pub enum WorldWaterError {
     Truncated,
 }
 
-/// Reads the version and the sea level that lead the resource. TS3W Steam
-/// 1.67.2 reads them in this order before anything else (`0xC0BFB0`).
+/// Reads the two leading fields in TS3W Steam 1.67.2 order,
+/// first the version and then the sea level.
 pub fn parse(bytes: &[u8]) -> Result<WorldWater, WorldWaterError> {
     let version = bytes.get(..2).ok_or(WorldWaterError::Truncated)?;
     let level = bytes.get(2..6).ok_or(WorldWaterError::Truncated)?;

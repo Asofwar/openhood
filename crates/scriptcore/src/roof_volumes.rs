@@ -126,7 +126,7 @@ fn covers_pieces(
             continue;
         }
         // These kinds share the coverage predicates (vtable `+0x48`, `+0x50`)
-        // and differ only in which ends get the 0.5 overhang (`0xA485A0`),
+        // and differ only in which ends get the 0.5 overhang,
         // which the second predicate removes again.
         if (0..2).all(|axis| (min[axis]..=max[axis]).contains(&position[axis])) {
             return Ok(Some(true));

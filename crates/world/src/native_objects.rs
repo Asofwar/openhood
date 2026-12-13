@@ -902,9 +902,9 @@ impl NativeObjects {
         self.world.trigger(LightDimmerChanged { owner, value });
     }
 
-    /// `World_LightSetColorImpl` (`0x78A410` -> `0x9496C0`): stores the colour
-    /// and reports whether the change message is sent. An already set colour
-    /// within 2^-16 per channel is left as it is.
+    /// `World_LightSetColorImpl` stores the colour and reports whether the
+    /// change message is sent. Keep the current colour if the difference
+    /// is within 2^-16 per channel.
     pub fn set_light_color(&mut self, owner: u64, color: [f32; 3]) -> bool {
         self.bump_revision();
         let Some(entity) = self

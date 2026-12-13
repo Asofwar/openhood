@@ -1,5 +1,5 @@
-//! Ray casts through the records of the TS3W spatial index (`0x680F80`),
-//! the core of the line-of-sight test `World_CanSeeObjectImpl`.
+//! `World_CanSeeObjectImpl` casts rays through spatial index records to
+//! determine whether the target is visible.
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod overlap;
@@ -9,9 +9,9 @@ use super::shape_rays;
 /// Local shape of an index record and its ray cast (slot 4 of the vtable).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Shape {
-    /// Capsule vtable `0xFEFCF0`: `radius` at `+0x60`, `half_height` at `+0x64`.
+    /// Capsule dimensions are `radius` at `+0x60` and `half_height` at `+0x64`.
     Capsule { radius: f32, half_height: f32 },
-    /// Box vtable `0xFEFBD4`: half extents at `+0x60`.
+    /// Box half extents start at `+0x60`.
     Box { half: [f32; 3] },
 }
 
@@ -43,9 +43,9 @@ pub(super) struct IndexItem {
     pub(super) shape: Shape,
 }
 
-/// `0x686B40` widens query kind `0x10`, the line-of-sight kind, to this mask.
+/// The spatial index expands line-of-sight query kind `0x10` to this mask.
 pub(super) const LINE_OF_SIGHT_MASK: u32 = 0x8_ffff;
-/// Added by `0x686FD0` when only enabled records may be hit.
+/// The segment test adds this bit to restrict hits to enabled records.
 pub(super) const ENABLED: u32 = 0x1_0000;
 
 /// A record or group passes when its flags keep a bit of the mask below the
@@ -74,10 +74,10 @@ fn to_local(rotation: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|index| vector[index] + rotation[3] * twice[index] + turn[index])
 }
 
-/// Nearest record hit by a ray with a unit direction, as `0x680F80` scans a
-/// node: the record's groups and the record itself must pass the mask, the
-/// ray's line must pass inside the bounding sphere, and the shape's entry
-/// distance must be positive and strictly below the best so far.
+/// Finds the nearest record hit by a ray with a unit direction. The record's
+/// groups and the record itself must pass the mask. The ray's line must pass
+/// inside the bounding sphere, and the shape's entry distance must be positive
+/// and strictly below the best so far.
 pub(super) fn cast(
     origin: [f32; 3],
     direction: [f32; 3],
@@ -109,8 +109,8 @@ pub(super) fn cast(
     best.0.map(|index| (index, best.1))
 }
 
-/// Nearest record on the segment from `eye` to `target`, with the hit point
-/// (`0x686FD0`). The direction is normalised and the hit is kept only below
+/// Finds the nearest record and hit point on the segment from `eye` to `target`.
+/// The direction is normalised and the hit is kept only below
 /// the full length. TS3W normalises with `rsqrtps` refined by two Newton
 /// steps, which agrees with the exact reciprocal square root to the last
 /// bits or so.
@@ -135,7 +135,7 @@ pub(super) fn segment(
     })
 }
 
-/// Record met by the sight line, as `0x789DD0` reads it.
+/// Record and hit point used to decide whether the sight line can continue.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SightHit {
     pub(super) guid: u64,
@@ -152,37 +152,34 @@ pub(super) struct Unsupported;
 
 /// World behind a sight test: the index cast and the three ways through.
 pub(super) trait SightWorld {
-    /// First record between the two points (`0x686FD0` with kind `0x10`).
+    /// First record between the two points for sight query kind `0x10`.
     fn cast(&mut self, eye: [f32; 3], target: [f32; 3]) -> Result<Option<SightHit>, Unsupported>;
-    /// New eye behind a wall that a door lets the line through
-    /// (`0xB12360`, `0xB08B20`, `0x784B50`), or `None`.
+    /// New eye behind the wall if a door lets the line through, or `None`.
     fn through_door(
         &mut self,
         hit: &SightHit,
         eye: [f32; 3],
     ) -> Result<Option<[f32; 3]>, Unsupported>;
-    /// New eye behind a window (`0xC68990`, `0xC6DE30`, `0xB01770`,
-    /// `0xB12360`, `0x784B50`), or `None`.
+    /// New eye beyond a window that lets the line through, or `None`.
     fn through_window(
         &mut self,
         hit: &SightHit,
         eye: [f32; 3],
     ) -> Result<Option<[f32; 3]>, Unsupported>;
-    /// Floor tile at the point lets the line through (`0x789A80`).
+    /// Whether the floor tile at the hit point lets the line through.
     fn open_floor(&mut self, point: [f32; 3]) -> Result<bool, Unsupported>;
 }
 
-/// `0x106C770`: a pass this close to the target counts as seeing it.
+/// A pass this close to the target counts as seeing it.
 const REACHED: f32 = 0.05;
-/// `0xFF2A58`: step past a record the line passes through.
+/// Distance to advance past a record that lets the line through.
 const STEP: f32 = 0.04;
 /// OpenHood stops a line that keeps passing records; TS3W has no limit.
 const MAX_PASSES: usize = 4096;
 
-/// `0x789DD0` with an empty ignore list given by `World_CanSeeObjectImpl`:
-/// the line must hit the target itself before its centre. Passing the
-/// line through an ignored record, an open floor, and with `pass_through`
-/// a door or a window, restarts it just beyond.
+/// `World_CanSeeObjectImpl` supplies an empty ignore list. The line must hit
+/// the target itself before reaching its centre. Restart just beyond an ignored
+/// record or open floor, and beyond a door or window when `pass_through` allows it.
 pub(super) fn can_see(
     world: &mut impl SightWorld,
     eye: [f32; 3],

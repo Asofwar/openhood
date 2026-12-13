@@ -1,11 +1,10 @@
 //! Resource key and CAS part cursors. See docs/scriptcore/CASUtils.md.
 //!
-//! `CASUtils_CreateKeySearchImpl` (`0x5A9150`) asks the resource manager for
-//! every key of one type (filter `0x5949F0` compares only the type), sorts
-//! the keys (`0x4AFC60`), drops repeated keys (`0x4AF840`) and registers the
-//! search in the handle table under prefix `0x35`. The comparator
-//! (`0x4AF530`) reads the native key `{instance, type, group}` as dwords in
-//! the order instance low, instance high, group, type.
+//! `CASUtils_CreateKeySearchImpl` filters resources by type alone, sorts the
+//! matching keys and removes duplicates before registering the search with
+//! handle prefix `0x35`. The native key layout is `{instance, type, group}`.
+//! The sort compares the low and high 32-bit words of the instance in that
+//! order, followed by the group and type.
 
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -51,7 +50,7 @@ impl Searches {
         handle
     }
 
-    /// `0x5A7830`.
+    /// Advances to the next key and reports whether the cursor points to a result.
     fn move_next(&mut self, handle: u32) -> bool {
         let Some(search) = self.searches.get_mut(&handle) else {
             return false;
@@ -65,14 +64,14 @@ impl Searches {
         next < search.keys.len()
     }
 
-    /// `0x5A7C90`: the zero key before the first step, after the last key and
-    /// for an unknown handle.
+    /// An unknown handle or a cursor before the first or past the last key
+    /// yields `None`, which the native interface exposes as the zero key.
     fn current(&self, handle: u32) -> Option<Tgi> {
         let search = self.searches.get(&handle)?;
         search.keys.get(search.current?).copied()
     }
 
-    /// `0x5AA820`.
+    /// Releases the search and its keys. Unknown handles have no effect.
     fn free(&mut self, handle: u32) {
         if self.searches.remove(&handle).is_some() {
             crate::resource_handle::release(handle);
@@ -93,8 +92,8 @@ pub(crate) fn create(type_id: u32) -> u32 {
     lock().create(keys)
 }
 
-/// `CASUtils_KeySearchCompleteImpl` (`0x5A5120`): the search finished in its
-/// constructor, so every handle answers true.
+/// `CASUtils_KeySearchCompleteImpl` returns true for every handle because
+/// creation finishes the search synchronously.
 pub(crate) fn complete(_handle: u32) -> bool {
     true
 }

@@ -517,7 +517,7 @@ impl ObjectSounds {
         {
             return None;
         }
-        // Swarm sends its component identity directly (TS3W 0x912414).
+        // Swarm sends its component identity directly to the audio system.
         // Its instances do not reserve IDs from the object component pool.
         let handle = self.next_effect;
         self.next_effect = handle.checked_add(1)?;

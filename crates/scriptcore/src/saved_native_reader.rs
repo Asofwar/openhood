@@ -247,7 +247,7 @@ pub(crate) struct Reader {
     object_handles: HashMap<u32, usize>,
     #[cfg(any(native_stubs, test))]
     runtime_drivers: HashMap<u32, SavedDriver>,
-    /// Host object whose SACS component lists each runtime driver (`0x94EB60`).
+    /// Host object whose SACS component lists each runtime driver.
     #[cfg(any(native_stubs, test))]
     runtime_driver_hosts: HashMap<u32, u64>,
     /// NOBJ indices of the saved drivers each SACS component lists.
@@ -397,11 +397,10 @@ pub extern "system" fn oh_saved_lot_spatial_readiness(lot: u64) -> i32 {
     status as i32
 }
 
-/// Detail stage `0x12` (`0xACB130`): the lot visits every object in its
-/// cell grid and sets VisualState bit `0x40` when the lot is the world's
-/// active lot (`0x960F90`). The cell grid holds the lot manager's objects
-/// with a Location from the lowest level up (`0xACD140`). Location's wall
-/// cutout refresh (`0xB105B0`) and event `0x068F4078` belong to the renderer.
+/// During detail stage `0x12` the lot visits its cell grid and sets VisualState
+/// bit `0x40` for objects on the active lot. The grid contains objects held by
+/// that lot's manager with a Location at or above its lowest level. The renderer
+/// handles Location wall cutout refreshes and event `0x068F4078`.
 fn walk_lot_objects(reader: &mut Reader, lot: u64, lowest: Option<i32>) -> LotDetailStatus {
     if !reader.lot_ids.contains(&lot) {
         return LotDetailStatus::Unknown;
@@ -427,7 +426,7 @@ fn set_lot_objects_active(reader: &mut Reader, lot: u64, lowest: Option<i32>, on
     true
 }
 
-/// `0xACBBA0`, run by `World_SetActiveLotImpl` for an ordinary lot.
+/// `World_SetActiveLotImpl` updates the active-lot flag for the lot's cell objects.
 #[cfg(native_stubs)]
 fn mark_active_lot_objects(lot: u64, on: bool) {
     let lowest = crate::save_handles::lot_lowest_level(lot);
@@ -460,8 +459,8 @@ fn lot_cell_objects(reader: &Reader, lot: u64, lowest: Option<i32>) -> Option<Ve
     Some(members)
 }
 
-/// `0xACD140` files an object of the lot's manager with a Location in the
-/// cells of each of its levels from the lot's lowest one up.
+/// An object enters its manager's cell grid if it has a Location on a level
+/// at or above the lot's lowest level.
 fn in_lot_cells(
     managed: bool,
     location: Option<oh_world::native_objects::NativeLocation>,
@@ -926,8 +925,8 @@ pub(crate) fn set_world_tool(tool: u32) {
     }
 }
 
-/// `ScriptProxy_SetResetState` (`0x76B070` -> `0xD803B0`): marks or clears
-/// the object's reset request in the simulator.
+/// `ScriptProxy_SetResetState` marks or clears the object's reset request in
+/// the simulator.
 #[cfg(native_stubs)]
 pub(crate) fn set_reset_state(guid: u64, status: i32) {
     let Ok(mut readers) = READERS.lock() else {
@@ -945,9 +944,8 @@ pub(crate) fn set_reset_state(guid: u64, status: i32) {
 }
 
 /// Applies a managed `eResetStatus`: 0 is `kResetNone`, 1 is
-/// `kResetRequested`. The simulator consumes a request on its next update
-/// (`0xD80680`), so a load only records it. Returns `false` for a status the
-/// managed enum does not define.
+/// `kResetRequested`. The simulator consumes a request on its next update,
+/// so loading only records it. Returns `false` for a status outside the enum.
 #[cfg(any(native_stubs, test))]
 fn apply_reset_state(requests: &mut BTreeSet<u64>, guid: u64, status: i32) -> bool {
     match status {
@@ -989,8 +987,8 @@ pub(crate) fn object_propagate_fade(guid: u64, enabled: bool) {
     reader.world.propagate_fade(guid, enabled);
 }
 
-/// `World_WallExistsBetweenImpl` for two managed `LotLocation`s; a lot that is
-/// not loaded has no walls (`0xC62D40`).
+/// `World_WallExistsBetweenImpl` tests the segment between two managed
+/// `LotLocation`s. An unloaded lot has no walls.
 #[cfg(native_stubs)]
 pub(crate) fn wall_exists_between(lot: u64, from: [u8; 12], to: [u8; 12]) -> i8 {
     let tile = |bytes: [u8; 12]| {
@@ -1024,8 +1022,8 @@ pub(crate) fn wall_exists_between(lot: u64, from: [u8; 12], to: [u8; 12]) -> i8 
     }
 }
 
-/// `World_GetRoomIdImpl` for a managed `LotLocation` (X, Z, level byte); a
-/// lot that is not loaded has no rooms (`0xC62D40`) and gives -1.
+/// `World_GetRoomIdImpl` looks up a managed `LotLocation` (X, Z, level byte).
+/// An unloaded lot has no rooms and gives -1.
 #[cfg(native_stubs)]
 pub(crate) fn room_at_lot_location(lot: u64, location: [u8; 12], definition: i32) -> i16 {
     let word = |at: usize| {
@@ -1205,9 +1203,9 @@ pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
 #[cfg(any(native_stubs, test))]
 const MODEL: u32 = 0x0166_1233;
 
-/// The MODL key `World_ObjectSetModel` (`0x78C810`) builds from a name hash
+/// The MODL key `World_ObjectSetModel` builds from a name hash
 /// and a product group. The base game (group 0) falls back to the first
-/// expansion's key when only that one exists (`0x7D80E0`, `0x7D7580`).
+/// expansion's key when only that one exists.
 #[cfg(any(native_stubs, test))]
 fn model_key(hash: u32, group: u32, exists: impl Fn(&Tgi) -> bool) -> Tgi {
     let key = Tgi {
@@ -1252,7 +1250,7 @@ pub(crate) fn object_set_model(guid: u64, hash: u32, group: u32) {
     if reader.world.saved_model_source(guid) == Some(key) {
         return;
     }
-    // The reload (`0x94A7E0`) reads the bounds of the proxy that shares the
+    // The reload reads the bounds of the proxy that shares the
     // model's group and instance.
     let proxy = Tgi {
         type_id: oh_formats::types::VPXY,
@@ -1460,7 +1458,7 @@ pub(super) fn update_vehicle_route(
     }
 }
 
-/// Follower position and forward axis (`0x939560`, `0x959000`, `0x959060`):
+/// Follower position and forward axis for the route:
 /// `None` when no object has the GUID, unsupported when its world pose is
 /// not available.
 #[cfg(native_stubs)]
@@ -1494,13 +1492,13 @@ pub(super) fn plan_route(handle: u32) -> [u8; 72] {
     routes::registered(handle, routes::Request::Plan)
 }
 
-/// `Route_Replan` (`0x765490`).
+/// `Route_Replan` starts at the current follower position.
 #[cfg(native_stubs)]
 pub(super) fn replan_route(handle: u32) -> [u8; 72] {
     routes::registered(handle, routes::Request::Replan)
 }
 
-/// `Route_ReplanFromPosition` (`0x765550`).
+/// `Route_ReplanFromPosition` replans a saved route from an explicit world point.
 #[cfg(native_stubs)]
 pub(super) fn replan_route_from_position(handle: u32, position: [f32; 3]) -> [u8; 72] {
     routes::registered(handle, routes::Request::ReplanFromPosition(position))
@@ -2180,7 +2178,7 @@ pub(super) fn begin_pending_adds(handle: u32) -> bool {
     true
 }
 
-/// The second loop of `PendingAdds` (`0xD80BC0`) walks the pending table
+/// The second loop of `PendingAdds` walks the pending table
 /// (`+0x1680`) by buckets and inserts each object into the object table
 /// (`+0x1660`), which is empty until then. `moved` is that walk.
 #[cfg(native_stubs)]
@@ -2204,8 +2202,8 @@ pub(super) fn set_publication_order(handle: u32, moved: &[u64]) -> bool {
     true
 }
 
-/// `Simulator_DestroyObjectImpl` queues a published object for removal
-/// (`0xD745A0`); the next simulator step erases it.
+/// `Simulator_DestroyObjectImpl` queues a published object for removal.
+/// The next simulator step erases it.
 #[cfg(native_stubs)]
 fn queue_removal(reader: &Reader, guid: u64) {
     crate::simulator_table::with(reader.handle, |tables| tables.destroy(guid));
@@ -2276,7 +2274,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     Ok(Some(remove_proxy && !reader.disabled_scripts.remove(&guid)))
 }
 
-/// Event 6 of the SACS component (`0x94E8D0`) drops the component's
+/// Event 6 of the SACS component drops the component's
 /// reference to each listed driver and unregisters the driver's handle
 /// (tag `0x20`), so the handles managed code still holds stop resolving.
 #[cfg(native_stubs)]
@@ -2477,10 +2475,10 @@ fn manager_for_position(
     selected.or((global != 0).then_some(global))
 }
 
-/// `World_IsPosInsideGreenhouseImpl` (`0x786D30`): the lot under the point
-/// keeps a greenhouse circle (`Lot+0x31C`) around the last object added to
-/// it whose catalog entry has bit 17 of the secondary OBJD flags
-/// (`0xACD140`, `0xB01FC0`). Without such an object the answer is false.
+/// `World_IsPosInsideGreenhouseImpl` tests a circle on the lot under the point
+/// (`Lot+0x31C`). Its centre follows the last object added to the lot whose
+/// catalog entry has bit 17 of the secondary OBJD flags. Without such an object
+/// the result is false.
 #[cfg(native_stubs)]
 pub(crate) fn is_pos_inside_greenhouse(position: [f32; 3]) -> i8 {
     let classify = || -> Option<bool> {
@@ -2543,8 +2541,8 @@ pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
     }
 }
 
-/// `World_GetTerrainTypeImpl` (`0x789890`): the terrain class at a world
-/// point, as the `TerrainType` flags.
+/// `World_GetTerrainTypeImpl` returns the terrain class at a world point as
+/// `TerrainType` flags.
 #[cfg(native_stubs)]
 pub(crate) fn terrain_type(x: f32, z: f32, level: i32) -> i32 {
     let classify = || -> Option<i32> {
@@ -2637,11 +2635,10 @@ pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
     })
 }
 
-/// `World_FindPlaceOnRoad` (`0x78B330` → `0xC7A570`) for no object: the
-/// place beside the nearest road with the ground height of `0xC6A250` on
-/// level 0 with lots. `None` is TS3W's `false`. An object to place
-/// (`0xC79BB0`), a world without a road network and a ground height
-/// OpenHood cannot give stay unimplemented.
+/// `World_FindPlaceOnRoad` without an object finds a place beside the nearest
+/// road. Ground height includes lots at level 0. `None` represents a native
+/// `false`. Placement of a specific object, a missing road network or an
+/// unknown ground height still count as unsupported.
 #[cfg(native_stubs)]
 pub(crate) fn place_on_road(
     object: u64,
@@ -2701,9 +2698,9 @@ fn floor_at_lot(package: &oh_dbpf::Package, lot: u64, x: f32, z: f32) -> Option<
     Some(((height - OUTSIDE_WORLD_HEIGHT).abs() > 1.0 / 65536.0).then_some(height))
 }
 
-/// `0xC6A250` on level 0 with lots and without objects: the floor of the lot
-/// under the point, else the world heightmap. `None` where OpenHood cannot
-/// reproduce the lot floor.
+/// Level 0 ground height includes lots and excludes objects. It uses the lot
+/// floor under the point or the world heightmap elsewhere. `None` indicates
+/// an unresolved lot floor.
 #[cfg(native_stubs)]
 fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) -> Option<f32> {
     if let Some(floor) = lot_floor_height(reader, package, x, z)? {
@@ -2718,10 +2715,9 @@ fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) ->
     )
 }
 
-/// Kind (`+0x88`) of the catalog deck foundation whose instance has these
-/// low 32 bits, as the product lookup `0xC8BC40` finds it in the foundation
-/// map, which TS3W fills from every `316C78F2` resource by instance
-/// (`0xC92400`) and searches in instance order.
+/// Finds the catalog deck foundation kind (`+0x88`) by the low 32 bits of
+/// its instance. The catalog indexes every `316C78F2` resource by instance
+/// and searches in instance order.
 #[cfg(native_stubs)]
 pub(crate) fn foundation_kind(product: i32) -> Result<Option<u32>> {
     use oh_formats::catalog_foundation as cfnd;
@@ -2747,8 +2743,8 @@ pub(crate) fn foundation_kind(product: i32) -> Result<Option<u32>> {
     Ok(Some(cfnd::kind(&vfs.read(&first)?)?))
 }
 
-/// `World_GetTerrainExtentsImpl` (`0x7862D0`): the world rectangle
-/// (`World+0xB4..+0xC0`) as a `Rect`, zeros without a world manager.
+/// `World_GetTerrainExtentsImpl` returns the world bounds (`World+0xB4..+0xC0`)
+/// as a `Rect` or zeros when the world manager is absent.
 #[cfg(native_stubs)]
 pub(crate) fn terrain_extents() -> [u8; 16] {
     let extents = READERS
@@ -2766,16 +2762,16 @@ pub(crate) fn terrain_extents() -> [u8; 16] {
     bytes
 }
 
-/// `World_GetLotMainEntranceLocationImpl` (`0x78E2A0` → `0x631720`): the world
-/// point of the lot's main entrance portal.
+/// `World_GetLotMainEntranceLocationImpl` locates the lot's main entrance
+/// portal in world coordinates.
 ///
 /// The lot's routing record names the portal index (LOT_LOCATION `+40`,
 /// `LotRouting+0x14`, -1 for none); see `SavedWorldRouting::main_entrance`.
-/// Y is the terrain height at the point (`0xC6A250` with lots, no objects).
+/// Y is the terrain height sampled with lots and without objects.
 #[cfg(native_stubs)]
 pub(crate) fn lot_main_entrance(lot: u64) -> Option<[f32; 3]> {
     const ENTRY: &str = "World_GetLotMainEntranceLocationImpl";
-    // `0x628A90` rejects the empty and the invalid lot identifiers.
+    // Lot routing rejects the empty and invalid lot identifiers.
     if lot == 0 || lot == u64::MAX {
         return None;
     }
@@ -2811,7 +2807,7 @@ pub(crate) fn lot_main_entrance(lot: u64) -> Option<[f32; 3]> {
 const TERRAIN_WORLD: i32 = 1;
 #[cfg(native_stubs)]
 const TERRAIN_ROAD: i32 = 4;
-/// The terrain height of a point outside the world (`0x1078624`).
+/// Terrain height returned for a point outside the world.
 #[cfg(native_stubs)]
 const OUTSIDE_WORLD_HEIGHT: f32 = -100.;
 
@@ -3144,18 +3140,15 @@ pub(crate) fn process_sound_completions() {
     crate::sound_callbacks::deliver(&finished);
 }
 
-/// `World_AddObjectToSceneImpl` (`0x7894E0`) posts event `0x0B` to the
-/// object's components, as a manager does when it takes the object
-/// (`0x798A20`). Only Audio (`0x944AE0`), Effect (`0x945170`), Model
-/// (`0x94A530`) and Tree (`0x95B8D0`) answer it. A saved object that never
-/// left its manager has an active Audio component (flag `+0x4C`), so the
-/// call only needs to revalidate its model in the default scene when it
-/// has neither Effect nor Tree. Unresolved handlers are reported at the frame.
-/// Destroying it takes it out again: manager removal (event `0x0C`,
-/// `0x94A580`) hands the model to no scene, and event 6 (`0x94A500`) drops
-/// it. Scripts cannot read the scene in between, so an object destroyed
-/// before the next frame leaves nothing behind; the frame reports one that
-/// is still alive.
+/// `World_AddObjectToSceneImpl` posts event `0x0B` to the object's components,
+/// as a manager does when it takes the object. Only Audio, Effect, Model and
+/// Tree answer it. A saved object that never left its manager has active Audio
+/// (flag `+0x4C`). Without Effect or Tree it only needs to revalidate its model
+/// in the default scene. The frame reports unresolved handlers.
+/// Manager removal (event `0x0C`) detaches the model from the scene and event 6
+/// drops it. Scripts cannot read the scene between these steps, so destruction
+/// before the next frame leaves nothing behind. The frame reports objects that
+/// are still alive.
 #[cfg(native_stubs)]
 pub(crate) fn add_object_to_scene(guid: u64) {
     let Ok(mut readers) = READERS.lock() else {
@@ -3181,8 +3174,8 @@ fn deliver_scene_entry(
     audio_ready && !components.effect && !components.tree && model_ready
 }
 
-/// `World_RemoveObjectFromObjectManagerImpl` (`0x784E30` -> `0x798D40`):
-/// the object leaves its manager and stays alive until it is destroyed.
+/// `World_RemoveObjectFromObjectManagerImpl` removes the object from its
+/// manager and leaves it alive until destruction.
 #[cfg(native_stubs)]
 pub(crate) fn remove_object_from_manager(guid: u64) {
     let Ok(mut readers) = READERS.lock() else {
@@ -3194,8 +3187,8 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     if reader.world.handle_for_guid(guid).is_none() || reader.unmanaged.contains_key(&guid) {
         return;
     }
-    // A lot manager's removal (vtable `0x10641B0`, slot `+0x3C`) posts event
-    // `0x0A` before event `0x0C`; Footprint answers it with the shape removal.
+    // The lot manager's removal method (vtable slot `+0x3C`) posts event
+    // `0x0A` before `0x0C`. Footprint removes its shapes on the first event.
     let manager = manager_of_object(reader, guid);
     if let Some(routing) = reader
         .routing
@@ -3451,7 +3444,7 @@ fn submit_object_sound(
     handle
 }
 
-/// `Audio_StartSoundAtPositionImpl` (`0x863EF0`): a script sound at a world
+/// `Audio_StartSoundAtPositionImpl` starts a script sound at a world
 /// point, numbered from the same global pool as object sounds. An event the
 /// installation closes or rejects completes at once, as for object sounds.
 #[cfg(native_stubs)]
@@ -3743,9 +3736,9 @@ pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<V
                 .set_visual_fixup(owner, TAN_FIXUP, values.clone(), kind == 10);
             return 1;
         }
-        // The scene (`0x6FF641`) ignores a tan fixup without nine values.
+        // The scene ignores a tan fixup without nine values.
         (7 | 10, _) => return 1,
-        // Frosted glass (`0x6FF6C4`) is replaced only when no values are given.
+        // Frosted glass is replaced only when no values are given.
         (8, values) => {
             if values.as_ref().map_or(true, Vec::is_empty) {
                 reader
@@ -3909,10 +3902,9 @@ pub(crate) fn add_stair_portals(guid: u64) -> i8 {
     0
 }
 
-/// `RouteManager_AddPortal` (`0x757E10`) finds the lot under the start, turns
-/// both ends into lot-local endpoints and returns no handle when the lot
-/// already holds that portal of the owner, as saved lots do on load. Otherwise
-/// it adds the portal to the lot (`0x6379E0`) and returns a new non-zero handle.
+/// `RouteManager_AddPortal` finds the lot under the start and converts both
+/// ends to lot coordinates. A matching portal for this owner, as on a saved
+/// lot at load time, returns no handle. A new portal gets a non-zero handle.
 #[cfg(native_stubs)]
 pub(crate) fn add_portal(
     owner: u64,
@@ -3974,8 +3966,8 @@ pub(crate) fn add_portal(
     }
 }
 
-/// `RouteManager_DestroyPortalHandle` (`0x74B380`): removes the handle from the
-/// handle table and releases its reference; the lot keeps the portal.
+/// `RouteManager_DestroyPortalHandle` removes the handle and releases its
+/// reference. The lot retains the portal.
 #[cfg(native_stubs)]
 pub(crate) fn destroy_portal_handle(handle: u32) {
     if let Ok(mut readers) = READERS.lock() {
@@ -3985,9 +3977,9 @@ pub(crate) fn destroy_portal_handle(handle: u32) {
     }
 }
 
-/// `RouteManager_AddPortalLocationVariation` (`0x74D3F0`): resolves a portal
-/// handle, converts the four points on the lot under the first one
-/// (`0xADD800`) and adds them to the portal (`0x637C30`).
+/// `RouteManager_AddPortalLocationVariation` resolves the handle, converts
+/// all four points to coordinates of the lot under the first point and
+/// adds the variation to the portal.
 #[cfg(native_stubs)]
 pub(crate) fn add_portal_location_variation(
     handle: u32,
@@ -4070,8 +4062,8 @@ pub(crate) fn remove_portals(guid: u64) -> i8 {
     0
 }
 
-/// `RouteManager_SetOceanPortalOwner` (`0x74B470`, `0x829520`): the world route
-/// manager stores the GUID without checking it and the call always succeeds.
+/// `RouteManager_SetOceanPortalOwner` stores the GUID in the world route
+/// manager without validating it. The call always succeeds.
 #[cfg(native_stubs)]
 pub(crate) fn set_ocean_portal_owner(guid: u64) -> i8 {
     if let Ok(mut readers) = READERS.lock() {
@@ -4082,9 +4074,9 @@ pub(crate) fn set_ocean_portal_owner(guid: u64) -> i8 {
     1
 }
 
-/// `RouteManager_SetPortalLockStatus` (`0x74B490`, `0x62FB60`): writes the
-/// lock flag of the lot's routing record. `0x628A90` rejects 0, all ones and
-/// the global object manager; a lot without a record answers `false`.
+/// `RouteManager_SetPortalLockStatus` updates the lot's routing record.
+/// Lookup rejects 0, all ones and the global object manager. Without a
+/// routing record the result is `false`.
 #[cfg(native_stubs)]
 pub(crate) fn set_portal_lock_status(lot: u64, locked: i8) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
@@ -4705,14 +4697,13 @@ fn record_unimplemented_in(reader: &mut Reader, entry: &'static str) {
     *count = count.saturating_add(1);
 }
 
-/// `0xC8B140(0)` for a point outside the world chooses the world's global
-/// manager (`World+0xB0`), and `0xC8AF30` then has nothing to do for an
-/// object that the global manager already holds: the manager is unchanged,
-/// and the global manager's kind 2 (`0xB742C0`, a lot answers 1) gives lot
-/// id 0, which a Location in the global manager already has. The same
-/// re-evaluation runs on each child with a Location. A created child that no
-/// manager holds joins the global manager (vt+0x30) and keeps lot id 0.
-/// True when the object and those children end up in the global manager.
+/// Rechecking Location with argument 0 outside the world selects the global
+/// manager (`World+0xB0`). An object already held there stays in place. The
+/// global manager's kind 2 (a lot manager reports 1) gives lot id 0, which
+/// matches the stored Location. Repeat the check for each child with a Location.
+/// A created child without a manager joins the global manager (vt+0x30) and
+/// keeps lot id 0. Returns true when the object and all such children end up
+/// in the global manager.
 #[cfg(native_stubs)]
 fn detach_in_world_group(reader: &mut Reader, guid: u64) -> bool {
     let global = reader.global_object_group;
@@ -4783,10 +4774,10 @@ enum Membership {
     Other,
 }
 
-/// Walks the object and, through children with a Location, their children
-/// (`0xC8B056`: component `0x11E9114`); `links` holds (child, parent, has a
-/// Location). Returns the children that join the global manager, or `None`
-/// when the object or a visited child is held elsewhere.
+/// Walks the object's slots recursively through children with a Location.
+/// `links` holds (child, parent, has a Location). Returns children that join
+/// the global manager or `None` if another manager holds the object or any
+/// visited child.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 fn world_group_joiners(
     guid: u64,
@@ -5402,14 +5393,12 @@ fn location_root<'r>(
     None
 }
 
-/// The lot field of a Location (`+0x8`) is not loaded and starts at 0. TS3W
-/// writes it when the object moves (`0xC8AC70`): an attached object copies the
-/// lot of its root (`0xC8A5E0`), any other takes the lot under its X/Z
-/// (`0xC8A8A0`, `0xC68990`) or 0 off every lot. A manager change
-/// (`0xC8AF30` → `0xC8ADD0`) gives 0 for the global manager. So a global
-/// object can hold only 0 or the lot of its root, and a root outside the
-/// padded bounds of every lot leaves 0. A sim's root counts only after its
-/// Location was reset off every lot (`0xC896E0`, level `INT_MAX`).
+/// The lot field of a Location (`+0x8`) is not loaded and starts at 0. On a
+/// move, attached objects copy their root's lot. Others take the lot under
+/// their X/Z or 0 outside all lots. A transfer to the global manager sets 0.
+/// A global object therefore holds either 0 or its root's lot. A root outside
+/// the padded bounds of every lot leaves 0. A sim's root counts only after
+/// its Location was reset off all lots (level `INT_MAX`).
 #[cfg(native_stubs)]
 fn excluded_from_lot(reader: &Reader, object: &NativeObjectState, lot: u64) -> bool {
     lot_exclusion(reader, object).excludes(lot)
@@ -5547,7 +5536,7 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
     })
 }
 
-/// `Query_GetObjects` (`0x749630`) asks the simulator (`+0xC0`, `0xD798F0`)
+/// `Query_GetObjects` asks the simulator (`+0xC0`)
 /// without a candidate list. It walks its table of published objects
 /// (`+0x1660`) and then its table of objects created since the last
 /// `PendingAdds` (`+0x1680`), each in bucket order, skipping the objects
@@ -5617,7 +5606,7 @@ fn table_query_candidates(walk: fn(&SimulatorTables) -> Vec<u64>) -> Option<Quer
     })
 }
 
-/// `Query_CountObjects` (`0x749610` → `0xD74C00`) counts the objects of the
+/// `Query_CountObjects` counts the objects of the
 /// type in the simulator's table of published objects (`+0x1660`), skipping
 /// those queued for removal (`+0xBFC`). Objects created since the last
 /// `PendingAdds` wait in the other table and are not counted.
@@ -6077,24 +6066,23 @@ fn rounding_margin(centre: [f32; 3]) -> f32 {
 
 const HUMAN_HALF_HEIGHT: f32 = 0.9;
 const HUMAN_CAPSULE_RADIUS: f32 = 0.35;
-/// `0x6827A0` stores the squared sum of the capsule's radius and half
-/// height as the bounding radius of the shape.
+/// The capsule's bounding radius is its radius plus half its height.
+/// The native shape stores the square of that sum.
 const HUMAN_BOUNDING_RADIUS: f32 = HUMAN_HALF_HEIGHT + HUMAN_CAPSULE_RADIUS;
-/// `0x681A70`, called from the world constructor `0x6822B0`.
+/// Side length of the spatial index initialized during world construction.
 const INDEX_SIZE: f32 = 4096.0;
 const INDEX_DEPTHS: i16 = 11;
 
-/// The node of the TS3W loose quadtree (`0x6811D0`) that holds a shape,
+/// The node of the TS3W loose quadtree that holds a shape,
 /// as the child quadrants from the root. Child `k` is `2 * (z > cz) + (x > cx)`;
 /// a query visits a node's own list before its children in that order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct IndexNode(Vec<u8>);
 
-/// Follows `0x6818F0`: a shape outside the index area or larger than it is
-/// not inserted. From the root at the centre, the shape moves into the child
-/// quadrant on its side while that child's loose square (half size
-/// `0.75 * size / 2^depth`) contains its bounding circle (`0x680EC0`), up to
-/// depth 10.
+/// Index insertion rejects a shape whose centre is outside the index or whose
+/// radius reaches the size of the index. Starting at the root, descend while
+/// the child's loose square (half size `0.75 * size / 2^depth`) contains the
+/// shape's bounding circle, up to depth 10.
 fn index_node(center: [f32; 3], radius: f32) -> Option<IndexNode> {
     let inside = center
         .into_iter()

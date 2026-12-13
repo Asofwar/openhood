@@ -1,10 +1,8 @@
-//! `ScriptCore.EAText`: money, number and time strings of the game locale,
-//! formatted by TS3W's locale formatter (`0x4463F0`..`0x44AF20`).
+//! `ScriptCore.EAText` formats money, numbers and time for the game locale.
 
-/// Locale formats of the countries TS3W registers for the string service
-/// locales (`0x1152D30`, records split at `^`): the AM and PM words, the
-/// time pattern, the group and decimal separators and the positive and
-/// negative money patterns.
+/// Each `^`-delimited locale record supplies the AM and PM labels, time
+/// pattern, group and decimal separators, and separate currency patterns
+/// for positive and negative amounts.
 struct Country {
     locale: &'static str,
     meridiem: &'static str,
@@ -56,11 +54,11 @@ fn current_country() -> &'static Country {
     country(&String::from_utf16_lossy(&locale))
 }
 
-/// The money symbol `EAText_GetMoneyString` (`0x7419B0`) passes: `§`.
+/// `EAText_GetMoneyString` uses the simoleon symbol `§`.
 const SIMOLEON: &str = "\u{a7}";
 /// The modifiers `EAText_GetMoneyString` passes: no fraction, no point.
 const MONEY_MODIFIERS: &str = "%-F%-p";
-/// The fixed number pattern of `0x449110`.
+/// Number pattern with an optional decimal separator and fraction.
 const NUMBER_PATTERN: &str = "%N%?p%?2F";
 /// The output buffer of the natives holds 0x40 units with the terminator.
 const OUTPUT_LIMIT: usize = 0x3f;
@@ -90,8 +88,8 @@ enum Kind {
     Percent,
 }
 
-/// One `%` field (`0x4463F0`, stride `0x4C`): flags, kind, width,
-/// precision, the positions of `%` and of the kind letter, and its text.
+/// Each `%` field occupies `0x4C` bytes in the native table. It records the
+/// flags, kind, width, precision, positions of `%` and the kind letter, and text.
 #[derive(Clone, Debug)]
 struct Token {
     flags: u32,
@@ -107,9 +105,8 @@ fn units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
-/// `0x4463F0`: at most `limit` fields; `None` when a field has no kind or
-/// when the limit stopped the search before the end of the pattern (the
-/// callers then fail). Text after the last field is otherwise literal.
+/// Parses up to `limit` fields. A missing kind or reaching the limit before
+/// the pattern ends returns `None`. Otherwise trailing text stays literal.
 fn parse(pattern: &[u16], limit: usize) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut from = 0;
@@ -190,8 +187,8 @@ fn parse(pattern: &[u16], limit: usize) -> Option<Vec<Token>> {
     (!cut).then_some(tokens)
 }
 
-/// `0x4476B0`: each modifier field sets width, precision and flags of the
-/// pattern fields of its kind, keeping their `<`, `>` and `-`.
+/// Each modifier updates the width, precision and flags of every matching
+/// field while preserving the `<`, `>` and `-` flags.
 fn modify(tokens: &mut [Token], modifiers: &str) -> Option<()> {
     for modifier in parse(&units(modifiers), 16)? {
         for token in tokens
@@ -206,8 +203,8 @@ fn modify(tokens: &mut [Token], modifiers: &str) -> Option<()> {
     Some(())
 }
 
-/// `0x4477F0`: digits in groups of three with the group separator, padded
-/// or cut to the width; `sign` keeps a leading minus.
+/// Pads or truncates digits to the field width and groups them in threes
+/// using the locale separator. `sign` preserves a leading minus.
 fn grouped(token: &Token, sign: bool, group: &[u16], out: &mut Vec<u16>) {
     let mut digits = token.text.as_slice();
     if digits.first() == Some(&u16::from(b'-')) {
@@ -256,7 +253,7 @@ fn grouped(token: &Token, sign: bool, group: &[u16], out: &mut Vec<u16>) {
     }
 }
 
-/// `0x448590`: the text, zero padded to the width with `0`, else cut to it.
+/// Limits the field to its width and pads shorter text with `0` when requested.
 fn padded(token: &Token, out: &mut Vec<u16>) {
     let Ok(width) = usize::try_from(token.width) else {
         out.extend_from_slice(&token.text);
@@ -275,9 +272,9 @@ fn padded(token: &Token, out: &mut Vec<u16>) {
     }
 }
 
-/// `0x448E50` with `0x448640` per field: literal text between fields, the
-/// fields, then the text after the last one. A suppressed field drops the
-/// text before it when it has `<` and the text after it when it has `>`.
+/// Interleaves the rendered fields with literal text, including the suffix.
+/// A suppressed field also removes the preceding literal with `<` and the
+/// following literal with `>`.
 fn compose(pattern: &[u16], tokens: &[Token], country: &Country) -> Vec<u16> {
     let (group, decimal) = (units(country.group), units(country.decimal));
     let mut out = Vec::new();
@@ -326,9 +323,8 @@ fn compose(pattern: &[u16], tokens: &[Token], country: &Country) -> Vec<u16> {
     out
 }
 
-/// `0x4FF040`: a sign, the integer digits and, when it is not zero, a point
-/// and the fraction to eight places without trailing zeros. Split as
-/// `0x4495B0` does: the integer part keeps the sign.
+/// Splits a number at the decimal point after rounding to eight places.
+/// Keeps the sign on the integer part and strips trailing fractional zeros.
 fn split(value: f64) -> (Vec<u16>, Vec<u16>) {
     let text = format!("{:.8}", value.abs());
     let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
@@ -339,7 +335,7 @@ fn split(value: f64) -> (Vec<u16>, Vec<u16>) {
     (whole, units(fraction.trim_end_matches('0')))
 }
 
-/// `0x4495B0` → `0x449370` for the money natives.
+/// Applies the currency pattern for the sign of the amount and hides the fraction.
 fn money(country: &Country, amount: i64) -> Vec<u16> {
     let (whole, fraction) = split(amount as f64);
     let pattern = units(if whole.first() == Some(&u16::from(b'-')) {
@@ -364,8 +360,7 @@ fn money(country: &Country, amount: i64) -> Vec<u16> {
     compose(&pattern, &tokens, country)
 }
 
-/// `0x449110`: the fraction and its point disappear when the fraction is
-/// empty.
+/// Omits both the fraction and its decimal separator when the fraction is empty.
 fn number(country: &Country, value: f64) -> Vec<u16> {
     let (whole, fraction) = split(value);
     let pattern = units(NUMBER_PATTERN);
@@ -395,8 +390,8 @@ fn number(country: &Country, value: f64) -> Vec<u16> {
     compose(&pattern, &tokens, country)
 }
 
-/// `0x44AF20` with the hour mode `EAText_GetTimeString` (`0x741B80`) passes:
-/// 12 or 24.
+/// Applies the locale pattern in the 12- or 24-hour mode selected by
+/// `EAText_GetTimeString`.
 fn time(country: &Country, hour: i32, minute: i32, second: i32, twelve: bool) -> Vec<u16> {
     let mode = if twelve { 12 } else { 24 };
     let pattern = units(country.time);
@@ -458,8 +453,8 @@ fn time(country: &Country, hour: i32, minute: i32, second: i32, twelve: bool) ->
         if !am && !pm {
             tokens[index].flags |= SUPPRESSED;
         } else {
-            // `0x44A0F0` with 0x1A (AM) or 0x1B (PM): the item of the
-            // comma separated words (`0x446340`).
+            // Codes `0x1A` (AM) and `0x1B` (PM) select the first or second
+            // label in the comma-separated pair.
             let item = usize::from(pm);
             tokens[index].text = country
                 .meridiem
@@ -477,19 +472,19 @@ fn managed(text: &[u16]) -> *mut std::ffi::c_void {
     crate::resources::task_string(text, 0u16).map_or(std::ptr::null_mut(), |value| value.cast())
 }
 
-/// `EAText_GetMoneyString` (`0x7419B0`).
+/// `EAText_GetMoneyString` returns the localized amount as a managed string.
 #[cfg(native_stubs)]
 pub(crate) fn money_string(amount: i64) -> *mut std::ffi::c_void {
     managed(&money(current_country(), amount))
 }
 
-/// `EAText_GetNumberString` (`0x741AA0`).
+/// `EAText_GetNumberString` returns the localized number as a managed string.
 #[cfg(native_stubs)]
 pub(crate) fn number_string(value: f64) -> *mut std::ffi::c_void {
     managed(&number(current_country(), value))
 }
 
-/// `EAText_GetTimeString` (`0x741B80`).
+/// `EAText_GetTimeString` returns the localized time as a managed string.
 #[cfg(native_stubs)]
 pub(crate) fn time_string(
     hour: i32,
@@ -500,9 +495,9 @@ pub(crate) fn time_string(
     managed(&time(current_country(), hour, minute, second, twelve))
 }
 
-/// The collator's locale table (`0x1147D60`, 43 entries): a locale name and,
-/// after its terminator, the language identifier in hexadecimal. The first
-/// entry maps `en-us` to the user's default locale.
+/// The 43 collation records pair each terminated locale name with a
+/// hexadecimal language identifier. The first entry maps `en-us` to the
+/// user's default locale.
 const COLLATION_LOCALES: [(&str, u32); 43] = [
     ("en-us", 0x0400),
     ("sq-al", 0x041c),
@@ -552,8 +547,8 @@ const COLLATION_LOCALES: [(&str, u32); 43] = [
 /// `LOCALE_USER_DEFAULT`, which the collator keeps when no entry matches.
 const DEFAULT_COLLATION_LOCALE: u32 = 0x0400;
 
-/// `0x470B10`: ASCII letters compared without case, at most `limit`
-/// characters, stopping after a common terminator.
+/// Compares at most `limit` bytes, ignoring ASCII case and stopping at a
+/// shared terminator.
 fn same_ignoring_case(left: &[u8], right: &[u8], limit: usize) -> bool {
     let at = |text: &[u8], index: usize| text.get(index).copied().unwrap_or(0);
     for index in 0..limit {
@@ -568,11 +563,10 @@ fn same_ignoring_case(left: &[u8], right: &[u8], limit: usize) -> bool {
     true
 }
 
-/// The collator (`0x452F40`) takes the language of its name: the first entry
-/// equal to the name without case (`0x470A60`), otherwise the first entry
-/// whose first two characters match (`0x470B10`), otherwise the user's
-/// default locale. The name is the string service locale in UTF-8, or
-/// `en-us` (`0x1000EB8`) without the service (`0x7418E0`).
+/// Selects the first case-insensitive match for the full locale name, then
+/// tries the first two characters. Falls back to the user's default locale
+/// if both searches fail. The lookup uses the UTF-8 service locale, or
+/// `en-us` when the service is absent.
 fn collation_locale(name: &[u8]) -> u32 {
     COLLATION_LOCALES
         .iter()
@@ -598,9 +592,9 @@ extern "system" {
     ) -> i32;
 }
 
-/// `EAText_Compare` (`0x741820` -> `0x452FE0`): `CompareStringW` with the
-/// collator's language, no flags and both lengths counted to the
-/// terminator, minus 2. A null string compares as an empty one.
+/// `EAText_Compare` calls `CompareStringW` with the selected language and
+/// no flags, then subtracts 2 from the result. Lengths exclude the terminator.
+/// A null pointer compares as an empty string.
 ///
 /// # Safety
 ///
@@ -611,7 +605,7 @@ pub(crate) unsafe fn compare(left: *const u16, right: *const u16) -> i32 {
     static LOCALE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let locale = *LOCALE.get_or_init(|| {
         let name = crate::game_locale::service_locale(&crate::game_locale::configured());
-        // `0x4F38C0` converts the service's locale to UTF-8.
+        // The collation table uses UTF-8 names.
         collation_locale(String::from_utf16_lossy(&name).as_bytes())
     });
     let length = |text: *const u16| {
