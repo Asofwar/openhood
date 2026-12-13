@@ -12,8 +12,9 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
 use oh_scriptcore::{
     ui_frame::{
-        QueueUiMouseV1, UiCursorV1, UiWindowV1, VisitUiFrameV1, VisitUiPointerFrameV1,
-        QUEUE_UI_MOUSE_SYMBOL_V1, UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
+        QueueUiMouseV1, UiCursorV1, UiWindowV1, VisitUiFontV1, VisitUiFrameV1,
+        VisitUiPointerFrameV1, QUEUE_UI_MOUSE_SYMBOL_V1, UI_FONT_SYMBOL_V1, UI_FRAME_SYMBOL_V1,
+        UI_POINTER_FRAME_SYMBOL_V1,
     },
     ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
 };
@@ -33,6 +34,7 @@ use geometry::{tint, Plane};
 
 pub(super) struct Source {
     windows: VisitUiFrameV1,
+    font: Option<VisitUiFontV1>,
     pointer: Option<VisitUiPointerFrameV1>,
     queue_mouse: Option<QueueUiMouseV1>,
     images: VisitUiImageV1,
@@ -49,6 +51,10 @@ impl Source {
                 windows: *library
                     .get::<VisitUiFrameV1>(UI_FRAME_SYMBOL_V1)
                     .context("find the live UI window visitor")?,
+                font: library
+                    .get::<VisitUiFontV1>(UI_FONT_SYMBOL_V1)
+                    .ok()
+                    .map(|visit| *visit),
                 pointer: Some(
                     *library
                         .get::<VisitUiPointerFrameV1>(UI_POINTER_FRAME_SYMBOL_V1)
@@ -160,6 +166,7 @@ impl Source {
         }
         Self {
             windows,
+            font: None,
             pointer: None,
             queue_mouse: None,
             images,
@@ -390,7 +397,11 @@ impl Frame<'_> {
         if window.text_len > 0 {
             if window.font_pixels <= 0. {
                 self.counts.unresolved_text += 1;
-            } else if self.layer.fonts.draw(&painter, &plane, window)? {
+            } else if self
+                .layer
+                .fonts
+                .draw(&painter, &plane, window, self.layer.source.font)?
+            {
                 self.counts.text += 1;
             }
         }
