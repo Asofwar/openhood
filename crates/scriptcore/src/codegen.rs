@@ -279,6 +279,21 @@ fn native_forwarder(
             ("ScriptCore.GameUtils", "GameUtils_GetWorldType") => (
                 Scalar("i32"), &[], "crate::world_name::current_type()",
             ),
+            ("ScriptCore.GameUtils", "GameUtils_CreateWorldFileSearchImpl") => (
+                Scalar("u32"), &[Scalar("u32")], "crate::world_file_search::create(_arg0)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_WorldFileSearchCompleteImpl") => (
+                Scalar("i8"), &[Scalar("u32")], "crate::world_file_search::complete(_arg0)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_WorldFileSearchMoveNextImpl") => (
+                Scalar("i8"), &[Scalar("u32")], "crate::world_file_search::move_next(_arg0)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_WorldFileSearchGetCurrentImpl") => (
+                Pointer, &[Scalar("u32")], "crate::world_file_search::current(_arg0)",
+            ),
+            ("ScriptCore.GameUtils", "GameUtils_WorldFileSearchFreeSearchImpl") => (
+                Void, &[Scalar("u32")], "crate::world_file_search::free(_arg0);",
+            ),
             ("ScriptCore.GameUtils", "GameUtils_SetGameTimeScaleImpl") => (
                 Void, &[Scalar("f32")], "crate::game_time::set_scale(_arg0)",
             ),
@@ -3292,6 +3307,29 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::native::vector3_argument(_arg0.0)"));
+    }
+
+    #[test]
+    fn binds_world_file_searches_with_the_installed_abi() {
+        for (entry, result, operation) in [
+            ("GameUtils_CreateWorldFileSearchImpl", "u32", "create"),
+            ("GameUtils_WorldFileSearchCompleteImpl", "i8", "complete"),
+            ("GameUtils_WorldFileSearchMoveNextImpl", "i8", "move_next"),
+            ("GameUtils_WorldFileSearchGetCurrentImpl", "ptr", "current"),
+            ("GameUtils_WorldFileSearchFreeSearchImpl", "void", "free"),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.GameUtils");
+            declaration["arguments"] = json!([{"name": "handle", "kind": "u32"}]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(
+                generated
+                    .rust_source
+                    .contains(&format!("crate::world_file_search::{operation}(_arg0)")),
+                "{entry}"
+            );
+        }
     }
 
     #[test]

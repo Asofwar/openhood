@@ -78,7 +78,8 @@ internal static class PInvokeRedirectTests
         marshaler.CleanUpNativeData(pointer);
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
         CheckXmlResult(marshaler);
-        CheckWindowStringResult();
+        CheckWideStringResult("UIManager", "UIManager_GetStringPropertyImpl", 2);
+        CheckWideStringResult("GameUtils", "GameUtils_WorldFileSearchGetCurrentImpl", 1);
         CheckCameraFollowEvent();
         CheckSlotNamesResult();
         CheckSlotChildrenResult();
@@ -120,14 +121,14 @@ internal static class PInvokeRedirectTests
             && !Sims3.SimIFace.CameraController.MaxZoom, "camera leaves normal zoom limit");
     }
 
-    private static void CheckWindowStringResult()
+    private static void CheckWideStringResult(string typeName, string entryPoint, int arguments)
     {
         using (var fixture = AssemblyDefinition.CreateAssembly(
             new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
         using (var image = new MemoryStream())
         {
             var module = fixture.MainModule;
-            var ui = new TypeDefinition("ScriptCore", "UIManager", Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            var ui = new TypeDefinition("ScriptCore", typeName, Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
             module.Types.Add(ui);
             var variant = new TypeDefinition("ScriptCore", "StringFromVariantMarshaler",
                 Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
@@ -136,9 +137,9 @@ internal static class PInvokeRedirectTests
             module.ModuleReferences.Add(native);
             var getter = new MethodDefinition("Get", Mono.Cecil.MethodAttributes.Static
                 | Mono.Cecil.MethodAttributes.PInvokeImpl, module.TypeSystem.String);
-            getter.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "UIManager_GetStringPropertyImpl", native);
-            getter.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
-            getter.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
+            getter.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, entryPoint, native);
+            for (int i = 0; i < arguments; i++)
+                getter.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
             getter.MethodReturnType.MarshalInfo = new CustomMarshalInfo { ManagedType = variant };
             getter.MethodReturnType.HasFieldMarshal = true;
             ui.Methods.Add(getter);
@@ -146,13 +147,13 @@ internal static class PInvokeRedirectTests
             PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
                 + getter.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_get_string\n"));
             var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
-            Require(PInvokeRedirect.Clear(), "UI alias consumed");
+            Require(PInvokeRedirect.Clear(), entryPoint + " alias consumed");
             using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
             {
-                var method = output.MainModule.GetType("ScriptCore.UIManager").Methods[0];
+                var method = output.MainModule.GetType("ScriptCore." + typeName).Methods[0];
                 Require(method.PInvokeInfo.EntryPoint == "oh_get_string"
                     && method.MethodReturnType.MarshalInfo.NativeType == NativeType.LPWStr,
-                    "window string passes through the alias as a wide result");
+                    entryPoint + " passes through the alias as a wide result");
             }
         }
     }
