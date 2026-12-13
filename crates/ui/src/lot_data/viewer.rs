@@ -1947,7 +1947,7 @@ mod indicators;
 mod photo;
 mod picking;
 mod terrain_update;
-pub use super::objects::{ClockPose, ObjectMaterial};
+pub use super::objects::{ClockPose, ObjectMaterial, ObjectOverlay};
 pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
@@ -2062,6 +2062,14 @@ impl OpenLot {
         self.objects.set_object_materials(materials);
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.set_object_materials(materials);
+        }
+    }
+
+    /// Replace live scratch and selected material maps in both views of the lot.
+    pub fn set_object_overlays(&mut self, overlays: &[ObjectOverlay]) {
+        self.objects.set_object_overlays(overlays);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_object_overlays(overlays);
         }
     }
 

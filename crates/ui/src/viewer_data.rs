@@ -112,6 +112,8 @@ pub(crate) struct ColorLod {
     pub key: Tgi,
     /// Authored groups with a color slot, in prepared part order.
     pub source_groups: Box<[Option<usize>]>,
+    /// Groups with a diffuse overlay sampler in the minimum object profile.
+    pub overlay_slots: Box<[Option<OverlaySlot>]>,
     pub mesh: PreparedMesh,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
@@ -120,6 +122,30 @@ pub(crate) struct ColorLod {
     pub placement_diffuse: Vec<bool>,
     pub mirror_parts: Vec<usize>,
     pub vertical_billboard: Option<vegetation::VerticalBillboard>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OverlaySlot {
+    pub authored: Option<Tgi>,
+}
+
+impl OverlaySlot {
+    fn from_part(mesh: &rcol::Mesh, part: usize) -> Option<Self> {
+        const PHONG: u32 = 0xb910_5a6d;
+        const PHONG_ALPHA: u32 = 0xfc5f_c212;
+        const LARGE_OBJECT_BODY: u32 = 0x8144_00db;
+        const LARGE_OBJECT_FLOOR: u32 = 0xc327_9d7b;
+        const RUG: u32 = 0x2a72_b9a1;
+        const COUNTERS: u32 = 0xa417_2f62;
+        match mesh.part_shader(part)? {
+            PHONG | PHONG_ALPHA | LARGE_OBJECT_BODY | LARGE_OBJECT_FLOOR | RUG | COUNTERS => {
+                Some(Self {
+                    authored: mesh.part_overlays.get(part).copied().flatten(),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -295,6 +321,9 @@ pub(crate) fn load_geometry(
                 .enumerate()
                 .map(|(part, &group)| accepts_preset(part).then_some(group))
                 .collect();
+            let overlay_slots = (0..mesh.parts.len())
+                .map(|part| OverlaySlot::from_part(&lod.mesh, part))
+                .collect();
             let fullbright_parts: Box<[_]> = (0..mesh.parts.len())
                 .map(|index| {
                     let texture = lod.mesh.part_full_bright_texture(index)?;
@@ -377,6 +406,7 @@ pub(crate) fn load_geometry(
                 id: lod.id,
                 key: lod.key,
                 source_groups,
+                overlay_slots,
                 mesh,
                 colors,
                 fullbright_parts,

@@ -100,7 +100,7 @@ struct LiveSceneSources {
     focus: GetLotFocusV1,
     terrain: CopyLotTerrainV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
-    materials: oh_scriptcore::model_frame::materials::VisitObjectMaterialsV1,
+    materials: materials::Source,
     camera: GetSavedCameraV2,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
@@ -901,11 +901,6 @@ impl SavedSceneRenderer {
             Some((sources, Some(seconds))) => clocks::read(sources.clocks, lot_id, seconds)?,
             _ => Vec::new(),
         };
-        let bound = live
-            .map(|(sources, _)| materials::read(sources.materials, lot.material_owners()))
-            .transpose()?
-            .unwrap_or_default();
-        lot.set_object_materials(&bound);
         lot.set_clock_poses(&poses);
         lot.set_focus_visibility(focus.map_or(true, |state| {
             state.visible(lot_id, lot.houseboat, focused_houseboat)
@@ -964,6 +959,12 @@ impl SavedSceneRenderer {
         slots.retain(|slot| sims.particle_anchors.contains_key(&slot.actor));
         lot.set_slot_models(&self.device, &self.preview, &slots, &mut created)?;
         lot.set_created_models(&self.device, &created)?;
+        let (bound, overlays) = live
+            .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
+            .transpose()?
+            .unwrap_or_default();
+        lot.set_object_materials(&bound);
+        lot.set_object_overlays(&overlays);
         let jet_rate = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {
                 (sources.particle_jet)(guid)

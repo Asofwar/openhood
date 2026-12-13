@@ -16,6 +16,12 @@ struct VertexOutput {
 @group(0) @binding(0) var<uniform> view_projection: mat4x4<f32>;
 @group(1) @binding(0) var diffuse: texture_2d<f32>;
 @group(1) @binding(1) var diffuse_sampler: sampler;
+struct AuthoredMaterial {
+    bloom_and_tint: vec4<f32>,
+    alpha_test: vec4<f32>,
+}
+@group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
+@group(1) @binding(6) var material_aux: texture_2d<f32>;
 
 fn rotate_y(v: vec3<f32>, sin_cos: vec2<f32>) -> vec3<f32> {
     return vec3(sin_cos.y * v.x + sin_cos.x * v.z, v.y, sin_cos.y * v.z - sin_cos.x * v.x);
@@ -105,10 +111,21 @@ fn sample_diffuse(input: VertexOutput) -> vec4<f32> {
     return primary;
 }
 
+// An object overlay shares the diffuse UVs. Its alpha interpolates all
+// four channels before the existing lighting and cutout tests.
+fn sample_object_color(input: VertexOutput) -> vec4<f32> {
+    let base = sample_diffuse(input);
+    if authored_material.alpha_test.w < 0.0 {
+        let layer = textureSample(material_aux, diffuse_sampler, input.uv);
+        return mix(base, layer, layer.a);
+    }
+    return base;
+}
+
 fn shade_oriented(
     input: VertexOutput, front: bool, light: vec3<f32>, visibility: f32, handedness: f32,
 ) -> vec4<f32> {
-    return shade_material(input, sample_diffuse(input), front, light, visibility, handedness);
+    return shade_material(input, sample_object_color(input), front, light, visibility, handedness);
 }
 
 fn shade_material(

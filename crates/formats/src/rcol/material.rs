@@ -76,6 +76,7 @@ pub(super) struct Surface {
     pub(super) animation: Option<super::AnimMaterial>,
     pub(super) bloom_factor: Option<f32>,
     pub(super) diffuse: Option<Tgi>,
+    pub(super) overlay: Option<Tgi>,
     pub(super) vertex_color_scale: Option<[f32; 3]>,
     pub(super) alpha_threshold: Option<f32>,
 }
@@ -258,6 +259,9 @@ impl Material {
                     _ => None,
                 };
                 if let Some(texture) = texture.filter(|key| key.type_id != 0) {
+                    if parameter == super::DIRT_OVERLAY {
+                        surface.overlay.get_or_insert(texture);
+                    }
                     if shader == FULL_BRIGHT_SHADER && parameter == DIFFUSE_MAP {
                         surface.diffuse.get_or_insert(texture);
                     }
@@ -457,6 +461,49 @@ mod tests {
         assert!(parse(&bytes).is_err());
         bytes[12..16].copy_from_slice(&1_u32.to_le_bytes());
         assert!(parse(&bytes).unwrap().is_none());
+    }
+
+    #[test]
+    fn only_the_selected_matd_can_supply_a_default_overlay() {
+        let mut set = b"MTST".to_vec();
+        for word in [0x200_u32, 0, 2, 2, 2, 0, 3, 1] {
+            set.extend(word.to_le_bytes());
+        }
+        let plain = matd(1, EMPTY_KEY, None);
+        let dirty = matd(
+            1,
+            EMPTY_KEY,
+            Some((crate::rcol::DIRT_OVERLAY, 4, &[77, 1, types::DDS, 9, 0])),
+        );
+        let graph = Rcol {
+            version: 3,
+            public: 3,
+            external: vec![],
+            chunks: [set.as_slice(), &plain, &dirty]
+                .into_iter()
+                .enumerate()
+                .map(|(index, data)| Chunk {
+                    tgi: Tgi {
+                        type_id: if index == 0 { types::MTST } else { types::MATD },
+                        group: 0,
+                        instance: index as u64 + 1,
+                    },
+                    data,
+                })
+                .collect(),
+        };
+        let selected = Material::load(&graph, 1, 3).unwrap();
+        assert!(!selected.textures.is_empty());
+        assert_eq!(selected.surface.overlay, None);
+        let direct = Material::load(&graph, 3, 2).unwrap();
+        assert_eq!(
+            direct.surface.overlay,
+            Some(Tgi {
+                type_id: types::DDS,
+                group: 9,
+                instance: (1 << 32) | 77
+            })
+        );
     }
 
     #[test]

@@ -69,6 +69,9 @@ pub struct Mesh {
     pub part_groups: Vec<usize>,
     /// Default shader hashes by decoded part ordinal. May be empty for generated geometry.
     pub part_shaders: Vec<Option<u32>>,
+    /// DirtOverlay of each selected MATD, with trailing absences omitted.
+    /// The broader texture lists include inactive named alternatives as well.
+    pub part_overlays: Vec<Option<Tgi>>,
     /// DropShadow's extra texture-coordinate component by vertex, trailing zeros omitted.
     pub drop_shadow_offsets: Vec<f32>,
     /// Selected FullBright materials by part ordinal, with trailing absences omitted.
@@ -222,6 +225,10 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             .extend(material.textures.iter().map(|binding| binding.texture));
         mesh.part_groups.push(ordinal);
         mesh.part_shaders.push(material.surface.shader);
+        if let Some(overlay) = material.surface.overlay {
+            mesh.part_overlays.resize(mesh.parts.len(), None);
+            mesh.part_overlays.push(Some(overlay));
+        }
         if let Some(indicator) = material.surface.indicator {
             mesh.indicators.push((mesh.parts.len(), indicator));
         }

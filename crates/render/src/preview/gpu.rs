@@ -619,6 +619,7 @@ pub struct PreviewRenderer {
     sampler: Sampler,
     bloom_sampler: Sampler,
     no_bloom: Buffer,
+    overlay_params: Buffer,
     neutral: BindGroup,
     neutral_view: TextureView,
     identity: Buffer,
@@ -832,6 +833,13 @@ impl PreviewRenderer {
             sampler,
             bloom_sampler,
             no_bloom,
+            // The auxiliary slot uses a positive UV scale for lightmaps.
+            // A negative scale selects a same-UV object overlay.
+            overlay_params: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Object diffuse overlay parameters"),
+                contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., 0., -1.]]),
+                usage: BufferUsages::UNIFORM,
+            }),
             neutral,
             neutral_view,
             identity,
@@ -884,6 +892,37 @@ impl PreviewRenderer {
     pub fn bind_images<'a>(&self, images: impl IntoIterator<Item = &'a GpuImage>) -> GpuMaterials {
         GpuMaterials {
             bindings: images.into_iter().cloned().collect(),
+            _composed: Arc::from([]),
+            _terrain: None,
+        }
+    }
+
+    /// Bind the selected diffuse image and optional DirtOverlay without copying pixels.
+    pub fn bind_object_images<'a>(
+        &self,
+        device: &Device,
+        slots: impl IntoIterator<Item = (&'a GpuImage, Option<&'a GpuImage>)>,
+    ) -> GpuMaterials {
+        let bindings = slots
+            .into_iter()
+            .map(|(base, overlay)| {
+                let Some(overlay) = overlay else {
+                    return base.clone();
+                };
+                GpuImage {
+                    view: base.view.clone(),
+                    binding: material_binding(
+                        device,
+                        &self.material_layout,
+                        (&self.sampler, &self.bloom_sampler),
+                        (&base.view, &overlay.view),
+                        &self.overlay_params,
+                    ),
+                }
+            })
+            .collect();
+        GpuMaterials {
+            bindings,
             _composed: Arc::from([]),
             _terrain: None,
         }
@@ -2126,7 +2165,7 @@ fn material_binding(
     device: &Device,
     layout: &BindGroupLayout,
     (sampler, bloom_sampler): (&Sampler, &Sampler),
-    (view, ao_view): (&TextureView, &TextureView),
+    (view, auxiliary): (&TextureView, &TextureView),
     bloom: &Buffer,
 ) -> BindGroup {
     device.create_bind_group(&BindGroupDescriptor {
@@ -2151,7 +2190,7 @@ fn material_binding(
             },
             BindGroupEntry {
                 binding: 6,
-                resource: BindingResource::TextureView(ao_view),
+                resource: BindingResource::TextureView(auxiliary),
             },
         ],
     })

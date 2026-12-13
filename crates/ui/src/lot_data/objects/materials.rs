@@ -13,14 +13,49 @@ pub struct ObjectMaterial {
 
 type DiffuseMaps = Arc<BTreeMap<usize, Tgi>>;
 
+/// A model-wide fixup (no group) or the complete overlay of a selected MTST group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectOverlay {
+    pub guid: u64,
+    pub group: Option<(Tgi, usize)>,
+    pub diffuse: Option<Tgi>,
+    pub specular: Option<Tgi>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Overlays {
+    scratch: Option<Tgi>,
+    selected: BTreeMap<(Tgi, usize), Option<Tgi>>,
+}
+
 /// Bindings participate in grouping until the texture cache supplies the final keys.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Surface {
     pub(super) diffuse: Option<Tgi>,
     selected: Option<DiffuseMaps>,
+    overlays: Option<Arc<Overlays>>,
 }
 
 impl Surface {
+    /// Only DirtOverlay is sampled by the minimum profile's diffuse path.
+    /// An explicitly empty MTST group clears the default MATD parameter.
+    pub(super) fn overlay(&self, lod: &ColorLod, part: usize) -> Option<Tgi> {
+        let slot = lod.overlay_slots.get(part)?.as_ref()?;
+        let Some(overlays) = &self.overlays else {
+            return slot.authored;
+        };
+        let base = lod
+            .source_groups
+            .get(part)
+            .and_then(|group| overlays.selected.get(&(lod.key, (*group)?)))
+            .copied()
+            .unwrap_or(slot.authored);
+        overlays
+            .scratch
+            .filter(|key| base.is_none_or(|current| current.type_id == key.type_id))
+            .or(base)
+    }
+
     pub(super) fn sources<'a>(
         &self,
         lod: &ColorLod,
@@ -48,12 +83,17 @@ impl Surface {
 pub(super) struct Bindings {
     owners: Vec<u64>,
     selected: BTreeMap<(u64, Tgi), DiffuseMaps>,
+    overlays: BTreeMap<u64, Arc<Overlays>>,
 }
 
 impl Bindings {
     pub(super) fn surface(&self, placement: &Placement, lod: Tgi) -> Surface {
         Surface {
             diffuse: placement.diffuse,
+            overlays: placement
+                .native_id
+                .and_then(|id| self.overlays.get(&id))
+                .cloned(),
             selected: placement
                 .native_id
                 .and_then(|id| self.selected.get(&(id, lod)))
@@ -67,12 +107,26 @@ impl Bindings {
         self.owners.sort_unstable();
         self.owners.dedup();
         self.selected.clear();
+        self.overlays.clear();
     }
 }
 
 impl LotObjects {
     pub(in crate::lot_data) fn material_owners(&self) -> &[u64] {
         &self.materials.owners
+    }
+
+    pub(in crate::lot_data) fn set_object_overlays(&mut self, rows: &[ObjectOverlay]) {
+        let overlays = &mut self.materials.overlays;
+        overlays.clear();
+        for row in rows {
+            let state = Arc::make_mut(overlays.entry(row.guid).or_default());
+            if let Some(group) = row.group {
+                state.selected.insert(group, row.diffuse);
+            } else {
+                state.scratch = row.diffuse;
+            }
+        }
     }
 
     pub(in crate::lot_data) fn set_object_materials(&mut self, rows: &[ObjectMaterial]) {

@@ -122,7 +122,13 @@ impl<'a> CachePlan<'a> {
             let model = &frame.models[&group.key];
             let lod = &model.lods[group.lod_index];
             let key = group.batch_key(model);
-            let image_keys: BTreeSet<_> = group.colors.iter().flatten().copied().collect();
+            let image_keys: BTreeSet<_> = group
+                .colors
+                .iter()
+                .chain(&group.overlays)
+                .flatten()
+                .copied()
+                .collect();
             let mesh_bytes = if self.meshes.contains_key(&key) {
                 0
             } else {
@@ -398,16 +404,21 @@ impl LotObjectGpu {
             let assignments: Vec<_> = key
                 .colors
                 .iter()
-                .map(|image| {
-                    image.map(|key| {
-                        *indices.entry(key).or_insert_with(|| {
-                            slots.push(&self.images[&key].0);
+                .enumerate()
+                .map(|(part, image)| {
+                    let overlay = key.overlays.get(part).copied().flatten();
+                    image.map(|base| {
+                        *indices.entry((base, overlay)).or_insert_with(|| {
+                            slots.push((
+                                &self.images[&base].0,
+                                overlay.map(|image| &self.images[&image].0),
+                            ));
                             slots.len() - 1
                         })
                     })
                 })
                 .collect();
-            let materials = renderer.bind_images(slots);
+            let materials = renderer.bind_object_images(device, slots);
             let (assignments, ramps) = assignments
                 .split_at_checked(lod.mesh.parts.len())
                 .ok_or_else(|| anyhow::anyhow!("incomplete model texture bindings"))?;
@@ -704,6 +715,7 @@ mod tests {
             lod_index: 0,
             distance: 0.,
             surface: Default::default(),
+            overlays: Vec::new(),
             colors: vec![Some(TextureFrame {
                 key: authored,
                 index: 1,

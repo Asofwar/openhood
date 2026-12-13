@@ -33,7 +33,7 @@ mod gpu;
 mod materials;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
-pub use materials::ObjectMaterial;
+pub use materials::{ObjectMaterial, ObjectOverlay};
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
@@ -130,6 +130,7 @@ fn register_decoders(
                     + std::mem::size_of_val(lod.mesh.indicators.as_slice())
                     + std::mem::size_of_val(lod.mesh.parts.as_slice())
                     + std::mem::size_of_val(lod.source_groups.as_ref())
+                    + std::mem::size_of_val(lod.overlay_slots.as_ref())
                     + std::mem::size_of_val(lod.colors.as_slice())
                     + std::mem::size_of_val(lod.fullbright_parts.as_ref())
                     + std::mem::size_of_val(lod.particle_jets.as_slice())
@@ -253,6 +254,7 @@ pub struct ObjectGroup {
     distance: f32,
     surface: materials::Surface,
     colors: Vec<Option<TextureFrame>>,
+    overlays: Vec<Option<TextureFrame>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -268,6 +270,7 @@ struct BatchKey {
     mesh: Tgi,
     lod: u32,
     colors: Vec<Option<TextureFrame>>,
+    overlays: Vec<Option<TextureFrame>>,
     fullbright_placement: Option<Tgi>,
 }
 
@@ -316,6 +319,7 @@ impl ObjectGroup {
             mesh: lod.key,
             lod: self.lod,
             colors: self.colors.clone(),
+            overlays: self.overlays.clone(),
             fullbright_placement,
         }
     }
@@ -1038,6 +1042,7 @@ fn add_to_group(
             surface,
             instances: Vec::new(),
             colors: Vec::new(),
+            overlays: Vec::new(),
         });
     group.distance = group.distance.min(distance);
     group.instances.push(instance);
@@ -1068,7 +1073,14 @@ fn resolve_colors(
         .particle_jets
         .iter()
         .map(|jet| (jet.material.ramp.as_slice(), false));
-    for (index, (candidates, placement_diffuse)) in parts.chain(ramps).enumerate() {
+    // The overlay uses a second sampler. It must not replace the saved preset
+    // or be treated as one of the jet's optional ramps.
+    let overlays: Vec<_> = (0..lod.overlay_slots.len())
+        .map(|part| group.surface.overlay(lod, part))
+        .collect();
+    let base_count = lod.colors.len() + lod.particle_jets.len();
+    let layers = overlays.iter().map(|key| (key.as_slice(), false));
+    for (index, (candidates, placement_diffuse)) in parts.chain(ramps).chain(layers).enumerate() {
         let sources = group
             .surface
             .sources(lod, index, placement_diffuse, candidates);
@@ -1130,7 +1142,12 @@ fn resolve_colors(
             });
             break;
         }
-        group.colors.push(color);
+        if index < base_count {
+            group.colors.push(color);
+        } else if color.is_some() && group.colors[index - base_count].is_some() {
+            group.overlays.resize(lod.mesh.parts.len(), None);
+            group.overlays[index - base_count] = color;
+        }
     }
     ready
 }

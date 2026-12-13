@@ -5,7 +5,6 @@ struct PickView {
     ray: vec4<f32>,
 }
 @group(2) @binding(0) var<uniform> pick_view: PickView;
-@group(1) @binding(4) var<uniform> material: array<vec4<f32>, 2>;
 @group(1) @binding(5) var authored_sampler: sampler;
 @group(1) @binding(7) var<uniform> sea_parameters: array<vec4<f32>, 3>;
 
@@ -125,7 +124,7 @@ fn pick_baked(v: PickVertex) -> @location(0) vec4<u32> {
 
 @fragment
 fn pick_fullbright(v: PickVertex) -> @location(0) vec4<u32> {
-    let alpha_test = material[1];
+    let alpha_test = authored_material.alpha_test;
     let threshold = select(0.3, alpha_test.x, alpha_test.y != 0.0);
     let alpha = textureSample(diffuse, authored_sampler, v.uv).a;
     let hit = picked(v);

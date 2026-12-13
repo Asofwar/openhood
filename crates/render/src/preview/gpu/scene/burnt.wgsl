@@ -27,7 +27,7 @@ fn shade_burnt(input: BurntVarying) -> @location(0) vec4<f32> {
     let alpha = noise * clamp((coverage - 0.15) * 3.3, 0.0, 1.0);
     var light: vec3<f32>;
     if input.room.w != 0.0 {
-        let map = textureSampleLevel(baked_lot_ao, diffuse_sampler, input.light_uv, 0.0);
+        let map = textureSampleLevel(material_aux, diffuse_sampler, input.light_uv, 0.0);
         light = map.rgb + map.a * input.room.rgb;
     } else {
         let up = vec3(0.0, 1.0, 0.0);

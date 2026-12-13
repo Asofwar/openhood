@@ -22,13 +22,7 @@ struct SceneLight {
 @group(2) @binding(5) var terrain_shadow_sampler: sampler_comparison;
 @group(2) @binding(6) var exterior_diffuse_cube: texture_cube<f32>;
 @group(2) @binding(7) var exterior_diffuse_sampler: sampler;
-struct AuthoredMaterial {
-    bloom_and_tint: vec4<f32>,
-    alpha_test: vec4<f32>,
-}
-@group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
-@group(1) @binding(6) var baked_lot_ao: texture_2d<f32>;
 
 fn authored_bloom_alpha(alpha: f32) -> f32 {
     return clamp(alpha * authored_material.bloom_and_tint.x * 0.5, 0.0, 1.0);
@@ -145,7 +139,7 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
         let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
         bloom_alpha = authored_bloom_alpha(alpha);
     }
-    let color = sample_diffuse(input);
+    let color = sample_object_color(input);
     let visibility = light_visibility(input.world);
     let lighting = authored_material.alpha_test.z;
     if lighting == 2.0 {
@@ -189,7 +183,7 @@ fn interior_vertex(
 fn shaded_interior(input: VertexOutput) -> @location(0) vec4<f32> {
     let color = textureSample(diffuse, diffuse_sampler, input.uv);
     let light = textureSampleLevel(
-        baked_lot_ao, material_bloom_sampler, input.secondary_uv * authored_material.alpha_test.w, 0.0,
+        material_aux, material_bloom_sampler, input.secondary_uv * authored_material.alpha_test.w, 0.0,
     );
     if color.a < 0.3 { discard; }
     let ambient = authored_material.bloom_and_tint.yzw;
@@ -231,7 +225,7 @@ fn shaded_fullbright(input: FullBrightOutput) -> @location(0) vec4<f32> {
 @fragment
 fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Cubemap faces use left-handed views, which reverse winding on screen.
-    return shade_scene_material(input, sample_diffuse(input), !front, 1.0, -1.0, 0.0);
+    return shade_scene_material(input, sample_object_color(input), !front, 1.0, -1.0, 0.0);
 }
 
 fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
@@ -249,7 +243,7 @@ fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility:
 @fragment
 fn shaded_baked_lot(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let albedo = textureSample(diffuse, diffuse_sampler, input.uv);
-    let occlusion = textureSample(baked_lot_ao, diffuse_sampler, input.uv).a;
+    let occlusion = textureSample(material_aux, diffuse_sampler, input.uv).a;
     let face_normal = select(-1.0, 1.0, front) * cross(dpdy(input.world), dpdx(input.world));
     let lot_normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     if albedo.a < 0.5 { discard; }
