@@ -802,6 +802,10 @@ fn native_forwarder(
                 Void, &[Scalar("u32")],
                 "crate::resources::sim_outfit_free(_arg0);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_GetCASPartImpl") => (
+                AbiKind::Aggregate(72), &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i8")],
+                "NativeAggregate72(crate::resources::select_cas_part(_arg0, _arg1, _arg2, _arg3 != 0))",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_CASPartLoadImpl") => (
                 AbiKind::Aggregate(72), &[AbiKind::Aggregate(16)],
                 "NativeAggregate72(crate::resources::cas_part_load(_arg0.0))",
@@ -3494,6 +3498,28 @@ mod tests {
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
         }
+    }
+
+    #[test]
+    fn binds_cas_part_selection_with_all_four_filters_and_an_inline_result() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "CASUtils_GetCASPartImpl",
+            "aggregate:72",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.CASUtils");
+        declaration["arguments"] = json!([
+            {"name":"ageGenderSpecies","kind":"u32"},
+            {"name":"category","kind":"u32"},
+            {"name":"bodyType","kind":"u32"},
+            {"name":"random","kind":"i8"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "NativeAggregate72(crate::resources::select_cas_part(_arg0, _arg1, _arg2, _arg3 != 0))"
+        ));
     }
 
     #[test]
