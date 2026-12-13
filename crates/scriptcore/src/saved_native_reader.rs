@@ -7027,6 +7027,7 @@ mod tests {
             None,
         );
         let graph = Arc::new(GraphDefinitions {
+            flags: 0,
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -7350,6 +7351,7 @@ mod tests {
         let enter = 0x8d31_b469;
         let facial = acquire_driver_with(guid, facial_idle, -2, |_| {
             Ok(Some(Arc::new(GraphDefinitions {
+                flags: 0,
                 transitions: Default::default(),
                 priority: 0,
                 overlay: 0,

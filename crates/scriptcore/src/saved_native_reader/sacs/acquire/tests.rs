@@ -177,6 +177,7 @@ fn installed_catalog_toy_can_enter_its_pose_during_script_construction() -> Resu
 
 fn graph() -> Arc<GraphDefinitions> {
     Arc::new(GraphDefinitions {
+        flags: 0,
         name: 12,
         actors: [22].into(),
         parameters: [(1, 23), (0x1dc8_5dfc, 8)].into(),

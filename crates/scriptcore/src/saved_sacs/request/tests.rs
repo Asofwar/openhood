@@ -89,8 +89,97 @@ fn restored_actor_advances_one_edge_at_a_time_and_preserves_its_bindings() {
 }
 
 #[test]
+fn an_active_actor_keeps_its_tracks_without_losing_the_owners_following_actions() {
+    let mut driver = fixture();
+    driver.set_actor(23, 802);
+    let stop = |actor| Action::Animate {
+        actor: Some(actor),
+        clip: None,
+        mask: None,
+        flags: 0,
+        priority: 0,
+        speed: 1f32.to_bits(),
+    };
+    let mut branch = state(
+        3,
+        &[],
+        vec![
+            Action::Mirror {
+                actor: 23,
+                enabled: true,
+                links: vec![1, 2],
+            },
+            stop(23),
+            stop(22),
+        ],
+    );
+    branch.roots = vec![0];
+    Arc::get_mut(&mut driver.graph)
+        .unwrap()
+        .transitions
+        .insert(1, branch);
+    let mut out = Frame::default();
+    assert!(driver.enter(22, 1, &mut out));
+    assert!(driver.enter(23, 3, &mut out));
+    assert!(driver.advance(&mut out, |object| object == 801, || 0.));
+    assert!(!driver.mirrored.contains(&23));
+    assert!(matches!(
+        &*out.changes,
+        [TrackChange::Stop { object: 801, .. }]
+    ));
+    assert_eq!(driver.actors[&23].current, 3);
+}
+
+#[test]
+fn independent_tracks_depend_on_the_machine_and_the_actual_state_of_the_other_actor() {
+    let mut driver = fixture();
+    assert!(driver.can_control(22, 22));
+    assert!(!driver.can_control(23, 22));
+    assert!(driver.can_control(22, 23));
+    let DriverSource::Saved(saved) = &mut driver.source else {
+        unreachable!()
+    };
+    saved.actors[0].states = [0, 0, 0, 3, 0, 0];
+    assert!(!driver.can_control(23, 22));
+    driver.actors.insert(
+        22,
+        Playback {
+            pending: 2,
+            ..Playback::default()
+        },
+    );
+    assert!(driver.can_control(23, 22));
+    driver.actors.get_mut(&22).unwrap().current = 1;
+    assert!(!driver.can_control(23, 22));
+    Arc::get_mut(&mut driver.graph).unwrap().flags = 0x100;
+    assert!(!driver.can_control(23, 22));
+    Arc::get_mut(&mut driver.graph).unwrap().flags |= CONTROL_ACTIVE_ACTORS;
+    assert!(driver.can_control(23, 22));
+}
+
+#[test]
+fn synchronized_runtime_entry_allows_group_control_until_an_independent_entry() {
+    let mut source = fixture();
+    Arc::get_mut(&mut source.graph)
+        .unwrap()
+        .transitions
+        .get_mut(&3)
+        .unwrap()
+        .flags |= SYNC;
+    let mut driver = SavedDriver::new_runtime(source.definition().0, source.graph, 0);
+    let mut out = Frame::default();
+    assert!(driver.enter(22, 1, &mut out));
+    assert!(!driver.can_control(23, 22));
+    assert!(driver.enter(23, 3, &mut out));
+    assert!(driver.can_control(23, 22));
+    assert!(driver.enter(23, 1, &mut out));
+    assert!(!driver.can_control(23, 22));
+}
+
+#[test]
 fn implicit_play_and_stop_follow_each_entering_actor() {
     let mut driver = fixture();
+    Arc::get_mut(&mut driver.graph).unwrap().flags = CONTROL_ACTIVE_ACTORS;
     driver.set_actor(23, 802);
     driver.mirrored.insert(23);
     let play = |actor, clip| Action::Animate {

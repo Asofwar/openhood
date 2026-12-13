@@ -76,6 +76,7 @@ fn queue_graph(guid: u64, key: Tgi, priority: i32, clip: Option<Tgi>) -> u32 {
             empty_states.insert(2);
         }
         Ok(Some(Arc::new(GraphDefinitions {
+            flags: 0,
             name: 123,
             actors: [4].into(),
             parameters: Default::default(),
