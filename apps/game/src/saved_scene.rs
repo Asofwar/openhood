@@ -39,6 +39,7 @@ mod clocks;
 mod created_models;
 mod hud;
 mod particles;
+mod pick;
 mod sims;
 mod window;
 
@@ -84,6 +85,7 @@ struct LiveSceneSources {
     sims: oh_scriptcore::sim_frame::VisitSimFrameV2,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV1,
     particles: particles::Source,
+    pick: pick::Source,
     focus: GetLotFocusV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     camera: GetSavedCameraV1,
@@ -129,6 +131,7 @@ impl LiveSceneSources {
             sims: sims::load(library)?,
             created_models: created_models::load(library)?,
             particles,
+            pick: pick::Source::load(library)?,
             focus,
             clocks,
             camera,
@@ -806,6 +809,17 @@ impl SavedSceneRenderer {
             .filter(|window| window.lot == lot_id && matches!(live, Some((_, Some(_)))))
             .map(window::Surface::lock)
             .transpose()?;
+        let pick = match live {
+            Some((sources, _))
+                if scene_visible
+                    && viewport
+                        .as_deref()
+                        .is_some_and(window::Viewport::interactive) =>
+            {
+                sources.pick.request()?
+            }
+            _ => None,
+        };
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let focus = sims.prepare(
             live.map(|(sources, _)| sources.sims),
@@ -845,6 +859,7 @@ impl SavedSceneRenderer {
             )?,
             None => None,
         };
+        lot.set_pick_cursor(pick.as_ref().map(|request| request.uv));
         let submission = live
             .and_then(|(sources, _)| sources.submission)
             .map(Submission::begin);
@@ -866,6 +881,9 @@ impl SavedSceneRenderer {
         drop(submission);
         finish_gpu_work(&self.device, validation)?;
         let (status, _) = frame.context("draw the active saved lot")?;
+        if let Some(request) = pick {
+            request.publish(lot.picked()?)?;
+        }
         if live.is_some() {
             sims.report_completed(lot_id, status.actors_drawn);
             self.particles.report_completed(lot_id);

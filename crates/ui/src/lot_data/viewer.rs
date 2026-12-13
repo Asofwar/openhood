@@ -73,6 +73,7 @@ struct WorldTerrainShadow {
 struct WorldContextMesh {
     mesh: GpuMesh,
     bounds: [[f32; 3]; 2],
+    lot: Option<u64>,
 }
 
 struct SeaSurface {
@@ -128,7 +129,11 @@ impl WorldContextMesh {
                 [min, max]
             },
         );
-        Self { mesh, bounds }
+        Self {
+            mesh,
+            bounds,
+            lot: None,
+        }
     }
 
     fn batch_if_visible(&self, visible: impl Fn([[f32; 3]; 2]) -> bool) -> Option<StaticBatch<'_>> {
@@ -406,6 +411,7 @@ pub struct OpenLot {
     /// Installed world for lighting and surroundings; a saved lot's base world.
     context_world: Option<PathBuf>,
     world_origin: Option<[f32; 3]>,
+    picking: picking::ScenePicking,
     wall_cutaway_focus: Option<[f32; 3]>,
     lot_extent: [f32; 2],
     terrain_elevation: Option<TerrainElevation>,
@@ -1371,6 +1377,7 @@ fn prepare_open_lot(
     Ok(OpenLot {
         context_world,
         world_origin,
+        picking: picking::ScenePicking::new(installed_lot_instance),
         wall_cutaway_focus: None,
         lot_extent: [width, depth],
         terrain_elevation,
@@ -1805,7 +1812,9 @@ fn upload_neighborhood_lods(
                     .collect();
                 preview.set_baked_lot_ao(device, &mut mesh, &ao)?;
             }
-            Ok(WorldContextMesh::new(mesh, &model.mesh))
+            let mut surface = WorldContextMesh::new(mesh, &model.mesh);
+            surface.lot = Some(model.instance);
+            Ok(surface)
         })();
         match result {
             Ok(mesh) => models.push(mesh),
@@ -1893,8 +1902,11 @@ fn read_live_paint(
 }
 
 mod created_models;
+mod picking;
 pub use super::objects::ClockPose;
 pub use created_models::CreatedModel;
+use picking::Surface;
+pub use picking::{SceneHit, SceneHitKind};
 
 // Detail traversal starts at ground level and ends at the first missing root.
 fn detail_roots(levels: &[LevelSpec], lowest: i32) -> impl Iterator<Item = u32> + '_ {
@@ -2266,6 +2278,7 @@ impl OpenLot {
     /// Drops both the GPU geometry and the corresponding simulation snapshot.
     pub fn remove_actor(&mut self, id: u32) {
         self.characters.remove(&id);
+        self.picking.actors.remove(&id);
         self.scene.remove_character(id);
     }
 
@@ -2398,6 +2411,7 @@ impl OpenLot {
         camera: &CameraView,
         (options, particles): (&LotFrameOptions, Option<&oh_render::preview::ParticlePass>),
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.picking.begin_frame();
         self.advance_lot_lighting(camera, options)?;
         self.refresh_interior_lightmaps(gpu, preview)?;
         let solver = self.lot_lighting.as_ref().map(|job| {
@@ -2445,6 +2459,7 @@ impl OpenLot {
                 + self.neighborhood_lods.len(),
         );
         surfaces.push(terrain);
+        self.picking.surface(Surface::LotTerrain);
         if options.view == BuildingView::SavedExterior {
             let shell = self
                 .saved_exterior
@@ -2454,6 +2469,7 @@ impl OpenLot {
                 mesh: &shell.mesh,
                 parts: None,
             });
+            self.picking.surface(Surface::Shell);
         } else if let Some((structures, mesh)) = &self.structures {
             structures.visible_parts_with_focus(
                 camera.eye(),
@@ -2466,6 +2482,7 @@ impl OpenLot {
                 mesh,
                 parts: Some(&self.visible_parts),
             });
+            self.picking.surface(Surface::Structure);
         }
         let selected = match options.view {
             BuildingView::SavedExterior => Some(&[][..]),
@@ -2496,6 +2513,7 @@ impl OpenLot {
                     .is_none_or(|(levels, frame)| levels.contains(&frame.level))
             {
                 surfaces.push(StaticBatch { mesh, parts: None });
+                self.picking.surface(Surface::Actor(id));
                 actors_drawn += 1;
             }
         }
@@ -2652,9 +2670,13 @@ impl OpenLot {
         });
         let has_reflection_probe =
             captured_probe.is_some() || self.object_gpu.has_reflection_probe();
-        let (prepared, prepared_casters) =
-            self.object_gpu
-                .prepare_with_terrain_shadow(gpu, preview, &frame, casters.as_ref())?;
+        let (prepared, prepared_casters) = self.object_gpu.prepare_with_terrain_shadow(
+            gpu,
+            preview,
+            &frame,
+            casters.as_ref(),
+            self.picking.placements(),
+        )?;
         let mut world_terrain_shadow_casters = 0;
         let terrain_shadow = world_shadow
             .zip(prepared_casters)
@@ -2704,17 +2726,21 @@ impl OpenLot {
         let distant_world_terrain_mesh_draws = surfaces.len() - overlap_end;
         let world_terrain_mesh_draws = surfaces.len() - local_surface_count;
         let local_and_terrain_count = surfaces.len();
-        surfaces.extend(
-            self.neighborhood_lods
-                .iter()
-                .filter_map(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))),
-        );
+        self.picking.world_terrain(local_and_terrain_count);
+        surfaces.extend(self.neighborhood_lods.iter().filter_map(|mesh| {
+            let batch = mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))?;
+            self.picking.surface(Surface::Neighbor(mesh.lot));
+            Some(batch)
+        }));
         let neighborhood_lod_draws = surfaces.len() - local_and_terrain_count;
         let streets = self
             .streets
             .as_ref()
             .and_then(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds)));
         let streets_drawn = streets.is_some();
+        if streets_drawn {
+            self.picking.surface(Surface::Street);
+        }
         surfaces.extend(streets);
         let sea = self
             .sea
@@ -2725,26 +2751,28 @@ impl OpenLot {
                     .batch_if_visible(|bounds| camera.aabb_visible(bounds))
             });
         let sea_surface_drawn = sea.is_some();
+        if sea_surface_drawn {
+            self.picking.surface(Surface::Sea);
+        }
         surfaces.extend(sea);
         let instances =
             prepared.scene_instances_with_individual_draws(self.individual_object_draws);
         let object_draw_calls = instances.draw_calls();
+        let batches = SceneBatches {
+            surfaces: &surfaces,
+            objects: Some(instances),
+        };
+        let probe = exterior_probe.map(|probe| &probe.target);
         let timing = renderer.draw_with_particles(
             gpu,
             preview,
             target,
-            (
-                camera,
-                self.probe_yaw,
-                exterior_probe.map(|probe| &probe.target),
-                terrain_shadow,
-            ),
-            &SceneBatches {
-                surfaces: &surfaces,
-                objects: Some(instances),
-            },
+            (camera, self.probe_yaw, probe, terrain_shadow),
+            &batches,
             (options.light, particles),
         )?;
+        self.picking
+            .submit(gpu, preview, (camera, target.size, probe), &batches)?;
         let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
             actors_drawn,

@@ -1764,6 +1764,11 @@ fn native_forwarder(
             &[Scalar("u32")],
             "crate::windows::custom_control_id(_arg0)",
         ),
+        ("ScriptCore.UIManager", "UIManager_GetPickInfoImpl") => (
+            Void,
+            &[Scalar("u32"), Pointer, Pointer, Pointer, Pointer, Pointer, Pointer, Pointer],
+            "unsafe { crate::windows::pick::get(_arg0, [_arg1, _arg2, _arg3, _arg4, _arg5, _arg6, _arg7]) };",
+        ),
         ("ScriptCore.UIManager", "UIManager_GetChildByIDImpl") => (
             Scalar("u32"),
             &[Scalar("u32"), Scalar("u32"), Scalar("i8")],
@@ -3697,6 +3702,30 @@ mod tests {
             let source = generate_stubs(&json!([row]).to_string()).unwrap().rust_source;
             assert!(source.contains(call), "{entry}");
         }
+    }
+
+    #[test]
+    fn scene_pick_requires_a_window_and_seven_output_pointers() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "UIManager_GetPickInfoImpl",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.UIManager");
+        declaration["arguments"] = json!([
+            {"name":"window", "kind":"u32"}, {"name":"x", "kind":"ptr"},
+            {"name":"y", "kind":"ptr"}, {"name":"object", "kind":"ptr"},
+            {"name":"type", "kind":"ptr"}, {"name":"world", "kind":"ptr"},
+            {"name":"display", "kind":"ptr"}, {"name":"cas", "kind":"ptr"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "windows::pick::get(_arg0, [_arg1, _arg2, _arg3, _arg4, _arg5, _arg6, _arg7])"
+        ));
+        declaration["arguments"][3]["kind"] = json!("u64");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]

@@ -104,6 +104,7 @@ impl<'a> CachePlan<'a> {
         frame: &'a ObjectFrame,
         (capacity, budget): (usize, u64),
         transforms: &mut Vec<Instance>,
+        mut placements: Option<&mut Vec<usize>>,
     ) -> DrawPlan {
         let mut plan = DrawPlan::default();
         for group in &frame.groups {
@@ -144,6 +145,13 @@ impl<'a> CachePlan<'a> {
                     .or_insert_with(|| frame.planned_image(image));
             }
             let start = transforms.len() as u32;
+            if let Some(indices) = placements.as_deref_mut() {
+                indices.extend(
+                    group.instances[..count]
+                        .iter()
+                        .map(|instance| instance.placement_index),
+                );
+            }
             transforms.extend(
                 group
                     .instances
@@ -270,7 +278,7 @@ impl LotObjectGpu {
         renderer: &PreviewRenderer,
         frame: &ObjectFrame,
     ) -> Result<PreparedObjectDraw<'_>> {
-        let (draw, _) = self.prepare_with_terrain_shadow(gpu, renderer, frame, None)?;
+        let (draw, _) = self.prepare_with_terrain_shadow(gpu, renderer, frame, None, None)?;
         Ok(draw)
     }
 
@@ -280,6 +288,7 @@ impl LotObjectGpu {
         renderer: &PreviewRenderer,
         frame: &ObjectFrame,
         shadow: Option<&ObjectFrame>,
+        placements: Option<&mut Vec<usize>>,
     ) -> Result<(PreparedObjectDraw<'_>, Option<PreparedObjectDraw<'_>>)> {
         let (device, queue) = gpu;
         let transform_bytes = InstanceBuffer::allocation_bytes(self.capacity, false)?;
@@ -293,7 +302,7 @@ impl LotObjectGpu {
         self.transforms.clear();
         self.shadow_transforms.clear();
         let limits = (self.capacity, self.budget);
-        let mut main = shared.draw(frame, limits, &mut self.transforms);
+        let mut main = shared.draw(frame, limits, &mut self.transforms, placements);
         // Main-view atlas frames have priority over additional shadow casters.
         let has_billboards = self.buffer.supports_billboards();
         let fits_billboards = |bytes: u64| {
@@ -306,7 +315,8 @@ impl LotObjectGpu {
         if main_billboards {
             shared.bytes += billboard_bytes;
         }
-        let shadow = shadow.map(|frame| shared.draw(frame, limits, &mut self.shadow_transforms));
+        let shadow =
+            shadow.map(|frame| shared.draw(frame, limits, &mut self.shadow_transforms, None));
         let need_billboards = main_billboards
             || (self
                 .shadow_transforms
@@ -758,14 +768,31 @@ mod tests {
             bytes: 0,
         };
         let mut camera_transforms = Vec::new();
-        let main = cache.draw(&main_frame, (1, u64::MAX), &mut camera_transforms);
+        let mut placements = Vec::new();
+        let main = cache.draw(
+            &main_frame,
+            (1, u64::MAX),
+            &mut camera_transforms,
+            Some(&mut placements),
+        );
+        assert_eq!(
+            placements,
+            [main_frame.groups[0].instances[0].placement_index]
+        );
         let budget = cache.bytes;
         let mut caster_transforms = Vec::new();
-        let shared = cache.draw(&main_frame, (1, budget), &mut caster_transforms);
+        let shared = cache.draw(&main_frame, (1, budget), &mut caster_transforms, None);
         assert_eq!(shared.stats.omitted_by_budget, 0);
         assert_eq!(caster_transforms.len(), 1);
         caster_transforms.clear();
-        let shadow = cache.draw(&extra_caster, (1, budget), &mut caster_transforms);
+        let mut omitted = Vec::new();
+        let shadow = cache.draw(
+            &extra_caster,
+            (1, budget),
+            &mut caster_transforms,
+            Some(&mut omitted),
+        );
+        assert!(omitted.is_empty());
         assert_eq!(shadow.stats.omitted_by_budget, 1);
         assert!(caster_transforms.is_empty());
         assert_eq!(camera_transforms.len(), 1);

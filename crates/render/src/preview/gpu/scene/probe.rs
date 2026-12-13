@@ -331,7 +331,7 @@ impl SceneProbe {
         }))
     }
 
-    pub(super) fn captured_cube(&self) -> Option<&GpuCube> {
+    pub(in crate::preview::gpu) fn captured_cube(&self) -> Option<&GpuCube> {
         self.cube.as_deref()
     }
 

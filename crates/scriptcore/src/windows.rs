@@ -8,6 +8,7 @@ mod hud;
 mod image_frame;
 mod images;
 pub(crate) mod map_tags;
+pub(crate) mod pick;
 mod text;
 mod thumbnails;
 mod tick;
@@ -235,6 +236,8 @@ struct Window {
     scene_manager: bool,
     /// `UIManager_GetCustomControlIDImpl` (`0x77A660`).
     custom: u32,
+    /// Only a SceneWindow owns a pick record. Lookup references do not own it.
+    scene_pick: Option<Box<pick::Snapshot>>,
     /// Created by a factory that the script registered for this class id
     /// (`0x7E3BF0`, window class `0x7E3020`).
     factory: bool,
@@ -621,6 +624,7 @@ impl Window {
             icon_button: false,
             scene_manager: false,
             custom: 0,
+            scene_pick: None,
             factory: false,
             loaded: false,
             attached: false,
@@ -2162,8 +2166,8 @@ pub(crate) fn init_ui_hierarchy() {
 /// `UIManager_GetChildByIDImpl` (`0x77A7D0`) searches the children with
 /// `0x514100` and returns 0 for a handle without a live window. TS3W's
 /// native UI host also gives the main window children that no script call
-/// creates, among them the scene window (`0x034B248B`). The headless host
-/// creates none of them: this is an OpenHood decision.
+/// creates, among them the scene window (`0x034B248B`). Only the scene
+/// initializer adds that window to the tree.
 pub(crate) fn child_by_id(handle: u32, id: u32, recursive: bool) -> u32 {
     let mut registry = lock(&WINDOWS);
     let child = registry.child(handle, id, recursive);
@@ -3681,6 +3685,7 @@ fn init_scene_with(
         let window = registry.windows.get_mut(&scene)?;
         window.custom = SCENE_CUSTOM_CONTROL;
         window.scene_manager = true;
+        window.scene_pick = Some(Box::default());
         scene
     };
     // Slot `0xDC` (`0x514FA0`) and slot `0xF0` (`0x5150B0`) of the main

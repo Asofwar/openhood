@@ -429,6 +429,11 @@ impl LotObjects {
         }
     }
 
+    pub(super) fn pick_owner(&self, index: usize) -> Option<(u64, u32)> {
+        let placement = self.placements.get(index)?;
+        Some((placement.native_id.unwrap_or_default(), placement.level))
+    }
+
     pub(super) fn set_focus_visibility(&mut self, visible: bool) {
         self.focus_visible = visible;
     }

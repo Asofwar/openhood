@@ -41,6 +41,11 @@ const CARRIAGEWAY: usize = 0;
 const JUNCTION: usize = 1;
 const SIDEWALK: usize = 2;
 
+/// Each visible texture set retains all three ranges, including empty junctions.
+pub(in crate::lot_data) fn is_sidewalk(part: usize) -> bool {
+    part % 3 == SIDEWALK
+}
+
 pub(in crate::lot_data) struct PreparedRoads {
     pub mesh: PreparedMesh,
     /// Marked carriageway, plain asphalt and sidewalk, matching the draw ranges.

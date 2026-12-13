@@ -127,6 +127,10 @@ impl Viewport {
         self.manual = camera.filter(|_| profile_target.is_none());
     }
 
+    pub(super) fn interactive(&self) -> bool {
+        self.manual.is_some()
+    }
+
     pub(super) fn selected_actor(&self) -> Option<u64> {
         self.follow.as_ref()?.selected
     }
@@ -515,10 +519,12 @@ mod tests {
             })
         };
         let mut viewport = Viewport::default();
+        assert!(!viewport.interactive());
         viewport.attach_camera(camera(), Some(2400));
-        assert!(viewport.manual.is_none());
+        assert!(!viewport.interactive());
         assert!(PUBLISHED.lock().unwrap().is_empty());
         viewport.attach_camera(camera(), None);
+        assert!(viewport.interactive());
         let manual = viewport.manual.as_mut().unwrap();
         let view = CameraView::look_at([0., 2., 8.], [0., 2., 0.], 1., [0.25, 40.])?;
         let planes = ScreenCameraPlanes {
