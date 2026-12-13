@@ -1113,6 +1113,25 @@ pub(crate) fn object_set_never_fade(guid: u64, enabled: bool) {
     }
 }
 
+pub(crate) fn trace_scratch_owner(guid: u64) {
+    let Ok(readers) = READERS.lock() else { return };
+    let Some(reader) = readers.active.as_ref() else {
+        return;
+    };
+    let Some(obj) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h))
+    else {
+        eprintln!("SCRATCH_OWNER {guid:016X} missing");
+        return;
+    };
+    eprintln!(
+        "SCRATCH_OWNER {guid:016X} catalog={:?} visual={:?} model={} lot={:016X}",
+        obj.catalog, obj.visual, obj.spatial.model, obj.group
+    );
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn object_remove_visual_override(guid: u64, kind: u16) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
