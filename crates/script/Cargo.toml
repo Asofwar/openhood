@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 rust-version = "1.85"
 
+[features]
+test-clock = []
+
 [dependencies]
 mlua = { version = "0.11", features = ["lua54", "vendored"] }
 oh-world = { path = "../world" }

@@ -221,16 +221,34 @@ fn restoring_an_executing_action_keeps_its_original_completion_and_effect() -> a
     let ticket = original
         .household
         .enqueue_selected(actions::REST.0, actions::REST.1)?;
+    let nav = demo::courtyard_navigation(original.lot())?;
+    let mut effects = Vec::new();
     for _ in 0..1_200 {
-        original.tick()?;
+        // The script runs within one simulation tick. A paused test worker
+        // must not consume its Lua time budget while preparing the checkpoint.
+        original.household.scene_mut().tick(&nav, |source, state| {
+            let result = oh_script::evaluate_at_elapsed(source, state, Duration::ZERO);
+            if let Ok(effect) = &result {
+                effects.push((
+                    state.actor,
+                    state.target,
+                    effect.energy_delta,
+                    effect.care_delta,
+                ));
+            }
+            result
+        })?;
         if original.household.scene().phase(2) == Some((ticket, Phase::Executing)) {
             break;
         }
     }
     assert_eq!(
         original.household.scene().phase(2),
-        Some((ticket, Phase::Executing))
+        Some((ticket, Phase::Executing)),
+        "events before checkpoint: {:?}",
+        original.household.scene_mut().take_events()
     );
+    assert_eq!(effects, [(2, actions::REST.1, 20, 0)]);
     for _ in 0..20 {
         original.tick()?;
     }
@@ -253,7 +271,9 @@ fn restoring_an_executing_action_keeps_its_original_completion_and_effect() -> a
         }
         anyhow::bail!("saved action did not finish")
     };
-    assert_eq!(finish(&mut original)?, finish(&mut restored)?);
+    let expected = finish(&mut original)?;
+    assert_eq!(expected.2, None, "the completed action releases the bench");
+    assert_eq!(expected, finish(&mut restored)?);
     let mut invalid: serde_json::Value = oh_save::read(&path)?;
     invalid["household"]["scene"]["reservations"][actions::REST.1.to_string()][0] = 99.into();
     oh_save::write(&path, &invalid)?;

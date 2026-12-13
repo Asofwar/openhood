@@ -37,6 +37,24 @@ pub enum ScriptError {
 ///
 /// The caller owns validation and publication of world state. Lua returns a proposal.
 pub fn evaluate(source: &str, state: Snapshot) -> Result<Change, ScriptError> {
+    evaluate_timed(source, state, |start| start.elapsed())
+}
+
+/// Evaluates one action with a fixed elapsed time supplied by a test fixture.
+#[cfg(any(test, feature = "test-clock"))]
+pub fn evaluate_at_elapsed(
+    source: &str,
+    state: Snapshot,
+    elapsed: Duration,
+) -> Result<Change, ScriptError> {
+    evaluate_timed(source, state, move |_| elapsed)
+}
+
+fn evaluate_timed(
+    source: &str,
+    state: Snapshot,
+    elapsed: impl Fn(Instant) -> Duration + Copy + 'static,
+) -> Result<Change, ScriptError> {
     if source.len() > MAX_SOURCE {
         return Err(ScriptError::SourceLimit);
     }
@@ -62,7 +80,7 @@ pub fn evaluate(source: &str, state: Snapshot) -> Result<Change, ScriptError> {
         HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
         move |_, _| {
             executed.set(executed.get() + HOOK_INTERVAL);
-            if executed.get() >= MAX_INSTRUCTIONS || start.elapsed() >= MAX_TIME {
+            if executed.get() >= MAX_INSTRUCTIONS || elapsed(start) >= MAX_TIME {
                 limit.set(true);
                 return Err(mlua::Error::RuntimeError("action execution limit".into()));
             }
@@ -76,7 +94,7 @@ pub fn evaluate(source: &str, state: Snapshot) -> Result<Change, ScriptError> {
         .set_mode(ChunkMode::Text)
         .set_environment(environment)
         .eval::<Value>();
-    if expired.get() || start.elapsed() >= MAX_TIME {
+    if expired.get() || elapsed(start) >= MAX_TIME {
         return Err(ScriptError::ExecutionLimit);
     }
     match result.map_err(lua_error)? {
@@ -125,5 +143,36 @@ fn lua_error(error: mlua::Error) -> ScriptError {
     match error {
         mlua::Error::MemoryError(_) => ScriptError::MemoryLimit,
         error => ScriptError::Lua(error.to_string().chars().take(200).collect()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_deadline_also_applies_to_actions_shorter_than_one_hook_interval() {
+        let state = Snapshot {
+            actor: 1,
+            target: 2,
+            energy: 35,
+            care: 0,
+        };
+        let action = "return { version = 1, energy_delta = 20 }";
+        let just_before = MAX_TIME - Duration::from_nanos(1);
+        assert_eq!(
+            evaluate_at_elapsed(action, state, just_before)
+                .unwrap()
+                .energy_delta,
+            20
+        );
+        assert!(matches!(
+            evaluate_at_elapsed(action, state, MAX_TIME),
+            Err(ScriptError::ExecutionLimit)
+        ));
+        assert!(matches!(
+            evaluate_at_elapsed("while true do end", state, Duration::ZERO),
+            Err(ScriptError::ExecutionLimit)
+        ));
     }
 }
