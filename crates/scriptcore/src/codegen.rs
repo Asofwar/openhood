@@ -1454,6 +1454,9 @@ fn native_forwarder(
             ("ScriptCore.VisualEffect", "Swarm_StopVisualEffect") => (
                 Scalar("i8"), &[Scalar("u64"),Scalar("i32")], "crate::saved_native_reader::swarm::transition(_arg0, oh_world::native_objects::effect::EffectCommand::Stop{transition:_arg1})",
             ),
+            ("ScriptCore.VisualEffect", "Swarm_SetAutoDestroy") => (
+                Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::swarm::set_auto_destroy(_arg0, _arg1 as u8 != 0);",
+            ),
             ("ScriptCore.VisualEffect", "Swarm_SetEffectColorScale") => (
                 Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::swarm::set_color_scale(_arg0, crate::native::read_vector3(_arg1.0))",

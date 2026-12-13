@@ -389,6 +389,10 @@ impl Graph {
         }
     }
 
+    pub(super) fn accepts_parameters(&self) -> bool {
+        self.source.effect.flags & (1 << 8) == 0
+    }
+
     /// Whether any occurrence still emits, plays or shows something.
     pub(super) fn is_live(&self) -> bool {
         self.occurrences.iter().any(|o| match &o.child {
@@ -456,11 +460,15 @@ impl Graph {
                     };
                     emitter.advance(seconds, &frame, view, random, mixer, host)?;
                 }
-                Child::Sound {
-                    voice: Some(instance),
-                    ..
-                } => instance.update(mixer, seconds, world.map(|row| row[3])),
-                Child::Sound { voice: None, .. } => {}
+                Child::Sound { voice, .. } => {
+                    if let Some(instance) = voice {
+                        if instance.is_active(mixer) {
+                            instance.update(mixer, seconds, world.map(|row| row[3]));
+                        } else {
+                            *voice = None;
+                        }
+                    }
+                }
                 Child::Meta(meta) => {
                     let frame = meta::Frame {
                         pose,

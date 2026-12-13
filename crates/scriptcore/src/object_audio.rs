@@ -851,6 +851,10 @@ pub(crate) struct SwarmSoundInstance {
 }
 
 impl SwarmSoundInstance {
+    pub(crate) fn is_active(&self, mixer: &oh_audio::ObjectSounds) -> bool {
+        self.handle.is_some_and(|handle| mixer.is_active(handle))
+    }
+
     pub(crate) fn update(
         &mut self,
         mixer: &mut oh_audio::ObjectSounds,

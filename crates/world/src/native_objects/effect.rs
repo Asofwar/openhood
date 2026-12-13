@@ -10,6 +10,10 @@ pub const EFFECT_OBJECT: u32 = 0x2da1_8f83;
 pub struct Effect {
     pub name: String,
     started: bool,
+    /// Releasing the object leaves a playing scene effect to finish.
+    pub auto_destroy: bool,
+    /// A hide followed by a show between particle frames still stops a latched effect.
+    pub(super) hide_events: u32,
     /// The scene can suppress rendering while the emitter remains active.
     pub hidden: bool,
     /// The last colour scale sent to the effect (Swarm parameter 6).
@@ -27,6 +31,8 @@ impl Effect {
         Self {
             name,
             started: false,
+            auto_destroy: false,
+            hide_events: 0,
             hidden: false,
             color_scale: None,
         }
@@ -45,6 +51,11 @@ impl Effect {
 
     pub fn started(&self) -> bool {
         self.started
+    }
+
+    /// Number of hide notifications since the visual component was created.
+    pub fn hide_events(&self) -> u32 {
+        self.hide_events
     }
 
     /// Effect+0x18 bit zero gates publication, independently of the scene receiver.
@@ -140,6 +151,14 @@ impl NativeObjects {
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.color_scale = Some(scale);
         Some(())
+    }
+
+    /// Selects whether an active scene visual outlives disposal of this object.
+    pub fn set_effect_auto_destroy(&mut self, guid: u64, enabled: bool) -> Option<&Effect> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world.get_mut::<Effect>(entity)?.auto_destroy = enabled;
+        self.bump_revision();
+        self.world.get(entity)
     }
 
     pub fn effect_transition(&mut self, guid: u64, command: EffectCommand) -> Option<bool> {

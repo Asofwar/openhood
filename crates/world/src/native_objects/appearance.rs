@@ -727,6 +727,9 @@ impl NativeObjects {
                             self.world.get_mut::<super::effect::Effect>(message.entity)
                         {
                             effect.hidden = !shown;
+                            if !shown {
+                                effect.hide_events = effect.hide_events.wrapping_add(1);
+                            }
                         }
                     }
                     if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(message.entity) {
