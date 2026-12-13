@@ -160,23 +160,38 @@ struct CatalogOverrides<'a> {
     outfit: Option<Tgi>,
 }
 
+// Component lookups use the same folded FNV-1 ID as catalog properties.
+// Only the name is folded. Class names are case sensitive.
+fn override_id(name: &str) -> u32 {
+    name.bytes().fold(0x811c_9dc5u32, |hash, byte| {
+        hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
+    })
+}
+
 impl<'a> CatalogOverrides<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self> {
+        const SCRIPT_CLASS: u32 = 0xbe0e_9060;
+        const SCRIPT_UNREFRESHABLE: u32 = 0x4a7d_8096;
+        const RIG_KEY: u32 = 0x8415_534a;
+        const SIM_OUTFIT_KEY: u32 = 0xd290_37b8;
         let mut args = Self::default();
         for parameter in object_overrides::parse(bytes)? {
-            match (parameter.key, parameter.value) {
-                ("ScriptClass", Value::String(class)) if args.script_class.is_none() => {
+            match (override_id(parameter.key), parameter.value) {
+                (SCRIPT_CLASS, Value::String(class)) if args.script_class.is_none() => {
                     args.script_class = Some(class);
                 }
                 // Script tests for the typed property, even when its payload is zero.
-                ("scriptUnrefreshable", Value::Integer(_)) if !args.script_unrefreshable => {
+                (SCRIPT_UNREFRESHABLE, Value::Integer(_)) if !args.script_unrefreshable => {
                     args.script_unrefreshable = true;
                 }
-                ("rigKey", Value::Resource(key)) if args.rig.is_none() => args.rig = Some(key),
-                ("simOutfitKey", Value::Resource(key)) if args.outfit.is_none() => {
+                (RIG_KEY, Value::Resource(key)) if args.rig.is_none() => args.rig = Some(key),
+                (SIM_OUTFIT_KEY, Value::Resource(key)) if args.outfit.is_none() => {
                     args.outfit = Some(key);
                 }
-                (key, _) => anyhow::bail!("unsupported or duplicate catalog override {key}"),
+                _ => anyhow::bail!(
+                    "unsupported or duplicate catalog override {}",
+                    parameter.key
+                ),
             }
         }
         Ok(args)
@@ -489,6 +504,29 @@ mod tests {
             assert!(args.script_unrefreshable);
             assert!(args.script_class.is_none());
         }
+    }
+
+    #[test]
+    fn object_factory_matches_names_by_id_but_preserves_the_class_value() {
+        let mut data = 4_u32.to_le_bytes().to_vec();
+        data.extend(b"\0\x0bscriptClass\x06MyType");
+        data.extend(b"\x02\x13SCRIPTUNREFRESHABLE\0\0\0\0");
+        let key = Tgi {
+            type_id: types::SIMO,
+            group: 2,
+            instance: 12,
+        };
+        entry(&mut data, b"SIMOUTFITKEY", key);
+        entry(&mut data, b"RigKey", key);
+        let args = CatalogOverrides::parse(&data).unwrap();
+        assert_eq!(args.script_class, Some("MyType"));
+        assert!(args.script_unrefreshable);
+        assert_eq!(args.outfit, Some(key));
+        assert_eq!(args.rig, Some(key));
+
+        data[..4].copy_from_slice(&5_u32.to_le_bytes());
+        data.extend(b"\0\x0bSCRIPTCLASS\x06Sample");
+        assert!(CatalogOverrides::parse(&data).is_err());
     }
 
     #[test]
