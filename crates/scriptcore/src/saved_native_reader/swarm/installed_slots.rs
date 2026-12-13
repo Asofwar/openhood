@@ -268,7 +268,12 @@ fn installed_pet_slots_follow_three_trails_and_a_memory_on_the_same_actor() -> R
             let wanted = look_target::with_pose(reader, PARENT, |skeleton, pose| {
                 let sampled =
                     skeleton.apply_bone_morphs(pose.local().to_vec(), std::iter::empty())?;
-                let applied = crate::sim_frame::pose::apply_rotations(skeleton, sampled, &turns)?;
+                let applied = crate::sim_frame::pose::apply_joint_overrides(
+                    skeleton,
+                    sampled,
+                    &turns,
+                    &reader.look_at.translations(PARENT, handle),
+                )?;
                 let i = skeleton
                     .slot(table.named_slot(head).unwrap().bone_hash)
                     .context("target joint")?;
