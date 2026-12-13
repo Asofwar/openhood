@@ -26,11 +26,54 @@ fn material_grid_rounds_to_even_and_respects_the_world_edge() {
         .collect::<Vec<_>>();
     bytes.push(0);
     bytes.extend(1..17);
-    terrain.surface = Some(bytes);
+    terrain.surface = Some(surface::Map::Stored(bytes));
     assert_eq!(terrain.surface_at([1.5, 2.5]), Ok(11));
     assert_eq!(terrain.surface_at([0.5, 1.]), Ok(5));
     assert_eq!(terrain.surface_at([-0.51, 1.]), Ok(0));
     assert_eq!(terrain.surface_at([3.5, 0.]), Ok(0));
+    if let Some(surface::Map::Stored(bytes)) = &mut terrain.surface {
+        bytes[16] = 1;
+    }
+    assert_eq!(terrain.surface_at([0., 0.]), Err(Unsupported));
+}
+
+#[test]
+fn missing_world_map_rebuilds_the_cell_in_chunk_layer_order() -> anyhow::Result<()> {
+    fn words(bytes: &mut Vec<u8>, values: &[u32]) {
+        bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    let mut table = 12u16.to_le_bytes().to_vec();
+    words(&mut table, &[0, 256, 256, 1, 10, 3]);
+    for layer in 0..3 {
+        words(&mut table, &[types::DDS, 0, layer, 0, 0]);
+    }
+    words(&mut table, &[3, 12, 0, 4, 0, 22, 0]);
+    words(&mut table, &[1, 31, 0, 0, 256, 256, 0, 0, 3]);
+    table.extend([0, 2, 1]);
+    let mut paint = Vec::new();
+    words(&mut paint, &[0xa5ff_0300, 256, 256, 16, 16, 3, 3]);
+    words(&mut paint, &[5 + 4 * 256, 256]);
+    paint.push(0);
+    for tile in 0..256u16 {
+        paint.extend(tile.to_be_bytes());
+        paint.extend([1, 255]);
+    }
+    for (slot, weights) in [(1, [2, 3, 25, 128, 12]), (2, [0, 0, 25, 255, 13])] {
+        paint.resize(paint.len().next_multiple_of(4), 0);
+        words(&mut paint, &[264, 1]);
+        paint.extend([slot, 0, 0, 0]);
+        paint.extend(weights);
+        paint.extend([0; 251]);
+    }
+    let map = surface::Map::fallback(None, &table, || Ok(paint.clone()))?;
+    // The first two points straddle one percent, then a tie, an early
+    // majority and a heavier lower layer. The next tile has no overlay.
+    for (x, expected) in [(0, 12), (1, 4), (2, 4), (3, 4), (4, 22), (16, 12), (256, 0)] {
+        assert_eq!(map.sample([x, 0]), Ok(expected));
+    }
+    paint.pop();
+    assert!(surface::Map::fallback(None, &table, || Ok(paint)).is_err());
+    Ok(())
 }
 
 #[test]

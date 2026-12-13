@@ -2295,6 +2295,10 @@ fn native_forwarder(
                 Scalar("i32"), &[Scalar("f32"), Scalar("f32"), Scalar("i32")],
                 "crate::saved_native_reader::terrain_type(_arg0, _arg1, _arg2)",
             ),
+            ("ScriptCore.World", "World_GetTerrainSurfaceTypeImpl") => (
+                Scalar("i32"), &[Scalar("f32"), Scalar("f32"), Scalar("i32")],
+                "crate::saved_native_reader::rooms::terrain_surface::index(_arg0, _arg1, _arg2)",
+            ),
             ("ScriptCore.World", "World_IsPositionOutsideImpl") => (
                 Scalar("i8"), &[AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::is_position_outside(crate::native::read_vector3(_arg0.0))",
@@ -6990,6 +6994,12 @@ mod tests {
                 "i8",
                 &["u64", "aggregate:12", "i32", "u16"],
                 "features::has",
+            ),
+            (
+                "GetTerrainSurfaceType",
+                "i32",
+                &["f32", "f32", "i32"],
+                "terrain_surface::index",
             ),
             (
                 "GetFloorFeatureMask",

@@ -1,5 +1,7 @@
 //! PC world terrain texture table and block-compressed paint masks.
 
+use std::{borrow::Cow, ops::Range};
+
 use oh_dbpf::Tgi;
 
 use super::{Error, Reader};
@@ -16,6 +18,9 @@ pub struct LayerTable {
     /// Vertical extent of the world in metres.
     pub max_height: u32,
     pub textures: Vec<Tgi>,
+    /// Explicit material IDs, present when reading the full version 12 table.
+    /// Version 11 worlds instead look up each texture in the brush catalog.
+    pub materials: Option<Vec<u32>>,
 }
 
 /// Reads the common v11/v12 terrain table prefix.
@@ -64,6 +69,7 @@ fn read_layer_table(reader: &mut Reader<'_>) -> Result<(u16, LayerTable), Error>
             spacing,
             max_height,
             textures,
+            materials: None,
         },
     ))
 }
@@ -78,16 +84,18 @@ pub struct PaintChunk<'a> {
 /// Reads the v11/v12 texture table and length-prefixed chunk records in stored order.
 pub fn parse_chunk_table(bytes: &[u8]) -> Result<(LayerTable, Vec<PaintChunk<'_>>), Error> {
     let mut reader = Reader::new(bytes, "world terrain chunk table");
-    let (version, table) = read_layer_table(&mut reader)?;
+    let (version, mut table) = read_layer_table(&mut reader)?;
     if version == 12 {
         let count = reader.count()?;
         if count != table.textures.len() {
             return Err(Error::Invalid("world terrain layer metadata count"));
         }
+        let mut materials = Vec::with_capacity(count);
         for _ in 0..count {
-            reader.skip(4)?;
+            materials.push(reader.word()?);
             super::skip_utf16(&mut reader)?;
         }
+        table.materials = Some(materials);
     }
     let count = reader.count()?;
     if count == 0 || count > reader.remaining().len() / 32 {
@@ -137,7 +145,8 @@ pub struct BlendMap<'a> {
     pub size: [u32; 2],
     tile_size: [u32; 2],
     tiles_per_row: u32,
-    layers: Vec<Vec<(u16, &'a [u8])>>,
+    bytes: Cow<'a, [u8]>,
+    layers: Vec<Vec<(u16, Range<usize>)>>,
 }
 
 impl BlendMap<'_> {
@@ -157,13 +166,32 @@ impl BlendMap<'_> {
         let Ok(index) = records.binary_search_by_key(&tile, |record| record.0) else {
             return Some(0);
         };
-        let mask = records[index].1;
+        let mask = self.bytes.get(records[index].1.clone())?;
         if mask.len() == 1 {
             return mask.first().copied();
         }
         let index = (z % tile_height * tile_width + x % tile_width) as usize;
         mask.get(index).copied()
     }
+}
+
+/// Keep the sparse tile index with its original payload for repeated
+/// point queries. No per-tile allocation or expansion of uniform tiles.
+pub fn owned_blend_map(bytes: Vec<u8>) -> Result<BlendMap<'static>, Error> {
+    let BlendMap {
+        size,
+        tile_size,
+        tiles_per_row,
+        layers,
+        ..
+    } = parse_blend_map(&bytes)?;
+    Ok(BlendMap {
+        size,
+        tile_size,
+        tiles_per_row,
+        layers,
+        bytes: Cow::Owned(bytes),
+    })
 }
 
 /// Reads a PC v3 blend map. Block headers are little endian and tile ordinals are big endian.
@@ -206,6 +234,7 @@ pub fn parse_blend_map(bytes: &[u8]) -> Result<BlendMap<'_>, Error> {
             return Err(Error::Invalid("world terrain blend map tile count"));
         }
         let block = reader.take(block_size)?;
+        let end = bytes.len() - reader.remaining().len();
         let mut layer = Reader::new(block, "world terrain blend layer");
         let [texture_index] = layer.array()?;
         if usize::from(texture_index) != index || layer.remaining().len() / 4 < records {
@@ -225,7 +254,9 @@ pub fn parse_blend_map(bytes: &[u8]) -> Result<BlendMap<'_>, Error> {
             {
                 return Err(Error::Invalid("world terrain blend tile ordinal"));
             }
-            tiles.push((tile, layer.take(sample_count)?));
+            let offset = end - layer.remaining().len();
+            layer.take(sample_count)?;
+            tiles.push((tile, offset..offset + sample_count));
         }
         if !layer.remaining().is_empty() {
             return Err(Error::Invalid("world terrain blend layer size"));
@@ -238,6 +269,7 @@ pub fn parse_blend_map(bytes: &[u8]) -> Result<BlendMap<'_>, Error> {
         return Err(Error::Invalid("world terrain blend map trailer"));
     }
     Ok(BlendMap {
+        bytes: Cow::Borrowed(bytes),
         size,
         tile_size,
         tiles_per_row,
@@ -313,7 +345,8 @@ mod tests {
         newer.extend(65u16.to_le_bytes());
         words(&mut newer, &[0, 0]);
         newer.extend_from_slice(&table[prefix_size..]);
-        let (_, chunks) = parse_chunk_table(&newer).unwrap();
+        let (data, chunks) = parse_chunk_table(&newer).unwrap();
+        assert_eq!(data.materials, Some(vec![12, 0]));
         assert_eq!(chunks[0].layers, [1, 0]);
         newer[prefix_size] = 1;
         assert!(parse_chunk_table(&newer).is_err());
@@ -344,6 +377,9 @@ mod tests {
         assert_eq!(map.sample(1, [18, 3]), Some(50));
         assert_eq!(map.sample(1, [32, 0]), None);
         assert_eq!(map.sample(2, [0, 0]), None);
+        let owned = owned_blend_map(paint.clone()).unwrap();
+        assert_eq!(owned.sample(1, [18, 3]), Some(50));
+        assert_eq!(owned.sample(0, [16, 3]), Some(255));
         paint[overlay_offset] -= 1;
         assert!(parse_blend_map(&paint).is_err());
     }

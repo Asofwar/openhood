@@ -14,13 +14,15 @@ use oh_formats::{
 
 type Vector = [f32; 3];
 
+pub(crate) mod surface;
+
 /// Immutable collision blocks of the mounted world, in row-major order.
 #[derive(Default)]
 pub(crate) struct Terrain {
     size: [usize; 2],
     max_height: u32,
     blocks: Vec<Block>,
-    surface: Option<Vec<u8>>,
+    surface: Option<surface::Map>,
 }
 
 struct Block {
@@ -37,11 +39,21 @@ struct Hit {
 }
 
 impl Terrain {
-    /// Resolve whole blocks from the active package first, then the base world.
+    #[cfg(test)]
     pub(crate) fn read(
         saved: &Package,
         installed: &Package,
         map: &WorldHeightmap,
+    ) -> anyhow::Result<Self> {
+        Self::read_named(saved, installed, map, None)
+    }
+
+    /// Resolve whole blocks from the active package first, then the base world.
+    pub(crate) fn read_named(
+        saved: &Package,
+        installed: &Package,
+        map: &WorldHeightmap,
+        world_name: Option<&str>,
     ) -> anyhow::Result<Self> {
         const SURFACE: Tgi = Tgi {
             type_id: types::LOT_TERRAIN_PAINT,
@@ -54,7 +66,9 @@ impl Terrain {
                 e.tgi == SURFACE
                     || matches!(
                         e.tgi.type_id,
-                        world_ground::TEXTURES | types::WORLD_TERRAIN_COLLISION
+                        world_ground::TEXTURES
+                            | types::WORLD_TERRAIN_COLLISION
+                            | types::WORLD_TERRAIN_PAINT
                     )
             }) {
                 entries.insert(entry.tgi, (package, entry));
@@ -68,11 +82,12 @@ impl Terrain {
                 .read(entry)
                 .with_context(|| format!("read terrain resource {key}"))
         };
-        let table = world_ground::parse_layer_table(&resource(Tgi {
+        let table_bytes = resource(Tgi {
             type_id: world_ground::TEXTURES,
             group: 0,
             instance: 1,
-        })?)?;
+        })?;
+        let table = world_ground::parse_layer_table(&table_bytes)?;
         let dims = table.size.map(|x| x as usize);
         ensure!(
             table.spacing == 1
@@ -96,26 +111,33 @@ impl Terrain {
                 blocks.push(Block::new(chunk));
             }
         }
+        // A damaged surface resource affects material queries only. The
+        // world can still use the independently decoded collision blocks.
+        let surface = if entries.contains_key(&SURFACE) {
+            resource(SURFACE).map(|bytes| surface::Map::Stored(bytes.into_owned()))
+        } else {
+            surface::Map::fallback(world_name, &table_bytes, || {
+                resource(Tgi {
+                    type_id: types::WORLD_TERRAIN_PAINT,
+                    ..SURFACE
+                })
+                .map(|bytes| bytes.into_owned())
+            })
+        };
         Ok(Self {
             size,
             max_height: table.max_height,
             blocks,
-            // A missing or damaged material map affects surface queries
-            // only. Collision queries can still use the loaded blocks.
-            surface: resource(SURFACE).ok().map(|bytes| bytes.into_owned()),
+            surface: surface.ok(),
         })
     }
 
     /// The world material cache is sampled at the nearest lattice point.
     pub(crate) fn surface_at(&self, xz: [f32; 2]) -> Result<u32, Unsupported> {
-        let map =
-            oh_formats::lot::parse_world_surface_mask(self.surface.as_deref().ok_or(Unsupported)?)
-                .map_err(|_| Unsupported)?;
-        let [x, z] = xz.map(|v| v.round_ties_even() as i64 as u32);
-        if x >= map.size[0] || z >= map.size[1] {
-            return Ok(0);
-        }
-        map.sample(x, z).map(u32::from).ok_or(Unsupported)
+        self.surface
+            .as_ref()
+            .ok_or(Unsupported)?
+            .sample(xz.map(|v| v.round_ties_even() as i64 as u32))
     }
 
     /// Height of the first intersection on a vertical ray. Keep the final

@@ -209,6 +209,8 @@ pub(crate) struct Reader {
     room_markers: crate::room_markers::RoomMarkers,
     #[cfg(native_stubs)]
     floor_features: HashMap<u64, rooms::features::Grid>,
+    #[cfg(native_stubs)]
+    terrain_surfaces: rooms::terrain_surface::Cache,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
     /// Native objects that remain alive after losing their script binding.
@@ -677,6 +679,8 @@ impl SavedNativeReader {
             room_markers: crate::room_markers::RoomMarkers::default(),
             #[cfg(native_stubs)]
             floor_features: HashMap::new(),
+            #[cfg(native_stubs)]
+            terrain_surfaces: Default::default(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]

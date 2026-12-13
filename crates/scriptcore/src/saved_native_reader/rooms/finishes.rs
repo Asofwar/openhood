@@ -46,7 +46,7 @@ pub(super) fn catalog(lot: &Lot<'_>, product: Tgi) -> Result<Option<Finish>> {
 pub(super) struct Palette {
     finishes: BTreeMap<u16, lot::FinishPaletteEntry<4>>,
     keys: BTreeMap<u16, Tgi>,
-    cache: BTreeMap<u16, Option<bool>>,
+    cache: BTreeMap<u16, Option<u32>>,
 }
 
 impl Palette {
@@ -108,24 +108,41 @@ impl Palette {
 
     /// None means the sector is unfinished. Resolve only referenced products.
     pub(super) fn carpet(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<bool>> {
+        Ok(self.surface(lot, id)?.map(|material| material == 6))
+    }
+
+    /// Cache the finish, not the tile. A live puddle can cover it at any time.
+    pub(super) fn mounted_surface(
+        &mut self,
+        package: &oh_dbpf::Package,
+        lot: u64,
+        id: u16,
+    ) -> Result<u32> {
+        if let Some(&value) = self.cache.get(&id) {
+            return Ok(value.unwrap_or(0));
+        }
+        Ok(self.surface(&Lot::read(package, lot)?, id)?.unwrap_or(0))
+    }
+
+    fn surface(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<u32>> {
         if let Some(&value) = self.cache.get(&id) {
             return Ok(value);
         }
         let value = if let Some((product, preset, ordinal)) = self.finish(lot, id)? {
             let catalog = catalog(lot, product)?;
-            let explicit = catalog.as_ref().and_then(product_carpet);
-            let carpet = match explicit {
+            let explicit = catalog.as_ref().and_then(product_surface);
+            let material = match explicit {
                 Some(value) => value,
                 None => {
                     let custom = if preset == EMPTY {
                         None
                     } else {
-                        self.preset_carpet(lot, ordinal)?
+                        self.preset_surface(lot, ordinal)?
                     };
-                    custom.unwrap_or_else(|| catalog.is_some_and(|c| c.material == "cpet"))
+                    custom.unwrap_or_else(|| catalog.map_or(0, |c| named_surface(&c.material)))
                 }
             };
-            Some(carpet)
+            Some(material)
         } else {
             None
         };
@@ -133,7 +150,7 @@ impl Palette {
         Ok(value)
     }
 
-    fn preset_carpet(&self, lot: &Lot<'_>, id: u16) -> Result<Option<bool>> {
+    fn preset_surface(&self, lot: &Lot<'_>, id: u16) -> Result<Option<u32>> {
         let Some(bytes) = resource(
             lot.package,
             Tgi {
@@ -167,35 +184,69 @@ impl Palette {
         let Some(xml) = catalog_resource(pattern)? else {
             return Ok(None);
         };
-        pattern_carpet(&xml)
+        pattern_surface(&xml)
     }
 }
 
-fn product_carpet(product: &Finish) -> Option<bool> {
+fn product_surface(product: &Finish) -> Option<u32> {
     if product.kind != 1 {
         return None;
     }
     if product.surface != 0 {
-        return Some(product.surface == 6);
+        return Some(product.surface);
     }
     let category = product.category;
     let highest = category.checked_ilog2()?;
     match highest {
-        2 => Some(true),
-        3..=9 => Some(false),
+        2 => Some(6),
+        3 => Some(17),
+        4 => Some(28),
+        5 => Some(29),
+        6 => Some(20),
+        7 | 9 => Some(34),
+        8 => Some(24),
         _ => None,
     }
 }
 
-fn pattern_carpet(bytes: &[u8]) -> Result<Option<bool>> {
+// These identifiers are a subset of the terrain names. A nonempty but
+// unrecognised pattern falls through to paint, not to the product name.
+fn named_surface(name: &str) -> u32 {
+    match name.to_ascii_lowercase().as_str() {
+        "cment" => 2,
+        "concrete" => 4,
+        "livconcrete" => 5,
+        "cpet" => 6,
+        "dirt" => 7,
+        "glass" => 11,
+        "grass" => 12,
+        "gravel" => 14,
+        "lino" => 17,
+        "sand" => 22,
+        "wood" => 24,
+        "livwood" => 25,
+        "wdeck" => 26,
+        "marble" => 27,
+        "metal" => 29,
+        "plas" => 30,
+        _ => 0,
+    }
+}
+
+fn pattern_surface(bytes: &[u8]) -> Result<Option<u32>> {
     let mut reader = Reader::from_reader(bytes);
     loop {
         match reader.read_event()? {
             Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"complate" => {
                 let attr = e.try_get_attribute("surfaceMaterial")?;
-                return Ok(attr
-                    .filter(|a| !a.value.is_empty())
-                    .map(|a| a.value.as_ref() == b"cpet"));
+                let Some(attr) = attr.filter(|a| !a.value.is_empty()) else {
+                    return Ok(None);
+                };
+                let name = attr.decoded_and_normalized_value(
+                    quick_xml::XmlVersion::Implicit1_0,
+                    reader.decoder(),
+                )?;
+                return Ok(Some(named_surface(&name)));
             }
             Event::Eof => return Ok(None),
             _ => {}
@@ -215,17 +266,19 @@ mod tests {
             category: 12,
             material: String::new(),
         };
-        assert_eq!(product_carpet(&product), Some(true));
+        assert_eq!(product_surface(&product), Some(6));
         product.surface = 0;
-        assert_eq!(product_carpet(&product), Some(false));
+        assert_eq!(product_surface(&product), Some(17));
         product.category = 4;
-        assert_eq!(product_carpet(&product), Some(true));
+        assert_eq!(product_surface(&product), Some(6));
         product.category = 2;
-        assert_eq!(product_carpet(&product), None);
+        assert_eq!(product_surface(&product), None);
         assert_eq!(
-            pattern_carpet(br#"<complate surfaceMaterial="cpet"/>"#).unwrap(),
-            Some(true)
+            pattern_surface(br#"<complate surfaceMaterial="cpet"/>"#).unwrap(),
+            Some(6)
         );
-        assert_eq!(pattern_carpet(b"<complate/>").unwrap(), None);
+        assert_eq!(pattern_surface(b"<complate/>").unwrap(), None);
+        assert_eq!(named_surface("LivWOOD"), 25);
+        assert_eq!(named_surface("unknown"), 0);
     }
 }

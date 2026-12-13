@@ -1,3 +1,4 @@
+use super::super::features;
 use super::*;
 use crate::{
     route_search::{
@@ -117,7 +118,7 @@ fn package(location: &[u8], water: f32) -> Result<Package> {
         false,
     )?;
     let mut names = String::from("<Table>");
-    for i in 0..=PUDDLE {
+    for i in 0..=terrain_surface::PUDDLE {
         names.push_str(&format!("<TerrainType name=\"kind{i}\"/>"));
     }
     names.push_str("</Table>");
@@ -188,6 +189,11 @@ fn world_material_follows_finish_water_live_puddles_and_cached_ground() -> Resul
         assert_eq!(rain([2.125, 1.999, 0.5]), Ok(false));
         assert_eq!(read(0x77, [0.5, 8., 0.1]), None);
         assert_eq!(read(ID, [0.5, 8., 0.1]).as_deref(), Some("材質Т"));
+        assert_eq!(terrain_surface::index(0.5, 0.1, 1), 6);
+        assert_eq!(
+            terrain_surface::index(0.5, 0.1, 0),
+            if wet == 0. { 1 } else { 37 }
+        );
         assert_eq!(read(ID, [0.9, 8., 0.5]).as_deref(), Some(""));
         assert_eq!(read(ID, [0.5, 8., 0.5]), None);
         assert_eq!(read(ID, [0.1, 8., 0.5]).as_deref(), Some("kind0"));
@@ -199,10 +205,18 @@ fn world_material_follows_finish_water_live_puddles_and_cached_ground() -> Resul
         assert_eq!(sample().as_deref(), Some(ground));
         features::set(ID, [0; 12], 1, true, 0x8000);
         assert_eq!(
+            terrain_surface::index(0.5, 0.1, 0),
+            if wet == 0. { 38 } else { 37 }
+        );
+        assert_eq!(
             sample().as_deref(),
             Some(if wet == 0. { "kind38" } else { "kind37" })
         );
         features::set(ID, [0; 12], 1, false, 0x8000);
+        assert_eq!(
+            terrain_surface::index(0.5, 0.1, 0),
+            if wet == 0. { 1 } else { 37 }
+        );
         assert_eq!(sample().as_deref(), Some(ground));
     }
     Ok(())

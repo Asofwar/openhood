@@ -49,6 +49,10 @@ pub enum Error {
     FinishVersion(u32),
     #[error("unexpected catalog finish length")]
     FinishLength,
+    #[error("unsupported terrain paint brush version {0}")]
+    BrushVersion(u32),
+    #[error("unexpected terrain paint brush length")]
+    BrushLength,
 }
 
 struct Reader<'a> {
@@ -160,6 +164,36 @@ fn common_product(r: &mut Reader<'_>) -> Result<String, Error> {
         }
     }
     Ok(name)
+}
+
+/// Catalog terrain paint brushes associate a diffuse texture with a surface.
+pub const TERRAIN_BRUSH_TYPE: u32 = 0x04ED_4BB2;
+
+/// Read the painted texture (distinct from the brush tip) and its material
+/// index. Older products without an index do not override the ground.
+pub fn parse_terrain_brush(bytes: &[u8]) -> Result<(oh_dbpf::Tgi, u32), Error> {
+    let mut r = Reader { bytes };
+    let version = r.u32()?;
+    if !(1..=4).contains(&version) {
+        return Err(Error::BrushVersion(version));
+    }
+    r.u32()?; // Brush version
+    common_product(&mut r)?;
+    // Two controls, the tip key, three scalars, a flag and a final word.
+    r.skip(8 + 16 + 12 + 1 + 4)?;
+    let texture = oh_dbpf::Tgi {
+        type_id: r.u32()?,
+        group: r.u32()?,
+        instance: u64::from_le_bytes(r.take()?),
+    };
+    let surface = if version >= 3 { r.u32()? } else { 0 };
+    if version >= 4 {
+        r.u32()?;
+    }
+    if !r.bytes.is_empty() {
+        return Err(Error::BrushLength);
+    }
+    Ok((texture, surface))
 }
 
 /// Wall and floor finish product, separate from the structural wall.
@@ -308,6 +342,32 @@ mod tests {
         assert_eq!(parse_finish(&bytes).unwrap().surface, 0);
         bytes.pop();
         assert!(parse_finish(&bytes).is_err());
+    }
+
+    #[test]
+    fn paint_brush_reads_the_texture_key_and_optional_surface_after_the_brush() {
+        let prefix = wall(2, 12);
+        for version in 2..=4u32 {
+            let mut bytes = version.to_le_bytes().to_vec();
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(&prefix[16..prefix.len() - 32]);
+            bytes.extend([0; 41]);
+            bytes.extend([7u32, 3, 5, 6].into_iter().flat_map(u32::to_le_bytes));
+            if version >= 3 {
+                bytes.extend(19u32.to_le_bytes());
+            }
+            if version >= 4 {
+                bytes.extend(1u32.to_le_bytes());
+            }
+            let (texture, surface) = parse_terrain_brush(&bytes).unwrap();
+            assert_eq!(
+                (texture.type_id, texture.group, texture.instance),
+                (7, 3, (6 << 32) | 5)
+            );
+            assert_eq!(surface, if version >= 3 { 19 } else { 0 });
+            bytes.pop();
+            assert!(parse_terrain_brush(&bytes).is_err());
+        }
     }
 
     #[test]

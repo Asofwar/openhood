@@ -343,10 +343,11 @@ impl SavedWorldRouting {
         let components = Components::new(&graph);
         let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
         let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
-        let terrain = crate::route_search::height::terrain::Terrain::read(
+        let terrain = crate::route_search::height::terrain::Terrain::read_named(
             slot.active_world(),
             installed,
             &heightmap,
+            slot.active_world_name(),
         )?;
         let extents = load(WORLD_DESCRIPTION)
             .ok()

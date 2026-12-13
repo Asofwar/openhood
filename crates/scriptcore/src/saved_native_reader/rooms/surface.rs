@@ -8,16 +8,13 @@ use oh_dbpf::{Package, Tgi};
 use oh_formats::types;
 use quick_xml::{events::Event, Reader as XmlReader};
 
-use super::{features, finishes, query, resource, Lot, Reader};
+use super::{finishes, query, resource, terrain_surface, Lot, Reader};
 use crate::{
     rain_puddles::{part_centre, Part},
     route_plan::Unsupported,
     route_search::{geometry::LotGeometry, world_candidate::Probe, world_lot::LotView},
     saved_native_reader::lot_queries::with_world,
 };
-
-const WATER: u32 = 37;
-const PUDDLE: u32 = 38;
 
 pub(crate) fn name(id: u64, position: [f32; 3]) -> *mut c_void {
     query("World_GetFloorSurfaceTypeImpl", id, |reader, package| {
@@ -55,7 +52,16 @@ fn resolve(
             return Ok(finishes::catalog(&lot, product)?.map(|entry| entry.material));
         }
     }
-    let index = surface_index(reader, package, position, level)?;
+    // The secondary query uses the containing lot, even if it overlaps
+    // the named lot. It skips finish and paint after the product lookup.
+    let [x, _, z] = position;
+    let index = terrain_surface::resolve(
+        reader,
+        package,
+        [x, z],
+        level,
+        terrain_surface::Layers::Ground,
+    )?;
     let key = terrain_types_key();
     let table = match resource(package, key)? {
         Some(bytes) => bytes,
@@ -64,55 +70,28 @@ fn resolve(
     Ok(Some(terrain_name(&table, index)?))
 }
 
-fn surface_index(
-    reader: &mut Reader,
-    package: &Package,
-    position: [f32; 3],
-    level: i32,
-) -> Result<u32> {
-    // The secondary query uses the containing lot, even when the caller
-    // specified a different lot in an overlap.
-    let [x, _, z] = position;
-    let (id, part, wet) = with_world(reader, Some(package), |world| {
-        let lot = world.lot_containing(x, z)?.ok_or(Unsupported)?;
-        let local = lot.local(position);
-        Ok((
-            lot.id,
-            Part::at([local.x, local.z], level),
-            lot.wet_floor(local, level)?,
-        ))
-    })
-    .ok()
-    .context("missing floor water data")?;
-    if wet {
-        return Ok(WATER);
-    }
-    let [tx, tz] = part.tile;
-    if features::mounted(reader, package, id)?.has([tx, tz, level], 1, u16::MAX) {
-        return Ok(PUDDLE);
-    }
-    let index = with_world(reader, Some(package), |world| {
+pub(super) fn contour(reader: &Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
+    with_world(reader, Some(package), |world| {
         let lot = world.lot(id).ok_or(Unsupported)?;
+        let [width, depth, _] = lot.grid_dimensions()?;
+        if lot.layer(part.level).is_none()
+            || part.tile[0] as u32 >= width
+            || part.tile[1] as u32 >= depth
+        {
+            return Ok(0);
+        }
         let portals = world.lot_portals(id, None).ok_or(Unsupported)?;
         let geometry = portals.lot.geometry.as_ref().ok_or(Unsupported)?;
-        if !lot.special && !lot.houseboat && !geometry.placement.terrain_footprints_ready(level) {
+        if !lot.special
+            && !lot.houseboat
+            && !geometry.placement.terrain_footprints_ready(part.level)
+        {
             return Err(Unsupported);
         }
         material(geometry, part)
     })
     .ok()
-    .context("unavailable terrain contours")?;
-    if index == 0 && level == 0 {
-        return reader
-            .routing
-            .as_ref()
-            .context("missing terrain")?
-            .terrain
-            .surface_at([x, z])
-            .ok()
-            .context("invalid world material grid");
-    }
-    Ok(index)
+    .context("unavailable terrain contours")
 }
 
 fn material(geometry: &LotGeometry, part: Part) -> Result<u32, Unsupported> {
