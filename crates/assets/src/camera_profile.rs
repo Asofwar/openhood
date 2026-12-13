@@ -2,6 +2,26 @@ use std::{fs, path::Path};
 
 use anyhow::{ensure, Context, Result};
 
+mod shadows;
+pub use shadows::render_shadows_enabled;
+
+fn read_graphics_rules<T>(
+    root: &Path,
+    property: &str,
+    parse: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
+    let path = root.join("Game/Bin/GraphicsRules.sgr");
+    let rules = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    parse(&rules).with_context(|| format!("read {property} in {}", path.display()))
+}
+
+fn rule_lines(rules: &str) -> impl Iterator<Item = &str> {
+    rules.trim_start_matches('\u{feff}').lines().map(|line| {
+        let line = line.split(['#', ';']).next().unwrap_or_default();
+        line.split("//").next().unwrap_or_default().trim()
+    })
+}
+
 /// The horizontal field of view of the installed world camera, in radians.
 pub const WORLD_FOV: f32 = std::f32::consts::FRAC_PI_4;
 
@@ -95,11 +115,7 @@ struct CameraFogProfile {
 impl InstalledCameraProfile {
     /// Reads the selected Draw Distance rule from the game installation.
     pub fn load(root: &Path, quality: DrawDistance) -> Result<Self> {
-        let path = root.join("Game/Bin/GraphicsRules.sgr");
-        let rules =
-            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        Self::parse(&rules, quality)
-            .with_context(|| format!("read DrawDistance in {}", path.display()))
+        read_graphics_rules(root, "DrawDistance", |rules| Self::parse(rules, quality))
     }
 
     /// Returns the ordinary view's near and far planes for a camera-to-focus distance.
@@ -155,12 +171,8 @@ impl InstalledCameraProfile {
             DrawDistance::Medium => "$Medium",
             DrawDistance::High => "$High",
         };
-        let lines = rules.trim_start_matches('\u{feff}').lines().map(|line| {
-            let line = line.split(['#', ';']).next().unwrap_or_default();
-            line.split("//").next().unwrap_or_default().trim()
-        });
-        let mut option =
-            lines.skip_while(|line| !line.split_whitespace().eq(["option", "DrawDistance"]));
+        let mut option = rule_lines(rules)
+            .skip_while(|line| !line.split_whitespace().eq(["option", "DrawDistance"]));
         option.next().context("missing DrawDistance option")?;
         let mut in_setting = false;
         let mut found_setting = false;

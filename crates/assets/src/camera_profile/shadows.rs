@@ -1,0 +1,148 @@
+use std::{collections::BTreeMap, fs, path::Path};
+
+use anyhow::{ensure, Context, Result};
+
+use super::{graphics_options, read_graphics_rules, rule_lines};
+
+/// Reads the installed dynamic-shadow setting for the selected profile.
+/// A missing profile or a selection without a shadow property leaves the caller's setting intact.
+pub fn render_shadows_enabled(game: &Path, user: &Path) -> Result<Option<bool>> {
+    let options = fs::read_to_string(user.join("Options.ini")).unwrap_or_default();
+    let defaults = fs::read_to_string(user.join("DeviceConfig.log")).unwrap_or_default();
+    if options.is_empty() && defaults.is_empty() {
+        return Ok(None);
+    }
+    read_graphics_rules(game, "RenderShadowsEnabled", |rules| {
+        parse_shadows(rules, &options, &defaults)
+    })
+}
+
+// Device defaults already contain the hardware choice. Only the installed
+// setting numbers and their literal shadow properties are needed here.
+fn parse_shadows(rules: &str, options: &str, defaults: &str) -> Result<Option<bool>> {
+    let mut symbols = BTreeMap::new();
+    let mut shadows = None;
+    let mut lines = rule_lines(rules);
+    while let Some(line) = lines.next() {
+        let mut words = line.split_whitespace();
+        let option = match (words.next(), words.next()) {
+            (Some("seti"), Some(symbol)) => {
+                if let Some(value) = words.next().and_then(|s| s.parse::<i32>().ok()) {
+                    symbols.insert(symbol, value);
+                }
+                continue;
+            }
+            (Some("option"), Some(name)) => name,
+            _ => continue,
+        };
+        let mut settings = BTreeMap::new();
+        let mut setting = None;
+        let mut ended = false;
+        for line in lines.by_ref() {
+            let mut words = line.split_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some("end"), _, _) => {
+                    ended = true;
+                    break;
+                }
+                (Some("setting"), Some(name), _) => {
+                    setting = name
+                        .strip_prefix('$')
+                        .and_then(|symbol| symbols.get(symbol).copied());
+                    if let Some(number) = setting {
+                        settings.entry(number).or_insert(None);
+                    }
+                }
+                (Some("prop"), Some("$ConfigGroup"), Some("RenderShadowsEnabled")) => {
+                    let number = setting.context("unknown shadow setting number")?;
+                    let value = words.next().context("missing RenderShadowsEnabled value")?;
+                    ensure!(
+                        settings.insert(number, Some(value)).flatten().is_none(),
+                        "duplicate RenderShadowsEnabled in {option} setting {number}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        if !settings.values().any(Option::is_some) {
+            continue;
+        }
+        ensure!(ended, "incomplete {option} option");
+        let selected = graphics_options(options, defaults)
+            .filter(|(key, _)| key.eq_ignore_ascii_case(option))
+            .filter_map(|(_, value)| settings.get(&value.parse::<i32>().ok()?))
+            .last();
+        if let Some(Some(value)) = selected {
+            shadows = Some(
+                value
+                    .parse()
+                    .context("invalid RenderShadowsEnabled value")?,
+            );
+        }
+    }
+    Ok(shadows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULES: &str = r#"
+seti Lite 71
+seti Full 83
+option LightingQuality
+    setting $Full
+        prop $ConfigGroup RenderShadowsEnabled false
+    setting $Lite
+        prop $ConfigGroup RenderShadowsEnabled true // configured by the installation
+end
+seti Legacy 9
+seti Current 8
+option AdvancedRendering
+    setting $Legacy
+        prop $ConfigGroup RenderShadowsEnabled false
+    setting $Current
+        prop $ConfigGroup OtherProperty false
+end
+"#;
+    const DEFAULTS: &str = "=== Default Options ===\nLightingQuality 83\n=== Other ===\n";
+
+    #[test]
+    fn profile_picks_installed_setting_numbers_and_preserves_prior_properties() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("Game/Bin");
+        let user = root.path().join("user");
+        fs::create_dir_all(&user)?;
+        assert_eq!(render_shadows_enabled(root.path(), &user)?, None);
+        fs::create_dir_all(&bin)?;
+        fs::write(bin.join("GraphicsRules.sgr"), RULES)?;
+        fs::write(user.join("DeviceConfig.log"), DEFAULTS)?;
+        assert_eq!(render_shadows_enabled(root.path(), &user)?, Some(false));
+        fs::write(
+            user.join("Options.ini"),
+            "[options]\nadvancedrendering = 8\nlightingquality = 71 ; user\n",
+        )?;
+        assert_eq!(render_shadows_enabled(root.path(), &user)?, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn last_matching_rule_wins_independently_of_profile_order() -> Result<()> {
+        let profile = "AdvancedRendering=9\nLightingQuality=71";
+        assert_eq!(parse_shadows(RULES, profile, "")?, Some(false));
+        assert_eq!(
+            parse_shadows(RULES, "LightingQuality=42", DEFAULTS)?,
+            Some(false)
+        );
+        assert_eq!(parse_shadows(RULES, "AdvancedRendering=8", "")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_or_invalid_selected_property_is_diagnosed() {
+        let setting = "AdvancedRendering=9";
+        let bad_value = RULES.replace("Enabled false", "Enabled unknown");
+        assert!(parse_shadows(&bad_value, setting, "").is_err());
+        assert!(parse_shadows(RULES.trim_end().trim_end_matches("end"), setting, "").is_err());
+    }
+}
