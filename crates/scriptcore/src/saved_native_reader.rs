@@ -3150,22 +3150,78 @@ fn has_audio(reader: &Reader, owner: u64) -> bool {
 }
 
 #[cfg(native_stubs)]
+fn accepts_transient_sound(reader: &Reader, owner: u64) -> Option<bool> {
+    // Removal deactivates Audio. A newly constructed component starts
+    // inactive and cannot keep a transient request for a later scene entry.
+    if reader.unmanaged.contains_key(&owner) {
+        return Some(false);
+    }
+    if let Some(dynamic) = reader.dynamic.get(&owner) {
+        if dynamic.manager.is_none() && !reader.scene_entries.keys().any(|&(guid, _)| guid == owner)
+        {
+            return Some(false);
+        }
+        // Audio activation on created objects is still unresolved.
+        return None;
+    }
+    // This test precedes ID allocation and uses the world camera, even
+    // for events that have no distance curve in the mixer.
+    let object = reader.world.get(reader.world.handle_for_guid(owner)?)?;
+    if let (Some(camera), Some(_)) = (reader.applied_camera, object.transform) {
+        let [x, y, z] = reader.world.world_pose(owner)?.position;
+        let [dx, dy, dz] = [x - camera.eye[0], y - camera.eye[1], z - camera.eye[2]];
+        if dz * dz + dy * dy + dx * dx > 40_000. {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'static str) -> u32 {
-    // The script modifiers run before any native lock is taken: they call
-    // back into managed code, which may call natives itself.
-    let audible = || {
-        READERS.lock().is_ok_and(|readers| {
-            readers
-                .active
-                .as_ref()
-                .is_some_and(|reader| has_audio(reader, owner))
-        })
+    let unsupported = |reader: &mut Reader| {
+        if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
+            *reader.unimplemented.entry(entry).or_default() += 1;
+        }
     };
-    let (modified, sim_voice) = if flags == 1 && !name.is_empty() && name.is_ascii() && audible() {
-        crate::sound_modifiers::apply(owner, name)
-    } else {
-        (name.to_owned(), None)
+    let retain = flags == 1;
+    let world = {
+        let Ok(mut readers) = READERS.lock() else {
+            return 0;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return 0;
+        };
+        if !has_audio(reader, owner) {
+            if reader.dynamic.contains_key(&owner) {
+                unsupported(reader);
+            }
+            return 0;
+        }
+        if flags > 1
+            || name.is_empty()
+            || !name.is_ascii()
+            || name.starts_with("base_tv")
+            || (!retain && name.starts_with("vo_"))
+        {
+            unsupported(reader);
+            return 0;
+        }
+        if !retain {
+            match accepts_transient_sound(reader, owner) {
+                Some(true) => {}
+                Some(false) => return 0,
+                None => {
+                    unsupported(reader);
+                    return 0;
+                }
+            }
+        }
+        reader.handle
     };
+    // Name modifiers can reenter ScriptCore. Recheck the world and the
+    // component after invoking the managed callback without the reader lock.
+    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name);
     let name = modified.as_str();
     let Ok(mut readers) = READERS.lock() else {
         return 0;
@@ -3173,23 +3229,15 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let unsupported = |reader: &mut Reader| {
-        if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
-            *reader.unimplemented.entry(entry).or_default() += 1;
-        }
-    };
-    if !has_audio(reader, owner) {
-        if reader.dynamic.contains_key(&owner) {
-            unsupported(reader);
-        }
+    if reader.handle != world || !has_audio(reader, owner) {
         return 0;
     }
-    if flags != 1 || name.is_empty() || !name.is_ascii() || name == "base_tv" {
+    if name.is_empty() || !name.is_ascii() {
         unsupported(reader);
         return 0;
     }
     advance_sound_clock(reader);
-    let handle = reader.sounds.reserve_event(owner, name, true);
+    let handle = reader.sounds.reserve_event(owner, name, retain);
     if handle == 0 {
         return 0;
     }
@@ -5848,6 +5896,9 @@ fn index_node(center: [f32; 3], radius: f32) -> Option<IndexNode> {
     }
     Some(IndexNode(path))
 }
+
+#[cfg(all(test, native_stubs))]
+mod object_sound_tests;
 
 #[cfg(test)]
 mod tests {
