@@ -57,6 +57,128 @@ pub struct Clip<'a> {
     pub channels: Vec<Channel>,
 }
 
+/// One inverse kinematics chain, in the same order as the rig's chains.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IkChain<'a> {
+    /// The target's ordinal is its position in this vector.
+    pub targets: Vec<IkTarget<'a>>,
+}
+
+/// A slot binding and the rig information channel used to weight it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IkTarget<'a> {
+    /// Authored index into the chain's information bones. May differ from
+    /// the position of this target in the chain's directory.
+    pub index: u32,
+    pub actor: &'a str,
+    pub slot: &'a str,
+    pub actor_hash: u32,
+    pub slot_hash: u32,
+}
+
+/// Reads the optional IK table without decoding animation channels.
+/// An absent table returns an empty vector. An empty chain retains its ordinal.
+pub fn parse_ik_chains(data: &[u8]) -> Result<Vec<IkChain<'_>>, Error> {
+    let header = records(data, 0, 1, 40, "CLIP header")?;
+    if word(header, 0, "CLIP type")? != crate::types::CLIP {
+        return Err(Error::Invalid("CLIP type"));
+    }
+    let offset = word(header, 16, "IK offset")? as usize;
+    if offset == 0 {
+        return Ok(Vec::new());
+    }
+    let start = 16usize
+        .checked_add(offset)
+        .ok_or(Error::Invalid("IK offset"))?;
+    if start < header.len() {
+        return Err(Error::Invalid("IK offset"));
+    }
+    // Each pointer in the wrapper is relative to its own word. The first
+    // following section bounds the last target, regardless of section order.
+    let mut end = data.len();
+    for base in [4usize, 12, 20, 24, 36] {
+        let offset = word(header, base, "CLIP section offset")? as usize;
+        if offset == 0 {
+            continue;
+        }
+        let section = base
+            .checked_add(offset)
+            .ok_or(Error::Invalid("CLIP section offset"))?;
+        if section >= start {
+            end = end.min(section);
+        } else if base == 12 && start - section < word(header, 8, "clip section size")? as usize {
+            return Err(Error::Invalid("IK offset"));
+        }
+    }
+    let table = data.get(start..end).ok_or(Error::Truncated("IK table"))?;
+    ik_records(table, 8, "IK chain directory")?
+        .into_iter()
+        .map(|chain| {
+            // The first word is reserved. The target count follows it.
+            let targets = ik_records(&chain[4..], 1028, "IK target directory")?
+                .into_iter()
+                .map(|entry| {
+                    let (actor, actor_hash) = ik_name(&entry[4..516])?;
+                    let (slot, slot_hash) = ik_name(&entry[516..1028])?;
+                    Ok(IkTarget {
+                        index: word(entry, 0, "IK target index")?,
+                        actor,
+                        slot,
+                        actor_hash,
+                        slot_hash,
+                    })
+                })
+                .collect::<Result<_, Error>>()?;
+            Ok(IkChain { targets })
+        })
+        .collect()
+}
+
+/// Both directories store offsets from the first offset, not the count.
+/// Bound each record in physical order and return it in directory order.
+fn ik_records<'a>(
+    data: &'a [u8],
+    minimum: usize,
+    field: &'static str,
+) -> Result<Vec<&'a [u8]>, Error> {
+    let count = word(data, 0, field)? as usize;
+    records(data, 4, count, 4 + minimum, field)?;
+    let base = &data[4..];
+    let mut starts = BTreeMap::new();
+    for ordinal in 0..count {
+        let start = word(base, ordinal * 4, field)? as usize;
+        if start < count * 4 || start >= base.len() || starts.insert(start, ordinal).is_some() {
+            return Err(Error::Invalid(field));
+        }
+    }
+    let mut result = vec![&base[..0]; count];
+    let mut end = base.len();
+    for (start, ordinal) in starts.into_iter().rev() {
+        if end - start < minimum {
+            return Err(Error::Truncated(field));
+        }
+        result[ordinal] = &base[start..end];
+        end = start;
+    }
+    Ok(result)
+}
+
+fn ik_name(field: &[u8]) -> Result<(&str, u32), Error> {
+    let end = field
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(Error::Invalid("IK name terminator"))?;
+    let bytes = &field[..end];
+    if !bytes.is_ascii() {
+        return Err(Error::Invalid("IK name encoding"));
+    }
+    let name = std::str::from_utf8(bytes).map_err(|_| Error::Invalid("IK name encoding"))?;
+    let hash = bytes.iter().fold(0x811c_9dc5_u32, |hash, byte| {
+        hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
+    });
+    Ok((name, hash))
+}
+
 /// Reads the name from the section directory without decoding frame data.
 pub fn name(data: &[u8]) -> Result<&str, Error> {
     section_name(section(data)?)
