@@ -1,14 +1,13 @@
 //! In-game CAS builder state. See docs/scriptcore/SimBuilder.md.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Mutex, PoisonError},
 };
 
-use oh_dbpf::Tgi;
-
 use crate::resource_handle;
 
+pub(crate) mod blends;
 pub(crate) mod parts;
 
 const ALL_ATLASES: u32 = 0x1f;
@@ -29,7 +28,7 @@ struct Builder {
     num_curls: f32,
     curl_pixel_radius: f32,
     fur_map: [u8; 16],
-    facial_blends: BTreeMap<Tgi, f32>,
+    facial_blends: VecDeque<blends::Weight>,
     parts: Vec<parts::Part>,
     object_id: u64,
     dirty: u32,
@@ -312,14 +311,6 @@ mod tests {
         assert_eq!(with(h, |b| b.dirty), 0x2_00f0);
         set_skin_tone_index(h, -1.5);
         assert_eq!(with(h, |b| b.dirty_atlases), [0x1f, 0]);
-        let blend = Tgi {
-            type_id: 2,
-            group: 4,
-            instance: 9,
-        };
-        with(h, |b| {
-            b.facial_blends.insert(blend, 0.7);
-        });
         clear_facial_blends(h);
         assert!(with(h, |b| b.facial_blends.is_empty()));
         assert_eq!(with(h, |b| b.dirty), 0x2_51f2);
