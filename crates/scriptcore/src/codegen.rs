@@ -1373,6 +1373,14 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("i32")],
                 "i8::from(crate::saved_native_reader::lot_queries::is_deck(_arg0, [_arg1, _arg2], _arg3))",
             ),
+            ("ScriptCore.World", "World_HasPoolImpl") => (
+                Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)],
+                "i8::from(crate::saved_native_reader::lot_queries::pools::has_pool(_arg0, _arg1.0))",
+            ),
+            ("ScriptCore.World", "World_IsInPoolImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12)],
+                "i8::from(crate::saved_native_reader::lot_queries::pools::is_in_pool(crate::native::read_vector3(_arg0.0)))",
+            ),
             ("ScriptCore.World", "World_LotGetCornersImpl") => (
                 AbiKind::Aggregate(48), &[Scalar("u64")],
                 "NativeAggregate48(crate::saved_native_reader::component_queries::lot_corners(_arg0))",
@@ -2962,6 +2970,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                         && matches!(
                             import.row.entry_point.as_str(),
                             "World_GetWorldPositionImpl"
+                                | "World_HasPoolImpl"
                                 | "World_SetFloorFeaturesImpl"
                                 | "World_HasFloorFeaturesImpl"
                                 | "World_GetFloorFeatureMaskImpl"
@@ -3002,6 +3011,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                     2 | 4
                                 )
                                 | ("ScriptCore.World", "World_IsPositionOutsideImpl", 0)
+                                | ("ScriptCore.World", "World_IsInPoolImpl", 0)
                                 | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
                                 | ("ScriptCore.World", "World_GetRoomIdAtPosOnLotImpl", 1)
                                 | ("ScriptCore.World", "World_CanSeeObjectImpl", 0)
@@ -3796,6 +3806,20 @@ mod tests {
             ),
             (
                 "ScriptCore.World",
+                "World_HasPoolImpl",
+                "i8",
+                json!([{"name":"lot","kind":"u64"},{"name":"location","kind":"aggregate:12"}]),
+                "i8::from(crate::saved_native_reader::lot_queries::pools::has_pool(_arg0, _arg1.0))",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsInPoolImpl",
+                "i8",
+                json!([{"name":"position","kind":"aggregate:12"}]),
+                "i8::from(crate::saved_native_reader::lot_queries::pools::is_in_pool(crate::native::read_vector3(_arg0.0)))",
+            ),
+            (
+                "ScriptCore.World",
                 "World_LotGetCornersImpl",
                 "aggregate:48",
                 json!([{"name": "lot", "kind": "u64"}]),
@@ -4081,10 +4105,15 @@ mod tests {
             declaration["arguments"] = arguments;
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(body), "{entry}");
-            if entry == "World_GetWorldPositionImpl" {
+            if matches!(entry, "World_GetWorldPositionImpl" | "World_HasPoolImpl") {
                 assert!(generated
                     .rust_source
                     .contains("crate::native::lot_location_argument(_arg1.0)"));
+            }
+            if entry == "World_IsInPoolImpl" {
+                assert!(generated
+                    .rust_source
+                    .contains("crate::native::vector3_argument(_arg0.0)"));
             }
             assert!(
                 !generated.rust_source.contains("record_initialization_stub"),

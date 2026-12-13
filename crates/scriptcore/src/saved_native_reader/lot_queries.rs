@@ -6,6 +6,8 @@ use crate::{
     saved_camera::WallCutawayFocus,
 };
 
+pub(crate) mod pools;
+
 #[cfg(native_stubs)]
 pub(super) fn with_world<T>(
     reader: &super::Reader,
