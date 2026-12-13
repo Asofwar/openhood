@@ -1788,6 +1788,10 @@ fn native_forwarder(
             Void, &[Scalar("f32"), Scalar("f32"), Scalar("f32")],
             "crate::saved_native_reader::camera::map::disable(_arg0, _arg1, _arg2);",
         ),
+        ("ScriptCore.CameraController", "Camera_GetControllerType") => (
+            Scalar("u32"), &[],
+            "crate::saved_native_reader::camera::controller_type()",
+        ),
         ("ScriptCore.CameraController", "Camera_IsMapViewModeEnabled") => (
             Scalar("i8"), &[],
             "crate::saved_native_reader::camera::is_map_view_mode_enabled()",
@@ -4663,6 +4667,13 @@ mod tests {
                 "void",
                 json!([{"name":"distance", "kind":"f32"}, {"name":"pitch", "kind":"f32"}, {"name":"seconds", "kind":"f32"}]),
                 "camera::map::disable(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_GetControllerType",
+                "u32",
+                json!([]),
+                "crate::saved_native_reader::camera::controller_type()",
             ),
             (
                 "ScriptCore.CameraController",
