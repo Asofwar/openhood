@@ -22,6 +22,7 @@ use oh_world::lot::CharacterFrame;
 
 mod materials;
 mod model;
+pub(super) mod portrait;
 mod pose;
 
 #[cfg(test)]
@@ -194,6 +195,7 @@ struct Pipelines {
 
 struct Actor {
     guid: u64,
+    outfit: Tgi,
     center: Vec3,
     rig: pose::Rig,
     skin: Skinning,
@@ -271,6 +273,7 @@ impl Scene {
                     id,
                     Actor {
                         guid: input.guid,
+                        outfit: model.appearance.character.outfit_key,
                         center: Vec3::from_array(model.mesh.center),
                         rig: model.rig,
                         skin,

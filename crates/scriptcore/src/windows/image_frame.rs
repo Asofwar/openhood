@@ -12,7 +12,7 @@ use super::{
     family, lock, number, DrawableObject, Family, ImageObject, ImageSlot, PropertyValue, Window,
     WindowRegistry, BUTTON_STATE_PROPERTY, DRAWABLE_PROPERTY, FACTORY_IMAGE_TYPES, WINDOWS,
 };
-use crate::ui_image_frame::{UiImageKeyV1, UiImageV1};
+use crate::ui_image_frame::{UiImageKeyV1, UiImageV1, PRIVATE_THUMBNAIL};
 
 const STANDARD: u32 = 0xb03c_196f;
 const BUTTON: u32 = 0xaf3a_9e26;
@@ -225,6 +225,9 @@ impl WindowRegistry {
         {
             let request = &image.request;
             let primary = &image.variants[0];
+            if !primary.cache {
+                layer.flags |= PRIVATE_THUMBNAIL;
+            }
             layer.thumbnail_state = match primary.state {
                 State::Pending => 1,
                 State::Packed(_) => 2,
@@ -336,7 +339,7 @@ impl WindowRegistry {
             layer.state = state;
             layer.control_flags = control.flags;
             layer.uv = button_uv(class, state);
-            layer.flags = style.flags;
+            layer.flags |= style.flags;
             layer.alignment = style.alignment;
             layer.tiling = style.tiling;
             layer.scale = style.scale;
@@ -364,7 +367,7 @@ impl WindowRegistry {
                     };
                 }
                 COMBO if index == 1 => {
-                    layer.flags = 3;
+                    layer.flags = (layer.flags & PRIVATE_THUMBNAIL) | 3;
                     layer.alignment = [1, 1];
                 }
                 SLIDER | COMBO => layer.uv = button_uv(BUTTON, state),

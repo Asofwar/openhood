@@ -1,6 +1,9 @@
 //! Borrowed UI image descriptors and on-demand encoded resources for the HUD.
 use std::ffi::c_void;
 
+/// The producer requested a private primary thumbnail for this image handle.
+pub const PRIVATE_THUMBNAIL: u32 = 1 << 31;
+
 /// The all-zero key denotes an empty field.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -29,7 +32,7 @@ pub struct UiImageV1 {
     pub glow_color: u32,
     pub glow_scale: [f32; 2],
     pub color: u32,
-    /// Bits 0/1 request intrinsic width/height instead of stretching.
+    /// Bits 0/1 request intrinsic width/height, bit 31 is `PRIVATE_THUMBNAIL`.
     pub flags: u32,
     /// Horizontal and vertical: 1 near, 2 far, 3 center.
     pub alignment: [u32; 2],

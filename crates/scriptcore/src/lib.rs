@@ -62,7 +62,6 @@ mod boot_events;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod catalog_products;
-#[cfg(any(native_stubs, test))]
 mod clip_ids;
 #[cfg(any(native_stubs, test))]
 mod clouds;

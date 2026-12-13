@@ -604,6 +604,7 @@ struct MirrorPipeline {
 enum Draw<'a> {
     Wire(&'a GpuMesh),
     Solid(&'a GpuMesh, Option<&'a [usize]>),
+    Portrait(&'a GpuMesh, &'a Skinning),
     Instances(&'a InstanceBuffer, &'a [InstanceBatch<'a>]),
 }
 
@@ -1459,6 +1460,25 @@ impl PreviewRenderer {
         Ok(batches.iter().map(|batch| batch.mesh.draws.len()).sum())
     }
 
+    /// Draw one separately posed character into transparent RGBA, retaining
+    /// the uploaded indices and original material bindings.
+    pub fn draw_portrait(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        target: &RenderTarget,
+        mesh: &GpuMesh,
+        pose: &Skinning,
+        view: &CameraView,
+    ) -> Result<()> {
+        ensure!(
+            mesh.vertex.size() == pose.vertices().size(),
+            "mismatched portrait mesh"
+        );
+        self.draw_frame(device, queue, target, view, Draw::Portrait(mesh, pose));
+        Ok(())
+    }
+
     fn draw_frame(
         &self,
         device: &Device,
@@ -1479,11 +1499,15 @@ impl PreviewRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(Color {
-                            r: 0.09,
-                            g: 0.11,
-                            b: 0.14,
-                            a: 1.0,
+                        load: LoadOp::Clear(if matches!(draw, Draw::Portrait(..)) {
+                            Color::TRANSPARENT
+                        } else {
+                            Color {
+                                r: 0.09,
+                                g: 0.11,
+                                b: 0.14,
+                                a: 1.0,
+                            }
                         }),
                         store: StoreOp::Store,
                     },
@@ -1500,6 +1524,18 @@ impl PreviewRenderer {
             });
             pass.set_bind_group(0, &self.view, &[]);
             match draw {
+                Draw::Portrait(mesh, pose) => {
+                    pass.set_vertex_buffer(0, pose.vertices().slice(..));
+                    pass.set_vertex_buffer(1, self.identity.slice(..));
+                    pass.set_pipeline(&self.filled);
+                    pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+                    for (part, range) in mesh.draws.iter().enumerate() {
+                        if mesh.has_solid_part(part) {
+                            pass.set_bind_group(1, self.solid_binding(mesh, part, false), &[]);
+                            pass.draw_indexed(range.clone(), 0, 0..1);
+                        }
+                    }
+                }
                 Draw::Wire(mesh) => {
                     pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                     pass.set_vertex_buffer(1, self.identity.slice(..));

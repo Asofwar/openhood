@@ -7,6 +7,7 @@ use oh_dbpf::Tgi;
 
 mod model;
 pub mod pose;
+pub use crate::clip_ids::clip_instance_from_name;
 pub use model::with_model;
 
 /// Key in native type, group and instance order. All zeroes denote no resource.

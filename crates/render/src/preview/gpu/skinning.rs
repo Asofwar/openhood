@@ -47,6 +47,7 @@ struct JointMatrices {
 /// GPU buffers for a mesh with immutable source geometry and a replaceable pose.
 pub struct Skinning {
     bindings: BindGroup,
+    inputs: [Buffer; 2],
     palette: Buffer,
     output: Buffer,
     joint_count: usize,
@@ -157,16 +158,34 @@ impl SkinningPipeline {
         };
         let source = input("Skinning source vertices", vertices);
         let weights = input("Skinning weights", weights);
+        let skin = self.bind(
+            device,
+            [source, weights],
+            model.vertex.clone(),
+            joint_count,
+            workgroups,
+        );
+        Ok((model, skin))
+    }
+
+    fn bind(
+        &self,
+        device: &Device,
+        inputs: [Buffer; 2],
+        output: Buffer,
+        joint_count: usize,
+        workgroups: u32,
+    ) -> Skinning {
         let palette = device.create_buffer(&BufferDescriptor {
             label: Some("Skinning pose palette"),
-            size: palette_size,
+            size: (joint_count * size_of::<JointMatrices>()) as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let bindings = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Skinning buffers"),
             layout: &self.0.get_bind_group_layout(0),
-            entries: [&source, &weights, &palette, &model.vertex]
+            entries: [&inputs[0], &inputs[1], &palette, &output]
                 .into_iter()
                 .enumerate()
                 .map(|(binding, buffer)| BindGroupEntry {
@@ -176,14 +195,32 @@ impl SkinningPipeline {
                 .collect::<Vec<_>>()
                 .as_slice(),
         });
-        let skin = Skinning {
+        Skinning {
             bindings,
+            inputs,
             palette,
-            output: model.vertex.clone(),
+            output,
             joint_count,
             workgroups,
-        };
-        Ok((model, skin))
+        }
+    }
+
+    /// Share the immutable source and weights with an independent pose. The
+    /// visible actor's vertices and palette must survive a thumbnail draw.
+    pub fn separate_pose(&self, device: &Device, skin: &Skinning) -> Skinning {
+        let output = device.create_buffer(&BufferDescriptor {
+            label: Some("Independent skinning output"),
+            size: skin.output.size(),
+            usage: skin.output.usage(),
+            mapped_at_creation: false,
+        });
+        self.bind(
+            device,
+            skin.inputs.clone(),
+            output,
+            skin.joint_count,
+            skin.workgroups,
+        )
     }
 
     /// Submits one pose before subsequent color or shadow draws on the same queue.
