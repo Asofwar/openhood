@@ -47,6 +47,22 @@ fn reads_model_link_without_decoding_the_material_preset() {
 }
 
 #[test]
+fn reads_the_fire_type_between_environment_score_and_theft_flags() {
+    for (version, fire_type) in [(0x19, 0u32), (0x21, 0xfedc_ba98)] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        let flags = catalog_fields(&mut body, version);
+        let score = flags - 4 - 29 + 8 + 1;
+        body[score..score + 4].copy_from_slice(&9.5f32.to_le_bytes());
+        body[score + 4..score + 8].copy_from_slice(&fire_type.to_le_bytes());
+        body[score + 8..score + 10].copy_from_slice(&[1, 1]);
+        let bytes = keyed_resource(version, body, &[OBJK]);
+        let object = objd::parse(&bytes).unwrap();
+        assert_eq!(object.fire_type, fire_type);
+        assert_eq!(object.model_link, Some(OBJK));
+    }
+}
+
+#[test]
 fn reads_route_flags_in_both_placement_layouts() {
     for version in [0x19, 0x21] {
         let mut body = 0u32.to_le_bytes().to_vec();
