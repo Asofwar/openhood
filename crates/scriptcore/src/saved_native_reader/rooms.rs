@@ -17,8 +17,10 @@ use oh_formats::{
 use super::{ground_height, record_unimplemented, Reader, READERS};
 use crate::{
     route_search::{
+        height::foundation::sector_mask,
         world::{RouteFilter, SavedSearchWorld},
         world_candidate::WorldSources,
+        world_lot::LotView,
         world_portals::LotPortalWorld,
         SearchWorld,
     },
@@ -46,6 +48,51 @@ fn query<T: Default>(
         record_unimplemented(name);
         T::default()
     })
+}
+
+/// Unlike the position-only query, this uses the named lot even when
+/// another lot contains the position. Missing cells return -1.
+pub(crate) fn at_position(id: u64, position: [f32; 3], definition: i32) -> i16 {
+    if id == 0 {
+        return -1;
+    }
+    query("World_GetRoomIdAtPosOnLotImpl", id, |reader, package| {
+        let lot = LotView::read(package, id).context("missing room lot")?;
+        let key = lot::rooms::definition_key(id, definition);
+        let Some(bytes) = resource(package, key)? else {
+            return Ok(None);
+        };
+        let grid = lot::rooms::parse(&bytes)?;
+        let [width, depth, _] = grid.dimensions();
+        ensure!(
+            lot.grid_dimensions().ok() == Some(grid.dimensions()),
+            "incompatible room grid"
+        );
+
+        let point = lot.local(position);
+        let xz = [point.x, point.z];
+        let tile = xz.map(|v| i32::from(v.floor() as i32 as i8));
+        if tile[0] as u32 >= width || tile[1] as u32 >= depth {
+            return Ok(None);
+        }
+        let level = if lot.contains(point) {
+            lot.nearest_level(point, false)
+        } else {
+            // Tile coordinates wrap to signed bytes, but the height lookup
+            // still uses the original point outside the lot.
+            super::lot_queries::with_world(reader, Some(package), |world| {
+                let ground = world.ground_sample(lot.world_xz(xz), 0, false, false, false)?;
+                lot.nearest_level_over_terrain(point, ground)
+            })
+        }
+        .ok()
+        .context("cannot determine room level")?;
+        let mask = sector_mask(xz.map(|v| v - v.floor()));
+        Ok(lot
+            .layer(i32::from(level as i8))
+            .and_then(|layer| grid.room_in_sector(tile, layer, mask.trailing_zeros() as usize)))
+    })
+    .unwrap_or(-1)
 }
 
 fn portals<T: Default>(

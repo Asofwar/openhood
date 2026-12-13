@@ -2055,6 +2055,10 @@ fn native_forwarder(
                 Scalar("i16"), &[AbiKind::Aggregate(12), Scalar("i32")],
                 "crate::saved_native_reader::room_at_position(crate::native::read_vector3(_arg0.0), _arg1)",
             ),
+            ("ScriptCore.World", "World_GetRoomIdAtPosOnLotImpl") => (
+                Scalar("i16"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
+                "crate::saved_native_reader::rooms::at_position(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
+            ),
             ("ScriptCore.World", "World_GetDoorRoomsImpl") => (
                 Pointer, &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::door_rooms(_arg0, _arg1)",
@@ -2854,6 +2858,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 )
                                 | ("ScriptCore.World", "World_IsPositionOutsideImpl", 0)
                                 | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
+                                | ("ScriptCore.World", "World_GetRoomIdAtPosOnLotImpl", 1)
                                 | ("ScriptCore.World", "World_CanSeeObjectImpl", 0)
                                 | ("ScriptCore.World", "World_GetPondAtPoint", 1)
                                 | ("ScriptCore.World", "World_FindGoodLocation", 1)
@@ -3322,6 +3327,17 @@ mod tests {
                     {"name": "definition", "kind": "i32"}
                 ]),
                 "room_at_lot_location(_arg0, _arg1.0, _arg2)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetRoomIdAtPosOnLotImpl",
+                "i16",
+                json!([
+                    {"name": "lot", "kind": "u64"},
+                    {"name": "position", "kind": "aggregate:12"},
+                    {"name": "definition", "kind": "i32"}
+                ]),
+                "rooms::at_position(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
             ),
             (
                 "ScriptCore.World",
