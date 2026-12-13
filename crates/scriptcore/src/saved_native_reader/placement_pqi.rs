@@ -93,11 +93,10 @@ fn place(
         let query = PlacementTest {
             lot: lot.id,
             local: [point.x, point.z],
-            level,
             angle: local_angle(pose.rotation, frame.heading),
             ignored,
         };
-        if !PlacementSubject::new(reader, object.guid)?.can_place(&world, query)? {
+        if !PlacementSubject::new(reader, object.guid, level)?.can_place(&world, query)? {
             return Ok(false);
         }
     } else {

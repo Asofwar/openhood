@@ -23,6 +23,14 @@ const FREE_MODEL: Tgi = Tgi {
     instance: 102,
     ..DEFINITION
 };
+const MOVABLE_MODEL: Tgi = Tgi {
+    instance: 103,
+    ..DEFINITION
+};
+const WALL_MODEL: Tgi = Tgi {
+    instance: 104,
+    ..DEFINITION
+};
 const SLOTS: Tgi = Tgi {
     type_id: lot::RSLT_TYPE,
     ..DEFINITION
@@ -149,6 +157,16 @@ fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlace
     let mut definition = words(&[0x15, 4 + body.len() as u32, 0]);
     definition.extend(body);
     writer.add(FREE_MODEL, &definition, false).unwrap();
+    for (key, wall) in [(MOVABLE_MODEL, 0), (WALL_MODEL, 2)] {
+        // The extended catalog header includes the instance name and a
+        // second flags word before the wall and movement fields.
+        let mut body = vec![0; 67];
+        body.extend(words(&[0x3_0000, 0x2000, wall, 0x10, 0, 0]));
+        body.extend([0; 38]);
+        let mut definition = words(&[0x1a, 4 + body.len() as u32, 0]);
+        definition.extend(body);
+        writer.add(key, &definition, false).unwrap();
+    }
     (
         Arc::new(Package::from_bytes(writer.finish().unwrap()).unwrap()),
         placement,
@@ -314,13 +332,13 @@ fn with_lot_frame(frame: [f32; 4], run: impl FnOnce(&Package)) {
     run(&package);
 }
 
-fn model_request() -> mounted::Request {
+fn model_request(key: Tgi) -> mounted::Request {
     use crate::saved_native_reader::{
         add_object_to_managers, publish_object, stage_object, DETACHED_POSITION,
     };
     use oh_world::native_objects::appearance::Appearance;
     let object = stage_object(
-        FREE_MODEL,
+        key,
         None,
         None,
         None,
@@ -409,14 +427,13 @@ fn placement_tests_the_whole_outline_and_only_ignores_named_obstacles() {
             &|_, _| None,
         )
         .unwrap();
-        let subject = super::PlacementSubject::new(reader, 7).unwrap();
+        let subject = super::PlacementSubject::new(reader, 7, 0).unwrap();
         let fits = |local, ignored| {
             subject.can_place(
                 &world,
                 super::PlacementTest {
                     lot: LOT,
                     local,
-                    level: 0,
                     angle: 0.,
                     ignored,
                 },
@@ -448,7 +465,7 @@ fn a_rotated_platform_lifts_the_answer_only_after_validation() {
             .unwrap();
             world.lot(LOT).unwrap().deck.cache_kind(41, Some(5));
         }
-        let mut query = model_request();
+        let mut query = model_request(FREE_MODEL);
         // The world centre of (3, 2) with the translation applied before
         // the sine terms. Summing the rotated axes first shifts X by one ULP.
         query.start = [14.259704, 5., 29.306368];
@@ -465,7 +482,7 @@ fn a_rotated_platform_lifts_the_answer_only_after_validation() {
 #[test]
 fn a_model_without_a_footprint_does_not_inherit_the_sim_outline() {
     with_lot(|package| {
-        let query = model_request();
+        let query = model_request(FREE_MODEL);
         let mut calls = Vec::new();
         let answer = mounted::find(query, Some(package), |point, angle| {
             assert!(READERS.try_lock().is_ok());
@@ -481,6 +498,38 @@ fn a_model_without_a_footprint_does_not_inherit_the_sim_outline() {
         assert!(calls
             .iter()
             .all(|(_, angle)| (0..8).any(|i| *angle == i as f32 * mounted::angle_step())));
+    });
+}
+
+#[test]
+fn a_catalog_model_without_placement_areas_still_tests_the_tile_and_route_centre() {
+    with_lot(|package| {
+        let place = |key, flags| {
+            let mut query = model_request(key);
+            query.flags = flags;
+            mounted::find(query, Some(package), |_, _| Ok(true))
+                .map(|result| result.map(|(point, _)| point))
+        };
+        // The first centre is blocked on the route grid, the next tile
+        // has a diagonal wall, and the third has no supporting Sim floor.
+        assert_eq!(place(MOVABLE_MODEL, 0x14), Ok(Some([2.5, 5., 0.5])));
+        assert_eq!(place(MOVABLE_MODEL, 4), Ok(Some([1.5, 5., 1.5])));
+        assert_eq!(place(WALL_MODEL, 0x14), Err(Unsupported));
+    });
+}
+
+#[test]
+fn ground_floor_catalog_rules_do_not_leak_to_another_storey() {
+    with_lot(|_| {
+        let model = model_request(MOVABLE_MODEL).object;
+        let plain = model_request(FREE_MODEL).object;
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let accepts = |id, level| super::PlacementSubject::new(reader, id, level).is_ok();
+        assert!(accepts(model, 0));
+        assert!(!accepts(model, 1));
+        assert!(!accepts(model, -1));
+        assert!(accepts(plain, 1));
     });
 }
 
