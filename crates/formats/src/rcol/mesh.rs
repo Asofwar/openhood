@@ -77,6 +77,8 @@ pub struct Mesh {
     pub indicators: Vec<(usize, super::IndicatorMaterial)>,
     /// ParticleJet vertex channels and selected material, grouped by draw range.
     pub particle_jets: Vec<super::ParticleJet>,
+    /// ParticleAnim parts use a second UV channel to displace vertices.
+    pub particle_animations: Vec<super::ParticleAnimation>,
     /// LOD metadata when decoded via a MODL link.
     pub lods: Vec<Lod>,
 }
@@ -222,6 +224,13 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
         mesh.part_shaders.push(material.surface.shader);
         if let Some(indicator) = material.surface.indicator {
             mesh.indicators.push((mesh.parts.len(), indicator));
+        }
+        if let Some(anim) = material.surface.animation {
+            if let Some(part) =
+                super::ParticleAnimation::read(mesh.parts.len(), base, anim, &format, stream)?
+            {
+                mesh.particle_animations.push(part);
+            }
         }
         if let Some(jet) = material.surface.jet {
             mesh.particle_jets.push(super::ParticleJet::read(

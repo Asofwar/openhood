@@ -73,6 +73,7 @@ pub(super) struct Surface {
     pub(super) shader: Option<u32>,
     pub(super) indicator: Option<IndicatorMaterial>,
     pub(super) jet: Option<super::JetMaterial>,
+    pub(super) animation: Option<super::AnimMaterial>,
     pub(super) bloom_factor: Option<f32>,
     pub(super) diffuse: Option<Tgi>,
     pub(super) vertex_color_scale: Option<[f32; 3]>,
@@ -236,6 +237,11 @@ impl Material {
             jet: (shader == super::PARTICLE_JET_SHADER)
                 .then(|| super::JetMaterial::read(graph, header.remaining()))
                 .transpose()?,
+            animation: if shader == super::PARTICLE_ANIM_SHADER {
+                super::AnimMaterial::read(header.remaining())?
+            } else {
+                None
+            },
             ..Surface::default()
         };
         for parameter in parameters(header.remaining())? {

@@ -1002,7 +1002,7 @@ pub(super) mod tests {
             forward: [0., 0., 1.],
         };
         let mut model = None;
-        let mut glow = None;
+        let mut pick_mask = None;
         let mut previous = None;
         let mut moved = false;
         let mut sounded = false;
@@ -1020,7 +1020,8 @@ pub(super) mod tests {
                     model = Some(draw.texture);
                     position.get_or_insert(draw.position);
                 } else if draw.rgba[3] > 0. {
-                    glow = Some(draw.texture);
+                    assert_eq!(draw.draw.flags, 0x80);
+                    pick_mask = Some(draw.texture);
                 }
             });
             moved |= previous.is_some() && position.is_some() && previous != position;
@@ -1031,7 +1032,7 @@ pub(super) mod tests {
         let vfs = crate::resources::player_vfs()?;
         for key in [
             model.context("missing beetle model")?,
-            glow.context("missing glow")?,
+            pick_mask.context("missing pick mask")?,
         ] {
             assert!(vfs.get(&key).is_some(), "{key:?}");
         }

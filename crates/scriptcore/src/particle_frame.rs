@@ -86,6 +86,7 @@ pub const SET_VIEW_SYMBOL_V1: &[u8] = b"openhood_set_swarm_view_v1\0";
 /// particle size applied, and its draw inputs. A model missing from the
 /// resource index draws nothing, as in TS3W.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ParticleModelPacketV1 {
     pub owner: u64,
     pub lot_id: u64,
@@ -110,3 +111,11 @@ pub type ParticleModelVisitorV1 = extern "C" fn(*mut c_void, *const ParticleMode
 pub type VisitParticleModelsV1 =
     extern "C" fn(Option<ParticleModelVisitorV1>, *mut c_void) -> isize;
 pub const MODELS_SYMBOL_V1: &[u8] = b"openhood_visit_particle_models_v1\0";
+
+/// V5 visits both kinds of geometry from one snapshot. Animated models share
+/// the frame's simulation-scaled shader clock, in seconds. The return count
+/// sums both callbacks. Error values and pointer lifetimes are unchanged.
+pub type TimedModelVisitorV1 = extern "C" fn(*mut c_void, *const ParticleModelPacketV1, f32);
+pub type VisitParticleFrameV5 =
+    extern "C" fn(Option<ParticleVisitorV4>, Option<TimedModelVisitorV1>, *mut c_void) -> isize;
+pub const SYMBOL_V5: &[u8] = b"openhood_visit_particle_frame_v5\0";

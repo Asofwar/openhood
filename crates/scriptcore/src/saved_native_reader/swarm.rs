@@ -523,6 +523,33 @@ pub extern "C" fn openhood_visit_particle_frame_v4(
 
 #[allow(unsafe_code)]
 #[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v5(
+    sprite: Option<crate::particle_frame::ParticleVisitorV4>,
+    model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let (Some(sprite), Some(model)) = (sprite, model) else {
+        return -1;
+    };
+    let seconds = crate::game_time::shader_seconds();
+    let Some((sprites, models, incomplete)) = particle_frame() else {
+        return -1;
+    };
+    for packet in &models {
+        model(context, packet, seconds);
+    }
+    for (packet, _, _) in &sprites {
+        sprite(context, packet);
+    }
+    if incomplete {
+        -2
+    } else {
+        (sprites.len() + models.len()) as isize
+    }
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
 pub extern "C" fn openhood_visit_particle_models_v1(
     visit: Option<crate::particle_frame::ParticleModelVisitorV1>,
     context: *mut std::ffi::c_void,
@@ -747,6 +774,77 @@ mod tests {
         ];
         sprites.sort_by_key(|(layer, center, _)| draw_order(*layer, *center, [0.; 3]));
         assert_eq!(sprites.map(|s| s.2), [5, 7, 8, 6, 3, 4, 1, 2]);
+    }
+
+    #[test]
+    #[ignore = "requires the installed base Swarm library and audio"]
+    #[allow(unsafe_code)]
+    fn installed_beetle_frame_visits_models_and_masks_after_unlocking() -> Result<()> {
+        use crate::particle_frame::{ParticleModelPacketV1, ParticlePacketV4};
+        use std::ffi::c_void;
+        let _fixture = super::super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reader = super::super::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            7,
+            vec![],
+            HashMap::new(),
+            None,
+        )?;
+        ensure!(openhood_set_swarm_view_v1(0., 0., -4., 0., 0., 1.) == 1);
+        let guid = create(Some("beetleLightFree".into()));
+        set_frame(guid, [0.; 3], [0., 0., 1.], [0., 1., 0.]);
+        ensure!(
+            transition(
+                guid,
+                EffectCommand::Start {
+                    transition: 0,
+                    notify: false
+                }
+            ) == 1
+        );
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().context("active reader")?;
+            for _ in 0..360 {
+                reader
+                    .particle_scene
+                    .advance(1. / 30., &reader.world, &mut reader.sounds, &|_| Some(0));
+            }
+        }
+        extern "C" fn model(ctx: *mut c_void, packet: *const ParticleModelPacketV1, time: f32) {
+            // SAFETY: the fixture lends the counts and the visit lends a live packet.
+            let (counts, p) = unsafe { (&mut *ctx.cast::<[isize; 2]>(), &*packet) };
+            if p.model_type == oh_formats::types::MODL
+                && time.is_finite()
+                && has_started(p.owner) == 1
+            {
+                counts[0] += 1;
+            }
+        }
+        extern "C" fn sprite(ctx: *mut c_void, packet: *const ParticlePacketV4) {
+            // SAFETY: both pointers live through this synchronous call.
+            let (counts, p) =
+                unsafe { (&mut *ctx.cast::<[isize; 2]>(), &(*packet).base.base.base) };
+            if p.flags == 0x80 && !p.pixels.is_null() && has_started(p.owner) == 1 {
+                counts[1] += 1;
+            }
+        }
+        let mut counts = [0isize; 2];
+        let context = std::ptr::from_mut(&mut counts).cast();
+        let total = openhood_visit_particle_frame_v5(Some(sprite), Some(model), context);
+        assert!(counts[0] > 0 && counts[1] > 0);
+        assert_eq!(total, counts[0] + counts[1]);
+        let masks = counts[1];
+        assert_eq!(
+            openhood_visit_particle_frame_v4(Some(sprite), context),
+            masks
+        );
+        assert_eq!(counts[1], masks * 2);
+        Ok(())
     }
 
     #[test]

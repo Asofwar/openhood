@@ -20,7 +20,9 @@ mod gamma;
 mod indicator;
 pub use indicator::IndicatorDraw;
 mod particles;
-pub use particles::{ParticlePass, ParticleSprite, ParticleVelocityBasis};
+pub use particles::{
+    ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
+};
 mod probe;
 mod probe_mips;
 mod resources;
@@ -591,6 +593,9 @@ impl SceneRenderer {
                         .map(|_| (&self.resources.fullbright, &self.resources.interior)),
                 ),
             );
+            if let Some(particles) = effects.particles {
+                particles.draw_models(&mut pass, &self.resources.particle_models);
+            }
             draw_batches(
                 preview,
                 &mut pass,

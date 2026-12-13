@@ -9,16 +9,18 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use oh_render::preview::{
     wgpu, CameraView, ParticlePass, ParticleSprite, ParticleVelocityBasis, PixelLayout,
-    PreparedTexture, SceneLight,
+    PreparedTexture, PreviewRenderer, SceneLight,
 };
 use oh_scriptcore::particle_frame::{
     ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, ParticlePacketV4, SetParticleViewV1,
     VisitParticleFrameV1, VisitParticleFrameV2, VisitParticleFrameV3, VisitParticleFrameV4,
-    SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2, SYMBOL_V3, SYMBOL_V4,
+    VisitParticleFrameV5, SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2, SYMBOL_V3, SYMBOL_V4,
+    SYMBOL_V5,
 };
 use oh_ui::lot_data::viewer::OpenLot;
 use oh_world::particles::RibbonQuad;
 
+mod models;
 mod projection;
 use projection::Projection;
 
@@ -34,13 +36,16 @@ enum Reader {
     V2(VisitParticleFrameV2),
     V3(VisitParticleFrameV3),
     V4(VisitParticleFrameV4),
+    V5(VisitParticleFrameV5),
 }
 
 impl Source {
     pub(super) fn load(library: &libloading::Library) -> Result<Self> {
         // SAFETY: the ScriptCore DLL defines these versioned function signatures.
         unsafe {
-            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV4>(SYMBOL_V4) {
+            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV5>(SYMBOL_V5) {
+                Reader::V5(*visitor)
+            } else if let Ok(visitor) = library.get::<VisitParticleFrameV4>(SYMBOL_V4) {
                 Reader::V4(*visitor)
             } else if let Ok(visitor) = library.get::<VisitParticleFrameV3>(SYMBOL_V3) {
                 Reader::V3(*visitor)
@@ -65,6 +70,7 @@ impl Source {
 #[derive(Default)]
 pub(super) struct SceneParticles {
     gpu: Option<ParticlePass>,
+    models: models::Cache,
     telemetry: FrameTelemetry,
     reported_states: BTreeSet<(bool, bool, bool, bool)>,
     traced_lots: BTreeSet<u64>,
@@ -87,7 +93,7 @@ impl SceneParticles {
         (lot, actors): (&OpenLot, &super::sims::ParticleAnchors),
         camera: &CameraView,
         light: SceneLight,
-        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        (device, queue, preview): (&wgpu::Device, &wgpu::Queue, &PreviewRenderer),
     ) -> Result<Option<&ParticlePass>> {
         if let (Some(set_view), Some(([x, y, z], [dx, dy, dz]))) =
             (source.set_view, lot.camera_world_view(camera))
@@ -118,7 +124,7 @@ impl SceneParticles {
                     .0
             },
         };
-        let Some(frame) = Frame::read(
+        let Some(mut frame) = Frame::read(
             source.reader,
             lot_id,
             trace,
@@ -129,9 +135,12 @@ impl SceneParticles {
             self.telemetry = FrameTelemetry::default();
             return Ok(None);
         };
+        let draws = self
+            .models
+            .prepare(lot.asset_vfs(), (device, queue, preview), &mut frame)?;
         self.telemetry = FrameTelemetry {
             available: true,
-            submitted: frame.sprites.len(),
+            submitted: frame.sprites.len() + draws.len(),
             unsupported: frame.unsupported,
             unresolved: frame.unresolved_emitters,
         };
@@ -151,10 +160,12 @@ impl SceneParticles {
                 let _ = writeln!(out, "PARTICLE_LOT lot={lot_id:016X} owner={owner:016X} primary={texture:016X} supported={supported} count={count}");
             }
         }
-        if frame.sprites.is_empty() {
+        if frame.sprites.is_empty() && draws.is_empty() {
+            self.gpu = None;
             return Ok(None);
         }
         let gpu = self.gpu.get_or_insert_with(|| ParticlePass::new(device));
+        gpu.prepare_models(device, queue, draws)?;
         gpu.prepare(device, queue, camera, &frame.sprites, &frame.images)?;
         Ok(Some(gpu))
     }
@@ -180,6 +191,7 @@ impl SceneParticles {
 struct Frame {
     traced: BTreeMap<(u64, u64, bool), usize>,
     sprites: Vec<ParticleSprite>,
+    models: Vec<models::Placed>,
     images: BTreeMap<(u32, u32, u64), PreparedTexture>,
     unsupported: usize,
     unresolved_emitters: bool,
@@ -218,6 +230,7 @@ impl Frame {
             Reader::V2(read) => read(Some(visit_v2), context),
             Reader::V3(read) => read(Some(visit_v3), context),
             Reader::V4(read) => read(Some(visit_v4), context),
+            Reader::V5(read) => read(Some(visit_v4), Some(models::visit), context),
         };
         if let Some(error) = collector.error {
             return Err(error);

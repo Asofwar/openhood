@@ -6,6 +6,9 @@ use glam::{Mat4, Vec3};
 use std::{collections::BTreeMap, ops::Range};
 use wgpu::{util::DeviceExt, *};
 
+pub(super) mod models;
+pub use models::{ParticleModel, ParticleModelDraw};
+
 type TextureKey = (u32, u32, u64);
 type StripVertex = ([f32; 3], [f32; 4]);
 
@@ -110,6 +113,7 @@ impl ParticleSprite {
 
 /// Prepared GPU draws for the particle layer of the main color pass.
 pub struct ParticlePass {
+    models: models::Models,
     alpha: RenderPipeline,
     additive: RenderPipeline,
     layout: BindGroupLayout,
@@ -205,6 +209,7 @@ impl ParticlePass {
             ..Default::default()
         });
         Self {
+            models: models::Models::default(),
             alpha: pipeline("Swarm alpha particles", BlendFactor::OneMinusSrcAlpha),
             additive: pipeline("Swarm additive particles", BlendFactor::One),
             layout,

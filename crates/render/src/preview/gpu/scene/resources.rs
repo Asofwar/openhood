@@ -63,6 +63,7 @@ pub(super) struct Resources {
     pub burnt: RenderPipeline,
     pub sea: RenderPipeline,
     pub jets: [RenderPipeline; 2],
+    pub particle_models: RenderPipeline,
     pub fullbright: RenderPipeline,
     pub interior: RenderPipeline,
     pub terrain_bloom: TerrainBloomPipelines,
@@ -118,6 +119,8 @@ impl Resources {
                     include_str!("../sea.wgsl"),
                     "\n",
                     include_str!("../particle_jet.wgsl"),
+                    "\n",
+                    include_str!("particle_models.wgsl"),
                     "\n",
                     include_str!("burnt.wgsl")
                 )
@@ -274,6 +277,15 @@ impl Resources {
             burnt: super::burnt::pipeline(device, &shader, &view_layout, &lighting_bindings.layout),
             sea,
             jets,
+            particle_models: scene_pipeline(
+                device,
+                &color_layout,
+                &shader,
+                ("swarm_model_color", "swarm_model_vertex"),
+                None,
+                &super::particles::models::layouts(),
+                None,
+            ),
             fullbright,
             interior,
             terrain_bloom,

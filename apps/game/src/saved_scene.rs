@@ -1009,7 +1009,7 @@ impl SavedSceneRenderer {
                 (lot, &sims.particle_anchors),
                 &camera,
                 light,
-                (&self.device, &self.queue),
+                (&self.device, &self.queue, &self.preview),
             )?,
             None => None,
         };
