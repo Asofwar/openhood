@@ -754,15 +754,23 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("i8"), Scalar("i8")],
                 "crate::saved_native_reader::component_queries::scuba_diving(_arg0, _arg1 != 0);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_CreatePartSearchImpl") => (
+                Scalar("u32"), &[],
+                "crate::key_search::create(oh_formats::types::CASP)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_PartSearchGetCurrentImpl") => (
+                AbiKind::Aggregate(72), &[Scalar("u32")],
+                "NativeAggregate72(crate::key_search::current_part(_arg0))",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_CreateKeySearchImpl") => (
                 Scalar("u32"), &[Scalar("u32")],
                 "crate::key_search::create(_arg0)",
             ),
-            ("ScriptCore.CASUtils", "CASUtils_KeySearchCompleteImpl") => (
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchCompleteImpl" | "CASUtils_PartSearchCompleteImpl") => (
                 Scalar("i8"), &[Scalar("u32")],
                 "i8::from(crate::key_search::complete(_arg0))",
             ),
-            ("ScriptCore.CASUtils", "CASUtils_KeySearchMoveNextImpl") => (
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchMoveNextImpl" | "CASUtils_PartSearchMoveNextImpl") => (
                 Scalar("i8"), &[Scalar("u32")],
                 "i8::from(crate::key_search::move_next(_arg0))",
             ),
@@ -770,7 +778,7 @@ fn native_forwarder(
                 AbiKind::Aggregate(16), &[Scalar("u32")],
                 "NativeAggregate16(crate::key_search::current(_arg0))",
             ),
-            ("ScriptCore.CASUtils", "CASUtils_KeySearchFreeSearchImpl") => (
+            ("ScriptCore.CASUtils", "CASUtils_KeySearchFreeSearchImpl" | "CASUtils_PartSearchFreeSearchImpl") => (
                 Void, &[Scalar("u32")],
                 "crate::key_search::free(_arg0);",
             ),
@@ -3452,6 +3460,52 @@ mod tests {
                 generated
                     .rust_source
                     .contains(&format!("crate::world_file_search::{operation}(_arg0)")),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn binds_the_cas_part_search_cursor_and_72_byte_result() {
+        for (entry, result, call) in [
+            (
+                "CASUtils_CreatePartSearchImpl",
+                "u32",
+                "crate::key_search::create(oh_formats::types::CASP)",
+            ),
+            (
+                "CASUtils_PartSearchCompleteImpl",
+                "i8",
+                "i8::from(crate::key_search::complete(_arg0))",
+            ),
+            (
+                "CASUtils_PartSearchMoveNextImpl",
+                "i8",
+                "i8::from(crate::key_search::move_next(_arg0))",
+            ),
+            (
+                "CASUtils_PartSearchGetCurrentImpl",
+                "aggregate:72",
+                "NativeAggregate72(crate::key_search::current_part(_arg0))",
+            ),
+            (
+                "CASUtils_PartSearchFreeSearchImpl",
+                "void",
+                "crate::key_search::free(_arg0);",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.CASUtils");
+            declaration["arguments"] = if entry == "CASUtils_CreatePartSearchImpl" {
+                json!([])
+            } else {
+                json!([{"name": "handle", "kind": "u32"}])
+            };
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(call), "{entry}");
+            assert!(
+                !generated.rust_source.contains("record_unimplemented"),
                 "{entry}"
             );
         }

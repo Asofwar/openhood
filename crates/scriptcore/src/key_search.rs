@@ -1,4 +1,4 @@
-//! Resource key searches of `Sims3.SimIFace.CAS.KeySearch`.
+//! Resource key and CAS part cursors. See docs/scriptcore/CASUtils.md.
 //!
 //! `CASUtils_CreateKeySearchImpl` (`0x5A9150`) asks the resource manager for
 //! every key of one type (filter `0x5949F0` compares only the type), sorts
@@ -12,9 +12,6 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use oh_dbpf::Tgi;
 
-const HANDLE_PREFIX: u32 = 0x3500_0000;
-const HANDLE_MASK: u32 = 0x00ff_ffff;
-
 static SEARCHES: LazyLock<Mutex<Searches>> = LazyLock::new(|| Mutex::new(Searches::default()));
 
 struct Search {
@@ -26,7 +23,6 @@ struct Search {
 
 #[derive(Default)]
 struct Searches {
-    last: u32,
     searches: BTreeMap<u32, Search>,
 }
 
@@ -41,14 +37,10 @@ impl Searches {
             )
         });
         keys.dedup();
-        let mut handle = self.last;
-        loop {
-            handle = HANDLE_PREFIX | (handle.wrapping_add(1) & HANDLE_MASK);
-            if handle != HANDLE_PREFIX && !self.searches.contains_key(&handle) {
-                break;
-            }
+        let handle = crate::resource_handle::allocate();
+        if handle == 0 {
+            return 0;
         }
-        self.last = handle;
         self.searches.insert(
             handle,
             Search {
@@ -82,7 +74,9 @@ impl Searches {
 
     /// `0x5AA820`.
     fn free(&mut self, handle: u32) {
-        self.searches.remove(&handle);
+        if self.searches.remove(&handle).is_some() {
+            crate::resource_handle::release(handle);
+        }
     }
 }
 
@@ -95,7 +89,8 @@ fn lock() -> MutexGuard<'static, Searches> {
 /// `CASUtils_CreateKeySearchImpl`.
 #[cfg(native_stubs)]
 pub(crate) fn create(type_id: u32) -> u32 {
-    lock().create(crate::resources::keys_of_type(type_id))
+    let keys = crate::resources::keys_of_type(type_id);
+    lock().create(keys)
 }
 
 /// `CASUtils_KeySearchCompleteImpl` (`0x5A5120`): the search finished in its
@@ -121,7 +116,13 @@ pub(crate) fn current(handle: u32) -> [u8; 16] {
     bytes
 }
 
-/// `CASUtils_KeySearchFreeSearchImpl`.
+/// Read the part for the same key without advancing the cursor. A missing
+/// catalog entry leaves a zeroed part at that position in the search.
+pub(crate) fn current_part(handle: u32) -> [u8; 72] {
+    crate::resources::cas_part_load(current(handle))
+}
+
+/// Release either kind of search.
 pub(crate) fn free(handle: u32) {
     lock().free(handle);
 }
@@ -147,7 +148,7 @@ mod tests {
             key(0, 0x0000_0002_0000_0001),
             key(0, 0x0000_0001_0000_0002),
         ]);
-        assert_eq!(handle, 0x3500_0001);
+        assert_eq!(handle >> 24, 0x35);
         assert_eq!(searches.current(handle), None);
         let mut seen = Vec::new();
         while searches.move_next(handle) {
@@ -168,13 +169,56 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_search_ends_at_once() {
+    fn the_part_reader_shares_the_key_cursor_and_does_not_skip_missing_parts() {
+        let wrong_type = key(2, 1);
+        let next = Tgi {
+            type_id: oh_formats::types::CASP,
+            group: 3,
+            instance: 2,
+        };
+        let handle = lock().create(vec![next, wrong_type, next]);
+        assert!(complete(handle));
+        assert_eq!(current_part(handle), [0; 72]);
+        assert!(move_next(handle));
+        assert_eq!(current_part(handle), [0; 72]);
+        assert_eq!(crate::resources::managed_key(current(handle)), wrong_type);
+        assert!(move_next(handle));
+        assert_eq!(crate::resources::managed_key(current(handle)), next);
+        assert!(!move_next(handle));
+        assert_eq!(current_part(handle), [0; 72]);
+        assert!(!move_next(handle));
+        free(handle);
+        free(handle);
+        assert!(complete(handle));
+        assert!(!move_next(handle));
+        assert_eq!(current_part(handle), [0; 72]);
+    }
+
+    #[test]
+    fn empty_and_nonempty_searches_have_separate_handles_and_cursors() {
         let mut searches = Searches::default();
         let first = searches.create(Vec::new());
-        let second = searches.create(Vec::new());
-        assert_eq!(second, 0x3500_0002);
+        let second = searches.create(vec![key(0, 1)]);
+        assert_eq!(second >> 24, 0x35);
+        assert_ne!(first, second);
         assert!(!searches.move_next(first));
         assert_eq!(searches.current(first), None);
         assert!(complete(first));
+        assert!(searches.move_next(second));
+        searches.free(first);
+        searches.free(first);
+        assert_eq!(searches.current(second), Some(key(0, 1)));
+        searches.free(second);
+    }
+
+    #[test]
+    fn search_handles_share_one_namespace_across_owners() {
+        let mut left = Searches::default();
+        let mut right = Searches::default();
+        let first = left.create(Vec::new());
+        let second = right.create(Vec::new());
+        assert_ne!(first, second);
+        left.free(first);
+        right.free(second);
     }
 }

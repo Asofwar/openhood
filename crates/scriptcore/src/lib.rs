@@ -107,6 +107,8 @@ mod photo_resource;
 mod pond_water;
 #[cfg(any(native_stubs, test))]
 mod rain_puddles;
+#[cfg(any(native_stubs, test))]
+mod resource_handle;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod resources;
