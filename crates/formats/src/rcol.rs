@@ -30,6 +30,10 @@ use reader::Reader;
 /// MATD shader parameter for a diffuse color map.
 pub const DIFFUSE_MAP: u32 = 0x6CC0_FD85;
 
+/// MATD color and specular overlay textures on object materials.
+pub const DIRT_OVERLAY: u32 = 0x4837_2E62;
+pub const OVERLAY_SPEC: u32 = 0x31FD_8F0A;
+
 /// MATD material and texture parameter of the projected contact shadow.
 pub const DROP_SHADOW_SHADER: u32 = 0xC09C_7582;
 pub const DROP_SHADOW_ATLAS: u32 = 0x22AD_8507;

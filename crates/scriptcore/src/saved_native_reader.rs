@@ -1125,6 +1125,16 @@ pub(crate) fn object_remove_visual_override(guid: u64, kind: u16) -> i8 {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn scratch_object(guid: u64, enabled: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(reader) = readers.active.as_mut() {
+        reader.world.queue_scratch_object(guid, enabled);
+    }
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
     let Ok(mut readers) = READERS.lock() else {
         return;

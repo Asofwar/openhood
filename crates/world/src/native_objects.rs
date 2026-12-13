@@ -1633,6 +1633,70 @@ mod tests {
     }
 
     #[test]
+    fn scratch_object_rebuilds_only_the_requested_model_even_on_repeat() -> Result<()> {
+        use appearance::{Appearance, FROSTED_GLASS, SCRATCH_FIXUP};
+        let mut world = NativeObjects::from_saved([object(1, None), object(2, Some(1))])?;
+        for guid in [1, 2] {
+            world.restore_appearance(guid, Appearance::from_catalog(true, true));
+        }
+        assert!(world.set_visual_fixup(1, FROSTED_GLASS, vec![], false));
+        world.queue_scratch_object(1, true);
+        world.queue_scratch_object(1, true);
+        assert!(world
+            .model_draw_state(1)
+            .unwrap()
+            .scratch_overlay()
+            .is_none());
+        world.advance_material_blends(0.);
+        let draw = world.model_draw_state(1).unwrap();
+        assert_eq!(draw.revision, 3);
+        assert_eq!(draw.visual_overrides.len(), 2);
+        assert!(draw.visual_overrides.contains_key(&SCRATCH_FIXUP));
+        let [diffuse, specular] = draw.scratch_overlay().unwrap();
+        assert_eq!(
+            [diffuse.parameter, specular.parameter],
+            [0x4837_2e62, 0x31fd_8f0a]
+        );
+        assert_ne!(diffuse.texture, specular.texture);
+        assert_eq!(world.model_draw_state(2).unwrap().revision, 0);
+
+        assert!(world.reset_visual_overrides(1));
+        let draw = world.model_draw_state(1).unwrap();
+        assert_eq!(draw.scratch_overlay(), Some([diffuse, specular]));
+        assert!(!draw.visual_overrides.contains_key(&FROSTED_GLASS));
+        assert!(world.set_visual_fixup(1, FROSTED_GLASS, vec![], false));
+        for enabled in [false, true, false, false] {
+            world.queue_scratch_object(1, enabled);
+        }
+        world.advance_material_blends(0.);
+        let draw = world.model_draw_state(1).unwrap();
+        assert_eq!(draw.revision, 9);
+        assert!(draw.scratch_overlay().is_none());
+        assert!(draw.visual_overrides.contains_key(&FROSTED_GLASS));
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_object_requires_visual_state_and_a_surviving_model() -> Result<()> {
+        use appearance::Appearance;
+        let mut world = NativeObjects::from_saved((1..=3).map(|id| object(id, None)))?;
+        world.restore_appearance(1, Appearance::from_catalog(true, false));
+        world.restore_appearance(2, Appearance::from_catalog(false, true));
+        world.restore_appearance(3, Appearance::from_catalog(true, true));
+        for guid in [1, 2, 3, 4] {
+            world.queue_scratch_object(guid, true);
+        }
+        assert!(world.remove_saved_leaf(world.handle_for_guid(3).unwrap()));
+        world.insert_dynamic(object(3, None))?;
+        world.restore_appearance(3, Appearance::from_catalog(true, true));
+        world.advance_material_blends(0.);
+        assert_eq!(world.model_draw_state(1).unwrap().revision, 0);
+        assert!(world.model_draw_state(2).is_none());
+        assert_eq!(world.model_draw_state(3).unwrap().revision, 0);
+        Ok(())
+    }
+
+    #[test]
     fn scene_entry_expires_with_the_original_entity() -> Result<()> {
         use appearance::Appearance;
         let mut world = NativeObjects::from_saved([object(1, None)])?;

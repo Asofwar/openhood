@@ -4,8 +4,10 @@ use oh_formats::lot::ModelBounds;
 use super::NativeObjects;
 
 mod jet_rate;
+mod scratch;
 mod visibility;
 pub use jet_rate::JetRate;
+pub use scratch::SCRATCH_FIXUP;
 
 pub(super) struct SceneMessage {
     entity: bevy_ecs::entity::Entity,
@@ -14,6 +16,7 @@ pub(super) struct SceneMessage {
 
 enum SceneAction {
     Register(bool),
+    Scratch(bool),
     Visibility(bool),
     Blend {
         target: f32,
@@ -797,7 +800,10 @@ impl NativeObjects {
             else {
                 if matches!(
                     message.action,
-                    SceneAction::Register(_) | SceneAction::Visibility(_) | SceneAction::Opacity(_)
+                    SceneAction::Register(_)
+                        | SceneAction::Visibility(_)
+                        | SceneAction::Opacity(_)
+                        | SceneAction::Scratch(_)
                 ) {
                     if let SceneAction::Visibility(shown) = message.action {
                         if let Some(mut effect) =
@@ -813,6 +819,7 @@ impl NativeObjects {
                         match message.action {
                             SceneAction::Opacity(opacity) => draw.opacity = Some(opacity),
                             SceneAction::Register(active) => draw.in_default_scene = active,
+                            SceneAction::Scratch(enabled) => draw.set_scratch(enabled),
                             SceneAction::Visibility(shown) => draw.hidden = !shown,
                             _ => unreachable!(),
                         }
@@ -855,6 +862,7 @@ impl NativeObjects {
                         draw.bound_geometry = groups;
                     }
                     SceneAction::Blend { .. }
+                    | SceneAction::Scratch(_)
                     | SceneAction::Visibility(_)
                     | SceneAction::Opacity(_)
                     | SceneAction::Register(_) => {

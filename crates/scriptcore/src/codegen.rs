@@ -2064,6 +2064,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"),Scalar("u32")],
                 "crate::saved_native_reader::object_remove_visual_override(_arg0,_arg1 as u16)",
             ),
+            ("ScriptCore.World", "World_ScratchObjectImpl") => (
+                Void, &[Scalar("u64"),Scalar("i8")],
+                "crate::saved_native_reader::scratch_object(_arg0,_arg1!=0);",
+            ),
             ("ScriptCore.World", "World_SetObjectSnowImpl") => (
                 Void, &[Scalar("u64"),Scalar("i8")],
                 "crate::saved_native_reader::set_object_snow(_arg0,_arg1!=0);",
@@ -6796,6 +6800,28 @@ mod tests {
         real["result"] = json!("i32");
         let error = generate_stubs(&json!([real]).to_string()).err().unwrap();
         assert!(error.to_string().contains("unsupported signature"));
+    }
+
+    #[test]
+    fn scratch_object_uses_the_owner_and_one_byte_flag() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "World_ScratchObjectImpl",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name":"owner","kind":"u64"},
+            {"name":"enabled","kind":"i8"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::scratch_object(_arg0,_arg1!=0);"));
+        declaration["arguments"][1]["kind"] = json!("i32");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]

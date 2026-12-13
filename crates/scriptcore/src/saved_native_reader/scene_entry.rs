@@ -187,6 +187,18 @@ pub(crate) fn object_materials(
     crate::model_frame::materials::collect(owners, |guid| reader.world.model_draw_state(guid))
 }
 
+pub(crate) fn object_overlays(
+    owners: &[u64],
+) -> Option<Vec<crate::model_frame::materials::ObjectOverlayV1>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    crate::model_frame::materials::collect_overlays(owners, |guid| {
+        reader.world.model_draw_state(guid)
+    })
+}
+
 pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
     use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
@@ -539,6 +551,77 @@ mod tests {
         assert_eq!(object_materials(&[guid]).unwrap().len(), 1);
         pump();
         assert!(object_materials(&[guid]).unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn scratch_object_delivers_the_texture_pair_and_releases_the_lock() -> Result<()> {
+        use crate::model_frame::materials::{oh_saved_visit_object_overlays_v1, ObjectOverlayV1};
+        use std::ffi::c_void;
+
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let guid = reserve(false)?.guid;
+        let ids = [0, guid, guid];
+        reader::scratch_object(0, true);
+        reader::scratch_object(guid, true);
+        assert!(object_overlays(&ids).unwrap().is_empty());
+        pump();
+        assert!(object_overlays(&[0]).unwrap().is_empty());
+
+        extern "system" fn receive(context: *mut c_void, row: *const ObjectOverlayV1) {
+            if READERS.try_lock().is_ok() {
+                // SAFETY: the caller lends an Option and the visitor lends a row.
+                unsafe { *context.cast::<Option<ObjectOverlayV1>>() = Some(*row) };
+            }
+        }
+        let mut overlay = None;
+        // SAFETY: the ID slice and the output slot outlive this synchronous visit.
+        let count = unsafe {
+            oh_saved_visit_object_overlays_v1(
+                ids.as_ptr(),
+                ids.len(),
+                Some(receive),
+                (&mut overlay as *mut Option<ObjectOverlayV1>).cast(),
+            )
+        };
+        assert_eq!(count, 1);
+        assert_eq!(
+            overlay,
+            Some(ObjectOverlayV1 {
+                guid,
+                diffuse_type: types::DDS,
+                diffuse_group: 0,
+                diffuse_instance: 0x338f_4f11_ded1_1442,
+                specular_type: types::DDS,
+                specular_group: 0,
+                specular_instance: 0x338f_4f11_ded1_1455,
+                ..Default::default()
+            })
+        );
+        reader::scratch_object(guid, false);
+        assert_eq!(object_overlays(&ids).unwrap(), [overlay.unwrap()]);
+        pump();
+        assert!(object_overlays(&ids).unwrap().is_empty());
+        assert!(READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .is_empty());
         Ok(())
     }
 
