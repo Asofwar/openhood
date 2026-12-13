@@ -11,6 +11,7 @@ use super::{
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload};
 
+mod drop_shadow;
 mod picking;
 mod scene;
 mod sea;
@@ -105,6 +106,7 @@ pub struct GpuMesh {
     bloom_parts: Vec<Option<BindGroup>>,
     fullbright: Option<FullBrightMesh>,
     draws: Vec<std::ops::Range<u32>>,
+    drop_shadows: Vec<drop_shadow::Part>,
     mirrors: Option<MirrorParts>,
     terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
     sea_surface: Option<sea::SeaSurface>,
@@ -216,6 +218,10 @@ impl GpuMesh {
 
     fn has_solid_part(&self, part: usize) -> bool {
         (!self.is_baked_lot || self.part_images[part].is_some())
+            && self
+                .drop_shadows
+                .binary_search_by_key(&part, |shadow| shadow.ordinal)
+                .is_err()
             && self
                 .mirrors
                 .as_ref()
@@ -565,6 +571,7 @@ impl RenderTarget {
 pub struct PreviewRenderer {
     filled: RenderPipeline,
     filled_billboards: RenderPipeline,
+    drop_shadow: RenderPipeline,
     wire: RenderPipeline,
     mirrors: MirrorPipeline,
     matrix: Buffer,
@@ -757,9 +764,16 @@ impl PreviewRenderer {
             usage: BufferUsages::VERTEX,
         });
         let mirrors = MirrorPipeline::new(device, &view_layout, &shader);
+        let drop_shadow = drop_shadow::pipeline(
+            device,
+            &view_layout,
+            &material_layout,
+            &mirrors.sharp.get_bind_group_layout(2),
+        );
         Self {
             filled,
             filled_billboards,
+            drop_shadow,
             wire,
             mirrors,
             matrix,
@@ -1371,6 +1385,7 @@ impl PreviewRenderer {
             bloom_parts: Vec::new(),
             fullbright: None,
             draws: mesh.parts.clone(),
+            drop_shadows: self.bind_drop_shadows(device, mesh, materials, part_images),
             mirrors: None,
             terrain_paint: None,
             sea_surface: None,
@@ -1514,6 +1529,7 @@ impl PreviewRenderer {
                         None,
                         false,
                     );
+                    self.draw_drop_shadows(&mut pass, mesh, parts, InstanceDraw::Batched(0..1));
                 }
                 Draw::Instances(buffer, batches) => {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
@@ -1537,6 +1553,14 @@ impl PreviewRenderer {
                             InstanceDraw::Batched(batch.instances.clone()),
                             None,
                             false,
+                        );
+                    }
+                    for batch in batches {
+                        self.draw_drop_shadows(
+                            &mut pass,
+                            batch.mesh,
+                            None,
+                            InstanceDraw::Batched(batch.instances.clone()),
                         );
                     }
                 }
@@ -1690,10 +1714,10 @@ impl MirrorPipeline {
             ..Default::default()
         });
         let camera_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Preview mirror camera layout"),
+            label: Some("Preview material camera layout"),
             entries: &[BindGroupLayoutEntry {
                 binding: 3,
-                visibility: ShaderStages::FRAGMENT,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
                 ty: BindingType::Buffer {
                     ty: BufferBindingType::Uniform,
                     has_dynamic_offset: false,

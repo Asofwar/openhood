@@ -26,6 +26,10 @@ use reader::Reader;
 /// MATD shader parameter for a diffuse color map.
 pub const DIFFUSE_MAP: u32 = 0x6CC0_FD85;
 
+/// MATD material and texture parameter of the projected contact shadow.
+pub const DROP_SHADOW_SHADER: u32 = 0xC09C_7582;
+pub const DROP_SHADOW_ATLAS: u32 = 0x22AD_8507;
+
 /// MATD shader hash for the FlatMirror material.
 pub const FLAT_MIRROR_SHADER: u32 = 0xA68D_9E29;
 

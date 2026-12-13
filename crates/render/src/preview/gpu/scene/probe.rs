@@ -413,6 +413,8 @@ impl SceneRenderer {
             b: CLEAR_CHANNEL,
             a: 1.0,
         };
+        // All six views have the same eye for the vertex distance term.
+        preview.write_camera(queue, &views[0], probe_yaw);
         for (index, (face, view)) in probe.faces.iter().zip(views).enumerate() {
             queue.write_buffer(&face.matrix, 0, bytemuck::bytes_of(&view.matrix));
             let sky_face = sky.map(|(sky, gradient)| {
@@ -438,6 +440,7 @@ impl SceneRenderer {
                 scene,
                 BatchPass::Material(&self.resources.probe_color, None, None),
             );
+            draw_batches(preview, &mut pass, scene, BatchPass::DropShadow);
         }
         encoder.copy_texture_to_buffer(
             probe.texture.as_image_copy(),

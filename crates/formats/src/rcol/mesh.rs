@@ -67,6 +67,8 @@ pub struct Mesh {
     pub parts: Vec<MeshPart>,
     /// Default shader hashes by decoded part ordinal. May be empty for generated geometry.
     pub part_shaders: Vec<Option<u32>>,
+    /// DropShadow's extra texture-coordinate component by vertex, trailing zeros omitted.
+    pub drop_shadow_offsets: Vec<f32>,
     /// Selected FullBright materials by part ordinal, with trailing absences omitted.
     pub part_full_bright: Vec<Option<FullBrightMaterial>>,
     /// LOD metadata when decoded via a MODL link.
@@ -164,14 +166,18 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             u32::try_from(group.vertex_count).map_err(|_| Error::Invalid("vertex count"))?;
         base.checked_add(count)
             .ok_or(Error::Invalid("vertex count"))?;
-        append_vertices(
-            &mut mesh,
-            &format,
-            stream,
-            &material,
-            color,
-            group.vertex_count,
-        )?;
+        if material.surface.shader == Some(super::DROP_SHADOW_SHADER) && group.vertex_format == 0 {
+            append_drop_shadow(&mut mesh, stream, group.vertex_count)?;
+        } else {
+            append_vertices(
+                &mut mesh,
+                &format,
+                stream,
+                &material,
+                color,
+                group.vertex_count,
+            )?;
+        }
 
         let start = mesh.indices.len();
         let to_local = |index| base + (index - bias);
@@ -253,6 +259,35 @@ pub(super) fn rebasing_offset(indices: &[u32], group: &mlod::Group) -> Result<u3
     Err(Error::Invalid("index outside mesh group"))
 }
 
+/// Its implicit declaration has two short4 channels. The fourth position
+/// component is a joint index, not the position divisor used by regular meshes.
+fn append_drop_shadow(mesh: &mut Mesh, stream: &[u8], count: usize) -> Result<(), Error> {
+    let vertices = stream.chunks_exact(16);
+    if !vertices.remainder().is_empty() || vertices.len() != count {
+        return Err(Error::Invalid("DropShadow vertex stride"));
+    }
+    mesh.positions.try_reserve(count)?;
+    mesh.normals.try_reserve(count)?;
+    mesh.uvs.try_reserve(count)?;
+    for vertex in vertices {
+        let word = |n: usize| f32::from(i16::from_le_bytes([vertex[2 * n], vertex[2 * n + 1]]));
+        let offset = word(7) / 511.;
+        if offset != 0. {
+            mesh.drop_shadow_offsets.resize(mesh.positions.len(), 0.);
+            mesh.drop_shadow_offsets.push(offset);
+        }
+        mesh.positions
+            .push([word(0), word(1), word(2)].map(|value| value / 511.));
+        mesh.normals.push([0.; 3]);
+        mesh.uvs
+            .push([word(4), word(5)].map(|value| value / 32767.));
+    }
+    if !mesh.vertex_colors.is_empty() {
+        mesh.vertex_colors.resize(mesh.positions.len(), [1.; 3]);
+    }
+    Ok(())
+}
+
 fn append_vertices(
     mesh: &mut Mesh,
     format: &vrtf::Layout,
@@ -306,6 +341,29 @@ fn append_vertices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_drop_shadow_preserves_joint_independent_position_uv_and_offset() -> Result<(), Error>
+    {
+        let mut mesh = Mesh {
+            positions: vec![[0.; 3]],
+            normals: vec![[0.; 3]],
+            uvs: vec![[0.; 2]],
+            vertex_colors: vec![[0.5; 3]],
+            ..Default::default()
+        };
+        let bytes: Vec<_> = [-511_i16, 1, 1022, 4, 32767, -32767, 0, 17]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        append_drop_shadow(&mut mesh, &bytes, 1)?;
+        assert_eq!(mesh.positions[1], [-1., 1. / 511., 2.]);
+        assert_eq!(mesh.uvs[1], [1., -1.]);
+        assert_eq!(mesh.drop_shadow_offsets, [0., 17. / 511.]);
+        assert_eq!(mesh.vertex_colors[1], [1.; 3]);
+        assert!(append_drop_shadow(&mut mesh, &bytes[..8], 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn full_bright_colors_are_bgra_and_other_vertices_remain_white() -> Result<(), Error> {
