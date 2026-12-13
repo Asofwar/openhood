@@ -83,12 +83,17 @@ pub(crate) struct SavedComponents {
 }
 
 impl SavedComponents {
-    pub(super) fn created_sim(outfit: Tgi, animation: bool) -> Self {
+    pub(super) fn created_object(animation: bool) -> Self {
         Self {
             animation: animation.then(AnimationTracks::default),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn created_sim(outfit: Tgi, animation: bool) -> Self {
+        Self {
             sim_outfit: Some(Some(outfit)),
-            delayed_outfit: None,
-            tree: None,
+            ..Self::created_object(animation)
         }
     }
 

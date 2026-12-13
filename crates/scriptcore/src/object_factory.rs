@@ -219,6 +219,8 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
         .transpose()?;
     let has_transform = objd::objk_has_component(&object_key, TRANSFORM_COMPONENT)?;
     let has_model = objd::objk_has_component(&object_key, 0x2954_E734)?;
+    let animation = objd::objk_has_component(&object_key, 0xEE17_C6AD)?;
+    let sacs = objd::objk_has_component(&object_key, 0x3AE9_A8E7)?;
     let receivers = reader::scene_entry::Receivers {
         physics: objd::objk_has_component(&object_key, 0x1A8F_EB14)?,
         audio: objd::objk_has_component(&object_key, 0x3FC4_0859)?,
@@ -255,16 +257,43 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
         Some(reader::CreatedSim {
             rig: overrides.rig,
             outfit: overrides.outfit,
-            animation: objd::objk_has_component(&object_key, 0xEE17_C6AD)?,
+            animation,
             steering,
             model: has_model,
-            sacs: objd::objk_has_component(&object_key, 0x3AE9_A8E7)?,
+            sacs,
             physics: receivers.physics,
         })
     } else {
         None
     };
-    let object = reader::stage_object(key, visual, slots, footprint, has_transform, appearance)?;
+    let components = if sim.is_some() {
+        // Sim staging resolves the rig against the active outfit.
+        reader::CatalogAnimation::default()
+    } else {
+        let animation_rig = if animation {
+            // A supplied key replaces the model reference. A null key
+            // leaves the Animation component present without a rig.
+            Some(match overrides.rig {
+                Some(key) => (key.type_id == types::RIG).then_some(key),
+                None => catalog_visual_resource(visual, types::RIG)?,
+            })
+        } else {
+            None
+        };
+        reader::CatalogAnimation {
+            sacs,
+            animation_rig,
+        }
+    };
+    let object = reader::stage_catalog_object(
+        key,
+        visual,
+        slots,
+        footprint,
+        has_transform,
+        appearance,
+        components,
+    )?;
     if let Err(error) = reader::stage_script(object, script.clone()) {
         reader::rollback_object(object);
         return Err(error);
@@ -401,6 +430,10 @@ fn catalog_slot_resource(object: &[u8], visual: Option<Tgi>) -> Result<Option<Tg
         );
         return Ok(key);
     }
+    catalog_visual_resource(visual, RSLT_TYPE)
+}
+
+fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<Tgi>> {
     let Some(visual) = visual.filter(|key| key.type_id == types::VPXY) else {
         return Ok(None);
     };
@@ -408,10 +441,10 @@ fn catalog_slot_resource(object: &[u8], visual: Option<Tgi>) -> Result<Option<Tg
     let Some(resource) = vfs.get(&visual) else {
         return Ok(None);
     };
-    let slots = objd::parse_vpxy_references(&vfs.read(&resource)?)?;
-    Ok(slots
+    let references = objd::parse_vpxy_references(&vfs.read(&resource)?)?;
+    Ok(references
         .into_iter()
-        .find(|reference| reference.key.type_id == RSLT_TYPE)
+        .find(|reference| reference.key.type_id == type_id)
         .map(|reference| reference.key))
 }
 

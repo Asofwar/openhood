@@ -1948,6 +1948,36 @@ pub(super) fn stage_object(
     has_transform: bool,
     appearance: oh_world::native_objects::appearance::Appearance,
 ) -> Result<StagedObject> {
+    stage_catalog_object(
+        catalog,
+        visual,
+        slots,
+        footprint,
+        has_transform,
+        appearance,
+        Default::default(),
+    )
+}
+
+#[cfg(any(native_stubs, test))]
+#[derive(Default)]
+pub(super) struct CatalogAnimation {
+    pub sacs: bool,
+    /// Outer Some means an Animation component, including one with no rig.
+    #[cfg(native_stubs)]
+    pub animation_rig: Option<Option<Tgi>>,
+}
+
+#[cfg(any(native_stubs, test))]
+pub(super) fn stage_catalog_object(
+    catalog: Tgi,
+    visual: Option<Tgi>,
+    slots: Option<Option<Tgi>>,
+    footprint: Option<[Option<Tgi>; 2]>,
+    has_transform: bool,
+    appearance: oh_world::native_objects::appearance::Appearance,
+    animation: CatalogAnimation,
+) -> Result<StagedObject> {
     let mut readers = READERS
         .lock()
         .map_err(|_| anyhow!("native reader lock was poisoned"))?;
@@ -1969,7 +1999,7 @@ pub(super) fn stage_object(
             ..Default::default()
         },
         lighting_dimmer: None,
-        sacs: false,
+        sacs: animation.sacs,
         audio: false,
         catalog: Some(catalog),
         preset: None,
@@ -1995,6 +2025,16 @@ pub(super) fn stage_object(
         }),
     })?;
     reader.world.restore_appearance(guid, appearance);
+    #[cfg(native_stubs)]
+    if animation.sacs || animation.animation_rig.is_some() {
+        reader.components.insert(
+            guid,
+            component_queries::SavedComponents::created_object(animation.animation_rig.is_some()),
+        );
+        if let Some(Some(rig)) = animation.animation_rig {
+            reader.animation_rigs.insert(guid, (rig, false));
+        }
+    }
     #[cfg(native_stubs)]
     if let Some(keys) = footprint {
         reader
@@ -2288,6 +2328,9 @@ fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
         .object_handles
         .retain(|handle, ordinal| *handle >> 24 != u32::from(DRIVER_TAG) || !released(ordinal));
     let hosts = &mut reader.runtime_driver_hosts;
+    reader
+        .pending_sacs_entries
+        .retain(|handle| hosts.get(handle) != Some(&guid));
     reader.runtime_drivers.retain(|handle, _| {
         let hosted = hosts.get(handle) == Some(&guid);
         if hosted {

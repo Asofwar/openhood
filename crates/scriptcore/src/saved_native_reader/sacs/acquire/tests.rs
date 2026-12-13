@@ -13,6 +13,168 @@ fn key(group: u32) -> Tgi {
     }
 }
 
+#[cfg(native_stubs)]
+#[test]
+fn catalog_animation_and_sacs_are_independent_before_publication() -> Result<()> {
+    use crate::saved_native_reader as reader;
+    use oh_world::native_objects::appearance::Appearance;
+
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let catalog = Tgi {
+        type_id: oh_formats::types::OBJD,
+        group: 0,
+        instance: 41,
+    };
+    let rig = Tgi {
+        type_id: oh_formats::types::RIG,
+        ..catalog
+    };
+    for (sacs, animation_rig) in [
+        (false, Some(Some(rig))),
+        (true, None),
+        (true, Some(None)),
+        (true, Some(Some(rig))),
+    ] {
+        let object = reader::stage_catalog_object(
+            catalog,
+            None,
+            None,
+            None,
+            true,
+            Appearance::from_catalog(true, true),
+            reader::CatalogAnimation {
+                sacs,
+                animation_rig,
+            },
+        )?;
+        let guid = object.guid;
+        {
+            let readers = READERS.lock().unwrap();
+            let current = readers.active.as_ref().unwrap();
+            assert!(!current.dynamic[&guid].published);
+            let components = &current.components[&guid];
+            assert!(!components.is_sim());
+            assert_eq!(
+                components.has_animation_component(),
+                animation_rig.is_some()
+            );
+        }
+        assert_eq!(reader::static_slot_rig(guid), animation_rig.flatten());
+        let driver = cached(guid, key(1));
+        if sacs {
+            assert_eq!(driver >> 24, u32::from(DRIVER_TAG));
+            assert!(with_driver(driver, |d| d.has_actor(22)).unwrap());
+        } else {
+            assert_eq!(driver, MISSING_SACS);
+        }
+        reader::rollback_object(object);
+        assert_eq!(cached(guid, key(1)), UNAVAILABLE);
+        assert!(with_driver(driver, |_| ()).is_none());
+        let readers = READERS.lock().unwrap();
+        let current = readers.active.as_ref().unwrap();
+        assert!(!current.components.contains_key(&guid));
+        assert!(!current.animation_rigs.contains_key(&guid));
+        assert!(!current.runtime_driver_hosts.contains_key(&driver));
+    }
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+// Exercises the actual OBJD → OBJK → VPXY and JAZZ → CLIP links without a save.
+#[cfg(native_stubs)]
+#[test]
+#[allow(unsafe_code)]
+#[ignore = "requires the installed catalog, JAZZ and animation packages"]
+fn installed_catalog_toy_can_enter_its_pose_during_script_construction() -> Result<()> {
+    use crate::{object_factory, resources, saved_event_queues, saved_native_reader as reader};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const ACTOR: u32 = 0xf94f_d9b6;
+    const POSE: u32 = 0x60e2_831a;
+    const CARRY: Tgi = Tgi {
+        type_id: GRAPH_TYPE,
+        group: 0,
+        instance: 0xc05b_85f5_33cd_5ba3,
+    };
+    static RESULT: AtomicU32 = AtomicU32::new(0);
+    extern "system" fn create(guid: u64, _: *const u8, _: usize) -> i32 {
+        // The script requests its driver before the factory publishes the object.
+        let handle = acquire_driver(guid, CARRY, -2);
+        RESULT.store(handle, Ordering::Release);
+        if handle >> 24 != u32::from(DRIVER_TAG) {
+            return 0;
+        }
+        let queue = unsafe { saved_event_queues::create(std::ptr::null_mut()) };
+        with_driver(handle, |driver| {
+            driver.attach_queue(saved_event_queues::retain(queue));
+            driver.update_event_filter(0, 2, 0, 1);
+        });
+        saved_event_queues::release(queue);
+        reader::set_driver_actor(handle, ACTOR, guid);
+        reader::enter_sacs_state(handle, ACTOR, POSE);
+        1
+    }
+    extern "system" fn remove(_: u64) -> i32 {
+        1
+    }
+    extern "system" fn unused_parser(_: *const u8, _: usize) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    assert_eq!(resources::oh_xml_enable(Some(unused_parser)), 1);
+    assert_eq!(
+        object_factory::oh_object_create_enable(Some(create), Some(remove)),
+        1
+    );
+    let instance = resources::guid_by_name(Some("TeddyBear"));
+    assert_ne!(instance, 0);
+    let args = 0u32.to_le_bytes();
+    let guid = unsafe {
+        object_factory::oh_object_create(
+            instance,
+            0,
+            oh_formats::types::OBJD,
+            args.as_ptr(),
+            args.len(),
+        )
+    };
+    let handle = RESULT.load(Ordering::Acquire);
+    assert_eq!(
+        handle >> 24,
+        u32::from(DRIVER_TAG),
+        "acquisition result {}",
+        handle as i32
+    );
+    assert_ne!(guid, 0);
+    assert!(reader::has_pending_sacs());
+    let graph = with_driver(handle, |driver| driver.definition().1).unwrap();
+    let clip = graph.play_states[&POSE][0].clip;
+    assert!(reader::static_slot_rig(guid).is_some());
+    assert_eq!(reader::update_sacs(), 1);
+    let samples = READERS.lock().unwrap().active.as_ref().unwrap().components[&guid]
+        .samples()
+        .unwrap();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].clip_instance, clip.instance);
+    assert_eq!(samples[0].clip_group, clip.group);
+    assert_eq!(
+        reader::component_queries::has_animation(guid, samples[0].priority),
+        1
+    );
+    assert!(reader::static_slot_rig(guid).is_none());
+    assert_eq!(reader::destroy_dynamic(guid), Some(true));
+    assert!(with_driver(handle, |_| ()).is_none());
+    assert!(!reader::has_pending_sacs());
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 fn graph() -> Arc<GraphDefinitions> {
     Arc::new(GraphDefinitions {
         name: 12,
