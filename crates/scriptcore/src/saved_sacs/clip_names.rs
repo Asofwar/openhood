@@ -3,6 +3,9 @@
 use super::{text_number, SavedDriver};
 use anyhow::Result;
 use oh_dbpf::Tgi;
+use oh_formats::save_native::sacs::ClipSource;
+
+const X: u32 = 0x050c_5d67;
 
 const PRODUCT_VERSION: u32 = 0xa4b4_7a06;
 const Y: u32 = 0x050c_5d66;
@@ -57,7 +60,7 @@ impl SavedDriver {
         (!expanded.is_empty()).then_some(expanded)
     }
 
-    pub(super) fn named_clip(&mut self, actor: u32, template: &str) -> Option<Tgi> {
+    fn clip_base(&mut self, template: &str) -> Option<(Tgi, bool, bool)> {
         let version = self.param(PRODUCT_VERSION);
         let name = self.expand_name(template)?;
         let group = if version.is_power_of_two() && version <= 1 << 20 {
@@ -71,21 +74,169 @@ impl SavedDriver {
             .is_some_and(|(a, b)| {
                 matches!(a.len(), 1 | 2) && matches!(b.len(), 1 | 2) && name.len() > a.len() + 4
             });
-        let (source, target) = if pair || matches!(actor, 0x050c_5d65 | 0x050c_5d68) {
-            (
-                animation_age(self.param(X_AGE), self.param(X_SPECIES)),
-                animation_age(self.param(Y_AGE), self.param(Y_SPECIES)),
-            )
-        } else if actor == Y && !name.starts_with("o_") {
-            (animation_age(self.param(Y_AGE), self.param(Y_SPECIES)), 0)
-        } else {
-            (animation_age(self.param(X_AGE), self.param(X_SPECIES)), 0)
-        };
-        Some(Tgi {
+        let base = Tgi {
             type_id: oh_formats::types::CLIP,
             group,
-            instance: crate::clip_ids::clip_instance_for_ages(&name, source, target)?,
-        })
+            instance: crate::clip_ids::clip_instance_for_ages(&name, 0, 0)?,
+        };
+        Some((base, pair, name.starts_with("o_")))
+    }
+
+    fn role(&mut self, age: u32, species: u32) -> Role {
+        Role {
+            age: self.param(age),
+            species: self.param(species),
+        }
+    }
+
+    /// The actor that drives the state is significant for plays on props.
+    /// A fixed key contains the normalized base, just like an expanded template.
+    pub(super) fn resolve_clip(
+        &mut self,
+        owner: u32,
+        actor: u32,
+        flags: u32,
+        source: &ClipSource,
+        mut exists: impl FnMut(&Tgi) -> bool,
+    ) -> Option<Tgi> {
+        let (mut base, pair, use_x) = match source {
+            ClipSource::Key(key) => (*key, flags & 0x800 != 0, flags & 0x2000 != 0),
+            ClipSource::Template(template) => self.clip_base(template)?,
+        };
+        let role = if matches!(actor, X | Y) { actor } else { owner };
+        let variants = if pair || matches!(role, 0x050c_5d65 | 0x050c_5d68) {
+            let x = self.role(X_AGE, X_SPECIES);
+            let y = self.role(Y_AGE, Y_SPECIES);
+            Variants::pair(x, y, role)
+        } else {
+            let single = if role == Y && !use_x {
+                self.role(Y_AGE, Y_SPECIES)
+            } else {
+                self.role(X_AGE, X_SPECIES)
+            };
+            Variants::single(single)
+        };
+        if let Some(key) = variants.lookup(base, &mut exists) {
+            return Some(key);
+        }
+        // Only a name assembled from parameters is retried in the base group.
+        if matches!(source, ClipSource::Template(_)) && base.group != 0 {
+            base.group = 0;
+            if let Some(key) = variants.lookup(base, &mut exists) {
+                return Some(key);
+            }
+        }
+        // Use the installed diagnostic animation only for a bound actor.
+        // If it too is unavailable, the request must report the failure.
+        if self.bindings.get(&role).copied().unwrap_or_default() == 0 {
+            return None;
+        }
+        base.instance = crate::clip_ids::clip_instance_from_name("a_missingAnimation_demo")?;
+        variants.lookup(base, &mut exists)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Role {
+    age: u32,
+    species: u32,
+}
+
+impl Role {
+    const ADULT: Self = Self {
+        age: 0xa413_5ff7,
+        species: 0,
+    };
+    const RACCOON: u32 = 0x06f9_3328;
+    const CAT: u32 = 0x3a97_a3bb;
+
+    fn adult(self) -> Self {
+        Self {
+            age: Self::ADULT.age,
+            ..self
+        }
+    }
+
+    fn alternate(self, age: u32) -> Self {
+        if self.species == Self::RACCOON {
+            Self {
+                species: Self::CAT,
+                ..Self::ADULT
+            }
+        } else {
+            Self { age, ..self }
+        }
+    }
+
+    fn animation_age(self) -> u32 {
+        animation_age(self.age, self.species)
+    }
+}
+
+/// At most five age combinations, always in the authored X,Y order.
+/// The order in which ages are relaxed depends on the selected actor.
+struct Variants {
+    ages: [[u32; 2]; 5],
+    len: usize,
+}
+
+impl Variants {
+    fn single(role: Role) -> Self {
+        let mut ages = [[0; 2]; 5];
+        ages[0][0] = role.animation_age();
+        ages[1][0] = role.adult().animation_age();
+        ages[2][0] = role.alternate(Role::ADULT.age).animation_age();
+        Self {
+            ages,
+            len: if role.species == Role::RACCOON { 3 } else { 2 },
+        }
+    }
+
+    fn pair(x: Role, y: Role, actor: u32) -> Self {
+        let mut pairs = if actor == X {
+            [
+                [x, y],
+                [x, y.adult()],
+                [x, y.alternate(x.age)],
+                [x.adult(), y],
+                [x.alternate(Role::ADULT.age), y.alternate(Role::ADULT.age)],
+            ]
+        } else {
+            [
+                [x, y],
+                [x.adult(), y],
+                [x.alternate(y.age), y],
+                [x, y.alternate(Role::ADULT.age)],
+                [x.alternate(Role::ADULT.age), y.alternate(Role::ADULT.age)],
+            ]
+        };
+        if matches!(actor, 0x050c_5d65 | 0x050c_5d68) {
+            for pair in &mut pairs {
+                for role in pair {
+                    role.species = 0xe5c4_4e60;
+                }
+            }
+        }
+        Self {
+            ages: pairs.map(|pair| pair.map(Role::animation_age)),
+            len: 5,
+        }
+    }
+
+    fn lookup(&self, base: Tgi, exists: &mut impl FnMut(&Tgi) -> bool) -> Option<Tgi> {
+        let mut tried = [0; 5];
+        for (index, &[x, y]) in self.ages[..self.len].iter().enumerate() {
+            let instance = crate::clip_ids::instance_for_ages(base.instance, x, y);
+            if tried[..index].contains(&instance) {
+                continue;
+            }
+            tried[index] = instance;
+            let key = Tgi { instance, ..base };
+            if exists(&key) {
+                return Some(key);
+            }
+        }
+        None
     }
 }
 
@@ -111,7 +262,131 @@ mod tests {
     use crate::saved_sacs::tests::fixture;
     use std::sync::Arc;
 
-    const X: u32 = 0x050c_5d67;
+    fn named(driver: &mut SavedDriver, actor: u32, template: &str) -> Option<Tgi> {
+        driver.resolve_clip(
+            actor,
+            actor,
+            0,
+            &ClipSource::Template(template.to_owned()),
+            |_| true,
+        )
+    }
+
+    #[test]
+    fn fixed_pair_tries_the_other_actors_age_first() -> Result<()> {
+        let mut driver = fixture()?;
+        let other = 0x9f42_02b7;
+        Arc::get_mut(&mut driver.graph)
+            .unwrap()
+            .parameters
+            .extend([(X_AGE, CHILD), (Y_AGE, other)]);
+        let mut key = Tgi {
+            type_id: oh_formats::types::CLIP,
+            instance: clip_instance_from_name("a2a_fixture").unwrap(),
+            group: 5,
+        };
+        let source = ClipSource::Key(key);
+        for (actor, names) in [
+            (
+                X,
+                [
+                    "c2p_fixture",
+                    "c2a_fixture",
+                    "c2c_fixture",
+                    "a2p_fixture",
+                    "a2a_fixture",
+                ],
+            ),
+            (
+                Y,
+                [
+                    "c2p_fixture",
+                    "a2p_fixture",
+                    "p2p_fixture",
+                    "c2a_fixture",
+                    "a2a_fixture",
+                ],
+            ),
+        ] {
+            let mut seen = Vec::new();
+            let selected = driver.resolve_clip(X, actor, 0x800, &source, |clip| {
+                assert_eq!(clip.group, 5);
+                seen.push(clip.instance);
+                seen.len() == 5
+            });
+            assert_eq!(
+                seen,
+                names.map(|name| clip_instance_from_name(name).unwrap())
+            );
+            assert_eq!(selected, Some(key));
+        }
+        key.instance = clip_instance_from_name("a_fixture").unwrap();
+        let source = ClipSource::Key(key);
+        for (owner, actor, flags, name) in [
+            (X, Y, 0, "p_fixture"),
+            (X, Y, 0x2000, "c_fixture"),
+            (Y, 42, 0, "p_fixture"),
+        ] {
+            let clip = driver
+                .resolve_clip(owner, actor, flags, &source, |_| true)
+                .unwrap();
+            assert_eq!(Some(clip.instance), clip_instance_from_name(name));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_product_variant_retries_the_name_in_the_base_group() -> Result<()> {
+        let mut driver = fixture()?;
+        Arc::get_mut(&mut driver.graph)
+            .unwrap()
+            .parameters
+            .extend([(X_AGE, CHILD), (PRODUCT_VERSION, 4)]);
+        let mut seen = Vec::new();
+        let template = ClipSource::Template("a_fixture".to_owned());
+        let selected = driver
+            .resolve_clip(X, X, 0, &template, |key| {
+                seen.push(key.group);
+                key.group == 0
+            })
+            .unwrap();
+        assert_eq!(seen, [2 << 27, 2 << 27, 0]);
+        assert_eq!(
+            Some(selected.instance),
+            clip_instance_from_name("c_fixture")
+        );
+        let fixed = ClipSource::Key(Tgi {
+            group: 7,
+            ..selected
+        });
+        assert!(driver
+            .resolve_clip(X, X, 0, &fixed, |key| key.group == 0)
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_raccoon_retries_the_cat_variant_after_its_own() {
+        let role = Role {
+            age: CHILD,
+            species: Role::RACCOON,
+        };
+        let base = Tgi {
+            type_id: oh_formats::types::CLIP,
+            instance: clip_instance_from_name("a_fixture").unwrap(),
+            group: 0,
+        };
+        let mut seen = Vec::new();
+        let key = Variants::single(role).lookup(base, &mut |key| {
+            seen.push(key.instance);
+            false
+        });
+        assert_eq!(key, None);
+        assert_eq!(
+            seen,
+            ["ar_fixture", "ac_fixture"].map(|s| clip_instance_from_name(s).unwrap())
+        );
+    }
 
     #[test]
     fn numeric_and_text_writes_replace_the_same_saved_slot() -> Result<()> {
@@ -148,12 +423,12 @@ mod tests {
         ]);
         driver.set_param_text(11, Some(&"fixture".encode_utf16().collect::<Vec<_>>()))?;
         let initial_count = driver.num_params();
-        let clip = driver.named_clip(X, "a_{0xb}_x").unwrap();
+        let clip = named(&mut driver, X, "a_{0xb}_x").unwrap();
         assert_eq!(driver.num_params(), initial_count + 2);
         assert_eq!(clip.group, 3 << 27);
         assert_eq!(Some(clip.instance), clip_instance_from_name("c_fixture_x"));
         let instance = |driver: &mut SavedDriver, actor, template| {
-            driver.named_clip(actor, template).map(|clip| clip.instance)
+            named(driver, actor, template).map(|clip| clip.instance)
         };
         assert_eq!(
             instance(&mut driver, Y, "a_{0xb}_x"),
@@ -169,7 +444,7 @@ mod tests {
             instance(&mut driver, X, "a2a_{0xb}_x"),
             clip_instance_from_name("c2cc_fixture_x")
         );
-        assert_eq!(driver.named_clip(X, "a_{0xb}").unwrap().group, 0);
+        assert_eq!(named(&mut driver, X, "a_{0xb}").unwrap().group, 0);
         Ok(())
     }
 }
