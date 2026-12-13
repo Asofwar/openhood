@@ -796,6 +796,7 @@ pub(super) mod tests {
         };
         graph.start(&mut mixer, Some(pose), &mut random)?;
         let mut visible = HashSet::new();
+        let mut flight_alpha = false;
         let mut audio = [[0.; 2]; 800];
         let mut heard = false;
         for _ in 0..300 {
@@ -818,6 +819,7 @@ pub(super) mod tests {
                 assert_eq!(texture.key.group, 0);
                 if d.rgba[3] > 0. && d.size.into_iter().all(|v| v > 0.) {
                     visible.insert(Arc::as_ptr(source));
+                    flight_alpha |= d.draw.mode == 0xc0 && d.draw.layer == 2;
                 }
             });
             audio.fill([0.; 2]);
@@ -826,6 +828,9 @@ pub(super) mod tests {
             heard |= audio.iter().flatten().any(|&v| v != 0.);
         }
         assert!(heard, "no audio from {name}");
+        if !impact {
+            assert!(flight_alpha, "missing second-layer flight sprites");
+        }
         assert!(host.checked.contains(name));
         for child in &host.checked {
             let source = &host.effects[child];

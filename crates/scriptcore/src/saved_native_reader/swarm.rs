@@ -556,15 +556,20 @@ fn visit_particle_frame(
     }
 }
 
-type DrawOrder = (bool, std::cmp::Reverse<u32>);
+type DrawOrder = (u8, std::cmp::Reverse<u32>);
 
-/// In the supported colour passes, layer one precedes the ordinary alpha
-/// pass. Within a pass the high nibble is the layer and distant draws go first.
+/// Layers one and two each have their own queue before ordinary alpha.
+/// Within a queue the high nibble is the layer and distant draws go first.
 fn draw_order(layer: i16, center: [f32; 3], eye: [f32; 3]) -> DrawOrder {
+    let pass = match layer {
+        1 => 0,
+        2 => 1,
+        _ => 2,
+    };
     let [x, y, z] = std::array::from_fn(|i| center[i] - eye[i]);
     let distance = (f64::from(x * x + z * z + y * y) * 100.) as u64;
     let key = ((layer as u32) << 28).wrapping_add(distance as u32);
-    (layer != 1, std::cmp::Reverse(key))
+    (pass, std::cmp::Reverse(key))
 }
 
 type SpritePackets = Vec<(
@@ -730,9 +735,12 @@ mod tests {
             (3, [0.; 3], 3),
             (0, [0., 0., 6.], 4),
             (1, [0.; 3], 5),
+            (2, [0., 0., 1.], 6),
+            (2, [0., 0., 7.], 7),
+            (2, [0., 0., 7.], 8),
         ];
         sprites.sort_by_key(|(layer, center, _)| draw_order(*layer, *center, [0.; 3]));
-        assert_eq!(sprites.map(|s| s.2), [5, 3, 4, 1, 2]);
+        assert_eq!(sprites.map(|s| s.2), [5, 7, 8, 6, 3, 4, 1, 2]);
     }
 
     #[test]

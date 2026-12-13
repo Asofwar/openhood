@@ -586,7 +586,10 @@ mod tests {
                 packet.base.base.base.layer = layer;
                 visit(context, &packet);
             }
-            5
+            packet.base.base.base.flags = 1;
+            packet.base.base.base.layer = 2;
+            visit(context, &packet);
+            6
         }
         let projection = Projection {
             light_at: &|_, parent| (parent == 15).then_some([0.5; 3]),
@@ -598,8 +601,9 @@ mod tests {
         .context("missing mixed frame")?;
         assert_eq!(frame.unsupported, 0);
         assert_eq!(frame.images.len(), 1);
-        assert_eq!(frame.sprites.len(), 5);
+        assert_eq!(frame.sprites.len(), 6);
         assert!(frame.sprites[0].additive);
+        assert!(!frame.sprites[5].additive && frame.sprites[5].light.is_none());
         assert!(!frame.sprites[1].additive && !frame.sprites[2].additive);
         assert_eq!(frame.sprites[1].light, Some([0.5; 3]));
         let strip = frame.sprites[1].ribbon.context("missing ribbon")?;
