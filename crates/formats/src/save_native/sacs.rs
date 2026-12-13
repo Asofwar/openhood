@@ -136,8 +136,8 @@ pub struct GraphDefinitions {
 pub struct PlayNode {
     /// The `CLIP` resource.
     pub clip: Tgi,
-    /// Name hash of the actor the clip plays on.
-    pub actor: u32,
+    /// Explicit name hash, or the actor entering this state.
+    pub actor: Option<u32>,
     /// Authored playback flags, kept as stored.
     pub flags: u32,
 }

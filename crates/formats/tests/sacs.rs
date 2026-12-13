@@ -323,7 +323,7 @@ fn reads_state_edges_and_actions_without_executing_the_decision_graph() {
         sacs::Action::Animate {
             clip: None,
             priority: 7,
-            actor: 0xf94f_d9b6,
+            actor: Some(0xf94f_d9b6),
             ..
         }
     ));
@@ -394,6 +394,19 @@ fn masked_fixed_clips_require_the_full_animation_controller() {
 }
 
 #[test]
+fn null_actor_uses_the_state_owner_but_dangling_actors_are_invalid() {
+    let parse = |actor| {
+        sacs::parse_graph_definitions(&play_graph(0x103, &play_words(actor, 0), b"/DGN")).unwrap()
+    };
+    let graph = parse(0);
+    assert!(graph.transitions.contains_key(&0x60e2_831a));
+    assert_eq!(graph.play_states[&0x60e2_831a][0].actor, None);
+    for invalid in [0x1000_0002, 0x1000_0009, u32::MAX] {
+        assert!(parse(invalid).transitions.is_empty());
+    }
+}
+
+#[test]
 fn reads_the_clips_an_entry_state_starts() {
     let graph =
         sacs::parse_graph_definitions(&play_graph(0x103, &play_words(0x1000_0001, 0), b"/DGN"))
@@ -406,7 +419,7 @@ fn reads_the_clips_an_entry_state_starts() {
                 group: 0,
                 instance: 0x5505_54d6_d614_6e2e,
             },
-            actor: 0xf94f_d9b6,
+            actor: Some(0xf94f_d9b6),
             flags: 0x20e7,
         }])
     );
@@ -447,7 +460,7 @@ fn installed_stuffed_animal_pose_plays_one_clip() -> Result<(), Box<dyn std::err
         .ok_or("Pose is not a play state")?;
     assert_eq!(pose.len(), 1);
     assert_eq!(pose[0].clip.instance, 0x5505_54d6_d614_6e2e);
-    assert_eq!(pose[0].actor, 0xf94f_d9b6);
+    assert_eq!(pose[0].actor, Some(0xf94f_d9b6));
     Ok(())
 }
 

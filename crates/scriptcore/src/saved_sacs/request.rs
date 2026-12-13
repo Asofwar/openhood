@@ -664,7 +664,8 @@ impl SavedDriver {
                     priority,
                     speed,
                 } => {
-                    let object = *self.bindings.get(actor)?;
+                    let actor = actor.unwrap_or(owner);
+                    let object = *self.bindings.get(&actor)?;
                     if object == 0 || !is_live(object) {
                         return None;
                     }
@@ -677,7 +678,7 @@ impl SavedDriver {
                         TrackChange::Play {
                             object,
                             priority,
-                            clip: self.resolve_clip(owner, *actor, *flags, clip, |key| {
+                            clip: self.resolve_clip(owner, actor, *flags, clip, |key| {
                                 #[cfg(native_stubs)]
                                 if let Some(installed) =
                                     crate::resources::installed_resource_exists(key)
@@ -692,7 +693,7 @@ impl SavedDriver {
                             speed,
                             flags: *flags,
                             ticket: Arc::new(ActiveClip {
-                                mirrored: mirrored.contains(actor),
+                                mirrored: mirrored.contains(&actor),
                                 mask: *mask,
                             }),
                         }

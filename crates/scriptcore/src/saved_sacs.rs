@@ -262,7 +262,7 @@ impl SavedDriver {
                 .flatten()
                 .all(|play| {
                     self.bindings
-                        .get(&play.actor)
+                        .get(&play.actor.unwrap_or(entry.actor))
                         .is_some_and(|&o| bound_live(o))
                 })
     }
@@ -284,7 +284,7 @@ impl SavedDriver {
             .get(&entry.state)
             .into_iter()
             .flatten()
-            .map(|play| (play.clip, self.bindings[&play.actor]))
+            .map(|play| (play.clip, self.bindings[&play.actor.unwrap_or(entry.actor)]))
             .collect();
         if let DriverSource::Runtime { active, clips, .. } = &mut self.source {
             *active = Some(entry.state);
@@ -636,7 +636,7 @@ mod tests {
                 POSE,
                 vec![PlayNode {
                     clip,
-                    actor: ACTOR,
+                    actor: Some(ACTOR),
                     flags: 0x20e7,
                 }],
             )]
@@ -715,7 +715,7 @@ mod tests {
                 1,
                 vec![PlayNode {
                     clip,
-                    actor: 22,
+                    actor: Some(22),
                     flags: 0,
                 }],
             )]

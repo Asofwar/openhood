@@ -66,8 +66,8 @@ pub enum Action {
     },
     /// Start a clip, or stop a track when the clip is absent.
     Animate {
-        /// Actor name hash.
-        actor: u32,
+        /// Explicit actor name hash, or the actor entering this state.
+        actor: Option<u32>,
         /// Source of the clip to play.
         clip: Option<ClipSource>,
         /// Optional bone weights for this layer.
@@ -210,7 +210,10 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
             let priority = data.word()?;
             data.skip(16)?;
             let speed = data.word()?;
-            let actor = name(graph, data.word()?, ACTOR_DEFINITION_TYPE, b"S_AD")?;
+            let actor = match data.word()? {
+                0 => None,
+                link => Some(name(graph, link, ACTOR_DEFINITION_TYPE, b"S_AD")?),
+            };
             data.skip(28)?;
             sentinel(&mut data)?;
             if data.word()? != 0 {
