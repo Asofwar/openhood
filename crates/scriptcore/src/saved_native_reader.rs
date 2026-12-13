@@ -287,7 +287,7 @@ mod lot_roster;
 #[cfg(all(native_stubs, test))]
 use lot_roster::{lot_candidates_cached, lot_candidates_reference};
 #[cfg(native_stubs)]
-use lot_roster::{lot_query_candidates, LotCache, LotQuery};
+use lot_roster::{lot_query_candidates, LotCache};
 #[cfg(native_stubs)]
 pub(crate) mod map_tag;
 #[cfg(any(native_stubs, test))]
@@ -5154,8 +5154,17 @@ fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
 type RangeMatch = (u64, Option<bool>, bool, Option<IndexNode>);
 
 #[cfg(native_stubs)]
-#[derive(Clone)]
+#[derive(Clone, Copy, Default)]
+enum QueryKind {
+    Count,
+    #[default]
+    Collect,
+}
+
+#[cfg(native_stubs)]
+#[derive(Clone, Default)]
 struct QueryCandidates {
+    kind: QueryKind,
     confirmed: Vec<u64>,
     uncertain: Vec<u64>,
 }
@@ -5165,12 +5174,38 @@ impl QueryCandidates {
     fn from_reader(f: impl FnOnce(&Reader, &mut Self)) -> Option<Self> {
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
-        let mut candidates = Self {
-            confirmed: Vec::new(),
-            uncertain: Vec::new(),
-        };
+        let mut candidates = Self::default();
         f(reader, &mut candidates);
         Some(candidates)
+    }
+
+    /// Both lot and range searches pass their GUID list to the simulator.
+    fn from_roster(kind: QueryKind, walk: impl FnOnce(&Reader, &mut Self)) -> Option<Self> {
+        Self::from_reader(|reader, candidates| {
+            candidates.kind = kind;
+            walk(reader, candidates);
+            // Publication and removal can change without any placement changing.
+            // Check the live table after the roster walk, outside the spatial cache.
+            let pending = matches!(kind, QueryKind::Collect);
+            let available = crate::simulator_table::with(reader.handle, |tables| {
+                candidates
+                    .confirmed
+                    .retain(|&id| tables.queryable(id, pending));
+                candidates
+                    .uncertain
+                    .retain(|&id| tables.queryable(id, pending));
+            });
+            if available.is_none() && !pending {
+                if reader.pending_adds_started {
+                    // Publication has begun but has not supplied the table yet.
+                    candidates.uncertain.append(&mut candidates.confirmed);
+                } else {
+                    // The published table starts empty, even for registered proxies.
+                    candidates.confirmed.clear();
+                    candidates.uncertain.clear();
+                }
+            }
+        })
     }
 
     /// Sorts spatial matches into the traversal order of the native index.
@@ -5186,6 +5221,11 @@ impl QueryCandidates {
         let mut open = false;
         for (guid, range, query_visible, node) in matches {
             match range {
+                // A count needs no traversal order. Keep repeated hits, even
+                // if the exact node of a known match is unavailable.
+                Some(true) if query_visible && matches!(self.kind, QueryKind::Count) => {
+                    self.confirmed.push(guid);
+                }
                 Some(true) if query_visible => inside.push((guid, node)),
                 Some(_) => (),
                 None => {
@@ -5193,6 +5233,9 @@ impl QueryCandidates {
                     self.uncertain.push(guid);
                 }
             }
+        }
+        if inside.is_empty() {
+            return;
         }
         // The manager pass loads children before their parent layer and
         // the global layer last. Both scans keep that same input order.
@@ -5412,7 +5455,7 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
     if type_token.is_null() {
         return std::ptr::null_mut();
     }
-    lot_query_candidates(lot, room, LotQuery::Collect).map_or(std::ptr::null_mut(), |candidates| {
+    lot_query_candidates(lot, room, QueryKind::Collect).map_or(std::ptr::null_mut(), |candidates| {
         candidates.result(
             type_token,
             "Query_GetObjectsOnLot",
@@ -5517,7 +5560,7 @@ pub(crate) fn count_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> u32 
     if type_token.is_null() {
         return 0;
     }
-    lot_query_candidates(lot, room, LotQuery::Count).map_or(0, |candidates| {
+    lot_query_candidates(lot, room, QueryKind::Count).map_or(0, |candidates| {
         let confirmed = candidates.confirmed.len();
         let uncertain = candidates.uncertain.len();
         let (matched, status) = candidates.result_with_status(
@@ -5553,15 +5596,53 @@ pub(crate) fn query_in_range(
     center: [f32; 3],
     radius: f32,
 ) -> *mut c_void {
-    const ENTRY: &str = "Query_GetObjectsInRange";
-    if type_token.is_null() || radius < 0.0 {
-        return std::ptr::null_mut();
+    let empty = std::ptr::null_mut();
+    if type_token.is_null() {
+        return empty;
+    }
+    range_query_candidates(center, radius, QueryKind::Collect).map_or(empty, |candidates| {
+        candidates.result(
+            type_token,
+            "Query_GetObjectsInRange",
+            QUERY_LOOKUP.get().copied(),
+            empty,
+        )
+    })
+}
+
+/// The simulator checks the requested managed type for each published hit.
+#[cfg(native_stubs)]
+pub(crate) fn count_in_range(type_token: *mut c_void, center: [f32; 3], radius: f32) -> u32 {
+    if type_token.is_null() {
+        return 0;
+    }
+    range_query_candidates(center, radius, QueryKind::Count).map_or(0, |candidates| {
+        candidates.result(
+            type_token,
+            "Query_CountObjectsInRange",
+            QUERY_COUNT_LOOKUP.get().copied(),
+            0,
+        )
+    })
+}
+
+#[cfg(native_stubs)]
+fn range_query_candidates(
+    center: [f32; 3],
+    radius: f32,
+    kind: QueryKind,
+) -> Option<QueryCandidates> {
+    if radius < 0.0 {
+        return None;
     }
     if !radius.is_finite() || !center.into_iter().all(f32::is_finite) {
-        record_unimplemented(ENTRY);
-        return std::ptr::null_mut();
+        record_unimplemented(match kind {
+            QueryKind::Collect => "Query_GetObjectsInRange",
+            QueryKind::Count => "Query_CountObjectsInRange",
+        });
+        return None;
     }
-    QueryCandidates::from_reader(|reader, candidates| match query_cache_mode() {
+    QueryCandidates::from_roster(kind, |reader, candidates| match query_cache_mode() {
         QueryCacheMode::Off => range_candidates_reference(reader, center, radius, candidates),
         QueryCacheMode::On => range_candidates_cached(reader, center, radius, candidates),
         QueryCacheMode::Check => {
@@ -5570,14 +5651,6 @@ pub(crate) fn query_in_range(
             range_candidates_cached(reader, center, radius, candidates);
             check_cached("range query", candidates, reference);
         }
-    })
-    .map_or(std::ptr::null_mut(), |candidates| {
-        candidates.result(
-            type_token,
-            ENTRY,
-            QUERY_LOOKUP.get().copied(),
-            std::ptr::null_mut(),
-        )
     })
 }
 
@@ -6139,10 +6212,7 @@ mod tests {
     #[test]
     fn range_matches_follow_the_index_traversal() {
         let sort = |matches: Vec<RangeMatch>| {
-            let mut candidates = QueryCandidates {
-                confirmed: Vec::new(),
-                uncertain: Vec::new(),
-            };
+            let mut candidates = QueryCandidates::default();
             candidates.add_range_matches(matches);
             (candidates.confirmed, candidates.uncertain)
         };
@@ -7365,6 +7435,7 @@ mod tests {
 #[cfg(all(test, native_stubs))]
 mod query_cache_tests {
     mod lot;
+    mod range;
     use super::*;
     use oh_world::native_objects::{NativeObjectState, NativeSpatialComponents, NativeTransform};
 

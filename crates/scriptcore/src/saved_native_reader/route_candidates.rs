@@ -36,10 +36,7 @@ fn first(hits: Vec<RangeMatch>, ordered: bool) -> Result<Option<u64>, Unsupporte
     }
     // A slot reports the first blocker. Reuse the saved range query's
     // traversal, including reverse insertion order within one node.
-    let mut candidates = QueryCandidates {
-        confirmed: Vec::new(),
-        uncertain: Vec::new(),
-    };
+    let mut candidates = QueryCandidates::default();
     candidates.add_range_matches(hits);
     if !candidates.uncertain.is_empty() {
         return Err(Unsupported);
