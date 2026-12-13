@@ -221,6 +221,15 @@ system in which each particle owns a running child visual.
   so the bubbles vanish at the top. The fishing spot effects such as
   `fishanchovyactive` let jumping fish fall back through a water plane
   with a radius of 0.05, and each one starts a splash.
+- **Metaparticle impacts.** A metaparticle uses the same finite quad and
+  moving sphere. Placement happens once on the first update, including
+  when the emitter is off a lot. Surfaces run in authored order within each
+  substep. The next surface sees the previous contact position. A lethal
+  contact ends the substep and starts the death visual of that surface at
+  the centre of the sphere in the owner's frame. This is independent of
+  the metaparticle's own death component. A bounce, expiry or hard stop
+  cannot start the surface death visual. The impact can keep drawing
+  after the flying child stops.
 
 A sequence (vtable `0x1040810`) starts its elements' visuals one at a
 time. Each start begins at the first element.

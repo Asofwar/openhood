@@ -54,26 +54,31 @@ fn register_once_then_test_the_floor_sector_and_the_ceiling() -> Result<()> {
 fn roll_back_the_substep_and_reflect_velocity_in_the_particle_basis() -> Result<()> {
     let mut pose = IDENTITY;
     pose[1][3] = 5.;
-    let floors = Floors::register(pose, [0., 5., 0.], Some(Arc::new(building()?)))?;
+    let floors = Surfaces::register(pose, [0., 5., 0.], Some(Arc::new(building()?)))?;
     let mut random = ParticleRandom::new(20);
     let previous = [-0.1, 0.1, 0.02];
     let mut next = [-0.2, 0.2, -0.1];
     let mut velocity = [1., 2., -3.];
-    assert!(!floors.collide(
-        &[surface(LEVEL_FLOOR_SURFACE), surface(WALL_SURFACE)],
-        previous,
-        &mut next,
-        &mut velocity,
-        1.,
-        &mut random,
-    )?);
+    assert!(floors
+        .collide(
+            &[surface(LEVEL_FLOOR_SURFACE), surface(WALL_SURFACE)],
+            previous,
+            &mut next,
+            &mut velocity,
+            1.,
+            &mut random,
+        )?
+        .is_none());
     assert_eq!(next, previous);
     assert_eq!(velocity, [0.25, 0.5, 1.5]);
     let mut kill = surface(LEVEL_FLOOR_SURFACE);
     kill.collision_radius = 0.02;
     kill.death_probability = 1.;
     next[2] = 0.01;
-    assert!(floors.collide(&[kill], previous, &mut next, &mut velocity, 1., &mut random)?);
+    assert_eq!(
+        floors.collide(&[kill], previous, &mut next, &mut velocity, 1., &mut random)?,
+        Some(0)
+    );
     assert_eq!(next, previous);
     Ok(())
 }
