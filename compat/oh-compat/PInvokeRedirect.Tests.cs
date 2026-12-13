@@ -91,6 +91,7 @@ internal static class PInvokeRedirectTests
         CheckSlotChildrenResult();
         CheckRoomIdsResult();
         CheckColorInfoResult();
+        CheckHairInjection();
         CheckRoomIdAliases();
         CheckFloatArrayArgument();
         CheckCameraShake();
@@ -217,6 +218,64 @@ internal static class PInvokeRedirectTests
         Marshal.WriteInt32(odd, 1);
         Require(Throws<MarshalDirectiveException>(() => marshaler.MarshalNativeToManaged(odd)),
             "a partial slot child is rejected");
+    }
+
+    private static void CheckHairInjection()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var cas = new TypeDefinition("ScriptCore", "CASUtils", Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            var part = new TypeDefinition("Sims3.SimIFace.CAS", "CASPart", Mono.Cecil.TypeAttributes.Public);
+            var variant = new TypeDefinition("ScriptCore", "StringFromVariantMarshaler",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(cas);
+            module.Types.Add(part);
+            module.Types.Add(variant);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var entry = new MethodDefinition("Inject", Mono.Cecil.MethodAttributes.Static
+                | Mono.Cecil.MethodAttributes.PInvokeImpl, module.TypeSystem.String);
+            entry.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "CASUtils_InjectHairColorsImpl", native);
+            entry.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt32));
+            entry.Parameters.Add(new ParameterDefinition(part));
+            entry.Parameters.Add(new ParameterDefinition(module.TypeSystem.String)
+            {
+                MarshalInfo = new MarshalInfo(NativeType.LPWStr), HasFieldMarshal = true
+            });
+            entry.Parameters.Add(new ParameterDefinition(new ArrayType(module.TypeSystem.UInt32))
+            {
+                MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.None }, HasFieldMarshal = true
+            });
+            entry.MethodReturnType.MarshalInfo = new CustomMarshalInfo { ManagedType = variant };
+            entry.MethodReturnType.HasFieldMarshal = true;
+            cas.Methods.Add(entry);
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + entry.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_inject\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "hair injection alias consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var method = output.MainModule.GetType("ScriptCore.CASUtils").Methods[0];
+                var info = method.Parameters[3].MarshalInfo as CustomMarshalInfo;
+                Require(method.MethodReturnType.MarshalInfo.NativeType == NativeType.LPWStr
+                    && method.Parameters[2].MarshalInfo.NativeType == NativeType.LPWStr
+                    && info != null && info.Cookie == "color-input"
+                    && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName,
+                    "hair injection receives counted colors and returns an owned wide string");
+                var marshaler = SlotNamesMarshaler.GetInstance(info.Cookie);
+                var data = marshaler.MarshalManagedToNative(new uint[] { 0xff000001u, 2, 3, 4 });
+                try
+                {
+                    Require(Marshal.ReadInt32(data) == 4 && unchecked((uint)Marshal.ReadInt32(data, 4)) == 0xff000001u,
+                        "hair color count and unsigned alpha");
+                }
+                finally { marshaler.CleanUpNativeData(data); }
+            }
+        }
     }
 
     private static void CheckColorInfoResult()

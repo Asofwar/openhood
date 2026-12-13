@@ -27,9 +27,127 @@ pub(crate) fn extract(preset: Option<Vec<u16>>) -> *mut std::ffi::c_void {
     })
 }
 
+fn update<'a>(
+    original: &'a [u16],
+    colors: [u32; 4],
+    apply: impl FnOnce(&[u16]) -> bool,
+) -> Option<std::borrow::Cow<'a, [u16]>> {
+    let preset = oh_formats::objd::replace_material_colors(original, CHANNELS, colors)?;
+    if let std::borrow::Cow::Owned(changed) = &preset {
+        if !apply(changed) {
+            return None;
+        }
+    }
+    Some(preset)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn inject(
+    handle: u32,
+    part: [u8; 72],
+    preset: Option<Vec<u16>>,
+    colors: Option<[u32; 4]>,
+) -> *mut std::ffi::c_void {
+    let (Some(preset), Some(colors)) = (preset, colors) else {
+        return std::ptr::null_mut();
+    };
+    // The builder must exist even if every channel already matches.
+    if !crate::sim_builder::is_live(handle) {
+        return std::ptr::null_mut();
+    }
+    let Some(result) = update(&preset, colors, |xml| {
+        crate::sim_builder::apply_preset::apply_design(handle, part, xml)
+    }) else {
+        return std::ptr::null_mut();
+    };
+    crate::resources::task_string(result.as_ref(), 0u16).map_or(std::ptr::null_mut(), |p| p.cast())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_hair_compiles_once_and_an_unchanged_design_keeps_its_exact_input() {
+        let preset: Vec<u16> = r#"<preset><complate name="Tint">
+            <value key="Diffuse Color" value="0,0,0,1"/>
+            <value key="Highlight Color" value="1,1,1,1"/>
+            <value key="Root Color" value="0,1,0,1"/>
+            <value key="Tip Color" value="1,0,0,1"/>
+        </complate></preset>"#
+            .encode_utf16()
+            .collect();
+        let expected = [0x80123456, 0xffff_ffff, 0x01424140, 0xf000_0000];
+        let mut compiled = false;
+        let replacement = update(&preset, expected, |data| {
+            compiled = true;
+            assert_eq!(words(data), expected);
+            true
+        })
+        .unwrap();
+        assert!(compiled);
+        assert_eq!(words(&replacement), expected);
+        assert!(update(&preset, expected, |_| false).is_none());
+        let kept = update(&preset, words(&preset), |_| {
+            panic!("unchanged material compiled")
+        })
+        .unwrap();
+        assert_eq!(kept.as_ref(), preset);
+        assert!(std::ptr::eq(kept.as_ptr(), preset.as_ptr()));
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn injection_requires_a_live_builder_a_non_null_design_and_four_channels() {
+        let handle = crate::sim_builder::create();
+        let colors = Some([0; 4]);
+        assert!(inject(handle, [0; 72], None, colors).is_null());
+        assert!(inject(handle, [0; 72], Some(Vec::new()), None).is_null());
+        crate::sim_builder::free(handle);
+        assert!(inject(handle, [0; 72], Some(Vec::new()), colors).is_null());
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires the installed Pets expansion and a player resource index"]
+    fn installed_animal_hair_compiles_with_four_replaced_channels() -> anyhow::Result<()> {
+        use crate::{resources, sim_builder};
+        let vfs = resources::player_vfs()?;
+        let mut checked = 0;
+        for entry in vfs.iter_type(oh_formats::types::CASP) {
+            let Ok(data) = vfs.read(&entry) else { continue };
+            let Ok(part) = oh_formats::casp::parse(&data) else {
+                continue;
+            };
+            for preset in part.presets {
+                let source = oh_formats::objd::material_xml(preset.xml_utf16le);
+                let text = String::from_utf16_lossy(&source);
+                if !text.contains("name=\"AnimalHair\"")
+                    || oh_formats::objd::material_value_words(&text, CHANNELS).contains(&None)
+                {
+                    continue;
+                }
+                let colors = words(&source).map(|c| c ^ 0x0012_3456);
+                let mut record = [0; 72];
+                let key = resources::managed_key_bytes(Some(entry.tgi()));
+                record[..16].copy_from_slice(&key);
+                let handle = sim_builder::create();
+                assert!(sim_builder::parts::add(handle, key));
+                let result = update(&source, colors, |xml| {
+                    sim_builder::apply_preset::apply_design(handle, record, xml)
+                });
+                sim_builder::free(handle);
+                let result =
+                    result.unwrap_or_else(|| panic!("recompile hair part {}", entry.tgi()));
+                assert_ne!(source, result.as_ref());
+                assert_eq!(words(&result), colors);
+                checked += 1;
+            }
+        }
+        eprintln!("CASP: compiled {checked} animal hair designs with new colors");
+        assert!(checked > 0);
+        Ok(())
+    }
 
     fn extract_words(xml: &str) -> [u32; 4] {
         words(&xml.encode_utf16().collect::<Vec<_>>())

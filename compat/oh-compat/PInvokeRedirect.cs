@@ -123,6 +123,10 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                // The installed declaration supplies the managed UInt32 element type
+                // but leaves the SafeArray subtype unspecified.
+                AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectHairColorsImpl", 4, 3,
+                    "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
                 for (int i = 1; i <= 4; ++i)
@@ -393,6 +397,7 @@ namespace OpenHood.Compat
                 "LocalizedStringService_GetLocalizedLogoSuffixEP");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 1, "CASUtils_CompoundBlendGetNameImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_PartDataGetPresetImpl");
+            AdjustStringReturns(module, "ScriptCore.CASUtils", 4, "CASUtils_InjectHairColorsImpl");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 0, "DownloadContent_GetExportBinPackageNamesImpl");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 1, "DownloadContent_GetExportBinPackageInfoImpl");
             AdjustStringReturns(module, "ScriptCore.EAText", 4,

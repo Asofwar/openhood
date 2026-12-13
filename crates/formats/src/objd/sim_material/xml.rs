@@ -51,6 +51,57 @@ pub fn material_value_words<const N: usize>(xml: &str, keys: [&str; N]) -> [Opti
     })
 }
 
+/// Apply a sequence of root color overrides. Before the first difference
+/// missing values are skipped. From that difference on, every key must
+/// already exist. A borrowed result means no builder update is required.
+pub fn replace_material_colors<'a, const N: usize>(
+    original: &'a [u16],
+    names: [&str; N],
+    colors: [u32; N],
+) -> Option<std::borrow::Cow<'a, [u16]>> {
+    use std::borrow::Cow;
+    let mut ids = Names::default();
+    let Some(mut material) = String::from_utf16(original)
+        .ok()
+        .and_then(|xml| read_with_names(&xml, &mut ids))
+    else {
+        return Some(Cow::Borrowed(original));
+    };
+    let mut changed = false;
+    for (name, color) in names.into_iter().zip(colors) {
+        let first = material
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.name == name)
+            .min_by_key(|(_, v)| v.order);
+        if !changed
+            && first
+                .and_then(|(_, v)| v.word)
+                .map_or(true, |word| word == color)
+        {
+            continue;
+        }
+        let (index, _) = first?;
+        let order = value_id(ids.intern(name), 2, &color.to_le_bytes());
+        material.values.remove(index);
+        if !material.values.iter().any(|v| v.order == order) {
+            material.values.push(Value {
+                order,
+                name: name.to_owned(),
+                text: format_numbers(&rgba(color.to_le_bytes())),
+                word: Some(color),
+            });
+        }
+        changed = true;
+    }
+    if !changed {
+        return Some(Cow::Borrowed(original));
+    }
+    let rewritten = serialize(material);
+    (!rewritten.is_empty()).then_some(Cow::Owned(rewritten))
+}
+
 pub(super) fn compiled(node: Node) -> Vec<u16> {
     serialize(Material::from(node))
 }
@@ -137,9 +188,12 @@ impl From<Node> for Material {
 }
 
 fn read(xml: &str) -> Option<Material> {
+    read_with_names(xml, &mut Names::default())
+}
+
+fn read_with_names(xml: &str, names: &mut Names) -> Option<Material> {
     let mut reader = Reader::from_str(xml.trim_start_matches('\u{feff}'));
     reader.config_mut().expand_empty_elements = true;
-    let mut names = Names::default();
     let mut stack = vec![Material::empty()];
     let mut depth = 0usize;
     let mut started = false;
@@ -160,12 +214,12 @@ fn read(xml: &str) -> Option<Material> {
                 }
                 let material = stack.last_mut()?;
                 if tag.eq_ignore_ascii_case(b"complate") || tag.eq_ignore_ascii_case(b"pattern") {
-                    if !material.configure(&element, &mut names)? {
+                    if !material.configure(&element, names)? {
                         break;
                     }
                 } else if tag.eq_ignore_ascii_case(b"value") {
                     let (name, text) = value_attributes(&element)?;
-                    let Some(value) = Value::parse(name, text, &mut names) else {
+                    let Some(value) = Value::parse(name, text, names) else {
                         break;
                     };
                     material.values.push(value);
@@ -321,6 +375,15 @@ fn value_attributes(element: &BytesStart<'_>) -> Option<(String, String)> {
     Some((next()?, next()?))
 }
 
+fn value_id(key: u32, kind: u32, payload: &[u8]) -> u32 {
+    key.to_le_bytes()
+        .into_iter()
+        .chain(payload.iter().copied())
+        .fold(FNV_PRIME ^ kind, |h, b| {
+            h.wrapping_mul(FNV_PRIME) ^ u32::from(b)
+        })
+}
+
 impl Value {
     fn parse(name: String, value: String, names: &mut Names) -> Option<Self> {
         let key = names.intern(&name);
@@ -347,13 +410,7 @@ impl Value {
             .get(..4)
             .and_then(|raw| raw.try_into().ok())
             .map(u32::from_le_bytes);
-        let order = key
-            .to_le_bytes()
-            .into_iter()
-            .chain(payload)
-            .fold(FNV_PRIME ^ kind, |h, b| {
-                h.wrapping_mul(FNV_PRIME) ^ u32::from(b)
-            });
+        let order = value_id(key, kind, &payload);
         Some(Self {
             order,
             name,
@@ -431,6 +488,41 @@ fn format_numbers(components: &[f32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_hair_preserves_original_text_and_missing_early_keys() {
+        let xml: Vec<_> = r#"<complate name="a"><value key="Last" value="1,0,0,1"/></complate>"#
+            .encode_utf16()
+            .collect();
+        let same = replace_material_colors(&xml, ["Absent", "Last"], [7, 0xffff0000]).unwrap();
+        assert!(matches!(same, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(same.as_ref(), xml);
+        let changed = replace_material_colors(&xml, ["Absent", "Last"], [7, 0x80123456]).unwrap();
+        let text = String::from_utf16(&changed).unwrap();
+        assert_eq!(
+            material_value_words(&text, ["Absent", "Last"]),
+            [None, Some(0x80123456)]
+        );
+        assert!(replace_material_colors(&xml, ["Last", "Absent"], [0, 7]).is_none());
+    }
+
+    #[test]
+    fn color_replacement_uses_root_values_and_keeps_non_color_fields_and_patterns() {
+        let xml: Vec<_> = r#"<preset><complate name="a">
+            <value key="A" value="0,0,0,1"/><value key="B" value="1,1,1,1"/>
+            <value key="Flag" value="true"/>
+            <pattern name="b" variable="Inner"><value key="A" value="1,0,0,1"/></pattern>
+            </complate></preset>"#
+            .encode_utf16()
+            .collect();
+        let colors = [0x11223344, 0x8090ff02];
+        let result = replace_material_colors(&xml, ["A", "B"], colors).unwrap();
+        let text = String::from_utf16(&result).unwrap();
+        assert_eq!(material_value_words(&text, ["A", "B"]), colors.map(Some));
+        assert!(text.contains(r#"key="Flag" value="true""#));
+        assert!(text.contains(r#"key="A" value="1.0000,0.0000,0.0000,1.0000""#));
+        assert_eq!(material_xml(&bytes(&text)), result.as_ref());
+    }
 
     fn bytes(s: &str) -> Vec<u8> {
         s.encode_utf16().flat_map(u16::to_le_bytes).collect()

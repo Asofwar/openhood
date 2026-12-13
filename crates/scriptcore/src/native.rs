@@ -261,6 +261,24 @@ pub(crate) unsafe fn route_rooms(buffer: *const core::ffi::c_void) -> Option<Opt
     unsafe { counted_array(buffer) }
 }
 
+/// The color import consumes the first four words of the counted array.
+/// A shorter or missing array cannot be applied to a design.
+///
+/// # Safety
+/// The marshaler owns the signed count and that many following u32s for this call.
+pub(crate) unsafe fn color_words(buffer: *const core::ffi::c_void) -> Option<[u32; 4]> {
+    if buffer.is_null() || unsafe { buffer.cast::<i32>().read_unaligned() } < 4 {
+        return None;
+    }
+    Some(unsafe {
+        buffer
+            .cast::<u8>()
+            .add(4)
+            .cast::<[u32; 4]>()
+            .read_unaligned()
+    })
+}
+
 /// A missing hash list, like an invalid count, cannot define a slot goal.
 pub(crate) unsafe fn route_slot_hashes(buffer: *const core::ffi::c_void) -> Option<Vec<u32>> {
     unsafe { counted_array(buffer) }.flatten()
@@ -631,6 +649,24 @@ mod tests {
                 Some(Some(vec![]))
             );
             assert_eq!(super::object_ids([-1_i32].as_ptr().cast()), None);
+        }
+    }
+
+    #[test]
+    fn colors_require_four_words_but_do_not_consume_extra_values() {
+        let words = [5u32, u32::MAX, 0x8012_3456, 0, 3, 7];
+        let mut raw = vec![0u8];
+        raw.extend(words.into_iter().flat_map(u32::to_ne_bytes));
+        // SAFETY: the initial unaligned block has five elements. The other
+        // buffers have invalid or insufficient counts and no color is read.
+        unsafe {
+            assert_eq!(
+                super::color_words(raw.as_ptr().add(1).cast()),
+                Some([u32::MAX, 0x8012_3456, 0, 3])
+            );
+            assert!(super::color_words([3u32, 1, 2, 3].as_ptr().cast()).is_none());
+            assert!(super::color_words([-1i32].as_ptr().cast()).is_none());
+            assert!(super::color_words(std::ptr::null()).is_none());
         }
     }
 
