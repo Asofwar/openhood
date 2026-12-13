@@ -220,6 +220,7 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     let has_transform = objd::objk_has_component(&object_key, TRANSFORM_COMPONENT)?;
     let has_model = objd::objk_has_component(&object_key, 0x2954_E734)?;
     let receivers = reader::scene_entry::Receivers {
+        physics: objd::objk_has_component(&object_key, 0x1A8F_EB14)?,
         audio: objd::objk_has_component(&object_key, 0x3FC4_0859)?,
         effect: objd::objk_has_component(&object_key, 0x80D9_1E9E)?,
         tree: objd::objk_has_component(&object_key, 0xC602_CD31)?,
@@ -258,7 +259,7 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
             steering,
             model: has_model,
             sacs: objd::objk_has_component(&object_key, 0x3AE9_A8E7)?,
-            physics: objd::objk_has_component(&object_key, 0x1A8F_EB14)?,
+            physics: receivers.physics,
         })
     } else {
         None

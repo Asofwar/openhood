@@ -94,6 +94,87 @@ fn a_hidden_unknown_hit_cannot_change_the_order_of_a_known_hit() {
 }
 
 #[test]
+fn created_models_join_the_range_index_in_manager_order() {
+    use oh_world::native_objects::appearance::Appearance;
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let center = [710., 1., 704.];
+    let model = NativeSpatialComponents {
+        model: true,
+        physics_visible_for_los: Some(false),
+        query_visible: true,
+        ..Default::default()
+    };
+    let mut world = NativeObjects::from_saved([]).unwrap();
+    for guid in [9, 12] {
+        let mut created = placed(guid, center, model, None);
+        created.managed_record = None;
+        created.visual = Some(Tgi {
+            type_id: oh_formats::types::VPXY,
+            group: 0,
+            instance: 0,
+        });
+        world.insert_dynamic(created).unwrap();
+        world.restore_appearance(guid, Appearance::from_catalog(true, true));
+    }
+    let reader = mount(world, HashMap::new());
+    {
+        let mut readers = READERS.lock().unwrap();
+        let loaded = readers.active.as_mut().unwrap();
+        for guid in [9, 12] {
+            loaded.dynamic.insert(
+                guid,
+                DynamicObject {
+                    has_transform: true,
+                    published: true,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    crate::simulator_table::install(
+        SimulatorTables::after_pending_adds(reader.handle(), &[9, 12]).unwrap(),
+    );
+    let check = |expected: &[u64]| {
+        let (raw, _) = ranged(center, 2.);
+        assert_eq!(raw.confirmed, expected);
+        assert!(raw.uncertain.is_empty());
+        let collected = range_query_candidates(center, 2., QueryKind::Collect).unwrap();
+        assert_eq!(collected.confirmed, expected);
+        let count = range_query_candidates(center, 2., QueryKind::Count).unwrap();
+        assert_eq!(count.confirmed.len(), expected.len());
+        assert!(count.uncertain.is_empty());
+    };
+    check(&[]);
+    assert_eq!(add_object_to_managers(9, GLOBAL, center, [0., 0., 1.]), 1);
+    check(&[9]);
+    assert_eq!(add_object_to_managers(12, GLOBAL, center, [0., 0., 1.]), 1);
+    check(&[12, 9]);
+    set_object_hidden(12, u32::MAX);
+    check(&[9]);
+    set_object_hidden(12, 0);
+    check(&[12, 9]);
+    set_object_rotation(9, 0.25);
+    check(&[9, 12]);
+    assert!(ranged([713., 1., 704.], 1.).0.confirmed.is_empty());
+    remove_object_from_manager(9);
+    check(&[12]);
+    assert_eq!(destroy_dynamic(9), Some(true));
+    assert_eq!(destroy_dynamic(12), Some(true));
+    check(&[]);
+    assert!(READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .spatial_guids
+        .is_empty());
+}
+
+#[test]
 fn range_counts_update_membership_after_the_spatial_cache_is_built() {
     let _fixture = TEST_WORLD
         .lock()
