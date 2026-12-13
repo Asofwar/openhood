@@ -156,6 +156,8 @@ fn remove_managed_proxy(guid: u64, entry: &'static str) {
 struct CatalogOverrides<'a> {
     script_class: Option<&'a str>,
     script_unrefreshable: bool,
+    realtime: bool,
+    sim_pose: bool,
     rig: Option<Tgi>,
     outfit: Option<Tgi>,
 }
@@ -172,6 +174,8 @@ impl<'a> CatalogOverrides<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self> {
         const SCRIPT_CLASS: u32 = 0xbe0e_9060;
         const SCRIPT_UNREFRESHABLE: u32 = 0x4a7d_8096;
+        const RUNS_IN_REALTIME: u32 = 0xf084_b899;
+        const SIM_POSE_PROCESSING: u32 = 0x23a1_5647;
         const RIG_KEY: u32 = 0x8415_534a;
         const SIM_OUTFIT_KEY: u32 = 0xd290_37b8;
         let mut args = Self::default();
@@ -184,6 +188,8 @@ impl<'a> CatalogOverrides<'a> {
                 (SCRIPT_UNREFRESHABLE, Value::Integer(_)) if !args.script_unrefreshable => {
                     args.script_unrefreshable = true;
                 }
+                (RUNS_IN_REALTIME, Value::Integer(_)) if !args.realtime => args.realtime = true,
+                (SIM_POSE_PROCESSING, Value::Integer(_)) if !args.sim_pose => args.sim_pose = true,
                 (RIG_KEY, Value::Resource(key)) if args.rig.is_none() => args.rig = Some(key),
                 (SIM_OUTFIT_KEY, Value::Resource(key)) if args.outfit.is_none() => {
                     args.outfit = Some(key);
@@ -237,6 +243,8 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     let animation = objd::objk_has_component(&object_key, 0xEE17_C6AD)?;
     let sacs = objd::objk_has_component(&object_key, 0x3AE9_A8E7)?;
     let receivers = reader::scene_entry::Receivers {
+        realtime: overrides.realtime,
+        sim_pose: overrides.sim_pose,
         physics: objd::objk_has_component(&object_key, 0x1A8F_EB14)?,
         audio: objd::objk_has_component(&object_key, 0x3FC4_0859)?,
         effect: objd::objk_has_component(&object_key, 0x80D9_1E9E)?,
@@ -527,6 +535,28 @@ mod tests {
         data[..4].copy_from_slice(&5_u32.to_le_bytes());
         data.extend(b"\0\x0bSCRIPTCLASS\x06Sample");
         assert!(CatalogOverrides::parse(&data).is_err());
+    }
+
+    #[test]
+    fn animation_options_are_typed_presence_flags_even_for_zero() {
+        for (key, real, pose) in [
+            ("animationRunsInRealtime", true, false),
+            ("enableSimPoseProcessing", false, true),
+        ] {
+            let mut data = 1_u32.to_le_bytes().to_vec();
+            data.extend([2, key.len() as u8]);
+            data.extend(key.as_bytes());
+            data.extend(0_u32.to_le_bytes());
+            let options = CatalogOverrides::parse(&data).unwrap();
+            assert_eq!(options.realtime, real);
+            assert_eq!(options.sim_pose, pose);
+            data[4] = 0;
+            assert!(CatalogOverrides::parse(&data).is_err());
+            data[4] = 2;
+            data[0] = 2;
+            data.extend_from_within(4..);
+            assert!(CatalogOverrides::parse(&data).is_err());
+        }
     }
 
     #[test]

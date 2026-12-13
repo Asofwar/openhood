@@ -6,6 +6,8 @@ use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READ
 use crate::model_frame::{CreatedModelV1, CreatedModelV2, SlotModelV1};
 
 pub(crate) struct Receivers {
+    pub(crate) realtime: bool,
+    pub(crate) sim_pose: bool,
     pub(crate) physics: bool,
     pub(crate) audio: bool,
     pub(crate) effect: bool,
@@ -42,6 +44,9 @@ pub(crate) fn configure(object: StagedObject, receivers: Receivers) -> Result<()
         "scene receiver reservation changed"
     );
     dynamic.disallow_hiding = !receivers.allow_hiding;
+    if let Some(components) = reader.components.get_mut(&object.guid) {
+        components.apply_animation_options(receivers.realtime, receivers.sim_pose);
+    }
     Ok(())
 }
 
@@ -296,6 +301,8 @@ mod tests {
         configure(
             object,
             Receivers {
+                realtime: false,
+                sim_pose: false,
                 physics: false,
                 audio: false,
                 effect,
