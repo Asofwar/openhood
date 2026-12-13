@@ -130,6 +130,7 @@ pub(super) fn installed() -> Option<&'static Catalog> {
 
 #[derive(Clone, Copy)]
 struct Request {
+    naked: Option<[u8; 16]>,
     ages: u32,
     body: u32,
     categories: u32,
@@ -143,13 +144,22 @@ fn species(ages: u32) -> u32 {
 }
 
 impl Request {
+    fn replacement(naked: [u8; 16], ages: u32, category: u32, body: u32) -> Self {
+        Self {
+            naked: (naked[..4] != [0; 4]).then_some(naked),
+            ages,
+            body,
+            categories: category | VALID_FOR_RANDOM,
+        }
+    }
+
     fn matches(&mut self, part: &Part, random: bool) -> bool {
         if self.body != part.body {
             return false;
         }
         // Pelt layers compare the layer subtype instead of outfit categories.
         // Both sizes of dog share layers. Age and sex don't restrict them.
-        if matches!(self.body, 53 | 54) {
+        if self.naked.is_none() && matches!(self.body, 53 | 54) {
             let pair = (self.ages & SPECIES, part.ages & SPECIES);
             let wanted = self.categories & PELT_FLAGS;
             return (pair.0 == pair.1
@@ -158,6 +168,12 @@ impl Request {
         }
         if self.ages & AGE_GENDER & !part.ages != 0 || species(self.ages) != species(part.ages) {
             return false;
+        }
+        // A reference constrains both the part family and the exact outfit
+        // categories, even for pelt layers and outerwear accessories.
+        if let Some(key) = self.naked {
+            return part.categories & self.categories == self.categories
+                && (part.record[..16] == key || part.record[48..64] == key);
         }
         if part.categories & self.categories == self.categories {
             return true;
@@ -218,7 +234,6 @@ impl Catalog {
 }
 
 pub(crate) fn select_cas_part(ages: u32, category: u32, body: u32, random: bool) -> [u8; 72] {
-    static DRAWS: OnceLock<Mutex<Draws>> = OnceLock::new();
     let Some(catalog) = installed() else {
         return [0; 72];
     };
@@ -235,10 +250,32 @@ pub(crate) fn select_cas_part(ages: u32, category: u32, body: u32, random: bool)
         }
     }
     let request = Request {
+        naked: None,
         ages,
         body,
         categories: category | VALID_FOR_RANDOM,
     };
+    select(catalog, request, random)
+}
+
+pub(crate) fn replacement_cas_part(
+    naked: [u8; 16],
+    ages: u32,
+    category: u32,
+    body: u32,
+) -> [u8; 72] {
+    let Some(catalog) = installed() else {
+        return [0; 72];
+    };
+    select(
+        catalog,
+        Request::replacement(naked, ages, category, body),
+        true,
+    )
+}
+
+fn select(catalog: &Catalog, request: Request, random: bool) -> [u8; 72] {
+    static DRAWS: OnceLock<Mutex<Draws>> = OnceLock::new();
     let mut draws = DRAWS
         .get_or_init(|| Mutex::new(Draws::new()))
         .lock()
