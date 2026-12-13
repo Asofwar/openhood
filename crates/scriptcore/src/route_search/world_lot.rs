@@ -213,6 +213,44 @@ impl LotView {
         Ok([self.width, self.depth, levels])
     }
 
+    /// The finish grid may include a final vertex row and column. Older
+    /// grids with tile strides have no product on the far boundary.
+    #[cfg(native_stubs)]
+    pub(crate) fn floor_finish(
+        &self,
+        tile: [i32; 2],
+        level: i32,
+        sector: usize,
+    ) -> Result<u16, Unsupported> {
+        let grid = lot::floors::FloorPatterns::parse(self.patterns.as_deref().ok_or(Unsupported)?)
+            .map_err(|_| Unsupported)?;
+        let [w, d, n] = self.grid_dimensions()?;
+        if grid.dimensions() != [w, d, n]
+            && grid.dimensions()
+                != [
+                    w.checked_add(1).ok_or(Unsupported)?,
+                    d.checked_add(1).ok_or(Unsupported)?,
+                    n,
+                ]
+        {
+            return Err(Unsupported);
+        }
+        let layer = self.layer(level).ok_or(Unsupported)?;
+        Ok(grid.pattern(tile, layer, sector).unwrap_or(0))
+    }
+
+    /// The water surface is compared with the floor rounded to a single.
+    #[cfg(native_stubs)]
+    pub(crate) fn wet_floor(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+        if self.in_pool(point, level)? {
+            return Ok(true);
+        }
+        let Some(water) = self.water_at(point)? else {
+            return Ok(false);
+        };
+        Ok(water > f64::from(self.floor(point, level)? as f32))
+    }
+
     pub(crate) fn layer(&self, level: i32) -> Option<u32> {
         if level > self.highest {
             return None;

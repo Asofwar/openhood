@@ -20,6 +20,7 @@ pub(crate) struct Terrain {
     size: [usize; 2],
     max_height: u32,
     blocks: Vec<Block>,
+    surface: Option<Vec<u8>>,
 }
 
 struct Block {
@@ -42,13 +43,19 @@ impl Terrain {
         installed: &Package,
         map: &WorldHeightmap,
     ) -> anyhow::Result<Self> {
+        const SURFACE: Tgi = Tgi {
+            type_id: types::LOT_TERRAIN_PAINT,
+            group: 0,
+            instance: 1,
+        };
         let mut entries = std::collections::HashMap::new();
         for package in [installed, saved] {
             for entry in package.entries().iter().filter(|e| {
-                matches!(
-                    e.tgi.type_id,
-                    world_ground::TEXTURES | types::WORLD_TERRAIN_COLLISION
-                )
+                e.tgi == SURFACE
+                    || matches!(
+                        e.tgi.type_id,
+                        world_ground::TEXTURES | types::WORLD_TERRAIN_COLLISION
+                    )
             }) {
                 entries.insert(entry.tgi, (package, entry));
             }
@@ -93,7 +100,22 @@ impl Terrain {
             size,
             max_height: table.max_height,
             blocks,
+            // A missing or damaged material map affects surface queries
+            // only. Collision queries can still use the loaded blocks.
+            surface: resource(SURFACE).ok().map(|bytes| bytes.into_owned()),
         })
+    }
+
+    /// The world material cache is sampled at the nearest lattice point.
+    pub(crate) fn surface_at(&self, xz: [f32; 2]) -> Result<u32, Unsupported> {
+        let map =
+            oh_formats::lot::parse_world_surface_mask(self.surface.as_deref().ok_or(Unsupported)?)
+                .map_err(|_| Unsupported)?;
+        let [x, z] = xz.map(|v| v.round_ties_even() as i64 as u32);
+        if x >= map.size[0] || z >= map.size[1] {
+            return Ok(0);
+        }
+        map.sample(x, z).map(u32::from).ok_or(Unsupported)
     }
 
     /// Height of the first intersection on a vertical ray. Keep the final

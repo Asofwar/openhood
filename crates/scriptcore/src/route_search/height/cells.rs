@@ -74,11 +74,17 @@ impl LotCells {
         result
     }
 
-    fn near(&self, point: [f32; 2]) -> impl Iterator<Item = usize> + '_ {
+    fn cell(&self, point: [f32; 2]) -> [i32; 2] {
         // The probe keeps the fractional origin. Only the lot insertion above
         // truncates the origin to whole metres before dividing.
-        let cell = [0, 1]
-            .map(|i| ((f64::from(point[i]) - f64::from(self.origin[i])) / f64::from(SIDE)) as i32);
+        [0, 1].map(|i| ((f64::from(point[i]) - f64::from(self.origin[i])) / f64::from(SIDE)) as i32)
+    }
+
+    fn near(&self, point: [f32; 2]) -> impl Iterator<Item = usize> + '_ {
+        self.at_cell(self.cell(point))
+    }
+
+    fn at_cell(&self, cell: [i32; 2]) -> impl Iterator<Item = usize> + '_ {
         let indexed = self.cells.get(&key(cell)).into_iter().flatten().copied();
         let scanned = self
             .scan
@@ -90,19 +96,49 @@ impl LotCells {
 }
 
 impl SavedSearchWorld<'_> {
+    /// Rain probes search the cells touched by a small square, then apply
+    /// strict inequalities in each lot's rotated frame.
+    #[cfg(native_stubs)]
+    pub(crate) fn rain_lot(&self, [x, z]: [f32; 2]) -> Option<&LotView> {
+        const MARGIN: f32 = 0.125;
+        let cells = self.lot_cells();
+        let [x0, z0] = cells.cell([x - MARGIN, z - MARGIN]);
+        let [x1, z1] = cells.cell([x + MARGIN, z + MARGIN]);
+        for px in x0..=x1 {
+            for pz in z0..=z1 {
+                for index in cells.at_cell([px, pz]) {
+                    let lot = &self.lots[index];
+                    let p = lot.local([x, 0., z]);
+                    let [width, depth] = lot.dimensions();
+                    if p.x > -MARGIN
+                        && p.z > -MARGIN
+                        && p.x < width + MARGIN
+                        && p.z < depth + MARGIN
+                    {
+                        return Some(lot);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub(in crate::route_search) fn lots_near(
         &self,
         x: f32,
         z: f32,
     ) -> impl Iterator<Item = &LotView> {
-        let cells = self.cells.get_or_init(|| {
+        self.lot_cells().near([x, z]).map(|i| &self.lots[i])
+    }
+
+    fn lot_cells(&self) -> &LotCells {
+        self.cells.get_or_init(|| {
             let bounds = self.candidate.sources.extents;
             #[cfg(native_stubs)]
             let bounds = bounds.or_else(|| self.routing.and_then(|routing| routing.extents));
             let origin = bounds.map_or([0., 0.], |[x, z, _, _]| [x, z]);
             LotCells::new(&self.lots, origin)
-        });
-        cells.near([x, z]).map(|i| &self.lots[i])
+        })
     }
 }
 
@@ -110,6 +146,22 @@ impl SavedSearchWorld<'_> {
 mod tests {
     use super::*;
     use crate::route_search::world_lot::tests::lot_package;
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn rain_margin_is_open_on_both_sides_of_the_lot() {
+        let package = lot_package(0., [0; 2]);
+        let objects = oh_world::native_objects::NativeObjects::from_saved([]).unwrap();
+        let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| None).unwrap();
+        for x in [-0.125, 2.125] {
+            assert!(world.rain_lot([x, 1.]).is_none());
+            assert!(world.rain_lot([1., x]).is_none());
+        }
+        for x in [-0.124, 2.124] {
+            assert_eq!(world.rain_lot([x, 1.]).unwrap().id, 0x77);
+            assert_eq!(world.rain_lot([1., x]).unwrap().id, 0x77);
+        }
+    }
 
     #[test]
     fn rotated_corners_and_large_lots_keep_input_order() {

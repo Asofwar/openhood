@@ -320,6 +320,29 @@ fn terrain_mask_checks_partial_blocks_at_the_texture_edges() {
 }
 
 #[test]
+fn world_surface_uses_wide_selectors_and_round_trips_edge_blocks() {
+    let mut bytes = Vec::new();
+    words(
+        &mut bytes,
+        &[1, 5, 6, 16, 0x8000_0001, 0, 0x8000_0000, 0x8000_0000],
+    );
+    bytes.extend([6, 7, 8, 9]);
+    bytes.extend(10..26);
+    let map = lot::parse_world_surface_mask(&bytes).unwrap();
+    assert_eq!(map.sample(2, 2), Some(6));
+    assert_eq!(map.sample(4, 3), Some(22));
+    assert_eq!(map.sample(4, 5), Some(9));
+    assert_eq!(map.sample(1, 4), Some(8));
+    assert_eq!(map.sample(5, 3), None);
+    assert!(lot::parse_world_surface_mask(&bytes[..bytes.len() - 1]).is_err());
+    bytes[20..24].copy_from_slice(&0x1_0000_u32.to_le_bytes());
+    assert_eq!(
+        lot::parse_world_surface_mask(&bytes).unwrap().sample(4, 3),
+        None
+    );
+}
+
+#[test]
 fn terrain_layers_preserve_texture_order() {
     let mut bytes = Vec::new();
     words(&mut bytes, &[12, 2]);
@@ -578,6 +601,10 @@ proptest! {
         let _ = lot::parse_key_table(&bytes);
         let _ = lot::parse_terrain_layers(&bytes);
         let _ = lot::parse_terrain_mask(&bytes);
+        if let Ok(map) = lot::parse_world_surface_mask(&bytes) {
+            let _ = map.sample(u32::MAX - 1, 1);
+            let _ = map.block(0);
+        }
         let _ = lot::parse_height_grid(&bytes);
         let _ = lot::room_grid::parse(&bytes);
         let _ = lot::room_grid::parse_index(&bytes);

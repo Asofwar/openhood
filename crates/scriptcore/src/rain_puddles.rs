@@ -80,6 +80,17 @@ pub(crate) struct Part {
     pub(crate) sector: u8,
 }
 
+impl Part {
+    /// Floor queries cross the lot boundary with signed byte coordinates.
+    pub(crate) fn at(xz: [f32; 2], level: i32) -> Self {
+        Self {
+            level,
+            tile: xz.map(|v| i32::from(v.floor() as i32 as i8)),
+            sector: crate::route_search::height::foundation::sector_mask(xz.map(|v| v - v.floor())),
+        }
+    }
+}
+
 /// The lot as the puddles read it.
 pub(crate) trait PuddleLot {
     /// Tiles along x and z.
@@ -111,12 +122,7 @@ pub(crate) fn admissible_parts(lot: &impl PuddleLot, noise: &Noise) -> Vec<Part>
     let mut candidates = std::collections::BTreeSet::new();
     for x in 0..=width as i32 {
         for z in 0..=depth as i32 {
-            let point = [x as f32, z as f32];
-            let Some(floor) = lot.floor(0, point) else {
-                continue;
-            };
-            let world = lot.world(point, floor);
-            if noise.sample(world[0], world[2]) < 255. * THRESHOLD || below_sea(lot, world) {
+            if !candidate(lot, noise, [x, z]) {
                 continue;
             }
             for sector in [1, 2, 4, 8] {
@@ -138,6 +144,22 @@ pub(crate) fn admissible_parts(lot: &impl PuddleLot, noise: &Noise) -> Vec<Part>
         }
     }
     parts
+}
+
+fn candidate(lot: &impl PuddleLot, noise: &Noise, tile: [i32; 2]) -> bool {
+    let point = tile.map(|v| v as f32);
+    let Some(floor) = lot.floor(0, point) else {
+        return false;
+    };
+    let world = lot.world(point, floor);
+    noise.sample(world[0], world[2]) >= 255. * THRESHOLD && !below_sea(lot, world)
+}
+
+/// Test membership without building the complete set for a point query.
+pub(crate) fn admits(lot: &impl PuddleLot, noise: &Noise, part: Part) -> bool {
+    (0..=lot.top_level()).contains(&part.level)
+        && candidate(lot, noise, part.tile)
+        && admissible(lot, part)
 }
 
 fn below_sea(lot: &impl PuddleLot, world: [f32; 3]) -> bool {
@@ -269,6 +291,40 @@ mod tests {
             room: 0,
             tilt: 0.,
             sea: None,
+        }
+    }
+
+    #[test]
+    fn single_part_queries_match_the_precomputed_set() {
+        for lot in [
+            flat(),
+            Flat {
+                sea: Some(1.),
+                ..flat()
+            },
+            Flat {
+                tilt: 0.1,
+                ..flat()
+            },
+        ] {
+            for noise in [
+                Noise::new(1, vec![25]).unwrap(),
+                Noise::new(1, vec![26]).unwrap(),
+            ] {
+                let parts = admissible_parts(&lot, &noise);
+                for level in -1..=1 {
+                    for x in -1..=2 {
+                        for sector in [1, 2, 4, 8] {
+                            let part = Part {
+                                level,
+                                tile: [x, 0],
+                                sector,
+                            };
+                            assert_eq!(admits(&lot, &noise, part), parts.contains(&part));
+                        }
+                    }
+                }
+            }
         }
     }
 

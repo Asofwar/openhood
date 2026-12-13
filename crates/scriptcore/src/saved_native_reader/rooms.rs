@@ -3,6 +3,7 @@
 pub(crate) mod features;
 mod finishes;
 mod information;
+pub(crate) mod surface;
 #[cfg(test)]
 mod tests;
 

@@ -797,6 +797,7 @@ const SOLID_MASK_BLOCK: u16 = 0x8000;
 pub struct TerrainMask<'a> {
     pub size: [u32; 2],
     selectors_le: &'a [u8],
+    selector_width: usize,
     blocks: &'a [u8],
     uniform_values: &'a [u8],
 }
@@ -809,13 +810,21 @@ impl TerrainMask<'_> {
 
     /// Returns a block's samples in stored order, including uniform blocks.
     pub fn block(&self, index: usize) -> Option<[u8; 16]> {
-        let offset = index.checked_mul(2)?;
-        let selector = u16::from_le_bytes(*self.selectors_le.get(offset..)?.first_chunk::<2>()?);
-        if selector & SOLID_MASK_BLOCK != 0 {
+        let offset = index.checked_mul(self.selector_width)?;
+        let bytes = self.selectors_le.get(offset..)?;
+        let (selector, solid) = if self.selector_width == 4 {
+            (u32::from_le_bytes(*bytes.first_chunk()?), 1 << 31)
+        } else {
+            (
+                u32::from(u16::from_le_bytes(*bytes.first_chunk()?)),
+                u32::from(SOLID_MASK_BLOCK),
+            )
+        };
+        if selector & solid != 0 {
             Some([*self.uniform_values.get(index)?; 16])
         } else {
             self.blocks
-                .get(usize::from(selector) * 16..)?
+                .get((selector as usize).checked_mul(16)?..)?
                 .first_chunk::<16>()
                 .copied()
         }
@@ -837,6 +846,16 @@ impl TerrainMask<'_> {
 
 /// Validates the dimensions and section boundaries of a version-one terrain mask.
 pub fn parse_terrain_mask(bytes: &[u8]) -> Result<TerrainMask<'_>, Error> {
+    terrain_mask(bytes, 2)
+}
+
+/// The world's surface map uses four-byte selectors. Validate each explicit
+/// block when sampled so a single point query does not scan the entire world.
+pub fn parse_world_surface_mask(bytes: &[u8]) -> Result<TerrainMask<'_>, Error> {
+    terrain_mask(bytes, 4)
+}
+
+fn terrain_mask(bytes: &[u8], selector_width: usize) -> Result<TerrainMask<'_>, Error> {
     let mut reader = Reader::new(bytes, "lot terrain mask");
     let version = reader.word()?;
     if version != 1 {
@@ -853,7 +872,7 @@ pub fn parse_terrain_mask(bytes: &[u8]) -> Result<TerrainMask<'_>, Error> {
         .ok_or(Error::Invalid("lot terrain mask dimensions"))?;
     let compressed_bytes = reader.count()?;
     let selector_bytes = count
-        .checked_mul(2)
+        .checked_mul(selector_width)
         .ok_or(Error::Invalid("lot terrain selectors"))?;
     let selectors_le = reader.take(selector_bytes)?;
     // One uniform value per block precedes the explicit sample blocks.
@@ -863,16 +882,18 @@ pub fn parse_terrain_mask(bytes: &[u8]) -> Result<TerrainMask<'_>, Error> {
         return Err(Error::Invalid("lot terrain mask trailing bytes"));
     }
     if blocks.len() % 16 != 0
-        || selectors_le.chunks_exact(2).any(|selector| {
-            let index = u16::from_le_bytes([selector[0], selector[1]]);
-            index & SOLID_MASK_BLOCK == 0 && usize::from(index) >= blocks.len() / 16
-        })
+        || (selector_width == 2
+            && selectors_le.chunks_exact(2).any(|selector| {
+                let index = u16::from_le_bytes([selector[0], selector[1]]);
+                index & SOLID_MASK_BLOCK == 0 && usize::from(index) >= blocks.len() / 16
+            }))
     {
         return Err(Error::Invalid("lot terrain block reference"));
     }
     Ok(TerrainMask {
         size,
         selectors_le,
+        selector_width,
         blocks,
         uniform_values,
     })
