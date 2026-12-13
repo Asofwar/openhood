@@ -798,7 +798,8 @@ fn key_section(mut reader: Reader<'_>, ignore_size: bool) -> Result<(Reader<'_>,
 }
 
 mod sim_material;
-pub(crate) use sim_material::parse_sim_material;
+pub use sim_material::material_xml;
+pub(crate) use sim_material::{compiled_preset_xml, parse_sim_material};
 
 enum ComplateString<'a> {
     Token(u8),
@@ -897,7 +898,7 @@ impl<'a> Reader<'a> {
         let tag = self.byte()?;
         match tag {
             0xc0..=0xff => {
-                let count = usize::from(self.byte()?);
+                let count = (usize::from(tag & 0x3f) << 8) | usize::from(self.byte()?);
                 Ok(ComplateString::Inline(self.take(count)?))
             }
             0x80..=0xbf => Ok(ComplateString::Inline(self.take(usize::from(tag & 0x3f))?)),
@@ -906,6 +907,7 @@ impl<'a> Reader<'a> {
                     .checked_add(0x40)
                     .ok_or(Error::Invalid("Complate string token"))?,
             )),
+            0x41..=0x7f => Err(Error::Invalid("Complate string token")),
             _ => Ok(ComplateString::Token(tag)),
         }
     }

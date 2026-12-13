@@ -906,6 +906,10 @@ fn native_forwarder(
                 AbiKind::Aggregate(72), &[Scalar("u32"), Scalar("u32")],
                 "NativeAggregate72(crate::resources::sim_outfit_part(_arg0, _arg1))",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetPartPresetImpl") => (
+                Pointer, &[Scalar("u32"), AbiKind::Aggregate(16)],
+                "crate::resources::outfit::part_preset(_arg0, _arg1.0)",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitFreeImpl") => (
                 Void, &[Scalar("u32")],
                 "crate::resources::sim_outfit_free(_arg0);",
@@ -3782,6 +3786,26 @@ mod tests {
                 "{entry}"
             );
         }
+    }
+
+    #[test]
+    fn sim_outfit_part_preset_matches_the_complete_slot_key() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "CASUtils_SimOutfitGetPartPresetImpl",
+            "ptr",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.CASUtils");
+        declaration["arguments"] = json!([
+            {"name":"handle","kind":"u32"},
+            {"name":"part","kind":"aggregate:16"},
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::resources::outfit::part_preset(_arg0, _arg1.0)"));
     }
 
     #[test]

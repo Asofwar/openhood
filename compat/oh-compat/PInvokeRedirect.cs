@@ -366,6 +366,7 @@ namespace OpenHood.Compat
                 "EAText_GetTimeString");
             AdjustStringReturns(module, "ScriptCore.UIManager", 2, "UIManager_GetStringPropertyImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 1, "CASUtils_FacialBlendGetNameImpl");
+            AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_SimOutfitGetPartPresetImpl");
         }
 
         private static void AdjustStringReturns(ModuleDefinition module, string typeName, int maxParameters,
