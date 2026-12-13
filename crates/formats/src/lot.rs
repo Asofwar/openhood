@@ -29,7 +29,8 @@ pub use placements::{
     Placements, PlantGroup, PlantInstance, SACS_COMPONENT,
 };
 pub use stairs::{
-    parse_modular_stairs, ModularStairPlacement, ModularStairPoint, MODULAR_STAIRS_TYPE,
+    parse_modular_stair_groups, parse_modular_stairs, ModularRailing, ModularStairGroup,
+    ModularStairPlacement, ModularStairPoint, ModularStyle, MODULAR_STAIRS_TYPE,
 };
 
 pub use slots::{

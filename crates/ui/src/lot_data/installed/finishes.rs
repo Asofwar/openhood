@@ -11,7 +11,7 @@ use oh_formats::{
 };
 use oh_world::lot::{FloorSpec, GridRect, LotSpec};
 
-use super::resource;
+use super::{resource, stairs::Stairs};
 
 const FLOOR_PATTERNS: (u32, u32) = (types::LOT_GRID, 0x0093_deb7);
 const FLOOR_FLAGS: (u32, u32) = (types::LOT_GRID, 0x0093_d6a5);
@@ -151,6 +151,7 @@ pub(super) fn inspect(
     lot: Tgi,
     spec: &LotSpec,
     upper_edges: &[u32],
+    stairs: &mut Stairs,
 ) -> Result<Bindings> {
     let keys_data = resource(package, lot::companion_key(lot, types::LOT_KEYS))?;
     let keys = lot::parse_key_table(&keys_data)?;
@@ -254,6 +255,26 @@ pub(super) fn inspect(
             (key.type_id == types::TXTF).then_some((*key, entry))
         })
         .collect();
+    let recipe_for = |id: u16| {
+        let entry = *programs.get(&id)?;
+        let mut recipe = read_program(entry, &rules);
+        let references = fabric_references(&recipe).collect::<Option<BTreeSet<_>>>()?;
+        for fabric_key in references {
+            let entry = fabrics.get(&fabric_key)?;
+            let fabric = read_program(entry, &rules);
+            if fabric_references(&fabric).next().is_some() {
+                return None;
+            }
+            recipe.embedded.push(EmbeddedRecipe {
+                key: Some(fabric_key),
+                recipe: fabric,
+            });
+        }
+        Some((keys.keys[&id], recipe))
+    };
+    stairs.bind(&keys.keys, |id| {
+        is_program(id).then(|| recipe_for(id)).flatten()
+    });
     let recipes: BTreeMap<_, _> = walls
         .values()
         .flat_map(|sides| sides.iter().flatten())
@@ -262,23 +283,7 @@ pub(super) fn inspect(
         .copied()
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter_map(|id| {
-            let entry = programs[&id];
-            let mut recipe = read_program(entry, &rules);
-            let references = fabric_references(&recipe).collect::<Option<BTreeSet<_>>>()?;
-            for fabric_key in references {
-                let entry = fabrics.get(&fabric_key)?;
-                let fabric = read_program(entry, &rules);
-                if fabric_references(&fabric).next().is_some() {
-                    return None;
-                }
-                recipe.embedded.push(EmbeddedRecipe {
-                    key: Some(fabric_key),
-                    recipe: fabric,
-                });
-            }
-            Some((id, (keys.keys[&id], recipe)))
-        })
+        .filter_map(|id| Some((id, recipe_for(id)?)))
         .collect();
     walls.retain(|_, sides| {
         for side in sides.iter_mut() {
