@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.CASUtils", "CASUtils_GetColorInfoBytesImpl")
                     | (
                         "ScriptCore.World",
                         "World_GetDoorRoomsImpl"
@@ -770,6 +771,10 @@ fn native_forwarder(
             ("ScriptCore.Animation", "Animation_EnableDisableScubaDivingMode") => (
                 Void, &[Scalar("u64"), Scalar("i8"), Scalar("i8")],
                 "crate::saved_native_reader::component_queries::scuba_diving(_arg0, _arg1 != 0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_GetColorInfoBytesImpl") => (
+                Pointer, &[AbiKind::Aggregate(16)],
+                "crate::resources::color_info(_arg0.0)",
             ),
             ("ScriptCore.CASUtils", "CASUtils_CreatePartSearchImpl") => (
                 Scalar("u32"), &[],
@@ -2857,6 +2862,13 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                 .zip(&import.row.arguments)
                 .enumerate()
                 .map(|(index, (kind, argument))| {
+                    if index == 0
+                        && *kind == AbiKind::Aggregate(16)
+                        && import.row.class == "ScriptCore.CASUtils"
+                        && import.row.entry_point == "CASUtils_GetColorInfoBytesImpl"
+                    {
+                        return "serde_json::Value::from(crate::resources::managed_key(_arg0.0).to_string())".to_owned();
+                    }
                     if index == 1
                         && *kind == AbiKind::Aggregate(16)
                         && import.row.class == "ScriptCore.RouteManager"
@@ -6372,6 +6384,30 @@ mod tests {
                 assert!(body.contains("crate::native::lot_location_argument(_arg1.0)"));
             }
         }
+    }
+
+    #[test]
+    fn color_info_uses_a_counted_result_only_for_the_redirected_import() {
+        let mut row = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "CASUtils_GetColorInfoBytesImpl",
+            "ptr",
+        );
+        row["assembly"] = json!("ScriptCore");
+        row["class"] = json!("ScriptCore.CASUtils");
+        row["arguments"] = json!([{ "name": "key", "kind": "aggregate:16" }]);
+        let generated = generate_stubs(&json!([row]).to_string()).unwrap();
+        assert_eq!(generated.aliases.len(), 1);
+        let (original, alias) = generated
+            .rust_source
+            .split_once(&format!(
+                "#[export_name = {:?}]",
+                generated.aliases[0].symbol
+            ))
+            .unwrap();
+        assert!(!original.contains("crate::resources::color_info"));
+        assert!(alias.contains("crate::resources::color_info(_arg0.0)"));
     }
 
     #[test]
