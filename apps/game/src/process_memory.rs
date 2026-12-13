@@ -14,6 +14,34 @@ pub(crate) struct ProcessMemory {
 impl ProcessMemory {
     #[cfg(windows)]
     pub(crate) fn sample() -> io::Result<Self> {
+        Self::sample_with(Self::read_counters)
+    }
+
+    #[cfg(windows)]
+    fn sample_with(mut read: impl FnMut() -> io::Result<Self>) -> io::Result<Self> {
+        // During page faults a successful Windows query can pair the previous
+        // peak with a larger current size. Keep all fields from one valid read.
+        let mut retries = 2;
+        loop {
+            let sample = read()?;
+            if sample.peak_working_set_bytes >= sample.working_set_bytes {
+                return Ok(sample);
+            }
+            if retries == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "working set exceeds peak after repeated Windows queries (current {} bytes, peak {} bytes)",
+                        sample.working_set_bytes, sample.peak_working_set_bytes
+                    ),
+                ));
+            }
+            retries -= 1;
+        }
+    }
+
+    #[cfg(windows)]
+    fn read_counters() -> io::Result<Self> {
         use std::mem::size_of;
 
         use windows_sys::Win32::System::{
@@ -58,6 +86,48 @@ impl ProcessMemory {
 #[cfg(all(test, windows))]
 mod tests {
     use super::ProcessMemory;
+    use std::io;
+
+    fn counters(commit: usize, current: usize, peak: usize) -> ProcessMemory {
+        ProcessMemory {
+            private_commit_bytes: commit,
+            working_set_bytes: current,
+            peak_working_set_bytes: peak,
+        }
+    }
+
+    #[test]
+    fn retries_the_entire_sample_when_the_working_set_outpaces_the_peak() -> io::Result<()> {
+        let mut reads = [counters(10, 9, 8), counters(12, 7, 11)].into_iter();
+        let memory = ProcessMemory::sample_with(|| Ok(reads.next().expect("extra query")))?;
+        assert_eq!(memory.private_commit_bytes, 12);
+        assert_eq!(memory.working_set_bytes, 7);
+        assert_eq!(memory.peak_working_set_bytes, 11);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_persistently_inconsistent_samples() {
+        let mut attempts = 0;
+        let result = ProcessMemory::sample_with(|| {
+            attempts += 1;
+            assert!(attempts <= 3);
+            Ok(counters(10, 9, 8))
+        });
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn returns_the_windows_error_immediately() {
+        let mut attempts = 0;
+        let result = ProcessMemory::sample_with(|| {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(5))
+        });
+        assert!(matches!(result, Err(error) if error.raw_os_error() == Some(5)));
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn samples_current_process_memory() -> std::io::Result<()> {
