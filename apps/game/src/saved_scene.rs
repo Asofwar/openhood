@@ -849,12 +849,14 @@ impl SavedSceneRenderer {
             )
         });
         lot.set_wall_cutaway_focus(wall_focus);
+        let light = SceneLight::default();
         let particle_pass = match live {
             Some((sources, _world_seconds)) => self.particles.prepare(
                 sources.particles,
                 lot_id,
                 lot,
                 &camera,
+                light,
                 (&self.device, &self.queue),
             )?,
             None => None,
@@ -873,7 +875,7 @@ impl SavedSceneRenderer {
                 &LotFrameOptions {
                     view,
                     roofs: RoofVisibility::ExteriorOnly,
-                    light: SceneLight::default(),
+                    light,
                 },
                 particle_pass,
             ),

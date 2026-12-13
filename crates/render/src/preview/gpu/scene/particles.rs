@@ -18,6 +18,8 @@ pub struct ParticleSprite {
     pub velocity_basis: Option<ParticleVelocityBasis>,
     pub uv: [f32; 4],
     pub color: [f32; 4],
+    /// Minimum-tier ParticleLight multiplier applied after sampling the atlas.
+    pub light: Option<[f32; 3]>,
 }
 
 pub struct ParticleVelocityBasis {
@@ -27,8 +29,23 @@ pub struct ParticleVelocityBasis {
 }
 
 impl ParticleVelocityBasis {
-    // Native quad builder 0x8F9C43 and 0x8FA181. U increases opposite Q, V opposite P.
-    fn quad_axes(&self, size: [f32; 2]) -> (Vec3, Vec3) {
+    /// Camera-aligned Swarm basis. U increases opposite Q, V opposite P.
+    pub fn camera_axes(camera: &CameraView) -> Result<[[f32; 3]; 2]> {
+        let axes = Mat4::from_cols_array_2d(&camera.matrix).transpose();
+        let right = axes
+            .x_axis
+            .truncate()
+            .try_normalize()
+            .context("invalid particle camera X axis")?;
+        let up = axes
+            .y_axis
+            .truncate()
+            .try_normalize()
+            .context("invalid particle camera Y axis")?;
+        Ok([(-right).to_array(), up.to_array()])
+    }
+
+    fn quad_axes(&self, size: [f32; 2], rotation: f32) -> (Vec3, Vec3) {
         let [a, b] = self.axes.map(Vec3::from_array);
         let velocity = Vec3::from_array(self.velocity);
         let u = velocity.dot(a);
@@ -41,6 +58,13 @@ impl ParticleVelocityBasis {
         } else {
             (b, a)
         };
+        // Apply the spin to the stretched axes, then scale by the sampled dimensions.
+        let (p, q) = if rotation.abs() > 1e-6 {
+            let (sin, cos) = rotation.sin_cos();
+            (cos * p - sin * q, cos * q + sin * p)
+        } else {
+            (p, q)
+        };
         (-q * (size[1] * 0.5), p * (size[0] * 0.5))
     }
 }
@@ -51,6 +75,7 @@ struct Vertex {
     clip: [f32; 4],
     uv: [f32; 2],
     color: [f32; 4],
+    light: [f32; 4],
 }
 
 /// Prepared GPU draws for the additive particle layer of the main color pass.
@@ -84,7 +109,7 @@ impl ParticlePass {
                 buffers: &[Some(VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: VertexStepMode::Vertex,
-                    attributes: &vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4],
+                    attributes: &vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
                 })],
             },
             primitive: PrimitiveState::default(),
@@ -142,17 +167,11 @@ impl ParticlePass {
             return Ok(());
         }
         let matrix = Mat4::from_cols_array_2d(&camera.matrix);
-        let axes = matrix.transpose();
-        let right = axes
-            .x_axis
-            .truncate()
-            .try_normalize()
-            .context("invalid particle camera X axis")?;
-        let up = axes
-            .y_axis
-            .truncate()
-            .try_normalize()
-            .context("invalid particle camera Y axis")?;
+        let camera_basis = ParticleVelocityBasis {
+            axes: ParticleVelocityBasis::camera_axes(camera)?,
+            velocity: [0.; 3],
+            stretch: 0.,
+        };
         let mut vertices = Vec::new();
         for sprite in sprites {
             let image = images
@@ -186,18 +205,9 @@ impl ParticlePass {
             }
             let first = u32::try_from(vertices.len())?;
             let [u0, v0, u1, v1] = sprite.uv;
-            let (x, y) = if let Some(basis) = &sprite.velocity_basis {
-                ensure!(
-                    sprite.rotation == 0.,
-                    "rotated velocity particles are unsupported"
-                );
-                basis.quad_axes(sprite.size)
-            } else {
-                let (sin, cos) = sprite.rotation.sin_cos();
-                let x = (cos * right + sin * up) * (0.5 * sprite.size[0]);
-                let y = (cos * up - sin * right) * (0.5 * sprite.size[1]);
-                (x, y)
-            };
+            let basis = sprite.velocity_basis.as_ref().unwrap_or(&camera_basis);
+            let (x, y) = basis.quad_axes(sprite.size, sprite.rotation);
+            let light = sprite.light.map_or([0.; 4], |[r, g, b]| [r, g, b, 1.]);
             let center = Vec3::from_array(sprite.position);
             let corners = [
                 (-x + y, [u0, v0]),
@@ -211,6 +221,7 @@ impl ParticlePass {
                     clip: (matrix * (center + offset).extend(1.)).to_array(),
                     uv,
                     color: sprite.color,
+                    light,
                 });
             }
             let end = u32::try_from(vertices.len())?;
@@ -265,12 +276,26 @@ mod tests {
             velocity: [3., 4., 50.],
             stretch: 2.5,
         };
-        let (x, y) = basis.quad_axes([2., 1.]);
+        let (x, y) = basis.quad_axes([2., 1.], 0.);
         assert!(x.abs_diff_eq(Vec3::new(-0.4, 0.3, 0.), 1e-6));
         assert!(y.abs_diff_eq(Vec3::new(1.2, 1.6, 0.), 1e-6));
         basis.velocity = [1., 0., 0.];
-        assert_eq!(basis.quad_axes([2., 1.]), (0.5 * Vec3::Y, Vec3::X));
+        assert_eq!(basis.quad_axes([2., 1.], 0.), (0.5 * Vec3::Y, Vec3::X));
         basis.velocity = [0., 0., 100.];
-        assert_eq!(basis.quad_axes([2., 1.]), (-0.5 * Vec3::X, Vec3::Y));
+        assert_eq!(basis.quad_axes([2., 1.], 0.), (-0.5 * Vec3::X, Vec3::Y));
+    }
+
+    #[test]
+    fn spin_follows_stretch_and_precedes_the_atlas_aspect() -> Result<()> {
+        let camera = CameraView::look_at([0., 0., 2.], [0.; 3], 1., [0.1, 10.])?;
+        let basis = ParticleVelocityBasis {
+            axes: ParticleVelocityBasis::camera_axes(&camera)?,
+            velocity: [0., 6., 100.],
+            stretch: 2.,
+        };
+        let (x, y) = basis.quad_axes([2., 4.], std::f32::consts::FRAC_PI_2);
+        assert!(x.abs_diff_eq(-6. * Vec3::Y, 1e-5));
+        assert!(y.abs_diff_eq(Vec3::X, 1e-5));
+        Ok(())
     }
 }

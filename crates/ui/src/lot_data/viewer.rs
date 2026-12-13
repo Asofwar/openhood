@@ -426,6 +426,7 @@ pub struct OpenLot {
     sea: Option<SeaSurface>,
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
+    minspec_shaders: bool,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
@@ -1303,7 +1304,8 @@ fn prepare_open_lot(
     objects.bind_native_ids(&object_appearance.native_ids, &object_appearance.hideable);
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
     objects.set_wall_objects(on_wall);
-    let mirror_mode = if installed_settings.is_some_and(TerrainLod::force_minspec_shaders) {
+    let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
+    let mirror_mode = if minspec_shaders {
         MirrorMode::Exterior
     } else {
         MirrorMode::Sharp
@@ -1396,6 +1398,7 @@ fn prepare_open_lot(
         sea,
         streets,
         clear_noon_lighting: false,
+        minspec_shaders,
         neighborhood_lods,
         saved_exterior,
         world_terrain_selection,
@@ -2342,6 +2345,18 @@ impl OpenLot {
         options: &LotFrameOptions,
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         self.draw_with_particles(gpu, preview, renderer, target, camera, (options, None))
+    }
+
+    /// V2 has no room or floor ID. Use the exterior variant only where the
+    /// footprint has no interior room on any floor.
+    pub fn uses_minspec_exterior_particle_light(&self, [x, _, z]: [f32; 3]) -> bool {
+        self.minspec_shaders
+            && !self.levels.iter().any(|level| {
+                self.interior_lightmaps
+                    .rooms
+                    .floor(level.id, [x, z])
+                    .is_some()
+            })
     }
 
     /// Maps a saved world-space effect into the active lot's rendering coordinates.

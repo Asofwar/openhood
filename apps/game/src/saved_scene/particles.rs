@@ -7,13 +7,17 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use oh_render::preview::{
-    wgpu, CameraView, ParticlePass, ParticleSprite, PixelLayout, PreparedTexture,
+    wgpu, CameraView, ParticlePass, ParticleSprite, ParticleVelocityBasis, PixelLayout,
+    PreparedTexture, SceneLight,
 };
 use oh_scriptcore::particle_frame::{
     ParticlePacketV1, ParticlePacketV2, SetParticleViewV1, VisitParticleFrameV1,
     VisitParticleFrameV2, SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2,
 };
 use oh_ui::lot_data::viewer::OpenLot;
+
+mod projection;
+use projection::Projection;
 
 #[derive(Clone, Copy)]
 pub(super) struct Source {
@@ -53,6 +57,7 @@ pub(super) struct SceneParticles {
     gpu: Option<ParticlePass>,
     telemetry: FrameTelemetry,
     reported_states: BTreeSet<(bool, bool, bool, bool)>,
+    traced_lots: BTreeSet<u64>,
 }
 
 #[derive(Default)]
@@ -70,6 +75,7 @@ impl SceneParticles {
         lot_id: u64,
         lot: &OpenLot,
         camera: &CameraView,
+        light: SceneLight,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
     ) -> Result<Option<&ParticlePass>> {
         if let (Some(set_view), Some(([x, y, z], [dx, dy, dz]))) =
@@ -78,9 +84,26 @@ impl SceneParticles {
             // The next simulation update selects its LOD using this world-space eye.
             set_view(x, y, z, dx, dy, dz);
         }
-        let Some(frame) = Frame::read(source.reader, lot_id, &|world, require_inside| {
-            lot.particle_position(world, require_inside)
-        })?
+        static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("OPENHOOD_PARTICLE_TRACE").is_some_and(|v| v == "1")
+        });
+        let trace = *TRACE && !self.traced_lots.contains(&lot_id);
+        let light = projection::exterior_light(camera, light);
+        let projection = Projection {
+            camera_axes: ParticleVelocityBasis::camera_axes(camera)?,
+            forward: camera.direction().into(),
+            local_vector: &|v| lot.world_vector_to_lot(v),
+            light_at: &|position| {
+                light.filter(|_| lot.uses_minspec_exterior_particle_light(position))
+            },
+        };
+        let Some(frame) = Frame::read(
+            source.reader,
+            lot_id,
+            trace,
+            projection,
+            &|world, require_inside| lot.particle_position(world, require_inside),
+        )?
         else {
             self.telemetry = FrameTelemetry::default();
             return Ok(None);
@@ -91,6 +114,12 @@ impl SceneParticles {
             unsupported: frame.unsupported,
             unresolved: frame.unresolved_emitters,
         };
+        if !frame.traced.is_empty() && self.traced_lots.insert(lot_id) {
+            let mut out = io::stdout().lock();
+            for ((owner, texture, supported), count) in &frame.traced {
+                let _ = writeln!(out, "PARTICLE_LOT lot={lot_id:016X} owner={owner:016X} primary={texture:016X} supported={supported} count={count}");
+            }
+        }
         if frame.sprites.is_empty() {
             return Ok(None);
         }
@@ -118,6 +147,7 @@ impl SceneParticles {
 /// Owned image data and live particles for one published scene frame.
 #[derive(Default)]
 struct Frame {
+    traced: BTreeMap<(u64, u64, bool), usize>,
     sprites: Vec<ParticleSprite>,
     images: BTreeMap<(u32, u32, u64), PreparedTexture>,
     unsupported: usize,
@@ -125,6 +155,8 @@ struct Frame {
 }
 
 struct Collector<'a> {
+    trace: bool,
+    projection: Projection<'a>,
     lot_id: u64,
     frame: Frame,
     error: Option<anyhow::Error>,
@@ -136,9 +168,13 @@ impl Frame {
     fn read(
         reader: Reader,
         lot_id: u64,
+        trace: bool,
+        projection: Projection<'_>,
         local_position: &dyn Fn([f32; 3], bool) -> Option<[f32; 3]>,
     ) -> Result<Option<Self>> {
         let mut collector = Collector {
+            trace,
+            projection,
             lot_id,
             frame: Self::default(),
             error: None,
@@ -172,7 +208,7 @@ extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V1 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(packet)
+        state.push(packet, None)
     });
 }
 
@@ -180,7 +216,7 @@ extern "C" fn visit_v2(context: *mut c_void, packet: *const ParticlePacketV2) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V2 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(&packet.base)
+        state.push(&packet.base, Some(packet))
     });
 }
 
@@ -199,30 +235,25 @@ fn receive(context: *mut c_void, push: impl FnOnce(&mut Collector<'_>) -> Result
 }
 
 impl Collector<'_> {
-    fn push(&mut self, packet: &ParticlePacketV1) -> Result<()> {
+    fn push(&mut self, packet: &ParticlePacketV1, v2: Option<&ParticlePacketV2>) -> Result<()> {
         if packet.lot_id != 0 && self.lot_id != packet.lot_id {
             return Ok(());
         }
         let Some(position) = (self.local_position)(packet.position, packet.lot_id == 0) else {
             return Ok(());
         };
-        // Only the installed JunkPileTwinkleSmall draw row has been validated in this pass.
-        if packet.primary != 0x7944_5694_8d5d_8ef7
-            || packet.texture_type != oh_formats::types::DDS
-            || packet.texture_group != 0
-            || packet.format != 0
-            || packet.mode != 0xc4
-            || packet.flags != 1
-            || packet.layer != 0
-            || packet.buffer != 0
-            || packet.mode_word != 0
-            || packet.mode_byte != 0
-            || packet.sort_offset != 0.
-            || packet.secondary != u64::MAX
-        {
+        let draw = self.projection.project(packet, v2, position)?;
+        if self.trace {
+            *self
+                .frame
+                .traced
+                .entry((packet.owner, packet.primary, draw.is_some()))
+                .or_default() += 1;
+        }
+        let Some(draw) = draw else {
             self.frame.unsupported += 1;
             return Ok(());
-        }
+        };
         let key = (packet.texture_type, packet.texture_group, packet.primary);
         ensure!(
             packet
@@ -261,7 +292,8 @@ impl Collector<'_> {
             position,
             size: packet.size,
             rotation: packet.rotation,
-            velocity_basis: None,
+            velocity_basis: draw.basis,
+            light: draw.light,
             uv: packet.uv,
             color: packet.color,
         });
@@ -272,11 +304,19 @@ impl Collector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oh_scriptcore::particle_frame::ParticleVisitorV1;
+    use oh_scriptcore::particle_frame::{ParticleVisitorV1, ParticleVisitorV2};
 
-    extern "C" fn partial_frame(visitor: Option<ParticleVisitorV1>, context: *mut c_void) -> isize {
-        let pixels = [200, 100, 50, 150];
-        let mut packet = ParticlePacketV1 {
+    fn projection() -> Projection<'static> {
+        Projection {
+            camera_axes: [[-1., 0., 0.], [0., 1., 0.]],
+            forward: glam::Vec3::NEG_Z,
+            local_vector: &|v| v,
+            light_at: &|_| None,
+        }
+    }
+
+    fn sprite(pixels: &[u8; 4]) -> ParticlePacketV1 {
+        ParticlePacketV1 {
             owner: 9,
             lot_id: 1,
             primary: 0x7944_5694_8d5d_8ef7,
@@ -300,8 +340,15 @@ mod tests {
             height: 1,
             pixels: pixels.as_ptr(),
             pixel_bytes: 4,
-        };
+        }
+    }
+
+    extern "C" fn partial_frame(visitor: Option<ParticleVisitorV1>, context: *mut c_void) -> isize {
+        let pixels = [200, 100, 50, 150];
+        let mut packet = sprite(&pixels);
         let visit = visitor.expect("test visitor");
+        visit(context, &packet);
+        packet.primary = 42;
         visit(context, &packet);
         packet.lot_id = 2;
         visit(context, &packet);
@@ -312,15 +359,118 @@ mod tests {
 
     #[test]
     fn retains_resolved_particles_and_pixels_after_a_partial_visit() -> Result<()> {
-        let frame = Frame::read(Reader::V1(partial_frame), 1, &|world, require_inside| {
-            (!require_inside).then_some([world[0] - 1., world[1], world[2]])
-        })?
+        let frame = Frame::read(
+            Reader::V1(partial_frame),
+            1,
+            true,
+            projection(),
+            &|world, require_inside| {
+                (!require_inside).then_some([world[0] - 1., world[1], world[2]])
+            },
+        )?
         .context("expected a partial frame")?;
         assert!(frame.unresolved_emitters);
+        assert_eq!(frame.traced.values().sum::<usize>(), 2);
+        assert_eq!(frame.traced[&(9, 42, false)], 1);
+        assert_eq!(frame.unsupported, 1);
         assert_eq!(frame.sprites.len(), 1);
         let sprite = &frame.sprites[0];
         assert_eq!(sprite.position, [0., 2., 3.]);
         assert_eq!(frame.images[&sprite.key].data, [200, 100, 50, 150]);
+        Ok(())
+    }
+
+    #[test]
+    fn v2_selects_the_camera_draw_by_orientation_and_material_across_images() -> Result<()> {
+        extern "C" fn mixed(visitor: Option<ParticleVisitorV2>, context: *mut c_void) -> isize {
+            let visit = visitor.expect("test visitor");
+            let pixels = [11, 22, 33, 44];
+            let mut packet = ParticlePacketV2 {
+                base: sprite(&pixels),
+                velocity: [1., 2., 3.],
+                velocity_stretch: 0.,
+                align_mode: 0,
+                emitter_axes: [[1., 0., 0.], [0., 1., 0.]],
+            };
+            packet.base.primary = 42;
+            packet.base.uv = [0.25, 0., 0.5, 1.];
+            packet.base.rotation = 0.75;
+            visit(context, &packet);
+            packet.base.primary = 43;
+            let other = [55, 66, 77, 88];
+            packet.base.pixels = other.as_ptr();
+            visit(context, &packet);
+            // Unsupported draw rows must be rejected before touching image data.
+            packet.base = sprite(&pixels);
+            packet.base.pixels = std::ptr::null();
+            packet.align_mode = 8;
+            visit(context, &packet);
+            packet.align_mode = 0;
+            packet.base.mode = 0xc5;
+            visit(context, &packet);
+            packet.base.mode = 0xc4;
+            packet.base.flags = 0;
+            visit(context, &packet);
+            5
+        }
+
+        let frame = Frame::read(Reader::V2(mixed), 1, false, projection(), &|p, _| Some(p))?
+            .context("expected an available V2 frame")?;
+        assert!(frame.traced.is_empty());
+        assert_eq!(frame.unsupported, 3);
+        assert_eq!(frame.sprites.len(), 2);
+        assert_eq!(frame.images.len(), 2);
+        let first = &frame.sprites[0];
+        assert_eq!(first.key.2, 42);
+        assert_eq!(first.uv, [0.25, 0., 0.5, 1.]);
+        assert_eq!(first.rotation, 0.75);
+        assert_eq!(frame.images[&first.key].data, [11, 22, 33, 44]);
+        assert_eq!(frame.images[&frame.sprites[1].key].data, [55, 66, 77, 88]);
+        Ok(())
+    }
+
+    #[test]
+    fn v2_projects_velocity_and_rotates_the_local_frame_without_translation() -> Result<()> {
+        let pixels = [255; 4];
+        let mut packet = ParticlePacketV2 {
+            base: sprite(&pixels),
+            velocity: [1., 2., 3.],
+            velocity_stretch: 0.25,
+            align_mode: 5,
+            emitter_axes: [[1., 0., 0.], [0., 1., 0.]],
+        };
+        let projection = Projection {
+            local_vector: &|v| glam::Vec3::new(v.z, v.y, -v.x),
+            light_at: &|p| (p[0] > 0.).then_some([0.2, 0.4, 0.8]),
+            ..projection()
+        };
+        packet.base.flags = 0;
+        let project = |packet: &ParticlePacketV2, x| {
+            projection.project(&packet.base, Some(packet), [x, 0., 0.])
+        };
+        assert!(project(&packet, -1.)?.is_none());
+        let lit = project(&packet, 1.)?.context("exterior light")?;
+        assert_eq!(lit.light, Some([0.2, 0.4, 0.8]));
+        let basis = lit.basis.context("emitter axes")?;
+        assert_eq!(basis.axes, [[0., 0., -1.], [0., 1., 0.]]);
+        assert_eq!(basis.velocity, [3., 2., -1.]);
+        assert_eq!(basis.stretch, 0.25);
+        packet.align_mode = 1;
+        packet.velocity_stretch = 0.;
+        let flat = project(&packet, 1.)?.unwrap().basis.unwrap();
+        assert_eq!(flat.axes, basis.axes);
+        packet.align_mode = 6;
+        packet.base.flags = 1;
+        let upright = project(&packet, -1.)?.unwrap().basis.unwrap();
+        assert_eq!(upright.axes, [[-1. / 1.1, 0., 0.], [0., 1., 0.]]);
+        packet.align_mode = 0;
+        packet.velocity_stretch = 0.125;
+        packet.base.flags = 0x21;
+        let camera = project(&packet, 1.)?.unwrap();
+        assert!(camera.light.is_none());
+        assert_eq!(camera.basis.unwrap().axes, projection.camera_axes);
+        packet.base.flags = 0x41;
+        assert!(project(&packet, 1.)?.is_none());
         Ok(())
     }
 
