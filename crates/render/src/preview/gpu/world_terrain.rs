@@ -80,7 +80,6 @@ impl WorldFarTerrainSource<'_> {
 /// Shared distant color, lighting and normal mip arrays and the parameters for each tile.
 pub struct GpuFarTerrainAtlas {
     pub(super) colors: TextureView,
-    pub(super) unused_local_mask: TextureView,
     pub(super) light_maps: Option<TextureView>,
     pub(super) normal_maps: Option<TextureView>,
     pub(super) sampler: Sampler,
@@ -623,7 +622,7 @@ fn plan_source(limits: &Limits, source: Option<&WorldTerrainPaint<'_>>) -> Resul
     })
 }
 
-fn array_texture(
+pub(super) fn array_texture(
     device: &Device,
     label: &str,
     [width, height]: [u32; 2],
@@ -647,14 +646,14 @@ fn array_texture(
     })
 }
 
-fn array_view(texture: &Texture) -> TextureView {
+pub(super) fn array_view(texture: &Texture) -> TextureView {
     texture.create_view(&TextureViewDescriptor {
         dimension: Some(TextureViewDimension::D2Array),
         ..Default::default()
     })
 }
 
-fn write_slice(
+pub(super) fn write_slice(
     queue: &Queue,
     texture: &Texture,
     level: u32,
@@ -823,17 +822,8 @@ pub(super) fn upload_far_atlas(
             (origin, tile)
         })
         .collect();
-    // The direct tile path never reads the local paint bindings. Use a view of
-    // the first authored color slice to fill the unused D2 slot without an upload.
-    let unused_local_mask = color_texture.create_view(&TextureViewDescriptor {
-        dimension: Some(TextureViewDimension::D2),
-        array_layer_count: Some(1),
-        mip_level_count: Some(1),
-        ..Default::default()
-    });
     Ok(GpuFarTerrainAtlas {
         colors: array_view(&color_texture),
-        unused_local_mask,
         light_maps,
         normal_maps,
         sampler: composite_sampler(device),

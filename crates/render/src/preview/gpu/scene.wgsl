@@ -312,7 +312,7 @@ fn shaded_baked_terrain_fog(input: VertexOutput, @builtin(front_facing) front: b
 
 @group(3) @binding(0) var terrain_colors: texture_2d_array<f32>;
 @group(3) @binding(1) var terrain_color_sampler: sampler;
-@group(3) @binding(2) var terrain_masks: texture_2d<f32>;
+@group(3) @binding(2) var terrain_masks: texture_2d_array<f32>;
 @group(3) @binding(3) var terrain_mask_sampler: sampler;
 @group(3) @binding(4) var<uniform> terrain_params: vec4<f32>;
 
@@ -498,26 +498,30 @@ fn sample_terrain_paint(
     let color_uv = meters * 0.125;
     let dx = dpdx(color_uv);
     let dy = dpdy(color_uv);
-    var weights = vec4(0.0);
-    if terrain_params.z > 0.0 {
-        weights = textureSample(terrain_masks, terrain_mask_sampler, meters * terrain_params.xy);
-    }
     let base = textureSample(diffuse, diffuse_sampler, input.uv);
-    let coverage = clamp(dot(weights, vec4<f32>(1.0)), 0.0, 1.0);
-    let world = sample_world_paint(
-        input, base.rgb, use_far_light, ordinary_visibility, use_far_normals && coverage < 1.0,
-    );
+    let world = sample_world_paint(input, base.rgb, use_far_light, ordinary_visibility, use_far_normals);
+    var world_color = world.color;
     var weighted_color = vec3<f32>(0.0);
-    for (var layer = 0u; layer < u32(terrain_params.z); layer += 1u) {
-        let weight = weights[layer];
-        if weight > 0.0 {
-            let color = textureSampleGrad(
-                terrain_colors, terrain_color_sampler, color_uv, layer, dx, dy,
-            );
-            weighted_color += color.rgb * weight;
+    let count = u32(terrain_params.z);
+    for (var first = 0u; first < count; first += 4u) {
+        let weights = textureSampleLevel(
+            terrain_masks, terrain_mask_sampler, meters * terrain_params.xy, first / 4u, 0.0,
+        );
+        var added = vec3<f32>(0.0);
+        for (var channel = 0u; channel < min(4u, count - first); channel += 1u) {
+            let weight = weights[channel];
+            if weight > 0.0 {
+                let color = textureSampleGrad(
+                    terrain_colors, terrain_color_sampler, color_uv, first + channel, dx, dy,
+                );
+                added += color.rgb * weight;
+            }
         }
+        // Each group blends over the previous result, including any surviving world color.
+        let remaining = 1.0 - clamp(dot(weights, vec4<f32>(1.0)), 0.0, 1.0);
+        weighted_color = min(added + weighted_color * remaining, vec3(1.0));
+        world_color = min(world_color * remaining, vec3(1.0) - weighted_color);
     }
-    let world_color = world.color * (1.0 - coverage);
     let color = vec4(min(weighted_color + world_color, vec3(1.0)), base.a);
     // Replace cascade visibility only for the world contribution that survives the paint blend.
     let visible_world = min(world_color, max(vec3(1.0) - weighted_color, vec3(0.0)));

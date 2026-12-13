@@ -742,28 +742,58 @@ fn live_world_paint_selects_authored_mips_and_blends_the_matching_chunk() -> any
         4 * 1024 * 1024,
     )?;
 
-    let scene = SceneBatches {
-        surfaces: &[StaticBatch {
-            mesh: &mesh,
-            parts: None,
-        }],
-        objects: None,
-    };
     let light = SceneLight {
         toward_light: [0.0, 1.0, 0.0],
         shadows: false,
         timestamps: false,
     };
-    let render_center = |x, height| -> anyhow::Result<[u8; 4]> {
+    let render_center = |mesh: &GpuMesh, x, height| -> anyhow::Result<[u8; 4]> {
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch { mesh, parts: None }],
+            objects: None,
+        };
         let camera = CameraView::look_at([x, height, 4.0], [x, 0.0, 4.0], 1.0, [0.1, 100.0])?;
         renderer.draw((&device, &queue), &preview, &target, &camera, &scene, light)?;
         let pixels = support::read_texture(&device, &queue, target.color.texture())?;
         Ok(pixels[48 * 97 + 48])
     };
 
-    let near = render_center(2.0, 1.0)?;
-    let far = render_center(2.0, 80.0)?;
-    let adjacent = render_center(6.0, 1.0)?;
+    let near = render_center(&mesh, 2.0, 1.0)?;
+    let far = render_center(&mesh, 2.0, 80.0)?;
+    let adjacent = render_center(&mesh, 6.0, 1.0)?;
+
+    // The second local mask covers both the first paint group and the blue world mip.
+    // The weights in a group add together. Local color alpha does not enter this blend.
+    let red = [solid_texture(1, [255, 0, 0, 0])];
+    let green = [solid_texture(1, [0, 255, 0, 0])];
+    let weights = [[128], [0], [0], [0], [64], [32]];
+    let layers: [_; 6] = std::array::from_fn(|i| TerrainPaintLayer {
+        mips: if i == 4 { &green } else { &red },
+        coverage: &weights[i],
+    });
+    preview.set_world_terrain_paint(
+        (&device, &queue),
+        &mut mesh,
+        &layers,
+        [1; 2],
+        &world,
+        4 * 1024 * 1024,
+    )?;
+    let painted = render_center(&mesh, 2.0, 80.0)?;
+    let remaining = 1.0 - 96.0 / 255.0;
+    let expected = [
+        128.0 / 255.0 * remaining + 32.0 / 255.0,
+        64.0 / 255.0,
+        (1.0 - 128.0 / 255.0) * remaining,
+    ]
+    .map(|linear: f32| (linear.powf(1. / 2.2) * 255.).round() as u8);
+    assert!(
+        painted
+            .into_iter()
+            .zip(expected)
+            .all(|(actual, value)| actual.abs_diff(value) <= 2),
+        "expected two local groups over blue {expected:?}, got {painted:?}"
+    );
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("world paint GPU validation: {error}");
     }
