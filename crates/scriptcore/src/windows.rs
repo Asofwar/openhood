@@ -11,6 +11,7 @@ pub(crate) mod input;
 mod layout_strings;
 pub(crate) mod map_tags;
 pub(crate) mod pick;
+mod resolution;
 mod text;
 mod thumbnails;
 mod tick;
@@ -29,6 +30,7 @@ pub(crate) use images::{destroy_drawable, destroy_image, image_property, set_ima
 use images::{
     parse_image_key, DrawableHandle, DrawableObject, ImageObject, ImageSlot, RegisteredImage,
 };
+pub(crate) use resolution::{physical_area_into, update_resolution};
 pub(crate) use text::text_auto_size;
 pub(crate) use thumbnails::{process_thumbnails, thumbnail_image};
 
@@ -406,12 +408,12 @@ impl LayoutProc {
     /// On message `0xF`, apply the layout against the parent's area (slot
     /// `0x14`), then clamp the right and bottom edges to keep width and height
     /// nonnegative.
-    fn apply(self, parent: [f32; 4], area: &mut [f32; 4]) -> Option<()> {
+    fn apply(self, parent: Option<[f32; 4]>, area: &mut [f32; 4]) -> Option<()> {
         match self {
-            Self::Simple(anchor) => simple_layout(anchor, parent, area),
-            Self::Center(spacing) => center_layout(spacing, parent, area),
-            Self::Hud { anchor, dimensions } => hud_layout(anchor, dimensions, parent, area),
-            Self::Proportional(proportions) => proportional_layout(proportions, parent, area),
+            Self::Simple(anchor) => simple_layout(anchor, parent?, area),
+            Self::Center(spacing) => center_layout(spacing, parent?, area),
+            Self::Hud { anchor, dimensions } => hud_layout(anchor, dimensions, parent?, area),
+            Self::Proportional(proportions) => proportional_layout(proportions, parent?, area),
             // Message 0xF does not reach a layout handler, so nothing is
             // clamped either.
             Self::Effect(_) => return Some(()),
@@ -739,7 +741,9 @@ impl WindowRegistry {
             if window.layouts.is_empty() {
                 return None;
             }
-            let parent = self.windows.get(&window.parent?)?.actual?;
+            // Only a positioning procedure reads the parent. The main window
+            // can have a trigger hook, but never has a parent.
+            let parent = window.parent.and_then(|id| self.windows.get(&id)?.actual);
             for layout in &window.layouts {
                 if let LayoutProc::Effect(id) = layout {
                     self.effects.grow(*id, &mut area);
@@ -751,16 +755,8 @@ impl WindowRegistry {
         Some(area)
     }
 
-    /// Store the area after applying window procedures. Native windows keep
-    /// their own area.
+    /// Store the requested area after applying window procedures.
     fn place(&mut self, handle: u32) {
-        if self
-            .windows
-            .get(&handle)
-            .is_some_and(|window| window.native)
-        {
-            return;
-        }
         let actual = self.placed(handle);
         if let Some(window) = self.windows.get_mut(&handle) {
             window.actual = actual;
@@ -983,6 +979,9 @@ impl WindowRegistry {
         window.flags |= 0x10 | 0x4000 | if leading { LEADING_CHILD } else { 0 };
         window.native = true;
         window.actual = self.windows.get(&parent)?.actual;
+        if let Some(area) = window.actual {
+            window.set_requested_area(area);
+        }
         self.windows.insert(handle, window);
         self.insert_child(parent, handle)?;
         if attached {
@@ -1079,6 +1078,16 @@ impl WindowRegistry {
             window.script_refs += 1;
         }
         handle
+    }
+
+    /// ProcessEventCallback releases the recipient. Each non-null source
+    /// and destination is also passed to a separate managed wrapper.
+    fn retain_event(&mut self, event: UiEvent) {
+        for handle in [event.window, event.source, event.destination] {
+            if handle != 0 {
+                self.retain_result(Some(handle));
+            }
+        }
     }
 
     fn release_result(&mut self, handle: u32) {
@@ -2149,6 +2158,9 @@ pub(crate) fn init_ui_hierarchy() {
     let mut windows = lock(&WINDOWS);
     if let Some(main) = windows.windows.get_mut(&MAIN_WINDOW) {
         main.actual = display_mode().map(display_area);
+        if let Some(area) = main.actual {
+            main.set_requested_area(area);
+        }
     }
     for (parent, id, leading) in UI_HIERARCHY {
         windows.add_native(parent, id, leading);
@@ -3390,12 +3402,9 @@ fn store_area(
     let Some(window) = registry.windows.get_mut(&handle) else {
         return false;
     };
-    if window.properties.get(&AREA_PROPERTY) == Some(&PropertyValue::Rect(rect)) {
+    if !window.set_requested_area(rect) {
         return true;
     }
-    window
-        .properties
-        .insert(AREA_PROPERTY, PropertyValue::Rect(rect));
     let mut sent = Vec::new();
     if button {
         first_change_flag(window, handle, &mut sent);
@@ -3878,8 +3887,9 @@ mod tests {
     #[test]
     fn layouts_move_the_area_in_use_as_ts3w_does() {
         let parent = [10.0, 20.0, 206.0, 70.0];
-        let moved =
-            |layout: LayoutProc, mut area: [f32; 4]| layout.apply(parent, &mut area).map(|()| area);
+        let moved = |layout: LayoutProc, mut area: [f32; 4]| {
+            layout.apply(Some(parent), &mut area).map(|()| area)
+        };
         // HudLayout moves by the parent's size less the design size: right
         // and bottom anchors without left and top move the whole area.
         let hud = |anchor| LayoutProc::Hud {
@@ -3912,7 +3922,10 @@ mod tests {
             Some([3.0, 4.0, 1.0, 2.0])
         );
         let mut area = [1.0, 2.0, 3.0, 4.0];
-        assert_eq!(hud(15).apply([5.0, 0.0, 5.0, 9.0], &mut area), Some(()));
+        assert_eq!(
+            hud(15).apply(Some([5.0, 0.0, 5.0, 9.0]), &mut area),
+            Some(())
+        );
         assert_eq!(area, [1.0, 2.0, 3.0, 4.0]);
         // Right and top: the right edge follows the parent's width.
         assert_eq!(

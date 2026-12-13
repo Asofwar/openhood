@@ -120,7 +120,13 @@ fn paint(ctx: &egui::Context, layer: &mut Layer) -> Result<egui::FullOutput> {
         ..Default::default()
     };
     let mut result = None;
-    let mut output = ctx.run_ui(input, |ui| result = Some(layer.paint(ui, rect)));
+    let mut output = ctx.run_ui(input, |ui| {
+        result = Some(
+            layer
+                .begin_frame(ui, rect)
+                .and_then(|_| layer.paint(ui, rect)),
+        );
+    });
     output.textures_delta.clear();
     result.unwrap()?;
     Ok(output)
@@ -202,10 +208,7 @@ fn window_order_clip_and_resource_lifetime_follow_the_bridge() -> Result<()> {
         windows,
         images,
         bytes,
-        font: None,
-        pointer: None,
-        queue_mouse: None,
-        _library: None,
+        ..Source::empty_fixture()
     });
     let ctx = egui::Context::default();
     for _ in 0..2 {
@@ -282,10 +285,7 @@ fn missing_masks_and_unbuilt_thumbnails_do_not_draw_unmasked_or_stale_images() -
         windows,
         images: layers,
         bytes: missing_mask,
-        font: None,
-        pointer: None,
-        queue_mouse: None,
-        _library: None,
+        ..Source::empty_fixture()
     });
     let ctx = egui::Context::default();
     for _ in 0..2 {
@@ -502,10 +502,7 @@ fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
         windows,
         images,
         bytes,
-        font: None,
-        pointer: None,
-        queue_mouse: None,
-        _library: None,
+        ..Source::empty_fixture()
     });
     let ctx = egui::Context::default();
     let rect = geometry::rect([0., 0., 320., 180.]);

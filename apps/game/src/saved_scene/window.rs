@@ -399,26 +399,27 @@ impl LiveApp<'_> {
             ui.available_size().max(egui::vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
-        let hud_drag = self.hud.queue_mouse(ui, rect)?;
-        let (id, speed, follow) = {
+        let id = {
             let mut viewport = self.surface.lock()?;
             ensure_viewport(ui, &self.gpu, &mut viewport.image, rect);
+            let (target, id) = viewport
+                .image
+                .as_ref()
+                .context("allocate a live render target")?;
+            ui.input(|input| self.surface.publish_display(target.size, input.viewport()));
+            *id
+        };
+        // Resizing the UI can synchronously re-enter the managed scripts.
+        let hud_drag = self.hud.begin_frame(ui, rect)?;
+        let (speed, follow) = {
+            let mut viewport = self.surface.lock()?;
             let speed = if self.target.is_some() {
                 -1
             } else {
                 viewport.controls(ui, &response, hud_drag)
             };
             viewport.completed_seconds = None;
-            let (target, id) = viewport
-                .image
-                .as_ref()
-                .context("allocate a live render target")?;
-            ui.input(|input| self.surface.publish_display(target.size, input.viewport()));
-            (
-                *id,
-                speed,
-                self.target.is_none() && viewport.follow.is_some(),
-            )
+            (speed, self.target.is_none() && viewport.follow.is_some())
         };
 
         // The managed frame calls back into our worker. Never wait for Mono

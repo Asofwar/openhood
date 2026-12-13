@@ -6,6 +6,11 @@ use std::ffi::c_void;
 pub type SetDisplayModeV1 = extern "system" fn(u32, u32, u32, u8);
 pub const SET_DISPLAY_MODE_SYMBOL_V1: &[u8] = b"oh_set_display_mode_v1\0";
 
+/// Live client area in physical pixels. May enter script handlers synchronously.
+/// Call from the script owner before admitting pointer events for this frame.
+pub type ResizeUiV1 = extern "system" fn(u32, u32);
+pub const RESIZE_UI_SYMBOL_V1: &[u8] = b"oh_resize_ui_v1\0";
+
 /// One visible window. Both UTF-8 strings are borrowed until the sink returns.
 /// Positions are in root UI units. Colours use packed ARGB, straight alpha.
 #[repr(C)]

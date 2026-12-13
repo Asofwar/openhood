@@ -2237,6 +2237,11 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_InitUIHierarchyImpl") => {
             (Void, &[], "crate::windows::init_ui_hierarchy();")
         }
+        ("ScriptCore.UIManager", "UIManager_UpdateResolutionImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i32")],
+            "crate::windows::update_resolution(_arg0, _arg1);",
+        ),
         ("ScriptCore.UIManager", "UIManager_InitMapTagSystemImpl") => (
             Void,
             &[
@@ -2376,6 +2381,11 @@ fn native_forwarder(
             Void,
             &[Scalar("u32"), Scalar("i32")],
             "crate::windows::move_draw_order(_arg0, _arg1 != 0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetPhysicalAreaImpl") => (
+            Void,
+            &[Scalar("u32"), Pointer],
+            "if !unsafe { crate::windows::physical_area_into(_arg0, _arg1) } { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetPhysicalAreaImpl\"); }",
         ),
         ("ScriptCore.UIManager", "UIManager_WindowScreenTransformImpl") => (
             Void,
@@ -4958,6 +4968,13 @@ mod tests {
                 "crate::windows::init_ui_hierarchy();",
             ),
             (
+                "UIManager_UpdateResolutionImpl",
+                "void",
+                json!([{"name": "width", "kind": "u32"}, {"name": "height", "kind": "u32"},
+                       {"name": "refresh", "kind": "u32"}, {"name": "fullscreen", "kind": "i32"}]),
+                "crate::windows::update_resolution(_arg0, _arg1);",
+            ),
+            (
                 "UIManager_DestroyLayoutImpl",
                 "void",
                 json!([{"name": "h", "kind": "u32"}]),
@@ -5088,6 +5105,12 @@ mod tests {
                 "void",
                 json!([{"name": "h", "kind": "u32"}, {"name": "f", "kind": "i32"}]),
                 "crate::windows::move_draw_order(_arg0, _arg1 != 0);",
+            ),
+            (
+                "UIManager_GetPhysicalAreaImpl",
+                "void",
+                json!([{"name": "h", "kind": "u32"}, {"name": "area", "kind": "ptr"}]),
+                "crate::windows::physical_area_into(_arg0, _arg1)",
             ),
             (
                 "UIManager_WindowScreenTransformImpl",
