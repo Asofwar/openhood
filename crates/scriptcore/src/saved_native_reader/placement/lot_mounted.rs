@@ -37,7 +37,6 @@ struct Probe {
 
 pub(super) struct Placement {
     lot: u64,
-    level: i32,
     heading: f32,
     base: u32,
     subject: PlacementSubject,
@@ -122,12 +121,11 @@ impl Placement {
         else {
             return Ok(None);
         };
-        let profile = PlacementSubject::new(reader, subject.guid)?;
+        let profile = PlacementSubject::new(reader, subject.guid, level)?;
         let angle = world.placement_angle(subject.guid, lot.id, frame.heading)?;
         let base = (angle / angle_step()).round_ties_even() as i32 as u32 & 7;
         Ok(Some(Self {
             lot: lot.id,
-            level,
             heading: frame.heading,
             base,
             subject: profile,
@@ -189,7 +187,7 @@ impl Placement {
         .ok_or(Unsupported)?;
         world.world_failure()?;
         let lot = world.lot(self.lot).ok_or(Unsupported)?;
-        let level = self.level;
+        let level = self.subject.level;
         let storey = i8::try_from(level).map_err(|_| Unsupported)?;
         let routable = request.flags & ROUTABLE != 0;
         for tile in &mut self.tiles {
@@ -245,7 +243,6 @@ impl Placement {
                 let test = PlacementTest {
                     lot: self.lot,
                     local: centre,
-                    level,
                     angle,
                     ignored: &[],
                 };

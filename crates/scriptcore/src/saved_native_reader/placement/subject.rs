@@ -9,6 +9,7 @@ use crate::{
         world_lot::{LotPoint, LotView},
     },
     saved_native_reader::{footprints::ObjectFootprint, Reader},
+    special_lot_placement::CatalogPlacement,
 };
 use oh_formats::{lot, objd, types};
 use oh_world::native_objects::{effect::EFFECT_OBJECT, NativeObjectState};
@@ -17,7 +18,6 @@ use oh_world::native_objects::{effect::EFFECT_OBJECT, NativeObjectState};
 pub(in crate::saved_native_reader) struct PlacementTest<'a> {
     pub(in crate::saved_native_reader) lot: u64,
     pub(in crate::saved_native_reader) local: [f32; 2],
-    pub(in crate::saved_native_reader) level: i32,
     pub(in crate::saved_native_reader) angle: f32,
     pub(in crate::saved_native_reader) ignored: &'a [u64],
 }
@@ -41,6 +41,7 @@ impl PlacementTest<'_> {
 pub(in crate::saved_native_reader) struct PlacementSubject {
     owner: u64,
     children: Vec<u64>,
+    pub(super) level: i32,
     pub(super) sim_outline: bool,
 }
 
@@ -48,13 +49,14 @@ impl PlacementSubject {
     pub(in crate::saved_native_reader) fn new(
         reader: &Reader,
         owner: u64,
+        level: i32,
     ) -> Result<Self, Unsupported> {
         let subject = reader
             .world
             .handle_for_guid(owner)
             .and_then(|h| reader.world.get(h))
             .ok_or(Unsupported)?;
-        ordinary_subject(subject)?;
+        ordinary_subject(subject, level)?;
         if has_placement_area(reader, subject)? {
             return Err(Unsupported);
         }
@@ -62,6 +64,7 @@ impl PlacementSubject {
         Ok(Self {
             owner,
             children,
+            level,
             sim_outline: subject.spatial.sim,
         })
     }
@@ -74,7 +77,7 @@ impl PlacementSubject {
         let lot = world.lot(test.lot).ok_or(Unsupported)?;
         let [x, z] = test.local;
         let point = LotPoint { x, y: 0., z };
-        let level = test.level;
+        let level = self.level;
         if !lot.contains(point) || lot.layer(level).is_none() {
             return Ok(false);
         }
@@ -184,7 +187,7 @@ fn effect_children(reader: &Reader, subject: &NativeObjectState) -> Result<Vec<u
         .collect()
 }
 
-fn ordinary_subject(subject: &NativeObjectState) -> Result<(), Unsupported> {
+fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Result<(), Unsupported> {
     if subject.spatial.tree {
         return Err(Unsupported);
     }
@@ -199,11 +202,25 @@ fn ordinary_subject(subject: &NativeObjectState) -> Result<(), Unsupported> {
     let ordinary = if subject.spatial.sim {
         profile.object_flags == 2 && matches!(profile.movement_flags, 0 | 0x1c)
     } else {
-        subject.spatial.model
-            && !subject.spatial.steering
-            && !subject.spatial.effect
-            && profile.object_flags == 0
-            && profile.movement_flags == 0
+        if !subject.spatial.model || subject.spatial.steering || subject.spatial.effect {
+            return Err(Unsupported);
+        }
+        // On the ground floor the same catalog conditions apply as for
+        // objects placed along lot edges. Movement flags do not create an
+        // area or add a constraint without the corresponding placement mask.
+        if level == 0 && !subject.spatial.footprint {
+            let catalog = CatalogPlacement {
+                object_flags: profile.object_flags,
+                secondary_flags: profile.secondary_flags,
+                wall_placement: profile.wall_placement,
+                wall_cutouts: profile.wall_cutouts.len(),
+                build_categories: profile.build_categories,
+                placement_masks: profile.placement_masks,
+                footprint: subject.spatial.footprint,
+            };
+            return catalog.only_rooms_matter().then_some(()).ok_or(Unsupported);
+        }
+        profile.object_flags == 0 && profile.movement_flags == 0
     };
     if !ordinary
         || profile.secondary_flags != 0
