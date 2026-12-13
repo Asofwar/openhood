@@ -48,10 +48,21 @@ impl Source {
         match self {
             #[cfg(native_stubs)]
             Self::Live => host::next(),
-            Self::Measured(last) => last
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(16))
-                .ok()
-                .map(|v| v + 16),
+            Self::Measured(last) => {
+                let mut current = last.load(Ordering::Relaxed);
+                loop {
+                    let next = current.checked_add(16)?;
+                    match last.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return Some(next),
+                        Err(observed) => current = observed,
+                    }
+                }
+            }
         }
     }
 
