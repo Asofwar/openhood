@@ -4,7 +4,7 @@
 use super::{
     ground_height, map_tag,
     offscreen_road::{followers_allow, slope},
-    placement::{PlacementSubject, PlacementTest},
+    placement::{PlacementSubject, PlacementTest, ROUTABLE},
     Reader, READERS,
 };
 use crate::{
@@ -24,16 +24,8 @@ const ENTRY: &str = "World_TestObjectPlacementPQI";
 const SKIP_SLOPE: u32 = 0x20_0000;
 const CHECK_DEPTH: u32 = 0x40_0000;
 const SURFACE_FILTER: u32 = 0x800 | 0x1000 | 0x2_0000;
-const LOT_CONSTRAINTS: u32 = 0x10
-    | 0x40
-    | 0x200
-    | 0x2000
-    | 0x8000
-    | 0x1_0000
-    | 0x4_0000
-    | 0x10_0000
-    | 0x200_0000
-    | SURFACE_FILTER;
+const LOT_CONSTRAINTS: u32 =
+    0x40 | 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x200_0000 | SURFACE_FILTER;
 
 /// The supplied quaternion turns +Z. The game levels that direction before
 /// comparing it with +Z, then subtracts the lot heading from the signed turn.
@@ -94,6 +86,7 @@ fn place(
             lot: lot.id,
             local: [point.x, point.z],
             angle: local_angle(pose.rotation, frame.heading),
+            routable: options & ROUTABLE != 0,
             ignored,
         };
         if !PlacementSubject::new(reader, object.guid, level)?.can_place(&world, query)? {

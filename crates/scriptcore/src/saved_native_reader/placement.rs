@@ -33,7 +33,7 @@ const DIRECTIONS: [[i32; 2]; 8] = [
     [1, 1],
 ];
 
-const ROUTABLE: u32 = 0x10;
+pub(super) const ROUTABLE: u32 = 0x10;
 const STREETS: u32 = 0x80;
 const SIDEWALKS: u32 = 0x100;
 const BRIDGES: u32 = 0x400;

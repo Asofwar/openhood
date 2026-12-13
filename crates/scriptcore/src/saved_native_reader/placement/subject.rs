@@ -19,11 +19,12 @@ pub(in crate::saved_native_reader) struct PlacementTest<'a> {
     pub(in crate::saved_native_reader) lot: u64,
     pub(in crate::saved_native_reader) local: [f32; 2],
     pub(in crate::saved_native_reader) angle: f32,
+    pub(in crate::saved_native_reader) routable: bool,
     pub(in crate::saved_native_reader) ignored: &'a [u64],
 }
 
 impl PlacementTest<'_> {
-    pub(super) fn outline(&self) -> [[f32; 2]; 8] {
+    fn outline(&self) -> [[f32; 2]; 8] {
         let [x, z] = self.local;
         let (s, c) = f64::from(self.angle).sin_cos();
         let (s, c) = (s as f32, c as f32);
@@ -96,7 +97,12 @@ impl PlacementSubject {
         }
         let ignore =
             |id| id == self.owner || self.children.contains(&id) || test.ignored.contains(&id);
-        Ok(!world.sim_placement_blocked(test.lot, &shape, level, false, ignore)?)
+        if world.sim_placement_blocked(test.lot, &shape, level, false, ignore)? {
+            return Ok(false);
+        }
+        // Routable constrains an existing placement polygon. The extra centre
+        // probe belongs to the tile search, not a supplied pose.
+        Ok(!test.routable || world.placement_shape_clear(test.lot, level, self.owner, &shape)?)
     }
 }
 
