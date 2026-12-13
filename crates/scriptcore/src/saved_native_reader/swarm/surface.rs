@@ -1,5 +1,5 @@
-//! Building surfaces used by metaparticles. Registration binds the emitter
-//! to one storey. The second surface tests its edges in plan view.
+//! Metaparticle contacts. Building surfaces bind to one storey. Placed
+//! planes instead live in the effect coordinate system, even off a lot.
 
 use std::sync::Arc;
 
@@ -8,6 +8,7 @@ use oh_formats::{swarm::Surface, types};
 use oh_world::particles::{ParticlePose, ParticleRandom};
 
 use super::{
+    emitter::Plane,
     graph::Host,
     meta::{split, transform_point, Frame},
 };
@@ -18,6 +19,7 @@ use crate::{
     scene_ray::{FloorLot, WallBox},
 };
 
+pub(super) const PLANE_SURFACE: u64 = 0x8e88_fab0;
 pub(super) const WALL_SURFACE: u64 = 0x058b_6f45;
 pub(super) const LEVEL_FLOOR_SURFACE: u64 = 0x058b_9734;
 
@@ -145,23 +147,39 @@ fn crossed(from: [f32; 2], to: [f32; 2], a: [f32; 2], b: [f32; 2]) -> Option<[f3
     Some([-edge[1] / length, edge[0] / length])
 }
 
-pub(super) struct Floors {
+pub(super) struct Surfaces {
+    planes: Vec<Option<Plane>>,
     building: Option<(Arc<Building>, i32)>,
     owner: ParticlePose,
     scale: f32,
 }
 
-impl Floors {
-    pub(super) fn resolve(frame: &Frame, host: &mut dyn Host) -> Result<Self> {
+impl Surfaces {
+    pub(super) fn resolve(
+        frame: &Frame,
+        surfaces: &[Surface],
+        host: &mut dyn Host,
+    ) -> Result<Self> {
         let [x, y, z] = frame.local.map(|row| row[3]);
         let origin = [
             frame.pose[0][3] - x,
             frame.pose[1][3] + z,
             frame.pose[2][3] + y,
         ];
-        let lot = host.lot_at(origin)?;
-        let building = if lot == 0 { None } else { host.building(lot)? };
-        Self::register(frame.pose, origin, building)
+        let mut building = None;
+        if surfaces.iter().any(|s| s.id != PLANE_SURFACE) {
+            let lot = host.lot_at(origin)?;
+            if lot != 0 {
+                building = host.building(lot)?;
+            }
+        }
+        let mut contacts = Self::register(frame.pose, origin, building)?;
+        contacts.planes = surfaces
+            .iter()
+            .enumerate()
+            .map(|(index, s)| (s.id == PLANE_SURFACE).then(|| Plane::new(s, index, frame)))
+            .collect();
+        Ok(contacts)
     }
 
     fn register(
@@ -177,14 +195,15 @@ impl Floors {
         let owner =
             std::array::from_fn(|i| [rotation[i][0], rotation[i][1], rotation[i][2], pose[i][3]]);
         Ok(Self {
+            planes: Vec::new(),
             building,
             owner,
             scale,
         })
     }
 
-    /// A collision rolls the whole step back. True means the surface killed
-    /// the particle. Subsequent surfaces see the restored position.
+    /// A storey contact rolls the step back; a quad moves the centre to
+    /// the first point of contact. The next surface sees the new position.
     pub(super) fn collide(
         &self,
         surfaces: &[Surface],
@@ -193,43 +212,67 @@ impl Floors {
         velocity: &mut [f32; 3],
         size: f32,
         rng: &mut ParticleRandom,
-    ) -> Result<bool> {
+    ) -> Result<Option<usize>> {
+        for (index, surface) in surfaces.iter().enumerate() {
+            let normal = if let Some(Some(plane)) = self.planes.get(index) {
+                let Some(normal) = plane.contact(from, position, size) else {
+                    continue;
+                };
+                normal
+            } else {
+                let Some(normal) = self.storey_hit(surface, from, *position, size)? else {
+                    continue;
+                };
+                *position = from;
+                normal
+            };
+            let probability = surface.death_probability;
+            if probability == 1. || probability != 0. && rng.unit() < f64::from(probability) {
+                return Ok(Some(index));
+            }
+            reflect(velocity, normal, surface.bounce, surface.slide);
+        }
+        Ok(None)
+    }
+
+    fn storey_hit(
+        &self,
+        surface: &Surface,
+        from: [f32; 3],
+        position: [f32; 3],
+        size: f32,
+    ) -> Result<Option<[f32; 3]>> {
         let Some((building, level)) = &self.building else {
-            return Ok(false);
+            return Ok(None);
         };
         let world = |[x, y, z]: [f32; 3]| transform_point(&self.owner, [-x, z, y]);
         let start = world(from);
-        for surface in surfaces {
-            let mut end = world(*position);
-            let travel: [f32; 3] = std::array::from_fn(|i| end[i] - start[i]);
-            if travel.iter().any(|v| v.abs() > f32::EPSILON) {
-                let length = travel.iter().map(|v| v * v).sum::<f32>().sqrt();
-                let radius = surface.collision_radius * size * self.scale;
-                end = std::array::from_fn(|i| end[i] + travel[i] / length * radius);
-            }
-            let hit = if surface.id == WALL_SURFACE {
-                building.edge_hit(*level, start, end)
-            } else {
-                let lift = surface.points.first().map_or(0., |p| p[0]);
-                building.level_hit(*level, end, lift)?
-            };
-            let Some(normal) = hit else { continue };
-            *position = from;
-            let probability = surface.death_probability;
-            if probability == 1. || probability != 0. && rng.unit() < f64::from(probability) {
-                return Ok(true);
-            }
-            let axis = |i: usize| (0..3).map(|j| self.owner[j][i] * normal[j]).sum::<f32>();
-            let normal = [-axis(0), axis(2), axis(1)];
-            let projection = (0..3).map(|i| velocity[i] * normal[i]).sum::<f32>();
-            for i in 0..3 {
-                let perpendicular = projection * normal[i];
-                let tangent = velocity[i] - perpendicular;
-                velocity[i] -=
-                    perpendicular * (1. + surface.bounce) + tangent * (1. - surface.slide);
-            }
+        let mut end = world(position);
+        let travel: [f32; 3] = std::array::from_fn(|i| end[i] - start[i]);
+        if travel.iter().any(|v| v.abs() > f32::EPSILON) {
+            let length = travel.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let radius = surface.collision_radius * size * self.scale;
+            end = std::array::from_fn(|i| end[i] + travel[i] / length * radius);
         }
-        Ok(false)
+        let hit = if surface.id == WALL_SURFACE {
+            building.edge_hit(*level, start, end)
+        } else {
+            let lift = surface.points.first().map_or(0., |p| p[0]);
+            building.level_hit(*level, end, lift)?
+        };
+        Ok(hit.map(|normal| {
+            let axis = |i: usize| (0..3).map(|j| self.owner[j][i] * normal[j]).sum::<f32>();
+            [-axis(0), axis(2), axis(1)]
+        }))
+    }
+}
+
+pub(super) fn reflect(velocity: &mut [f32; 3], normal: [f32; 3], bounce: f32, slide: f32) {
+    let projection = velocity[0] * normal[0] + velocity[1] * normal[1] + velocity[2] * normal[2];
+    for i in 0..3 {
+        let perpendicular = projection * normal[i];
+        let tangent = velocity[i] - perpendicular;
+        velocity[i] -= perpendicular * (1. + bounce) + tangent * (1. - slide);
     }
 }
 

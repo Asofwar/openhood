@@ -678,6 +678,57 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[ignore = "requires the installed Ambitions Swarm library and audio"]
+    fn installed_shower_draws_the_flying_child_then_the_surface_visual() -> Result<()> {
+        let mut host = TestHost {
+            installed: true,
+            ..TestHost::default()
+        };
+        let source = host.effect("ep2meteorShower")?.context("shower graph")?;
+        let row = source.effect.metaparticles.first().context("projectiles")?;
+        let surface = row
+            .environment
+            .surfaces
+            .first()
+            .context("landing surface")?;
+        let flying = host.effect(&row.component)?.context("flying visual")?;
+        let impact = host
+            .effect(&surface.death_effect)?
+            .context("surface visual")?;
+        let mut graph = Graph::new(source, &mut host)?;
+        let mut mixer = ObjectSounds::default();
+        let mut random = ParticleRandom::new(1);
+        graph.start(&mut mixer, Some(IDENTITY), &mut random)?;
+        let view = View {
+            eye: [0., 1., -5.],
+            forward: [0., 0., 1.],
+        };
+        let mut first_flight = None;
+        let mut first_impact = None;
+        for frame in 0..900 {
+            graph.advance(1. / 30., IDENTITY, view, &mut random, &mut mixer, &mut host)?;
+            graph.visit([1.; 4], &mut |owner, _| {
+                if Arc::ptr_eq(owner, &flying) {
+                    first_flight.get_or_insert(frame);
+                }
+                if Arc::ptr_eq(owner, &impact) {
+                    first_impact.get_or_insert(frame);
+                }
+            });
+            if first_impact.is_some() {
+                break;
+            }
+        }
+        let launch = first_flight.context("flight never drew")?;
+        let hit = first_impact.context("landing never drew")?;
+        println!("Swarm at 30 Hz, first flight {launch}, first impact {hit}");
+        assert!(launch < hit);
+        graph.stop(true, &mut mixer);
+        assert!(drawables(&graph).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn lod_end_is_exclusive_and_scales_interpolate_inside_each_distance_band() {
         let gate = Gate {
             parent: IDENTITY,
@@ -711,6 +762,98 @@ pub(super) mod tests {
         assert_eq!(far.sample(IDENTITY, [100., 0., 0.]), Some([2.; 3]));
         assert_eq!(far.sample(IDENTITY, [5000., 0., 0.]), Some([2.; 3]));
         assert_eq!(far.sample(IDENTITY, [10., 0., 0.]), None);
+    }
+
+    /// Exercise each branch independently, including the sounds and the
+    /// visuals spawned by the impact's own metaparticles.
+    fn meteor_child(impact: bool) -> Result<()> {
+        let mut host = TestHost {
+            installed: true,
+            ..TestHost::default()
+        };
+        let shower = host.effect("ep2meteorShower")?.context("meteor shower")?;
+        let flight = shower.effect.metaparticles.first().context("meteor path")?;
+        let name = if impact {
+            &flight
+                .environment
+                .surfaces
+                .iter()
+                .find(|s| !s.death_effect.is_empty())
+                .context("impact visual")?
+                .death_effect
+        } else {
+            &flight.component
+        };
+        let source = resolve(&mut host, name)?.context("missing meteor child")?;
+        let mut graph = Graph::new(source, &mut host)?;
+        let mut mixer = ObjectSounds::default();
+        let mut random = ParticleRandom::new(31);
+        let mut pose = IDENTITY;
+        let view = View {
+            eye: [0., 1., -5.],
+            forward: [0., 0., 1.],
+        };
+        graph.start(&mut mixer, Some(pose), &mut random)?;
+        let mut visible = HashSet::new();
+        let mut audio = [[0.; 2]; 800];
+        let mut heard = false;
+        for _ in 0..300 {
+            if !impact {
+                pose[1][3] -= 1. / 60.;
+            }
+            graph.advance(1. / 60., pose, view, &mut random, &mut mixer, &mut host)?;
+            graph.visit([1.; 4], &mut |source, d| {
+                assert!(d
+                    .position
+                    .into_iter()
+                    .chain(d.rgba)
+                    .chain(d.size)
+                    .chain(d.uv.into_iter().flatten())
+                    .chain([d.rotation])
+                    .all(f32::is_finite));
+                assert!(d.model.is_none() && d.ribbon.is_none());
+                let texture = &source.textures[&d.draw.primary];
+                assert_eq!(texture.key.type_id, oh_formats::types::DDS);
+                assert_eq!(texture.key.group, 0);
+                if d.rgba[3] > 0. && d.size.into_iter().all(|v| v > 0.) {
+                    visible.insert(Arc::as_ptr(source));
+                }
+            });
+            audio.fill([0.; 2]);
+            mixer.render(&mut audio);
+            assert!(audio.iter().flatten().all(|sample| sample.is_finite()));
+            heard |= audio.iter().flatten().any(|&v| v != 0.);
+        }
+        assert!(heard, "no audio from {name}");
+        assert!(host.checked.contains(name));
+        for child in &host.checked {
+            let source = &host.effects[child];
+            assert!(
+                visible.contains(&Arc::as_ptr(source)),
+                "no sprites from {child}"
+            );
+            for particle in &source.effect.metaparticles {
+                assert!(host.checked.contains(&particle.component));
+            }
+        }
+        graph.stop(true, &mut mixer);
+        assert!(drawables(&graph).is_empty());
+        audio.fill([0.; 2]);
+        mixer.render(&mut audio);
+        assert!(audio.iter().flatten().all(|&v| v == 0.));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed Ambitions Swarm library and sound"]
+    fn installed_meteor_flight_visual() -> Result<()> {
+        meteor_child(false)
+    }
+
+    #[test]
+    #[ignore = "requires the installed Ambitions Swarm library and sound"]
+    fn installed_meteor_impact_visual() -> Result<()> {
+        meteor_child(true)
     }
 
     #[test]

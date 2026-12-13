@@ -27,15 +27,12 @@ use super::meta::{
     box_sample, child_pose, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus,
     transform_point, velocity_frame, Child, Frame, Walk,
 };
-use super::surface::{LEVEL_FLOOR_SURFACE, WALL_SURFACE};
+use super::surface::{reflect, LEVEL_FLOOR_SURFACE, PLANE_SURFACE, WALL_SURFACE};
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
 const STEP: f32 = 0.01;
 /// The heading of a model particle that has not been drawn yet.
 const NO_HEADING: f32 = -999.;
-/// The world surface of a quad given by a corner and two edges (vtable
-/// `0x1040D74`).
-const PLANE_SURFACE: u64 = 0x8e88_fab0;
 /// Surface flag bit 0: particles collide with the surface (`0x92B78F`).
 const SURFACE_COLLIDES: u32 = 1;
 
@@ -945,9 +942,8 @@ struct Motion<'a> {
     struck: &'a mut Vec<([f32; 3], usize)>,
 }
 
-/// A placed quad surface (`0x929630`): its corners and unit normal in the
-/// particle space, and the axis dropped to test a hit inside it.
-struct Plane {
+/// A placed quad shared by particle and metaparticle emitters.
+pub(super) struct Plane {
     /// The authored surface, which names the death visual.
     surface: usize,
     normal: [f32; 3],
@@ -965,7 +961,7 @@ impl Plane {
     /// The quad spans a corner and two edges; the normal is the edges' cross
     /// product. Both go through the component placement, as particles are
     /// born.
-    fn new(surface: &oh_formats::swarm::Surface, index: usize, frame: &Frame) -> Self {
+    pub(super) fn new(surface: &oh_formats::swarm::Surface, index: usize, frame: &Frame) -> Self {
         let local = &frame.local;
         let [p, u, v] = [surface.points[0], surface.points[1], surface.points[2]];
         let corner = |a: f32, b: f32| -> [f32; 3] {
@@ -1048,7 +1044,18 @@ impl Plane {
         (crossings % 2 == 1).then_some(point)
     }
 
-    /// `0x92B680`: a hit particle stops at the surface, then dies or bounces
+    /// Move to first contact and return the normal in particle coordinates.
+    pub(super) fn contact(
+        &self,
+        from: [f32; 3],
+        position: &mut [f32; 3],
+        size: f32,
+    ) -> Option<[f32; 3]> {
+        *position = self.hit(from, *position, self.radius * size)?;
+        Some(self.normal)
+    }
+
+    /// A hit particle stops at the surface, then dies or bounces
     /// off it with the normal part scaled by `1 + bounce` and the tangential
     /// part by `1 - slide`.
     fn collide(
@@ -1058,20 +1065,14 @@ impl Plane {
         size: f32,
         struck: &mut Vec<([f32; 3], usize)>,
     ) -> bool {
-        let Some(point) = self.hit(from, particle.position, self.radius * size) else {
+        let Some(normal) = self.contact(from, &mut particle.position, size) else {
             return true;
         };
-        particle.position = point;
         if self.kills {
-            struck.push((point, self.surface));
+            struck.push((particle.position, self.surface));
             return false;
         }
-        let along = dot(self.normal, particle.velocity);
-        for i in 0..3 {
-            let normal = self.normal[i] * along;
-            let tangent = particle.velocity[i] - normal;
-            particle.velocity[i] -= normal * (1. + self.bounce) + tangent * (1. - self.slide);
-        }
+        reflect(&mut particle.velocity, normal, self.bounce, self.slide);
         true
     }
 }

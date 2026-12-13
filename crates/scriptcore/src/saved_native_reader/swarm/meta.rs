@@ -14,7 +14,7 @@ use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, Random
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use super::graph::{compose, Graph, Host, View};
-use super::surface::{Floors, LEVEL_FLOOR_SURFACE, WALL_SURFACE};
+use super::surface::{Surfaces, LEVEL_FLOOR_SURFACE, PLANE_SURFACE, WALL_SURFACE};
 
 /// Integration steps never exceed one fifteenth of a second.
 const STEP: f32 = 1. / 15.;
@@ -98,10 +98,11 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     for surface in &env.surfaces {
         ensure!(
             (surface.id == WALL_SURFACE && surface.points.is_empty()
-                || surface.id == LEVEL_FLOOR_SURFACE && surface.points.len() <= 1)
+                || surface.id == LEVEL_FLOOR_SURFACE && surface.points.len() <= 1
+                || surface.id == PLANE_SURFACE && surface.points.len() == 3)
                 && surface.flags == 1
-                && surface.hit_effect.is_empty()
-                && surface.death_effect.is_empty(),
+                && surface.collision_radius >= 0.
+                && surface.hit_effect.is_empty(),
             "unsupported metaparticle surface {:#x}",
             surface.id
         );
@@ -263,6 +264,7 @@ struct Particle {
     color: [f32; 3],
     walks: [Walk; 2],
     child: Option<Child>,
+    killed_by: Option<usize>,
 }
 
 /// A started child visual and the world pose it was last given.
@@ -308,6 +310,7 @@ pub(super) struct Meta {
     scales: [f32; 3],
     component: Option<Arc<LoadedParticleEffect>>,
     death: Option<Arc<LoadedParticleEffect>>,
+    surface_deaths: Vec<Option<Arc<LoadedParticleEffect>>>,
     active: bool,
     stopping: bool,
     hard_stop: bool,
@@ -319,7 +322,7 @@ pub(super) struct Meta {
     particles: Vec<Particle>,
     lingering: Vec<Child>,
     /// Resolved once, on the first update with surfaces.
-    floors: Option<Floors>,
+    surfaces: Option<Surfaces>,
     // Per-update state.
     emit: f32,
     size: f32,
@@ -342,6 +345,12 @@ impl Meta {
         let component = super::graph::resolve(host, &m.component)?;
         let death = super::graph::resolve(host, &m.death_component)?;
         validate(m, placement)?;
+        let surface_deaths = m
+            .environment
+            .surfaces
+            .iter()
+            .map(|s| super::graph::resolve(host, &s.death_effect))
+            .collect::<Result<_>>()?;
         Ok(Self {
             scales: [
                 placement.emit_scale[0],
@@ -352,6 +361,7 @@ impl Meta {
             index,
             component,
             death,
+            surface_deaths,
             active: false,
             stopping: false,
             hard_stop: false,
@@ -361,7 +371,7 @@ impl Meta {
             delay: 0.,
             particles: Vec::new(),
             lingering: Vec::new(),
-            floors: None,
+            surfaces: None,
             emit: 1.,
             size: 1.,
             alpha: 1.,
@@ -451,8 +461,8 @@ impl Meta {
         }
         // Gravity and wind are zero in every accepted row.
         self.force = m.directional_force;
-        if m.flags & SURFACES != 0 && self.floors.is_none() {
-            self.floors = Some(Floors::resolve(frame, host)?);
+        if m.flags & SURFACES != 0 && self.surfaces.is_none() {
+            self.surfaces = Some(Surfaces::resolve(frame, &m.environment.surfaces, host)?);
         }
         let mut index = self.particles.len();
         while index > 0 {
@@ -567,8 +577,8 @@ impl Meta {
             for axis in 0..3 {
                 particle.velocity[axis] = (particle.velocity[axis] + f[axis] * h) * damping;
             }
-            if let Some(floors) = &self.floors {
-                if floors.collide(
+            if let Some(surfaces) = &self.surfaces {
+                if let Some(surface) = surfaces.collide(
                     &m.environment.surfaces,
                     before,
                     &mut particle.position,
@@ -576,6 +586,7 @@ impl Meta {
                     particle.size * sample(&m.size, particle.age / particle.lifetime, 1.),
                     rng,
                 )? {
+                    particle.killed_by = Some(surface);
                     return Ok(false);
                 }
             }
@@ -667,6 +678,7 @@ impl Meta {
             color,
             walks,
             child,
+            killed_by: None,
         })
     }
 
@@ -698,6 +710,22 @@ impl Meta {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
+        // The surface can start a visual in addition to the generic death
+        // component. Expiry, a hard stop and an attractor do not trigger it.
+        if let Some(source) = particle
+            .killed_by
+            .and_then(|i| self.surface_deaths[i].as_ref())
+            .filter(|_| !self.hard_stop)
+        {
+            self.lingering.push(Child::at_death(
+                source.clone(),
+                frame.pose,
+                particle.position,
+                rng,
+                mixer,
+                host,
+            )?);
+        }
         if let Some(mut child) = particle.child {
             child.graph.stop(self.hard_stop, mixer);
             if !self.hard_stop && child.graph.is_live() {
@@ -1326,6 +1354,73 @@ pub(super) mod tests {
         assert!(meta.particles.is_empty() && meta.lingering.is_empty());
         meta.stop(true, &mut mixer);
         assert!(!meta.is_active());
+        Ok(())
+    }
+
+    fn quad(probability: f32) -> oh_formats::swarm::Surface {
+        oh_formats::swarm::Surface {
+            flags: 1,
+            id: 0x8e88_fab0,
+            bounce: 0.5,
+            slide: 0.25,
+            collision_radius: 0.125,
+            death_probability: probability,
+            pin_offset: 0.,
+            hit_effect: String::new(),
+            death_effect: "puff".into(),
+            points: vec![[-1., -1., 0.], [2., 0., 0.], [0., 2., 0.]],
+        }
+    }
+
+    #[test]
+    fn metaparticle_plane_starts_impact_only_on_contact_under_the_owner() -> Result<()> {
+        let mut host = host();
+        let mut m = row(BURST | SURFACES, "child");
+        m.environment.surfaces.push(quad(1.));
+        m.rate = vec![1.];
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        let mut frame = FRAME;
+        frame.pose[1][3] = 8.;
+        frame.local[2][3] = 3.;
+        meta.start(&mut rng);
+        meta.advance(0.01, &frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(meta.particles.len(), 1);
+        let p = &mut meta.particles[0];
+        p.position = [2., 0., 3.25];
+        p.velocity = [0., 0., -4.];
+        assert!(meta.step(0, 0.05, &mut rng)?, "outside the quad");
+        meta.particles[0].position = [0., 0., 3.25];
+        assert!(!meta.step(0, 0.05, &mut rng)?);
+        let p = meta.particles.remove(0);
+        assert_eq!(p.position, [0., 0., 3.125]);
+        meta.die(p, &frame, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(meta.lingering.len(), 1);
+        assert_eq!(meta.lingering[0].pose[1][3], 11.125);
+        meta.advance(0.01, &frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert!(meta.lingering.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn metaparticle_plane_bounces_and_never_plays_impact_on_expiry() -> Result<()> {
+        let mut host = host();
+        let mut m = row(BURST | SURFACES, "child");
+        m.environment.surfaces.push(quad(0.));
+        m.rate = vec![1.];
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        meta.advance(0.01, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        let p = &mut meta.particles[0];
+        p.position = [0., 0., 0.25];
+        p.velocity = [2., 0., -4.];
+        assert!(meta.step(0, 0.05, &mut rng)?);
+        assert_eq!(meta.particles[0].velocity, [0.5, 0., 2.]);
+        assert!(!meta.step(0, 1., &mut rng)?);
+        let p = meta.particles.remove(0);
+        meta.die(p, &FRAME, &mut rng, &mut mixer, &mut host)?;
+        assert!(meta.lingering.is_empty());
         Ok(())
     }
 
