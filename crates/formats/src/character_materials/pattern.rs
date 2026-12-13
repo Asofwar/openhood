@@ -1,14 +1,10 @@
 use std::collections::BTreeMap;
 
 use oh_dbpf::Tgi;
-use quick_xml::{
-    events::{BytesStart, Event},
-    Reader,
-};
 
 use super::{
     complate::{components, parse_key},
-    Error, Pattern,
+    parse_comp, Error, Pattern,
 };
 
 /// A supported fabric color program with an optional channel mask.
@@ -29,8 +25,10 @@ pub enum PatternColor {
 
 /// Resolves masked color fills and HSV image shifts in fabric template order.
 pub fn parse_pattern_paint(xml: &[u8], input: &Pattern) -> Result<Option<PatternPaint>, Error> {
-    let mut reader = Reader::from_reader(xml);
-    let mut path = Vec::new();
+    let template = parse_comp(xml)?;
+    if template.tag != "complate" {
+        return Ok(None);
+    }
     let mut defaults = BTreeMap::new();
     let mut result = PatternPaint {
         base: [0.; 3],
@@ -38,32 +36,22 @@ pub fn parse_pattern_paint(xml: &[u8], input: &Pattern) -> Result<Option<Pattern
         layers: Vec::new(),
     };
     let (mut channel, mut has_fill) = (None, false);
-    loop {
-        let event = reader
-            .read_event()
-            .map_err(|_| Error::Invalid("fabric template XML"))?;
-        let opens = matches!(event, Event::Start(_));
-        match event {
-            Event::Start(tag) | Event::Empty(tag) => {
-                if path.len() >= 32 {
-                    return Err(Error::Invalid("fabric template nesting"));
-                }
-                let name = tag.name();
-                if path.as_slice() == [b"complate".as_slice(), b"variables"]
-                    && name.as_ref() == b"param"
-                {
-                    let mut properties = attributes(&tag)?;
-                    if let (Some(name), Some(default)) =
-                        (properties.remove("name"), properties.remove("default"))
+    for section in &template.children {
+        match section.tag.as_str() {
+            "variables" => {
+                for param in section.named("param") {
+                    if let (Some(name), Some(default)) = (param.attr("name"), param.attr("default"))
                     {
                         defaults.insert(name, default);
                     }
                 }
-                if path.as_slice() == [b"complate".as_slice(), b"texturePart", b"destination"]
-                    && name.as_ref() == b"step"
+            }
+            "texturePart" => {
+                for step in section
+                    .named("destination")
+                    .flat_map(|dest| dest.named("step"))
                 {
-                    let props = attributes(&tag)?;
-                    let get = |key: &str| props.get(key).map_or("", String::as_str);
+                    let get = |key: &str| step.attr(key).unwrap_or_default();
                     let resolve = |expression| value(input, &defaults, expression);
                     if !get("enabled").is_empty()
                         || (!matches!(get("sourceRect"), "" | "0,0,1,1")
@@ -126,25 +114,16 @@ pub fn parse_pattern_paint(xml: &[u8], input: &Pattern) -> Result<Option<Pattern
                         _ => return Ok(None),
                     }
                 }
-                if opens {
-                    path.push(name.as_ref().to_vec());
-                }
             }
-            Event::End(_) => {
-                path.pop()
-                    .ok_or(Error::Invalid("fabric template close tag"))?;
-            }
-            Event::DocType(_) => return Err(Error::Invalid("fabric document type")),
-            Event::Eof if path.is_empty() => return Ok(has_fill.then_some(result)),
-            Event::Eof => return Err(Error::Invalid("unclosed fabric template XML")),
             _ => {}
         }
     }
+    Ok(has_fill.then_some(result))
 }
 
 fn value<'a>(
     input: &'a Pattern,
-    defaults: &'a BTreeMap<String, String>,
+    defaults: &BTreeMap<&str, &'a str>,
     expression: &'a str,
 ) -> Option<&'a str> {
     if let Some(name) = expression
@@ -154,8 +133,8 @@ fn value<'a>(
         return input
             .values
             .get(name)
-            .or_else(|| defaults.get(name))
-            .map(String::as_str);
+            .map(String::as_str)
+            .or_else(|| defaults.get(name).copied());
     }
     Some(expression)
 }
@@ -168,11 +147,7 @@ fn color(value: &str) -> Option<[f32; 3]> {
         .then_some([red, green, blue])
 }
 
-fn shift(
-    input: &Pattern,
-    defaults: &BTreeMap<String, String>,
-    expression: &str,
-) -> Option<[f32; 3]> {
+fn shift(input: &Pattern, defaults: &BTreeMap<&str, &str>, expression: &str) -> Option<[f32; 3]> {
     let mut terms = expression.split(',');
     let mut shift = [0.; 3];
     for component in &mut shift {
@@ -194,20 +169,6 @@ fn single_channel(select: [f32; 4]) -> Option<usize> {
         .enumerate()
         .all(|(index, &value)| index == channel || value == 0.))
     .then_some(channel)
-}
-
-fn attributes(tag: &BytesStart<'_>) -> Result<BTreeMap<String, String>, Error> {
-    tag.attributes()
-        .map(|attribute| {
-            let attribute = attribute.map_err(|_| Error::Invalid("fabric step attribute"))?;
-            let key = std::str::from_utf8(attribute.key.as_ref())
-                .map_err(|_| Error::Invalid("fabric step attribute name"))?;
-            let value = attribute
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                .map_err(|_| Error::Invalid("fabric step attribute value"))?;
-            Ok((key.to_owned(), value.into_owned()))
-        })
-        .collect()
 }
 
 #[cfg(test)]

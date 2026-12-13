@@ -1,12 +1,8 @@
 use std::collections::BTreeMap;
 
 use oh_dbpf::Tgi;
-use quick_xml::{
-    events::{BytesStart, Event},
-    Reader,
-};
 
-use super::Error;
+use super::{parse_comp, CompNode, Error};
 
 /// A material template instance stored as XML inside an outfit or CAS part.
 #[derive(Debug)]
@@ -146,115 +142,52 @@ pub fn parse_complate(utf16le: &[u8]) -> Result<Option<Complate>, Error> {
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect::<Vec<_>>();
     let text = String::from_utf16(&units).map_err(|_| Error::Invalid("CAS material UTF-16LE"))?;
-    let mut reader = Reader::from_str(text.trim_start_matches('\u{feff}'));
-    let mut stack: Vec<Vec<u8>> = Vec::new();
-    let mut result = None;
-    let mut pattern: Option<String> = None;
-    loop {
-        let event = reader
-            .read_event()
-            .map_err(|_| Error::Invalid("CAS material XML"))?;
-        let opens = matches!(event, Event::Start(_));
-        match event {
-            Event::Start(element) | Event::Empty(element) => {
-                if stack.len() >= 32 {
-                    return Err(Error::Invalid("CAS material XML nesting"));
-                }
-                let name = element.name();
-                if stack.as_slice() == [b"preset".as_slice()] && name.as_ref() == b"complate" {
-                    if result.is_some() {
-                        return Err(Error::Invalid("multiple CAS material templates"));
-                    }
-                    let (name, key) = attributes(&element, b"name", b"reskey")?;
-                    result = Some(Complate {
-                        name,
-                        template: parse_key(&key),
-                        values: BTreeMap::new(),
-                        patterns: BTreeMap::new(),
-                    });
-                } else if stack.as_slice() == [b"preset".as_slice(), b"complate"]
-                    && name.as_ref() == b"pattern"
-                {
-                    let (slot, key) = attributes(&element, b"variable", b"reskey")?;
-                    let entry = result
-                        .as_mut()
-                        .ok_or(Error::Invalid("missing CAS material template"))?;
-                    entry.patterns.insert(
-                        slot.clone(),
-                        Pattern {
-                            template: parse_key(&key),
-                            values: BTreeMap::new(),
-                        },
-                    );
-                    if opens {
-                        pattern = Some(slot);
-                    }
-                } else if stack.as_slice() == [b"preset".as_slice(), b"complate"]
-                    && name.as_ref() == b"value"
-                {
-                    let (key, value) = attributes(&element, b"key", b"value")?;
-                    let entry = result
-                        .as_mut()
-                        .ok_or(Error::Invalid("missing CAS material template"))?;
-                    entry.values.insert(key, value);
-                } else if stack.as_slice() == [b"preset".as_slice(), b"complate", b"pattern"]
-                    && name.as_ref() == b"value"
-                {
-                    let (key, value) = attributes(&element, b"key", b"value")?;
-                    let entry = result
-                        .as_mut()
-                        .zip(pattern.as_ref())
-                        .and_then(|(material, slot)| material.patterns.get_mut(slot))
-                        .ok_or(Error::Invalid("missing CAS pattern"))?;
-                    entry.values.insert(key, value);
-                }
-                if opens {
-                    stack.push(name.as_ref().to_vec());
-                }
-            }
-            Event::End(_) => {
-                if stack.as_slice() == [b"preset".as_slice(), b"complate", b"pattern"] {
-                    pattern = None;
-                }
-                stack
-                    .pop()
-                    .ok_or(Error::Invalid("CAS material XML close tag"))?;
-            }
-            Event::DocType(_) => return Err(Error::Invalid("CAS material document type")),
-            Event::Eof if stack.is_empty() => {
-                return result
-                    .map(Some)
-                    .ok_or(Error::Invalid("missing CAS material template"))
-            }
-            Event::Eof => return Err(Error::Invalid("unclosed CAS material XML")),
-            _ => {}
-        }
+    let document = parse_comp(text.as_bytes())?;
+    if document.tag != "preset" {
+        return Err(Error::Invalid("missing CAS material preset"));
     }
-}
-
-fn attributes(
-    element: &BytesStart<'_>,
-    first: &[u8],
-    second: &[u8],
-) -> Result<(String, String), Error> {
-    let (mut first_value, mut second_value) = (None, None);
-    for attribute in element.attributes() {
-        let attribute = attribute.map_err(|_| Error::Invalid("CAS material XML attribute"))?;
-        let target = match attribute.key.as_ref() {
-            key if key == first => &mut first_value,
-            key if key == second => &mut second_value,
-            _ => continue,
-        };
-        *target = Some(
-            attribute
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                .map_err(|_| Error::Invalid("CAS material XML attribute value"))?
-                .into_owned(),
+    let mut templates = document.named("complate");
+    let template = templates
+        .next()
+        .ok_or(Error::Invalid("missing CAS material template"))?;
+    if templates.next().is_some() {
+        return Err(Error::Invalid("multiple CAS material templates"));
+    }
+    let mut patterns = BTreeMap::new();
+    for node in template.named("pattern") {
+        let slot = required(node, "variable")?;
+        patterns.insert(
+            slot.to_owned(),
+            Pattern {
+                template: parse_key(required(node, "reskey")?),
+                values: values(node)?,
+            },
         );
     }
-    first_value
-        .zip(second_value)
+    Ok(Some(Complate {
+        name: required(template, "name")?.to_owned(),
+        template: parse_key(required(template, "reskey")?),
+        values: values(template)?,
+        patterns,
+    }))
+}
+
+fn required<'a>(element: &'a CompNode, name: &str) -> Result<&'a str, Error> {
+    element
+        .attr(name)
         .ok_or(Error::Invalid("missing CAS material XML attribute"))
+}
+
+fn values(element: &CompNode) -> Result<BTreeMap<String, String>, Error> {
+    element
+        .named("value")
+        .map(|node| {
+            Ok((
+                required(node, "key")?.to_owned(),
+                required(node, "value")?.to_owned(),
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
