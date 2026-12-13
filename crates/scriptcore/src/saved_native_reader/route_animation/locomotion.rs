@@ -282,6 +282,10 @@ fn table() -> Result<&'static Arc<Table>, Unsupported> {
         .map_err(|_| Unsupported)
 }
 
+pub(super) fn minimum_distance(spec: [u32; 4]) -> Result<f32, Unsupported> {
+    table()?.minimum_distance(spec, clip_speed::motion)
+}
+
 pub(super) fn speed(spec: [u32; 4]) -> Result<f32, Unsupported> {
     table()?.speed(spec, clip_speed::motion)
 }

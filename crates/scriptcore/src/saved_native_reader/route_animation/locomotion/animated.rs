@@ -62,6 +62,16 @@ pub(in super::super) struct Animated {
     pub(super) backwards: bool,
 }
 
+impl Variant {
+    fn scales(&self) -> (f32, f32) {
+        if self.fixed_pose {
+            (0.001, 2.)
+        } else {
+            (0.5, 1.)
+        }
+    }
+}
+
 impl Table {
     pub(super) fn selection(
         &self,
@@ -120,6 +130,58 @@ impl Table {
             .collect()
     }
 
+    /// The minimum uses the approach and departure of the first style, plus
+    /// transitions through the requested one. It never measures the cycle or the
+    /// emergency stop, which may be absent before the first route is built.
+    pub(super) fn minimum_distance(
+        &self,
+        spec: [u32; 4],
+        measure: impl Fn(Tgi, bool) -> Result<Motion, Unsupported>,
+    ) -> Result<f32, Unsupported> {
+        let Ok(mut base) = self.selection(spec, false, None) else {
+            return Ok(0.);
+        };
+        let scale = base.scales().0;
+        let styles = self.progression(spec[0], spec[1] | spec[3], None);
+        let distance = |row: &Variant, phase: Phase| -> Result<f32, Unsupported> {
+            let Some(&index) = row.phases.get(&phase) else {
+                return Ok(0.);
+            };
+            let cycle = &self.cycles[index];
+            if matches!(phase, Phase::SpeedInto | Phase::SlowOutOf) && cycle.empty() {
+                return Ok(0.);
+            }
+            Ok(cycle.phase(&measure)?.0)
+        };
+        let mut accelerating = 0.;
+        let mut slowing = 0.;
+        if let Some(target) = styles
+            .iter()
+            .rposition(|&s| s == spec[0])
+            .filter(|&i| i > 0)
+        {
+            let resolve = |style, p: Profile, prior: Option<&Variant>| {
+                self.selection([style, p.age, p.gender, p.species], true, prior)
+            };
+            if let Ok(first) = resolve(styles[0], base.profile, Some(&base)) {
+                base = first;
+            }
+            let mut previous = None;
+            for &style in &styles[1..=target] {
+                if let Ok(row) = resolve(style, base.profile, previous.as_ref()) {
+                    accelerating += distance(&row, Phase::SpeedInto)?;
+                    slowing += distance(&row, Phase::SlowOutOf)?;
+                    previous = Some(row);
+                }
+            }
+        }
+        let start = distance(&base, Phase::Start)?;
+        let stop = distance(&base, Phase::Stop)?;
+        let step = distance(&base, Phase::Step)?;
+        let step = if step == f32::MAX { 0. } else { step };
+        Ok(((slowing + accelerating + stop + start) * scale).max(step))
+    }
+
     pub(super) fn animated(
         &self,
         spec: [u32; 4],
@@ -138,11 +200,7 @@ impl Table {
                 .rposition(|&s| s == variant.style)
                 .ok_or(Unsupported)?
         };
-        let (min_scale, max_scale) = if variant.fixed_pose {
-            (0.001, 2.)
-        } else {
-            (0.5, 1.)
-        };
+        let (min_scale, max_scale) = variant.scales();
         let mut peak_speed = 0f32;
         let phase = |row: &Variant, phase: Phase| row.phases.get(&phase).map(|&i| &self.cycles[i]);
         let mut distance = |row: &Variant, kind: Phase, missing: f32, track_speed: bool| {
