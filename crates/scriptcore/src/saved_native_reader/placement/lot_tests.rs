@@ -19,12 +19,16 @@ const DEFINITION: Tgi = Tgi {
     group: 0,
     instance: 101,
 };
+const FREE_MODEL: Tgi = Tgi {
+    instance: 102,
+    ..DEFINITION
+};
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn package() -> (Arc<Package>, lot_routing::LotPlacement) {
+fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlacement) {
     let mut writer = PackageWriter::new();
     let key = |type_id, group| Tgi {
         type_id,
@@ -33,7 +37,16 @@ fn package() -> (Arc<Package>, lot_routing::LotPlacement) {
     };
     let mut desc = 69u16.to_le_bytes().to_vec();
     desc.extend([0; 36]);
-    desc.extend(words(&[0, 5f32.to_bits(), 0, 0, 6, 4, 0, 0]));
+    desc.extend(words(&[
+        x.to_bits(),
+        y.to_bits(),
+        z.to_bits(),
+        heading.to_bits(),
+        6,
+        4,
+        0,
+        0,
+    ]));
     desc.extend([0; 63]);
     writer.add(key(types::LDES, 0), &desc, false).unwrap();
     let mut floor = words(&[1, 7, 5, 1]);
@@ -46,6 +59,13 @@ fn package() -> (Arc<Package>, lot_routing::LotPlacement) {
     mask[16 + 2 * 4] = 0;
     writer
         .add(lot::floors::floor_mask_key(LOT), &mask, false)
+        .unwrap();
+    let mut deck = words(&[1, 6, 4, 1]);
+    for cell in 0..24 {
+        deck.extend(words(&[if cell == 3 * 4 + 2 { 41 } else { u32::MAX }; 4]));
+    }
+    writer
+        .add(lot::floors::deck_foundation_key(LOT), &deck, false)
         .unwrap();
     for (kind, room) in [(2, 9i16), (3, 17i16)] {
         let mut grid = words(&[1, 6, 4, 1]);
@@ -101,6 +121,12 @@ fn package() -> (Arc<Package>, lot_routing::LotPlacement) {
     let profile = oh_formats::objd::routing(&definition).unwrap();
     assert_eq!((profile.object_flags, profile.movement_flags), (2, 0x1c));
     writer.add(DEFINITION, &definition, false).unwrap();
+    let mut body = vec![0; 66];
+    body.extend(words(&[0; 5]));
+    body.extend([0; 38]);
+    let mut definition = words(&[0x15, 4 + body.len() as u32, 0]);
+    definition.extend(body);
+    writer.add(FREE_MODEL, &definition, false).unwrap();
     (
         Arc::new(Package::from_bytes(writer.finish().unwrap()).unwrap()),
         placement,
@@ -124,12 +150,16 @@ fn request() -> mounted::Request {
 }
 
 fn with_lot(run: impl FnOnce(&Package)) {
+    with_lot_frame([0., 5., 0., 0.], run);
+}
+
+fn with_lot_frame(frame: [f32; 4], run: impl FnOnce(&Package)) {
     use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
     use oh_formats::footprint::{Area, Footprint};
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (package, lot) = package();
+    let (package, lot) = package(frame);
     let _resources = mount_saved_world(package.clone(), None, None).unwrap();
     let mut routing = routing_fixture(7, false);
     routing.lots.push(lot);
@@ -229,6 +259,84 @@ fn with_lot(run: impl FnOnce(&Package)) {
         .footprints
         .insert(8, ObjectFootprint::Loaded(state));
     run(&package);
+}
+
+fn model_request() -> mounted::Request {
+    use crate::saved_native_reader::{
+        add_object_to_managers, publish_object, stage_object, DETACHED_POSITION,
+    };
+    use oh_world::native_objects::appearance::Appearance;
+    let object = stage_object(
+        FREE_MODEL,
+        None,
+        None,
+        None,
+        true,
+        Appearance::from_catalog(true, true),
+    )
+    .unwrap();
+    assert!(publish_object(object));
+    assert_eq!(
+        add_object_to_managers(object.guid, 0, DETACHED_POSITION, [0., 0., 1.]),
+        1
+    );
+    let mut query = request();
+    query.object = object.guid;
+    query.flags = 0x5c0;
+    query.lot.facings = 255;
+    query
+}
+
+#[test]
+fn a_rotated_platform_lifts_the_answer_only_after_validation() {
+    use crate::route_search::world::SavedSearchWorld;
+    with_lot_frame([10.25, 5., 27.75, 0.25], |package| {
+        {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let world = SavedSearchWorld::for_lot_queries(
+                reader,
+                package,
+                &reader.routes.cache,
+                &|_, _| None,
+            )
+            .unwrap();
+            world.lot(LOT).unwrap().deck.cache_kind(41, Some(5));
+        }
+        let mut query = model_request();
+        // The world centre of (3, 2) with the translation applied before
+        // the sine terms. Summing the rotated axes first shifts X by one ULP.
+        query.start = [14.259704, 5., 29.306368];
+        query.lot.facings = 1;
+        let answer = mounted::find(query, Some(package), |point, angle| {
+            assert_eq!(point, [14.259704, 5., 29.306368]);
+            assert_eq!(angle, 0.);
+            Ok(true)
+        });
+        assert_eq!(answer, Ok(Some(([14.259704, 5.1875, 29.306368], 0.25))));
+    });
+}
+
+#[test]
+fn a_model_without_a_footprint_does_not_inherit_the_sim_outline() {
+    with_lot(|package| {
+        let query = model_request();
+        let mut calls = Vec::new();
+        let answer = mounted::find(query, Some(package), |point, angle| {
+            assert!(READERS.try_lock().is_ok());
+            calls.push((point, angle));
+            Ok(calls.len() == 2)
+        })
+        .unwrap();
+        // The first tile contains furniture. A diagonal wall rejects the
+        // next one. The third tile lacks a floor mask but still has a height.
+        assert_eq!(calls[0].0, [1.5, 5., 1.5]);
+        assert_eq!(calls[1].0, [2.5, 5., 0.5]);
+        assert_eq!(answer, Some(calls[1]));
+        assert!(calls
+            .iter()
+            .all(|(_, angle)| (0..8).any(|i| *angle == i as f32 * mounted::angle_step())));
+    });
 }
 
 #[test]
