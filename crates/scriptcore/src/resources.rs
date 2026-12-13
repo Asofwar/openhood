@@ -22,7 +22,7 @@ use crate::save_resource_scope;
 use oh_vfs::{GameInstall, Vfs};
 
 const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
-const PRODUCT_PACKS: [&str; 20] = [
+pub(super) const PRODUCT_PACKS: [&str; 20] = [
     "EP1", "SP1", "EP2", "SP2", "EP3", "SP3", "EP4", "SP4", "EP5", "SP5", "EP6", "SP6", "SP7",
     "EP7", "EP8", "SP8", "EP9", "EP10", "SP9", "EP11",
 ];

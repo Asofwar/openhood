@@ -117,7 +117,7 @@ namespace OpenHood.Compat
                 if (assembly.Name.HasPublicKey || (module.Attributes & ModuleAttributes.StrongNameSigned) != 0)
                     throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
 
-                AdjustCommandLineReturn(module);
+                AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
@@ -246,7 +246,7 @@ namespace OpenHood.Compat
             result.HasFieldMarshal = true;
         }
 
-        private static void AdjustCommandLineReturn(ModuleDefinition module)
+        private static void AdjustGameUtilsStringReturns(ModuleDefinition module)
         {
             if (module.Assembly.Name.Name != "ScriptCore")
                 return;
@@ -257,15 +257,19 @@ namespace OpenHood.Compat
             foreach (var method in gameUtils.Methods)
             {
                 var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
-                if (import == null || import.EntryPoint != "GameUtils_GetCommandLineSwitch"
-                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                if (import == null || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                bool search = import.EntryPoint == "GameUtils_WorldFileSearchGetCurrentImpl";
+                if (!search && import.EntryPoint != "GameUtils_GetCommandLineSwitch")
                     continue;
                 var result = method.MethodReturnType;
                 var variant = result.MarshalInfo as CustomMarshalInfo;
                 var argument = method.Parameters.Count == 1 ? method.Parameters[0] : null;
-                if (method.ReturnType.MetadataType != MetadataType.String || argument == null
-                    || argument.ParameterType.MetadataType != MetadataType.String
-                    || argument.MarshalInfo == null || argument.MarshalInfo.NativeType != NativeType.LPWStr
+                bool validArgument = argument != null && (search
+                    ? argument.ParameterType.MetadataType == MetadataType.UInt32
+                    : argument.ParameterType.MetadataType == MetadataType.String
+                        && argument.MarshalInfo != null && argument.MarshalInfo.NativeType == NativeType.LPWStr);
+                if (method.ReturnType.MetadataType != MetadataType.String || !validArgument
                     || variant == null || variant.ManagedType == null
                     || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
                     throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
