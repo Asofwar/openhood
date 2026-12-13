@@ -123,8 +123,10 @@ impl TerrainLod {
         let boost = self.boost && !self.advanced_rendering_off;
         let radius = if boost { 3.0 } else { 1.0 } * NEAR_RADIUS_METRES;
         let mut near = 0;
-        for (ordinal, &[origin_x, origin_z]) in origins.iter().take(MAX_CHUNKS).enumerate() {
-            let distance = (x - origin_x as f32).abs().max((z - origin_z as f32).abs());
+        for (ordinal, origin) in origins.iter().take(MAX_CHUNKS).enumerate() {
+            // The paint maps start at the corner, but LOD uses the chunk's center.
+            let [cx, cz] = origin.map(|v| v as f32 + CHUNK_METRES * 0.5);
+            let distance = (x - cx).abs().max((z - cz).abs());
             if distance < radius {
                 near |= 1 << ordinal;
             }
@@ -144,11 +146,21 @@ fn snap(metres: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const ORIGINS: [[u32; 2]; 4] = [[1024, 768], [1024, 1024], [1536, 1536], [1792, 1792]];
+    const ORIGINS: [[u32; 2]; 4] = [[1024, 768], [1024, 1024], [1280, 1280], [1536, 1536]];
+
+    #[test]
+    fn low_detail_selects_all_four_chunks_meeting_at_the_snapped_target() {
+        let lod = TerrainLod::from_settings("AdvancedRendering=0\nTerrainQuality=1", "");
+        let origins = [[768, 1536], [1024, 1536], [768, 1792], [1024, 1792]];
+        // Looking at the lot entrance snaps to (1024, 1792). All four
+        // centers are 128 m away on both axes, including the active lot.
+        assert_eq!(lod.near_chunks([979., 1681.], 18., &origins), 0b1111);
+        assert_eq!(lod.near_chunks([1152., 1681.], 18., &origins), 0b1010);
+    }
 
     #[test]
     fn selects_native_ranges_for_the_three_terrain_qualities() {
-        for (quality, expected) in [(1, 0b0010), (2, 0b0111), (3, 0b0111)] {
+        for (quality, expected) in [(1, 0b0011), (2, 0b0111), (3, 0b0111)] {
             let lod = TerrainLod::from_settings(&format!("TerrainQuality={quality}"), "");
             assert_eq!(lod.near_chunks([1024.0, 1024.0], 50.0, &ORIGINS), expected);
             assert_eq!(lod.near_baked_texel_metres(), 0.0);
@@ -162,7 +174,7 @@ mod tests {
                 &format!("AdvancedRendering=0\nTerrainQuality={quality}"),
                 "",
             );
-            assert_eq!(lod.near_chunks([1024.0, 1024.0], 50.0, &ORIGINS), 0b0010);
+            assert_eq!(lod.near_chunks([1024.0, 1024.0], 50.0, &ORIGINS), 0b0011);
             assert_eq!(lod.near_baked_texel_metres(), 0.5);
         }
     }
@@ -170,16 +182,13 @@ mod tests {
     #[test]
     fn checks_height_and_caps_the_mask_in_source_order() {
         let lod = TerrainLod::default();
-        assert_eq!(lod.near_chunks([1024.0; 2], 600.0, &ORIGINS), 0b0010);
+        assert_eq!(lod.near_chunks([1024.0; 2], 600.0, &ORIGINS), 0b0011);
         assert_eq!(lod.near_chunks([1024.0; 2], 600.01, &ORIGINS), 0);
         assert_eq!(lod.near_chunks([1024.0; 2], f32::NAN, &ORIGINS), 0);
         assert_eq!(lod.near_chunks([f32::INFINITY, 0.0], 50.0, &ORIGINS), 0);
         assert_eq!(lod.near_chunks([1024.0; 2], 50.0, &[[1024; 2]; 12]), 0b1111);
-        let inside = NEAR_RADIUS_METRES.floor() as u32;
-        assert_eq!(
-            lod.near_chunks([0.0; 2], 50.0, &[[inside; 2], [inside + 1; 2]]),
-            1
-        );
+        // Synthetic origins place the centers 181 and 182 m from the anchor.
+        assert_eq!(lod.near_chunks([0.0; 2], 50.0, &[[53; 2], [54; 2]]), 1);
     }
 
     #[test]
@@ -280,7 +289,7 @@ mod tests {
         let defaults = TerrainLod::from_settings("", device);
         assert!(defaults.force_minspec_shaders());
         assert!(defaults.boost);
-        assert_eq!(defaults.near_chunks([1024.0; 2], 50.0, &ORIGINS), 0b0010);
+        assert_eq!(defaults.near_chunks([1024.0; 2], 50.0, &ORIGINS), 0b0011);
         assert_eq!(defaults.near_baked_texel_metres(), 0.5);
 
         let options = "\u{feff}[OPTIONS]\nadvancedrendering=0\nAdvancedRendering = 1 ; saved\n\

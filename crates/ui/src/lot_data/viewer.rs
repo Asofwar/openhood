@@ -3465,15 +3465,17 @@ mod camera_tests {
     fn terrain_selection_uses_rotated_world_target_and_world_eye_height() -> Result<()> {
         let selection = WorldTerrainSelection {
             settings: TerrainLod::default(),
-            origin: [1010., 1041.],
+            origin: [1100., 1180.],
             axes: [[0., -1.], [1., 0.]],
             origin_y: 45.888_916,
             origins: vec![[1024, 768], [1024, 1024]],
             current: None,
         };
-        let target = [17., 0., 14.];
+        // Rotation puts the target at (1120, 1120), below the 1152 m snap
+        // boundary on both axes. Without it only the second chunk is near.
+        let target = [60., 0., 20.];
         let camera = |height| CameraView::look_at([12., height, 8.], target, 1.0, [0.08, 1_000.]);
-        assert_eq!(selection.near_chunks(&camera(554.)?), 0b10);
+        assert_eq!(selection.near_chunks(&camera(554.)?), 0b11);
         assert_eq!(selection.near_chunks(&camera(575.)?), 0);
         Ok(())
     }
