@@ -374,6 +374,7 @@ namespace OpenHood.Compat
                 // SimIFace captures this provider on first access. Changes to
                 // household membership invalidate its portrait during startup.
                 Construct(scriptCore, "ScriptCore.ThumbnailManager");
+                Construct(scriptCore, "ScriptCore.LookAtMgr");
             }
             if (SavedTaskResume.Enabled)
                 Construct(scriptCore, "ScriptCore.SACS");
