@@ -99,14 +99,16 @@ pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
 
 /// The reservation may have acquired tracks or drivers during managed construction.
 pub(super) fn remove(reader: &mut Reader, guid: u64) {
-    if reader.components.remove(&guid).is_none() {
+    let Some(components) = reader.components.remove(&guid) else {
         return;
-    }
+    };
     reader.animation_rigs.remove(&guid);
     reader.spatial_shapes.remove(&guid);
     reader.reset_requests.remove(&guid);
     super::release_sacs_drivers(reader, guid);
-    sim_models::forget(guid);
+    if components.is_sim() {
+        sim_models::forget(guid);
+    }
 }
 
 #[cfg(test)]

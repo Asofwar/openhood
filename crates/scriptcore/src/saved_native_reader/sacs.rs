@@ -117,6 +117,17 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
             return;
         };
         let world = &reader.world;
+        // A newly created model has no restored pose. Its entry has to drive
+        // the Animation controller through the graph's Play nodes.
+        #[cfg(native_stubs)]
+        let animated_model = reader
+            .runtime_driver_hosts
+            .get(&handle)
+            .filter(|guid| reader.dynamic.contains_key(guid))
+            .and_then(|guid| reader.components.get(guid))
+            .is_some_and(|c| !c.is_sim() && c.has_animation_component());
+        #[cfg(not(native_stubs))]
+        let animated_model = false;
         let Some(driver) = live_driver(
             &mut reader.runtime_drivers,
             &reader.object_handles,
@@ -125,7 +136,8 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
         ) else {
             return;
         };
-        if !driver.needs_update()
+        if !animated_model
+            && !driver.needs_update()
             && driver
                 .queue_initial_enter(actor, state, |guid| world.handle_for_guid(guid).is_some())
                 .is_some()
