@@ -379,6 +379,11 @@ fn native_forwarder(
                 &[Scalar("u64")],
                 "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_position(_arg0)))",
             ),
+            ("ScriptCore.Objects", "Objects_GetDisplayPosition") => (
+                AbiKind::Aggregate(12),
+                &[Scalar("u64")],
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_display_position(_arg0)))",
+            ),
             ("ScriptCore.Objects", "Objects_DoPreLeavingValidSpatialConfiguration") => (
                 Void, &[Scalar("u64")],
                 "crate::saved_native_reader::spatial_cutout_transition(_arg0, \"Objects_DoPreLeavingValidSpatialConfiguration\");",
@@ -419,6 +424,18 @@ fn native_forwarder(
             ("ScriptCore.Objects", "Objects_SetRotation") => (
                 Void, &[Scalar("u64"), Scalar("f32")],
                 "crate::saved_native_reader::set_object_rotation(_arg0, _arg1);",
+            ),
+            ("ScriptCore.Objects", "Objects_GetLotId") => (
+                Scalar("u64"), &[Scalar("u64")],
+                "crate::saved_native_reader::object_lot_id(_arg0)",
+            ),
+            ("ScriptCore.Objects", "Objects_GetLevel") => (
+                Scalar("i32"), &[Scalar("u64")],
+                "crate::saved_native_reader::object_level(_arg0)",
+            ),
+            ("ScriptCore.Objects", "Objects_GetRoomId") => (
+                Scalar("i32"), &[Scalar("u64")],
+                "crate::saved_native_reader::object_room_id(_arg0)",
             ),
             ("ScriptCore.Objects", "Objects_GetLocation") => (
                 Void,
@@ -1749,6 +1766,10 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_UpdateMapTagsImpl") => {
             (Void, &[], "crate::windows::map_tags::update_tags();")
         }
+        ("ScriptCore.UIManager", "UIManager_GetMapTagInfoImpl") => (
+            Scalar("i8"), &[Scalar("u64"), Pointer, Pointer],
+            "unsafe { crate::saved_native_reader::map_tag::info(_arg0, _arg1, _arg2) }",
+        ),
         ("ScriptCore.UIManager", "UIManager_CullMapTagByPositionImpl") => (
             Scalar("i8"), &[AbiKind::Aggregate(12)],
             "crate::windows::map_tags::visible(crate::native::read_vector3(_arg0.0))",
@@ -2429,6 +2450,48 @@ mod tests {
             ],
             "error": null
         })
+    }
+
+    #[test]
+    fn forwards_individual_object_location_fields_with_their_native_widths() {
+        for (name, result, getter) in [
+            ("Objects_GetLotId", "u64", "object_lot_id"),
+            ("Objects_GetLevel", "i32", "object_level"),
+            ("Objects_GetRoomId", "i32", "object_room_id"),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common", name, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Objects");
+            declaration["arguments"] = json!([{"name":"guid", "kind":"u64"}]);
+            let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+            assert!(
+                generated
+                    .rust_source
+                    .contains(&format!("crate::saved_native_reader::{getter}(_arg0)")),
+                "{name}"
+            );
+            declaration["result"] = json!("u32");
+            assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn forwards_display_position_as_a_vector_for_a_full_object_id() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common",
+            "Objects_GetDisplayPosition",
+            "aggregate:12",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Objects");
+        declaration["arguments"] = json!([{"name":"guid", "kind":"u64"}]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::object_display_position(_arg0)))"
+        ));
+        declaration["arguments"][0]["kind"] = json!("u32");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]
@@ -3552,6 +3615,7 @@ mod tests {
             ("World_WinDetachFromObjImpl", "void", &detach[..], "map_tags::detach(_arg0, _arg1 != 0)"),
             ("World_SetMapTagStickToScreenBoundsImpl", "void", &["u32", "i8"][..], "map_tags::set_sticky(_arg0, _arg1 != 0)"),
             ("World_ForceMaptagTickImpl", "void", &["u32"][..], "map_tags::force_tick(_arg0)"),
+            ("UIManager_GetMapTagInfoImpl", "i8", &["u64", "ptr", "ptr"][..], "map_tag::info(_arg0, _arg1, _arg2)"),
             ("UIManager_CullMapTagByPositionImpl", "i8", &["aggregate:12"][..], "map_tags::visible(crate::native::read_vector3(_arg0.0))"),
             ("UIManager_ShutdownMapTagSystemImpl", "void", &[][..], "map_tags::shutdown()"),
         ] {

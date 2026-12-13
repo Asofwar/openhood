@@ -208,6 +208,8 @@ pub struct Roof {
     pub material_refs: [u16; 2],
     /// Default roof height parameter, as stored.
     pub default_height: f32,
+    /// Ordinal of the pagoda profiles within each tuning section.
+    pub pagoda_curve: u32,
     /// Direction of the ordinary gable ridge when both sides have equal length.
     pub square_ridge_x: bool,
     pub pieces: Vec<RoofPiece>,
@@ -241,7 +243,8 @@ pub fn parse_roof(bytes: &[u8]) -> Result<Roof, Error> {
         u16::from_le_bytes(reader.array()?),
     ];
     let default_height = roof_float(&mut reader)?;
-    reader.skip(if version >= 5 { 8 } else { 4 })?;
+    let pagoda_curve = if version >= 5 { reader.word()? } else { 0 };
+    reader.skip(4)?;
     let square_ridge_x = reader.array::<1>()?[0] != 0;
     if version == 6 && reader.array::<1>()?[0] != 0 {
         reader.skip(6)?;
@@ -271,6 +274,7 @@ pub fn parse_roof(bytes: &[u8]) -> Result<Roof, Error> {
     Ok(Roof {
         material_refs,
         default_height,
+        pagoda_curve,
         square_ridge_x,
         pieces,
     })

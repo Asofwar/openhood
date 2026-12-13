@@ -325,8 +325,10 @@ mod tests {
         };
         assert_eq!(nearby(old), [1]);
         assert_eq!(nearby(new), [2]);
+        assert_eq!(object_display_position(1), old);
         set_object_position(1, new);
         assert_eq!(object_position(1), new);
+        assert_eq!(object_display_position(1), new);
         assert!(nearby(old).is_empty());
         assert_eq!(nearby(new), [1, 2]);
         set_object_forward(2, [10., 0., 0.]);
@@ -340,6 +342,7 @@ mod tests {
         remove_object_from_manager(1);
         assert_eq!(destroy_saved(1)?, Some(true));
         assert_eq!(destroy_saved(1)?, None);
+        assert_eq!(object_display_position(1), [0.; 3]);
         assert_eq!(nearby(new), [2]);
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
