@@ -351,6 +351,9 @@ fn native_forwarder(
                 &[Scalar("u32"), Scalar("i32")],
                 "crate::saved_native_reader::load_object(_arg0, _arg1)",
             ),
+            ("ScriptCore.Simulator", "Simulator_DisableScriptImpl") => (
+                Void, &[Scalar("u64")], "crate::object_factory::disable_script(_arg0);",
+            ),
             ("ScriptCore.Simulator", "Simulator_DestroyObjectImpl") => (
                 Void, &[Scalar("u64")], "crate::object_factory::destroy(_arg0);",
             ),
