@@ -1,5 +1,67 @@
 use super::*;
 
+#[test]
+fn slope_retries_are_relative_to_the_last_successful_facing() {
+    let mut tried = Vec::new();
+    let facing = slope_facing(2, |slot| {
+        tried.push(slot);
+        Ok(matches!(slot, 3 | 6))
+    });
+    assert_eq!(tried, [2, 3, 5, 6, 2, 3, 1, 2]);
+    assert_eq!(facing, Ok(Some(3)));
+}
+
+#[test]
+fn slope_keeps_a_good_first_facing_or_rejects_the_entire_point() {
+    assert_eq!(
+        slope_facing(4, |slot| {
+            assert_eq!(slot, 4);
+            Ok(true)
+        }),
+        Ok(Some(4))
+    );
+    let mut tried = Vec::new();
+    assert_eq!(
+        slope_facing(6, |slot| {
+            tried.push(slot);
+            Ok(false)
+        }),
+        Ok(None)
+    );
+    assert_eq!(tried, [6, 7, 0, 1, 2, 3, 4, 5]);
+    assert_eq!(
+        slope_facing(3, |slot| if slot == 6 {
+            Err(Unsupported)
+        } else {
+            Ok(slot == 4)
+        }),
+        Err(Unsupported)
+    );
+}
+
+#[test]
+fn slope_is_checked_between_routing_and_streets() {
+    let probe = |routable| {
+        let point = Candidate {
+            position: [2., 4., 6.],
+            routable,
+        };
+        point.available(
+            ROUTABLE,
+            || {
+                assert!(routable);
+                Ok(false)
+            },
+            || unreachable!(),
+            || unreachable!(),
+            || unreachable!(),
+            |_| unreachable!(),
+        )
+    };
+    assert_eq!(probe(false), Ok(false));
+    assert_eq!(probe(true), Ok(false));
+}
+
 #[cfg(native_stubs)]
 #[test]
 fn mounted_rider_exits_the_occupied_capsule_before_validation() {
@@ -15,7 +77,17 @@ fn placement_sees_unscripted_models_and_the_centres_of_effect_cubes() {
 #[cfg(native_stubs)]
 #[test]
 fn rejected_world_points_do_not_require_the_objects_slope_or_collision_data() {
+    use crate::saved_native_reader::{footprints::ObjectFootprint, READERS};
     with_rider(true, |package| {
+        // A dry probe would need this data even with a working resource provider.
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .footprints
+            .insert(8, ObjectFootprint::Unavailable);
         let find = |start| {
             let request = mounted::Request {
                 object: 8,
@@ -32,6 +104,92 @@ fn rejected_world_points_do_not_require_the_objects_slope_or_collision_data() {
         assert_eq!(find([-64., 0., -32.]), Ok(None));
         // The same object on dry ground does require a slope decision.
         assert_eq!(find([11., 1., 8.]), Err(Unsupported));
+    });
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn a_created_model_is_probed_before_its_first_world_position() {
+    use crate::{
+        clouds, save_resource_scope,
+        saved_native_reader::{
+            add_object_to_managers, publish_object, stage_object, DETACHED_POSITION, READERS,
+        },
+    };
+    use oh_dbpf::{Package, PackageWriter, Tgi};
+    use oh_world::native_objects::appearance::Appearance;
+
+    with_rider(false, |package| {
+        let mut writer = PackageWriter::new();
+        writer
+            .add(
+                Tgi {
+                    type_id: clouds::SKY_INI_TYPE,
+                    group: 0,
+                    instance: clouds::ini_instance("LotSettings"),
+                },
+                b"[WorldObjectPlacement]\nWorldFlatnessTolerance = .125\n",
+                false,
+            )
+            .unwrap();
+        let settings = Package::from_bytes(writer.finish().unwrap()).unwrap();
+        let _scope = save_resource_scope::mount_saved_world(settings.into(), None, None).unwrap();
+        let object = stage_object(
+            Tgi {
+                type_id: 0,
+                group: 0,
+                instance: 0,
+            },
+            None,
+            None,
+            Some([None; 2]),
+            true,
+            Appearance {
+                model_source: None,
+                saved_model_bounds: None,
+                bounds_source: None,
+                material: Some(0),
+                visual: None,
+            },
+        )
+        .unwrap();
+        assert!(publish_object(object));
+        assert_eq!(
+            add_object_to_managers(object.guid, 0, DETACHED_POSITION, [0., 0., 1.]),
+            1
+        );
+        let request = mounted::Request {
+            object: object.guid,
+            start: [11., -2., 8.],
+            direction: -1,
+            initial: -1,
+            flags: 0x14,
+            lot: mounted::LotOptions {
+                room: 0,
+                ..Default::default()
+            },
+            world_only: false,
+            radius: 10_000_000.,
+        };
+        let mut seen = Vec::new();
+        let result = mounted::find(request, Some(package), |point, angle| {
+            let readers = READERS.try_lock().unwrap();
+            let model = readers
+                .active
+                .as_ref()
+                .unwrap()
+                .world
+                .get(object.handle)
+                .unwrap();
+            assert_eq!(model.transform.unwrap().position, DETACHED_POSITION);
+            seen.push((point, angle));
+            Ok(seen.len() == 2)
+        })
+        .unwrap();
+        assert_eq!(result, Some(seen[1]));
+        assert_eq!(seen[0].0, [11., 1., 8.]);
+        assert_eq!(seen[1].0, [12., 1., 8.]);
+        assert_eq!(seen[0].1, seen[1].1);
     });
 }
 
@@ -168,7 +326,7 @@ fn rider_allows_road_and_pavement_but_needs_an_empty_point() {
     let test = |flags, full| {
         point.available(
             flags,
-            true,
+            || Ok(true),
             || unreachable!(),
             || true,
             || true,
@@ -193,7 +351,7 @@ fn bridge_exception_applies_only_after_a_routing_rejection() {
     let test = |flags, deck| {
         point.available(
             flags,
-            true,
+            || Ok(true),
             || Ok(deck),
             || false,
             || false,
@@ -206,7 +364,7 @@ fn bridge_exception_applies_only_after_a_routing_rejection() {
     assert_eq!(
         point.available(
             0x184,
-            true,
+            || Ok(true),
             || unreachable!(),
             || false,
             || false,
@@ -300,14 +458,15 @@ fn callback_rejection_advances_without_retesting_prior_cells() {
     let mut visited = Vec::new();
     let found = probes
         .find_placement(
-            |points| Ok(points.next().map(|[x, z]| [x, 2., z])),
-            |point| {
+            |points| Ok(points.next().map(|[x, z]| ([x, 2., z], x - z))),
+            |(point, angle)| {
+                assert_eq!(angle, point[0] - point[2]);
                 visited.push(point);
                 Ok(point[2] < 11.)
             },
         )
         .unwrap();
-    assert_eq!(found, Some([8., 2., 10.]));
+    assert_eq!(found, Some(([8., 2., 10.], -2.)));
     assert_eq!(visited, [[8., 2., 11.], [9., 2., 11.], [8., 2., 10.]]);
 }
 
@@ -323,7 +482,7 @@ fn missing_input_is_distinct_from_a_search_without_a_free_point() {
         Ok(None)
     );
     assert_eq!(
-        probes.find_placement(|_| Ok(Some([0.; 3])), |_| Err(Unsupported)),
+        probes.find_placement(|_| Ok(Some(([0.; 3], 0.))), |_| Err(Unsupported)),
         Err(Unsupported)
     );
 }

@@ -1,10 +1,10 @@
 //! Placement probes over the mounted world's routing and physics indexes.
 
 use super::super::{
-    ground_height, index_node, manager_of_object, rounding_margin, sight, with_query_cache,
-    NativeObjectState, RangeCache, RangeRecord, Reader, READERS,
+    ground_height, index_node, manager_of_object, offscreen_road::slope, rounding_margin, sight,
+    with_query_cache, NativeObjectState, RangeCache, RangeRecord, Reader, READERS,
 };
-use super::{lot_mounted, Candidate, Search, Unsupported};
+use super::{lot_mounted, slope_facing, Candidate, Pose, Search, Unsupported, ROUTABLE};
 use crate::route_search::{
     candidate::CandidateWorld,
     planner::job::JobRandom,
@@ -158,14 +158,20 @@ fn occupied(reader: &Reader, extra: &ExtraBodies, center: [f32; 3]) -> Result<bo
     })
 }
 
-fn clearance(
+/// Lazy for probes that miss the map, and discarded before calling the validator.
+#[derive(Default)]
+struct ProbeCache {
+    extra: ExtraBodies,
+    bounds: OnceCell<Result<Option<slope::Bounds>, Unsupported>>,
+    limit: OnceCell<Result<Option<f32>, Unsupported>>,
+}
+
+fn model_bounds(
     reader: &Reader,
-    extra: &ExtraBodies,
     subject: &NativeObjectState,
-    point: [f32; 3],
-) -> Result<bool, Unsupported> {
+) -> Result<Option<slope::Bounds>, Unsupported> {
     if subject.spatial.model {
-        let [low, high] = match reader
+        let bounds = match reader
             .world
             .model_bounds_source(subject.guid)
             .or(subject.visual)
@@ -173,24 +179,29 @@ fn clearance(
             Some(key) => sight::bridge::model_bounds(key).ok_or(Unsupported)?,
             None => sight::INITIAL_MODEL_BOUNDS,
         };
-        if (high[0] - low[0]).max(high[2] - low[2]) > CLEARANCE {
-            // Larger bounds require a rotated box test against each nearby shape.
-            return Err(Unsupported);
-        }
+        Ok(Some(bounds))
     } else if subject.spatial.tree {
-        return Err(Unsupported);
+        Err(Unsupported)
+    } else {
+        Ok(None)
     }
-    occupied(reader, extra, point)
+}
+
+fn rotation(facing: u32) -> [f32; 4] {
+    let angle = facing as f32 * angle_step();
+    let (s, c) = f64::from(angle * 0.5).sin_cos();
+    [0., s as f32, 0., c as f32]
 }
 
 fn candidate(
     reader: &Reader,
-    extra: &ExtraBodies,
+    cache: &ProbeCache,
     subject: &NativeObjectState,
     world: &SavedSearchWorld<'_>,
     request: &Request,
+    initial: u32,
     [x, z]: [f32; 2],
-) -> Result<Option<[f32; 3]>, Unsupported> {
+) -> Result<Option<Pose>, Unsupported> {
     let flags = request.flags;
     // Custom depth, pond and ocean-facing searches have separate placement rules.
     if flags & (0x100_0000 | 0x80_0000 | 0x40_0000) != 0 {
@@ -208,19 +219,50 @@ fn candidate(
         )?,
     };
     let roads = reader.routing.as_ref().ok_or(Unsupported)?.roads.as_ref();
+    let bounds = || *cache.bounds.get_or_init(|| model_bounds(reader, subject));
+    let mut facing = initial;
     let open = point.available(
         flags,
-        subject.spatial.sim,
+        || {
+            if !subject.spatial.sim && flags & ROUTABLE == 0 {
+                // Placement without a routing requirement has separate water rules.
+                return Err(Unsupported);
+            }
+            let Some(limit) = (*cache
+                .limit
+                .get_or_init(|| slope::limit(reader, world, subject)))?
+            else {
+                return Ok(true);
+            };
+            let bounds = bounds()?;
+            let valid = slope_facing(initial, |slot| {
+                slope::flat(point.position, rotation(slot), bounds, limit, |xz| {
+                    world.ground_sample(xz, 0, true, false, false)
+                })
+            })?;
+            if let Some(slot) = valid {
+                facing = slot;
+            }
+            Ok(valid.is_some())
+        },
         || world.bridge_at(x, z),
         || roads.is_some_and(|data| data.on_road([x, z])),
         || roads.is_some_and(|data| data.on_sidewalk([x, z], true)),
-        |at| clearance(reader, extra, subject, at),
+        |at| {
+            if let Some([low, high]) = bounds()? {
+                if (high[0] - low[0]).max(high[2] - low[2]) > CLEARANCE {
+                    // Larger bounds require a rotated box test against each nearby shape.
+                    return Err(Unsupported);
+                }
+            }
+            occupied(reader, &cache.extra, at)
+        },
     )?;
     if open && flags & (0x800 | 0x1000 | 0x2_0000) != 0 {
         // Grass, soil and carpet constraints use a distinct surface query.
         return Err(Unsupported);
     }
-    Ok(open.then_some(point.position))
+    Ok(open.then_some((point.position, facing as f32 * angle_step())))
 }
 
 /// Dispatch the initial probe before drawing a world-space angle.
@@ -274,9 +316,9 @@ pub(super) fn find(
         request.radius,
         side,
     )?;
-    let angle = draw_facing(false) as f32 * angle_step();
+    let initial = draw_facing(false);
     let mut pending_lot = false;
-    let point = probes.find_placement(
+    probes.find_placement(
         |points| {
             // Release READERS before invoking a script that may call us again.
             let readers = READERS.lock().map_err(|_| Unsupported)?;
@@ -308,9 +350,9 @@ pub(super) fn find(
             else {
                 return Ok(None);
             };
-            let extra = ExtraBodies::new();
+            let cache = ProbeCache::default();
             for at in points {
-                let point = candidate(reader, &extra, subject, &world, &request, at)?;
+                let point = candidate(reader, &cache, subject, &world, &request, initial, at)?;
                 pending_lot = !request.world_only && world.lot_at(at[0], at[1]).is_some();
                 if point.is_some() {
                     return Ok(point);
@@ -322,7 +364,22 @@ pub(super) fn find(
             }
             Ok(None)
         },
-        |point| validate(point, angle),
-    )?;
-    Ok(point.map(|p| (p, angle)))
+        |(point, angle)| validate(point, angle),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_narrow_model_fits_along_the_contour_in_both_directions() {
+        let bounds = [[-0.5, 0., -0.05], [0.5, 1., 0.05]];
+        let facing = slope_facing(0, |slot| {
+            slope::flat([2., 1., 4.], rotation(slot), Some(bounds), 0.1, |[x, _]| {
+                Ok(x)
+            })
+        });
+        assert_eq!(facing, Ok(Some(6)));
+    }
 }

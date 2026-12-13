@@ -1,7 +1,7 @@
 //! Project a search radius onto connected streets and prefer places outside the camera.
 
 mod actors;
-mod slope;
+pub(super) mod slope;
 
 #[cfg(test)]
 mod tests;

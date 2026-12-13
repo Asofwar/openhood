@@ -31,6 +31,27 @@ const STREETS: u32 = 0x80;
 const SIDEWALKS: u32 = 0x100;
 const BRIDGES: u32 = 0x400;
 
+type Pose = ([f32; 3], f32);
+
+/// A failed first orientation starts seven relative trials. Every success
+/// changes the base for subsequent offsets, including the final one.
+fn slope_facing(
+    initial: u32,
+    mut flat: impl FnMut(u32) -> Result<bool, Unsupported>,
+) -> Result<Option<u32>, Unsupported> {
+    if flat(initial)? {
+        return Ok(Some(initial));
+    }
+    let mut accepted = None;
+    for offset in 1..8 {
+        let facing = (accepted.unwrap_or(initial) + offset) & 7;
+        if flat(facing)? {
+            accepted = Some(facing);
+        }
+    }
+    Ok(accepted)
+}
+
 /// Filters are ordered so that an earlier rejection need not query the index.
 struct Candidate {
     position: [f32; 3],
@@ -41,7 +62,7 @@ impl Candidate {
     fn available(
         &self,
         flags: u32,
-        sim: bool,
+        slope: impl FnOnce() -> Result<bool, Unsupported>,
         bridge: impl FnOnce() -> Result<bool, Unsupported>,
         road: impl FnOnce() -> bool,
         sidewalk: impl FnOnce() -> bool,
@@ -51,10 +72,8 @@ impl Candidate {
         if !self.routable && !deck && flags & ROUTABLE != 0 {
             return Ok(false);
         }
-        // Only a point that survives the map test needs the object's slope
-        // and catalog rules. A Sim is exempt from those checks.
-        if !sim {
-            return Err(Unsupported);
+        if !slope()? {
+            return Ok(false);
         }
         if (flags & STREETS == 0 && road()) || (flags & SIDEWALKS == 0 && sidewalk()) {
             return Ok(false);
@@ -127,9 +146,9 @@ impl Search {
 
     fn find_placement(
         &mut self,
-        mut next_free: impl FnMut(&mut Self) -> Result<Option<[f32; 3]>, Unsupported>,
-        mut validate: impl FnMut([f32; 3]) -> Result<bool, Unsupported>,
-    ) -> Result<Option<[f32; 3]>, Unsupported> {
+        mut next_free: impl FnMut(&mut Self) -> Result<Option<Pose>, Unsupported>,
+        mut validate: impl FnMut(Pose) -> Result<bool, Unsupported>,
+    ) -> Result<Option<Pose>, Unsupported> {
         while let Some(point) = next_free(self)? {
             if validate(point)? {
                 return Ok(Some(point));
