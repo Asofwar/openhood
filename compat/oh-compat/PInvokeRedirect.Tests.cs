@@ -239,9 +239,21 @@ internal static class PInvokeRedirectTests
             method.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI1 };
             method.MethodReturnType.HasFieldMarshal = true;
             cas.Methods.Add(method);
+            var hair = new MethodDefinition("ReadHair", Mono.Cecil.MethodAttributes.Static
+                | Mono.Cecil.MethodAttributes.PInvokeImpl, new ArrayType(module.TypeSystem.UInt32));
+            hair.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "CASUtils_ExtractHairColorImpl", native);
+            hair.Parameters.Add(new ParameterDefinition(module.TypeSystem.String)
+            {
+                MarshalInfo = new MarshalInfo(NativeType.LPWStr),
+                HasFieldMarshal = true
+            });
+            hair.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI4 };
+            hair.MethodReturnType.HasFieldMarshal = true;
+            cas.Methods.Add(hair);
             fixture.Write(image);
             PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
-                + method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_color\n"));
+                + method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_color\nScriptCore\t"
+                + hair.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_hair\n"));
             var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
             Require(PInvokeRedirect.Clear(), "color alias consumed");
             using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
@@ -250,6 +262,12 @@ internal static class PInvokeRedirectTests
                 var info = result.MarshalInfo as CustomMarshalInfo;
                 Require(info != null && info.Cookie == "color-bytes"
                     && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName, "color byte array alias");
+                var colors = output.MainModule.GetType("ScriptCore.CASUtils").Methods[1];
+                info = colors.MethodReturnType.MarshalInfo as CustomMarshalInfo;
+                Require(info != null && string.IsNullOrEmpty(info.Cookie)
+                    && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName
+                    && colors.Parameters[0].MarshalInfo.NativeType == NativeType.LPWStr,
+                    "hair colors use the unsigned word marshaler and retain the full wide string");
             }
         }
         var marshaler = SlotNamesMarshaler.GetInstance("color-bytes");

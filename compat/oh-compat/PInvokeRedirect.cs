@@ -157,7 +157,7 @@ namespace OpenHood.Compat
                     if (entry.Value.Alias.Length != 0)
                     {
                         AdjustVideoSettingsReturn(method, import);
-                        AdjustColorInfoReturn(method, import);
+                        AdjustColorArrayReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustRoomIdsReturn(method, import);
                         import.EntryPoint = entry.Value.Alias;
@@ -176,26 +176,30 @@ namespace OpenHood.Compat
             }
         }
 
-        private static void AdjustColorInfoReturn(MethodDefinition method, PInvokeInfo import)
+        private static void AdjustColorArrayReturn(MethodDefinition method, PInvokeInfo import)
         {
             var module = method.Module;
+            bool hair = import.EntryPoint == "CASUtils_ExtractHairColorImpl";
             if (module.Assembly.Name.Name != "ScriptCore"
                 || method.DeclaringType.FullName != "ScriptCore.CASUtils"
-                || import.EntryPoint != "CASUtils_GetColorInfoBytesImpl"
+                || (!hair && import.EntryPoint != "CASUtils_GetColorInfoBytesImpl")
                 || !IsEngineImportModule(import.Module.Name))
                 return;
             var result = method.MethodReturnType;
             var array = result.MarshalInfo as SafeArrayMarshalInfo;
-            if (method.ReturnType.FullName != "System.Byte[]" || method.Parameters.Count != 1
-                || method.Parameters[0].ParameterType.FullName != "Sims3.SimIFace.ResourceKey"
-                || array == null || array.ElementType != VariantType.UI1)
+            if (method.ReturnType.FullName != (hair ? "System.UInt32[]" : "System.Byte[]")
+                || method.Parameters.Count != 1
+                || method.Parameters[0].ParameterType.FullName != (hair ? "System.String" : "Sims3.SimIFace.ResourceKey")
+                || (hair && (!method.Parameters[0].HasMarshalInfo
+                    || method.Parameters[0].MarshalInfo.NativeType != NativeType.LPWStr))
+                || array == null || array.ElementType != (hair ? VariantType.UI4 : VariantType.UI1))
                 throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
 
             result.MarshalInfo = new CustomMarshalInfo
             {
                 UnmanagedType = string.Empty,
                 ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
-                Cookie = "color-bytes"
+                Cookie = hair ? string.Empty : "color-bytes"
             };
             result.HasFieldMarshal = true;
         }

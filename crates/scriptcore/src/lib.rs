@@ -94,6 +94,8 @@ mod game_locale;
 #[allow(unsafe_code)]
 mod game_time;
 mod graphics_rules;
+#[cfg(any(native_stubs, test))]
+mod hair_color;
 #[cfg(native_stubs)]
 mod household_thumbnails;
 #[cfg(native_stubs)]
