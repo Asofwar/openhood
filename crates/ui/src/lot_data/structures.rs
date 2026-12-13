@@ -448,6 +448,7 @@ pub(super) struct FloorDetail {
 pub(super) fn floor_covered_terrain_cells(
     lot: &LotSpec,
     floor_details: &BTreeMap<u32, FloorDetail>,
+    ground_level: u32,
 ) -> Vec<bool> {
     const TOLERANCE: f32 = 1e-4;
     let [width, depth] = lot.size;
@@ -458,7 +459,11 @@ pub(super) fn floor_covered_terrain_cells(
             .get((z * (width + 1) + x) as usize)
             .copied()
     };
-    for floor in lot.floors.iter().filter(|floor| floor.level == 0) {
+    for floor in lot
+        .floors
+        .iter()
+        .filter(|floor| floor.level == ground_level)
+    {
         let detail = floor_details.get(&floor.id);
         if detail
             .and_then(|detail| detail.sectors)
@@ -1874,11 +1879,14 @@ mod tests {
                 },
             ),
         ]);
-        let holes = floor_covered_terrain_cells(&lot, &details);
+        let holes = floor_covered_terrain_cells(&lot, &details, 0);
         assert_eq!(holes.len(), (width * depth) as usize);
         assert_eq!(&holes[..4], [true, false, false, false]);
         assert_eq!(holes.iter().filter(|hole| **hole).count(), 1);
         lot.terrain.heights[1] = ground + 0.01;
-        assert!(!floor_covered_terrain_cells(&lot, &details)[0]);
+        assert!(!floor_covered_terrain_cells(&lot, &details, 0)[0]);
+        lot.levels[1].elevation = ground;
+        let shifted = floor_covered_terrain_cells(&lot, &details, 1);
+        assert_eq!(&shifted[..4], [false, false, false, true]);
     }
 }

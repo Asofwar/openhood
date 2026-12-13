@@ -145,6 +145,7 @@ impl DepthGrid {
             }
             let height_data = super::resource(package, key)?;
             let heights = lot::parse_height_grid(&height_data)?;
+            let ground_layer = super::ground_layer(&heights, descriptor.level_range)?;
             ensure!(
                 heights.size.map(|side| side - 1) == descriptor.dimensions,
                 "height grid {key} disagrees with lot dimensions"
@@ -172,7 +173,8 @@ impl DepthGrid {
                 for x in min_x..=max_x {
                     let point = frame.to_local(x as f64, z as f64);
                     if (0.0..=width).contains(&point.x) && (0.0..=depth).contains(&point.y) {
-                        let ground_y = sample_lot(&heights, point)? + descriptor.origin[1];
+                        let ground_y =
+                            sample_lot(&heights, ground_layer, point)? + descriptor.origin[1];
                         let depth = sea_y - ground_y;
                         ensure!(depth.is_finite(), "invalid sea depth at lot {}", entry.tgi);
                         self.values[z * self.stride + x] = depth;
@@ -218,14 +220,14 @@ impl DepthGrid {
     }
 }
 
-fn sample_lot(grid: &lot::HeightGrid<'_>, point: DVec2) -> Result<f32> {
+fn sample_lot(grid: &lot::HeightGrid<'_>, layer: u32, point: DVec2) -> Result<f32> {
     let [x, z] = grid.size.map(|side| side - 2);
     let base_x = (point.x as u32).min(x);
     let base_z = (point.y as u32).min(z);
     let dx = (point.x - f64::from(base_x)) as f32;
     let dz = (point.y - f64::from(base_z)) as f32;
     let height = |x, z| {
-        grid.sample(0, base_x + x, base_z + z)
+        grid.sample(layer, base_x + x, base_z + z)
             .context("missing lot ground sample")
     };
     // The lot terrain triangles meet between (1, 0) and (0, 1).
@@ -333,8 +335,13 @@ mod tests {
         );
         let grid = lot::parse_height_grid(&bytes).unwrap();
         for (x, z, expected) in [(0.75, 0.125, 2.25), (0.5, 0.5, 4.0), (0.875, 0.25, 2.25)] {
-            assert_eq!(sample_lot(&grid, DVec2::new(x, z)).unwrap(), expected);
+            assert_eq!(sample_lot(&grid, 0, DVec2::new(x, z)).unwrap(), expected);
         }
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes());
+        bytes.splice(16..16, (-3_f32).to_le_bytes().repeat(4));
+        let grid = lot::parse_height_grid(&bytes).unwrap();
+        let layer = super::super::ground_layer(&grid, [-1, 0]).unwrap();
+        assert_eq!(sample_lot(&grid, layer, DVec2::splat(0.5)).unwrap(), 4.);
     }
 
     #[test]
