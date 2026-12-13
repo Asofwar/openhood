@@ -94,6 +94,16 @@ pub(super) fn vector3_argument(bytes: [u8; 12]) -> Value {
     serde_json::json!(read_vector3(bytes))
 }
 
+pub(super) fn lot_location_argument(bytes: [u8; 12]) -> Value {
+    let [a, b, c, d, e, f, g, h, level, _, lo, hi] = bytes;
+    serde_json::json!({
+        "x": i32::from_le_bytes([a, b, c, d]),
+        "z": i32::from_le_bytes([e, f, g, h]),
+        "level": level as i8,
+        "room": i16::from_le_bytes([lo, hi]),
+    })
+}
+
 pub(super) fn read_vector3(bytes: [u8; 12]) -> [f32; 3] {
     std::array::from_fn(|axis| {
         let start = axis * 4;
@@ -710,6 +720,15 @@ mod tests {
         assert_eq!(oh_set_ui_service_status_v1(None), 1);
         assert_eq!(SERVICES.is_logged_in(), 0);
         assert_eq!(SERVICES.recording_status(), 0);
+    }
+
+    #[test]
+    fn lot_location_trace_preserves_signed_fields_and_skips_padding() {
+        let bytes = [2, 1, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x88, 0xfd, 0xff];
+        assert_eq!(
+            super::lot_location_argument(bytes),
+            serde_json::json!({"x":258,"z":-1,"level":-2,"room":-3})
+        );
     }
 
     #[test]

@@ -263,14 +263,15 @@ fn room_information_separates_sectors_from_tiles_and_uses_the_first_standard_roo
         .unwrap();
     let package = Package::from_bytes(writer.finish().unwrap()).unwrap();
     let lot = Lot::read(&package, id).unwrap();
-    let data = information::read(&lot, 11, 2).unwrap();
+    let features = features::Grid::read(&lot).unwrap();
+    let data = information::read(&lot, &features, 11, 2).unwrap();
     let words = data
         .chunks_exact(4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .collect::<Vec<_>>();
     assert_eq!(words, [5, 0.4f32.to_bits(), 0.2f32.to_bits(), 1, 2, 1]);
-    assert_eq!(information::read(&lot, 12, 2).unwrap(), [0; 24]);
-    assert_eq!(information::read(&lot, 11, 0).unwrap(), [0; 24]);
+    assert_eq!(information::read(&lot, &features, 12, 2).unwrap(), [0; 24]);
+    assert_eq!(information::read(&lot, &features, 11, 0).unwrap(), [0; 24]);
 }
 
 /// Exercise construction data without mounting scripts or starting a world.
@@ -296,9 +297,10 @@ fn installed_lot_rooms() -> Result<()> {
         for level in lot.levels[0].max(0)..=lot.levels[1] {
             members.extend(inside_ids(&grid, lot.levels[0], level, None)?);
         }
+        let features = features::Grid::read(&lot)?;
         lots += 1;
         for room in members {
-            let data = information::read(&lot, room as i16, 2)?;
+            let data = information::read(&lot, &features, room as i16, 2)?;
             let word = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
             let (covered, carpet) = (f32::from_bits(word(1)), f32::from_bits(word(2)));
             assert!((0.0..=1.0).contains(&covered));
