@@ -10,6 +10,9 @@ use oh_formats::{clip, morphs::BoneDelta, rig, types};
 
 use super::{JointRotationV1, JointTranslationV1, SimSampleV1};
 
+mod tracks;
+pub use tracks::{with_ik_layers, SampledTrack};
+
 /// Parameters for one draw of a private head scene. The material mask is
 /// independent of whether the animation component installed a pose node.
 #[repr(C)]
@@ -58,8 +61,31 @@ pub fn sample_pose<'a>(
     adjustments: &[(BoneDelta, f32)],
     read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
 ) -> Result<Pose> {
+    let (pose, _) = evaluate::<false>(skeleton, samples, adjustments, read)?;
+    Ok(pose)
+}
+
+/// Evaluate the ordinary pose and retain every input CLIP for IK in sample
+/// order. Both paths read each CLIP and optional mask just once per sample.
+pub fn sample_pose_with_tracks<'a>(
+    skeleton: &Skeleton,
+    samples: &[SimSampleV1],
+    adjustments: &[(BoneDelta, f32)],
+    read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+) -> Result<(Pose, Vec<SampledTrack>)> {
+    evaluate::<true>(skeleton, samples, adjustments, read)
+}
+
+fn evaluate<'a, const RETAIN: bool>(
+    skeleton: &Skeleton,
+    samples: &[SimSampleV1],
+    adjustments: &[(BoneDelta, f32)],
+    read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+) -> Result<(Pose, Vec<SampledTrack>)> {
     let mut local: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
+    let mut tracks = Vec::with_capacity(if RETAIN { samples.len() } else { 0 });
     for group in samples.chunk_by(|a, b| a.priority == b.priority) {
+        let first = tracks.len();
         let mut layer = Layer::new(&local);
         for sample in group {
             let key = Tgi {
@@ -84,13 +110,23 @@ pub fn sample_pose<'a>(
                 })
                 .transpose()?;
             layer.add(&next, sample.weight, mask.as_deref())?;
+            if RETAIN {
+                tracks.push(SampledTrack::new(sample, next, mask));
+            }
         }
         layer.apply(&mut local);
+        if RETAIN {
+            tracks[first].set_coverage(layer.coverage);
+        }
     }
-    skeleton.apply_bone_morphs(
+    if RETAIN {
+        tracks::distribute(&mut tracks);
+    }
+    let pose = skeleton.apply_bone_morphs(
         local,
         adjustments.iter().map(|(delta, weight)| (delta, *weight)),
-    )
+    )?;
+    Ok((pose, tracks))
 }
 
 /// Replace selected local rotations in an already sampled CLIP + BOND pose.
@@ -191,8 +227,8 @@ impl Layer {
         Ok(())
     }
 
-    fn apply(self, base: &mut [Transform]) {
-        for ((joint, target), coverage) in base.iter_mut().zip(self.pose).zip(self.coverage) {
+    fn apply(&self, base: &mut [Transform]) {
+        for ((joint, &target), coverage) in base.iter_mut().zip(&self.pose).zip(&self.coverage) {
             *joint = blend(*joint, target, coverage.min(1.));
         }
     }
