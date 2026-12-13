@@ -56,7 +56,7 @@ pub(super) fn edges(polygon: &[[f32; 2]]) -> impl Iterator<Item = ([f32; 2], [f3
 }
 
 /// Horizontal crossings use a half-open Z interval and strict X.
-pub(super) fn inside(polygon: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
+pub(crate) fn inside(polygon: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
     edges(polygon).fold(false, |odd, ([ax, az], [bx, bz])| {
         odd ^ ((az > z) != (bz > z) && ax + (z - az) * (bx - ax) / (bz - az) > x)
     })
@@ -99,7 +99,7 @@ pub(in crate::route_search) fn nearest_contour_point(
     best.1
 }
 
-pub(super) fn covers(polygon: &[[f32; 2]], point: [f32; 2], radius: f32) -> bool {
+pub(crate) fn covers(polygon: &[[f32; 2]], point: [f32; 2], radius: f32) -> bool {
     inside(polygon, point)
         || edges(polygon).any(|(b, a)| distance_squared(point, a, b) <= radius * radius)
 }

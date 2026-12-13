@@ -5508,33 +5508,33 @@ impl QueryCandidates {
         Some(candidates)
     }
 
-    /// Both lot and range searches pass their GUID list to the simulator.
+    /// Spatial searches pass their ordered GUID list to the simulator.
     fn from_roster(kind: QueryKind, walk: impl FnOnce(&Reader, &mut Self)) -> Option<Self> {
         Self::from_reader(|reader, candidates| {
             candidates.kind = kind;
             walk(reader, candidates);
-            // Publication and removal can change without any placement changing.
-            // Check the live table after the roster walk, outside the spatial cache.
-            let pending = matches!(kind, QueryKind::Collect);
-            let available = crate::simulator_table::with(reader.handle, |tables| {
-                candidates
-                    .confirmed
-                    .retain(|&id| tables.queryable(id, pending));
-                candidates
-                    .uncertain
-                    .retain(|&id| tables.queryable(id, pending));
-            });
-            if available.is_none() && !pending {
-                if reader.pending_adds_started {
-                    // Publication has begun but has not supplied the table yet.
-                    candidates.uncertain.append(&mut candidates.confirmed);
-                } else {
-                    // The published table starts empty, even for registered proxies.
-                    candidates.confirmed.clear();
-                    candidates.uncertain.clear();
-                }
-            }
+            candidates.retain_queryable(reader);
         })
+    }
+
+    // Publication and removal can change without any placement changing.
+    // Check the live table after the roster walk, outside the spatial cache.
+    fn retain_queryable(&mut self, reader: &Reader) {
+        let pending = matches!(self.kind, QueryKind::Collect);
+        let available = crate::simulator_table::with(reader.handle, |tables| {
+            self.confirmed.retain(|&id| tables.queryable(id, pending));
+            self.uncertain.retain(|&id| tables.queryable(id, pending));
+        });
+        if available.is_none() && !pending {
+            if reader.pending_adds_started {
+                // Publication has begun but has not supplied the table yet.
+                self.uncertain.append(&mut self.confirmed);
+            } else {
+                // The published table starts empty, even for registered proxies.
+                self.confirmed.clear();
+                self.uncertain.clear();
+            }
+        }
     }
 
     /// Sorts spatial matches into the traversal order of the native index.
@@ -6299,12 +6299,24 @@ fn record_in_range(
     radius: f32,
     margin: f32,
 ) -> Option<bool> {
+    record_within(centre, drop, query, radius * radius, radius, margin)
+}
+
+/// Queries that include the body radius supply a separately rounded
+/// squared limit. The linear radius is only used for uncertain centres.
+fn record_within(
+    centre: [f32; 3],
+    drop: f32,
+    query: [f32; 3],
+    limit: f32,
+    radius: f32,
+    margin: f32,
+) -> Option<bool> {
     let dx = centre[0] - query[0];
     let dy = centre[1] - query[1];
     let dz = centre[2] - query[2];
     let squared = |dy: f32| (dz * dz + dy * dy) + dx * dx;
     let (upper, lower) = (squared(dy), squared(dy + drop));
-    let limit = radius * radius;
     let inside = !(upper > limit && lower > limit);
     if margin == 0.0 {
         return Some(inside);

@@ -57,7 +57,7 @@ impl PlantFrame {
             .collect()
     }
 
-    fn project(&self, [x, z]: [f32; 2]) -> [f32; 2] {
+    pub(super) fn project(&self, [x, z]: [f32; 2]) -> [f32; 2] {
         let [c, s] = self.axis;
         [
             (c * x + self.origin[0]) - s * z,
@@ -66,10 +66,22 @@ impl PlantFrame {
     }
 }
 
-pub(crate) fn query(guid: u64, name: u32) -> Option<Extents> {
-    let result = with_component(
+/// Resolve the world frame, slot-inherited level and both contour lists
+/// from a single reader snapshot for either named query.
+pub(super) fn with_geometry<R>(
+    guid: u64,
+    entry: &'static str,
+    apply: impl FnOnce(
+        &super::super::Reader,
+        &FootprintState,
+        NativeTransform,
+        i32,
+        &[PlantFrame],
+    ) -> Option<R>,
+) -> Lookup<R> {
+    with_component(
         guid,
-        ENTRY,
+        entry,
         |object| object.transform.is_some() && object.location.is_some(),
         |reader, outlines| {
             let state = match reader.footprints.get(&guid)? {
@@ -93,9 +105,15 @@ pub(crate) fn query(guid: u64, name: u32) -> Option<Extents> {
             } else {
                 &[]
             };
-            Some(bounds(state, name, transform, level, frames))
+            apply(reader, state, transform, level, frames)
         },
-    );
+    )
+}
+
+pub(crate) fn query(guid: u64, name: u32) -> Option<Extents> {
+    let result = with_geometry(guid, ENTRY, |_, state, transform, level, frames| {
+        Some(bounds(state, name, transform, level, frames))
+    });
     match result {
         Lookup::Known(extents) => Some(extents),
         Lookup::Absent | Lookup::Unknown => None,
@@ -125,8 +143,9 @@ fn bounds(
             }
         }
     };
-    for (points, floor) in state.named_areas(name) {
-        offset = Some(floor);
+    for shape in state.named_areas(name) {
+        offset = Some(shape.level);
+        let points = &shape.points;
         if frames.is_empty() {
             points.iter().copied().for_each(&mut include);
         } else {
@@ -147,4 +166,4 @@ fn bounds(
 
 #[cfg(test)]
 #[allow(unsafe_code)]
-mod tests;
+pub(super) mod tests;

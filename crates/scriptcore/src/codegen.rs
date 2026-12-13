@@ -382,6 +382,11 @@ fn native_forwarder(
                 &[Pointer, AbiKind::Aggregate(12), Scalar("f32")],
                 "crate::saved_native_reader::query_in_range(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
             ),
+            ("ScriptCore.Queries", "Query_GetSimsOverlappingFootprint") => (
+                Pointer,
+                &[Pointer, Scalar("u64"), Scalar("u32"), Scalar("f32")],
+                "crate::saved_native_reader::footprints::overlapping_sims(_arg0, _arg1, _arg2, _arg3)",
+            ),
             ("ScriptCore.Queries", "Query_GetObjects") => (
                 Pointer,
                 &[Pointer],
@@ -4855,6 +4860,30 @@ mod tests {
             .contains("crate::native::vector3_argument(_arg1.0)"));
         assert!(!generated.rust_source.contains("record_unimplemented"));
         declaration["result"] = json!("ptr");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    #[test]
+    fn overlapping_sims_use_the_typed_array_query_and_preserve_the_expansion() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Query_GetSimsOverlappingFootprint",
+            "ptr",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Queries");
+        declaration["arguments"] = json!([
+            {"name":"type","kind":"ptr"}, {"name":"owner","kind":"u64"},
+            {"name":"name","kind":"u32"}, {"name":"expansion","kind":"f32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.aliases.is_empty());
+        assert!(generated.rust_source.contains(
+            "crate::saved_native_reader::footprints::overlapping_sims(_arg0, _arg1, _arg2, _arg3)"
+        ));
+        assert!(!generated.rust_source.contains("record_unimplemented"));
+        declaration["arguments"][3]["kind"] = json!("i32");
         assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
