@@ -14,22 +14,37 @@ pub(crate) struct Node {
     pub world: Option<[[f32; 3]; 4]>,
     pub rig: Option<Tgi>,
     pub samples: Arc<[SimSampleV1]>,
+    pub rotations: Arc<[JointRotationV1]>,
     pub state: State,
+}
+
+pub(crate) enum Sink {
+    V2(SimSinkV2),
+    V3(SimSinkV3),
 }
 
 pub(crate) fn visit_nodes<'a>(
     nodes: &[Node],
     vfs: impl Fn() -> Result<&'a Vfs>,
     need: Option<NeedSimModelV1>,
-    sink: SimSinkV2,
+    sink: Sink,
     context: *mut c_void,
 ) -> Result<i32> {
     publish(
         nodes,
         vfs,
         |node| need.map_or(true, |need| need(context, node.guid, node.handle) != 0),
-        |actor, _| {
-            sink(context, actor);
+        |actor, node| {
+            match sink {
+                Sink::V2(sink) => sink(context, &actor),
+                Sink::V3(sink) => sink(
+                    context,
+                    &SimActorV3 {
+                        base: actor,
+                        rotations: node.rotations.as_ref().into(),
+                    },
+                ),
+            }
             Ok(())
         },
     )
@@ -39,7 +54,7 @@ fn publish<'a>(
     nodes: &[Node],
     vfs: impl Fn() -> Result<&'a Vfs>,
     need: impl Fn(&Node) -> bool,
-    mut send: impl FnMut(&SimActorV2, &State) -> Result<()>,
+    mut send: impl FnMut(SimActorV2, &Node) -> Result<()>,
 ) -> Result<i32> {
     let count = i32::try_from(nodes.len())?;
     for node in nodes {
@@ -66,14 +81,14 @@ fn publish<'a>(
                     vfs()?,
                     |data| {
                         actor.model = data;
-                        send(&actor, &node.state)
+                        send(actor, node)
                     },
                 )
                 .with_context(|| format!("publish Sim {:016X}", node.guid))??;
                 continue;
             }
         }
-        send(&actor, &node.state)?;
+        send(actor, node)?;
     }
     Ok(count)
 }
@@ -94,14 +109,14 @@ fn visit_heads(
             &nodes,
             crate::resources::player_vfs,
             |node| need.map_or(true, |need| need(context, node.guid, node.handle) != 0),
-            |actor, state| {
+            |actor, node| {
                 let mut head = UiSimHeadV1 {
                     window: window.handle,
                     size: window.size,
                     extent: window.extent,
                     ..Default::default()
                 };
-                if let State::Built(model) = state {
+                if let State::Built(model) = &node.state {
                     head.age_gender_species =
                         model.character.outfit.appearance.age_gender_species();
                     head.camera = crate::saved_native_reader::menu::camera(head.age_gender_species)
@@ -110,7 +125,7 @@ fn visit_heads(
                         crate::saved_native_reader::pie_menu(actor.guid, head.age_gender_species)
                             .context("read menu pose and mask")?;
                 }
-                sink(context, actor, &head);
+                sink(context, &actor, &head);
                 Ok(())
             },
         )?;
@@ -147,6 +162,29 @@ pub extern "system" fn oh_saved_visit_sim_frame_v2(
     lot: u64,
     need: Option<NeedSimModelV1>,
     sink: Option<SimSinkV2>,
+    context: *mut c_void,
+) -> i32 {
+    visit_lot(lot, need, sink.map(Sink::V2), context)
+}
+
+/// The pose and the CLIP tracks are borrowed from the same unlocked snapshot.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_sim_frame_v3(
+    lot: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<SimSinkV3>,
+    context: *mut c_void,
+) -> i32 {
+    visit_lot(lot, need, sink.map(Sink::V3), context)
+}
+
+#[cfg(native_stubs)]
+fn visit_lot(
+    lot: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<Sink>,
     context: *mut c_void,
 ) -> i32 {
     let Some(sink) = sink.filter(|_| lot != 0) else {

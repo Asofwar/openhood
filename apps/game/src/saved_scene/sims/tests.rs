@@ -55,7 +55,8 @@ extern "system" fn source(
 fn reports_unready_nodes_and_rejects_incomplete_or_invalid_frames() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let vfs = Vfs::with_cache(Vec::new(), &scratch.path().join("index"))?;
-    let active = BTreeMap::new();
+    let source = Source::V2(source);
+    let active = |_, _| false;
     let rooted = |level: i32| (0..=2).contains(&level);
     let (ready, stats) = read_frame(source, 1, &vfs, &active, &rooted)?;
     assert!(
@@ -81,5 +82,138 @@ fn reports_unready_nodes_and_rejects_incomplete_or_invalid_frames() -> Result<()
     for lot in 2..=5 {
         assert!(read_frame(source, lot, &vfs, &active, &rooted).is_err());
     }
+    Ok(())
+}
+
+extern "system" fn live_source(
+    frame: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<abi::SimSinkV3>,
+    ctx: *mut c_void,
+) -> i32 {
+    let (Some(need), Some(sink)) = (need, sink) else {
+        return -1;
+    };
+    if need(ctx, 12, 4) != 0 {
+        return -1;
+    }
+    let mut rotation = JointRotationV1 {
+        index: 0,
+        rotation: [0., 1., 0., 0.],
+    };
+    match frame {
+        2 => rotation.rotation = [0., 0., 1., 0.],
+        3 => rotation.rotation[0] = f32::NAN,
+        4 => rotation.index = 1,
+        5 => {
+            sink(ctx, std::ptr::null());
+            return 1;
+        }
+        _ => (),
+    }
+    let changes = [rotation];
+    let samples = [SimSampleV1 {
+        clip_instance: 9,
+        seconds: 0.5,
+        weight: 1.,
+        ..Default::default()
+    }];
+    let mut actor = SimActorV3 {
+        base: SimActorV2 {
+            guid: 12,
+            handle: 4,
+            level: 1,
+            world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [3., 4., 5.]],
+            status: abi::READY,
+            samples: samples.as_slice().into(),
+            model: std::ptr::null(),
+        },
+        rotations: changes.as_slice().into(),
+    };
+    if frame == 6 {
+        actor.rotations.data = std::ptr::null();
+    }
+    if frame == 7 {
+        actor.rotations.len = 0;
+    }
+    sink(ctx, &actor);
+    1
+}
+
+#[test]
+fn cached_live_actor_reposes_when_only_its_joint_rotation_changes() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    // One held CLIP translation moves the root one unit on X in both frames.
+    let mut clip = vec![0; 40];
+    clip.extend(b"_S3Clip_");
+    for word in [2u32, 0, 1f32.to_bits(), 2, 1, 0, 56, 76, 48, 53] {
+        clip.extend(word.to_le_bytes());
+    }
+    clip.extend(b"hold\0\0\0\0");
+    for word in [76u32, 23, 0, 1f32.to_bits(), 0x0112_0001, 0, 1023] {
+        clip.extend(word.to_le_bytes());
+    }
+    let size = (clip.len() - 40) as u32;
+    clip[8..12].copy_from_slice(&size.to_le_bytes());
+    clip[12..16].copy_from_slice(&28u32.to_le_bytes());
+    let key = Tgi {
+        type_id: oh_formats::types::CLIP,
+        group: 0,
+        instance: 9,
+    };
+    let mut writer = oh_dbpf::PackageWriter::new();
+    writer.add(key, &clip, false)?;
+    let package = scratch.path().join("held.package");
+    std::fs::write(&package, writer.finish()?)?;
+    let vfs = Vfs::with_cache(
+        vec![oh_vfs::Source::new(package, 0)],
+        &scratch.path().join("index"),
+    )?;
+    let read = |frame| -> Result<PoseSignature> {
+        let (mut inputs, stats) = read_frame(
+            Source::V3(live_source),
+            frame,
+            &vfs,
+            &|id, guid| id == 4 && guid == 12,
+            &|_| true,
+        )?;
+        assert_eq!(stats.placed, 1);
+        let input = inputs.remove(&4).context("missing cached Sim frame")?;
+        assert!(input.model.is_none());
+        Ok(input.into_signature())
+    };
+    let rig = pose::Rig {
+        skeleton: oh_anim::Skeleton::from_json(
+            br#"{"version":1,"joints":[{"id":23,"name":"root"}]}"#,
+        )?,
+        adjustments: Vec::new(),
+    };
+    let placement = Mat4::from_translation(Vec3::new(3., 4., 5.));
+    let palette = |signature: &PoseSignature| {
+        rig.palette(&vfs, &signature.samples, &signature.rotations, placement)
+    };
+    let first = read(1)?;
+    assert_eq!(first, read(1)?);
+    let second = read(2)?;
+    assert_eq!(first.samples, second.samples);
+    assert_eq!(first.samples[0].clip_instance, key.instance);
+    assert_ne!(first, second);
+    let a = palette(&first)?;
+    let b = palette(&second)?;
+    assert_eq!(a[0].transform_vector3(Vec3::Y), Vec3::Y);
+    assert_eq!(b[0].transform_vector3(Vec3::Y), -Vec3::Y);
+    assert_eq!(b[1], placement);
+    for frame in [3, 4] {
+        assert!(palette(&read(frame)?).is_err());
+    }
+    for frame in [5, 6] {
+        assert!(read(frame).is_err());
+    }
+    let reset = read(7)?;
+    assert_ne!(second, reset);
+    let translated = placement * Mat4::from_translation(Vec3::X);
+    assert_eq!(a[0].w_axis, translated.w_axis);
+    assert_eq!(b[0].w_axis, translated.w_axis);
+    assert_eq!(palette(&reset)?, [translated, placement]);
     Ok(())
 }

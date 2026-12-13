@@ -15,7 +15,10 @@ use oh_render::{
     character_material::Compositor,
     preview::{wgpu, GpuMesh, PreviewRenderer, Skinning, SkinningPipeline},
 };
-use oh_scriptcore::sim_frame::{self as abi, SimActorV2, SimSampleV1, VisitSimFrameV2};
+use oh_scriptcore::sim_frame::{
+    self as abi, JointRotationV1, SimActorV2, SimActorV3, SimSampleV1, VisitSimFrameV2,
+    VisitSimFrameV3,
+};
 use oh_ui::lot_data::viewer::OpenLot;
 use oh_vfs::Vfs;
 use oh_world::lot::CharacterFrame;
@@ -35,11 +38,25 @@ mod photo_test;
 #[cfg(test)]
 mod tests;
 
-pub(super) fn load(library: &libloading::Library) -> Result<VisitSimFrameV2> {
-    // SAFETY: This symbol's ABI is shared with ScriptCore. The binding keeps
-    // the DLL loaded until the renderer's worker exits.
-    Ok(*unsafe { library.get::<VisitSimFrameV2>(abi::SYMBOL_V2) }
-        .context("find the live Sim frame visitor")?)
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    V2(VisitSimFrameV2),
+    V3(VisitSimFrameV3),
+}
+
+pub(super) fn load(library: &libloading::Library) -> Result<Source> {
+    // SAFETY: Both symbols have versioned ABIs shared with ScriptCore.
+    // The binding keeps the DLL loaded until the renderer's worker exits.
+    unsafe {
+        if let Ok(visitor) = library.get::<VisitSimFrameV3>(abi::SYMBOL_V3) {
+            return Ok(Source::V3(*visitor));
+        }
+        Ok(Source::V2(
+            *library
+                .get::<VisitSimFrameV2>(abi::SYMBOL_V2)
+                .context("find the live Sim frame visitor")?,
+        ))
+    }
 }
 
 fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
@@ -55,6 +72,7 @@ struct Input {
     level: i32,
     world: [[f32; 3]; 4],
     samples: Vec<SimSampleV1>,
+    rotations: Vec<JointRotationV1>,
     model: Option<model::Model>,
 }
 
@@ -79,6 +97,23 @@ extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
 }
 
 fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const abi::UiSimHeadV1>) {
+    receive_frame(context, actor, head, None);
+}
+
+extern "system" fn accept_live(context: *mut c_void, frame: *const SimActorV3) {
+    // SAFETY: the V3 visitor lends its actor and both arrays for this callback.
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return accept(context, std::ptr::null());
+    };
+    receive_frame(context, &frame.base, None, Some(&frame.rotations));
+}
+
+fn receive_frame(
+    context: *mut c_void,
+    actor: *const SimActorV2,
+    head: Option<*const abi::UiSimHeadV1>,
+    rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
+) {
     // SAFETY: read_frame lends this context exclusively to one callback at a time.
     let state = unsafe { &mut *context.cast::<Collector<'_>>() };
     if state.error.is_some() {
@@ -100,7 +135,7 @@ fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const a
                 state.heads.push((actor.handle, *head));
             }
         }
-        unsafe { state.push(actor) }.with_context(|| format!("Sim {:016X}", actor.guid))
+        unsafe { state.push(actor, rotations) }.with_context(|| format!("Sim {:016X}", actor.guid))
     }));
     state.error = result
         .unwrap_or_else(|_| Err(anyhow::anyhow!("Sim frame callback panicked")))
@@ -108,7 +143,11 @@ fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const a
 }
 
 impl Collector<'_> {
-    unsafe fn push(&mut self, actor: &SimActorV2) -> Result<()> {
+    unsafe fn push(
+        &mut self,
+        actor: &SimActorV2,
+        rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
+    ) -> Result<()> {
         ensure!(actor.guid != 0 && actor.handle != 0, "invalid Sim identity");
         self.stats.placed += 1;
         self.stats.detail_pending |=
@@ -122,9 +161,13 @@ impl Collector<'_> {
                     actor.world.iter().flatten().all(|x| x.is_finite()),
                     "invalid Sim transform"
                 );
-                // SAFETY: Both slices and the optional model belong to this immutable actor.
+                // SAFETY: All slices and the optional model belong to this immutable actor.
                 let mut samples = unsafe { model::slice(&actor.samples) }?.to_vec();
                 samples.sort_by_key(|sample| sample.priority);
+                let rotations = match rotations {
+                    Some(values) => unsafe { model::slice(values) }?.to_vec(),
+                    None => Vec::new(),
+                };
                 let model = unsafe { actor.model.as_ref() }
                     .map(|data| unsafe { model::Model::copy(data, self.vfs) })
                     .transpose()?;
@@ -139,6 +182,7 @@ impl Collector<'_> {
                         level: actor.level,
                         world: actor.world,
                         samples,
+                        rotations,
                         model,
                     },
                 );
@@ -151,27 +195,26 @@ impl Collector<'_> {
 }
 
 fn read_frame(
-    source: VisitSimFrameV2,
+    source: Source,
     lot: u64,
     vfs: &Vfs,
-    active: &BTreeMap<u32, Actor>,
+    active: &dyn Fn(u32, u64) -> bool,
     has_root: &dyn Fn(i32) -> bool,
 ) -> Result<(BTreeMap<u32, Input>, Stats)> {
     let mut collector = Collector {
         vfs,
         has_root,
-        active: &|id, guid| active.get(&id).is_some_and(|actor| actor.guid == guid),
+        active,
         inputs: BTreeMap::new(),
         heads: Vec::new(),
         stats: Stats::default(),
         error: None,
     };
-    let count = source(
-        lot,
-        Some(need_model),
-        Some(accept),
-        std::ptr::from_mut(&mut collector).cast(),
-    );
+    let context = std::ptr::from_mut(&mut collector).cast();
+    let count = match source {
+        Source::V2(visit) => visit(lot, Some(need_model), Some(accept), context),
+        Source::V3(visit) => visit(lot, Some(need_model), Some(accept_live), context),
+    };
     if let Some(error) = collector.error {
         return Err(error);
     }
@@ -260,7 +303,26 @@ struct Actor {
     center: Vec3,
     rig: pose::Rig,
     skin: Skinning,
-    last: Option<(i32, [[f32; 3]; 4], Vec<SimSampleV1>)>,
+    last: Option<PoseSignature>,
+}
+
+#[derive(Debug, PartialEq)]
+struct PoseSignature {
+    level: i32,
+    world: [[f32; 3]; 4],
+    samples: Vec<SimSampleV1>,
+    rotations: Vec<JointRotationV1>,
+}
+
+impl Input {
+    fn into_signature(self) -> PoseSignature {
+        PoseSignature {
+            level: self.level,
+            world: self.world,
+            samples: self.samples,
+            rotations: self.rotations,
+        }
+    }
 }
 
 type Gpu<'a> = (&'a wgpu::Device, &'a wgpu::Queue);
@@ -283,7 +345,7 @@ impl Scene {
 
     pub(super) fn prepare(
         &mut self,
-        source: Option<VisitSimFrameV2>,
+        source: Option<Source>,
         lot_id: u64,
         lot: &mut OpenLot,
         gpu: Gpu<'_>,
@@ -298,10 +360,13 @@ impl Scene {
             return Ok(None);
         };
         let mut focus = None;
-        let (inputs, mut stats) =
-            read_frame(source, lot_id, lot.asset_vfs(), &self.actors, &|level| {
-                lot.has_detail_root(level)
-            })?;
+        let (inputs, mut stats) = read_frame(
+            source,
+            lot_id,
+            lot.asset_vfs(),
+            &|id, guid| self.actors.get(&id).is_some_and(|actor| actor.guid == guid),
+            &|level| lot.has_detail_root(level),
+        )?;
         self.tick = self
             .tick
             .checked_add(1)
@@ -313,14 +378,14 @@ impl Scene {
             }
             keep
         });
-        for (id, input) in inputs {
+        for (id, mut input) in inputs {
             let Some(level) = lot.level_id(input.level) else {
                 lot.set_actor_visible(id, false);
                 stats.unplaced += 1;
                 continue;
             };
             let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-            if let Some(model) = input.model {
+            if let Some(model) = input.model.take() {
                 let (actor, mesh) =
                     pipelines.upload(input.guid, model, lot.asset_vfs(), gpu, preview)?;
                 lot.set_actor_mesh(id, mesh);
@@ -333,12 +398,13 @@ impl Scene {
             let position = lot
                 .particle_position(input.world[3], false)
                 .context("invalid Sim position")?;
-            if !input.samples.is_empty() {
+            if !input.samples.is_empty() || !input.rotations.is_empty() {
                 stats.posed += 1;
             }
-            let signature = (input.level, input.world, input.samples);
+            let (guid, world_level) = (input.guid, input.level);
+            let signature = input.into_signature();
             let axis = |i: usize| {
-                lot.world_vector_to_lot(Vec3::from_array(input.world[i]))
+                lot.world_vector_to_lot(Vec3::from_array(signature.world[i]))
                     .extend(0.)
             };
             let placement = Mat4::from_cols(
@@ -350,8 +416,13 @@ impl Scene {
             if actor.last.as_ref() != Some(&signature) {
                 let palette = actor
                     .rig
-                    .palette(lot.asset_vfs(), &signature.2, placement)
-                    .with_context(|| format!("pose of Sim {:016X}", input.guid))?;
+                    .palette(
+                        lot.asset_vfs(),
+                        &signature.samples,
+                        &signature.rotations,
+                        placement,
+                    )
+                    .with_context(|| format!("pose of Sim {guid:016X}"))?;
                 pipelines
                     .skinning
                     .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;
@@ -365,8 +436,8 @@ impl Scene {
                 actor.last = Some(signature);
             }
             let center = placement.transform_point3(actor.center).to_array();
-            self.particle_anchors.insert(input.guid, (level, center));
-            if selected == Some(input.guid) {
+            self.particle_anchors.insert(guid, (level, center));
+            if selected == Some(guid) {
                 focus = Some(Focus {
                     center: Vec3::from_array(center),
                     level,
@@ -382,7 +453,7 @@ impl Scene {
             lot.actor_mesh_mut(id)
                 .context("missing Sim GPU geometry")?
                 .set_room_light(gpu.0, gpu.1, light)?;
-            lot.set_actor_pick_owner(id, input.guid, input.level);
+            lot.set_actor_pick_owner(id, guid, world_level);
             lot.set_actor_visible(id, true);
         }
         self.current = stats;

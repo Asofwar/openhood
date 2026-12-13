@@ -8,7 +8,7 @@ use oh_anim::{Clip, Playback, Pose, Skeleton, Transform};
 use oh_dbpf::Tgi;
 use oh_formats::{clip, morphs::BoneDelta, rig, types};
 
-use super::SimSampleV1;
+use super::{JointRotationV1, SimSampleV1};
 
 /// Parameters for one draw of a private head scene. The material mask is
 /// independent of whether the animation component installed a pose node.
@@ -91,6 +91,41 @@ pub fn sample_pose<'a>(
         local,
         adjustments.iter().map(|(delta, weight)| (delta, *weight)),
     )
+}
+
+/// Replace selected local rotations in an already sampled CLIP + BOND pose.
+/// Both the lot renderer and attached effects consume these final values.
+pub fn apply_rotations(
+    skeleton: &Skeleton,
+    pose: Pose,
+    rotations: &[JointRotationV1],
+) -> Result<Pose> {
+    let count = skeleton.joints().len();
+    ensure!(
+        pose.local().len() == count,
+        "wrong number of local transforms"
+    );
+    if rotations.is_empty() {
+        return Ok(pose);
+    }
+    ensure!(rotations.len() <= count, "too many Sim joint rotations");
+    let mut local = pose.local().to_vec();
+    let mut seen = vec![false; count];
+    for change in rotations {
+        let index = change.index as usize;
+        let joint = local.get_mut(index).context("invalid Sim rotation index")?;
+        ensure!(!seen[index], "duplicate Sim rotation at joint {index}");
+        seen[index] = true;
+        let q = &mut joint.rotation;
+        [q.x, q.y, q.z, q.w] = change.rotation;
+        ensure!(
+            q.is_finite() && (q.length_squared() - 1.).abs() < 0.0001,
+            "invalid Sim rotation at joint {index}"
+        );
+    }
+    // A BOND can reflect a joint. Rebuild its matrices with the morph
+    // evaluator's scale rules, without applying any of the deltas again.
+    skeleton.apply_bone_morphs(local, std::iter::empty())
 }
 
 /// Mix both sides of a crossfade at a given priority before compositing the
@@ -226,6 +261,57 @@ pub(crate) mod tests {
             })?;
             assert_eq!(pose.world()[slot].w_axis.y, y);
             assert_eq!(pose.skinning()[slot].w_axis.y, y - 1.5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn final_local_rotation_preserves_a_reflected_bond_and_updates_children() -> Result<()> {
+        let (skeleton, _) = linear_clip()?;
+        let delta = BoneDelta {
+            hash: 2,
+            translation: [0., 0.25, 0.],
+            rotation: [0., 0., 1., -1.],
+            scale: [-2., 0., 0.],
+        };
+        let pose = sample_pose(&skeleton, &[], &[(delta, 1.)], |_| unreachable!())?;
+        let before = apply_rotations(&skeleton, pose.clone(), &[])?;
+        assert_eq!(before.local(), pose.local());
+        assert_eq!(before.skinning(), pose.skinning());
+        let change = JointRotationV1 {
+            index: 1,
+            rotation: [0., 1., 0., 0.],
+        };
+        let after = apply_rotations(&skeleton, pose, &[change])?;
+        assert_eq!(after.local()[1].rotation.to_array(), change.rotation);
+        assert_eq!(after.local()[1].scale.x, -1.);
+        assert_eq!(after.local()[1].translation.y, 1.25);
+        assert_eq!(before.world()[2].w_axis.y, 0.75);
+        assert_eq!(after.world()[2].w_axis.y, 1.75);
+        assert_ne!(before.skinning()[2], after.skinning()[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn rotations_reject_wrong_rigs_slots_duplicates_and_invalid_quaternions() -> Result<()> {
+        let (skeleton, _) = linear_clip()?;
+        let pose = skeleton.rest_pose()?;
+        let other = Skeleton::from_json(br#"{"version":1,"joints":[{"id":3,"name":"root"}]}"#)?;
+        let change = JointRotationV1 {
+            index: 0,
+            rotation: [0., 0., 0., 1.],
+        };
+        assert!(apply_rotations(&other, pose.clone(), &[change]).is_err());
+        assert!(apply_rotations(&skeleton, pose.clone(), &[change; 2]).is_err());
+        assert!(apply_rotations(&skeleton, pose.clone(), &[change; 4]).is_err());
+        for index in [3, u32::MAX] {
+            let bad = JointRotationV1 { index, ..change };
+            assert!(apply_rotations(&skeleton, pose.clone(), &[bad]).is_err());
+        }
+        for w in [0., 2., f32::INFINITY, f32::NAN] {
+            let mut bad = change;
+            bad.rotation[3] = w;
+            assert!(apply_rotations(&skeleton, pose.clone(), &[bad]).is_err());
         }
         Ok(())
     }

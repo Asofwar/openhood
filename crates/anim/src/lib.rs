@@ -5,6 +5,8 @@
 mod clip;
 /// Authored courtyard character and sample clips.
 pub mod demo;
+/// Procedural gaze layered onto a sampled local pose.
+pub mod look_at;
 mod object_skin;
 mod skeleton;
 

@@ -166,6 +166,28 @@ pub type VisitSimFrameV2 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV2>, *mut c_void) -> i32;
 pub const SYMBOL_V2: &[u8] = b"oh_saved_visit_sim_frame_v2\0";
 
+/// Final parent-local XYZW rotation after CLIP and BOND.
+/// The index is the zero-based joint slot in RIG file order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointRotationV1 {
+    pub index: u32,
+    pub rotation: [f32; 4],
+}
+
+/// V2 placement and model streams, plus the current procedural pose.
+/// Rotations are borrowed on every frame, even when the model is cached.
+#[repr(C)]
+pub struct SimActorV3 {
+    pub base: SimActorV2,
+    pub rotations: SimArrayV1<JointRotationV1>,
+}
+
+pub type SimSinkV3 = extern "system" fn(*mut c_void, *const SimActorV3);
+pub type VisitSimFrameV3 =
+    extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV3>, *mut c_void) -> i32;
+pub const SYMBOL_V3: &[u8] = b"oh_saved_visit_sim_frame_v3\0";
+
 /// Private scene fit for one age and species. The field of view is in degrees.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
