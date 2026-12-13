@@ -81,6 +81,7 @@ pub(in crate::saved_native_reader) fn check_mounted_motion(handle: u32, guid: u6
             .get(r.world.handle_for_guid(guid).unwrap())
             .unwrap()
             .clone();
+        bike.spatial.sim = false;
         bike.spatial.steering = true;
         bike.spatial.steering_kind = 3;
         bike.destination_frame = Some(Default::default());
@@ -198,6 +199,24 @@ pub(in crate::saved_native_reader) fn check_mounted_motion(handle: u32, guid: u6
     assert_eq!(r.world.world_pose(guid).unwrap().position, end.position);
     assert_eq!(r.locations[&guid].lot, 0);
     assert_eq!(r.locations[&guid].room, Some(-1));
+    let level = r.locations[&guid].level;
+    let manager_order = r.manager_adds;
+    drop(readers);
+
+    // Vehicle scripts correct the world transform after the final steering pass.
+    // The group still owns the vehicle and its last resolved lot is zero.
+    let corrected = [end.position[0] + 0.0006, -0.0013, end.position[2]];
+    crate::saved_native_reader::set_object_position(guid, corrected);
+    assert_eq!(crate::saved_native_reader::object_position(guid), corrected);
+    assert_eq!(crate::saved_native_reader::object_manager_id(guid), 99);
+    assert_eq!(
+        crate::saved_native_reader::object_location(guid),
+        Some((0, level, -1))
+    );
+    let mut readers = READERS.lock().unwrap();
+    let r = readers.active.as_mut().unwrap();
+    assert_eq!(r.manager_adds, manager_order);
+    assert!(!r.unimplemented.contains_key("Objects_SetPosition"));
     r.world = world;
     r.payloads[slot] = payload;
     r.locations.remove(&guid);

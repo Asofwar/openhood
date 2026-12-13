@@ -4796,8 +4796,10 @@ fn detach_in_world_group(reader: &mut Reader, guid: u64) -> bool {
         {
             return Membership::Unheld;
         }
+        // Steering publishes an explicit zero lot for the follower and
+        // passengers outside all lots. They still belong to the world group.
         let held = manager_of_object(reader, guid) == Some(global)
-            && !reader.locations.contains_key(&guid)
+            && reader.locations.get(&guid).map_or(true, |p| p.lot == 0)
             && reader
                 .world
                 .handle_for_guid(guid)
