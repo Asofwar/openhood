@@ -59,6 +59,10 @@ impl Skinning {
     pub fn vertices(&self) -> &Buffer {
         &self.output
     }
+
+    pub(super) fn source(&self) -> &Buffer {
+        &self.inputs[0]
+    }
 }
 
 /// Computes a single vertex stream shared by standard preview, scene color and scene shadows.
@@ -149,15 +153,15 @@ impl SkinningPipeline {
             images,
             BufferUsages::VERTEX | BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         )?;
-        let input = |label, contents| {
+        let input = |label, contents, usage| {
             device.create_buffer_init(&util::BufferInitDescriptor {
                 label: Some(label),
                 contents,
-                usage: BufferUsages::STORAGE,
+                usage: BufferUsages::STORAGE | usage,
             })
         };
-        let source = input("Skinning source vertices", vertices);
-        let weights = input("Skinning weights", weights);
+        let source = input("Skinning source vertices", vertices, BufferUsages::VERTEX);
+        let weights = input("Skinning weights", weights, BufferUsages::empty());
         let skin = self.bind(
             device,
             [source, weights],

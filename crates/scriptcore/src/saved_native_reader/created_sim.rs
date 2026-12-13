@@ -266,6 +266,13 @@ mod tests {
         assert!(queued.iter().all(|job| job.bytes.is_some()));
         assert_eq!(sim_models::assemble(&server, owner, &queued).built, 2);
         assert_eq!(guids(), [18, guid]);
+        // The menu can render its own Sim before the world has a location for it.
+        let private = reader::private_sim_frame(&[cancelled.guid, guid]).unwrap();
+        assert_eq!(private.len(), 1);
+        assert_eq!(private[0].guid, guid);
+        assert_eq!(private[0].rig, Some(RIG));
+        assert_eq!(private[0].world.unwrap()[3], [0.; 3]);
+        assert!(matches!(private[0].state, sim_models::State::Built(_)));
         let position = [3., 4., 5.];
         assert_eq!(
             reader::add_object_to_managers(guid, 77, position, [0., 0., 1.]),
@@ -332,6 +339,7 @@ mod tests {
         assert_eq!(reader::destroy_dynamic(guid), Some(true));
         assert_eq!(guids(), [18]);
         assert!(reader::sim_frame(23).unwrap().is_empty());
+        assert!(reader::private_sim_frame(&[guid]).unwrap().is_empty());
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
         for id in [guid, cancelled.guid] {

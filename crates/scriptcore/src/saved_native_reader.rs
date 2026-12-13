@@ -1845,17 +1845,39 @@ pub(super) fn has_scene_object(guid: u64) -> bool {
 
 #[cfg(native_stubs)]
 pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>> {
+    let private = crate::windows::scene::attached_objects();
+    sim_nodes(|reader, guid| {
+        if private.contains(&guid) || !scene_entry::visible(reader, guid) {
+            return None;
+        }
+        // Slot parents and global placement groups can change the rendering lot.
+        let placed = scene_entry::location(reader, guid).filter(|p| p.lot == lot)?;
+        let world = reader
+            .world
+            .world_pose(guid)
+            .map(|pose| [pose.x_axis(), pose.up, pose.z_axis(), pose.position]);
+        Some((placed.level, world))
+    })
+}
+
+#[cfg(native_stubs)]
+pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame::publish::Node>> {
+    let origin = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
+    let mut nodes = sim_nodes(|_, guid| objects.contains(&guid).then_some((0, Some(origin))))?;
+    nodes.sort_by_key(|node| objects.iter().position(|&guid| guid == node.guid));
+    Some(nodes)
+}
+
+#[cfg(native_stubs)]
+fn sim_nodes(
+    placement: impl Fn(&Reader, u64) -> Option<(i32, Option<[[f32; 3]; 4]>)>,
+) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let readers = READERS.lock().ok()?;
     let Some(reader) = readers.active.as_ref() else {
         return Some(Vec::new());
     };
-    // Sims can live in a global placement group. Their resolved location
-    // (including a slot parent) determines which lot currently owns the draw.
     Some(crate::sim_models::snapshot(reader.handle, |guid, state| {
-        if !scene_entry::visible(reader, guid) {
-            return None;
-        }
-        let placed = scene_entry::location(reader, guid).filter(|p| p.lot == lot)?;
+        let (level, world) = placement(reader, guid)?;
         let object = reader.world.handle_for_guid(guid)?;
         let handle = match state {
             crate::sim_models::State::Built(model) => model.frame_handle,
@@ -1864,11 +1886,8 @@ pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>
         Some(crate::sim_frame::publish::Node {
             guid,
             handle,
-            level: placed.level,
-            world: reader
-                .world
-                .world_pose(guid)
-                .map(|pose| [pose.x_axis(), pose.up, pose.z_axis(), pose.position]),
+            level,
+            world,
             rig: reader.animation_rigs.get(&guid).map(|&(rig, _)| rig),
             samples: reader
                 .components

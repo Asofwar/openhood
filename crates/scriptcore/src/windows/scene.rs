@@ -17,8 +17,37 @@ pub extern "system" fn oh_cas_enable_scene(sink: Option<Ready>) -> i32 {
 
 #[derive(Default)]
 pub(super) struct Scene {
-    objects: Vec<u64>,
-    head: Option<[f32; 2]>,
+    pub(super) objects: Vec<u64>,
+    pub(super) head: Option<[f32; 2]>,
+}
+
+impl Scene {
+    pub(super) fn draws_head(&self) -> bool {
+        self.head.is_some() && !self.objects.is_empty()
+    }
+}
+
+/// Visible viewport and its attached objects in scene order.
+pub(crate) struct HeadWindow {
+    pub handle: u32,
+    pub objects: Vec<u64>,
+    pub size: [f32; 2],
+    pub extent: [u32; 2],
+}
+
+/// Take a local snapshot before calling the actor visitor.
+pub(crate) fn head_windows() -> Vec<HeadWindow> {
+    super::hud::head_windows(&lock(&WINDOWS))
+}
+
+/// An object can be owned by only one scene, even if the window is hidden.
+pub(crate) fn attached_objects() -> Vec<u64> {
+    lock(&WINDOWS)
+        .windows
+        .values()
+        .filter_map(|window| window.scene.as_ref())
+        .flat_map(|scene| scene.objects.iter().copied())
+        .collect()
 }
 
 impl WindowRegistry {

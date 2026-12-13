@@ -27,6 +27,7 @@ pub(super) mod roads;
 mod roof_grid;
 pub(super) mod roofs;
 pub(super) mod room_lights;
+pub use room_lights::pie_menu_lights;
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;

@@ -90,6 +90,7 @@ pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> 
 struct LiveSceneSources {
     scene_draw: extern "system" fn() -> i32,
     sims: oh_scriptcore::sim_frame::VisitSimFrameV2,
+    heads: oh_scriptcore::sim_frame::VisitUiSimFrameV1,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
@@ -160,6 +161,7 @@ impl LiveSceneSources {
         Ok(Self {
             scene_draw,
             sims: sims::load(library)?,
+            heads: sims::private::load(library)?,
             created_models: created_models::load(library)?,
             slot_models: created_models::load_slots(library)?,
             particle_jet,
@@ -947,6 +949,14 @@ impl SavedSceneRenderer {
                 .as_deref()
                 .and_then(window::Viewport::selected_actor),
         )?;
+        if let (Some(viewport), Some((sources, _))) = (&mut viewport, live) {
+            viewport.heads = sims.prepare_heads(
+                sources.heads,
+                lot.asset_vfs(),
+                (&self.device, &self.queue),
+                &self.preview,
+            )?;
+        }
         let mut slots = live
             .map(|(sources, _)| created_models::read_slots(sources.slot_models, lot_id))
             .transpose()?

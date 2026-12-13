@@ -8,6 +8,8 @@ use anyhow::{ensure, Context, Result};
 
 use crate::installed_image::{installed_file, section, ImageSection, Section};
 
+mod camera;
+
 pub(super) struct Motion {
     pub head_rate: f32,
     pub eye_rate: f32,
@@ -43,6 +45,7 @@ impl Mask {
 }
 
 pub(super) struct Profile {
+    pub camera: Option<camera::Settings>,
     pub axes: [f32; 2],
     pub depth: f32,
     pub eye_limit: f32,
@@ -115,6 +118,8 @@ fn decode(text: &ImageSection, ro: &ImageSection, data: &ImageSection) -> Result
         "motion parameters",
     )?;
     Ok(Profile {
+        // Missing optics must not disable the independent pose controllers.
+        camera: camera::decode(ro, data, &refs).ok(),
         axes,
         depth,
         eye_limit,
@@ -236,6 +241,9 @@ mod tests {
     #[ignore = "reads only the installed executable's parameter tables"]
     fn identifies_a_single_profile_in_the_installed_image() -> Result<()> {
         let profile = load()?;
+        let camera = profile.camera.context("missing installed camera")?;
+        assert!(camera.for_flags(0x220).half_edge > camera.for_flags(0x204).half_edge);
+        assert!(camera.for_flags(0x104).lift > camera.for_flags(0x320).lift);
         assert!(profile.depth.is_finite() && profile.mask.radius > 0.);
         Ok(())
     }

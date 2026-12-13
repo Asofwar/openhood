@@ -23,6 +23,7 @@ mod bitmap;
 mod cursor;
 mod drawable;
 mod geometry;
+mod heads;
 mod mouse;
 mod portraits;
 #[cfg(test)]
@@ -203,6 +204,7 @@ struct Counts {
 pub(super) struct Layer {
     source: Source,
     portraits: portraits::Cache,
+    heads: heads::Textures,
     textures: HashMap<(Key, Key), Texture>,
     images: Vec<UiImageV1>,
     fonts: text::Fonts,
@@ -229,6 +231,7 @@ impl Layer {
         Self {
             source,
             portraits: Default::default(),
+            heads: Default::default(),
             textures: HashMap::new(),
             images: Vec::new(),
             fonts: Default::default(),
@@ -350,6 +353,18 @@ impl Frame<'_> {
             plane.local_clip = Rect::EVERYTHING;
         }
         let painter = self.painter.with_clip_rect(plane.clip);
+        if let Some(texture) = self.layer.heads.id(window.handle) {
+            let mut mesh = Mesh::with_texture(texture);
+            plane.quad(
+                &mut mesh,
+                plane.bounds(),
+                geometry::rect([0., 0., 1., 1.]),
+                tint(u32::MAX, window.color),
+            );
+            painter.add(mesh);
+            self.counts.images += 1;
+            return Ok(());
+        }
         let fill = tint(window.fill_color, window.color);
         if fill.a() > 0 {
             plane.fill(&painter, fill);

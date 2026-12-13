@@ -13,7 +13,7 @@ use glam::{Mat4, Vec3};
 use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
-    preview::{wgpu, PreviewRenderer, Skinning, SkinningPipeline},
+    preview::{wgpu, GpuMesh, PreviewRenderer, Skinning, SkinningPipeline},
 };
 use oh_scriptcore::sim_frame::{self as abi, SimActorV2, SimSampleV1, VisitSimFrameV2};
 use oh_ui::lot_data::viewer::OpenLot;
@@ -24,6 +24,7 @@ mod materials;
 mod model;
 pub(super) mod portrait;
 mod pose;
+pub(super) mod private;
 
 #[cfg(test)]
 mod installed;
@@ -60,8 +61,9 @@ struct Input {
 struct Collector<'a> {
     vfs: &'a Vfs,
     has_root: &'a dyn Fn(i32) -> bool,
-    active: &'a BTreeMap<u32, Actor>,
+    active: &'a dyn Fn(u32, u64) -> bool,
     inputs: BTreeMap<u32, Input>,
+    heads: Vec<(u32, abi::UiSimHeadV1)>,
     stats: Stats,
     error: Option<anyhow::Error>,
 }
@@ -69,15 +71,14 @@ struct Collector<'a> {
 extern "system" fn need_model(context: *mut c_void, guid: u64, handle: u32) -> i32 {
     // SAFETY: read_frame lends the collector for this synchronous visit only.
     let state = unsafe { &*context.cast::<Collector<'_>>() };
-    i32::from(
-        state
-            .active
-            .get(&handle)
-            .map_or(true, |actor| actor.guid != guid),
-    )
+    i32::from(!(state.active)(handle, guid))
 }
 
 extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
+    receive(context, actor, None);
+}
+
+fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const abi::UiSimHeadV1>) {
     // SAFETY: read_frame lends this context exclusively to one callback at a time.
     let state = unsafe { &mut *context.cast::<Collector<'_>>() };
     if state.error.is_some() {
@@ -86,7 +87,20 @@ extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: ScriptCore keeps this actor and all its arrays alive during the callback.
         let actor = unsafe { actor.as_ref() }.context("null saved Sim frame")?;
-        unsafe { state.push(actor) }.with_context(|| format!("saved Sim {:016X}", actor.guid))
+        if let Some(pointer) = head {
+            // SAFETY: the private visitor lends the descriptor alongside the actor.
+            let head = unsafe { pointer.as_ref() }.context("null Sim head descriptor")?;
+            if actor.status == abi::READY {
+                ensure!(
+                    head.window != 0
+                        && !head.extent.contains(&0)
+                        && head.size.iter().all(|n| n.is_finite() && *n > 0.),
+                    "invalid private Sim viewport"
+                );
+                state.heads.push((actor.handle, *head));
+            }
+        }
+        unsafe { state.push(actor) }.with_context(|| format!("Sim {:016X}", actor.guid))
     }));
     state.error = result
         .unwrap_or_else(|_| Err(anyhow::anyhow!("Sim frame callback panicked")))
@@ -115,11 +129,7 @@ impl Collector<'_> {
                     .map(|data| unsafe { model::Model::copy(data, self.vfs) })
                     .transpose()?;
                 ensure!(
-                    model.is_some()
-                        || self
-                            .active
-                            .get(&actor.handle)
-                            .is_some_and(|actor_in_cache| actor_in_cache.guid == actor.guid),
+                    model.is_some() || (self.active)(actor.handle, actor.guid),
                     "missing Sim model on initial upload"
                 );
                 let prev = self.inputs.insert(
@@ -150,8 +160,9 @@ fn read_frame(
     let mut collector = Collector {
         vfs,
         has_root,
-        active,
+        active: &|id, guid| active.get(&id).is_some_and(|actor| actor.guid == guid),
         inputs: BTreeMap::new(),
+        heads: Vec::new(),
         stats: Stats::default(),
         error: None,
     };
@@ -187,6 +198,7 @@ pub(super) type ParticleAnchors = BTreeMap<u64, (u32, [f32; 3])>;
 #[derive(Default)]
 pub(super) struct Scene {
     actors: BTreeMap<u32, Actor>,
+    private: private::Cache,
     pub(super) particle_anchors: ParticleAnchors,
     pipelines: Option<Pipelines>,
     current: Stats,
@@ -197,6 +209,49 @@ pub(super) struct Scene {
 struct Pipelines {
     skinning: SkinningPipeline,
     colors: Compositor,
+}
+
+impl Pipelines {
+    fn get<'a>(slot: &'a mut Option<Self>, device: &wgpu::Device) -> Result<&'a Self> {
+        if slot.is_none() {
+            *slot = Some(Self {
+                skinning: SkinningPipeline::new(device)?,
+                colors: Compositor::new(device, super::ASSET_BUDGET),
+            });
+        }
+        slot.as_ref().context("missing Sim pipelines")
+    }
+
+    fn upload(
+        &self,
+        guid: u64,
+        model: model::Model,
+        vfs: &Vfs,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+    ) -> Result<(Actor, GpuMesh)> {
+        let (materials, images) = model
+            .appearance
+            .upload(vfs, gpu, preview, &self.colors)
+            .with_context(|| format!("materials of Sim {guid:016X}"))?;
+        let (mesh, skin) = self.skinning.upload(
+            gpu.0,
+            preview,
+            &model.mesh,
+            (&materials, &images),
+            &model.influences,
+            model.rig.skeleton.joints().len() + 1,
+        )?;
+        let actor = Actor {
+            guid,
+            outfit: model.appearance.character.outfit_key,
+            center: Vec3::from_array(model.mesh.center),
+            rig: model.rig,
+            skin,
+            last: None,
+        };
+        Ok((actor, mesh))
+    }
 }
 
 struct Actor {
@@ -264,38 +319,12 @@ impl Scene {
                 stats.unplaced += 1;
                 continue;
             };
-            if self.pipelines.is_none() {
-                self.pipelines = Some(Pipelines {
-                    skinning: SkinningPipeline::new(gpu.0)?,
-                    colors: Compositor::new(gpu.0, super::ASSET_BUDGET),
-                });
-            }
-            let pipelines = self.pipelines.as_ref().context("missing Sim pipelines")?;
+            let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
             if let Some(model) = input.model {
-                let (materials, images) = model
-                    .appearance
-                    .upload(lot.asset_vfs(), gpu, preview, &pipelines.colors)
-                    .with_context(|| format!("materials of Sim {:016X}", input.guid))?;
-                let (mesh, skin) = pipelines.skinning.upload(
-                    gpu.0,
-                    preview,
-                    &model.mesh,
-                    (&materials, &images),
-                    &model.influences,
-                    model.rig.skeleton.joints().len() + 1,
-                )?;
+                let (actor, mesh) =
+                    pipelines.upload(input.guid, model, lot.asset_vfs(), gpu, preview)?;
                 lot.set_actor_mesh(id, mesh);
-                self.actors.insert(
-                    id,
-                    Actor {
-                        guid: input.guid,
-                        outfit: model.appearance.character.outfit_key,
-                        center: Vec3::from_array(model.mesh.center),
-                        rig: model.rig,
-                        skin,
-                        last: None,
-                    },
-                );
+                self.actors.insert(id, actor);
             }
             let actor = self
                 .actors

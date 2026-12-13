@@ -422,6 +422,9 @@ impl WindowRegistry {
 
     fn snapshot(&self, handle: u32, exists: &dyn Fn(&Tgi) -> bool) -> Option<Snapshot> {
         if let Some(window) = self.windows.get(&handle) {
+            if window.scene_manager {
+                return Some(Snapshot::default());
+            }
             if let Some(PropertyValue::Drawable(object)) = window.properties.get(&DRAWABLE_PROPERTY)
             {
                 return Some(self.drawable_layers(Control::read(window), object, None, exists));

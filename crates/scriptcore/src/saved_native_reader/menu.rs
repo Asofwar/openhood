@@ -156,6 +156,11 @@ pub fn pie_menu(guid: u64, age_gender_species: u32) -> Option<PieMenuV1> {
     parameters(guid, age_gender_species, profile::installed()?)
 }
 
+/// Resolve the installed camera fit for this outfit's age and species.
+pub(crate) fn camera(ags: u32) -> Option<crate::sim_frame::UiSimCameraV1> {
+    Some(profile::installed()?.camera.as_ref()?.for_flags(ags))
+}
+
 fn parameters(guid: u64, age_gender_species: u32, profile: &Profile) -> Option<PieMenuV1> {
     let mut readers = READERS.lock().ok()?;
     let reader = readers.active.as_mut()?;
