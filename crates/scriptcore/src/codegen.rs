@@ -315,6 +315,10 @@ fn native_forwarder(
             ("ScriptCore.GameUtils", "GameUtils_IsPausedImpl") => (
                 Scalar("i8"), &[], "crate::game_time::paused()",
             ),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_InvalidateHouseholdThumbnail") => (
+                Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32")],
+                "crate::household_thumbnails::invalidate(_arg0, _arg1, _arg2);",
+            ),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetProductImpl") => (
                 Scalar("u32"), &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")],
                 "crate::catalog_products::get(_arg0, _arg1, _arg2, _arg3)",
@@ -1201,6 +1205,9 @@ fn native_forwarder(
             ),
             ("ScriptCore.DownloadContent", "DownloadContent_IsAnyExportBinPackageHiddenImpl") => (
                 Scalar("i32"), &[], "i32::from(crate::download_content::export_bin::has_hidden())",
+            ),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_SetCallbacks") => (
+                Void, &[Pointer, Pointer], "crate::thumbnail_manager::set_callbacks(_arg0 as usize, _arg1 as usize);",
             ),
             ("ScriptCore.DownloadContent", "DownloadContent_SetSimSavedCallbackImpl") => (
                 Void, &[Pointer], "crate::download_content::set_sim_saved_callback(_arg0);",
@@ -3487,6 +3494,13 @@ mod tests {
                 "i32::from(crate::download_content::export_bin::has_hidden())",
             ),
             (
+                "ScriptCore.ThumbnailManager",
+                "ThumbnailManager_SetCallbacks",
+                "void",
+                json!([{"name":"prepare","kind":"ptr"},{"name":"pregenerate","kind":"ptr"}]),
+                "crate::thumbnail_manager::set_callbacks(_arg0 as usize, _arg1 as usize)",
+            ),
+            (
                 "ScriptCore.DownloadContent",
                 "DownloadContent_SetSimSavedCallbackImpl",
                 "void",
@@ -3672,6 +3686,17 @@ mod tests {
                 "ptr",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "lot_save_file_name(_arg0).cast_mut().cast()",
+            ),
+            (
+                "ScriptCore.ThumbnailManager",
+                "ThumbnailManager_InvalidateHouseholdThumbnail",
+                "void",
+                json!([
+                    {"name":"householdId", "kind":"u64"},
+                    {"name":"cacheId", "kind":"u64"},
+                    {"name":"sizeMask", "kind":"u32"},
+                ]),
+                "household_thumbnails::invalidate(_arg0, _arg1, _arg2)",
             ),
             (
                 "ScriptCore.UserToolUtils",

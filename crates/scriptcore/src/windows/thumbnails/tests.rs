@@ -158,6 +158,53 @@ fn only_the_same_world_and_cacheable_size_share_a_read() {
 }
 
 #[test]
+fn household_eviction_separates_reads_and_expires_with_the_world() -> Result<()> {
+    use oh_dbpf::{Package, PackageWriter};
+    let _serial = crate::saved_native_reader::TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut writer = PackageWriter::new();
+    let image = key(FIRST_IMAGE + 2, 0);
+    let others = [
+        key(FIRST_IMAGE + 1, 0),
+        key(FIRST_IMAGE + 2, 1),
+        key(0x0580_a2ce, 0),
+    ];
+    for k in [image].into_iter().chain(others) {
+        writer.add(k, b"packed", true)?;
+    }
+    let package = Arc::new(Package::from_bytes(writer.finish()?)?);
+    let mount = save_resource_scope::mount_saved_world(Arc::clone(&package), None, None)?;
+    let mut req = request();
+    req.source = key(0x0b3a_415e, 0);
+    let thumb = Thumbnail::new(0, req, &Sizes::default(), None).unwrap();
+    let mut jobs = Queue::new();
+    jobs.submit(1, &thumb, load);
+    jobs.invalidate(0, Arc::clone(&package), vec![image]);
+    jobs.submit(2, &thumb, load);
+    assert!(save_resource_scope::contains(&image));
+    assert_eq!(
+        jobs.drain(),
+        [
+            (vec![(1, 0)], State::Packed(Arc::from(b"packed".as_slice()))),
+            (vec![(2, 0)], State::NeedsRender),
+        ]
+    );
+    assert!(!save_resource_scope::contains(&image));
+    assert!(save_resource_scope::household_image_evicted(image));
+    assert!(others.iter().all(save_resource_scope::contains));
+    drop(mount);
+    let _remount = save_resource_scope::mount_saved_world(Arc::clone(&package), None, None)?;
+    assert!(save_resource_scope::contains(&image));
+    assert!(!save_resource_scope::household_image_evicted(image));
+    jobs.invalidate(0, package, vec![image]);
+    jobs.cancel_invalidations();
+    assert!(jobs.drain().is_empty());
+    assert!(save_resource_scope::contains(&image));
+    Ok(())
+}
+
+#[test]
 fn the_placeholder_survives_its_script_handle_and_its_references_are_released() {
     let mut registry = WindowRegistry::new();
     let placeholder = registry

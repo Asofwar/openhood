@@ -95,6 +95,8 @@ mod game_locale;
 mod game_time;
 mod graphics_rules;
 #[cfg(native_stubs)]
+mod household_thumbnails;
+#[cfg(native_stubs)]
 mod key_search;
 #[cfg(any(native_stubs, test))]
 mod lunar_cycle;
@@ -211,6 +213,8 @@ mod stopwatch;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod tasks;
+#[cfg(any(native_stubs, test))]
+mod thumbnail_manager;
 #[cfg(native_stubs)]
 mod time_controller;
 mod travel_settings;

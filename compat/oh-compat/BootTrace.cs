@@ -179,6 +179,9 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_has_frame_producer", ExactSpelling = true)]
         private static extern int HasSavedFrameProducer();
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_stop_thumbnails", ExactSpelling = true)]
+        private static extern void StopThumbnails();
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_update_sacs", ExactSpelling = true)]
         private static extern ulong UpdateSavedSacs();
 
@@ -292,7 +295,8 @@ namespace OpenHood.Compat
         /// <summary>Stops the driver and reports the number of live scheduler dispatches.</summary>
         public static long FinishSavedProfile()
         {
-            SavedProfileWorkload.Finish();
+            try { SavedProfileWorkload.Finish(); }
+            finally { StopThumbnails(); }
             long dispatches = liveDriver.Dispatches;
             liveDriver = null;
             FinishSavedTrace();
@@ -365,7 +369,12 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.CameraController");
             Construct(scriptCore, "ScriptCore.LoadSaveManager");
             if (SavedTaskResume.Enabled)
+            {
                 Construct(scriptCore, "ScriptCore.CacheManager");
+                // SimIFace captures this provider on first access. Changes to
+                // household membership invalidate its portrait during startup.
+                Construct(scriptCore, "ScriptCore.ThumbnailManager");
+            }
             if (SavedTaskResume.Enabled)
                 Construct(scriptCore, "ScriptCore.SACS");
             Construct(scriptCore, "ScriptCore.OnlineFeatures");

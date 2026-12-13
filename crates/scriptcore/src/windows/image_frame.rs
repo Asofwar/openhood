@@ -474,7 +474,9 @@ pub(crate) fn image_layers(handle: u32) -> Option<Vec<UiImageV1>> {
 }
 
 pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option<()>> {
-    if !FACTORY_IMAGE_TYPES.contains(&key.type_id) {
+    if !FACTORY_IMAGE_TYPES.contains(&key.type_id)
+        && !crate::save_resource_scope::household_image_evicted(key)
+    {
         if let Some((owner, _)) =
             crate::saved_native_reader::component_queries::thumbnail_template(0)
         {

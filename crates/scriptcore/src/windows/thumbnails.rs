@@ -8,6 +8,7 @@ use oh_dbpf::Tgi;
 use oh_formats::{audio_tuning::name_hash, objd, sim_presets, types};
 
 use super::{lock, ImageObject, WindowRegistry, WINDOWS};
+use crate::household_thumbnails::FIRST_IMAGE;
 use crate::parallel::{TickJobs, Ticket, WorkerPool};
 use crate::saved_native_reader::component_queries::{thumbnail_template, ThumbnailTemplate};
 use crate::{resources, save_resource_scope};
@@ -84,7 +85,7 @@ impl Sizes {
             0x0580_a2b4 => OBJECT,
             0x626f_60cc => 0x6283_ae8a,
             0xd84e_7fc4 | 0xf6a0_b710 => 0x8c8a_aca8,
-            0x6b6d_837c | 0x9a6b_ff0c => 0xae0b_beee,
+            FIRST_IMAGE | 0x9a6b_ff0c => 0xae0b_beee,
             0x56fe_4680 => 0x9a3a_ee83,
             0x0cc0_ec90 => return [200; 2],
             0xdc0_fb990 => return [64 << size; 2],
@@ -173,7 +174,7 @@ impl Request {
                 group = camera | self.index as u32;
                 0x0580_a2cc + size
             }
-            0x0b3a_415e => 0x6b6d_837c + size,
+            0x0b3a_415e => FIRST_IMAGE + size,
             0x0276_a838 | 0x02bd_69a0 => 0x56fe_4680 + size,
             0x436f_ee4c => 0xd84e_7fc4 + size,
             0x9a6b_ff0c | 0xf6a0_b710 | CUSTOM => key.type_id + size,
@@ -244,6 +245,9 @@ pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Resu
     if let Some(value) = save_resource_scope::with_resource(&key, &read)? {
         return Ok(Some(value));
     }
+    if save_resource_scope::household_image_evicted(key) {
+        return Ok(None);
+    }
     resources::installed_bytes(key)?
         .map(|bytes| read(&bytes))
         .transpose()
@@ -258,6 +262,11 @@ fn outfit_flags(bytes: &[u8]) -> Result<u32> {
 type Bytes = Result<Option<Arc<[u8]>>>;
 type Slot = (u32, usize);
 
+enum Completion {
+    Image(Bytes),
+    Invalidated,
+}
+
 fn load(owner: u32, key: Tgi) -> Bytes {
     anyhow::ensure!(
         thumbnail_template(0).is_some_and(|(current, _)| current == owner),
@@ -270,7 +279,8 @@ fn load(owner: u32, key: Tgi) -> Bytes {
 /// several images, but each script receives a distinct UI object.
 struct Queue {
     tick: u64,
-    jobs: TickJobs<Bytes>,
+    jobs: TickJobs<Completion>,
+    invalidations: Vec<Ticket>,
     shared: BTreeMap<(u32, Tgi), Ticket>,
     destinations: BTreeMap<Ticket, Vec<Slot>>,
 }
@@ -280,6 +290,7 @@ impl Queue {
         Self {
             tick: 0,
             jobs: TickJobs::new(Arc::new(WorkerPool::new(0))),
+            invalidations: Vec::new(),
             shared: BTreeMap::new(),
             destinations: BTreeMap::new(),
         }
@@ -293,7 +304,9 @@ impl Queue {
             let ticket = if let Some(ticket) = existing {
                 *ticket
             } else {
-                let ticket = self.jobs.submit(self.tick, 1, move || read(owner, key));
+                let ticket = self
+                    .jobs
+                    .submit(self.tick, 1, move || Completion::Image(read(owner, key)));
                 if variant.cache {
                     self.shared.insert((owner, key), ticket);
                 }
@@ -306,25 +319,66 @@ impl Queue {
         }
     }
 
+    fn invalidate(&mut self, owner: u32, package: Arc<oh_dbpf::Package>, keys: Vec<Tgi>) {
+        for &key in &keys {
+            self.shared.remove(&(owner, key));
+        }
+        // Sequential jobs run at drain in ticket order. Reads submitted after
+        // this command must not reuse the result of a read submitted before it.
+        let ticket = self.jobs.submit(self.tick, 1, move || {
+            if thumbnail_template(0).is_some_and(|(current, _)| current == owner) {
+                save_resource_scope::invalidate_household_images(&package, &keys);
+            }
+            Completion::Invalidated
+        });
+        self.invalidations.push(ticket);
+    }
+
+    fn cancel_invalidations(&mut self) {
+        for ticket in self.invalidations.drain(..) {
+            self.jobs.cancel(ticket);
+        }
+    }
+
     fn drain(&mut self) -> Vec<(Vec<Slot>, State)> {
         self.tick = self.tick.saturating_add(1);
         self.shared.clear();
+        self.invalidations.clear();
         self.jobs
             .drain_due(self.tick)
             .into_iter()
-            .map(|(ticket, result)| {
+            .filter_map(|(ticket, result)| {
                 let state = match result {
-                    Ok(Ok(Some(bytes))) => State::Packed(bytes),
-                    Ok(Ok(None)) => State::NeedsRender,
-                    Ok(Err(_)) | Err(_) => State::Failed,
+                    Ok(Completion::Invalidated) => return None,
+                    Ok(Completion::Image(Ok(Some(bytes)))) => State::Packed(bytes),
+                    Ok(Completion::Image(Ok(None))) => State::NeedsRender,
+                    Ok(Completion::Image(Err(_))) | Err(_) => State::Failed,
                 };
-                (self.destinations.remove(&ticket).unwrap_or_default(), state)
+                Some((self.destinations.remove(&ticket)?, state))
             })
             .collect()
     }
 }
 
 static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(|| Mutex::new(Queue::new()));
+
+fn queue() -> std::sync::MutexGuard<'static, Queue> {
+    QUEUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn invalidate_household_images(keys: Vec<Tgi>) {
+    if let (Some((owner, _)), Ok(Some(package))) =
+        (thumbnail_template(0), save_resource_scope::active_package())
+    {
+        queue().invalidate(owner, package, keys);
+    }
+}
+
+pub(crate) fn cancel_household_invalidations() {
+    queue().cancel_invalidations();
+}
 
 impl WindowRegistry {
     fn register_thumbnail(&mut self, mut image: Thumbnail) -> Option<u32> {
@@ -362,10 +416,7 @@ impl WindowRegistry {
 }
 
 pub(crate) fn process_thumbnails() {
-    let completed = QUEUE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .drain();
+    let completed = queue().drain();
     if !completed.is_empty() {
         lock(&WINDOWS).publish_thumbnails(completed);
     }
@@ -422,9 +473,7 @@ pub(crate) fn thumbnail_image(
         None
     };
     let thumbnail = Thumbnail::new(owner, request, Sizes::installed()?, replacement)?;
-    let mut queue = QUEUE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut queue = queue();
     let mut registry = lock(&WINDOWS);
     let handle = registry.register_thumbnail(thumbnail)?;
     if let ImageObject::Thumbnail(image) = &registry.images.get(&handle)?.source {
