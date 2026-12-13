@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn sim_saved_registration_replaces_and_clears_the_previous_delegate() {
+    let mut one = 1u8;
+    let mut two = 2u8;
+    for callback in [
+        std::ptr::from_mut(&mut one).cast(),
+        std::ptr::from_mut(&mut two).cast(),
+        std::ptr::null_mut(),
+    ] {
+        set_sim_saved_callback(callback);
+        assert_eq!(SIM_SAVED_CALLBACK.load(Ordering::Acquire), callback);
+    }
+}
+
+#[test]
 fn measured_objects_and_descriptions_share_one_stream_and_skip_occupied_ids() {
     let first = Source::measured();
     let replay = Source::measured();

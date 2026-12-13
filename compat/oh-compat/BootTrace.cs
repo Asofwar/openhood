@@ -358,6 +358,9 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.LocalizedStringService");
             Construct(scriptCore, "ScriptCore.EAText");
             Construct(scriptCore, "ScriptCore.NameGuidMapService");
+            // SimIFace caches the provider on first access. New Sim descriptions
+            // need it for ID allocation, including those created by pet genetics.
+            Construct(scriptCore, "ScriptCore.DownloadContent");
             Construct(scriptCore, "ScriptCore.GameUtils");
             Construct(scriptCore, "ScriptCore.CameraController");
             Construct(scriptCore, "ScriptCore.LoadSaveManager");
