@@ -30,6 +30,45 @@ fn handles(registry: &WindowRegistry) -> Vec<u32> {
 }
 
 #[test]
+fn client_resize_moves_a_nested_control_and_the_pointer_target_together() {
+    let mut registry = WindowRegistry::new();
+    let base = [0., 0., 1024., 768.];
+    registry.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some(base);
+    let layer = registry.add_native(0, UI_HIERARCHY[0].1, false).unwrap();
+    let panel = child(&mut registry, layer, base);
+    let control = child(&mut registry, panel, [960., 8., 1016., 64.]);
+    for (handle, anchor) in [(panel, 15), (control, 9)] {
+        let window = registry.windows.get_mut(&handle).unwrap();
+        window.set_requested_area(window.actual.unwrap());
+        window.procedures = true;
+        window.layouts.push(LayoutProc::Hud {
+            anchor,
+            dimensions: [1024., 768.],
+        });
+    }
+    let windows = Mutex::new(registry);
+    let mut previous = None;
+    for (width, height) in [(1024, 768), (1600, 900), (1280, 720), (1024, 768)] {
+        resolution::resize_with(&windows, &|_| {}, width, height);
+        let mut registry = lock(&windows);
+        let [_, _, w, h] = display_area(&registry).unwrap();
+        let centre = [w - 36., 36.];
+        let (items, _) = pointer_snapshot(&mut registry, [centre[0] / w, centre[1] / h]).unwrap();
+        assert_eq!(registry.cursor.pointer.unwrap().handle, control);
+        assert_eq!(items[0].window.size, [w, h]);
+        let painted = items[1].window;
+        assert_eq!(painted.root_size, [w, h]);
+        assert_eq!(painted.size, [56., 56.]);
+        assert_eq!(painted.corners[0], [w - 64., 8.]);
+        assert_eq!(painted.corners[2], [w - 8., 64.]);
+        if let Some(previous) = previous {
+            assert_ne!(window_at(&registry, previous), Some(control));
+        }
+        previous = Some(centre);
+    }
+}
+
+#[test]
 fn pointer_follows_frontmost_eligible_window_and_clipping_ancestors() {
     let mut registry = screen();
     let back = child(&mut registry, MAIN_WINDOW, [0., 0., 200., 120.]);

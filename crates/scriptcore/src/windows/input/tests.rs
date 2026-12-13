@@ -55,9 +55,11 @@ fn installed_time_and_portrait_controls_receive_pointer_events() -> Result<()> {
         let graph = parse_layout(&vfs.read(&entry)?)?;
         let mut r = WindowRegistry::new();
         r.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some([0., 0., 1366., 768.]);
+        let layer = r
+            .add_native(0, UI_HIERARCHY[0].1, false)
+            .context("HUD layer")?;
         let windows = Mutex::new(r);
-        build_layout(&windows, &|_| {}, &graph, Some(MAIN_WINDOW))
-            .context("HUD layout rejected")?;
+        build_layout(&windows, &|_| {}, &graph, Some(layer)).context("HUD layout rejected")?;
         let events = RefCell::new(Vec::new());
         let callback = |e: UiEvent| {
             events.borrow_mut().push(e);
@@ -67,41 +69,64 @@ fn installed_time_and_portrait_controls_receive_pointer_events() -> Result<()> {
             windows: &windows,
             callback: &callback,
         };
-        for id in ids {
-            let (handle, point) = {
-                let mut r = lock(&windows);
-                let h = r.child(MAIN_WINDOW, id, true).context("missing control")?;
-                let h = if id > 0xf000_0000 {
-                    r.child(h, 3, false).context("portrait button")?
-                } else {
-                    h
+        let mut original_sizes = BTreeMap::new();
+        for (width, height) in [
+            (1366, 768),
+            (1024, 768),
+            (1600, 900),
+            (1280, 720),
+            (1366, 768),
+        ] {
+            resolution::resize_with(&windows, &|_| {}, width, height);
+            let [_, _, width, height] = hud::display_area(&lock(&windows)).unwrap();
+            for id in ids.clone() {
+                let (handle, point) = {
+                    let mut r = lock(&windows);
+                    let h = r.child(MAIN_WINDOW, id, true).context("missing control")?;
+                    let h = if id > 0xf000_0000 {
+                        r.child(h, 3, false).context("portrait button")?
+                    } else {
+                        h
+                    };
+                    let w = r.windows.get_mut(&h).unwrap();
+                    assert_eq!(w.word_or(BUTTON_TYPE, 1), 3);
+                    assert_eq!(w.word_or(BUTTON_FLAGS, 0), 0);
+                    w.events.extend([DOWN, UP, CLICK]);
+                    let [l, t, right, bottom] = w.actual.context("button area")?;
+                    let size = [right - l, bottom - t];
+                    let original = original_sizes.entry(id).or_insert(size);
+                    assert_eq!(size, *original);
+                    let origin = r.window_to_screen(h, [0., 0.]).context("button origin")?;
+                    assert!(
+                        origin[0] >= 0.
+                            && origin[0] + size[0] <= width
+                            && origin[1] >= 0.
+                            && origin[1] + size[1] <= height,
+                        "control {id:x}: {origin:?}, {size:?} on {width}x{height}"
+                    );
+                    (
+                        h,
+                        r.window_to_screen(h, [(right - l) * 0.5, (bottom - t) * 0.5])
+                            .context("button position")?,
+                    )
                 };
-                let w = r.windows.get_mut(&h).unwrap();
-                assert_eq!(w.word_or(BUTTON_TYPE, 1), 3);
-                assert_eq!(w.word_or(BUTTON_FLAGS, 0), 0);
-                w.events.extend([DOWN, UP, CLICK]);
-                let [l, t, right, bottom] = w.actual.context("button area")?;
-                (
-                    h,
-                    r.window_to_screen(h, [(right - l) * 0.5, (bottom - t) * 0.5])
-                        .context("button position")?,
-                )
-            };
-            let hit = router.hit(point);
-            assert_eq!(hit, Some(handle), "control {id:x}, centre {point:?}");
-            let mut input = mouse(DOWN, point[0] / 1366.);
-            input.position[1] = point[1] / 768.;
-            router.pointer(input);
-            router.pointer(UiMouseV1 { kind: UP, ..input });
-            let sequence = events.take();
-            assert_eq!(
-                sequence
-                    .iter()
-                    .map(|e| (e.kind, e.window))
-                    .collect::<Vec<_>>(),
-                [(DOWN, handle), (UP, handle), (CLICK, handle)],
-                "control {id:x}, centre {point:?}"
-            );
+                let hit = router.hit(point);
+                assert_eq!(hit, Some(handle), "control {id:x}, centre {point:?}");
+                let mut input = mouse(DOWN, point[0] / width);
+                input.position[1] = point[1] / height;
+                assert!(lock(&windows).hud_press(input.position));
+                router.pointer(input);
+                router.pointer(UiMouseV1 { kind: UP, ..input });
+                let sequence = events.take();
+                assert_eq!(
+                    sequence
+                        .iter()
+                        .map(|e| (e.kind, e.window))
+                        .collect::<Vec<_>>(),
+                    [(DOWN, handle), (UP, handle), (CLICK, handle)],
+                    "control {id:x}, centre {point:?}"
+                );
+            }
         }
     }
     Ok(())

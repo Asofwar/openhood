@@ -28,13 +28,21 @@ fn key(button: PointerButton) -> (i32, i32) {
 }
 
 impl Layer {
-    /// Keep the camera out of drags that started on a HUD control, including
-    /// the release frame. The window manager owns the actual capture state.
-    pub(in crate::saved_scene) fn queue_mouse(
+    /// The script owner has published the new display mode and released the
+    /// render target. Resize before the first press uses the hit-test tree.
+    pub(in crate::saved_scene) fn begin_frame(
         &mut self,
         ui: &egui::Ui,
         viewport: Rect,
     ) -> Result<bool> {
+        let pixels = viewport.size() * ui.ctx().pixels_per_point();
+        (self.source.resize)(pixels.x.round() as u32, pixels.y.round() as u32);
+        self.queue_mouse(ui, viewport)
+    }
+
+    /// Keep the camera out of drags that started on a HUD control, including
+    /// the release frame. The window manager owns the actual capture state.
+    fn queue_mouse(&mut self, ui: &egui::Ui, viewport: Rect) -> Result<bool> {
         let Some(queue) = self.source.queue_mouse else {
             return Ok(false);
         };

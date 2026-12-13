@@ -7,6 +7,7 @@ use oh_dbpf::{PackageWriter, Tgi};
 
 use super::*;
 
+const HOOK: &str = "test_action";
 const LAYOUT: Tgi = Tgi {
     type_id: 0x025c_95b6,
     group: 0,
@@ -50,6 +51,14 @@ fn reads_a_live_layout_and_png_from_the_loaded_bridge() -> Result<()> {
     let mut package = PackageWriter::new();
     package.add(LAYOUT, XML, true)?;
     package.add(PNG, &png, false)?;
+    let trigger = Tgi {
+        type_id: 0xf0ff_5598,
+        group: 0,
+        instance: HOOK.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte)
+        }),
+    };
+    package.add(trigger, b"<test/>", false)?;
     fs::write(data.join("fixture.package"), package.finish()?)?;
 
     // Both XML_RESOURCES and the UI registry live until process exit.
@@ -94,6 +103,9 @@ fn exercise_native() -> Result<()> {
         let enable = dll.get::<extern "system" fn(Option<Parser>) -> i32>(b"oh_xml_enable")?;
         let init = dll.get::<extern "system" fn()>(b"UIManager_InitUIHierarchyImpl")?;
         let root = dll.get::<extern "system" fn() -> u32>(b"UIManager_GetMainWindowImpl")?;
+        let hook = dll.get::<unsafe extern "system" fn(u32, *const u16, i32, i32, i32) -> u32>(
+            b"UIManager_AddTriggerHookImpl",
+        )?;
         let load = dll.get::<extern "system" fn(u64, u32, u32, u32) -> u32>(
             b"UIManager_LoadLayoutAndAddToWindowImpl",
         )?;
@@ -103,6 +115,11 @@ fn exercise_native() -> Result<()> {
             dll.get::<extern "system" fn(u32, u32, u32)>(b"UIManager_SetUInt32PropertyImpl")?;
         ensure!(enable(Some(unused)) == 1, "cannot mount UI fixture");
         init();
+        let name: Vec<_> = HOOK.encode_utf16().chain([0]).collect();
+        ensure!(
+            hook(root(), name.as_ptr(), 0, 0, 0) != 0,
+            "cannot install the root hook"
+        );
         let layout = load(LAYOUT.instance, LAYOUT.group, LAYOUT.type_id, root());
         ensure!(layout != 0, "cannot load the UI fixture");
         (get(layout, 1), set)
@@ -112,6 +129,7 @@ fn exercise_native() -> Result<()> {
     let ctx = egui::Context::default();
     let mut layer = Layer::new(source);
     let output = paint(&ctx, &mut layer)?;
+    verify_client_geometry(&dll, window)?;
     assert_eq!(layer.last.unwrap().images, 1);
     let key = Key {
         type_id: PNG.type_id,
@@ -132,12 +150,52 @@ fn exercise_native() -> Result<()> {
         })
         .context("no PNG mesh was sent to epaint")?;
     assert_eq!(mesh.vertices.len(), 4);
-    assert_eq!(mesh.vertices[0].pos, egui::pos2(20., 10.));
-    assert_eq!(mesh.vertices[2].pos, egui::pos2(120., 60.));
+    // The live client supersedes the profile's 640x360 initial area.
+    // The unanchored 200x100 image retains its original pixel extent.
+    assert_eq!(mesh.vertices[0].pos, egui::pos2(40., 20.));
+    assert_eq!(mesh.vertices[2].pos, egui::pos2(240., 120.));
     assert_eq!(mesh.vertices[0].color.a(), 128);
     set(window, 0xeec1_b000, 0x12);
     let _ = paint(&ctx, &mut layer)?;
     assert_eq!(layer.last.unwrap().images, 0);
     assert!(layer.textures.is_empty());
+    Ok(())
+}
+
+fn verify_client_geometry(dll: &libloading::Library, window: u32) -> Result<()> {
+    // SAFETY: the signatures are those of the generated DLL. Each borrowed
+    // rectangle and point is backed by the exact number of writable floats.
+    unsafe {
+        let root = dll.get::<extern "system" fn() -> u32>(b"UIManager_GetMainWindowImpl")?();
+        let child =
+            dll.get::<extern "system" fn(u32, u32, i8) -> u32>(b"UIManager_GetChildByIDImpl")?;
+        let release = dll.get::<extern "system" fn(u32)>(b"UIManager_DestroyWindowImpl")?;
+        let area = dll
+            .get::<unsafe extern "system" fn(u32, *mut c_void)>(b"UIManager_GetPhysicalAreaImpl")?;
+        let transform = dll.get::<unsafe extern "system" fn(u32, *mut c_void, *mut c_void, i32)>(
+            b"UIManager_WindowScreenTransformImpl",
+        )?;
+        let top = child(root, 0x0372_d500, 0);
+        ensure!(top != 0, "missing top UI layer");
+        let mut rect = [-1.0_f32; 4];
+        area(top, rect.as_mut_ptr().cast());
+        assert_eq!(rect, [0., 0., 320., 180.]);
+        release(top);
+        area(window, rect.as_mut_ptr().cast());
+        assert_eq!(rect, [40., 20., 240., 120.]);
+        area(u32::MAX, rect.as_mut_ptr().cast());
+        assert_eq!(rect, [40., 20., 240., 120.]);
+        let mut point = [7.0_f32, 9.];
+        let mut output = [0.0_f32; 2];
+        for (handle, expected) in [(root, [7., 9.]), (window, [47., 29.])] {
+            transform(
+                handle,
+                point.as_mut_ptr().cast(),
+                output.as_mut_ptr().cast(),
+                1,
+            );
+            assert_eq!(output, expected);
+        }
+    }
     Ok(())
 }

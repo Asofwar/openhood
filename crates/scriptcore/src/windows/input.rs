@@ -85,11 +85,7 @@ impl Router<'_> {
         if !r.registered(event.window, event.kind) {
             return None;
         }
-        for handle in [event.window, event.source, event.destination] {
-            if handle != 0 {
-                r.retain_result(Some(handle));
-            }
-        }
+        r.retain_event(event);
         drop(r);
         Some((self.callback)(event))
     }

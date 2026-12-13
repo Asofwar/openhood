@@ -12,9 +12,9 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
 use oh_scriptcore::{
     ui_frame::{
-        QueueUiMouseV1, UiCursorV1, UiWindowV1, VisitUiFontV1, VisitUiFrameV1,
-        VisitUiPointerFrameV1, QUEUE_UI_MOUSE_SYMBOL_V1, UI_FONT_SYMBOL_V1, UI_FRAME_SYMBOL_V1,
-        UI_POINTER_FRAME_SYMBOL_V1,
+        QueueUiMouseV1, ResizeUiV1, UiCursorV1, UiWindowV1, VisitUiFontV1, VisitUiFrameV1,
+        VisitUiPointerFrameV1, QUEUE_UI_MOUSE_SYMBOL_V1, RESIZE_UI_SYMBOL_V1, UI_FONT_SYMBOL_V1,
+        UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
     },
     ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
 };
@@ -33,6 +33,7 @@ use bitmap::Bitmap;
 use geometry::{tint, Plane};
 
 pub(super) struct Source {
+    resize: ResizeUiV1,
     windows: VisitUiFrameV1,
     font: Option<VisitUiFontV1>,
     pointer: Option<VisitUiPointerFrameV1>,
@@ -48,6 +49,9 @@ impl Source {
         // Each versioned callback ABI is shared with oh-scriptcore.
         unsafe {
             Ok(Self {
+                resize: *library
+                    .get::<ResizeUiV1>(RESIZE_UI_SYMBOL_V1)
+                    .context("find the live UI client resize callback")?,
                 windows: *library
                     .get::<VisitUiFrameV1>(UI_FRAME_SYMBOL_V1)
                     .context("find the live UI window visitor")?,
@@ -149,6 +153,7 @@ impl Source {
             ui_frame::UiFrameSinkV1,
             ui_image_frame::{UiImageBytesSinkV1, UiImageSinkV1},
         };
+        extern "system" fn resize(_: u32, _: u32) {}
         extern "system" fn windows(_: Option<UiFrameSinkV1>, _: *mut c_void) -> i32 {
             0
         }
@@ -165,6 +170,7 @@ impl Source {
             -1
         }
         Self {
+            resize,
             windows,
             font: None,
             pointer: None,
