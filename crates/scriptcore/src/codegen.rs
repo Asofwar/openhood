@@ -2097,6 +2097,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u32"), Scalar("u64"), Pointer],
                 "unsafe { crate::saved_native_reader::ponds::pond_info(_arg0, _arg1, _arg2) }",
             ),
+            ("ScriptCore.World", "World_HasAnyRoofOrFloorAbovePosImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::roof_above::at_position(crate::native::read_vector3(_arg0.0))",
+            ),
             ("ScriptCore.World", "World_HasAnySnowAtPoint") => (
                 Scalar("i8"), &[AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::snow::has_any_snow(crate::native::read_vector3(_arg0.0))",
@@ -3025,6 +3029,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 | ("ScriptCore.World", "World_CanSeeObjectImpl", 0)
                                 | ("ScriptCore.World", "World_GetPondAtPoint", 1)
                                 | ("ScriptCore.World", "World_FindGoodLocation", 1)
+                                | ("ScriptCore.World", "World_HasAnyRoofOrFloorAbovePosImpl", 0)
                                 | ("ScriptCore.World", "World_HasAnySnowAtPoint", 0)
                         )
                     {
@@ -3790,6 +3795,13 @@ mod tests {
                 "ptr",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "LotText::AddressKey)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_HasAnyRoofOrFloorAbovePosImpl",
+                "i8",
+                json!([{"name":"position","kind":"aggregate:12"}]),
+                "roof_above::at_position(crate::native::read_vector3(_arg0.0))",
             ),
             (
                 "ScriptCore.World",

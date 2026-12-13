@@ -1,0 +1,86 @@
+//! Vertical shelter at a world position.
+
+use oh_dbpf::Package;
+
+use super::{lot_queries, record_unimplemented, snow, READERS};
+use crate::{
+    rain_puddles::part_centre,
+    roof_volumes::outline,
+    route_plan::Unsupported,
+    route_search::{
+        height::foundation::sector_mask,
+        world_lot::{LotPoint, LotView},
+    },
+};
+
+#[cfg(test)]
+mod tests;
+
+fn covered(lot: &LotView, point: LotPoint, package: &Package) -> Result<bool, Unsupported> {
+    let level = i32::from(lot.nearest_level(point, false)? as i8);
+    if level < -1 {
+        return Ok(true);
+    }
+    let [width, depth, layers] = lot.grid_dimensions()?;
+    let tile = [point.x, point.z].map(|v| i32::from(v.floor() as i32 as i8));
+    let Some(layer) = lot
+        .layer(level)
+        .filter(|_| (0..width as i32).contains(&tile[0]) && (0..depth as i32).contains(&tile[1]))
+    else {
+        return Ok(level < 0);
+    };
+    let sector = sector_mask([point.x, point.z].map(|v| v - v.floor()));
+    let top = level
+        .checked_add(i32::try_from(layers - layer - 1).map_err(|_| Unsupported)?)
+        .ok_or(Unsupported)?;
+    let centre = part_centre(tile, sector);
+    let mut roofs =
+        outline::Roofs::read(package, lot.id, [width, depth]).map_err(|_| Unsupported)?;
+    for floor in level..=top {
+        let above = floor > level;
+        if (above && lot.floor_in_sectors(tile, floor, sector)?)
+            || roofs
+                .covers(centre, floor, above)
+                .map_err(|_| Unsupported)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn inside_circle(point: LotPoint, centre: LotPoint) -> bool {
+    (point.x - centre.x).powi(2) + (point.z - centre.z).powi(2)
+        < snow::GREENHOUSE_RADIUS * snow::GREENHOUSE_RADIUS
+}
+
+pub(crate) fn at_position(position: [f32; 3]) -> i8 {
+    let query = || {
+        let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
+        let readers = READERS.lock().map_err(|_| Unsupported)?;
+        let Some(reader) = readers.active.as_ref() else {
+            return Ok(false);
+        };
+        let package = package.as_deref().ok_or(Unsupported)?;
+        lot_queries::with_world(reader, Some(package), |world| {
+            let Some(lot) = world.lot_containing(position[0], position[2])? else {
+                return Ok(false);
+            };
+            let point = lot.local(position);
+            if covered(lot, point, package)? {
+                return Ok(true);
+            }
+            // Greenhouses use the actual local position, not the sector centre.
+            Ok(crate::resources::installed_product_flags() & 0x8000 != 0
+                && snow::greenhouse_center(reader, lot.id)
+                    .is_some_and(|centre| inside_circle(point, lot.local(centre))))
+        })
+    };
+    match query() {
+        Ok(value) => i8::from(value),
+        Err(_) => {
+            record_unimplemented("World_HasAnyRoofOrFloorAbovePosImpl");
+            0
+        }
+    }
+}

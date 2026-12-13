@@ -4,7 +4,7 @@ use super::{manager_for_position, ponds::SavedWater, record_unimplemented, Reade
 use crate::weather::index;
 
 /// Radius of the snow-free circle around a lot's greenhouse.
-const GREENHOUSE_RADIUS: f32 = 23.;
+pub(super) const GREENHOUSE_RADIUS: f32 = 23.;
 /// Snow amounts at or below this leave the ground bare.
 const SNOW_EPSILON: f32 = 1.2e-7;
 /// Frost above this counts as snow cover.
@@ -18,11 +18,11 @@ fn snowy() -> bool {
         && (values[index::SNOW].abs() > SNOW_EPSILON || values[index::FROST] > FROST_THRESHOLD)
 }
 
-/// The lot's greenhouse circle holds the point. A lot keeps one circle,
+/// The lot's greenhouse centre in world space. A lot keeps one circle,
 /// around the greenhouse added to it last: saved objects join in save
 /// order when the world loads, objects created since then after them in
 /// the order they joined their lot.
-fn in_greenhouse(reader: &Reader, lot: u64, [x, _, z]: [f32; 3]) -> bool {
+pub(super) fn greenhouse_center(reader: &Reader, lot: u64) -> Option<[f32; 3]> {
     let mut last: Option<((u8, u64), u64)> = None;
     for (index, object) in reader.world.iter().enumerate() {
         let dynamic = reader.dynamic.get(&object.guid);
@@ -48,10 +48,13 @@ fn in_greenhouse(reader: &Reader, lot: u64, [x, _, z]: [f32; 3]) -> bool {
         }
     }
     last.and_then(|(_, guid)| reader.world.world_pose(guid))
-        .is_some_and(|pose| {
-            let [cx, _, cz] = pose.position;
-            (x - cx).powi(2) + (z - cz).powi(2) < GREENHOUSE_RADIUS * GREENHOUSE_RADIUS
-        })
+        .map(|pose| pose.position)
+}
+
+fn in_greenhouse(reader: &Reader, lot: u64, [x, _, z]: [f32; 3]) -> bool {
+    greenhouse_center(reader, lot).is_some_and(|[cx, _, cz]| {
+        (x - cx).powi(2) + (z - cz).powi(2) < GREENHOUSE_RADIUS * GREENHOUSE_RADIUS
+    })
 }
 
 /// `World_HasAnySnowAtPoint`: whether snow lies at a world point. Without
