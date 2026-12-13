@@ -443,12 +443,16 @@ fn particle_frame() -> Option<(
             .keys()
             .any(|&guid| reader.world.effect(guid).is_some_and(Effect::started));
         for (&guid, instance) in &reader.particle_scene.instances {
-            if reader.world.effect(guid).is_some_and(Effect::started)
+            let effect = reader.world.effect(guid);
+            if effect.is_some_and(Effect::started)
                 && (reader.world.world_pose(guid).is_none()
                     || reader.particle_scene.view.is_none()
                     || instance.frame_error.is_some())
             {
                 incomplete = true;
+                continue;
+            }
+            if effect.is_some_and(|e| e.hidden) {
                 continue;
             }
             let object = reader

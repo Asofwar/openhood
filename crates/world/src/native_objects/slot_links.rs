@@ -111,6 +111,7 @@ impl NativeObjects {
             let world = self.saved_world_transform(guid)?;
             self.replace_saved_transform(guid, world, world)?;
             self.links.remove(guid, parent);
+            self.reset_parent_visibility(guid);
         }
         Some(true)
     }

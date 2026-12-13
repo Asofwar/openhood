@@ -158,7 +158,7 @@ mod tests {
             true,
             Appearance {
                 model_source: Some(visual),
-                ..Appearance::from_catalog(true, false)
+                ..Appearance::from_catalog(true, true)
             },
         )
     }
@@ -283,9 +283,19 @@ mod tests {
         reader::add_object_to_scene(guid);
         pump();
         assert_eq!(reader::object_manager_id(guid), 77);
-        reader::set_dynamic_hidden(guid, 1);
+        let hide = |flags| {
+            reader::set_object_hidden(guid, flags);
+            let mut readers = READERS.lock().unwrap();
+            readers
+                .active
+                .as_mut()
+                .unwrap()
+                .world
+                .advance_material_blends(0.);
+        };
+        hide(1);
         assert!(reader::sim_frame(23).unwrap().is_empty());
-        reader::set_dynamic_hidden(guid, 0);
+        hide(0);
         let nodes = reader::sim_frame(23).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].rig, Some(RIG));

@@ -55,6 +55,62 @@ fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
 
 #[cfg(native_stubs)]
 #[test]
+fn parent_visibility_keeps_self_hiding_and_footprint_registration_independent() -> anyhow::Result<()>
+{
+    use super::super::{
+        object_hidden_flags, reset_parent_visibility, scene_entry, set_object_hidden,
+    };
+    use crate::footprints::SavedFootprint;
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut rider = object(RIDER, Some(1));
+    rider.spatial.footprint = true;
+    let mut world = NativeObjects::from_saved([object(1, None), rider])?;
+    let model = Appearance::from_catalog(true, true);
+    world.restore_appearance(1, model.with_saved_visibility(0x810));
+    world.restore_appearance(RIDER, model);
+    let mounted =
+        SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    mounted.set_footprints(std::collections::HashMap::from([(
+        RIDER,
+        SavedFootprint {
+            registered: true,
+            angle: None,
+            resources: [None; 2],
+            states: Default::default(),
+        },
+    )]))?;
+    let visible = || {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.world.advance_material_blends(0.);
+        scene_entry::visible(reader, RIDER)
+    };
+    assert!(visible());
+    assert_eq!(object_hidden_flags(1), 1);
+    reset_parent_visibility(RIDER);
+    assert!(!visible());
+    assert_eq!(object_hidden_flags(RIDER), 0);
+    set_object_hidden(RIDER, u32::MAX);
+    assert_eq!(object_hidden_flags(RIDER), 3);
+    set_object_hidden(1, 0);
+    assert!(!visible());
+    set_object_hidden(RIDER, 2);
+    assert_eq!(object_hidden_flags(RIDER), 2);
+    assert!(visible());
+    set_object_hidden(RIDER, 4);
+    assert_eq!(object_hidden_flags(RIDER), 1);
+    assert!(!visible());
+    reset_parent_visibility(0);
+    set_object_hidden(0, u32::MAX);
+    assert_eq!(object_hidden_flags(0), 0);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[cfg(native_stubs)]
+#[test]
 fn object_location_fields_follow_the_root_across_managers_and_detach() -> anyhow::Result<()> {
     use super::super::{
         object_level, object_location, object_lot_id, object_manager_id, object_room_id,

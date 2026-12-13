@@ -52,7 +52,7 @@ pub(crate) struct SavedWorldRouting {
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
     stale_shapes: HashSet<u64>,
-    /// Owners whose shapes left the navigation spaces with their object manager.
+    /// Owners whose shapes left the navigation spaces with their object manager or footprint.
     removed_owners: HashSet<u64>,
     /// Rebuilt first-group outlines in lot coordinates, by lot and shape index.
     outlines: HashMap<(u64, u32), Outline>,
@@ -219,6 +219,22 @@ impl SavedWorldRouting {
     /// The owner's shapes left the navigation spaces.
     pub(super) fn owner_removed(&self, owner: u64) -> bool {
         self.removed_owners.contains(&owner)
+    }
+
+    /// Hiding a footprint suspends its shapes without discarding the saved
+    /// outlines needed to register the same footprint again.
+    pub(super) fn set_footprint_registration(&mut self, owner: u64, enabled: bool) {
+        if enabled {
+            if self.removed_owners.remove(&owner)
+                && !self.stale_shapes.contains(&owner)
+                && !self.refresh_world_owner(owner)
+            {
+                self.mark_shapes_stale(owner);
+            }
+        } else if self.removed_owners.insert(owner) {
+            self.invalidate_world_owner(owner);
+            self.blockers.resolved(owner);
+        }
     }
 
     pub(super) fn modular_stair(

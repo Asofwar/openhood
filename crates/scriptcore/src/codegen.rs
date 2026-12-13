@@ -1706,7 +1706,11 @@ fn native_forwarder(
             ),
             ("ScriptCore.World", "World_ObjectSetHiddenFlags") => (
                 Void, &[Scalar("u64"), Scalar("u32")],
-                "crate::saved_native_reader::set_dynamic_hidden(_arg0, _arg1);",
+                "crate::saved_native_reader::set_object_hidden(_arg0, _arg1);",
+            ),
+            ("ScriptCore.World", "World_ObjectResetParentVisibilityFlags") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::reset_parent_visibility(_arg0);",
             ),
             ("ScriptCore.World", "World_ObjectSetModel") => (
                 Void, &[Scalar("u64"), AbiKind::WideString, Scalar("u32")],
@@ -1742,7 +1746,7 @@ fn native_forwarder(
             ),
             ("ScriptCore.World", "World_ObjectGetHiddenFlags") => (
                 Scalar("u32"), &[Scalar("u64")],
-                "crate::saved_native_reader::dynamic_hidden(_arg0)",
+                "crate::saved_native_reader::object_hidden_flags(_arg0)",
             ),
             ("ScriptCore.World", "World_ObjectSetPosition") => (
                 Void, &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
@@ -2528,6 +2532,25 @@ mod tests {
             ],
             "error": null
         })
+    }
+
+    #[test]
+    fn forwards_parent_visibility_reset_with_a_full_object_id() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common",
+            "World_ObjectResetParentVisibilityFlags",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([{"name":"guid", "kind":"u64"}]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::saved_native_reader::reset_parent_visibility(_arg0);"));
+        declaration["arguments"][0]["kind"] = json!("u32");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]

@@ -1,0 +1,129 @@
+//! VisualState visibility gates and the messages to attached objects.
+
+use super::{Appearance, ModelDrawState, NativeObjects, SceneAction, SceneMessage};
+use crate::native_objects::effect::Effect;
+use crate::native_objects::NativeObjectState;
+
+const OWN: u16 = 1;
+const PARENT: u16 = 0x10;
+const INHERITED_MASK: u16 = OWN | 8 | PARENT | 0x20;
+const SCENE: u16 = 0x800;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Flags(u16);
+
+impl Flags {
+    pub(super) fn catalog() -> Self {
+        Self(INHERITED_MASK | SCENE)
+    }
+
+    pub(super) fn own(self) -> bool {
+        self.0 & OWN != 0
+    }
+
+    fn inherited(self) -> bool {
+        self.0 & INHERITED_MASK == INHERITED_MASK
+    }
+
+    pub(super) fn shown(self) -> bool {
+        self.inherited() && self.0 & SCENE != 0
+    }
+}
+
+impl Appearance {
+    pub(in crate::native_objects) fn scene_hidden(&self) -> bool {
+        self.visual.is_some_and(|v| !v.visibility.shown())
+    }
+
+    /// Version eight preserves the object's own, parent and scene bits.
+    /// Two other gates always open when the object loads.
+    pub fn with_saved_visibility(mut self, flags: u16) -> Self {
+        if let Some(visual) = &mut self.visual {
+            visual.visibility = Flags((flags & (OWN | PARENT | SCENE)) | 8 | 0x20);
+        }
+        self
+    }
+}
+
+impl NativeObjects {
+    fn visibility(&self, guid: u64) -> Option<Flags> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        Some(self.world.get::<Appearance>(entity)?.visual?.visibility)
+    }
+
+    /// The script getter only sees the object's own gate.
+    pub fn object_hidden(&self, guid: u64) -> bool {
+        self.visibility(guid).is_some_and(|v| !v.own())
+    }
+
+    /// Changes visibility without affecting slot occupancy or footprint registration.
+    pub fn set_object_visible(&mut self, guid: u64, shown: bool) -> bool {
+        self.change_visibility(guid, OWN, shown)
+    }
+
+    /// Recheck the immediate Transform parent. Missing VisualState on the
+    /// parent opens this gate, even when a more distant ancestor is hidden.
+    pub fn reset_parent_visibility(&mut self, guid: u64) -> bool {
+        let Some(transform) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.get(h)?.transform)
+        else {
+            return false;
+        };
+        let shown = transform
+            .parent
+            .and_then(|parent| self.visibility(parent.guid))
+            .map_or(true, Flags::inherited);
+        self.change_visibility(guid, PARENT, shown)
+    }
+
+    fn change_visibility(&mut self, guid: u64, gate: u16, shown: bool) -> bool {
+        let mut pending = vec![(guid, gate, shown)];
+        let mut changed = false;
+        while let Some((owner, bit, open)) = pending.pop() {
+            let Some(entity) = self
+                .handle_for_guid(owner)
+                .and_then(|h| self.entity_for_handle(h))
+            else {
+                continue;
+            };
+            let flags = {
+                let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
+                    continue;
+                };
+                let Some(visual) = &mut appearance.visual else {
+                    continue;
+                };
+                if (visual.visibility.0 & bit != 0) == open {
+                    continue;
+                }
+                visual.visibility.0 ^= bit;
+                visual.visibility
+            };
+            changed = true;
+            let Some(mut state) = self.world.get_mut::<NativeObjectState>(entity) else {
+                continue;
+            };
+            state.spatial.query_visible = flags.own();
+            let slots = state.has_slots();
+            if self.world.get::<ModelDrawState>(entity).is_some()
+                || self.world.get::<Effect>(entity).is_some()
+            {
+                self.material_messages.push_back(SceneMessage {
+                    entity,
+                    action: SceneAction::Visibility(flags.shown()),
+                });
+            }
+            if slots {
+                pending.extend(
+                    self.children(owner)
+                        .map(|c| (c.guid, PARENT, flags.inherited())),
+                );
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
+        changed
+    }
+}

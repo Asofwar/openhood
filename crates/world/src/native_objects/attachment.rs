@@ -89,6 +89,9 @@ impl NativeObjects {
             self.links.attach(guid, parent);
         }
         self.world.entity_mut(entity).insert(slot);
+        if changed {
+            self.reset_parent_visibility(guid);
+        }
         changed
     }
 

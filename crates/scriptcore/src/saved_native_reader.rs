@@ -1903,8 +1903,6 @@ struct DynamicObject {
     #[cfg(native_stubs)]
     has_transform: bool,
     #[cfg(native_stubs)]
-    hidden: u32,
-    #[cfg(native_stubs)]
     disallow_hiding: bool,
     #[cfg(native_stubs)]
     scene_floor: Option<([f32; 3], SavedPlacedLocation)>,
@@ -2913,25 +2911,40 @@ pub(crate) fn move_object_to_manager(guid: u64, destination: u64) {
 }
 
 #[cfg(native_stubs)]
-pub(crate) fn set_dynamic_hidden(guid: u64, flags: u32) {
+pub(crate) fn reset_parent_visibility(guid: u64) {
     if let Ok(mut readers) = READERS.lock() {
-        if let Some(dynamic) = readers
-            .active
-            .as_mut()
-            .and_then(|reader| reader.dynamic.get_mut(&guid))
-        {
-            dynamic.hidden = flags;
+        if let Some(reader) = readers.active.as_mut() {
+            reader.world.reset_parent_visibility(guid);
         }
     }
 }
 
 #[cfg(native_stubs)]
-pub(crate) fn dynamic_hidden(guid: u64) -> u32 {
-    READERS
-        .lock()
-        .ok()
-        .and_then(|readers| Some(readers.active.as_ref()?.dynamic.get(&guid)?.hidden))
-        .unwrap_or(0)
+pub(crate) fn set_object_hidden(guid: u64, flags: u32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader.world.set_object_visible(guid, flags & 5 == 0) {
+        reader.query_revision = reader.query_revision.wrapping_add(1);
+    }
+    footprints::set_registered(reader, guid, flags & 2 == 0);
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn object_hidden_flags(guid: u64) -> u32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let hidden = reader.world.object_hidden(guid);
+    let unregistered =
+        footprints::registered(reader, guid, "World_ObjectGetHiddenFlags") == Some(false);
+    u32::from(hidden) | (u32::from(unregistered) << 1)
 }
 
 pub(crate) fn object_is_valid(guid: u64) -> i8 {
@@ -6856,8 +6869,9 @@ mod tests {
                 &object_transform(created.guid)[48..52],
                 &position[0].to_le_bytes()
             );
-            set_dynamic_hidden(created.guid, u32::MAX);
-            assert_eq!(dynamic_hidden(created.guid), u32::MAX);
+            // This prototype has neither VisualState nor Footprint.
+            set_object_hidden(created.guid, u32::MAX);
+            assert_eq!(object_hidden_flags(created.guid), 0);
             assert_eq!(object_position(created.guid), position);
             assert_eq!(object_display_position(created.guid), position);
             static FOLLOW_EVENTS: std::sync::Mutex<Vec<(u64, u32, u64)>> =

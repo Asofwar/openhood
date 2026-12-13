@@ -2,6 +2,8 @@ use bevy_ecs::component::Component;
 
 use super::NativeObjects;
 
+mod visibility;
+
 pub(super) struct SceneMessage {
     entity: bevy_ecs::entity::Entity,
     action: SceneAction,
@@ -9,6 +11,7 @@ pub(super) struct SceneMessage {
 
 enum SceneAction {
     Register(bool),
+    Visibility(bool),
     Blend {
         target: f32,
         duration: f32,
@@ -37,6 +40,8 @@ pub struct OpacityMessage {
 pub struct ModelDrawState {
     /// Set by the scene message pump, independently of object manager membership.
     pub in_default_scene: bool,
+    /// Visibility from the object, its parent and the scene gates, independent of registration.
+    pub hidden: bool,
     pub propagate_fade: bool,
     /// Scene model flag `0x20` (`0x6FD430`): the model keeps full opacity instead of fading.
     pub never_fade: bool,
@@ -91,6 +96,7 @@ pub struct Appearance {
 
 #[derive(Clone, Copy, Debug)]
 pub struct VisualState {
+    visibility: visibility::Flags,
     pub propagate_fade: bool,
     /// VisualState bit `0x200`, set by `World_ObjectSetNeverFade`.
     pub never_fade: bool,
@@ -154,6 +160,7 @@ impl Appearance {
             bounds_source: None,
             material,
             visual: visual.map(|(geometry, argb)| VisualState {
+                visibility: visibility::Flags::catalog(),
                 propagate_fade: false,
                 never_fade: false,
                 on_active_lot: false,
@@ -515,11 +522,17 @@ impl NativeObjects {
             return;
         };
         if let Some(entity) = self.entity_for_handle(handle) {
+            if let Some(visual) = appearance.visual {
+                if let Some(mut object) = self.world.get_mut::<super::NativeObjectState>(entity) {
+                    object.spatial.query_visible = visual.visibility.own();
+                }
+            }
             if appearance.material.is_some() {
                 // Saved models have already joined their scene. A detached
                 // creation needs an explicit entry or a successful manager add.
                 self.world.entity_mut(entity).insert(ModelDrawState {
                     in_default_scene: !self.dynamic.contains_key(&handle),
+                    hidden: appearance.scene_hidden(),
                     ..Default::default()
                 });
             }
@@ -707,12 +720,20 @@ impl NativeObjects {
             else {
                 if matches!(
                     message.action,
-                    SceneAction::Register(_) | SceneAction::Opacity(_)
+                    SceneAction::Register(_) | SceneAction::Visibility(_) | SceneAction::Opacity(_)
                 ) {
+                    if let SceneAction::Visibility(shown) = message.action {
+                        if let Some(mut effect) =
+                            self.world.get_mut::<super::effect::Effect>(message.entity)
+                        {
+                            effect.hidden = !shown;
+                        }
+                    }
                     if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(message.entity) {
                         match message.action {
                             SceneAction::Opacity(opacity) => draw.opacity = Some(opacity),
                             SceneAction::Register(active) => draw.in_default_scene = active,
+                            SceneAction::Visibility(shown) => draw.hidden = !shown,
                             _ => unreachable!(),
                         }
                         // Re-entry revalidates the same node without replacing its model.
@@ -761,6 +782,7 @@ impl NativeObjects {
                         draw.bound_geometry = groups;
                     }
                     SceneAction::Blend { .. }
+                    | SceneAction::Visibility(_)
                     | SceneAction::Opacity(_)
                     | SceneAction::Register(_) => {
                         unreachable!()

@@ -564,6 +564,7 @@ impl NativeObjects {
             return false;
         };
         state.group = group;
+        let mut detached = None;
         if let Some(transform) = transform {
             let previous = state.transform.and_then(|pose| pose.parent);
             state.group_origin = [0.0; 3];
@@ -571,6 +572,7 @@ impl NativeObjects {
             state.destination_frame = Some(NativeGroupFrame::default());
             state.transform = Some(transform);
             if let Some(parent) = previous {
+                detached = Some(state.guid);
                 self.links.remove(state.guid, parent);
                 self.world
                     .entity_mut(object.entity)
@@ -578,6 +580,9 @@ impl NativeObjects {
             }
         }
         object.pose = pose;
+        if let Some(guid) = detached {
+            self.reset_parent_visibility(guid);
+        }
         true
     }
 

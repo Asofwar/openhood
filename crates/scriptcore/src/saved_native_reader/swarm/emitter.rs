@@ -1648,6 +1648,81 @@ mod tests {
     }
 
     #[test]
+    fn hidden_standalone_effect_advances_without_publishing_model_particles() -> Result<()> {
+        use super::super::{
+            create, has_started, particle_frame, transition, EffectCommand, READERS,
+        };
+        use crate::saved_native_reader::{NativeObjects, SavedNativeReader, TEST_WORLD};
+
+        let _fixture = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            7,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let mut effect = effect_with(Vec::new(), Vec::new());
+        effect.emitters = vec![row(MODEL_PARTICLES | BURST)];
+        effect.commands = vec![VisualCommand {
+            placement: ComponentPlacement {
+                lod: [1, 2],
+                options: [1, 3],
+                ..placement()
+            },
+            target: CommandTarget::Particle(0),
+        }];
+        let guid = create(Some("fixture".into()));
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.particle_scene.sources.insert(
+                "fixture".into(),
+                Ok(Some(Arc::new(LoadedParticleEffect {
+                    effect: Arc::new(effect),
+                    textures: Default::default(),
+                }))),
+            );
+            assert!(reader.particle_scene.set_view(VIEW.eye, VIEW.forward));
+            assert!(reader.world.set_object_visible(guid, false));
+            reader.world.advance_material_blends(0.);
+        }
+        assert_eq!(
+            transition(
+                guid,
+                EffectCommand::Start {
+                    transition: 0,
+                    notify: false
+                }
+            ),
+            1
+        );
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader
+                .particle_scene
+                .advance(0.1, &reader.world, &mut reader.sounds, &|_| Some(false));
+        }
+        let (_, hidden, incomplete) = particle_frame().unwrap();
+        assert!(!incomplete);
+        assert!(hidden.is_empty());
+        assert_eq!(has_started(guid), 1);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            assert!(reader.world.set_object_visible(guid, true));
+            reader.world.advance_material_blends(0.);
+        }
+        assert_eq!(particle_frame().unwrap().1.len(), 10);
+        Ok(())
+    }
+
+    #[test]
     fn model_particles_stand_up_in_the_world() -> Result<()> {
         let mut r = row(MODEL_PARTICLES | BURST);
         r.emitter.rate = vec![1.];

@@ -10,6 +10,8 @@ pub const EFFECT_OBJECT: u32 = 0x2da1_8f83;
 pub struct Effect {
     pub name: String,
     started: bool,
+    /// The scene can suppress rendering while the emitter remains active.
+    pub hidden: bool,
     /// The last colour scale sent to the effect (Swarm parameter 6).
     pub color_scale: Option<[f32; 3]>,
 }
@@ -25,6 +27,7 @@ impl Effect {
         Self {
             name,
             started: false,
+            hidden: false,
             color_scale: None,
         }
     }
@@ -109,7 +112,7 @@ impl NativeObjects {
         state.transform = Some(transform);
         true
     }
-    pub fn insert_effect(&mut self, guid: u64, effect: Effect) -> bool {
+    pub fn insert_effect(&mut self, guid: u64, mut effect: Effect) -> bool {
         self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(guid)
@@ -117,6 +120,10 @@ impl NativeObjects {
         else {
             return false;
         };
+        effect.hidden = self
+            .world
+            .get::<super::appearance::Appearance>(entity)
+            .is_some_and(super::appearance::Appearance::scene_hidden);
         self.world.entity_mut(entity).insert(effect);
         true
     }

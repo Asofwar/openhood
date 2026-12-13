@@ -134,6 +134,9 @@ impl SavedWorldRouting {
     }
 
     pub(super) fn refresh_world_owner(&mut self, owner: u64) -> bool {
+        if self.owner_removed(owner) {
+            return true;
+        }
         let Some(source) = self.world_shapes.get(&owner) else {
             return true;
         };
@@ -219,6 +222,12 @@ mod tests {
         let link = |world: &SavedWorldRouting| world.grid.link(42, 1, false, false, false);
         assert_eq!(link(&routing), cell);
         routing.restore_saved_shapes(17);
+        assert_eq!(link(&routing), u32::MAX);
+        routing.set_footprint_registration(17, false);
+        assert_eq!(link(&routing), cell);
+        routing.restore_saved_shapes(17);
+        assert_eq!(link(&routing), cell);
+        routing.set_footprint_registration(17, true);
         assert_eq!(link(&routing), u32::MAX);
         routing.restore_saved_shapes(17);
         assert!(routing.remove_owner_shapes(17));
