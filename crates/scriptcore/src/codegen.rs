@@ -916,6 +916,10 @@ fn native_forwarder(
                 Void, &[Scalar("u32"), Scalar("i8"), Pointer],
                 "crate::sim_builder::parts::clear(_arg0, _arg1 != 0, _arg2);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_ApplyPresetToPartImpl") => (
+                Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(72), AbiKind::WideString],
+                "i8::from(crate::sim_builder::apply_preset::apply(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) }))",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetPartPresetImpl") => (
                 Void, &[Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString],
                 "crate::sim_builder::parts::set_preset(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) });",
@@ -2953,6 +2957,29 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::saved_native_reader::detach_from_parent(_arg0)"));
+    }
+
+    #[test]
+    fn apply_preset_forwards_the_whole_part_and_nullable_utf16() {
+        let mut row = import(
+            0x0600_0001,
+            "Sims3Common",
+            "CASUtils_ApplyPresetToPartImpl",
+            "i8",
+        );
+        row["assembly"] = json!("ScriptCore");
+        row["class"] = json!("ScriptCore.CASUtils");
+        row["arguments"] = json!([
+            {"name":"handle","kind":"u32"},
+            {"name":"part","kind":"aggregate:72"},
+            {"name":"xml","kind":"wstr"}
+        ]);
+        let source = generate_stubs(&json!([row.clone()]).to_string())
+            .unwrap()
+            .rust_source;
+        assert!(source.contains("i8::from(crate::sim_builder::apply_preset::apply(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) }))"));
+        row["arguments"][1]["kind"] = json!("aggregate:16");
+        assert!(generate_stubs(&json!([row]).to_string()).is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use oh_dbpf::Tgi;
 use crate::{character_materials, types};
 
 mod builder;
-pub use builder::BuilderOutfit;
+pub use builder::{BuilderOutfit, BuilderPart};
 
 /// Failure while reading a dependency-bearing record.
 #[derive(Debug, thiserror::Error)]

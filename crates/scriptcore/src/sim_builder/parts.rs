@@ -1,6 +1,10 @@
 //! The native part list preserves insertion order, including duplicate keys.
 
-use std::{ffi::c_void, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    ffi::c_void,
+    sync::{Arc, OnceLock},
+};
 
 use oh_dbpf::Tgi;
 use oh_formats::character_materials::Recipe;
@@ -17,11 +21,40 @@ pub extern "system" fn oh_cas_enable_clear_parts(sink: Option<Cleared>) -> i32 {
     i32::from(sink.is_some_and(|callback| CLEARED.set(callback).is_ok()))
 }
 
+#[derive(Clone)]
+pub(super) struct Material {
+    pub(super) key: Tgi,
+    // A reserved name has no assigned recipe yet.
+    pub(super) recipe: Option<Arc<Recipe>>,
+}
+
 pub(super) struct Part {
     pub(super) key: Tgi,
     pub(super) preset: Vec<u16>,
     // Primary and specular texture recipes, indexed by atlas.
-    channels: [[Option<Box<Recipe>>; 5]; 2],
+    pub(super) channels: [[Option<Material>; 5]; 2],
+    pub(super) bindings: BTreeMap<u32, Material>,
+}
+
+impl Part {
+    pub(super) fn materials(&self) -> [[Tgi; 2]; 5] {
+        const EMPTY: Tgi = Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 0,
+        };
+        std::array::from_fn(|atlas| {
+            std::array::from_fn(|channel| {
+                self.channels[channel][atlas]
+                    .as_ref()
+                    .map_or(EMPTY, |m| m.key)
+            })
+        })
+    }
+
+    pub(super) fn release_preset_refs(&mut self) -> BTreeMap<u32, Material> {
+        std::mem::take(&mut self.bindings)
+    }
 }
 
 pub(crate) fn add(handle: u32, bytes: [u8; 16]) -> bool {
@@ -34,6 +67,7 @@ pub(crate) fn add(handle: u32, bytes: [u8; 16]) -> bool {
             key,
             preset: Vec::new(),
             channels: Default::default(),
+            bindings: BTreeMap::new(),
         });
         b.dirty |= 0xc700;
         true
@@ -48,8 +82,8 @@ pub(crate) fn remove(handle: u32, bytes: [u8; 16]) {
         };
         let part = b.parts.remove(index);
         for (channel, atlases) in part.channels.iter().enumerate() {
-            for (atlas, recipe) in atlases.iter().enumerate() {
-                if recipe.is_some() {
+            for (atlas, material) in atlases.iter().enumerate() {
+                if material.as_ref().is_some_and(|m| m.recipe.is_some()) {
                     b.dirty_atlases[channel] |= 1 << atlas;
                     b.dirty |= 0x100 << channel;
                 }
@@ -113,14 +147,17 @@ mod tests {
     use super::*;
     use crate::sim_builder::{create, free, is_dirty};
 
-    fn recipe() -> Box<Recipe> {
-        Box::new(Recipe {
-            version: 8,
-            pattern_size: 0,
-            part_type: 1,
-            steps: Vec::new(),
-            embedded: Vec::new(),
-        })
+    fn recipe() -> Material {
+        Material {
+            key: managed_key([7; 16]),
+            recipe: Some(Arc::new(Recipe {
+                version: 8,
+                pattern_size: 0,
+                part_type: 1,
+                steps: Vec::new(),
+                embedded: Vec::new(),
+            })),
+        }
     }
 
     #[test]

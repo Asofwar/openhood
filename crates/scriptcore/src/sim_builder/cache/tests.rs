@@ -182,6 +182,68 @@ fn cache_detaches_selected_parts_presets_and_nonzero_face_weights() -> Result<()
 }
 
 #[test]
+fn caching_drops_temporary_refs_but_keeps_assigned_materials_across_repeated_exports() -> Result<()>
+{
+    use oh_formats::character_materials::Recipe;
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let _mount = save_resource_scope::mount_saved_world(
+        Arc::new(Package::from_bytes(PackageWriter::new().finish()?)?),
+        None,
+        None,
+    )?;
+    let h = builder::create();
+    for slot in 0..3 {
+        builder::set_hair_color(h, slot, [0.; 3]);
+    }
+    let key = |type_id, instance| Tgi {
+        type_id,
+        instance,
+        group: 3,
+    };
+    for id in [1, 2] {
+        assert!(parts::add(h, managed_key_bytes(Some(key(types::CASP, id)))));
+    }
+    let material = |id| parts::Material {
+        key: key(types::TXTC, id),
+        recipe: Some(Arc::new(Recipe {
+            version: 8,
+            pattern_size: 0,
+            part_type: 1,
+            steps: Vec::new(),
+            embedded: Vec::new(),
+        })),
+    };
+    let (assigned, temporary) = with(h, |b| {
+        let a = material(71);
+        let t = material(73);
+        let refs = (
+            Arc::downgrade(a.recipe.as_ref().unwrap()),
+            Arc::downgrade(t.recipe.as_ref().unwrap()),
+        );
+        b.parts[0].channels[0][1] = Some(a.clone());
+        b.parts[0].channels[1][4] = Some(material(72));
+        b.parts[0].bindings.insert(1, a);
+        b.parts[1].bindings.insert(2, t);
+        refs
+    });
+    for name in ["A", "B"] {
+        let simo = publish(h, units(name), 2, false, |k| Some(k.instance as u32))?.unwrap();
+        assert!(with(h, |b| b.parts.iter().all(|p| p.bindings.is_empty())));
+        assert!(temporary.upgrade().is_none());
+        assert_eq!(assigned.strong_count(), 1);
+        let outfit = resources::with_outfit(simo, |bytes| Ok(parse_simo(bytes)?))?;
+        assert_eq!(outfit.parts.len(), 1);
+        let mut expected = [[None; 2]; 5];
+        expected[1][0] = Some(key(types::TXTC, 71));
+        expected[4][1] = Some(key(types::TXTC, 72));
+        assert_eq!(outfit.parts[0].material_pairs, expected);
+    }
+    builder::free(h);
+    assert!(assigned.upgrade().is_none());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires OPENHOOD_GAME_DIR and local installation only"]
 fn installed_catalog_and_defaults_reach_a_new_in_memory_outfit() -> Result<()> {
     let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());

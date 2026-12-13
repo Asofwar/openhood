@@ -2,7 +2,7 @@
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
-pub(crate) use oh_formats::sim_presets::BuilderOutfit as Outfit;
+pub(crate) use oh_formats::sim_presets::{BuilderOutfit as Outfit, BuilderPart as Part};
 use oh_formats::types;
 
 use crate::{resources, save_resource_scope};
