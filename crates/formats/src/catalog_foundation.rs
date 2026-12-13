@@ -1,5 +1,5 @@
-//! Catalog deck foundation products (`316C78F2`) through the field that
-//! identifies the foundation kind in TS3W.
+//! Catalog deck foundation products (`316C78F2`) and the pool variant
+//! used when importing older lots.
 //!
 //! See `docs/formats/catalog-foundation.md`.
 
@@ -11,10 +11,10 @@ pub const TYPE: u32 = 0x316C_78F2;
 /// Foundation kind (`+0x88`) of a fountain.
 pub const FOUNTAIN: u32 = 5;
 
-/// Failure to read the kind of a catalog foundation.
+/// Failure to read a catalog foundation.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
-    /// The record ends before the kind.
+    /// The record ends before a required field.
     #[error("truncated catalog foundation")]
     Truncated,
     /// A version 2 or later record has no reference table.
@@ -45,6 +45,21 @@ pub fn kind(bytes: &[u8]) -> Result<u32, Error> {
     word(3)
 }
 
+/// Older lots use the first pool with variant zero. For a pool product
+/// the variant is the final word before its table of resource references.
+pub fn is_legacy_pool(bytes: &[u8]) -> Result<bool, Error> {
+    if kind(bytes)? != 3 {
+        return Ok(false);
+    }
+    let offset = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let size = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let table = offset.checked_add(8).ok_or(Error::Truncated)?;
+    if table < 20 || table.checked_add(size).ok_or(Error::Truncated)? > bytes.len() {
+        return Err(Error::Truncated);
+    }
+    Ok(bytes[table - 4..table] == [0; 4])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +74,27 @@ mod tests {
         assert_eq!(kind(&record(&[4, 0, 52, 5])), Err(Error::NoReferences));
         assert_eq!(kind(&record(&[2, 252, 52, 12])), Err(Error::Version(2)));
         assert_eq!(kind(&record(&[4, 182, 52])), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn only_the_default_pool_variant_moves_to_the_lower_storey() {
+        let pool = record(&[4, 20, 4, 3, 8, 9, 0, 7]);
+        assert_eq!(is_legacy_pool(&pool), Ok(true));
+        assert_eq!(
+            is_legacy_pool(&record(&[4, 20, 4, 3, 8, 9, 1, 0])),
+            Ok(false)
+        );
+        assert_eq!(
+            is_legacy_pool(&record(&[4, 20, 4, 2, 8, 9, 0, 7])),
+            Ok(false)
+        );
+        assert_eq!(
+            is_legacy_pool(&pool[..pool.len() - 1]),
+            Err(Error::Truncated)
+        );
+        assert_eq!(
+            is_legacy_pool(&record(&[4, 8, 4, 3, 0])),
+            Err(Error::Truncated)
+        );
     }
 }

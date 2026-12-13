@@ -16,7 +16,7 @@ use oh_world::native_objects::{
 
 use crate::{
     resources,
-    route_search::height::foundation::fountain_at,
+    route_search::height::foundation::{deck_bytes, fountain_at},
     save_resource_scope,
     save_slot::IndexedSaveSlot,
     save_stream::SaveStream,
@@ -816,13 +816,8 @@ pub(super) fn lot_terrain_height(
     let Ok(bytes) = read_lot_resource(package, lot::floors::deck_foundation_key(lot_id)) else {
         return Ok(height);
     };
+    let bytes = deck_bytes(bytes, desc.dimensions, desc.level_range, desc.version)?;
     let layer = lot::floors::DeckFoundationLayer::parse(&bytes)?;
-    let [lowest, highest] = desc.level_range;
-    let [width, depth] = desc.dimensions;
-    ensure!(
-        layer.dimensions() == [width, depth, u32::try_from(highest - lowest + 1)?],
-        "deck foundation layer does not match LDES"
-    );
     let footprint = SavedLotFootprint {
         frame: NativeGroupFrame {
             origin: desc.origin,
@@ -1109,6 +1104,7 @@ pub(super) fn lot_display_levels(
 /// and patterns, outdoor rooms and the sea.
 pub(super) struct PuddleLot {
     package: std::sync::Arc<oh_dbpf::Package>,
+    pub(super) version: u16,
     lot_id: u64,
     frame: NativeGroupFrame,
     dimensions: [u32; 2],
@@ -1145,6 +1141,7 @@ pub(super) fn puddle_lot(
     let heights = read(floors::height_grid_key(lot_id))?;
     let mut lot = PuddleLot {
         package: package.clone(),
+        version: desc.version,
         lot_id,
         frame: NativeGroupFrame {
             origin: desc.origin,
