@@ -51,6 +51,8 @@ pub mod name_guid_map;
 /// Object catalog metadata and model references.
 pub mod objd;
 pub mod object_overrides;
+/// Nested property streams in character definitions and library metadata.
+pub mod property_stream;
 /// Scenegraph block directories, mesh layout and buffers.
 pub mod rcol;
 /// Character and object skeleton bone tables.

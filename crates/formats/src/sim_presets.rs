@@ -1,8 +1,10 @@
-use std::collections::BTreeMap;
-
 use oh_dbpf::Tgi;
 
-use crate::{character_materials, types};
+use crate::{
+    character_materials,
+    property_stream::{self, Properties},
+    types,
+};
 
 mod builder;
 pub use builder::{BuilderOutfit, BuilderPart};
@@ -229,7 +231,7 @@ pub fn parse_sime_outfits(data: &[u8]) -> Result<Vec<OutfitCategory>, Error> {
     let map = Properties::read(properties.value(OUTFIT_MAP)?)?;
     let mut count = Reader(map.value(MAP_COUNT)?, "SIME outfit category count");
     let count = count.word()?;
-    if count as usize > map.offsets.len() {
+    if count as usize > map.len() {
         return Err(Error::Invalid("SIME outfit category count"));
     }
     let mut categories = Vec::new();
@@ -257,51 +259,17 @@ pub fn parse_sime_outfits(data: &[u8]) -> Result<Vec<OutfitCategory>, Error> {
     Ok(categories)
 }
 
-struct Properties<'a> {
-    data: &'a [u8],
-    offsets: BTreeMap<u32, usize>,
-}
-
-impl<'a> Properties<'a> {
-    fn read(bytes: &'a [u8]) -> Result<Self, Error> {
-        let mut header = Reader(bytes, "SIME property stream");
-        if !matches!(header.short()?, 1 | 2) {
-            return Err(Error::Invalid("SIME property stream version"));
+impl From<property_stream::Error> for Error {
+    fn from(error: property_stream::Error) -> Self {
+        use property_stream::Error as Field;
+        match error {
+            Field::Header => Self::Truncated("SIME property stream"),
+            Field::Version => Self::Invalid("SIME property stream version"),
+            Field::Offset => Self::Invalid("SIME property directory offset"),
+            Field::Directory => Self::Truncated("SIME property directory"),
+            Field::Entry => Self::Invalid("SIME property entry"),
+            Field::Missing(_) => Self::Invalid("missing SIME outfit property"),
         }
-        let start = header.count()?;
-        let directory = bytes
-            .get(start..)
-            .filter(|_| start >= 6)
-            .ok_or(Error::Invalid("SIME property directory offset"))?;
-        let mut directory = Reader(directory, "SIME property directory");
-        let count = directory.short()?;
-        let mut offsets = BTreeMap::new();
-        for _ in 0..count {
-            let key = directory.word()?;
-            let offset = directory.count()?;
-            if !(6..=start).contains(&offset) || offsets.insert(key, offset).is_some() {
-                return Err(Error::Invalid("SIME property entry"));
-            }
-        }
-        Ok(Self {
-            data: &bytes[..start],
-            offsets,
-        })
-    }
-
-    fn value(&self, key: u32) -> Result<&'a [u8], Error> {
-        let &start = self
-            .offsets
-            .get(&key)
-            .ok_or(Error::Invalid("missing SIME outfit property"))?;
-        let end = self
-            .offsets
-            .values()
-            .copied()
-            .filter(|&offset| offset > start)
-            .min()
-            .unwrap_or(self.data.len());
-        Ok(&self.data[start..end])
     }
 }
 
