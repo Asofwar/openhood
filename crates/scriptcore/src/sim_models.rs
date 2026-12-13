@@ -191,6 +191,15 @@ pub(crate) fn snapshot<T>(owner: u32, mut select: impl FnMut(u64, &State) -> Opt
         .collect()
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn pending_any(ids: &[u64]) -> bool {
+    let models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    models.as_ref().is_some_and(|registry| {
+        ids.iter()
+            .any(|id| matches!(registry.nodes.get(id), Some(State::Building)))
+    })
+}
+
 /// Borrow the outfit of a loaded Sim without keeping the registry locked
 /// while evaluating the character's bone adjustments and animation.
 #[cfg(native_stubs)]

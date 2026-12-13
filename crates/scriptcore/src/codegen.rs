@@ -1199,6 +1199,26 @@ fn native_forwarder(
                 Void, &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::outfit::complete(_arg0);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_InitSceneImpl") => (
+                Void, &[Scalar("u32"), Pointer],
+                "crate::windows::scene::init(_arg0, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_IsSceneLoadedImpl") => (
+                Scalar("i8"), &[Scalar("u32")],
+                "crate::windows::scene::loaded(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SetupSimHeadSceneImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32"), Scalar("f32"), Pointer],
+                "crate::windows::scene::setup_head(_arg0, _arg1, _arg2);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_AddObjectToBabyMakerSceneWindowImpl") => (
+                Void, &[Scalar("u32"), Scalar("u64"), Pointer],
+                "crate::windows::scene::add(_arg0, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_RemoveObjectFromBabyMakerSceneWindowImpl") => (
+                Void, &[Scalar("u32"), Scalar("u64"), Pointer],
+                "crate::windows::scene::remove(_arg1);",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SetOutfitInGameObjectImpl") => (
                 Void, &[AbiKind::Aggregate(16), Scalar("u64"), Pointer],
                 "crate::saved_native_reader::component_queries::outfit::set(_arg0.0,_arg1,core::ptr::null_mut());",
@@ -3512,6 +3532,41 @@ mod tests {
                 "void",
                 json!([{"name":"id","kind":"u64"}]),
                 "component_queries::outfit::complete(_arg0)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_InitSceneImpl",
+                "void",
+                json!([{"name":"window","kind":"u32"},{"name":"callback","kind":"ptr"}]),
+                "windows::scene::init(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_IsSceneLoadedImpl",
+                "i8",
+                json!([{"name":"window","kind":"u32"}]),
+                "windows::scene::loaded(_arg0)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_SetupSimHeadSceneImpl",
+                "void",
+                json!([{"name":"window","kind":"u32"},{"name":"x","kind":"f32"},{"name":"y","kind":"f32"},{"name":"callback","kind":"ptr"}]),
+                "windows::scene::setup_head(_arg0, _arg1, _arg2)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_AddObjectToBabyMakerSceneWindowImpl",
+                "void",
+                json!([{"name":"window","kind":"u32"},{"name":"id","kind":"u64"},{"name":"callback","kind":"ptr"}]),
+                "windows::scene::add(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_RemoveObjectFromBabyMakerSceneWindowImpl",
+                "void",
+                json!([{"name":"window","kind":"u32"},{"name":"id","kind":"u64"},{"name":"callback","kind":"ptr"}]),
+                "windows::scene::remove(_arg1)",
             ),
             (
                 "ScriptCore.CASUtils",

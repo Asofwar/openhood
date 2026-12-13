@@ -1816,6 +1816,16 @@ pub(super) fn set_time_controller_period(guid: u64, bone: u32, period: f32) -> O
 }
 
 #[cfg(native_stubs)]
+pub(super) fn has_scene_object(guid: u64) -> bool {
+    READERS.lock().ok().is_some_and(|readers| {
+        readers
+            .active
+            .as_ref()
+            .is_some_and(|r| r.world.handle_for_guid(guid).is_some())
+    })
+}
+
+#[cfg(native_stubs)]
 pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let readers = READERS.lock().ok()?;
     let Some(reader) = readers.active.as_ref() else {

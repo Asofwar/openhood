@@ -12,6 +12,7 @@ mod layout_strings;
 pub(crate) mod map_tags;
 pub(crate) mod pick;
 mod resolution;
+pub(crate) mod scene;
 mod text;
 mod thumbnails;
 mod tick;
@@ -239,6 +240,7 @@ struct Window {
     icon_button: bool,
     /// Scene windows report the custom window class but submit a 3D view.
     scene_manager: bool,
+    scene: Option<Box<scene::Scene>>,
     /// `UIManager_GetCustomControlIDImpl`.
     custom: u32,
     /// Only a SceneWindow owns a pick record. Lookup references do not own it.
@@ -620,6 +622,7 @@ impl Window {
             class,
             icon_button: false,
             scene_manager: false,
+            scene: None,
             custom: 0,
             scene_pick: None,
             factory: false,
