@@ -206,9 +206,31 @@ mod tests {
         assert_eq!(guids(), [18]);
         assert_eq!(reader::static_slot_rig(cancelled.guid), None);
 
+        let outfit = Tgi {
+            instance: 341,
+            ..OUTFIT
+        };
+        let part = Tgi {
+            type_id: types::CASP,
+            group: 0,
+            instance: 5,
+        };
+        crate::outfit_cache::tests::store_model_outfit(outfit, part)?;
+        let key = resources::managed_key_bytes(Some(outfit));
+        let handle = resources::sim_outfit_load(key);
+        assert_ne!(handle, 0);
+        resources::sim_outfit_free(handle);
         let actor = reserve()?;
         let guid = actor.guid;
-        stage_sim(actor, request())?;
+        stage_sim(
+            actor,
+            CreatedSim {
+                outfit: Some(outfit),
+                ..request()
+            },
+        )?;
+        // The pending model owns its snapshot even after explicit removal.
+        assert_eq!(crate::outfit_cache::uncache(key), 1);
         reader::scene_entry::configure(
             actor,
             reader::scene_entry::Receivers {
@@ -220,7 +242,7 @@ mod tests {
         )?;
         assert_eq!(
             resources::managed_key(reader::component_queries::outfit(guid)),
-            OUTFIT
+            outfit
         );
         assert_eq!(reader::set_human_spatial(guid), 1);
         assert_eq!(reader::component_queries::has_animation(guid, 2), 0);

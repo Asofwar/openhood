@@ -8,8 +8,8 @@ use super::{with, FACE};
 use crate::{facial_blend, resources::managed_key};
 
 pub(super) struct Weight {
-    key: Tgi,
-    amount: f32,
+    pub(super) key: Tgi,
+    pub(super) amount: f32,
     // The builder owns this resource independently of any FacialBlend handle.
     _resource: Arc<Blend>,
 }

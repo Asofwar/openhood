@@ -311,7 +311,7 @@ pub(crate) fn managed_key_bytes(key: Option<Tgi>) -> [u8; 16] {
     bytes
 }
 
-fn cas_part(key: Tgi) -> [u8; 72] {
+pub(crate) fn cas_part(key: Tgi) -> [u8; 72] {
     if key.type_id != types::CASP {
         return [0; 72];
     }
@@ -486,7 +486,7 @@ pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
 }
 
 fn resource_packages(type_id: u32) -> Option<&'static Vfs> {
-    if type_id == types::CASP {
+    if matches!(type_id, types::CASP | types::SIMO) {
         return player_vfs().ok();
     }
     XML_RESOURCES.get().map(|resources| &resources.vfs)
@@ -625,11 +625,11 @@ pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
         group,
         instance,
     };
-    let saved = crate::photo_resource::is_photo(&key) && save_resource_scope::contains(&key);
+    let saved = (crate::photo_resource::is_photo(&key) || type_id == types::SIMO)
+        && save_resource_scope::contains(&key);
     u32::from(saved)
-        + XML_RESOURCES.get().map_or(0, |resources| {
-            counted_resource(&resources.vfs, type_id, group, instance)
-        })
+        + resource_packages(type_id)
+            .map_or(0, |vfs| counted_resource(vfs, type_id, group, instance))
 }
 
 fn counted_resource(vfs: &Vfs, type_id: u32, group: u32, instance: u64) -> u32 {

@@ -18,8 +18,8 @@ pub extern "system" fn oh_cas_enable_clear_parts(sink: Option<Cleared>) -> i32 {
 }
 
 pub(super) struct Part {
-    key: Tgi,
-    preset: Vec<u16>,
+    pub(super) key: Tgi,
+    pub(super) preset: Vec<u16>,
     // Primary and specular texture recipes, indexed by atlas.
     channels: [[Option<Box<Recipe>>; 5]; 2],
 }
