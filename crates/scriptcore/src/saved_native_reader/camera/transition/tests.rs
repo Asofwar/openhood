@@ -38,6 +38,71 @@ fn same_pose(actual: SavedCameraView, expected: SavedCameraView) {
     close(actual.target, expected.target);
 }
 
+fn heading(degrees: f32) -> SavedCameraView {
+    let (sine, cosine) = degrees.to_radians().sin_cos();
+    SavedCameraView {
+        eye: [FOCUS[0] - 8. * sine, FOCUS[1], FOCUS[2] + 8. * cosine],
+        target: FOCUS,
+    }
+}
+
+#[test]
+fn both_directions_cross_the_yaw_seam_by_the_short_arc() {
+    for (from, to, mid) in [
+        (350., 10., 7.5),
+        (10., 350., 352.5),
+        (0., 180., 157.5),
+        (0., -180., -157.5),
+    ] {
+        let mut t = Transition::default();
+        let initial = heading(from);
+        assert!(t.lerp(initial, &tuning(), false, [UNSET, UNSET, to, 1.]));
+        let half = t.advance(initial, 0.5).unwrap();
+        same_pose(half, heading(mid));
+        same_pose(t.advance(half, 0.5).unwrap(), heading(to));
+    }
+}
+
+#[test]
+fn each_view_component_can_be_left_alone_and_replacement_starts_at_the_sample() {
+    let mut t = Transition::default();
+    let initial = tilted(8., -20.);
+    assert!(t.lerp(initial, &tuning(), false, [12., UNSET, UNSET, 1.]));
+    let halfway = t.advance(initial, 0.5).unwrap();
+    same_pose(halfway, tilted(11.5, -20.));
+    assert!(t.lerp(halfway, &tuning(), false, [UNSET, -40., UNSET, 2.]));
+    let replaced = t.advance(halfway, 1.).unwrap();
+    same_pose(replaced, tilted(11.5, -37.5));
+    same_pose(t.advance(replaced, 1.).unwrap(), tilted(11.5, -40.));
+}
+
+#[test]
+fn the_raw_pitch_interpolates_before_the_frame_limits_apply() {
+    let mut t = Transition::default();
+    let initial = tilted(8., -20.);
+    assert!(t.lerp(initial, &tuning(), false, [0., -120., UNSET, 2.]));
+    let quarter = t.advance(initial, 0.5).unwrap();
+    same_pose(
+        quarter,
+        tilted(
+            8. - 6. * (1. - 0.75_f32.powi(3)),
+            -20. - 100. * (1. - 0.75_f32.powi(3)),
+        ),
+    );
+    same_pose(t.advance(quarter, 1.5).unwrap(), tilted(2., -80.));
+}
+
+#[test]
+fn a_nonpositive_or_epsilon_duration_has_no_interpolated_frame() {
+    for seconds in [-1., 0., f32::EPSILON] {
+        let mut t = Transition::default();
+        let initial = tilted(8., -20.);
+        assert!(t.lerp(initial, &tuning(), false, [13., -65., 180., seconds]));
+        same_pose(t.advance(initial, 1.).unwrap(), initial);
+        assert!(!t.active());
+    }
+}
+
 #[test]
 fn enter_saves_the_orbit_and_exit_restores_it_before_using_arguments() {
     let mut transition = Transition::default();

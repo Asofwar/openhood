@@ -1316,6 +1316,10 @@ fn native_forwarder(
             &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
             "crate::saved_native_reader::camera::set_position_and_target(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0));",
         ),
+        ("ScriptCore.CameraController", "Camera_RequestLerpToZoomAndRotation") => (
+            Void, &[Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
+            "crate::saved_native_reader::camera::map::lerp(_arg0, _arg1, _arg2, _arg3);",
+        ),
         ("ScriptCore.CameraController", "Camera_EnableMapViewMode") => (
             Void, &[Scalar("f32")],
             "crate::saved_native_reader::camera::map::enable(_arg0);",
@@ -3354,6 +3358,13 @@ mod tests {
                 "void",
                 json!([]),
                 "crate::user_tools::shutdown_manager()",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_RequestLerpToZoomAndRotation",
+                "void",
+                json!([{"name":"zoom", "kind":"f32"}, {"name":"pitch", "kind":"f32"}, {"name":"yaw", "kind":"f32"}, {"name":"seconds", "kind":"f32"}]),
+                "camera::map::lerp(_arg0, _arg1, _arg2, _arg3)",
             ),
             (
                 "ScriptCore.CameraController",

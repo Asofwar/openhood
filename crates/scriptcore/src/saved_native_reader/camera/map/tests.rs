@@ -44,12 +44,16 @@ fn mounted(test: impl FnOnce()) {
     test();
 }
 
-fn scene(zoom: f32) {
+fn profile() -> Vec<f32> {
     let mut values = vec![0.; 95];
     values[49..53].copy_from_slice(&[2., 6., 16., 80.]);
     values[57..61].fill(45.);
     values[61..65].fill(-80.);
-    camera::load_tuning(0, Some(Some(values)), 1);
+    values
+}
+
+fn scene(zoom: f32) {
+    camera::load_tuning(0, Some(Some(profile())), 1);
     camera::set_position_and_target([0., 0., zoom], [0.; 3]);
 }
 
@@ -171,5 +175,108 @@ fn missing_pose_or_tuning_reports_the_native_and_cannot_publish_a_false_success(
         assert_eq!(reader(|r| r.unimplemented["Camera_EnableMapViewMode"]), 2);
         assert_eq!(camera::is_map_view_mode_enabled(), 0);
         assert!(events().is_empty());
+    });
+}
+
+#[test]
+fn entering_live_mode_uses_the_reapplied_pose_and_the_main_controller_profile() {
+    mounted(|| {
+        camera::set_position_and_target([8., 5., 10.], [8., 5., 0.]);
+        camera::load_tuning(0, Some(Some(profile())), 1);
+        for mode in 1..=3 {
+            let mut alternate = profile();
+            alternate[49..53].copy_from_slice(&[12., 15., 20., 90.]);
+            camera::load_tuning(mode, Some(Some(alternate)), 0);
+        }
+        let target = [100., 12., 200.];
+        camera::set_position_and_target([88., 12., 200.], target);
+        lerp(6., -30., -100., 1.);
+        assert_eq!(camera::zoom(), 12.);
+        tick();
+        let [x, y, z] = camera::position();
+        assert!((x - (100. - 6. * 30_f32.to_radians().cos())).abs() < 1e-5);
+        assert!((y - 15.).abs() < 1e-5);
+        assert_eq!(z, 200.);
+        assert_eq!(camera::lod_interest_position(), target);
+        assert!((camera::zoom() - 6.).abs() < 1e-5);
+        assert!(events().is_empty());
+        assert!(reader(|r| r.unimplemented.is_empty()));
+    });
+}
+
+#[test]
+fn a_view_request_waits_for_the_scene_clock_and_shares_the_result_with_getters() {
+    mounted(|| {
+        scene(8.);
+        lerp(16., -30., -100., 2.);
+        assert_eq!(camera::position(), [0., 0., 8.]);
+        assert_eq!(camera::zoom(), 8.);
+        assert!(events().is_empty());
+        assert_eq!(reader(|r| advance(r, 1.)), None);
+        assert!((camera::zoom() - 15.).abs() < 1e-5);
+        let [x, y, z] = camera::position();
+        assert_eq!(x, 0.);
+        assert!((y - 15. * 26.25_f32.to_radians().sin()).abs() < 1e-5);
+        assert!((z - 15. * 26.25_f32.to_radians().cos()).abs() < 1e-5);
+        tick();
+        assert!((camera::position()[1] - 8.).abs() < 1e-5);
+        assert_eq!(camera::lod_interest_position(), [0.; 3]);
+        assert_eq!(events(), [(4, 1, 0)]);
+        tick();
+        assert!(!reader(|r| r.camera_transition.active()));
+        assert!(reader(|r| r.unimplemented.is_empty()));
+    });
+}
+
+#[test]
+fn direct_zoom_can_cross_both_mode_boundaries_without_a_saved_return_pose() {
+    mounted(|| {
+        scene(8.);
+        lerp(78., -100., -100., 1.);
+        tick();
+        assert_eq!(camera::zoom(), 16.);
+        assert_eq!(events(), [(4, 1, 0)]);
+        lerp(79., -100., -100., 1.);
+        assert_eq!(events(), [(3, 1, 1)]);
+        tick();
+        assert_eq!(camera::zoom(), 79.);
+        tick();
+        assert_eq!(camera::zoom(), 80.);
+        assert_eq!(events(), [(4, 0, 1)]);
+        lerp(5., -100., -100., 1.);
+        assert_eq!(events(), [(3, 0, 0)]);
+        tick();
+        assert_eq!(camera::zoom(), 5.);
+    });
+}
+
+#[test]
+fn a_direct_zoom_callback_can_install_a_replacement_curve() {
+    mounted(|| {
+        scene(8.);
+        REENTER.set(Some(|| lerp(3., -100., -100., 1.)));
+        lerp(80., -100., -100., 1.);
+        assert_eq!(events(), [(3, 1, 1), (3, 0, 0)]);
+        tick();
+        assert_eq!(camera::zoom(), 3.);
+    });
+}
+
+#[test]
+fn a_rejected_view_request_leaves_the_previous_interpolation_intact() {
+    mounted(|| {
+        lerp(5., 0., 0., 1.);
+        scene(8.);
+        lerp(4., -100., -100., 1.);
+        lerp(f32::NAN, 0., 0., 1.);
+        lerp(6., f32::NAN, 0., 1.);
+        lerp(6., 0., f32::INFINITY, 1.);
+        lerp(6., 0., 0., f32::NAN);
+        tick();
+        assert_eq!(camera::zoom(), 4.);
+        assert_eq!(
+            reader(|r| r.unimplemented["Camera_RequestLerpToZoomAndRotation"]),
+            5
+        );
     });
 }
