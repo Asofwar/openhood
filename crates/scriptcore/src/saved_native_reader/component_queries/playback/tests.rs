@@ -345,7 +345,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
         nodes: [(
             8,
             Action::Animate {
-                actor: 4,
+                actor: Some(4),
                 clip: Some(ClipSource::Template("a_{AnimClipName}_x".into())),
                 mask: Some(mask),
                 flags: 5,

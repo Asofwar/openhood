@@ -89,6 +89,61 @@ fn restored_actor_advances_one_edge_at_a_time_and_preserves_its_bindings() {
 }
 
 #[test]
+fn implicit_play_and_stop_follow_each_entering_actor() {
+    let mut driver = fixture();
+    driver.set_actor(23, 802);
+    driver.mirrored.insert(23);
+    let play = |actor, clip| Action::Animate {
+        actor,
+        clip,
+        mask: None,
+        flags: 0,
+        priority: 0,
+        speed: 1f32.to_bits(),
+    };
+    let clip = ClipSource::Key(Tgi {
+        type_id: oh_formats::types::CLIP,
+        group: 0,
+        instance: 99,
+    });
+    let actions = state(
+        3,
+        &[],
+        vec![
+            play(None, Some(clip)),
+            play(None, None),
+            play(Some(22), None),
+        ],
+    );
+    for (owner, bound) in [(22, 801), (23, 802)] {
+        let mut changes = Vec::new();
+        assert_eq!(
+            driver.decide(owner, &actions, &mut changes, &|_| true, &mut || 0.),
+            Some(None)
+        );
+        let [TrackChange::Play { object, ticket, .. }, TrackChange::Stop {
+            object: stopped, ..
+        }, TrackChange::Stop {
+            object: explicit, ..
+        }] = changes.as_slice()
+        else {
+            panic!("expected one play and two stops")
+        };
+        assert_eq!((*object, *stopped, *explicit), (bound, bound, 801));
+        assert_eq!(ticket.mirrored, owner == 23);
+    }
+    assert!(driver
+        .decide(
+            23,
+            &actions,
+            &mut Vec::new(),
+            &|object| object != 802,
+            &mut || 0.
+        )
+        .is_none());
+}
+
+#[test]
 fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
     let source = fixture();
     let DriverSource::Saved(mut saved) = source.source else {
@@ -106,7 +161,7 @@ fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
                 links: vec![1],
             },
             Action::Animate {
-                actor: 22,
+                actor: Some(22),
                 clip: Some(ClipSource::Key(Tgi {
                     type_id: oh_formats::types::CLIP,
                     group: 0,
@@ -149,7 +204,7 @@ fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
 fn request_priority_is_inherited_unless_the_node_overrides_it() {
     let mut driver = fixture();
     let stop = |flags| Action::Animate {
-        actor: 22,
+        actor: Some(22),
         clip: None,
         mask: None,
         flags,

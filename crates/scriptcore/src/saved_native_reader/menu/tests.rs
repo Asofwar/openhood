@@ -64,7 +64,7 @@ fn queue_graph(guid: u64, key: Tgi, priority: i32, clip: Option<Tgi>) -> u32 {
             play.nodes.insert(
                 5,
                 Action::Animate {
-                    actor: 4,
+                    actor: Some(4),
                     clip: Some(ClipSource::Key(clip)),
                     mask: None,
                     flags: 1,
