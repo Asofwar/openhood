@@ -33,6 +33,29 @@ pub(crate) enum ObjectFootprint {
     Unavailable,
 }
 
+/// The lock lives on the component. A script constructor may set it before
+/// any shape exists. Live contours resolve the same lock by owner whenever
+/// queried, including after the footprint is registered again.
+pub(super) fn bind_lock(reader: &mut super::Reader, guid: u64, created: bool) -> bool {
+    let dynamic = reader.dynamic.get(&guid);
+    let Some(routing) = reader.routing.as_mut() else {
+        return dynamic.is_some();
+    };
+    if let Some(dynamic) = dynamic {
+        if routing.stale_shapes().contains(&guid) {
+            return false;
+        }
+        if dynamic.manager.is_none() || !routing.has_owner(guid) {
+            return true;
+        }
+    }
+    reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| routing.update_saved_footprint_lock(object.group, guid, created))
+}
+
 /// Registration is a component flag. Looking it up doesn't require reading
 /// either of the optional shape resources.
 pub(super) fn registered(
@@ -161,22 +184,6 @@ impl SavedNativeReader {
     }
 }
 
-/// Gives a created object the Footprint component its OBJK lists.
-pub(crate) fn set_created(object: super::StagedObject, resources: [Option<oh_dbpf::Tgi>; 2]) {
-    let Ok(mut readers) = READERS.lock() else {
-        return;
-    };
-    if let Some(reader) = readers
-        .active
-        .as_mut()
-        .filter(|reader| reader.handle == object.reader)
-    {
-        reader
-            .footprints
-            .insert(object.guid, ObjectFootprint::Created(resources, true));
-    }
-}
-
 /// Runs `apply` on the object's footprint state, reading its resources on first use.
 ///
 /// The resources are read without the reader lock. `apply` also receives
@@ -194,13 +201,11 @@ fn with_footprint<R>(
         let Some(reader) = readers.active.as_mut() else {
             return Lookup::Absent;
         };
-        let created = reader.dynamic.contains_key(&guid);
-        let has_component = created
-            || reader
-                .world
-                .handle_for_guid(guid)
-                .and_then(|handle| reader.world.get(handle))
-                .is_some_and(|object| object.spatial.footprint);
+        let has_component = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle))
+            .is_some_and(|object| object.spatial.footprint);
         if !has_component {
             return Lookup::Absent;
         }
@@ -208,8 +213,6 @@ fn with_footprint<R>(
             Some(ObjectFootprint::Saved(saved)) => Some(Err(saved.clone())),
             Some(ObjectFootprint::Created(keys, registered)) => Some(Ok((*keys, *registered))),
             Some(ObjectFootprint::Loaded(_)) => None,
-            // Every created object records its OBJK component, if any.
-            None if created => return Lookup::Absent,
             Some(ObjectFootprint::Unavailable) | None => {
                 *reader.unimplemented.entry(entry).or_default() += 1;
                 return Lookup::Unknown;
@@ -366,4 +369,147 @@ pub extern "system" fn oh_world_enable_footprint(guid: u64, name: u32, enable_ar
         vec![guid.into(), name.into(), enable_area.into()]
     });
     enable(guid, name, enable_area != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saved_native_reader::{
+        self as reader, change_footprint_lock as change, footprint_has_lock_key as has,
+    };
+    use oh_dbpf::Tgi;
+    use oh_world::native_objects::{
+        appearance::Appearance,
+        FootprintLockChange::{Add, Clear, Remove, Set},
+        FootprintRouteContext, NativeObjects,
+    };
+
+    fn reserve(keys: Option<[Option<Tgi>; 2]>) -> Result<reader::StagedObject> {
+        let catalog = Tgi {
+            type_id: oh_formats::types::OBJD,
+            group: 0,
+            instance: 27,
+        };
+        reader::stage_object(
+            catalog,
+            None,
+            None,
+            keys,
+            true,
+            Appearance::from_catalog(false, false),
+        )
+    }
+
+    fn mount() -> Result<SavedNativeReader> {
+        SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            Some(crate::saved_world_routing::routing_fixture(0, false)),
+        )
+    }
+
+    #[test]
+    fn constructor_lock_survives_publication_registration_and_lazy_load() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let object = reserve(Some([None, None]))?;
+        let owner = object.guid;
+        change(owner, Add(0, owner));
+        change(owner, Add(0, owner));
+        assert_eq!(has(owner, 0, owner), 1);
+        assert_eq!(has(owner, 1, owner), 0);
+        assert!(reader::publish_object(object));
+        assert_eq!(reset(owner), 1);
+        assert_eq!(
+            reader::add_object_to_managers(owner, 71, [2., 0., 4.], [0., 0., 1.]),
+            1
+        );
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            assert_eq!(registered(reader, owner, IS_ENABLED), Some(true));
+            set_registered(reader, owner, false);
+            assert_eq!(registered(reader, owner, IS_ENABLED), Some(false));
+            set_registered(reader, owner, true);
+            let context = FootprintRouteContext {
+                special_key: owner,
+                ..Default::default()
+            };
+            assert!(!reader.world.footprint_blocks_category_one(owner, context));
+            assert!(reader
+                .world
+                .footprint_blocks_category_one(owner, Default::default()));
+        }
+        assert_eq!(has(owner, 0, owner), 1);
+        change(owner, Remove(0, owner));
+        assert_eq!(has(owner, 0, owner), 0);
+        change(owner, Set(1, &[owner, owner]));
+        change(owner, Remove(1, owner));
+        assert_eq!(has(owner, 1, owner), 1);
+        change(owner, Clear);
+        assert_eq!(has(owner, 1, owner), 0);
+        change(owner, Add(0, owner));
+        assert_eq!(reader::destroy_dynamic(owner), Some(true));
+        assert_eq!(has(owner, 0, owner), 0);
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn absent_footprint_and_cancelled_constructor_leave_no_lock() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let absent = reserve(None)?;
+        change(absent.guid, Add(0, absent.guid));
+        change(absent.guid, Set(1, &[0]));
+        assert_eq!(has(absent.guid, 0, absent.guid), 0);
+        assert_eq!(has(absent.guid, 1, 0), 0);
+        let resource = Tgi {
+            type_id: oh_formats::footprint::TYPE_ID,
+            group: 0,
+            instance: 13,
+        };
+        let object = reserve(Some([Some(resource), None]))?;
+        change(object.guid, Set(0, &[0]));
+        assert_eq!(has(object.guid, 0, 0), 1);
+        reader::rollback_object(object);
+        assert_eq!(has(object.guid, 0, 0), 0);
+        reader::rollback_object(absent);
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_shape_still_reports_missing_binding_but_reads_the_component_lock() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let object = reserve(Some([None, None]))?;
+        assert!(reader::publish_object(object));
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader
+                .routing
+                .as_mut()
+                .unwrap()
+                .mark_shapes_stale(object.guid);
+        }
+        change(object.guid, Add(0, object.guid));
+        change(object.guid, Add(0, object.guid));
+        assert_eq!(has(object.guid, 0, object.guid), 1);
+        let calls = world.unsupported_calls()?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.get("RouteManager_FootprintAddLockKey"), Some(&1));
+        Ok(())
+    }
 }

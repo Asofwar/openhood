@@ -263,7 +263,7 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     } else {
         None
     };
-    let object = reader::stage_object(key, visual, slots, has_transform, appearance)?;
+    let object = reader::stage_object(key, visual, slots, footprint, has_transform, appearance)?;
     if let Err(error) = reader::stage_script(object, script.clone()) {
         reader::rollback_object(object);
         return Err(error);
@@ -277,9 +277,6 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     if let Err(error) = reader::scene_entry::configure(object, receivers) {
         reader::rollback_object(object);
         return Err(error.context("binding the scene receivers"));
-    }
-    if let Some(keys) = footprint {
-        reader::footprints::set_created(object, keys);
     }
     if let Some(materials) = visual.and_then(|visual| catalog_materials(visual).ok()) {
         reader::bind_catalog_materials(object, materials);

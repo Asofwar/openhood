@@ -515,7 +515,7 @@ impl NativeObjects {
     }
 
     /// Attach the components selected by the Sim's catalog entry before its
-    /// managed constructor runs. The original Slots registration stays intact.
+    /// managed constructor runs. Preserve the catalog's Slots and Footprint.
     pub fn configure_dynamic_sim(
         &mut self,
         handle: u32,
@@ -533,6 +533,7 @@ impl NativeObjects {
         }
         state.spatial = NativeSpatialComponents {
             slots: state.spatial.slots,
+            footprint: state.spatial.footprint,
             ..spatial
         };
         state.sacs = sacs;
@@ -719,7 +720,6 @@ impl NativeObjects {
 
     /// Returns whether a routing geometry update may be observable, including first allocation.
     pub fn change_footprint_lock(&mut self, guid: u64, change: FootprintLockChange<'_>) -> bool {
-        self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -786,6 +786,9 @@ impl NativeObjects {
                 changed
             }
         };
+        if created || changed {
+            self.bump_revision();
+        }
         created || changed
     }
 
@@ -1450,7 +1453,11 @@ mod tests {
         let ctx = FootprintRouteContext::default();
         assert!(!world.has_footprint_lock(1));
         assert!(world.footprint_blocks_category_one(1, ctx));
+        let initial = world.revision();
+        assert!(!world.change_footprint_lock(1, Remove(0, 1)));
+        assert_eq!(world.revision(), initial);
         assert!(world.change_footprint_lock(1, Set(8, &[])));
+        assert_ne!(world.revision(), initial);
         assert!(world.has_footprint_lock(1));
         assert!(!world.footprint_blocks_category_one(1, ctx));
         assert!(world.change_footprint_lock(1, Set(0, &[7, 2, 2])));
@@ -2530,6 +2537,7 @@ mod tests {
         let mut state = object(51, None);
         state.spatial = NativeSpatialComponents {
             slots: true,
+            footprint: true,
             ..Default::default()
         };
         let handle = scene.insert_dynamic(state)?;
@@ -2546,9 +2554,13 @@ mod tests {
         assert_ne!(before, scene.revision());
         let sim = scene.get(handle).unwrap();
         assert!(sim.sacs && sim.spatial.slots && sim.spatial.sim && sim.spatial.model);
+        assert!(sim.spatial.footprint);
         assert_eq!(sim.spatial.steering_kind, 1);
+        assert!(scene.change_footprint_lock(51, FootprintLockChange::Add(0, 51)));
+        assert!(scene.footprint_has_lock_key(51, 0, 51));
         assert!(!scene.configure_dynamic_sim(handle, components, false));
         assert!(scene.remove_dynamic(handle));
+        assert!(!scene.footprint_has_lock_key(51, 0, 51));
         assert!(!scene.configure_dynamic_sim(handle, components, true));
         Ok(())
     }

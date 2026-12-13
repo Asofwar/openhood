@@ -50,6 +50,7 @@ pub(crate) fn create(name: Option<String>) -> u64 {
         effect.object_key(),
         None,
         None,
+        None,
         true,
         Appearance::from_catalog(false, true),
     ) else {

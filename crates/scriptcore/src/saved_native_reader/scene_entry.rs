@@ -228,7 +228,7 @@ mod tests {
             model_source: Some(key),
             ..Appearance::from_catalog(true, true)
         };
-        let object = reader::stage_object(catalog, Some(key), None, true, appearance)?;
+        let object = reader::stage_object(catalog, Some(key), None, None, true, appearance)?;
         configure(
             object,
             Receivers {
