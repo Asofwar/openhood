@@ -9,7 +9,7 @@ use crate::{
 use core::ffi::c_void;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Snapshot {
