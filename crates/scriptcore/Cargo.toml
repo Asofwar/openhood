@@ -12,6 +12,7 @@ tracy = ["dep:tracy-client", "oh-scripthost/tracy"]
 
 [dependencies]
 anyhow = "1"
+oh-anim = { path = "../anim" }
 oh-assets = { path = "../assets" }
 oh-audio = { path = "../audio" }
 oh-dbpf = { path = "../dbpf" }

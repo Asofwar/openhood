@@ -2347,6 +2347,35 @@ impl OpenLot {
         self.draw_with_particles(gpu, preview, renderer, target, camera, (options, None))
     }
 
+    /// Returns the attached object's minimum lighting rig. Only a confirmed
+    /// sunny sector selects the exterior rig (`Ok(None)`). Loading and
+    /// unclassified objects must not silently inherit the exterior light.
+    pub fn particle_object_light(
+        &self,
+        owner: u64,
+    ) -> Result<Option<oh_world::lot_lighting::InteriorObjectLight>, &'static str> {
+        if !self.minspec_shaders {
+            return Err("shader-profile");
+        }
+        let (level, center) = self.objects.particle_light_anchor(owner)?;
+        let job = self.lot_lighting.as_ref().ok_or("missing-lighting")?;
+        let index = self
+            .lot_lighting_lowest_level
+            .checked_add_unsigned(level)
+            .and_then(|level| job.level_index(level))
+            .ok_or("missing-level")?;
+        let (room, sunny) = job
+            .object_light_room(index, [center[0], center[2]])
+            .ok_or("missing-room")?;
+        if sunny {
+            return Ok(None);
+        }
+        let light = job
+            .object_light(index, room, center, Some(owner))
+            .ok_or("pending-room-light")?;
+        Ok(Some(light))
+    }
+
     /// V2 has no room or floor ID. Use the exterior variant only where the
     /// footprint has no interior room on any floor.
     pub fn uses_minspec_exterior_particle_light(&self, [x, _, z]: [f32; 3]) -> bool {

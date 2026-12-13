@@ -1,0 +1,212 @@
+//! Evaluate an effect's named bone from the same controller snapshot as its Sim.
+
+use std::{
+    borrow::Cow,
+    sync::{Arc, Weak},
+};
+
+use anyhow::{Context, Result};
+use oh_anim::Skeleton;
+use oh_dbpf::Tgi;
+use oh_formats::morphs::BoneDelta;
+use oh_world::particles::ParticlePose;
+
+use crate::{
+    saved_native_reader::Reader,
+    sim_frame::{pose, SimSampleV1},
+    sim_models::{self, Model},
+};
+
+/// Keep the skeleton while this emitter follows the same outfit. A weak
+/// reference lets the registry release old geometry as soon as it is replaced.
+pub(super) struct Binding {
+    pub(super) parent: u64,
+    rig: Tgi,
+    model: Weak<Model>,
+    skeleton: Skeleton,
+    adjustments: Vec<(BoneDelta, f32)>,
+    last: Option<Sample>,
+}
+
+struct Sample {
+    bone: u32,
+    tracks: Arc<[SimSampleV1]>,
+    frame: Option<ParticlePose>,
+}
+
+fn read(key: Tgi) -> Result<Cow<'static, [u8]>> {
+    crate::object_factory::catalog_resource(key)?
+        .with_context(|| format!("missing animation resource {key}"))
+}
+
+impl Binding {
+    fn load(parent: u64, rig: Tgi, model: &Arc<Model>) -> Result<Self> {
+        let skeleton = pose::load_skeleton(rig, read)?;
+        let adjustments = model
+            .character
+            .bone_morphs(crate::resources::player_vfs()?)
+            .adjustments
+            .into_iter()
+            .map(|item| (item.delta, item.weight))
+            .collect();
+        Ok(Self {
+            parent,
+            rig,
+            model: Arc::downgrade(model),
+            skeleton,
+            adjustments,
+            last: None,
+        })
+    }
+
+    fn matches(&self, parent: u64, rig: Tgi, model: &Arc<Model>) -> bool {
+        self.parent == parent && self.rig == rig && self.model.as_ptr() == Arc::as_ptr(model)
+    }
+
+    fn sample<'a>(
+        &mut self,
+        bone: u32,
+        tracks: Arc<[SimSampleV1]>,
+        source: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    ) -> Option<ParticlePose> {
+        if let Some(sample) = self
+            .last
+            .as_ref()
+            .filter(|s| s.bone == bone && s.tracks == tracks)
+        {
+            return sample.frame;
+        }
+        let result = self.evaluate(bone, &tracks, source);
+        if let Err(error) = &result {
+            eprintln!(
+                "Swarm attachment {:016X} bone {bone:08X}: {error:#}",
+                self.parent
+            );
+        }
+        let frame = result.ok();
+        self.last = Some(Sample {
+            bone,
+            tracks,
+            frame,
+        });
+        frame
+    }
+
+    fn evaluate<'a>(
+        &self,
+        bone: u32,
+        tracks: &[SimSampleV1],
+        source: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    ) -> Result<ParticlePose> {
+        let index = self
+            .skeleton
+            .slot(bone)
+            .context("missing attachment joint")?;
+        let pose = pose::sample_pose(&self.skeleton, tracks, &self.adjustments, source)?;
+        // Native transforms store the three rows of a model matrix.
+        let [x, y, z, _] = pose.world()[index].transpose().to_cols_array_2d();
+        Ok([x, y, z])
+    }
+}
+
+pub(in crate::saved_native_reader) fn refresh(reader: &mut Reader) {
+    let scene = &mut reader.particle_scene;
+    if scene.view.is_none() {
+        return;
+    }
+    for (&guid, instance) in &mut scene.instances {
+        reader
+            .world
+            .update_effect_bone(guid, |parent, bone, frame| {
+                let Some(sim) = reader.components.get(&parent).filter(|item| item.is_sim()) else {
+                    return;
+                };
+                let samples = sim.samples().filter(|tracks| !tracks.is_empty());
+                let rig = reader.animation_rigs.get(&parent).map(|item| item.0);
+                let cache = &mut instance.attachment;
+                // Resting objects are resolved by Slots. Once a Sim has an active
+                // pose we must not keep an old sampled frame after losing its source.
+                if samples.is_none() && cache.is_none() {
+                    return;
+                }
+                *frame = None;
+                let (Some(tracks), Some(rig)) = (samples, rig) else {
+                    *cache = None;
+                    return;
+                };
+                if reader.time_controllers.contains_key(&parent) {
+                    *cache = None;
+                    return;
+                }
+                let Some(model) = sim_models::built_model(reader.handle, parent) else {
+                    *cache = None;
+                    return;
+                };
+                if !cache
+                    .as_ref()
+                    .is_some_and(|binding| binding.matches(parent, rig, &model))
+                {
+                    *cache = Binding::load(parent, rig, &model).ok().map(Box::new);
+                }
+                if let Some(binding) = cache {
+                    *frame = binding.sample(bone, tracks, read);
+                }
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_frame_is_reused_but_a_new_joint_or_cursor_replaces_it() -> Result<()> {
+        let (skeleton, bytes) = pose::tests::linear_clip()?;
+        let mut binding = Binding {
+            parent: 9,
+            rig: Tgi {
+                type_id: oh_formats::types::RIG,
+                group: 0,
+                instance: 1,
+            },
+            model: Weak::new(),
+            skeleton,
+            adjustments: vec![(
+                BoneDelta {
+                    hash: 3,
+                    translation: [0., 0.5, 0.],
+                    scale: [0.; 3],
+                    rotation: [0.; 4],
+                },
+                0.25,
+            )],
+            last: None,
+        };
+        let layer = |seconds| {
+            Arc::from([SimSampleV1 {
+                clip_instance: 2,
+                seconds,
+                weight: 1.,
+                ..Default::default()
+            }])
+        };
+        let asset = |_| Ok(Cow::Borrowed(bytes.as_slice()));
+        let first = binding.sample(3, layer(0.25), asset).unwrap();
+        assert_eq!(
+            first,
+            [[1., 0., 0., 0.], [0., 1., 0., 2.125], [0., 0., 1., 0.]]
+        );
+        assert_eq!(
+            binding.sample(3, layer(0.25), |_| panic!("held pose read the CLIP again")),
+            Some(first)
+        );
+        assert_eq!(binding.sample(3, layer(0.75), asset).unwrap()[1][3], 4.125);
+        assert_eq!(binding.sample(2, layer(0.75), asset).unwrap()[1][3], 1.);
+        assert!(binding.sample(99, layer(0.75), asset).is_none());
+        assert!(binding
+            .sample(3, layer(0.5), |_| anyhow::bail!("missing clip"))
+            .is_none());
+        assert_eq!(binding.sample(3, layer(0.25), asset), Some(first));
+        Ok(())
+    }
+}

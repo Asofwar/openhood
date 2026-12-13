@@ -6,6 +6,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use oh_assets::swarm::{load_particle_effect, LoadedParticleEffect};
 use oh_world::{native_objects::NativeObjects, particles::ParticleRandom};
+pub(super) mod attachment;
 mod emitter;
 mod graph;
 mod meta;
@@ -175,6 +176,7 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
 
 struct Instance {
     runtime: graph::Graph,
+    attachment: Option<Box<attachment::Binding>>,
     frame_error: Option<String>,
 }
 
@@ -287,6 +289,7 @@ impl Scene {
                     let runtime = graph::Graph::new(source, &mut host)?;
                     slot.insert(Instance {
                         runtime,
+                        attachment: None,
                         frame_error: None,
                     });
                 }
@@ -373,13 +376,23 @@ pub extern "C" fn openhood_visit_particle_frame_v1(
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(visit) = visit else { return -1 };
-    visit_particle_frame(|packet| visit(context, &packet.base))
+    visit_particle_frame(|packet| visit(context, &packet.base.base))
 }
 
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn openhood_visit_particle_frame_v2(
     visit: Option<crate::particle_frame::ParticleVisitorV2>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(visit) = visit else { return -1 };
+    visit_particle_frame(|packet| visit(context, &packet.base))
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v3(
+    visit: Option<crate::particle_frame::ParticleVisitorV3>,
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(visit) = visit else { return -1 };
@@ -406,7 +419,7 @@ pub extern "C" fn openhood_visit_particle_models_v1(
     }
 }
 
-fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV2)) -> isize {
+fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV3)) -> isize {
     let Some((sprites, _, incomplete)) = particle_frame() else {
         return -1;
     };
@@ -421,7 +434,7 @@ fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV2)
 }
 
 type SpritePackets = Vec<(
-    crate::particle_frame::ParticlePacketV2,
+    crate::particle_frame::ParticlePacketV3,
     Arc<oh_assets::swarm::LoadedParticleEffect>,
 )>;
 
@@ -432,7 +445,9 @@ fn particle_frame() -> Option<(
     Vec<crate::particle_frame::ParticleModelPacketV1>,
     bool,
 )> {
-    use crate::particle_frame::{ParticleModelPacketV1, ParticlePacketV1, ParticlePacketV2};
+    use crate::particle_frame::{
+        ParticleModelPacketV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3,
+    };
     let mut snapshot = Vec::new();
     let mut models = Vec::new();
     let mut incomplete = false;
@@ -524,13 +539,17 @@ fn particle_frame() -> Option<(
                     pixels: texture.rgba8.as_ptr(),
                     pixel_bytes: texture.rgba8.len(),
                 };
+                let base = ParticlePacketV2 {
+                    base: packet,
+                    velocity: particle.velocity,
+                    velocity_stretch: particle.velocity_stretch,
+                    align_mode: particle.align_mode,
+                    emitter_axes: particle.emitter_axes,
+                };
                 snapshot.push((
-                    ParticlePacketV2 {
-                        base: packet,
-                        velocity: particle.velocity,
-                        velocity_stretch: particle.velocity_stretch,
-                        align_mode: particle.align_mode,
-                        emitter_axes: particle.emitter_axes,
+                    ParticlePacketV3 {
+                        base,
+                        attached_to: parent.map_or(0, |p| p.guid),
                     },
                     Arc::clone(source),
                 ));
@@ -539,11 +558,7 @@ fn particle_frame() -> Option<(
         if !snapshot.is_empty() {
             reader.particle_scene.traced.get_or_init(|| {
                 if std::env::var_os("OPENHOOD_PARTICLE_TRACE").is_some_and(|v| v == "1") {
-                    groups = Some(trace::collect(
-                        &reader.particle_scene,
-                        &reader.world,
-                        &snapshot,
-                    ));
+                    groups = Some(trace::collect(reader, &snapshot));
                 }
             });
         }
@@ -626,6 +641,17 @@ mod tests {
                 && packet.velocity_stretch == 0.;
         }
         ensure!(openhood_visit_particle_frame_v2(Some(visit_v2), ctx) == count && ok);
+        #[allow(unsafe_code)]
+        extern "C" fn visit_v3(
+            context: *mut std::ffi::c_void,
+            packet: *const crate::particle_frame::ParticlePacketV3,
+        ) {
+            // SAFETY: as for V2 above, the packet and context live through the visit.
+            let (packet, ok) = unsafe { (&*packet, &mut *context.cast::<bool>()) };
+            *ok &= packet.attached_to == 0;
+            visit_v2(context, &packet.base);
+        }
+        ensure!(openhood_visit_particle_frame_v3(Some(visit_v3), ctx) == count && ok);
         ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);
         ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == 0);
         ensure!(super::super::destroy_dynamic(guid) == Some(false));

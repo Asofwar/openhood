@@ -3,12 +3,13 @@ use anyhow::{ensure, Result};
 use glam::Vec3;
 use oh_render::preview::{CameraView, ParticleVelocityBasis, SceneLight};
 use oh_scriptcore::particle_frame::{ParticlePacketV1, ParticlePacketV2};
+use oh_ui::lot_data::viewer::OpenLot;
 
 pub(super) struct Projection<'a> {
     pub camera_axes: [[f32; 3]; 2],
     pub forward: Vec3,
     pub local_vector: &'a dyn Fn(Vec3) -> Vec3,
-    pub light_at: &'a dyn Fn([f32; 3]) -> Option<[f32; 3]>,
+    pub light_at: &'a dyn Fn([f32; 3], u64) -> Option<[f32; 3]>,
 }
 
 pub(super) struct Draw {
@@ -22,6 +23,7 @@ impl Projection<'_> {
         p: &ParticlePacketV1,
         v2: Option<&ParticlePacketV2>,
         position: [f32; 3],
+        parent: u64,
     ) -> Result<Option<Draw>> {
         if p.texture_type != oh_formats::types::DDS
             || p.texture_group != 0
@@ -49,7 +51,7 @@ impl Projection<'_> {
         // suppress the main colour pass, which is the only one drawn here.
         let light = match p.flags {
             1 | 0x21 => None,
-            0 => match (self.light_at)(position) {
+            0 => match (self.light_at)(position, parent) {
                 Some(rgb) => Some(rgb),
                 None => return Ok(None),
             },
@@ -82,6 +84,25 @@ impl Projection<'_> {
                 stretch: v.velocity_stretch,
             }),
         }))
+    }
+}
+
+pub(super) fn attached_light(
+    lot: &OpenLot,
+    parent: u64,
+    exterior: Option<[f32; 3]>,
+) -> (Option<[f32; 3]>, &'static str) {
+    let Some(exterior) = exterior else {
+        return (None, "lighting-profile");
+    };
+    match lot.particle_object_light(parent) {
+        Ok(None) => (Some(exterior), "exterior"),
+        Ok(Some(rig)) => {
+            let rgb =
+                Vec3::from_array(rig.ambient) + Vec3::from_array(rig.direct) * rig.direction[1];
+            (Some(rgb.to_array()), "interior")
+        }
+        Err(state) => (None, state),
     }
 }
 

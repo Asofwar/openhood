@@ -199,15 +199,10 @@ pub(super) unsafe fn attach_to_slot_with_offset(
             "invalid attachment translation"
         );
         let rotation = attachment_rotation(axis, radians)?;
-        let Some(slot) = read_slot_resource(key, |bytes| {
-            Ok(lot::parse_slot_table(bytes)?
-                .attachment_slot(name)?
-                .copied())
-        })?
-        else {
+        let Some(mut slot) = read_slot_resource(key, |bytes| attachment_frame(bytes, name))? else {
             return Ok(false);
         };
-        let resting_bone_frame = resolve_resting_slot_bone(parent, slot.bone_hash);
+        slot.resting_bone_frame = resolve_resting_slot_bone(parent, slot.bone_hash);
         saved_native_reader::attach_effect_to_slot(
             child,
             key,
@@ -220,11 +215,7 @@ pub(super) unsafe fn attach_to_slot_with_offset(
                     flags: [occupy_slot, 0],
                 }),
             },
-            NativeSlotFrame {
-                matrix: slot.matrix,
-                bone_hash: slot.bone_hash,
-                resting_bone_frame,
-            },
+            slot,
         )
     };
     match attach() {
@@ -238,6 +229,28 @@ pub(super) unsafe fn attach_to_slot_with_offset(
             0
         }
     }
+}
+
+fn attachment_frame(bytes: &[u8], name: u32) -> Result<Option<NativeSlotFrame>> {
+    let table = lot::parse_slot_table(bytes)?;
+    let Some(slot) = table.attachment_slot(name)? else {
+        return Ok(None);
+    };
+    // Routing slots are always static. The containment and FX categories use
+    // either a matrix or a named bone, never both. Only a separate adjustment
+    // row can offset that bone, and attachment_slot rejects these rows.
+    let routing = table.routing.iter().any(|row| row.name_hash == name);
+    let bone_hash = if routing { 0 } else { slot.bone_hash };
+    let matrix = if bone_hash == 0 {
+        slot.matrix
+    } else {
+        [IDENTITY[0], IDENTITY[1], IDENTITY[2]]
+    };
+    Ok(Some(NativeSlotFrame {
+        matrix,
+        bone_hash,
+        resting_bone_frame: None,
+    }))
 }
 
 fn resolve_resting_slot_bone(parent: u64, bone: u32) -> Option<[[f32; 4]; 3]> {
@@ -308,14 +321,17 @@ mod tests {
         fn CoTaskMemFree(block: *mut c_void);
     }
 
-    /// Builds a one-chunk RCOL holding an RSLT v4 block with one containment row.
-    fn containment_table(name: u32) -> Vec<u8> {
+    /// Builds a one-chunk RCOL holding one routing, containment or FX row.
+    fn table(name: u32, bone: u32, [routing, containment, fx]: [u32; 3]) -> Vec<u8> {
         let mut chunk = b"RSLT".to_vec();
-        for word in [4u32, 0, 1, 0, 0, 0, name, 0, 0] {
+        for word in [4u32, routing, containment, fx, 0, 0, name, bone] {
             chunk.extend_from_slice(&word.to_le_bytes());
         }
+        if containment != 0 {
+            chunk.extend_from_slice(&0u32.to_le_bytes());
+        }
         for value in [
-            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.5, 0.0, 0.0, 1.0, 0.0,
         ] {
             chunk.extend_from_slice(&value.to_le_bytes());
         }
@@ -341,6 +357,23 @@ mod tests {
     }
 
     #[test]
+    fn bone_slots_do_not_reapply_their_model_space_matrix() -> Result<()> {
+        for row in [[0, 1, 0], [0, 0, 1]] {
+            let bound = attachment_frame(&table(1, 3, row), 1)?.unwrap();
+            assert_eq!(bound.bone_hash, 3);
+            assert!(bound.resting_bone_frame.is_none());
+            assert_eq!(bound.matrix, IDENTITY[..3]);
+            let unbound = attachment_frame(&table(1, 0, row), 1)?.unwrap();
+            assert_eq!(unbound.bone_hash, 0);
+            assert_eq!(unbound.matrix[1][3], 2.5);
+        }
+        let route = attachment_frame(&table(1, 3, [1, 0, 0]), 1)?.unwrap();
+        assert_eq!(route.bone_hash, 0);
+        assert_eq!(route.matrix[1][3], 2.5);
+        Ok(())
+    }
+
+    #[test]
     fn absent_slot_table_yields_no_names() {
         let buffer = slot_name_words(&SlotCategory::Containment, None).unwrap();
         assert!(buffer.is_null());
@@ -348,7 +381,7 @@ mod tests {
 
     #[test]
     fn present_slot_table_yields_counted_names() {
-        let bytes = containment_table(0x0123_4567);
+        let bytes = table(0x0123_4567, 0, [0, 1, 0]);
         let buffer = slot_name_words(&SlotCategory::Containment, Some(&bytes)).unwrap();
         assert!(!buffer.is_null());
         let words = unsafe { std::slice::from_raw_parts(buffer.cast::<u32>(), 2) }.to_vec();

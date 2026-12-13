@@ -2210,6 +2210,19 @@ mod tests {
         assert_eq!(world.world_pose(2).unwrap().position, [10., 5., 7.]);
         world.invalidate_resting_attachment_bones(1);
         assert!(world.world_pose(2).is_none());
+        let before = world.revision();
+        let bone = [[1., 0., 0., 4.], [0., 0., -1., 3.], [0., 1., 0., 0.]];
+        world.update_effect_bone(2, |parent, hash, frame| {
+            assert_eq!((parent, hash, *frame), (1, 8, None));
+            *frame = Some(bone);
+        });
+        let sampled = world.revision();
+        assert_ne!(sampled, before);
+        world.update_effect_bone(2, |_, _, frame| *frame = Some(bone));
+        assert_eq!(world.revision(), sampled);
+        assert_eq!(world.world_pose(2).unwrap().position, [7., 1., 6.]);
+        world.update_effect_bone(2, |_, _, frame| *frame = Some([[f32::NAN; 4]; 3]));
+        assert!(world.world_pose(2).is_none());
         assert!(world.remove_dynamic(effect));
         assert!(world.handle_for_guid(2).is_none());
         Ok(())

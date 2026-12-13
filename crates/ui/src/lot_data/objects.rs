@@ -438,6 +438,30 @@ impl LotObjects {
         self.focus_visible = visible;
     }
 
+    /// An attached particle group uses the same light anchor across all
+    /// sprites and LODs, even when only the effect is inside the frustum.
+    pub(super) fn particle_light_anchor(
+        &self,
+        owner: u64,
+    ) -> Result<(u32, [f32; 3]), &'static str> {
+        let placement = self
+            .placements
+            .iter()
+            .find(|p| p.native_id == Some(owner))
+            .ok_or("missing-placement")?;
+        let handle = self.models.get(&placement.key).ok_or("loading")?;
+        let model = match handle.state() {
+            AssetState::Loading => return Err("loading"),
+            AssetState::Failed(_) => return Err("missing-model"),
+            AssetState::Ready(model) => model,
+        };
+        let lod = model.lods.first().ok_or("missing-lod")?;
+        Ok((
+            placement.level,
+            placement.transform.transform_point(lod.mesh.center),
+        ))
+    }
+
     /// The bounds centre becomes available when the model finishes loading. Keep
     /// one rig across LOD changes, and refresh it after a lighting message.
     pub(super) fn apply_interior_light(
@@ -1139,6 +1163,62 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(objects.placements[0].lod, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn particle_light_uses_the_attached_models_level_and_transformed_bounds() -> Result<()> {
+        use crate::lot_data::demo;
+        let server = demo::open_assets(
+            Vfs::new(Vec::new())?,
+            1,
+            8 * 1024 * 1024,
+            0,
+            TextureOptions {
+                bc: false,
+                max_dimension: 64,
+            },
+        )?;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let owner = 0x1_0000_0001;
+        objects.bind_native_ids(
+            &BTreeMap::from([(lot.objects[0].id, owner)]),
+            &BTreeSet::new(),
+        );
+        assert_eq!(objects.particle_light_anchor(1), Err("missing-placement"));
+        assert_eq!(objects.particle_light_anchor(owner), Err("loading"));
+        let start = Instant::now();
+        loop {
+            let (frame, _) = objects.update_visible(
+                FrameAssets {
+                    server: &server,
+                    gpu: None,
+                    now: Instant::now(),
+                },
+                Vec3::ZERO,
+                None,
+                Some(&[]),
+                |_| false,
+            );
+            let placement = &objects.placements[0];
+            if let Some(model) = frame.models.get(&placement.key) {
+                let center = placement
+                    .transform
+                    .transform_point(model.lods[0].mesh.center);
+                assert_eq!(
+                    objects.particle_light_anchor(owner),
+                    Ok((placement.level, center))
+                );
+                break;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "model never loaded"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Ok(())
     }
 
