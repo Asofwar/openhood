@@ -94,6 +94,7 @@ fn valid(view: ScreenCameraPlanes) -> bool {
 pub(in crate::saved_native_reader) struct Visibility {
     projection: Option<Projection>,
     manual: Option<ScreenCameraPlanes>,
+    manual_pose: Option<SavedCameraView>,
 }
 
 /// The map-tag controller reads the distant pair from the world's graphics profile.
@@ -108,14 +109,30 @@ impl Visibility {
         Self {
             projection: Projection::load(),
             manual: None,
+            manual_pose: None,
         }
     }
 
-    pub(super) fn set_manual(&mut self, manual: Option<ScreenCameraPlanes>) -> bool {
+    pub(super) fn manual_pose(&self) -> Option<SavedCameraView> {
+        self.manual_pose
+    }
+
+    pub(super) fn set_manual(
+        &mut self,
+        manual: Option<ScreenCameraPlanes>,
+        pose: Option<SavedCameraView>,
+    ) -> bool {
         if manual.is_some_and(|view| !valid(view)) {
             return false;
         }
+        if let Some(view) = pose {
+            let distance = super::transition::separation(view.eye, view.target);
+            if manual.is_none() || !distance.is_finite() || distance <= 0. {
+                return false;
+            }
+        }
         self.manual = manual;
+        self.manual_pose = pose;
         true
     }
 

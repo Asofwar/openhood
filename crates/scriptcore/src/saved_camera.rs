@@ -26,6 +26,20 @@ pub type SetManualCameraV1 = unsafe extern "C" fn(*const ScreenCameraPlanes) -> 
 
 pub const SET_MANUAL_CAMERA_SYMBOL_V1: &[u8] = b"openhood_set_manual_camera_v1\0";
 
+/// The planes and actual focus of one displayed frame in world space.
+/// Planes alone identify a viewing direction but not the distance to its target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct ManualCameraView {
+    pub frustum: ScreenCameraPlanes,
+    pub pose: SavedCameraView,
+}
+
+/// A null pointer gives control back to the most recent scripted pose.
+pub type SetManualCameraV2 = unsafe extern "C" fn(*const ManualCameraView) -> i32;
+
+pub const SET_MANUAL_CAMERA_SYMBOL_V2: &[u8] = b"openhood_set_manual_camera_v2\0";
+
 /// Last cutaway point and the lot and signed floor that received it.
 /// A zero lot means that no building is in focus.
 #[derive(Clone, Copy, Debug, PartialEq)]

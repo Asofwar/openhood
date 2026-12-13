@@ -153,6 +153,7 @@ fn only_an_accepted_external_pose_discards_the_sky_centre_and_curve() {
         enable(1.);
         tick();
         assert_ne!(camera::lod_interest_position(), [0.; 3]);
+        assert_eq!(camera::target(), [0.; 3]);
         let view = camera::view();
         camera::set_position_and_target([0.; 3], [0.; 3]);
         assert_eq!(camera::view(), view);
@@ -198,6 +199,7 @@ fn entering_live_mode_uses_the_reapplied_pose_and_the_main_controller_profile() 
         assert!((y - 15.).abs() < 1e-5);
         assert_eq!(z, 200.);
         assert_eq!(camera::lod_interest_position(), target);
+        assert_eq!(camera::target(), target);
         assert!((camera::zoom() - 6.).abs() < 1e-5);
         assert!(events().is_empty());
         assert!(reader(|r| r.unimplemented.is_empty()));

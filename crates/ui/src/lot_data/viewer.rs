@@ -1967,6 +1967,18 @@ fn detail_roots(levels: &[LevelSpec], lowest: i32) -> impl Iterator<Item = u32> 
     (0..).map_while(move |level| installed::rendered_level(levels, lowest, level).map(|l| l.id))
 }
 
+fn world_camera_pose(
+    camera: &CameraView,
+    origin: [f32; 3],
+    yaw: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    let rotation = Quat::from_rotation_y(yaw);
+    let [eye, target] = [camera.eye(), camera.target()]
+        .map(|p| Vec3::from_array(origin) + rotation * Vec3::from_array(p));
+    (eye.is_finite() && target.is_finite() && eye != target)
+        .then_some((eye.to_array(), target.to_array()))
+}
+
 impl OpenLot {
     /// Whether the signed lot level participates in the detailed lot wait.
     pub fn has_detail_root(&self, level: i32) -> bool {
@@ -2486,6 +2498,11 @@ impl OpenLot {
     /// Converts the displayed lot camera's planes into the saved world's coordinates.
     pub fn camera_world_planes(&self, camera: &CameraView) -> Option<[[f32; 4]; 6]> {
         camera.world_planes(self.world_origin?, self.probe_yaw)
+    }
+
+    /// Returns the displayed eye and target, preserving the full focus distance.
+    pub fn camera_world_pose(&self, camera: &CameraView) -> Option<([f32; 3], [f32; 3])> {
+        world_camera_pose(camera, self.world_origin?, self.probe_yaw)
     }
 
     /// Returns the eye and unit forward direction in the saved world's coordinates.
@@ -3438,6 +3455,17 @@ mod camera_tests {
         assert!(!view.sphere_visible([0., 0., 910.], 0.));
         assert!(view.sphere_visible([4., 0., 10.], 0.));
         assert!(!view.sphere_visible([4.3, 0., 10.], 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn world_camera_pose_transforms_both_points_at_their_real_distance() -> Result<()> {
+        let camera = CameraView::look_at([2., 3., 4.], [12., -1., 18.], 1., [0.25, 40.])?;
+        let (eye, target) =
+            world_camera_pose(&camera, [11., 5., -3.], std::f32::consts::FRAC_PI_2).unwrap();
+        assert!(Vec3::from_array(eye).distance(Vec3::new(15., 8., -5.)) < 1e-5);
+        assert!(Vec3::from_array(target).distance(Vec3::new(29., 4., -15.)) < 1e-5);
+        assert!(world_camera_pose(&camera, [f32::NAN; 3], 0.).is_none());
         Ok(())
     }
 

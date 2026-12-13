@@ -1,4 +1,4 @@
-use crate::saved_camera::{SavedCameraView, ScreenCameraPlanes};
+use crate::saved_camera::{ManualCameraView, SavedCameraView, ScreenCameraPlanes};
 
 use super::{record_initialization_stub, record_unimplemented_in, Reader, READERS};
 use std::sync::OnceLock;
@@ -261,44 +261,71 @@ pub(super) fn steering_visible(
 #[allow(unsafe_code)]
 #[no_mangle]
 pub unsafe extern "C" fn openhood_set_manual_camera_v1(view: *const ScreenCameraPlanes) -> i32 {
+    let planes = (!view.is_null()).then(|| unsafe { view.read_unaligned() });
+    publish_manual(planes, None)
+}
+
+/// # Safety
+///
+/// A non-null pointer must be readable for one `ManualCameraView` for this
+/// call. Both the current pose and its clipping planes are copied together.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_set_manual_camera_v2(view: *const ManualCameraView) -> i32 {
+    if view.is_null() {
+        return publish_manual(None, None);
+    }
+    let view = unsafe { view.read_unaligned() };
+    publish_manual(Some(view.frustum), Some(view.pose))
+}
+
+fn publish_manual(planes: Option<ScreenCameraPlanes>, pose: Option<SavedCameraView>) -> i32 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let view = if view.is_null() {
-        None
-    } else {
-        Some(unsafe { view.read_unaligned() })
-    };
-    i32::from(reader.camera_visibility.set_manual(view))
+    i32::from(reader.camera_visibility.set_manual(planes, pose))
 }
 
-fn with_view<T>(read: impl FnOnce(&Reader, SavedCameraView) -> T) -> Option<T> {
+fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Option<T> {
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
-    Some(read(reader, reader.applied_camera?))
+    if let Some(pose) = reader.camera_visibility.manual_pose() {
+        // The free camera has no scripted orbit or independent sky projection.
+        return Some(read(pose, pose.target));
+    }
+    let pose = reader.applied_camera?;
+    Some(read(pose, reader.camera_transition.centre(pose)))
 }
 
 /// Position of the active controller's eye in world space.
 pub(crate) fn position() -> [f32; 3] {
-    with_view(|_, view| view.eye).unwrap_or_default()
+    with_controller(|view, _| view.eye).unwrap_or_default()
+}
+
+/// Current controller target, independent of the sky projection and any
+/// future destination of the interpolation.
+pub(crate) fn target() -> [f32; 3] {
+    with_controller(|_, centre| centre).unwrap_or_default()
 }
 
 /// The main controller publishes its visual focus for scene detail selection.
 pub(crate) fn lod_interest_position() -> [f32; 3] {
-    with_view(|_, view| view.target).unwrap_or_default()
+    with_controller(|view, _| view.target).unwrap_or_default()
 }
 
 /// Distance to the camera's orbit centre, even when looking above the horizon.
 pub(crate) fn zoom() -> f32 {
-    with_view(|reader, view| reader.camera_transition.zoom(view)).unwrap_or_default()
+    with_controller(|view, centre| transition::separation(view.eye, centre)).unwrap_or_default()
 }
 
 /// Read one consistent pose before taking a dependent scene or UI lock.
 pub(crate) fn view() -> Option<SavedCameraView> {
-    with_view(|_, view| view)
+    // The renderer needs the script pose even while it displays a manual one.
+    // Sending its own override back would reset the free camera at each frame.
+    READERS.lock().ok()?.active.as_ref()?.applied_camera
 }
 
 /// # Safety
@@ -330,20 +357,24 @@ fn camera_getters_use_the_last_applied_view_of_the_mounted_world() {
     let mount =
         SavedNativeReader::mount(world, [], vec![], 13, vec![], Default::default(), None).unwrap();
     assert_eq!(position(), [0.; 3]);
+    assert_eq!(target(), [0.; 3]);
     assert_eq!(lod_interest_position(), [0.; 3]);
     assert_eq!(zoom(), 0.);
     let eye = [4., 7., 14.];
-    let target = [1., 3., 2.];
-    set_position_and_target(eye, target);
+    let focus = [1., 3., 2.];
+    set_position_and_target(eye, focus);
     assert_eq!(position(), eye);
-    assert_eq!(lod_interest_position(), target);
+    assert_eq!(target(), focus);
+    assert_eq!(lod_interest_position(), focus);
     assert_eq!(zoom(), 13.);
     set_position_and_target([0., 1., 0.], [0., 1., 1.]);
     assert_eq!(position(), [0., 1., 0.]);
+    assert_eq!(target(), [0., 1., 1.]);
     assert_eq!(lod_interest_position(), [0., 1., 1.]);
     assert_eq!(zoom(), 1.);
     drop(mount);
     assert_eq!(position(), [0.; 3]);
+    assert_eq!(target(), [0.; 3]);
     assert_eq!(lod_interest_position(), [0.; 3]);
     assert_eq!(zoom(), 0.);
 }
@@ -379,6 +410,34 @@ mod tests {
             }),
             location: None,
         }
+    }
+
+    #[test]
+    fn target_changes_with_the_applied_follow_frame_only() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+        let world = NativeObjects::from_saved([object(11, Some([7., 2., 1.]))])?;
+        let mount =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        set_position_and_target([0., 4., 8.], [1., 0., 2.]);
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .camera_follow = Some(ObjectFollow {
+            guid: 11,
+            offset: [0., 1., -2.],
+            closing: false,
+        });
+        assert_eq!(target(), [1., 0., 2.]);
+        assert!(!update_follow(
+            READERS.lock().unwrap().active.as_mut().unwrap()
+        ));
+        assert_eq!(target(), [7., 3., -1.]);
+        assert_eq!(position(), [6., 7., 5.]);
+        assert!(super::super::can_post_load(mount.handle()));
+        Ok(())
     }
 
     #[test]

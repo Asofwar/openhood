@@ -1763,6 +1763,10 @@ fn native_forwarder(
             AbiKind::Aggregate(12), &[],
             "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::camera::position()))",
         ),
+        ("ScriptCore.CameraController", "Camera_GetTarget") => (
+            AbiKind::Aggregate(12), &[],
+            "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::camera::target()))",
+        ),
         ("ScriptCore.CameraController", "Camera_GetLODInterestPosition") => (
             AbiKind::Aggregate(12), &[],
             "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::camera::lod_interest_position()))",
@@ -4432,6 +4436,13 @@ mod tests {
                 "aggregate:12",
                 json!([]),
                 "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::camera::position()))",
+            ),
+            (
+                "ScriptCore.CameraController",
+                "Camera_GetTarget",
+                "aggregate:12",
+                json!([]),
+                "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::camera::target()))",
             ),
             (
                 "ScriptCore.CameraController",
