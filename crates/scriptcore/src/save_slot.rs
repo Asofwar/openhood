@@ -27,14 +27,14 @@ const SAVE_OBJECTS_KEY: Tgi = Tgi {
 pub(crate) struct IndexedSaveSlot {
     #[cfg(native_stubs)]
     installed_base: std::sync::OnceLock<std::result::Result<Package, String>>,
-    worlds: Vec<SaveWorld>,
+    worlds: Vec<SlotPackage>,
     #[cfg(any(native_stubs, test))]
-    companions: Vec<Package>,
+    companions: Vec<SlotPackage>,
     active_world: usize,
     metadata: Option<PathBuf>,
 }
 
-struct SaveWorld {
+struct SlotPackage {
     path: PathBuf,
     package: Arc<Package>,
 }
@@ -120,12 +120,16 @@ impl IndexedSaveSlot {
             if extension.eq_ignore_ascii_case("nhd") {
                 let world = Package::open(&file).context("open save world container")?;
                 ensure!(!world.entries().is_empty(), "save world container is empty");
-                worlds.push(SaveWorld {
+                worlds.push(SlotPackage {
                     path: file,
                     package: Arc::new(world),
                 });
             } else if extension.eq_ignore_ascii_case("package") {
-                companions.push(Package::open(&file).context("open save companion container")?);
+                let package = Package::open(&file).context("open save companion container")?;
+                companions.push(SlotPackage {
+                    path: file,
+                    package: Arc::new(package),
+                });
             }
         }
         ensure!(!worlds.is_empty(), "save directory contains no .nhd worlds");
@@ -257,13 +261,23 @@ impl IndexedSaveSlot {
         lot_key(self.active_world(), lot_id)
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn travel_database(&self) -> Option<Arc<Package>> {
+        let entry = self.companions.iter().find(|entry| {
+            entry
+                .path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("TravelDB.package"))
+        })?;
+        Some(Arc::clone(&entry.package))
+    }
+
     #[cfg(any(native_stubs, test))]
     pub(crate) fn entry_count(&self) -> usize {
         self.worlds
             .iter()
-            .map(|world| world.package.as_ref())
             .chain(&self.companions)
-            .map(|package| package.entries().len())
+            .map(|entry| entry.package.entries().len())
             .sum()
     }
 
@@ -327,7 +341,7 @@ fn read_world_marker(path: &Path) -> Result<String> {
     Ok(stem.to_owned())
 }
 
-fn select_world(worlds: &[SaveWorld], marker: Option<&str>) -> Result<usize> {
+fn select_world(worlds: &[SlotPackage], marker: Option<&str>) -> Result<usize> {
     let Some(marker) = marker else {
         ensure!(
             worlds.len() == 1,
@@ -668,7 +682,7 @@ mod tests {
         let worlds = ["World", "world"]
             .into_iter()
             .map(|stem| {
-                Ok(SaveWorld {
+                Ok(SlotPackage {
                     path: dir.path().join(format!("{stem}.nhd")),
                     package: Arc::new(Package::open(&world_path)?),
                 })

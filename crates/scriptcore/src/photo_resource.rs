@@ -16,6 +16,18 @@ pub(crate) fn is_photo(key: &Tgi) -> bool {
     key.type_id == types::DDS && key.group == GROUP
 }
 
+/// World_DeleteTravelDBResource accepts a managed key and returns a one-byte boolean.
+pub(crate) fn delete(bytes: [u8; 16]) -> i8 {
+    let key = crate::resources::managed_key(bytes);
+    if is_photo(&key) {
+        return i8::from(save_resource_scope::delete_photo(&key));
+    }
+    if bytes != [0; 16] {
+        crate::saved_native_reader::record_initialization_stub("World_DeleteTravelDBResource");
+    }
+    0
+}
+
 /// Publish the completed memory picture and return its exact resource key.
 pub(crate) fn store(rgba: &[u8]) -> Result<Tgi> {
     let owner = save_resource_scope::active_package()?.context("no active world for a photo")?;

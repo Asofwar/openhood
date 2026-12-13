@@ -60,6 +60,91 @@ fn bc1_selects_the_opaque_palette_and_preserves_isoluminant_colours() {
 }
 
 #[test]
+fn deleting_a_photo_retires_only_that_travel_key_and_preserves_active_reads() -> Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let key = Tgi {
+        type_id: types::DDS,
+        group: GROUP,
+        instance: 0x4455_6677_8899_aabb,
+    };
+    let mut managed = [0; 16];
+    managed[..4].copy_from_slice(&key.type_id.to_le_bytes());
+    managed[4..8].copy_from_slice(&key.group.to_le_bytes());
+    managed[8..].copy_from_slice(&key.instance.to_le_bytes());
+    assert_eq!(delete(managed), 0);
+    let other = Tgi { group: 9, ..key };
+    let mut writer = PackageWriter::new();
+    writer.add(other, b"separate group", false)?;
+    let package = Arc::new(Package::from_bytes(writer.finish()?)?);
+    let _mount = save_resource_scope::mount_saved_world(package.clone(), None, None)?;
+    assert_eq!(
+        save_resource_scope::add_photo(&package, key, vec![2, 7])?,
+        key
+    );
+    assert!(!save_resource_scope::delete_photo(&other));
+    assert_eq!(resources::resource_exists(managed), 1);
+    let result = save_resource_scope::with_resource(&key, |data| {
+        assert_eq!(delete(managed), 1);
+        assert_eq!(delete(managed), 0);
+        assert_eq!(resources::resource_exists(managed), 0);
+        Ok(data.to_vec())
+    })?;
+    assert_eq!(result.unwrap(), [2, 7]);
+    assert_eq!(save_resource_scope::keys_of_type(types::DDS), [other]);
+    Ok(())
+}
+
+#[test]
+fn travel_mount_reads_only_memory_photos_and_cannot_modify_the_archive() -> Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir()?;
+    let slot = root.path().join("Story.sims3");
+    std::fs::create_dir(&slot)?;
+    let key = Tgi {
+        type_id: types::DDS,
+        group: GROUP,
+        instance: 9,
+    };
+    let unrelated = Tgi { group: 22, ..key };
+    let unmounted = Tgi {
+        instance: 10,
+        ..key
+    };
+    let mut fixture = PackageWriter::new();
+    fixture.add(Tgi { type_id: 42, ..key }, b"world data", false)?;
+    std::fs::write(slot.join("Home.nhd"), fixture.finish()?)?;
+    let mut companion = PackageWriter::new();
+    companion.add(unmounted, b"other archive", false)?;
+    std::fs::write(slot.join("Companion.package"), companion.finish()?)?;
+    let mut travel = PackageWriter::new();
+    travel.add(key, b"fixture picture", true)?;
+    travel.add(unrelated, b"other group", true)?;
+    let expected = travel.finish()?;
+    let db = slot.join("TRAVELdb.Package");
+    std::fs::write(&db, &expected)?;
+    let opened = crate::save_slot::IndexedSaveSlot::open(&slot)?;
+    let package = opened.active_world_package();
+    let mount = save_resource_scope::mount_saved_world(package.clone(), None, None)?;
+    mount.add_travel_photos(opened.travel_database().unwrap())?;
+    drop(opened);
+    assert_eq!(save_resource_scope::keys_of_type(types::DDS), [key]);
+    assert!(!resources::resource_exists_by_key(&unmounted));
+    assert!(!resources::resource_exists_by_key(&unrelated));
+    assert_eq!(
+        windows::visit_image_bytes(key, |bytes| assert_eq!(bytes, b"fixture picture"))?,
+        Some(())
+    );
+    let capture = save_resource_scope::add_photo(&package, key, vec![3])?;
+    assert_eq!(capture.instance, key.instance + 1);
+    assert!(save_resource_scope::delete_photo(&key));
+    assert!(!resources::resource_exists_by_key(&key));
+    assert!(resources::resource_exists_by_key(&capture));
+    drop(mount);
+    assert_eq!(std::fs::read(db)?, expected);
+    Ok(())
+}
+
+#[test]
 fn photo_lives_in_its_world_and_remains_readable_after_image_release() -> Result<()> {
     let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
     let rgba = fixture();
