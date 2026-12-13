@@ -29,6 +29,10 @@ fn register(producer: Option<FrameProducer>) -> i32 {
     if producer.is_some() && active.is_some() {
         return 0;
     }
+    #[cfg(native_stubs)]
+    if active.is_some() != producer.is_some() {
+        crate::mood::set_active(producer.is_some());
+    }
     *active = producer;
     1
 }
@@ -53,6 +57,10 @@ fn produce_frame(lot_id: u64, world_seconds: Option<f32>) -> u64 {
     let Ok(active) = SAVED_FRAME_PRODUCER.read() else {
         return 0;
     };
+    #[cfg(native_stubs)]
+    if active.is_some() {
+        crate::mood::process_device_changes();
+    }
     match active.as_ref() {
         Some(FrameProducer::Original(produce)) => produce(lot_id),
         Some(FrameProducer::Timed(produce)) => produce(lot_id, world_seconds.unwrap_or(f32::NAN)),
@@ -93,11 +101,28 @@ mod tests {
         assert_eq!(oh_saved_has_frame_producer(), 0);
         assert_eq!(oh_saved_produce_frame(17), 0);
         assert_eq!(oh_saved_set_frame_producer(Some(producer)), 1);
+        #[cfg(native_stubs)]
+        let reports = {
+            let reports = crate::mood::reports();
+            crate::mood::update(true, [1., 0., 0.], -85);
+            crate::mood::update(false, [-1.; 3], 0);
+            reports
+        };
         assert_eq!(oh_saved_has_frame_producer(), 1);
         assert_eq!(oh_saved_set_frame_producer(Some(producer)), 0);
         assert_eq!(oh_saved_produce_frame(0), 0);
         assert_eq!(oh_saved_produce_frame(17), 17);
         assert_eq!(oh_saved_set_frame_producer(None), 1);
+        #[cfg(native_stubs)]
+        assert_eq!(
+            *reports.lock().unwrap(),
+            [
+                [0x91, 0, 2, 0xb8, 0],
+                [0x91, 191, 1, 0xb8, 0],
+                [0x91, 0, 1, 0xb8, 0],
+                [0x91, 128, 0, 0xb8, 0],
+            ]
+        );
         assert_eq!(oh_saved_has_frame_producer(), 0);
         assert_eq!(oh_saved_produce_frame(17), 0);
         extern "system" fn timed(_: u64, seconds: f32) -> u64 {
