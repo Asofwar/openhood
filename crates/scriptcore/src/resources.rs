@@ -380,14 +380,51 @@ pub(crate) fn sim_outfit_rig_key(handle: u32) -> [u8; 16] {
 /// Resolve an exact outfit before the managed constructor can release its resource handle.
 pub(super) fn with_outfit<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Result<R> {
     ensure!(key.type_id == types::SIMO, "outfit key {key} is not a SIMO");
+    with_cas_resource(key, read)
+}
+
+/// A saved object can override an installed resource with the same complete key.
+fn with_cas_resource<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Result<R> {
     if let Some(value) = save_resource_scope::with_resource(&key, &read)? {
         return Ok(value);
     }
     let vfs = player_vfs()?;
     let entry = vfs
         .get(&key)
-        .with_context(|| format!("outfit {key} is absent"))?;
+        .with_context(|| format!("CAS resource {key} is absent"))?;
     read(&vfs.read(&entry)?)
+}
+
+/// The script parses the unmodified stream. A missing stream is null, while
+/// an open stream with no bytes still returns an array with a zero count.
+pub(crate) fn color_info(resource_key: [u8; 16]) -> *mut c_void {
+    with_cas_resource(managed_key(resource_key), counted_bytes).unwrap_or(null_mut())
+}
+
+fn counted_bytes(data: &[u8]) -> Result<*mut c_void> {
+    let length = data
+        .len()
+        .checked_add(size_of::<i32>())
+        .context("byte array overflow")?;
+    ensure!(
+        length <= i32::MAX as usize,
+        "color resource exceeds Mono array size"
+    );
+    // The alias marshaler owns this block until it has copied the payload,
+    // then releases it with FreeCoTaskMem, including on conversion errors.
+    let block = unsafe { CoTaskMemAlloc(length) };
+    ensure!(!block.is_null(), "cannot allocate color resource for Mono");
+    // SAFETY: the allocation has room and alignment for the length and for
+    // every following byte. The package remains borrowed for the entire copy.
+    unsafe {
+        block.cast::<i32>().write(data.len() as i32);
+        ptr::copy_nonoverlapping(
+            data.as_ptr(),
+            block.cast::<u8>().add(size_of::<i32>()),
+            data.len(),
+        );
+    }
+    Ok(block)
 }
 
 /// `CASUtils_SimOutfitLoadImpl` loads a SIMO from the saved
@@ -917,6 +954,43 @@ mod tests {
             mounted.source(&mounted.get(&event).unwrap()).unwrap().1,
             "Mods"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn color_info_copies_the_exact_saved_stream_into_an_owned_byte_array() -> anyhow::Result<()> {
+        use oh_dbpf::{Package, PackageWriter};
+        use std::sync::Arc;
+        extern "system" {
+            fn CoTaskMemFree(block: *mut std::ffi::c_void);
+        }
+
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Tgi {
+            type_id: 0x8888_7777,
+            group: 0xabcd_1234,
+            instance: 0x9876_5432_10fe_dcba,
+        };
+        let bytes = [0, 0xff, 0x81, 0, 9];
+        let mut writer = PackageWriter::new();
+        writer.add(Tgi { group: 0, ..key }, b"other group", false)?;
+        writer.add(key, &bytes, true)?;
+        let package = Arc::new(Package::from_bytes(writer.finish()?)?);
+        let world = crate::save_resource_scope::mount_saved_world(package, None, None)?;
+        let block = super::color_info(super::managed_key_bytes(Some(key)));
+        drop(world);
+        assert!(!block.is_null());
+        let empty = super::counted_bytes(&[])?;
+        // Both calls transfer ownership of one allocation, independent of the mount.
+        unsafe {
+            assert_eq!(block.cast::<i32>().read(), bytes.len() as i32);
+            assert_eq!(block.cast::<i32>().add(1).cast::<[u8; 5]>().read(), bytes);
+            assert_eq!(empty.cast::<i32>().read(), 0);
+            CoTaskMemFree(block);
+            CoTaskMemFree(empty);
+        }
         Ok(())
     }
 

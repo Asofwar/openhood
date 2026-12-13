@@ -3,15 +3,16 @@ using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Exchanges slot names, object GUIDs and room IDs in count-prefixed blocks.</summary>
+    /// <summary>Exchanges slot names, object GUIDs, room IDs and binary resources in count-prefixed blocks.</summary>
     public sealed class SlotNamesMarshaler : ICustomMarshaler
     {
-        private enum Element { Name, RoomId, Child, SlotInput, ObjectInput }
+        private enum Element { Name, RoomId, Child, SlotInput, ObjectInput, Bytes }
         private static readonly SlotNamesMarshaler input = new SlotNamesMarshaler(Element.SlotInput);
         private static readonly SlotNamesMarshaler objects = new SlotNamesMarshaler(Element.ObjectInput);
         private static readonly SlotNamesMarshaler instance = new SlotNamesMarshaler(Element.Name);
         private static readonly SlotNamesMarshaler roomIds = new SlotNamesMarshaler(Element.RoomId);
         private static readonly SlotNamesMarshaler children = new SlotNamesMarshaler(Element.Child);
+        private static readonly SlotNamesMarshaler bytes = new SlotNamesMarshaler(Element.Bytes);
         private readonly Element element;
 
         private SlotNamesMarshaler(Element element)
@@ -21,6 +22,8 @@ namespace OpenHood.Compat
 
         public static ICustomMarshaler GetInstance(string cookie)
         {
+            if (cookie == "color-bytes")
+                return bytes;
             if (cookie == "object-ids")
                 return objects;
             if (cookie == "slot-input")
@@ -44,6 +47,15 @@ namespace OpenHood.Compat
             try
             {
                 int count = Marshal.ReadInt32(buffer);
+                if (element == Element.Bytes)
+                {
+                    if (count < 0 || count > int.MaxValue - sizeof(int))
+                        throw new MarshalDirectiveException("Invalid resource byte count.");
+                    var data = new byte[count];
+                    if (count != 0)
+                        Marshal.Copy(IntPtr.Add(buffer, sizeof(int)), data, 0, count);
+                    return data;
+                }
                 if (count <= 0 || count > int.MaxValue / sizeof(uint) - 1)
                     throw new MarshalDirectiveException("Invalid native array count.");
                 if (element == Element.Child)

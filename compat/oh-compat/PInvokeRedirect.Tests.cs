@@ -90,6 +90,7 @@ internal static class PInvokeRedirectTests
         CheckSlotNamesResult();
         CheckSlotChildrenResult();
         CheckRoomIdsResult();
+        CheckColorInfoResult();
         CheckRoomIdAliases();
         CheckFloatArrayArgument();
         CheckCameraShake();
@@ -216,6 +217,54 @@ internal static class PInvokeRedirectTests
         Marshal.WriteInt32(odd, 1);
         Require(Throws<MarshalDirectiveException>(() => marshaler.MarshalNativeToManaged(odd)),
             "a partial slot child is rejected");
+    }
+
+    private static void CheckColorInfoResult()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var cas = new TypeDefinition("ScriptCore", "CASUtils", Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            var key = new TypeDefinition("Sims3.SimIFace", "ResourceKey", Mono.Cecil.TypeAttributes.Public);
+            module.Types.Add(cas);
+            module.Types.Add(key);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var method = new MethodDefinition("ReadColor", Mono.Cecil.MethodAttributes.Static
+                | Mono.Cecil.MethodAttributes.PInvokeImpl, new ArrayType(module.TypeSystem.Byte));
+            method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "CASUtils_GetColorInfoBytesImpl", native);
+            method.Parameters.Add(new ParameterDefinition(key));
+            method.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI1 };
+            method.MethodReturnType.HasFieldMarshal = true;
+            cas.Methods.Add(method);
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_color\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "color alias consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var result = output.MainModule.GetType("ScriptCore.CASUtils").Methods[0].MethodReturnType;
+                var info = result.MarshalInfo as CustomMarshalInfo;
+                Require(info != null && info.Cookie == "color-bytes"
+                    && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName, "color byte array alias");
+            }
+        }
+        var marshaler = SlotNamesMarshaler.GetInstance("color-bytes");
+        Require(marshaler.MarshalNativeToManaged(IntPtr.Zero) == null, "absent color resource");
+        var buffer = Marshal.AllocCoTaskMem(sizeof(int) + 3);
+        Marshal.WriteInt32(buffer, 3);
+        Marshal.Copy(new byte[] { 0, 255, 7 }, 0, IntPtr.Add(buffer, sizeof(int)), 3);
+        var bytes = (byte[])marshaler.MarshalNativeToManaged(buffer);
+        Require(bytes.Length == 3 && bytes[0] == 0 && bytes[1] == 255 && bytes[2] == 7, "opaque color bytes");
+        var empty = Marshal.AllocCoTaskMem(sizeof(int));
+        Marshal.WriteInt32(empty, 0);
+        Require(((byte[])marshaler.MarshalNativeToManaged(empty)).Length == 0, "present zero-length resource");
+        var bad = Marshal.AllocCoTaskMem(sizeof(int));
+        Marshal.WriteInt32(bad, -1);
+        Require(Throws<MarshalDirectiveException>(() => marshaler.MarshalNativeToManaged(bad)), "invalid byte count");
     }
 
     private static void CheckRoomIdAliases()

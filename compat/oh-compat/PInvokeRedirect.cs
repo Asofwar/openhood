@@ -157,6 +157,7 @@ namespace OpenHood.Compat
                     if (entry.Value.Alias.Length != 0)
                     {
                         AdjustVideoSettingsReturn(method, import);
+                        AdjustColorInfoReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustRoomIdsReturn(method, import);
                         import.EntryPoint = entry.Value.Alias;
@@ -173,6 +174,30 @@ namespace OpenHood.Compat
                     return rewritten;
                 }
             }
+        }
+
+        private static void AdjustColorInfoReturn(MethodDefinition method, PInvokeInfo import)
+        {
+            var module = method.Module;
+            if (module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.CASUtils"
+                || import.EntryPoint != "CASUtils_GetColorInfoBytesImpl"
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            var result = method.MethodReturnType;
+            var array = result.MarshalInfo as SafeArrayMarshalInfo;
+            if (method.ReturnType.FullName != "System.Byte[]" || method.Parameters.Count != 1
+                || method.Parameters[0].ParameterType.FullName != "Sims3.SimIFace.ResourceKey"
+                || array == null || array.ElementType != VariantType.UI1)
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+            result.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
+                Cookie = "color-bytes"
+            };
+            result.HasFieldMarshal = true;
         }
 
         private static void AdjustVideoSettingsReturn(MethodDefinition method, PInvokeInfo import)
