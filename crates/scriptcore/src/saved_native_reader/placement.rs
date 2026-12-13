@@ -12,9 +12,13 @@ mod lot_mounted;
 mod mounted;
 mod platform;
 #[cfg(native_stubs)]
+mod subject;
+#[cfg(native_stubs)]
 pub(crate) use interop::find_good_location;
 #[cfg(native_stubs)]
 pub(crate) use platform::is_on_platform;
+#[cfg(native_stubs)]
+pub(super) use subject::{PlacementSubject, PlacementTest};
 #[cfg(test)]
 mod tests;
 

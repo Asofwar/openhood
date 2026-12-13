@@ -23,6 +23,10 @@ const FREE_MODEL: Tgi = Tgi {
     instance: 102,
     ..DEFINITION
 };
+const SLOTS: Tgi = Tgi {
+    type_id: lot::RSLT_TYPE,
+    ..DEFINITION
+};
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -121,6 +125,24 @@ fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlace
     let profile = oh_formats::objd::routing(&definition).unwrap();
     assert_eq!((profile.object_flags, profile.movement_flags), (2, 0x1c));
     writer.add(DEFINITION, &definition, false).unwrap();
+    let mut effect = b"RSLT".to_vec();
+    effect.extend(words(&[4, 0, 0, 1, 0, 0, 45, 23]));
+    effect.extend(words(&[0; 13]));
+    let mut table = words(&[
+        3,
+        1,
+        0,
+        0,
+        1,
+        1,
+        0,
+        lot::RSLT_TYPE,
+        0,
+        44,
+        effect.len() as u32,
+    ]);
+    table.extend(effect);
+    writer.add(SLOTS, &table, false).unwrap();
     let mut body = vec![0; 66];
     body.extend(words(&[0; 5]));
     body.extend([0; 38]);
@@ -217,8 +239,39 @@ fn with_lot_frame(frame: [f32; 4], run: impl FnOnce(&Package)) {
         }),
         ..sim.clone()
     };
+    let owner = NativeObjectState {
+        guid: 9,
+        slot_resource: Some(SLOTS),
+        spatial: NativeSpatialComponents {
+            slots: true,
+            footprint: true,
+            ..sim.spatial
+        },
+        ..sim.clone()
+    };
+    let effect = NativeObjectState {
+        guid: 10,
+        catalog: Some(Tgi {
+            type_id: oh_world::native_objects::effect::EFFECT_OBJECT,
+            ..DEFINITION
+        }),
+        spatial: NativeSpatialComponents {
+            effect: true,
+            ..Default::default()
+        },
+        managed_record: None,
+        transform: Some(NativeTransform {
+            parent: Some(oh_world::native_objects::NativeParent {
+                guid: owner.guid,
+                slot_hash: 45,
+                flags: [0; 2],
+            }),
+            ..sim.transform.unwrap()
+        }),
+        ..sim.clone()
+    };
     let _mount = SavedNativeReader::mount(
-        NativeObjects::from_saved([sim, furniture]).unwrap(),
+        NativeObjects::from_saved([sim, furniture, owner, effect]).unwrap(),
         [],
         vec![],
         2,
@@ -285,6 +338,98 @@ fn model_request() -> mounted::Request {
     query.flags = 0x5c0;
     query.lot.facings = 255;
     query
+}
+
+#[test]
+fn a_sim_with_empty_placement_lists_and_an_attached_effect_still_tests_the_octagon() {
+    use crate::{footprints::SavedFootprint, saved_native_reader::footprints::ObjectFootprint};
+    with_lot(|package| {
+        let search = |flags| {
+            let mut query = request();
+            query.object = 9;
+            query.flags = flags;
+            mounted::find(query, Some(package), |_, _| Ok(true))
+        };
+        // Missing component data must not silently select the fallback.
+        assert_eq!(search(0), Err(Unsupported));
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.footprints.insert(
+                9,
+                ObjectFootprint::Saved(SavedFootprint {
+                    registered: true,
+                    angle: Some(0.),
+                    resources: [None; 2],
+                    states: Default::default(),
+                }),
+            );
+        }
+        assert_eq!(search(2), Ok(Some(([1.5, 5., 1.5], 0.))));
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let Some(ObjectFootprint::Loaded(furniture)) = reader.footprints.get_mut(&8) else {
+                unreachable!()
+            };
+            assert!(furniture.enable(3, true));
+            let active = furniture.clone();
+            reader.footprints.insert(9, ObjectFootprint::Loaded(active));
+        }
+        // A real active area requires its own placement rules.
+        assert_eq!(search(0), Err(Unsupported));
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let Some(ObjectFootprint::Loaded(owner)) = reader.footprints.get_mut(&9) else {
+                unreachable!()
+            };
+            assert!(owner.enable(3, false));
+        }
+        assert_eq!(search(0), Ok(Some(([1.5, 5., 1.5], 0.))));
+        // With routing required, furniture blocks the first reachable centre.
+        assert_eq!(search(0x10), Ok(Some(([0.5, 5., 0.5], 0.))));
+    });
+}
+
+#[test]
+fn placement_tests_the_whole_outline_and_only_ignores_named_obstacles() {
+    use crate::saved_native_reader::footprints::ObjectFootprint;
+    with_lot(|package| {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let Some(ObjectFootprint::Loaded(furniture)) = reader.footprints.get_mut(&8) else {
+            unreachable!()
+        };
+        assert!(furniture.enable(3, true));
+        let world = super::SavedSearchWorld::for_lot_queries(
+            reader,
+            package,
+            &reader.routes.cache,
+            &|_, _| None,
+        )
+        .unwrap();
+        let subject = super::PlacementSubject::new(reader, 7).unwrap();
+        let fits = |local, ignored| {
+            subject.can_place(
+                &world,
+                super::PlacementTest {
+                    lot: LOT,
+                    local,
+                    level: 0,
+                    angle: 0.,
+                    ignored,
+                },
+            )
+        };
+        assert_eq!(fits([1.5, 0.5], &[9]), Ok(false));
+        assert_eq!(fits([1.5, 0.5], &[8]), Ok(true));
+        // The neighbouring floor hole starts at X = 2.
+        assert_eq!(fits([1.75, 0.5], &[8]), Ok(true));
+        assert_eq!(fits([1.76, 0.5], &[8]), Ok(false));
+        assert_eq!(fits([0.25, 0.5], &[]), Ok(true));
+        assert_eq!(fits([0.24, 0.5], &[]), Ok(false));
+    });
 }
 
 #[test]

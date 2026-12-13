@@ -486,15 +486,20 @@ impl LotView {
         self.deck.is_deck([x, z], level)
     }
 
-    /// A small centred placement covers all four sectors of a tile.
+    /// All sectors touched by the placement polygon need a supporting floor.
     #[cfg(native_stubs)]
-    pub(crate) fn placement_floor(&self, tile: [i32; 2], level: i32) -> Result<bool, Unsupported> {
+    pub(crate) fn placement_floor(
+        &self,
+        tile: [i32; 2],
+        level: i32,
+        required: u8,
+    ) -> Result<bool, Unsupported> {
         let Some(layer) = self.layer(level) else {
             return Ok(false);
         };
         let mask = lot::floors::FloorMask::parse(self.mask.as_deref().ok_or(Unsupported)?)
             .map_err(|_| Unsupported)?;
-        if mask.sectors(tile, layer).ok_or(Unsupported)? & 15 != 15 {
+        if mask.sectors(tile, layer).ok_or(Unsupported)? & required != required {
             return Ok(false);
         }
         if level == 0 {
@@ -504,7 +509,9 @@ impl LotView {
             lot::floors::FloorPatterns::parse(self.patterns.as_deref().ok_or(Unsupported)?)
                 .map_err(|_| Unsupported)?;
         for sector in 0..4 {
-            if patterns.pattern(tile, layer, sector).ok_or(Unsupported)? == 0 {
+            if required & (1 << sector) != 0
+                && patterns.pattern(tile, layer, sector).ok_or(Unsupported)? == 0
+            {
                 return Ok(false);
             }
         }

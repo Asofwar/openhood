@@ -393,8 +393,12 @@ impl SavedSearchWorld<'_> {
         polygon: &[Point],
         level: i32,
         whole_tile: bool,
+        ignore: impl Fn(u64) -> bool,
     ) -> Result<bool, Unsupported> {
         let hits = self.intersections(lot, polygon, level, false, |object, area| {
+            if ignore(object.owner) {
+                return Ok(None);
+            }
             if whole_tile {
                 return Ok((!object.projection.tile_exempt).then_some(()));
             }

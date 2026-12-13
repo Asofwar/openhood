@@ -1,0 +1,218 @@
+//! Lot placement shared by searches and single-position queries.
+
+use super::Unsupported;
+use crate::{
+    footprints,
+    route_search::{
+        planner::world_grid::{bounds, overlap},
+        world::SavedSearchWorld,
+        world_lot::{LotPoint, LotView},
+    },
+    saved_native_reader::{footprints::ObjectFootprint, Reader},
+};
+use oh_formats::{lot, objd, types};
+use oh_world::native_objects::{effect::EFFECT_OBJECT, NativeObjectState};
+
+#[derive(Clone, Copy)]
+pub(in crate::saved_native_reader) struct PlacementTest<'a> {
+    pub(in crate::saved_native_reader) lot: u64,
+    pub(in crate::saved_native_reader) local: [f32; 2],
+    pub(in crate::saved_native_reader) level: i32,
+    pub(in crate::saved_native_reader) angle: f32,
+    pub(in crate::saved_native_reader) ignored: &'a [u64],
+}
+
+impl PlacementTest<'_> {
+    pub(super) fn outline(&self) -> [[f32; 2]; 8] {
+        let [x, z] = self.local;
+        let (s, c) = f64::from(self.angle).sin_cos();
+        let (s, c) = (s as f32, c as f32);
+        let mut t = 0f32;
+        std::array::from_fn(|_| {
+            let (v, u) = f64::from(t).sin_cos();
+            t += std::f32::consts::FRAC_PI_4;
+            let (u, v) = ((u * 0.25) as f32, (v * 0.25) as f32);
+            [u * c + v * s + x, v * c - u * s + z]
+        })
+    }
+}
+
+/// Keep the catalog and attachment checks out of the per-facing loop.
+pub(in crate::saved_native_reader) struct PlacementSubject {
+    owner: u64,
+    children: Vec<u64>,
+    pub(super) sim_outline: bool,
+}
+
+impl PlacementSubject {
+    pub(in crate::saved_native_reader) fn new(
+        reader: &Reader,
+        owner: u64,
+    ) -> Result<Self, Unsupported> {
+        let subject = reader
+            .world
+            .handle_for_guid(owner)
+            .and_then(|h| reader.world.get(h))
+            .ok_or(Unsupported)?;
+        ordinary_subject(subject)?;
+        if has_placement_area(reader, subject)? {
+            return Err(Unsupported);
+        }
+        let children = effect_children(reader, subject)?;
+        Ok(Self {
+            owner,
+            children,
+            sim_outline: subject.spatial.sim,
+        })
+    }
+
+    pub(in crate::saved_native_reader) fn can_place(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        test: PlacementTest<'_>,
+    ) -> Result<bool, Unsupported> {
+        let lot = world.lot(test.lot).ok_or(Unsupported)?;
+        let [x, z] = test.local;
+        let point = LotPoint { x, y: 0., z };
+        let level = test.level;
+        if !lot.contains(point) || lot.layer(level).is_none() {
+            return Ok(false);
+        }
+        if lot.houseboat || level < 0 || !test.angle.is_finite() {
+            return Err(Unsupported);
+        }
+        if !self.sim_outline {
+            return Ok(true);
+        }
+        let shape = test.outline();
+        if !supported(lot, level, &shape)? {
+            return Ok(false);
+        }
+        if lot.in_pool(point, level - 1)? || lot.deck.fountain(test.local, level)? {
+            return Err(Unsupported);
+        }
+        let ignore =
+            |id| id == self.owner || self.children.contains(&id) || test.ignored.contains(&id);
+        Ok(!world.sim_placement_blocked(test.lot, &shape, level, false, ignore)?)
+    }
+}
+
+/// Tile centres cover a full tile mask. Free positions, including those
+/// straddling a tile edge, test only the triangles the polygon touches.
+fn supported(lot: &LotView, level: i32, shape: &[[f32; 2]]) -> Result<bool, Unsupported> {
+    let limits = bounds(shape).ok_or(Unsupported)?;
+    let [left, top, right, bottom] = limits;
+    if !lot.contains(LotPoint {
+        x: left,
+        y: 0.,
+        z: top,
+    }) || !lot.contains(LotPoint {
+        x: right,
+        y: 0.,
+        z: bottom,
+    }) {
+        return Ok(false);
+    }
+    for i in left.floor() as i32..right.ceil() as i32 {
+        for j in top.floor() as i32..bottom.ceil() as i32 {
+            let x = i as f32;
+            let z = j as f32;
+            let corners = [[x, z], [x + 1., z], [x + 1., z + 1.], [x, z + 1.]];
+            let mut required = 0;
+            for side in 0..4 {
+                let triangle = [corners[(side + 1) & 3], corners[side], [x + 0.5, z + 0.5]];
+                if overlap(
+                    &triangle,
+                    bounds(&triangle).ok_or(Unsupported)?,
+                    shape,
+                    limits,
+                ) {
+                    required |= 1 << side;
+                }
+            }
+            if required != 0 && !lot.placement_floor([i, j], level, required)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A missing component and a resolved component with no enabled placement
+/// areas both select the fallback. A missing component record is ambiguous.
+fn has_placement_area(reader: &Reader, subject: &NativeObjectState) -> Result<bool, Unsupported> {
+    let resolved = match reader.footprints.get(&subject.guid) {
+        None if !subject.spatial.footprint => return Ok(false),
+        None | Some(ObjectFootprint::Unavailable) => return Err(Unsupported),
+        Some(ObjectFootprint::Saved(state)) => footprints::load(state.clone()),
+        Some(ObjectFootprint::Created(keys, _)) => footprints::load_created(*keys),
+        Some(ObjectFootprint::Loaded(state)) => return Ok(state.has_placement_area()),
+    };
+    Ok(resolved
+        .map_err(|_| Unsupported)?
+        .ok_or(Unsupported)?
+        .has_placement_area())
+}
+
+/// An effect slot has no containment flags. An effect has no OBJD to
+/// request a separate placement check, whether saved or created by Swarm.
+fn effect_children(reader: &Reader, subject: &NativeObjectState) -> Result<Vec<u64>, Unsupported> {
+    let mut children = reader.world.children(subject.guid).peekable();
+    if children.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let key = subject.slot_resource.ok_or(Unsupported)?;
+    let table = crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
+        .map_err(|_| Unsupported)?;
+    children
+        .map(|child| {
+            let parent = child.transform.and_then(|t| t.parent).ok_or(Unsupported)?;
+            let slot = parent.slot_hash;
+            if !child
+                .catalog
+                .is_some_and(|key| key.type_id == EFFECT_OBJECT)
+                || (!child.spatial.effect && reader.world.effect(child.guid).is_none())
+                || child.spatial.footprint
+                || reader.world.children(child.guid).next().is_some()
+                || !table.effects.iter().any(|s| s.name_hash == slot)
+                || table.containment.iter().any(|s| s.name_hash == slot)
+            {
+                return Err(Unsupported);
+            }
+            Ok(child.guid)
+        })
+        .collect()
+}
+
+fn ordinary_subject(subject: &NativeObjectState) -> Result<(), Unsupported> {
+    if subject.spatial.tree {
+        return Err(Unsupported);
+    }
+    let key = subject
+        .catalog
+        .filter(|key| key.type_id == types::OBJD)
+        .ok_or(Unsupported)?;
+    let data = crate::object_factory::saved_or_catalog(key)
+        .map_err(|_| Unsupported)?
+        .ok_or(Unsupported)?;
+    let profile = objd::parse(&data).map_err(|_| Unsupported)?;
+    let ordinary = if subject.spatial.sim {
+        profile.object_flags == 2 && matches!(profile.movement_flags, 0 | 0x1c)
+    } else {
+        subject.spatial.model
+            && !subject.spatial.steering
+            && !subject.spatial.effect
+            && profile.object_flags == 0
+            && profile.movement_flags == 0
+    };
+    if !ordinary
+        || profile.secondary_flags != 0
+        || profile.wall_placement != 0
+        || !profile.wall_cutouts.is_empty()
+        || profile.placement_masks != 0
+        || profile.build_categories != 0
+    {
+        return Err(Unsupported);
+    }
+    Ok(())
+}
