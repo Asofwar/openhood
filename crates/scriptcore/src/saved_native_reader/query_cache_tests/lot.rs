@@ -60,6 +60,32 @@ fn a_moving_global_sim_keeps_a_known_zero_lot_even_with_a_saved_level() {
 }
 
 #[test]
+fn single_registration_only_appends_an_unmanaged_object_to_the_global_list() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut local = member(1, None);
+    local.spatial.physics_visible_for_los = Some(true);
+    let global = placed(2, [1.; 3], Default::default(), None);
+    let objects = NativeObjects::from_saved([local, global]).unwrap();
+    let reader = mount(objects, HashMap::from([(1, at(Some(0))), (2, at(Some(0)))]));
+    add_object_to_manager(1);
+    assert_eq!(object_manager_id(1), LOTS[0]);
+    check(LOTS[0], -1, &[1, 2], &[]);
+    remove_object_from_manager(1);
+    check(LOTS[0], -1, &[2], &[]);
+    add_object_to_manager(1);
+    assert_eq!(object_manager_id(1), GLOBAL);
+    check(LOTS[0], -1, &[2, 1], &[]);
+    let mut readers = READERS.lock().unwrap();
+    let active = readers.active.as_mut().unwrap();
+    report_unmanaged(active);
+    assert_eq!(active.spatial_guids, [1]);
+    drop(readers);
+    assert!(reader.unsupported_calls().unwrap().is_empty());
+}
+
+#[test]
 fn local_members_use_exact_room_and_share_the_root_placement() {
     let _fixture = TEST_WORLD
         .lock()

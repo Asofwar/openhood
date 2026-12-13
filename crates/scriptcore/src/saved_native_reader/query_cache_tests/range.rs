@@ -94,6 +94,96 @@ fn a_hidden_unknown_hit_cannot_change_the_order_of_a_known_hit() {
 }
 
 #[test]
+fn single_registration_prepares_a_created_sim_for_its_first_position() -> anyhow::Result<()> {
+    use oh_world::native_objects::appearance::Appearance;
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount(NativeObjects::from_saved([])?, HashMap::new());
+    let actor = stage_object(
+        Tgi {
+            type_id: oh_formats::types::OBJD,
+            group: 0,
+            instance: 17,
+        },
+        None,
+        None,
+        None,
+        true,
+        Appearance::from_catalog(true, true),
+    )?;
+    let guid = actor.guid;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.routing = Some(crate::saved_world_routing::routing_fixture(0, false));
+        assert!(reader.world.configure_dynamic_sim(
+            actor.handle,
+            NativeSpatialComponents {
+                sim: true,
+                model: true,
+                physics_visible_for_los: Some(true),
+                query_visible: true,
+                ..Default::default()
+            },
+            true
+        ));
+        assert!(reader.world.set_dynamic_location_flags(actor.handle, 0x80));
+    }
+    scene_entry::configure(
+        actor,
+        scene_entry::Receivers {
+            realtime: false,
+            sim_pose: true,
+            physics: true,
+            audio: false,
+            effect: false,
+            tree: false,
+            allow_hiding: true,
+        },
+    )?;
+    assert_eq!(set_human_spatial(guid), 1);
+    assert!(publish_object(actor));
+    set_object_rotation(guid, 0.75);
+    let facing = object_forward(guid);
+    let nearby = || ranged([0.; 3], 1.).0.confirmed;
+    assert_eq!(object_manager_id(guid), 0);
+    assert!(nearby().is_empty());
+    add_object_to_manager(0);
+    add_object_to_manager(guid);
+    assert_eq!(object_manager_id(guid), GLOBAL);
+    assert_eq!(object_position(guid), DETACHED_POSITION);
+    assert_eq!(object_forward(guid), facing);
+    assert_eq!(with_object(guid, |o| o.location.unwrap().flags), Some(0x90));
+    assert!(nearby().is_empty());
+
+    set_object_position(guid, [0.; 3]);
+    assert_eq!(object_position(guid), [0.; 3]);
+    assert_eq!(object_forward(guid), facing);
+    assert_eq!(with_object(guid, |o| o.location.unwrap().flags), Some(0x10));
+    assert_eq!(nearby(), [guid]);
+    add_object_to_manager(guid);
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.world.advance_material_blends(0.);
+        assert!(scene_entry::visible(reader, guid));
+        assert!(reader.dynamic[&guid].audio_active);
+        assert_eq!(reader.manager_adds, 1);
+        assert_eq!(reader.spatial_guids, [guid]);
+    }
+    remove_object_from_manager(guid);
+    assert!(nearby().is_empty());
+    add_object_to_manager(guid);
+    assert_eq!(object_manager_id(guid), GLOBAL);
+    assert_eq!(object_position(guid), [0.; 3]);
+    assert_eq!(nearby(), [guid]);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn created_models_join_the_range_index_in_manager_order() {
     use oh_world::native_objects::appearance::Appearance;
 
