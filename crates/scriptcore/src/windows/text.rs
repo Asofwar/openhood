@@ -5,13 +5,14 @@ use super::{
     family, lock, send_to_script, store_area, Family, PropertyValue, UiEvent, WindowRegistry,
     CAPTION_PROPERTY, WINDOWS,
 };
-use crate::game_locale;
+use crate::{game_locale, ui_frame::UiFontSinkV1};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use skrifa::{
     font::{
         attribute::{Style as Slant, Weight},
         name::NameId,
+        Source,
     },
     raw::{tables::kern::SubtableKind, TableProvider},
     Font, GlyphId,
@@ -338,7 +339,45 @@ pub(super) fn style_metrics(id: u32) -> Option<TextMetrics<'static>> {
     SHEET.get()?.metrics(id)
 }
 
-impl TextMetrics<'_> {
+/// Use the same locale, package precedence and loaded faces as text measurement.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_visit_ui_font_v1(
+    id: u32,
+    sink: Option<UiFontSinkV1>,
+    context: *mut std::ffi::c_void,
+) -> i32 {
+    let Some(style) = style_metrics(id) else {
+        return 0;
+    };
+    style.visit_fonts(|bytes| {
+        if let Some(sink) = sink {
+            sink(context, bytes.as_ptr(), bytes.len());
+        }
+    })
+}
+
+impl<'a> TextMetrics<'a> {
+    fn primary_index(&self) -> Option<usize> {
+        self.faces.iter().position(|face| {
+            face.matches(self.family) && face.bold == self.bold && face.italic == self.italic
+        })
+    }
+
+    fn visit_fonts(&self, mut send: impl FnMut(&'a [u8])) -> i32 {
+        let Some(index) = self.primary_index() else {
+            return 0;
+        };
+        for face in self.faces {
+            // Face::new always constructs a font from a complete byte buffer.
+            let Source::Blob(bytes) = face.font.source() else {
+                return -1;
+            };
+            send(bytes);
+        }
+        i32::try_from(index + 1).unwrap_or(-1)
+    }
+
     fn measure(&self, text: &str, width: Option<f32>) -> Option<f32> {
         let width = width.map(|width| {
             if self.word_wrap == 0 {
@@ -347,9 +386,7 @@ impl TextMetrics<'_> {
                 width
             }
         });
-        let primary = self.faces.iter().find(|face| {
-            face.matches(self.family) && face.bold == self.bold && face.italic == self.italic
-        })?;
+        let primary = &self.faces[self.primary_index()?];
         measure_text(text, width, self.line_spacing, |line| {
             let mut total = 0.;
             let mut previous: Option<(&Face, GlyphId)> = None;
@@ -673,6 +710,23 @@ mod tests {
         ] {
             let sheet =
                 Sheet::load(locale, read).with_context(|| format!("stylesheet {locale}"))?;
+            let hud = sheet.metrics(0x062e_ae0b).context("HUD style")?;
+            let mut published = vec![];
+            let primary = hud.visit_fonts(|bytes| published.push(bytes));
+            assert_eq!(published.len(), sheet.faces.len());
+            assert!(primary > 0);
+            let selected = Face::new(published[primary as usize - 1].to_vec()).context("font")?;
+            assert_eq!(
+                (selected.names[0].as_str(), selected.bold, selected.italic),
+                (hud.family, hud.bold, hud.italic)
+            );
+            if locale == "ru-ru" {
+                assert_eq!(hud.family, "Trebuchet EA");
+                assert!(hud.bold && !hud.italic);
+                assert!(selected.font.charmap().map_unicode('Я').is_some());
+                let bytes = read(resource(FONT, "TrebuchetEAbold")).context("HUD resource")?;
+                assert!(published[primary as usize - 1] == bytes);
+            }
             for id in [
                 1,
                 0x062e_ae08,

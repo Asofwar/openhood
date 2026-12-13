@@ -202,6 +202,7 @@ fn window_order_clip_and_resource_lifetime_follow_the_bridge() -> Result<()> {
         windows,
         images,
         bytes,
+        font: None,
         pointer: None,
         queue_mouse: None,
         _library: None,
@@ -281,6 +282,7 @@ fn missing_masks_and_unbuilt_thumbnails_do_not_draw_unmasked_or_stale_images() -
         windows,
         images: layers,
         bytes: missing_mask,
+        font: None,
         pointer: None,
         queue_mouse: None,
         _library: None,
@@ -359,6 +361,79 @@ fn text_uses_the_published_metrics_and_is_transformed_with_the_window() -> Resul
 }
 
 #[test]
+fn packaged_styles_share_faces_and_keep_the_fallback_order() -> Result<()> {
+    use egui::FontFamily;
+    use oh_scriptcore::ui_frame::UiFontSinkV1;
+
+    extern "system" fn font(id: u32, sink: Option<UiFontSinkV1>, ctx: *mut c_void) -> i32 {
+        if let Some(sink) = sink {
+            READS.set(READS.get() + 1);
+            let defs = egui::FontDefinitions::default();
+            for family in [FontFamily::Monospace, FontFamily::Proportional] {
+                let bytes = defs.font_data[&defs.families[&family][0]].bytes();
+                sink(ctx, bytes.as_ptr(), bytes.len());
+            }
+        }
+        match id {
+            1 => 2,
+            2 => 1,
+            _ => -1,
+        }
+    }
+    extern "system" fn labels(sink: Option<UiFrameSinkV1>, ctx: *mut c_void) -> i32 {
+        let Some(sink) = sink else { return -1 };
+        let text = "Abc";
+        let name = "OpenHood Test";
+        let mut label = fixture(21);
+        label.text = text.as_ptr();
+        label.text_len = text.len();
+        label.font_family = name.as_ptr();
+        label.font_family_len = name.len();
+        label.font_pixels = 12.;
+        sink(ctx, &label);
+        label.font_id = 2;
+        label.bold = 1;
+        sink(ctx, &label);
+        2
+    }
+    extern "system" fn empty(_: u32, _: Option<UiImageSinkV1>, _: *mut c_void) -> i32 {
+        0
+    }
+    READS.set(0);
+    let mut layer = Layer::new(Source {
+        windows: labels,
+        font: Some(font),
+        images: empty,
+        ..Source::empty_fixture()
+    });
+    let ctx = egui::Context::default();
+    let _ = paint(&ctx, &mut layer)?;
+    let output = paint(&ctx, &mut layer)?;
+    let families = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(text) => Some(text.galley.job.sections[0].format.font_id.family.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(READS.get(), 1);
+    assert_eq!(families.len(), 2);
+    ctx.fonts(|fonts| {
+        let definitions = fonts.definitions();
+        assert_eq!(
+            definitions.families[&families[0]],
+            ["HUD package 2", "HUD package 1"]
+        );
+        assert_eq!(
+            definitions.families[&families[1]],
+            ["HUD package 1", "HUD package 2"]
+        );
+    });
+    Ok(())
+}
+
+#[test]
 #[cfg(windows)]
 #[ignore = "requires the Arial family installed on Windows"]
 fn renders_the_requested_system_face_after_registration() -> Result<()> {
@@ -427,6 +502,7 @@ fn composited_pixels_match_the_published_paint_order_and_clip() -> Result<()> {
         windows,
         images,
         bytes,
+        font: None,
         pointer: None,
         queue_mouse: None,
         _library: None,

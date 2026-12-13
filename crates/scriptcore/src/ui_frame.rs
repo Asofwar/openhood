@@ -54,6 +54,14 @@ pub type VisitUiFrameV1 = extern "system" fn(Option<UiFrameSinkV1>, *mut c_void)
 
 pub const UI_FRAME_SYMBOL_V1: &[u8] = b"oh_visit_ui_frame_v1\0";
 
+/// Each font file (face zero) is borrowed for the duration of the callback.
+pub type UiFontSinkV1 = extern "system" fn(*mut c_void, *const u8, usize);
+/// Given a window's font_id, return the one-based primary face index, zero
+/// for an unknown style or -1 on error. A supplied sink receives every face
+/// in stylesheet order. That order stays fixed across calls in one session.
+pub type VisitUiFontV1 = extern "system" fn(u32, Option<UiFontSinkV1>, *mut c_void) -> i32;
+pub const UI_FONT_SYMBOL_V1: &[u8] = b"oh_visit_ui_font_v1\0";
+
 /// The selected pointer. A window and a bitmap are mutually exclusive.
 /// An empty provider hides the pointer, as does the invisible standard id.
 #[repr(C)]

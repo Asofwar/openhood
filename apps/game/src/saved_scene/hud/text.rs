@@ -1,58 +1,84 @@
 //! Shape the text and metrics published for a visible UI control.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{ensure, Result};
 use eframe::egui::{self, text::LayoutJob, Align, FontFamily, FontId, Painter, Pos2, Rect};
-use oh_scriptcore::ui_frame::UiWindowV1;
+use oh_scriptcore::ui_frame::{UiWindowV1, VisitUiFontV1};
 
 use super::geometry::{tint, Plane};
 
+mod packaged;
 #[cfg(windows)]
 mod system;
 
 #[derive(Default)]
 pub(super) struct Fonts {
     families: HashMap<(String, bool, bool), Option<FontFamily>>,
+    packaged: packaged::Faces,
+}
+
+fn fallback(
+    painter: &Painter,
+    (name, bold, italic): &(String, bool, bool),
+    font_id: u32,
+) -> Option<FontFamily> {
+    #[cfg(windows)]
+    if let Some(bytes) = system::face(name, *bold, *italic) {
+        use egui::{FontData, FontInsert, FontPriority, InsertFontFamily};
+        let id = format!("HUD {name} {bold} {italic}");
+        let family = FontFamily::Name(id.clone().into());
+        painter.ctx().add_font(FontInsert::new(
+            &id,
+            FontData::from_owned(bytes),
+            vec![InsertFontFamily {
+                family: family.clone(),
+                priority: FontPriority::Highest,
+            }],
+        ));
+        return Some(family);
+    }
+    #[cfg(not(windows))]
+    let _ = (painter, name, bold, italic);
+    eprintln!(
+        "HUD font {} unavailable on this system, using epaint proportional glyphs",
+        font_id
+    );
+    None
 }
 
 impl Fonts {
-    fn resolve(&mut self, painter: &Painter, name: String, window: &UiWindowV1) -> FontFamily {
+    fn resolve(
+        &mut self,
+        painter: &Painter,
+        name: String,
+        window: &UiWindowV1,
+        visit: Option<VisitUiFontV1>,
+    ) -> Result<FontFamily> {
         let key = (name, window.bold != 0, window.italic != 0);
-        let family = self
-            .families
-            .entry(key)
-            .or_insert_with_key(|(name, bold, italic)| {
-                #[cfg(windows)]
-                if let Some(bytes) = system::face(name, *bold, *italic) {
-                    use egui::{FontData, FontInsert, FontPriority, InsertFontFamily};
-                    let id = format!("HUD {name} {bold} {italic}");
-                    let family = FontFamily::Name(id.clone().into());
-                    painter.ctx().add_font(FontInsert::new(
-                        &id,
-                        FontData::from_owned(bytes),
-                        vec![InsertFontFamily {
-                            family: family.clone(),
-                            priority: FontPriority::Highest,
-                        }],
-                    ));
-                    return Some(family);
-                }
-                #[cfg(not(windows))]
-                let _ = (name, bold, italic);
-                eprintln!(
-                    "HUD font {} unavailable on this system, using epaint proportional glyphs",
-                    window.font_id
-                );
-                None
-            });
+        let family = match self.families.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let bundled = match visit {
+                    Some(visit) => self
+                        .packaged
+                        .resolve(painter.ctx(), visit, window.font_id)?,
+                    None => None,
+                };
+                let chosen = bundled.or_else(|| fallback(painter, entry.key(), window.font_id));
+                entry.insert(chosen)
+            }
+        };
         if let Some(family) = family {
             // Fonts first requested after layout began are installed next pass.
             if painter.fonts(|fonts| fonts.definitions().families.contains_key(family)) {
-                return family.clone();
+                return Ok(family.clone());
             }
         }
-        FontFamily::Proportional
+        Ok(FontFamily::Proportional)
     }
 
     pub(super) fn draw(
@@ -60,6 +86,7 @@ impl Fonts {
         painter: &Painter,
         plane: &Plane,
         window: &UiWindowV1,
+        visit: Option<VisitUiFontV1>,
     ) -> Result<bool> {
         let color = tint(window.text_color, window.color);
         if color.a() == 0 {
@@ -96,7 +123,7 @@ impl Fonts {
             Ok(std::str::from_utf8(bytes)?.to_owned())
         };
         let family = read(window.font_family, window.font_family_len)?;
-        let face = self.resolve(painter, family, window);
+        let face = self.resolve(painter, family, window, visit)?;
         let text = read(window.text, window.text_len)?;
         let wrap = window.word_wrap == 4;
         let ellipsis = window.overflow == 2;
