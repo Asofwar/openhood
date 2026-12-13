@@ -175,6 +175,42 @@ fn an_empty_goal_answers_no_destination_without_searching() {
 }
 
 #[test]
+fn plan_from_point_uses_the_prepared_start_and_filters_without_counting_a_replan() {
+    let mut route = Route::new(
+        Some(goal(1)),
+        filter(BLOCKED_BY_PEOPLE, OPPOSITE_FOLLOWER_ORIENTATION | 0x20),
+    );
+    route.state.replan_count = 7;
+    let pose = FollowerPose {
+        position: [1., 8., 1.],
+        forward: [0., 0., 1.],
+    };
+    let mut search = Fake {
+        level: 1,
+        goals: Some(found(Vec::new(), Vec::new())),
+        ..Fake::default()
+    };
+    let result = route
+        .frame()
+        .plan_from_point(pose.position, Ok(Some(pose)), &mut search)
+        .unwrap();
+    assert_eq!(search.seen_level_follower, [None]);
+    assert_eq!(
+        search.seen_starts,
+        [PlanStart::point(pose.position, [0., 0., -1.], 1)]
+    );
+    assert_eq!(search.seen_path_type, Some(0x4400));
+    assert_eq!(search.seen_blocked, Some(true));
+    assert_eq!(search.seen_portals, [31]);
+    assert_eq!(result, result_with_status(status::NO_DESTINATION));
+    assert_eq!(route.state.replan_count, 7);
+    assert!(route.state.subpaths.is_empty());
+    assert_eq!(route.state.dest_point(), None);
+    assert_eq!(route.second_object, 0);
+    assert_eq!(route.words, [5, 0, 0]);
+}
+
+#[test]
 fn the_start_is_a_point_with_unit_weight_and_the_searched_level() {
     let mut route = Route::new(Some(goal(1)), filter(BLOCKED_BY_PEOPLE, 0));
     let mut search = Fake {

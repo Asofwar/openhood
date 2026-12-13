@@ -174,6 +174,24 @@ pub(super) fn check(reader: &mut Reader, handle: u32, target: u64) {
     assert!(route.is_loop());
     let slot = reader.object_handles[&handle];
     let previous = reader.payloads[slot].replace(SavedPayload::Route(Box::new(route).into()));
+    // X moves one metre toward the goal. The terrain fixes the start at Y=1.
+    let from_point = run_plan(
+        reader,
+        Some(&package),
+        handle,
+        Request::PlanFromPoint([3., 41., 1.]),
+        &PortalCalls::new(5),
+    )
+    .unwrap();
+    let mut shorter = bytes;
+    shorter[28..32].copy_from_slice(&1_f32.to_le_bytes());
+    assert_eq!(from_point, shorter);
+    let Some(SavedPayload::Route(route)) = &reader.payloads[slot] else {
+        unreachable!()
+    };
+    assert_eq!(route.borrow().path_start(0), [3., 1., 1.]);
+    assert!(!route.borrow().is_loop());
+    route.borrow_mut().set_loop_start(0);
     let result = run_plan(
         reader,
         Some(&package),

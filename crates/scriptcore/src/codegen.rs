@@ -481,6 +481,10 @@ fn native_forwarder(
             ("ScriptCore.EventQueue", "EventQueue_ReleaseEventQueueImpl") => (
                 Void, &[Scalar("u32")], "crate::saved_event_queues::release(_arg0);",
             ),
+            ("ScriptCore.Route", "Route_PlanFromPoint") => (
+                AbiKind::Aggregate(72), &[Scalar("u32"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
+                "NativeAggregate72(crate::saved_native_reader::plan_route_from_point(_arg0, [_arg1, _arg2, _arg3]))",
+            ),
             ("ScriptCore.Route", "Route_Plan") => (
                 AbiKind::Aggregate(72), &[Scalar("u32")],
                 "NativeAggregate72(crate::saved_native_reader::plan_route(_arg0))",
@@ -5362,6 +5366,32 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("route_start_argument(_arg0, _arg1.0)"));
+    }
+
+    #[test]
+    fn binds_plan_from_point_as_three_coordinates() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Route_PlanFromPoint",
+            "aggregate:72",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Route");
+        declaration["arguments"] = json!([
+            {"name":"route","kind":"u32"}, {"name":"x","kind":"f32"},
+            {"name":"y","kind":"f32"}, {"name":"z","kind":"f32"},
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "NativeAggregate72(crate::saved_native_reader::plan_route_from_point(_arg0, [_arg1, _arg2, _arg3]))"
+        ));
+        assert!(!generated.rust_source.contains("record_unimplemented"));
+
+        declaration["arguments"] = json!([
+            {"name":"route","kind":"u32"}, {"name":"position","kind":"aggregate:12"},
+        ]);
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]

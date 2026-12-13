@@ -1478,6 +1478,12 @@ fn follower_pose(
     }))
 }
 
+/// `Route_PlanFromPoint` resolves a surface before the point search.
+#[cfg(native_stubs)]
+pub(super) fn plan_route_from_point(handle: u32, position: [f32; 3]) -> [u8; 72] {
+    routes::registered(handle, routes::Request::PlanFromPoint(position))
+}
+
 /// `Route_Plan` uses the active world and the follower of this handle.
 #[cfg(native_stubs)]
 pub(super) fn plan_route(handle: u32) -> [u8; 72] {

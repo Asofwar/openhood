@@ -376,40 +376,50 @@ impl LotView {
     /// the higher of the floor and the water boundary as the base. Choose this
     /// level up to the midpoint to the next floor, then the level above. With
     /// `floor_test`, require a floor tile and reject an upper choice containing
-    /// a curved pool. Keep scanning downward on rejection.
+    /// a curved pool. Keep scanning downward on rejection. At open water the
+    /// first level can serve as a surface even when there is no patterned tile.
     pub(crate) fn nearest_level(
         &self,
         point: LotPoint,
         floor_test: bool,
     ) -> Result<i32, Unsupported> {
-        // Diving lots and submerged lots take other branches.
-        if self.special || self.submerged {
-            return Err(Unsupported);
-        }
-        let boundary = self.water_boundary(point)?;
+        let open_water = self.special || (self.submerged && !self.in_pool(point, 0)?);
+        let boundary = if open_water {
+            None
+        } else {
+            Some(self.water_boundary(point)?)
+        };
         let mut upper = f32::MAX;
         for level in (self.lowest..=self.highest).rev() {
             let precise = self.floor(point, level)?;
             let floor = precise as f32;
-            if !(f64::from(point.y) >= precise) || (level > 0 && !(point.y > boundary)) {
+            if !(f64::from(point.y) >= precise)
+                || (level > 0 && boundary.is_some_and(|water| !(point.y > water)))
+            {
                 upper = floor;
                 continue;
             }
-            let base = if level == 0 && boundary > floor {
-                boundary
-            } else {
-                floor
-            };
-            let middle = (base + upper) * 0.5;
+            let base = boundary
+                .filter(|&water| level == 0 && water > floor)
+                .unwrap_or(floor);
+            let mut middle = (base + upper) * 0.5;
+            if open_water && level == 0 {
+                let clearance = if self.submerged { 0.375 } else { 1.5 };
+                middle = middle.max(upper - clearance);
+            }
             // `comiss middle, y; jb`: taken below or unordered.
             if !(middle >= point.y) {
                 let above = level + 1;
                 if !floor_test
+                    || (open_water && level == 0)
                     || (self.floor_present(point, above)? && !self.curved_pool(point, above)?)
                 {
                     return Ok(above);
                 }
-            } else if !floor_test || self.floor_present(point, level)? {
+            } else if !floor_test
+                || (self.special && level == 1)
+                || self.floor_present(point, level)?
+            {
                 return Ok(level);
             }
             upper = floor;
@@ -417,39 +427,32 @@ impl LotView {
         Ok(self.lowest)
     }
 
-    /// Test sectors with `(tile, 0xF, 1)`. Level 0 accepts any set mask sector
-    /// or an off-grid tile. Other levels require both a pattern and a nonempty
-    /// floor mask.
+    /// Ordinary level 0 accepts any set mask sector or an off-grid tile.
+    /// On a houseboat, level 0 excludes the outer ring and uses the same
+    /// pattern and mask test as the other levels.
     pub(super) fn floor_present(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
         // `cvttss2si`, kept as the signed byte of the tile coordinate.
         let tile = [point.x as i32 as i8 as i32, point.z as i32 as i8 as i32];
-        let on_grid =
-            (0..self.width as i32).contains(&tile[0]) && (0..self.depth as i32).contains(&tile[1]);
+        let ground = level == 0 && !self.houseboat;
+        let border = i32::from(level == 0 && self.houseboat);
+        let inside = (border..self.width as i32 - border).contains(&tile[0])
+            && (border..self.depth as i32 - border).contains(&tile[1]);
+        let Some(layer) = self.layer(level).filter(|_| inside) else {
+            return Ok(ground);
+        };
         let mask_bytes = self.mask.as_deref().ok_or(Unsupported)?;
         let mask = lot::floors::FloorMask::parse(mask_bytes).map_err(|_| Unsupported)?;
-        let layer = self.layer(level);
-        let sectors = layer
-            .and_then(|layer| mask.sectors(tile, layer))
-            .unwrap_or(0);
-        if level == 0 {
-            if self.houseboat {
-                return Err(Unsupported);
-            }
-            return Ok(!on_grid || sectors != 0);
-        }
-        if !on_grid {
-            return Ok(false);
+        let covered = mask.sectors(tile, layer).unwrap_or(0) != 0;
+        if ground || !covered {
+            return Ok(covered);
         }
         let pattern_bytes = self.patterns.as_deref().ok_or(Unsupported)?;
         let patterns = lot::floors::FloorPatterns::parse(pattern_bytes).map_err(|_| Unsupported)?;
-        let patterned = layer.is_some_and(|layer| {
-            (0..4).any(|sector| {
-                patterns
-                    .pattern(tile, layer, sector)
-                    .is_some_and(|p| p != 0)
-            })
-        });
-        Ok(patterned && sectors != 0)
+        Ok((0..4).any(|sector| {
+            patterns
+                .pattern(tile, layer, sector)
+                .is_some_and(|p| p != 0)
+        }))
     }
 
     /// Test a point in the closed lot bounds on the specified foundation level.
@@ -755,6 +758,96 @@ pub(crate) mod tests {
         assert_eq!(lot.floor_level_checked(empty, true), Ok(0));
         lot.special = true;
         assert_eq!(lot.floor_level_checked(empty, true), Ok(1));
+    }
+
+    #[test]
+    fn plan_from_point_over_deep_water_can_start_on_an_unpatterned_first_floor() {
+        let mut lot = view(0., [0; 2]);
+        let at = |lot: &LotView, y| lot.nearest_level(lot.local([1.5, y, 1.5]), true);
+        lot.special = true;
+        assert_eq!(at(&lot, 6.5), Ok(0));
+        assert_eq!(at(&lot, 6.501), Ok(1));
+        assert_eq!(at(&lot, 8.), Ok(1));
+        lot.special = false;
+        lot.submerged = true;
+        assert_eq!(at(&lot, 7.625), Ok(0));
+        assert_eq!(at(&lot, 7.626), Ok(1));
+        assert_eq!(lot.point_level([1.5, 7.625, 1.5]), Ok(0));
+        assert_eq!(lot.point_level([1.5, 7.626, 1.5]), Ok(1));
+    }
+
+    #[test]
+    fn plan_from_point_keeps_basements_and_pools_below_grade() {
+        use super::super::{height::foundation::Deck, world::SavedSearchWorld};
+        use oh_world::native_objects::NativeObjects;
+
+        // Reuse the two floors at world heights 5 and 8 as levels -1 and 0.
+        // Only the first tile has a pool. Only the second has a basement.
+        let objects = NativeObjects::from_saved([]).unwrap();
+        let package = lot_package(0., [0; 2]);
+        let mut world =
+            SavedSearchWorld::new(&objects, &package, [0x77], Some(6.), &|_, _| None).unwrap();
+        world.candidate.sources.ponds = Some(&[]);
+        let lot = &mut std::sync::Arc::get_mut(&mut world.lots).unwrap()[0];
+        lot.lowest = -1;
+        lot.highest = 0;
+        let mut mask: Vec<_> = [1_u32, 2, 2, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        mask.extend([0, 0, 8, 0]);
+        lot.basement = Ok(Some(mask));
+
+        let mut writer = oh_dbpf::PackageWriter::new();
+        let mut deck = [1_i32, 2, 2, 2]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        deck.extend([9_i32; 4].into_iter().flat_map(i32::to_le_bytes));
+        deck.extend([-1_i32; 28].into_iter().flat_map(i32::to_le_bytes));
+        writer
+            .add(lot::floors::deck_foundation_key(lot.id), &deck, false)
+            .unwrap();
+        let foundations = Package::from_bytes(writer.finish().unwrap()).unwrap();
+        lot.deck = Deck::read(&foundations, lot.id, [2, 2], [-1, 0]);
+        lot.deck.cache_kind(9, Some(3));
+        assert_eq!(
+            world.plan_from_point_start([0.5, 5., 0.5]),
+            Ok([0.5, 7.75, 0.5])
+        );
+        assert_eq!(
+            world.plan_from_point_start([1.5, 5., 0.5]),
+            Ok([1.5, 5., 0.5])
+        );
+        assert_eq!(
+            world.plan_from_point_start([1.5, 5., 1.5]),
+            Ok([1.5, 8., 1.5])
+        );
+    }
+
+    #[test]
+    fn plan_from_point_requires_an_interior_patterned_tile_on_a_houseboat() {
+        let mut lot = view(0., [0; 2]);
+        lot.houseboat = true;
+        lot.width = 3;
+        lot.depth = 3;
+        let header: Vec<_> = [1_u32, 3, 3, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut mask = header.clone();
+        mask.extend([1; 18]);
+        lot.mask = Some(mask);
+        let mut patterns = header;
+        patterns.extend([1; 18 * 4 * 2]);
+        lot.patterns = Some(patterns);
+        for (x, z) in [(0.5, 1.5), (1.5, 0.5), (2.5, 1.5), (1.5, 2.5)] {
+            assert_eq!(lot.floor_present(lot.local([x, 5., z]), 0), Ok(false));
+        }
+        let center = lot.local([1.5, 5., 1.5]);
+        assert_eq!(lot.floor_present(center, 0), Ok(true));
+        lot.patterns.as_mut().unwrap()[16..].fill(0);
+        assert_eq!(lot.floor_present(center, 0), Ok(false));
     }
 
     #[test]

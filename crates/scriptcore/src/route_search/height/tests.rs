@@ -85,6 +85,41 @@ fn floor_height_uses_the_requested_layer_and_extrapolates_beyond_both_ends() {
 }
 
 #[test]
+fn plan_from_point_uses_the_floor_mask_then_the_surface_in_world_space() {
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0., [0; 2]);
+    let mut world =
+        SavedSearchWorld::new(&objects, &package, [0x77], Some(6.), &|_, _| Some(4.)).unwrap();
+    world.candidate.sources.ponds = Some(&[]);
+    world.candidate.sources.bridge_layer = Some(true);
+    world.candidate.sources.bridges =
+        Some(&|_, _| Ok(Some([[2., 6., 10.], [10., 9., 10.], [18., 6., 10.]])));
+    assert_eq!(
+        world.plan_from_point_start([10., -3., 10.]),
+        Ok([10., 9., 10.])
+    );
+    // Tile 0 has a floor on level 1, tile 1 does not. Level 0 lies below sea level.
+    assert_eq!(
+        world.plan_from_point_start([0.5, 7., 0.5]),
+        Ok([0.5, 8., 0.5])
+    );
+    assert_eq!(
+        world.plan_from_point_start([1.5, 7., 1.5]),
+        Ok([1.5, 6., 1.5])
+    );
+    std::sync::Arc::get_mut(&mut world.lots).unwrap()[0].special = true;
+    assert_eq!(
+        world.plan_from_point_start([1.5, 6., 1.5]),
+        Ok([1.5, 5., 1.5])
+    );
+    assert_eq!(
+        world.plan_from_point_start([1.5, 7., 1.5]),
+        Ok([1.5, 8., 1.5])
+    );
+    assert_eq!(world.world_failure(), Ok(()));
+}
+
+#[test]
 fn spiral_reaches_the_first_sample_beyond_the_square_and_stops() {
     let mut seen = Vec::new();
     assert_eq!(
