@@ -1685,6 +1685,116 @@ mod tests {
     }
 
     #[test]
+    fn direct_material_needs_no_texture_override_for_an_unknown_name() -> Result<()> {
+        use appearance::{Appearance, CatalogMaterials, Command};
+        let guid = 46;
+        let mut world = NativeObjects::from_saved([object(guid, None)])?;
+        world.restore_appearance(guid, Appearance::from_catalog(true, true));
+        world.bind_catalog_materials(
+            guid,
+            CatalogMaterials {
+                materials: vec![].into(),
+                geometry: vec![].into(),
+                base_geometry: vec![].into(),
+            },
+        );
+        let name = 32;
+        assert!(world.can_bind_material(guid, name, |_| panic!("direct MATD")));
+        let change = world.update_appearance(
+            guid,
+            Command::Material {
+                name,
+                transition: true,
+                duration: 0.,
+            },
+        );
+        assert!(change.material);
+        world.advance_material_blends(0.01);
+        let draw = world.model_draw_state(guid).unwrap();
+        assert!(draw.bound_materials.is_empty());
+        assert_eq!(draw.blend_weight, Some(1.));
+        Ok(())
+    }
+
+    #[test]
+    fn named_material_falls_back_to_each_mesh_base_after_a_previous_selection() -> Result<()> {
+        use appearance::{Appearance, CatalogMaterials, Command};
+        use oh_formats::rcol::{MaterialVariant, TextureBinding, DIFFUSE_MAP};
+
+        let guid = 45;
+        let key = |instance| Tgi {
+            type_id: 1,
+            group: 0,
+            instance,
+        };
+        let variant = |lod, group, name, id| MaterialVariant {
+            lod: key(lod),
+            group,
+            name,
+            material: key(id),
+            textures: vec![TextureBinding {
+                parameter: DIFFUSE_MAP,
+                texture: key(id),
+            }],
+        };
+        let mut world = NativeObjects::from_saved([object(guid, None)])?;
+        world.restore_appearance(guid, Appearance::from_catalog(true, true));
+        let first = variant(1, 0, 7, 11);
+        let other = variant(1, 1, 7, 12);
+        let far = variant(2, 0, 7, 13);
+        let burnt = variant(1, 1, 9, 14);
+        let command = |name| Command::Material {
+            name,
+            transition: true,
+            duration: 0.,
+        };
+        assert!(!world.can_bind_material(guid, 7, |_| true));
+        world.bind_catalog_materials(
+            guid,
+            CatalogMaterials {
+                materials: vec![
+                    first.clone(),
+                    other.clone(),
+                    far.clone(),
+                    burnt.clone(),
+                    variant(1, 0, 7, 99),
+                    variant(1, 0, 0, 100),
+                ]
+                .into(),
+                geometry: vec![].into(),
+                base_geometry: vec![].into(),
+            },
+        );
+        assert!(!world.can_bind_material(guid, 7, |tex| tex != key(12)));
+        assert!(world.can_bind_material(guid, 7, |tex| tex.instance < 90));
+        world.update_appearance(guid, command(7));
+        world.advance_material_blends(0.01);
+        assert_eq!(
+            world.model_draw_state(guid).unwrap().bound_materials,
+            [first, other, far]
+        );
+        world.update_appearance(guid, command(9));
+        world.advance_material_blends(0.01);
+        assert_eq!(
+            world.model_draw_state(guid).unwrap().bound_materials,
+            [burnt]
+        );
+        for fallback in [99, 0] {
+            assert!(world.can_bind_material(guid, fallback, |_| panic!("base is already loaded")));
+            world.update_appearance(guid, command(fallback));
+            world.advance_material_blends(0.01);
+            assert!(world
+                .model_draw_state(guid)
+                .unwrap()
+                .bound_materials
+                .is_empty());
+            world.update_appearance(guid, command(9));
+            world.advance_material_blends(0.01);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn catalog_draw_queue_binds_selected_triangles_and_shader_textures() -> Result<()> {
         use appearance::{Appearance, CatalogMaterials, Command};
         use oh_formats::rcol::{mlod::GeometryVariant, MaterialVariant, TextureBinding};
