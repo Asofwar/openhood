@@ -10,8 +10,11 @@ mod lot;
 mod lot_mounted;
 #[cfg(native_stubs)]
 mod mounted;
+mod platform;
 #[cfg(native_stubs)]
 pub(crate) use interop::find_good_location;
+#[cfg(native_stubs)]
+pub(crate) use platform::is_on_platform;
 #[cfg(test)]
 mod tests;
 
