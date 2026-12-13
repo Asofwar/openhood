@@ -208,7 +208,7 @@ fn candidate(
         return Err(Unsupported);
     }
     let y = world.ground_sample([x, z], 0, true, true, false)?;
-    let point = Candidate {
+    let mut point = Candidate {
         position: [x, y, z],
         routable: world.world_point_routable(
             0x7c,
@@ -218,16 +218,17 @@ fn candidate(
             f32::MAX,
         )?,
     };
+    point.apply_pond_height(
+        flags,
+        || Ok(world.catalog(subject.guid)?.map_or(0, |c| c.object_flags)),
+        || world.water_level_at(x, z, true),
+    )?;
     let roads = reader.routing.as_ref().ok_or(Unsupported)?.roads.as_ref();
     let bounds = || *cache.bounds.get_or_init(|| model_bounds(reader, subject));
     let mut facing = initial;
     let open = point.available(
         flags,
         || {
-            if !subject.spatial.sim && flags & ROUTABLE == 0 {
-                // Placement without a routing requirement has separate water rules.
-                return Err(Unsupported);
-            }
             let Some(limit) = (*cache
                 .limit
                 .get_or_init(|| slope::limit(reader, world, subject)))?

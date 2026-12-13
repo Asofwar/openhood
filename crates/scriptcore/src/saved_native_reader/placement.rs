@@ -66,6 +66,22 @@ struct Candidate {
 }
 
 impl Candidate {
+    /// An object permitted on pond water can float above an unroutable floor.
+    /// A required route (including its bridge exception) never uses this lift.
+    fn apply_pond_height(
+        &mut self,
+        flags: u32,
+        catalog: impl FnOnce() -> Result<u32, Unsupported>,
+        pond: impl FnOnce() -> Result<Option<f32>, Unsupported>,
+    ) -> Result<(), Unsupported> {
+        if !self.routable && flags & ROUTABLE == 0 && catalog()? & 0x8_0000 != 0 {
+            if let Some(surface) = pond()? {
+                self.position[1] = surface;
+            }
+        }
+        Ok(())
+    }
+
     fn available(
         &self,
         flags: u32,
