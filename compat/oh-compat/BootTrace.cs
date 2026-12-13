@@ -1324,23 +1324,49 @@ namespace OpenHood.Compat
                 this.proxy = proxy;
             }
 
+            private static readonly object listeners = new object();
+
             public void Capture(object source, Exception error)
             {
-                if (ReferenceEquals(proxy, source) && firstError == null)
-                    firstError = error;
+                if (ReferenceEquals(proxy, source))
+                    Interlocked.CompareExchange(ref firstError, error, null);
+            }
+
+            private T Observe<T>(Func<T> invoke)
+            {
+                var trap = proxy.GetType().Assembly.GetType("ScriptCore.ExceptionTrap", false);
+                if (trap == null)
+                    return invoke();
+                var field = trap.GetField("OnScriptError", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                if (field == null)
+                    return invoke();
+                var capture = typeof(ScriptErrorObserver).GetMethod("Capture");
+                var listener = Delegate.CreateDelegate(field.FieldType, this, capture);
+                // Initialization may recursively create a child or yield to another
+                // worker. Remove just this registration, even on exceptional exits.
+                lock (listeners)
+                    field.SetValue(null, Delegate.Combine((Delegate)field.GetValue(null), listener));
+                try { return invoke(); }
+                finally
+                {
+                    lock (listeners)
+                        field.SetValue(null, Delegate.Remove((Delegate)field.GetValue(null), listener));
+                }
+            }
+
+            internal bool CreateLogic(MethodInfo method, string name, ulong guid)
+            {
+                bool result = Observe(() => (bool)method.Invoke(proxy, new object[] { name }));
+                // A player-installed error handler can report a failed initializer
+                // while returning success. Keep the guest result and expose its cause.
+                if (firstError != null)
+                    Console.Error.WriteLine("Script initialization {0:X16} ({1}) reported: {2}", guid, name, firstError);
+                return result;
             }
 
             internal void PostLoad()
             {
-                Type type = proxy.GetType();
-                var trap = type.Assembly.GetType("ScriptCore.ExceptionTrap", true);
-                var field = trap.GetField("OnScriptError", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                var capture = typeof(ScriptErrorObserver).GetMethod("Capture");
-                var listener = Delegate.CreateDelegate(field.FieldType, this, capture);
-                var previous = (Delegate)field.GetValue(null);
-                field.SetValue(null, Delegate.Combine(previous, listener));
-                try { type.GetMethod("PostLoad", Type.EmptyTypes).Invoke(proxy, null); }
-                finally { field.SetValue(null, previous); }
+                Observe(() => proxy.GetType().GetMethod("PostLoad", Type.EmptyTypes).Invoke(proxy, null));
                 if (firstError != null)
                     throw new InvalidOperationException("Original saved proxy PostLoad reported a script error.", firstError);
             }
@@ -1447,7 +1473,7 @@ namespace OpenHood.Compat
                 }
 
                 // Init(false) can look up its own staged native identity and can create another object.
-                if (!(bool)createLogic.Invoke(proxy, new object[] { className }))
+                if (!new ScriptErrorObserver(proxy).CreateLogic(createLogic, className, guid))
                     return 0;
                 object target = scope.Target.GetValue(proxy, null);
                 if (!gameObject.IsInstanceOfType(target)
