@@ -435,6 +435,7 @@ fn placement_tests_the_whole_outline_and_only_ignores_named_obstacles() {
                     lot: LOT,
                     local,
                     angle: 0.,
+                    routable: false,
                     ignored,
                 },
             )
@@ -688,6 +689,38 @@ fn placement_pqi_tests_the_supplied_pose_and_only_skips_matching_guids() {
             .unimplemented
             .is_empty();
         assert!(supported);
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn placement_pqi_checks_the_supplied_outline_without_searching_for_a_clear_tile() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    with_lot(|_| {
+        let model = model_request(MOVABLE_MODEL).object;
+        let at = |object, flags, point: [f32; 3]| {
+            let rotation = [0_f32, 0., 0., 1.];
+            unsafe {
+                placement_pqi::test(
+                    object,
+                    flags,
+                    null(),
+                    point.as_ptr().cast(),
+                    rotation.as_ptr().cast(),
+                )
+            }
+        };
+        // The edge of the octagon intersects a route blocker. Its centre is clear.
+        let edge = [4.5, 5., 2.5];
+        assert_eq!(at(7, 0, edge), 1);
+        assert_eq!(at(7, 0x10, edge), 0);
+        assert_eq!(at(7, 0x10, [0.5, 5., 0.5]), 1);
+        // A plain model has no outline. Only the tile search probes the centre.
+        assert_eq!(at(model, 0x10, [1.5, 5., 1.5]), 1);
+        let readers = READERS.lock().unwrap();
+        assert!(readers.active.as_ref().unwrap().unimplemented.is_empty());
     });
 }
 

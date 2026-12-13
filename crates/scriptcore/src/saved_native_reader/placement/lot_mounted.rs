@@ -244,39 +244,24 @@ impl Placement {
                     lot: self.lot,
                     local: centre,
                     angle,
+                    routable,
                     ignored: &[],
                 };
                 if !self.subject.can_place(&world, test)? {
                     continue;
                 }
-                if !self.subject.sim_outline {
-                    // The validator gets the unadjusted floor. The returned
-                    // position includes the platform offset for plain models.
-                    let lift = if lot.deck.fountain(centre, level)? {
-                        0.1875
-                    } else {
-                        0.
-                    };
-                    return Ok(Some(Probe {
-                        position,
-                        angle,
-                        lift,
-                    }));
-                }
-                if !routable
-                    || world.placement_shape_clear(
-                        self.lot,
-                        level,
-                        request.object,
-                        &test.outline(),
-                    )?
-                {
-                    return Ok(Some(Probe {
-                        position,
-                        angle,
-                        lift: 0.,
-                    }));
-                }
+                // The validator gets the unadjusted floor. The returned
+                // position includes the platform offset for plain models.
+                let lift = if !self.subject.sim_outline && lot.deck.fountain(centre, level)? {
+                    0.1875
+                } else {
+                    0.
+                };
+                return Ok(Some(Probe {
+                    position,
+                    angle,
+                    lift,
+                }));
             }
         }
         Ok(None)
