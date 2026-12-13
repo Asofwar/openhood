@@ -125,6 +125,8 @@ namespace OpenHood.Compat
                 AdjustLocalizedStringReturns(module);
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
+                for (int i = 1; i <= 4; ++i)
+                    AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_Shake", 5, i);
                 AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddLotDestination", 5, 3);
                 AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddPointDestination", 6, 3);
                 AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddRadialRangeDestination", 14, 3);

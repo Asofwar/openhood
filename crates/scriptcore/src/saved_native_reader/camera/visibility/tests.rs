@@ -94,10 +94,23 @@ fn bounds_use_the_midpoint_and_only_nonnegative_half_extents() {
 }
 
 #[test]
+fn projection_offset_moves_both_side_planes_at_unit_depth() {
+    let shifted = projection().frustum(CAMERA, false, [0.1, -0.05]).unwrap();
+    for (center, expected) in [
+        ([5., 0., -10.], true),
+        ([-4., 0., -10.], false),
+        ([0., -2.5, -10.], true),
+        ([0., 2., -10.], false),
+    ] {
+        assert_eq!(Sphere { center, radius: 0. }.intersects(shifted), expected);
+    }
+}
+
+#[test]
 fn projection_tracks_focus_aspect_and_explicit_map_mode() {
     let projection = projection();
     let visible = |camera, map, center| {
-        let frustum = projection.frustum(camera, map).unwrap();
+        let frustum = projection.frustum(camera, map, [0.; 2]).unwrap();
         Sphere { center, radius: 0. }.intersects(frustum)
     };
     for center in [
@@ -121,7 +134,7 @@ fn projection_tracks_focus_aspect_and_explicit_map_mode() {
     assert!(visible(overhead, false, [12., -570., 2.]));
     assert!(!visible(overhead, false, [12., -571., 2.]));
     overhead.target = overhead.eye;
-    assert!(projection.frustum(overhead, false).is_none());
+    assert!(projection.frustum(overhead, false, [0.; 2]).is_none());
 }
 
 #[test]
@@ -186,6 +199,7 @@ fn manual_view_changes_screen_only_and_clears_to_the_updated_pose() -> anyhow::R
                 target: [0., 0., 1.],
             },
             false,
+            [0.; 2],
         )
         .unwrap();
     assert_eq!(object_on_screen(11), 1);
@@ -223,7 +237,7 @@ fn manual_frame_is_atomic_and_preserves_the_script_pose() -> anyhow::Result<()> 
     };
     let manual = ManualCameraView {
         pose,
-        frustum: projection().frustum(pose, false).unwrap(),
+        frustum: projection().frustum(pose, false, [0.; 2]).unwrap(),
     };
     // SAFETY: the setter borrows these stack values for this call only.
     let publish = |view: &ManualCameraView| unsafe { openhood_set_manual_camera_v2(view) };

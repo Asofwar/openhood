@@ -92,6 +92,7 @@ internal static class PInvokeRedirectTests
         CheckRoomIdsResult();
         CheckRoomIdAliases();
         CheckFloatArrayArgument();
+        CheckCameraShake();
         CheckRouteGoalArguments();
         CheckIdleExclusions();
         CheckFloatArrayResult();
@@ -414,6 +415,50 @@ internal static class PInvokeRedirectTests
                         "64-bit idle exclusion");
             }
             finally { marshaler.CleanUpNativeData(data); }
+        }
+    }
+
+    private static void CheckCameraShake()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var camera = new TypeDefinition("ScriptCore", "CameraController", Mono.Cecil.TypeAttributes.Public,
+                module.TypeSystem.Object);
+            module.Types.Add(camera);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            const string name = "Camera_Shake";
+            var method = new MethodDefinition(name, Mono.Cecil.MethodAttributes.Static
+                | Mono.Cecil.MethodAttributes.PInvokeImpl, module.TypeSystem.Void);
+            method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, name, native);
+            method.Parameters.Add(new ParameterDefinition(module.TypeSystem.Single));
+            for (int i = 0; i < 4; ++i)
+            {
+                var values = new ParameterDefinition(new ArrayType(module.TypeSystem.Single));
+                values.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.R4 };
+                values.HasFieldMarshal = true;
+                method.Parameters.Add(values);
+            }
+            camera.Methods.Add(method);
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_shake\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "camera alias consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var parameters = output.MainModule.GetType("ScriptCore.CameraController").Methods[0].Parameters;
+                Require(!parameters[0].HasMarshalInfo, "shake duration is a scalar");
+                for (int i = 1; i <= 4; ++i)
+                {
+                    var marshal = parameters[i].MarshalInfo as CustomMarshalInfo;
+                    Require(marshal != null && marshal.ManagedType.Name == "FloatArrayMarshaler",
+                        "camera curve has a count at position " + i);
+                }
+            }
         }
     }
 

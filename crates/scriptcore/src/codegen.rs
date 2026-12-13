@@ -1734,6 +1734,10 @@ fn native_forwarder(
             &[Scalar("u32"), Pointer, Scalar("i8")],
             "crate::saved_native_reader::camera::load_tuning(_arg0, unsafe { crate::native::float_array(_arg1) }, _arg2);",
         ),
+        ("ScriptCore.CameraController", "Camera_Shake") => (
+            Void, &[Scalar("f32"), Pointer, Pointer, Pointer, Pointer],
+            "crate::saved_native_reader::camera::shake::request(_arg0, [_arg1, _arg2, _arg3, _arg4].map(|p| unsafe { crate::native::float_array(p) }));",
+        ),
         ("ScriptCore.CameraController", "Camera_SetPositionAndTarget") => (
             Void,
             &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
@@ -5780,6 +5784,26 @@ mod tests {
                 "{entry}"
             );
         }
+    }
+
+    #[test]
+    fn binds_camera_shake_to_four_ordered_counted_curves() {
+        let mut declaration = import(0x0600_0001, "Sims3Common.dll", "Camera_Shake", "void");
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.CameraController");
+        declaration["arguments"] = json!([
+            {"name":"lifespan", "kind":"f32"},
+            {"name":"freqX", "kind":"ptr"},
+            {"name":"freqY", "kind":"ptr"},
+            {"name":"ampX", "kind":"ptr"},
+            {"name":"ampY", "kind":"ptr"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "camera::shake::request(_arg0, [_arg1, _arg2, _arg3, _arg4].map(|p| unsafe { crate::native::float_array(p) }))"
+        ));
+        declaration["arguments"][4]["kind"] = json!("f32");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]
