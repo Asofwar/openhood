@@ -16,7 +16,10 @@ use crate::{resources, saved_native_reader::record_unimplemented};
 
 const GET: &str = "UserToolUtils_GetProductImpl";
 const GENERIC: &str = "UserToolUtils_ProductGenericImpl";
+const CHECK_PLACEMENT: &str = "UserToolUtils_CheckObjectPlacementImpl";
+const WALL_PRODUCT: u32 = 0;
 const OBJECT_PRODUCT: u32 = 4;
+const CEILING_PRODUCT: u32 = 21;
 const PRICE: u32 = 5;
 const FIRE_TYPE: u32 = 7;
 const INSTANCE_NAME: u32 = 24;
@@ -169,6 +172,22 @@ pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32
     }
 }
 
+/// Checks the selected catalog product's attachment flags without testing a lot.
+pub(crate) fn check_object_placement(handle: u32, surface: u32) -> i8 {
+    let Ok(products) = PRODUCTS.lock() else {
+        record_unimplemented(CHECK_PLACEMENT);
+        return 0;
+    };
+    let Some(product) = products.live.get(&handle) else {
+        return 0;
+    };
+    i8::from(match surface {
+        WALL_PRODUCT => product.flags.wall_placement & 0x4000 != 0,
+        CEILING_PRODUCT => product.flags.object_flags & 0x0400 != 0,
+        _ => false,
+    })
+}
+
 /// Each operation writes only its own managed byrefs. The first word is
 /// independent of the three product key outputs and the floating-point price.
 pub(crate) unsafe fn generic(
@@ -290,6 +309,43 @@ mod tests {
         }
         for operation in [34, 36] {
             assert_eq!(object_word(operation, objd::Routing::default()), None);
+        }
+    }
+
+    #[test]
+    fn placement_checks_only_the_requested_surface_on_a_live_product() {
+        for (object_flags, wall_placement, wall, ceiling) in [
+            (0, 0, 0, 0),
+            (0x400, 0, 0, 1),
+            (0, 0x4000, 1, 0),
+            (0x400, 0x4000, 1, 1),
+            (!0x400u32, !0x4000u32, 0, 0),
+        ] {
+            let product = Product {
+                key: Tgi {
+                    type_id: types::OBJD,
+                    group: 0,
+                    instance: 42,
+                },
+                flags: objd::Routing {
+                    object_flags,
+                    wall_placement,
+                    secondary_flags: u32::MAX,
+                    movement_flags: u32::MAX,
+                    ..Default::default()
+                },
+                fire_type: 0,
+            };
+            let handle = PRODUCTS.lock().unwrap().retain(product).unwrap();
+            assert_eq!(check_object_placement(handle, 21), ceiling);
+            assert_eq!(check_object_placement(handle, 0), wall);
+            for kind in [1, 4, 22, u32::MAX] {
+                assert_eq!(check_object_placement(handle, kind), 0);
+            }
+            assert_eq!(check_object_placement(handle ^ PRODUCT_TAG, 21), 0);
+            PRODUCTS.lock().unwrap().live.remove(&handle);
+            assert_eq!(check_object_placement(handle, 21), 0);
+            assert_eq!(check_object_placement(handle, 0), 0);
         }
     }
 
