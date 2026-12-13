@@ -275,10 +275,26 @@ impl From<property_stream::Error> for Error {
 
 /// Reads version 7 through 21 outfit slots and their declared dependencies.
 pub fn parse_simo(data: &[u8]) -> Result<Outfit, Error> {
+    read_simo(data).map(|(outfit, _)| outfit)
+}
+
+/// Snapshot the live body weights for a model request. The stream layout,
+/// including legacy outfits without a fourth weight, stays unchanged.
+pub fn copy_simo_with_morph_weights(data: &[u8], weights: [f32; 4]) -> Result<Vec<u8>, Error> {
+    let (parsed, offset) = read_simo(data)?;
+    let count = if parsed.version >= 10 { 4 } else { 3 };
+    let mut bytes = data.to_vec();
+    for (field, weight) in bytes[offset..].chunks_exact_mut(4).take(count).zip(weights) {
+        field.copy_from_slice(&weight.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+fn read_simo(data: &[u8]) -> Result<(Outfit, usize), Error> {
     let mut reader = Reader(data, "SIMO header");
     let version = reader.word()?;
     match version {
-        7 => parse_inline_outfit(reader),
+        7 => Ok((parse_inline_outfit(reader)?, 4)),
         8..=21 => parse_indexed_outfit(reader, version),
         _ => Err(Error::Version {
             format: "SIMO",
@@ -350,7 +366,7 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
     })
 }
 
-fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, Error> {
+fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<(Outfit, usize), Error> {
     let offset = reader.count()?;
     let (body, table) = reader
         .0
@@ -379,6 +395,8 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
     } else {
         u64::MAX
     };
+    // The table offset counts from the end of the two-word header.
+    let weight_offset = 8 + (offset - body.0.len());
     let appearance = read_appearance(&mut body, version, &keys)?;
     dependencies.extend(appearance.fur_map);
 
@@ -406,7 +424,7 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
     if !body.0.is_empty() {
         return Err(Error::Invalid("SIMO body length"));
     }
-    Ok(Outfit {
+    let outfit = Outfit {
         version,
         uniform_components,
         appearance,
@@ -420,7 +438,8 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<Outfit, 
         },
         binary_presets,
         dependencies,
-    })
+    };
+    Ok((outfit, weight_offset))
 }
 
 fn read_blends(

@@ -7,6 +7,44 @@ extern "system" {
 }
 
 #[test]
+fn sim_outfit_morph_writes_preserve_bits_and_other_channels_until_release() {
+    let mut data = parsed(0x2410, &[]);
+    data.appearance.body_weights = Some([0.25, 0.5, 0.75]);
+    data.appearance.morph_d = Some(-0.5);
+    let h = resources::register_sim_outfit(data, None);
+    let mut expected = [0.25_f32, 0.5, 0.75, -0.5].map(f32::to_bits);
+    let get = |handle| std::array::from_fn::<_, 4, _>(|i| morph(handle, i).to_bits());
+    assert_eq!(get(h), expected);
+    for (i, value) in [-1.5, 1.25, -0.0, f32::from_bits(0x7fc0_5555)]
+        .into_iter()
+        .enumerate()
+    {
+        set_morph(h, i, value);
+        expected[i] = value.to_bits();
+        assert_eq!(get(h), expected);
+    }
+    set_morph(h ^ 0xff00_0000, 0, 123.);
+    set_morph(h, 4, 123.);
+    assert_eq!(get(h), expected);
+    resources::sim_outfit_free(h);
+    set_morph(h, 1, 0.5);
+    assert_eq!(get(h), [0; 4]);
+}
+
+#[test]
+fn sim_outfit_can_write_the_fourth_weight_when_absent_from_the_stream() {
+    let mut data = parsed(0x2410, &[]);
+    data.appearance.body_weights = Some([0.125, 0., 1.]);
+    data.appearance.morph_d = None;
+    let h = resources::register_sim_outfit(data, None);
+    assert_eq!(morph(h, 3), 0.);
+    set_morph(h, 3, 0.625);
+    assert_eq!(morph(h, 0), 0.125);
+    assert_eq!(morph(h, 3), 0.625);
+    resources::sim_outfit_free(h);
+}
+
+#[test]
 fn sim_outfit_keeps_empty_blend_slots_without_exposing_their_weights() {
     use oh_formats::sim_presets::FaceBlend;
 
