@@ -1,8 +1,11 @@
-//! Resolution of resident object samples in the player's mounted packages.
+//! Resolution of object sounds in the player's mounted packages.
 use anyhow::{Context, Result};
 use oh_audio::ResidentPcm;
 use oh_dbpf::{DbpfError, Tgi};
-use oh_formats::{audio_snr, audio_tuning, types::AUDIO_SNR};
+use oh_formats::{
+    audio_ealayer3, audio_snr, audio_tuning,
+    types::{AUDIO_SNR, AUDIO_SNS},
+};
 use oh_vfs::{ResourceRef, Vfs};
 use std::sync::{Arc, Mutex};
 
@@ -629,10 +632,22 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         {
             return Ok(Source::Unsupported);
         }
-        let resource = vfs.get(&key).context("missing resident object sound")?;
+        let resource = vfs.get(&key).context("missing object sound header")?;
         // The sample's own loop flag decides between a loop and a one-shot
         // voice; a one-shot completes the event when its last frame plays.
-        let audio = audio_snr::decode(&vfs.read(&resource)?)?;
+        let snr = vfs.read(&resource)?;
+        let audio = if snr.get(4).is_some_and(|info| info >> 6 == 1) {
+            // The external sample keeps the header's group and instance.
+            let stream = vfs
+                .get(&Tgi {
+                    type_id: AUDIO_SNS,
+                    ..key
+                })
+                .context("missing object sound stream")?;
+            audio_ealayer3::decode_stream(&snr, &vfs.read(&stream)?)?
+        } else {
+            audio_snr::decode(&snr)?
+        };
         clips.push(
             ResidentPcm::interleaved(
                 audio.samples.into(),
@@ -1141,6 +1156,58 @@ mod tests {
         value.extend(u32::MAX.to_le_bytes());
         value.extend(0u32.to_le_bytes());
         value
+    }
+
+    #[test]
+    fn external_object_audio_uses_the_snr_group_and_instance() -> Result<()> {
+        let sample = Tgi {
+            type_id: u32::MAX,
+            group: 0x5800_0000,
+            instance: 7,
+        };
+        let tuning = audio_tuning::Tuning {
+            samples: Some(vec![sample]),
+            gain: Some(1.),
+            ..Default::default()
+        };
+        let key = Tgi {
+            type_id: AUDIO_SNR,
+            group: sample_group(sample.group),
+            ..sample
+        };
+        let sns = Tgi {
+            type_id: AUDIO_SNS,
+            ..key
+        };
+        let mut package = PackageWriter::new();
+        // One mono MPEG-1 stream with four silent granules in a final block.
+        let words = |a: u32, b: u32| [a.to_be_bytes(), b.to_be_bytes()].concat();
+        package.add(key, &words(0x0500_0000 | 44_100, 0x4000_0000 | 100), false)?;
+        let mut payload = words(0x8000_0000 | 64, 100);
+        for second in [false, true, false, true] {
+            payload.extend([0, 0xcc, u8::from(second) << 7]);
+            payload.extend([0; 7]);
+        }
+        payload.resize(64, 0);
+        package.add(sns, &payload, false)?;
+        package.add(
+            Tgi {
+                group: sample_group(0),
+                ..sns
+            },
+            &[0; 8],
+            false,
+        )?;
+        let scratch = tempfile::tempdir()?;
+        let file = scratch.path().join("stream.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        let descriptor = audio_tuning::event_key("test_stream");
+        let Source::Resident(voice) = resident_source(&vfs, descriptor, &tuning)? else {
+            panic!("streamed sample must be available to the mixer");
+        };
+        assert_eq!(voice.next_clip().channels(), 1);
+        Ok(())
     }
 
     #[test]
