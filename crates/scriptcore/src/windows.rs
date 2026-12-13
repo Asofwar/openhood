@@ -8,6 +8,7 @@ mod hud;
 mod image_frame;
 mod images;
 pub(crate) mod input;
+mod layout_strings;
 pub(crate) mod map_tags;
 pub(crate) mod pick;
 mod text;
@@ -1471,6 +1472,10 @@ fn attribute(tag: &BytesStart<'_>, name: &[u8]) -> Result<Option<Vec<u8>>> {
 /// and the objects in a children property. Drawables, layouts and effects
 /// are part of their owner's properties.
 fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
+    parse_layout_with_strings(bytes, &crate::game_locale::layout_string)
+}
+
+fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Result<LayoutGraph> {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut reader = Reader::from_reader(bytes);
     let mut graph = LayoutGraph::default();
@@ -1508,7 +1513,7 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                         Frame::Window(node)
                     }
                     Some(Frame::Window(node)) if tag.name().as_ref() == b"prop" => {
-                        window_property(&mut graph, *node, tag, open)?
+                        window_property(&mut graph, *node, tag, open, lookup)?
                     }
                     Some(Frame::CellFormatField(node))
                         if tag.name().as_ref() == b"struct"
@@ -1664,6 +1669,17 @@ fn parse_layout(bytes: &[u8]) -> Result<LayoutGraph> {
                                 }
                             }
                             Frame::Skip
+                        }
+                    }
+                    Some(Frame::FieldValues {
+                        property, values, ..
+                    }) if tag.name().as_ref() == b"value" && *property != hud::BUTTON_COLORS => {
+                        match layout_strings::value(tag, lookup)? {
+                            None if open => Frame::ProcedureValue(String::new()),
+                            value => {
+                                values.push(value.unwrap_or_default());
+                                Frame::Skip
+                            }
                         }
                     }
                     Some(
@@ -1851,6 +1867,7 @@ fn window_property(
     node: usize,
     tag: &BytesStart<'_>,
     open: bool,
+    lookup: &dyn Fn(u64) -> String,
 ) -> Result<Frame> {
     // Editor notes carry the name `Comment` as their id; like every
     // property the headless host does not use, they are skipped.
@@ -1915,8 +1932,9 @@ fn window_property(
             values: Vec::new(),
         });
     }
-    if kind.as_deref() == Some(b"string".as_slice()) && attribute(tag, b"count")?.is_some() {
-        if open {
+    if kind.as_deref() == Some(b"string") {
+        let list = attribute(tag, b"count")?.is_some();
+        if list && open {
             return Ok(Frame::FieldValues {
                 node,
                 property,
@@ -1926,7 +1944,11 @@ fn window_property(
         graph.steps.push(LayoutStep::Field {
             node,
             property,
-            value: PropertyValue::TextList(Vec::new()),
+            value: if list {
+                PropertyValue::TextList(Vec::new())
+            } else {
+                PropertyValue::Text(layout_strings::value(tag, lookup)?.unwrap_or_default())
+            },
         });
         return Ok(Frame::Skip);
     }
@@ -1972,9 +1994,6 @@ fn window_property(
         (Some(b"bool"), Some(text)) if text.eq_ignore_ascii_case(b"false") => {
             Some(PropertyValue::Bool(false))
         }
-        (Some(b"string"), text) if !open => Some(PropertyValue::Text(
-            String::from_utf8_lossy(text.unwrap_or_default()).into_owned(),
-        )),
         _ => None,
     };
     if let Some(value) = value {

@@ -202,6 +202,20 @@ impl LocalizedStrings {
             None => String::new(),
         }
     }
+
+    /// The layout reader uses the native string lookup. It expands the
+    /// line-break and non-breaking-space escapes stored in STBL.
+    pub(crate) fn layout_text(&self, key: u64) -> String {
+        let Some((first, text)) = self.strings.get(&key) else {
+            return String::new();
+        };
+        let text = text.replace("\\n", "\n").replace("\\^", "\u{a0}");
+        if !first && self.japanese {
+            text.replace('©', "(C)")
+        } else {
+            text
+        }
+    }
 }
 
 /// `0x7CFE40`: FNV-1 64 over the UTF-16 units of a name, each lowered by
@@ -216,29 +230,35 @@ pub(crate) fn string_key(name: &[u16]) -> u64 {
 fn load_strings() -> Option<LocalizedStrings> {
     let locale = String::from_utf16_lossy(&service_locale(&configured()));
     let vfs = crate::resources::player_vfs().ok()?;
-    let ordered = vfs.type_by_precedence(oh_formats::types::STBL);
-    let own = locale_index(&locale);
-    let fallback = locale_index(fallback_locale(&locale));
-    let mut ids = vec![own];
-    if fallback != own {
-        ids.push(fallback);
-    }
-    let mut tables = Vec::new();
-    for id in ids {
-        for entry in ordered
-            .iter()
-            .filter(|entry| (entry.tgi().instance >> 56) as u8 == id)
-        {
-            // A table that cannot be read keeps its place and holds nothing.
-            let table = vfs
-                .read(entry)
-                .ok()
-                .and_then(|bytes| oh_formats::stbl::parse(&bytes).ok())
-                .unwrap_or_else(|| oh_formats::stbl::parse(&EMPTY_TABLE).expect("empty STBL"));
-            tables.push(table);
+    Some(LocalizedStrings::from_vfs(&locale, vfs))
+}
+
+impl LocalizedStrings {
+    pub(crate) fn from_vfs(locale: &str, vfs: &oh_vfs::Vfs) -> Self {
+        let ordered = vfs.type_by_precedence(oh_formats::types::STBL);
+        let own = locale_index(locale);
+        let fallback = locale_index(fallback_locale(locale));
+        let mut ids = vec![own];
+        if fallback != own {
+            ids.push(fallback);
         }
+        let mut tables = Vec::new();
+        for id in ids {
+            for entry in ordered
+                .iter()
+                .filter(|entry| (entry.tgi().instance >> 56) as u8 == id)
+            {
+                // A table that cannot be read keeps its place and holds nothing.
+                let table = vfs
+                    .read(entry)
+                    .ok()
+                    .and_then(|bytes| oh_formats::stbl::parse(&bytes).ok())
+                    .unwrap_or_else(|| oh_formats::stbl::parse(&EMPTY_TABLE).expect("empty STBL"));
+                tables.push(table);
+            }
+        }
+        Self::new(locale, &tables)
     }
-    Some(LocalizedStrings::new(&locale, &tables))
 }
 
 const EMPTY_TABLE: [u8; 17] = [
@@ -248,6 +268,10 @@ const EMPTY_TABLE: [u8; 17] = [
 fn strings() -> Option<&'static LocalizedStrings> {
     static STRINGS: std::sync::OnceLock<Option<LocalizedStrings>> = std::sync::OnceLock::new();
     STRINGS.get_or_init(load_strings).as_ref()
+}
+
+pub(crate) fn layout_string(key: u64) -> String {
+    strings().map_or_else(String::new, |strings| strings.layout_text(key))
 }
 
 /// `LocalizedStringService_GetLocalizedStringByUInt64` (`0x743790`).
@@ -310,6 +334,22 @@ mod tests {
         assert_eq!(strings.text(4), "");
         let japanese = LocalizedStrings::new("ja-jp", &tables);
         assert_eq!(japanese.text(2), "два ©");
+    }
+
+    #[test]
+    fn layout_strings_expand_only_the_native_escapes_after_lookup() {
+        let tables = [
+            table(&[(1, r"A\nB\^C©"), (2, "")]),
+            table(&[(1, "ignored"), (2, r"\nD\^©&amp;")]),
+        ];
+        let strings = LocalizedStrings::new("ru-ru", &tables);
+        assert_eq!(strings.layout_text(1), "A\nB\u{a0}C©");
+        assert_eq!(strings.layout_text(2), "\nD\u{a0}©&amp;");
+        assert_eq!(strings.layout_text(3), "");
+        assert_eq!(strings.text(1), r"A\nB\^C©");
+        let japanese = LocalizedStrings::new("ja-jp", &tables);
+        assert_eq!(japanese.layout_text(1), "A\nB\u{a0}C©");
+        assert_eq!(japanese.layout_text(2), "\nD\u{a0}(C)&amp;");
     }
 
     #[test]
