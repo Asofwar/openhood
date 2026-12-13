@@ -34,6 +34,327 @@ fn mouse(kind: u32, x: f32) -> UiMouseV1 {
     }
 }
 
+fn list(flags: u32, visible: u32) -> (Mutex<WindowRegistry>, u32) {
+    let mut r = WindowRegistry::new();
+    r.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some([0., 0., 400., 300.]);
+    let handle = child(&mut r, MAIN_WINDOW, COMBO_BOX_CLASS, [10., 20., 170., 44.]);
+    let w = r.windows.get_mut(&handle).unwrap();
+    w.id = 124;
+    w.events
+        .extend([combo::OPENED, combo::CHANGE, combo::TOOLTIP]);
+    w.properties.extend([
+        (combo::FONT, PropertyValue::Unsigned(0)),
+        (combo::FLAGS, PropertyValue::Unsigned(flags)),
+        (combo::VISIBLE_COUNT, PropertyValue::Unsigned(visible)),
+        (combo::OFFSET, PropertyValue::Float(-3.)),
+        (
+            combo::LIST_DRAWABLE,
+            PropertyValue::Drawable(Box::new(DrawableObject::new(123))),
+        ),
+        (
+            COMBO_VALUE_LIST_PROPERTY,
+            PropertyValue::TextList(vec!["раз".into(), "два".into(), "два".into()]),
+        ),
+    ]);
+    (Mutex::new(r), handle)
+}
+
+fn pointer_at(kind: u32, x: f32, y: f32) -> UiMouseV1 {
+    UiMouseV1 {
+        position: [x / 400., y / 300.],
+        ..mouse(kind, 0.)
+    }
+}
+
+#[test]
+fn hover_list_routes_duplicate_labels_by_cell_and_releases_the_borrowed_frame() {
+    let (windows, handle) = list(6, u32::MAX);
+    let events = RefCell::new(Vec::new());
+    let callback = |event: UiEvent| {
+        let open = combo::invoke(&windows, &|_| 0, handle, 10, 0, None);
+        events.borrow_mut().push((event.kind, event.second, open));
+        1
+    };
+    let router = Router {
+        windows: &windows,
+        callback: &callback,
+    };
+    router.pointer(pointer_at(MOVE, 20., 30.));
+    assert_eq!(events.take(), [(combo::OPENED, 1, 1)]);
+    assert_eq!(router.slot(0).focus, None);
+    let grid = router.slot(MOUSE).capture.unwrap();
+    assert!(router.slot(MOUSE).buttons_only);
+    let frame = {
+        let r = lock(&windows);
+        let grid = &r.windows[&grid];
+        assert_eq!(grid.class, GRID_CLASS);
+        assert_eq!(grid.grid.cells.len(), 3);
+        let frame = grid.parent.unwrap();
+        assert_eq!(r.windows[&frame].actual, Some([10., 41., 170., 117.]));
+        assert!(r.popup_drawable(frame).is_some());
+        frame
+    };
+    assert_eq!(router.hit([20., 99.]), Some(grid));
+    let published = RefCell::new(Vec::new());
+    hud::visit_pointer_with(&windows, [0.05, 0.33], &|_| None, |_| {}, &|packet| {
+        if packet.class == TEXT_CLASS {
+            assert_ne!(packet.color >> 24, 0);
+            assert_ne!(packet.text_color >> 24, 0);
+            published.borrow_mut().push(packet.text_len);
+        }
+    });
+    assert_eq!(published.into_inner(), ["раз", "два", "два"].map(str::len));
+    router.pointer(pointer_at(MOVE, 20., 99.));
+    router.pointer(pointer_at(MOVE, 21., 99.));
+    assert_eq!(events.take(), [(combo::TOOLTIP, 2, 1)]);
+    router.pointer(pointer_at(DOWN, 20., 99.));
+    router.pointer(pointer_at(UP, 20., 99.));
+    assert_eq!(
+        events.take(),
+        [
+            (combo::CHANGE, 2, 0),
+            (combo::TOOLTIP, 2, 0),
+            (combo::OPENED, 0, 0)
+        ]
+    );
+    assert_eq!(combo::invoke(&windows, &|_| 0, handle, 7, 0, None), 2);
+    assert_eq!(router.slot(MOUSE).capture, None);
+    let r = lock(&windows);
+    assert!(!r.windows.contains_key(&frame));
+    assert_eq!(r.windows.len(), 2);
+    assert!(r.windows[&handle]
+        .properties
+        .contains_key(&combo::LIST_DRAWABLE));
+}
+
+#[test]
+fn list_focus_loss_detach_and_disabled_or_empty_controls_leave_no_grid() {
+    let (windows, handle) = list(6, u32::MAX);
+    let events = RefCell::new(Vec::new());
+    let callback = |event: UiEvent| {
+        events.borrow_mut().push((event.kind, event.second));
+        1
+    };
+    let router = Router {
+        windows: &windows,
+        callback: &callback,
+    };
+    router.pointer(pointer_at(MOVE, 20., 30.));
+    router.pointer(pointer_at(MOVE, 300., 250.));
+    assert_eq!(
+        events.take(),
+        [(combo::OPENED, 1), (combo::TOOLTIP, 0), (combo::OPENED, 0)]
+    );
+    assert_eq!(lock(&windows).windows.len(), 2);
+    lock(&windows).windows.get_mut(&handle).unwrap().flags &= !2;
+    router.pointer(pointer_at(MOVE, 20., 30.));
+    router.pointer(pointer_at(MOVE, 300., 250.));
+    assert!(events.take().is_empty());
+    lock(&windows).windows.get_mut(&handle).unwrap().flags |= 2;
+    router.pointer(pointer_at(MOVE, 20., 30.));
+    detach(&windows, &callback, handle);
+    assert_eq!(lock(&windows).windows.len(), 2);
+    assert_eq!(router.slot(MOUSE).capture, None);
+    combo::invoke(&windows, &callback, handle, 3, 0, None);
+    router.pointer(pointer_at(MOVE, 20., 30.));
+    assert_eq!(lock(&windows).input.open_combo(), None);
+}
+
+#[test]
+fn dragging_a_combo_thumb_tracks_the_grab_offset_and_returns_capture_to_the_list() {
+    let (windows, handle) = list(6, 3);
+    let router = Router {
+        windows: &windows,
+        callback: &|_| 1,
+    };
+    for i in 3..12 {
+        combo::invoke(&windows, &|_| 1, handle, 0, 0, Some(i.to_string()));
+    }
+    router.pointer(pointer_at(MOVE, 25., 30.));
+    let grid = router.slot(MOUSE).capture.unwrap();
+    let bar = router.hit([160., 64.]).unwrap();
+    assert_ne!(bar, grid);
+    let position = || {
+        let r = lock(&windows);
+        assert_eq!(r.windows[&bar].class, SCROLLBAR_CLASS);
+        let row = r.windows[&grid].grid.first[1];
+        assert_eq!(scrollbar_field(&r.windows[&bar], SCROLLBAR_VALUE), row);
+        assert_eq!(scrollbar_field(&r.windows[&bar], SCROLLBAR_TARGET), row);
+        row
+    };
+    assert_eq!(position(), 0);
+    router.pointer(pointer_at(DOWN, 160., 64.));
+    assert_eq!(router.slot(MOUSE).capture, Some(bar));
+    assert!(!router.slot(MOUSE).buttons_only);
+    router.pointer(pointer_at(MOVE, 160., 64.));
+    assert_eq!(position(), 0);
+    // The thumb stays under the grab point even outside the narrow bar.
+    router.pointer(pointer_at(MOVE, 210., 81.));
+    assert_eq!(position(), 5);
+    router.pointer(pointer_at(MOVE, 220., 140.));
+    assert_eq!(position(), 9);
+    router.pointer(pointer_at(MOVE, 160., 35.));
+    assert_eq!(position(), 0);
+    router.pointer(pointer_at(MOVE, 160., 81.));
+    router.pointer(pointer_at(UP, 160., 81.));
+    assert_eq!(position(), 5);
+    assert_eq!(router.slot(MOUSE).capture, Some(grid));
+    assert!(router.slot(MOUSE).buttons_only);
+    assert_eq!(combo::invoke(&windows, &|_| 1, handle, 7, 0, None), 0);
+    router.pointer(pointer_at(DOWN, 25., 55.));
+    router.pointer(pointer_at(UP, 25., 55.));
+    assert_eq!(combo::invoke(&windows, &|_| 1, handle, 7, 0, None), 5);
+    assert_eq!(router.slot(MOUSE).capture, None);
+    assert_eq!(lock(&windows).windows.len(), 2);
+}
+
+#[test]
+fn combo_bar_arrows_page_by_overlap_and_cancel_releases_the_drag() {
+    let (windows, handle) = list(6, 3);
+    let router = Router {
+        windows: &windows,
+        callback: &|_| 1,
+    };
+    for i in 3..12 {
+        combo::invoke(&windows, &|_| 1, handle, 0, 0, Some(i.to_string()));
+    }
+    router.pointer(pointer_at(MOVE, 25., 30.));
+    let grid = router.slot(MOUSE).capture.unwrap();
+    for (y, row) in [(108., 1), (89., 3), (50., 2), (61., 0)] {
+        router.pointer(pointer_at(DOWN, 160., y));
+        router.pointer(pointer_at(UP, 160., y));
+        assert_eq!(lock(&windows).windows[&grid].grid.first[1], row);
+        assert_eq!(router.slot(MOUSE).capture, Some(grid));
+    }
+    router.pointer(pointer_at(DOWN, 160., 64.));
+    router.pointer(pointer_at(UiMouseV1::CANCEL, 160., 64.));
+    assert_eq!(router.slot(MOUSE).capture, None);
+    assert_eq!(lock(&windows).windows.len(), 2);
+}
+
+#[test]
+fn click_list_scrolls_reveals_the_selection_and_dismisses_on_cancel() {
+    let (windows, handle) = list(1, 2);
+    let router = Router {
+        windows: &windows,
+        callback: &|_| 1,
+    };
+    combo::invoke(&windows, &|_| 1, handle, 8, 2, None);
+    router.pointer(pointer_at(MOVE, 25., 30.));
+    assert_eq!(lock(&windows).input.open_combo(), None);
+    router.pointer(pointer_at(DOWN, 25., 30.));
+    router.pointer(pointer_at(UP, 25., 30.));
+    let grid = router.slot(MOUSE).capture.unwrap();
+    assert_eq!(router.slot(0).focus, Some(grid));
+    assert_eq!(lock(&windows).windows[&grid].grid.first, [0, 1]);
+    router.pointer(UiMouseV1 {
+        key: 120,
+        ..pointer_at(UiMouseV1::WHEEL, 25., 55.)
+    });
+    assert_eq!(lock(&windows).windows[&grid].grid.first, [0, 0]);
+    router.pointer(pointer_at(UiMouseV1::CANCEL, 25., 55.));
+    assert_eq!(lock(&windows).windows.len(), 2);
+    assert_eq!(combo::invoke(&windows, &|_| 1, handle, 7, 0, None), 2);
+}
+
+#[test]
+#[ignore = "requires the installed UI package"]
+fn installed_interaction_queue_builds_the_tone_picker() -> Result<()> {
+    use combo::{invoke, FLAGS, LIST_DRAWABLE};
+    let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let ui = std::path::Path::new(&game).join("Game/Bin/UI/UI.package");
+    let scratch = tempfile::tempdir()?;
+    let vfs = oh_vfs::Vfs::with_cache(
+        vec![oh_vfs::Source::new(ui, 0)],
+        &scratch.path().join("index"),
+    )?;
+    let id = 83_262_722;
+    for entry in vfs.iter_type(LAYOUT_TYPE) {
+        let graph = parse_layout(&vfs.read(&entry)?)?;
+        if !graph.steps.iter().any(|step| matches!(step, LayoutStep::Property { property: ID_PROPERTY, value, .. } if *value == id)) {
+            continue;
+        }
+        let mut r = WindowRegistry::new();
+        r.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some([0., 0., 1280., 720.]);
+        let layer = r
+            .add_native(0, UI_HIERARCHY[0].1, false)
+            .context("HUD layer")?;
+        let windows = Mutex::new(r);
+        build_layout(&windows, &|_| {}, &graph, Some(layer)).context("HUD layout rejected")?;
+        let handle = lock(&windows)
+            .child(MAIN_WINDOW, id, true)
+            .context("tone picker")?;
+        {
+            let r = lock(&windows);
+            let w = &r.windows[&handle];
+            assert_eq!(w.class, COMBO_BOX_CLASS);
+            assert_eq!(w.word_or(FLAGS, 1) & 6, 6);
+            assert!(matches!(
+                w.properties.get(&LIST_DRAWABLE),
+                Some(PropertyValue::Drawable(_))
+            ));
+        }
+        let call =
+            |op, label: &str| invoke(&windows, &|_| 0, handle, op, 0, Some(label.to_owned()));
+        assert!(call(6, "") > 0);
+        assert_eq!(call(3, ""), 1);
+        for (i, label) in ["a", "bb", "ccc"].into_iter().enumerate() {
+            assert_eq!(call(0, label), i as i32);
+        }
+        assert_eq!(call(8, ""), 1);
+        assert_eq!(call(6, ""), 3);
+        assert_eq!(lock(&windows).windows[&handle].combo_current(), Some("a"));
+        // The queue script makes the combo and its parents visible after
+        // replacing the initial layout strings. No saved game is needed.
+        {
+            let mut r = lock(&windows);
+            let mut h = Some(handle);
+            while let Some(w) = h.and_then(|h| r.windows.get_mut(&h)) {
+                w.flags |= 3;
+                h = w.parent;
+            }
+        }
+        let router = Router {
+            windows: &windows,
+            callback: &|_| 0,
+        };
+        router.focus(MOUSE, Some(handle));
+        let grid = router.slot(MOUSE).capture.context("combo did not open")?;
+        let sheet = text::Sheet::load("ru-ru", |key| {
+            Some(vfs.read(&vfs.get(&key)?).ok()?.into_owned())
+        })?;
+        let rows: Vec<_> = lock(&windows).windows[&grid]
+            .grid
+            .cells
+            .values()
+            .filter_map(|c| c.window)
+            .collect();
+        assert_eq!(rows.len(), 3);
+        let sent = RefCell::new(Vec::new());
+        let count = hud::visit_pointer_with(
+            &windows,
+            [0., 0.],
+            &|id| sheet.metrics(id),
+            |_| {},
+            &|packet| {
+                if rows.contains(&packet.handle) {
+                    assert_ne!(packet.color >> 24, 0);
+                    assert_ne!(packet.text_color >> 24, 0);
+                    assert_eq!(packet.class, TEXT_CLASS);
+                    assert!(packet.size[0] > packet.text_border[0] + packet.text_border[2]);
+                    assert!(packet.font_pixels > 0. && packet.line_spacing > 0.);
+                    assert!(packet.clip[0] < packet.clip[2] && packet.clip[1] < packet.clip[3]);
+                    sent.borrow_mut().push(packet.text_len);
+                }
+            },
+        );
+        assert!(count > 0);
+        assert_eq!(sent.into_inner(), [1, 2, 3]);
+        return Ok(());
+    }
+    anyhow::bail!("No interaction queue layout in the UI package")
+}
+
 #[test]
 #[ignore = "requires the installed UI package"]
 fn installed_time_and_portrait_controls_receive_pointer_events() -> Result<()> {

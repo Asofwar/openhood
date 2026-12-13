@@ -9,7 +9,7 @@ use crate::ui_frame::{LivePointerV1, UiCursorV1, UiFrameSinkV1, UiWindowV1};
 use effects::Transform;
 use std::ffi::c_void;
 
-const FILL_COLOR: u32 = 0xeec1_b006;
+pub(super) const FILL_COLOR: u32 = 0xeec1_b006;
 const FONT_ID: u32 = 0xeec1_b00e;
 const TEXT_BORDER: u32 = 0x6f43_fcce;
 pub(super) const BUTTON_COLORS: u32 = 0xeec1_d00b;
@@ -122,7 +122,7 @@ struct Item {
 }
 
 fn button_color(window: &Window, buttons: u32) -> u32 {
-    let Some(PropertyValue::ButtonColors(colors)) = window.properties.get(&BUTTON_COLORS) else {
+    let Some(PropertyValue::ControlColors(colors)) = window.properties.get(&BUTTON_COLORS) else {
         return 0;
     };
     let enabled = window.flags & 2 != 0;
@@ -154,6 +154,7 @@ impl Window {
 
     fn hud_item(
         &self,
+        registry: &WindowRegistry,
         handle: u32,
         layer: Layer,
         ancestors: &[Layer],
@@ -167,14 +168,17 @@ impl Window {
         if self.scene_manager && !self.scene.as_ref().is_some_and(|s| s.draws_head()) {
             return None;
         }
-        let drawable = self.properties.contains_key(&DRAWABLE_PROPERTY);
+        let drawable = self.properties.contains_key(&DRAWABLE_PROPERTY)
+            || registry.popup_drawable(handle).is_some();
         let button = family(self) == Family::Button;
+        let combo = self.combo.is_some();
         let fill = if self.scene_manager || button && drawable {
             0
         } else {
             self.word_or(FILL_COLOR, 0)
         };
         let caption = match family(self) {
+            Family::Combo => self.combo_current().unwrap_or(""),
             Family::Button | Family::Text | Family::TextEdit => {
                 self.string_field(CAPTION_PROPERTY).unwrap_or("")
             }
@@ -203,13 +207,16 @@ impl Window {
                 text_border[3] -= y;
             }
         }
-        let text_color = if button {
+        let text_color = if combo {
+            text_border = self.combo_border(width);
+            self.combo_text_color()
+        } else if button {
             button_color(self, buttons)
         } else {
             self.word_or(0x6f43_fccd, u32::MAX)
         };
         let align = if button { 0xeec1_d00c } else { 0x6f43_fccf };
-        let mut overflow = self.word_or(align + 3, 0);
+        let mut overflow = self.word_or(align + 3, if combo { 2 } else { 0 });
         if button && overflow == 0 && !matches!(self.word_or(0xeec1_d003, 1), 2 | 3) {
             overflow = 2;
         }
@@ -235,7 +242,7 @@ impl Window {
             text_border,
             horizontal_align: self.word_or(align, 4),
             vertical_align: self.word_or(align + 1, 3),
-            word_wrap: self.word_or(align + 2, if button { 0 } else { 5 }),
+            word_wrap: self.word_or(align + 2, if button || combo { 0 } else { 5 }),
             overflow,
             font_family: "".as_ptr(),
             font_family_len: 0,
@@ -289,7 +296,7 @@ pub(super) fn head_windows(registry: &WindowRegistry) -> Vec<scene::HeadWindow> 
         None,
         |handle, window, layer, ancestors| {
             let Some(scene) = &window.scene else { return };
-            let Some(item) = window.hud_item(handle, layer, ancestors, screen) else {
+            let Some(item) = window.hud_item(registry, handle, layer, ancestors, screen) else {
                 return;
             };
             let [origin, right, _, bottom] = item.window.corners;
@@ -381,7 +388,7 @@ fn collect_windows(
         cursor,
         |handle, window, layer, ancestors| {
             if let Some(output) = &mut items {
-                if let Some(item) = window.hud_item(handle, layer, ancestors, screen) {
+                if let Some(item) = window.hud_item(registry, handle, layer, ancestors, screen) {
                     output.push(item);
                 }
             }
@@ -479,9 +486,9 @@ fn visit_with(
     publish(frame, style, send)
 }
 
-fn publish(
+fn publish<'a>(
     frame: Vec<Item>,
-    style: &dyn Fn(u32) -> Option<text::TextMetrics<'static>>,
+    style: &dyn Fn(u32) -> Option<text::TextMetrics<'a>>,
     send: &dyn Fn(&UiWindowV1),
 ) -> i32 {
     let Ok(count) = i32::try_from(frame.len()) else {
@@ -551,10 +558,28 @@ pub unsafe extern "C" fn oh_visit_ui_pointer_frame_v1(
     let Some(sink) = sink.filter(|_| !out.is_null()) else {
         return -1;
     };
-    let Some((frame, cursor)) = pointer_snapshot(&mut lock(&WINDOWS), [x, y]) else {
+    visit_pointer_with(
+        &WINDOWS,
+        [x, y],
+        &text::style_metrics,
+        |cursor| {
+            // SAFETY: storage is provided by the caller for a complete descriptor.
+            unsafe { out.write_unaligned(cursor) };
+        },
+        &|packet| sink(context, packet),
+    )
+}
+
+pub(super) fn visit_pointer_with<'a>(
+    windows: &Mutex<WindowRegistry>,
+    pointer: [f32; 2],
+    style: &dyn Fn(u32) -> Option<text::TextMetrics<'a>>,
+    cursor_out: impl FnOnce(UiCursorV1),
+    send: &dyn Fn(&UiWindowV1),
+) -> i32 {
+    let Some((frame, cursor)) = pointer_snapshot(&mut lock(windows), pointer) else {
         return -1;
     };
-    // SAFETY: storage is provided by the caller for a complete descriptor.
-    unsafe { out.write_unaligned(cursor) };
-    publish(frame, &text::style_metrics, &|packet| sink(context, packet))
+    cursor_out(cursor);
+    publish(frame, style, send)
 }

@@ -5,13 +5,13 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use super::PropertyValue;
 use super::{
     add_child, bar_set_field, bar_set_value, deliver, family, first_change_flag, lock, move_window,
     set_flag, store_area, window_event, Family, UiEvent, Window, WindowRegistry, BUTTON_STATE_FLAG,
     GRID_CLASS, NEW_WINDOW_FLAGS, SCROLLBAR_CLASS, SCROLLBAR_MIN, SCROLLBAR_ORIENTATION,
-    SCROLLBAR_TOP, SCROLLBAR_VISIBLE, SHADE_COLOR_PROPERTY, STATE_MESSAGE, WINDOW_CLASS,
+    SCROLLBAR_TOP, SCROLLBAR_VISIBLE, STATE_MESSAGE, WINDOW_CLASS,
 };
+use super::{hud::FILL_COLOR, PropertyValue};
 
 pub(super) const GRID_FLAGS_PROPERTY: u32 = 0xeec2_b000;
 pub(super) const GRID_GUTTERS_PROPERTY: u32 = 0xeec2_b001;
@@ -33,7 +33,7 @@ const GRID_HORIZONTAL_SCROLLBAR: u32 = 2;
 const GRID_VERTICAL_SCROLLBAR: u32 = 4;
 const GRID_BORDER: u32 = 0x200;
 const BAR_IDS: [u32; 2] = [0x1a7c_4510, 0x1a7c_4511];
-const BAR_THICKNESS: f32 = 16.0;
+pub(super) const BAR_THICKNESS: f32 = 16.0;
 /// A header row above the cells, `+0x290` (20) high.
 const GRID_HEADER_ROW: u32 = 8;
 /// A header column left of the cells, `+0x294` (80) wide.
@@ -309,15 +309,15 @@ fn rect(window: &Window, property: u32, default: f32) -> Option<[f32; 4]> {
 }
 
 impl WindowRegistry {
-    /// The grid creates a plain window as its first child with shade colour 0
-    /// and flags `0x10` and `0x400`.
+    /// The grid clips cells with a transparent, mouse-transparent window.
+    /// Only its background is cleared. Its shade still modulates every child.
     pub(super) fn add_grid_cell_window(&mut self, grid: u32) -> Option<()> {
         let inner = self.allocate()?;
         let mut window = Window::new(WINDOW_CLASS);
         window.flags = NEW_WINDOW_FLAGS | CELL_WINDOW_FLAGS;
         window
             .properties
-            .insert(SHADE_COLOR_PROPERTY, PropertyValue::Unsigned(0));
+            .insert(FILL_COLOR, PropertyValue::Unsigned(0));
         self.windows.insert(inner, window);
         self.insert_child(grid, inner)?;
         self.windows.get_mut(&grid)?.grid.inner = Some(inner);
@@ -560,12 +560,14 @@ impl WindowRegistry {
     }
 }
 
+pub(super) const DEFAULT_ROW_HEIGHT: f32 = 20.0;
+
 /// `DefaultColumnWidth` (100) or `DefaultRowHeight` (20).
 fn default_size(window: &Window, axis: usize) -> Option<f32> {
     if axis == 0 {
         float(window, GRID_DEFAULT_COLUMN_WIDTH_PROPERTY, 100.0)
     } else {
-        float(window, GRID_DEFAULT_ROW_HEIGHT_PROPERTY, 20.0)
+        float(window, GRID_DEFAULT_ROW_HEIGHT_PROPERTY, DEFAULT_ROW_HEIGHT)
     }
 }
 
@@ -1875,8 +1877,8 @@ mod tests {
     use std::cell::RefCell;
 
     use super::super::{
-        load_event, AREA_PROPERTY, ATTACHED_FOLLOW_UP_MESSAGE, CUSTOM_PROXY_CLASSES, LOAD_EVENT,
-        MAIN_WINDOW,
+        load_event, uint32_field, AREA_PROPERTY, ATTACHED_FOLLOW_UP_MESSAGE, CUSTOM_PROXY_CLASSES,
+        LOAD_EVENT, MAIN_WINDOW, SHADE_COLOR_PROPERTY,
     };
     use super::*;
     use proptest::prelude::*;
@@ -2223,9 +2225,10 @@ mod tests {
         assert_eq!(window.class, WINDOW_CLASS);
         assert_eq!(window.parent, Some(grid));
         assert_eq!(window.flags, NEW_WINDOW_FLAGS | 0x10 | 0x400);
+        assert_eq!(window.properties[&FILL_COLOR], PropertyValue::Unsigned(0));
         assert_eq!(
-            window.properties[&SHADE_COLOR_PROPERTY],
-            PropertyValue::Unsigned(0)
+            uint32_field(&registry, inner, SHADE_COLOR_PROPERTY),
+            Some(u32::MAX)
         );
         // A factory grid has no cell window.
         registry.factories.insert(GRID_CLASS);

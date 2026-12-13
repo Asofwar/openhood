@@ -37,7 +37,7 @@ impl Router<'_> {
             .unwrap_or_default()
     }
 
-    fn eligible(r: &WindowRegistry, context: usize, handle: u32) -> bool {
+    pub(super) fn eligible(r: &WindowRegistry, context: usize, handle: u32) -> bool {
         let Some(w) = r.windows.get(&handle) else {
             return false;
         };
@@ -63,7 +63,11 @@ impl Router<'_> {
             source: new.unwrap_or(0),
             ..window_event(window, FOCUS, context as i32)
         };
-        if !self.handled(event) && self.is_button(window) {
+        let handled = self.handled(event);
+        if !handled && context == MOUSE {
+            self.combo_focus(window, gained);
+        }
+        if !handled && self.is_button(window) {
             if context == MOUSE {
                 self.change(window, 8, gained);
                 self.change(

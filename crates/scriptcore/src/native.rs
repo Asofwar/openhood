@@ -202,13 +202,15 @@ pub(super) unsafe fn set_window_string(handle: u32, property: u32, pointer: *con
 /// `UIManager_ComboBoxGenericImpl` passes optional text to the selected combo box operation.
 ///
 /// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
-pub(super) unsafe fn combo_box_generic(handle: u32, operation: u32, text: *const u16) -> i32 {
+pub(super) unsafe fn combo_box_generic(
+    handle: u32,
+    operation: u32,
+    index: i32,
+    text: *const u16,
+) -> i32 {
     let text =
         unsafe { read_string(text, usize::MAX) }.map(|units| String::from_utf16_lossy(&units));
-    crate::windows::combo_box_generic(handle, operation, text).unwrap_or_else(|| {
-        crate::saved_native_reader::record_initialization_stub("UIManager_ComboBoxGenericImpl");
-        0
-    })
+    crate::windows::combo::generic(handle, operation, index, text)
 }
 
 /// `UIManager_AddTriggerHookImpl` registers a named trigger for the window and mode.

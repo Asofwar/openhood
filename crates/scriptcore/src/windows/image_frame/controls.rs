@@ -28,6 +28,8 @@ enum Kind {
     Spinner,
     Combo {
         right: bool,
+        hot: Option<usize>,
+        pressed: Option<usize>,
     },
 }
 
@@ -73,6 +75,8 @@ impl Control {
                 result.flags = word(0xaf58_f7d6).unwrap_or(1);
                 Kind::Combo {
                     right: word(0xaf58_f7d3).unwrap_or(1) == 1,
+                    hot: window.combo.as_ref().and_then(|s| s.hot),
+                    pressed: window.combo.as_ref().and_then(|s| s.pressed),
                 }
             }
             DIALOG_CLASS | 0x03aa_4148 => {
@@ -93,6 +97,20 @@ impl Control {
             result.state |= 0x80;
         }
         result
+    }
+
+    pub(super) fn part_state(&self, part: usize) -> u32 {
+        if let Kind::Combo { hot, pressed, .. } = self.kind {
+            if self.state == 0 {
+                if pressed == Some(part) {
+                    return 3;
+                }
+                if hot == Some(part) {
+                    return 2;
+                }
+            }
+        }
+        self.state
     }
 
     pub(super) fn order(&self) -> &'static [usize] {
@@ -183,7 +201,7 @@ impl Control {
                 regions[first] = along(0., sizes[first][main], sizes[first][cross]);
                 regions[last] = along(span - sizes[last][main], span, sizes[last][cross]);
             }
-            Kind::Combo { right } => {
+            Kind::Combo { right, .. } => {
                 let pad = (self.flags & 1) as f32;
                 let [w, h] = if self.flags & 2 != 0 {
                     [0., height]
@@ -218,23 +236,28 @@ impl Control {
         regions
     }
 
-    pub(super) fn position(self, layers: Vec<(usize, UiImageV1)>) -> Vec<UiImageV1> {
-        let mut sizes = [[0.; 2]; 7];
-        let needs_regions = !matches!(self.kind, Kind::Plain | Kind::IconButton)
-            && self.size.iter().all(|n| n.is_finite() && *n > 0.);
-        if needs_regions {
-            for (index, layer) in &layers {
-                let mut size = dimensions(layer.key).unwrap_or_default();
-                // The active column determines the intrinsic atlas width.
-                size[0] *= layer.uv[2] - layer.uv[0];
-                sizes[*index] = size;
-            }
+    pub(super) fn image_regions(&self, layers: &[(usize, UiImageV1)]) -> Option<[Rect; 7]> {
+        if matches!(self.kind, Kind::Plain | Kind::IconButton)
+            || !self.size.iter().all(|n| n.is_finite() && *n > 0.)
+        {
+            return None;
         }
-        let regions = self.regions(sizes);
+        let mut sizes = [[0.; 2]; 7];
+        for (index, layer) in layers {
+            let mut size = dimensions(layer.key).unwrap_or_default();
+            // The active column determines the intrinsic atlas width.
+            size[0] *= layer.uv[2] - layer.uv[0];
+            sizes[*index] = size;
+        }
+        Some(self.regions(sizes))
+    }
+
+    pub(super) fn position(self, layers: Vec<(usize, UiImageV1)>) -> Vec<UiImageV1> {
+        let regions = self.image_regions(&layers);
         layers
             .into_iter()
             .filter_map(|(part, mut image)| {
-                if needs_regions {
+                if let Some(regions) = &regions {
                     let [l, t, r, b] = regions[part];
                     if !(l < r && t < b) {
                         return None;
