@@ -411,7 +411,9 @@ impl State {
                     flags,
                     ref links,
                     ..
-                } if links.is_empty() && bindings.is_empty() => Some(PlayNode { actor, clip, flags }),
+                } if links.is_empty() && bindings.is_empty() => {
+                    Some(PlayNode { actor, clip, flags })
+                }
                 _ => None,
             })
             .collect()

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
-use crate::saved_sacs::ActiveClip;
+use crate::saved_sacs::{targets, ActiveClip};
 
 use super::{
     key_from_bytes, record_unimplemented, with_components, AnimationTracks, Known, SimSampleV1,
@@ -125,6 +125,7 @@ fn duration(bytes: &[u8]) -> anyhow::Result<f32> {
 #[derive(Clone, Debug, PartialEq)]
 struct Actor {
     key: Tgi,
+    targets: Vec<targets::Target>,
     /// An unresolved actor still has a controller, but no pose or finite end.
     duration: Option<f32>,
     speed: f32,
@@ -135,11 +136,26 @@ struct Actor {
 
 impl Actor {
     fn load(key: Tgi, speed: f32, looping: bool, notify: bool) -> anyhow::Result<Self> {
+        Self::load_bound(key, speed, looping, notify, None)
+    }
+
+    fn load_bound(
+        key: Tgi,
+        speed: f32,
+        looping: bool,
+        notify: bool,
+        plan: Option<&targets::Plan>,
+    ) -> anyhow::Result<Self> {
         let key = clip_key(key);
         let bytes = crate::object_factory::saved_or_catalog(key)?;
+        let targets = match (plan, bytes.as_deref()) {
+            (Some(plan), Some(bytes)) => plan.resolve(&oh_formats::clip::parse_ik_chains(bytes)?),
+            _ => Vec::new(),
+        };
         let duration = bytes.as_deref().map(duration).transpose()?;
         Ok(Self {
             key,
+            targets,
             duration,
             speed,
             seconds: 0.,
@@ -217,6 +233,27 @@ fn replace_sample(
         occupied.remove(&priority);
     }
     *samples = updated.into();
+}
+
+#[cfg(native_stubs)]
+impl super::SavedComponents {
+    pub(in crate::saved_native_reader) fn target_slots(&self, priority: u32) -> &[targets::Target] {
+        self.animation
+            .as_ref()
+            .and_then(|a| a.playback.tracks.get(&priority))
+            .and_then(|t| t.current.as_ref())
+            .map_or(&[], |a| &a.targets)
+    }
+
+    pub(in crate::saved_native_reader) fn has_target_slots(&self) -> bool {
+        self.animation.as_ref().is_some_and(|a| {
+            a.playback.tracks.values().any(|t| {
+                t.current
+                    .as_ref()
+                    .is_some_and(|actor| !actor.targets.is_empty())
+            })
+        })
+    }
 }
 
 impl AnimationTracks {
@@ -327,7 +364,12 @@ impl AnimationTracks {
     ) -> bool {
         // A looping JAZZ state selects another node after this clip
         // completes. The individual controller plays through once.
-        if !self.start(key, priority, speed, false) {
+        let Ok(actor) = Actor::load_bound(key, speed, false, false, Some(&ticket.targets)) else {
+            return false;
+        };
+        let resolved = actor.duration.is_some();
+        self.play(priority, actor);
+        if !resolved {
             return false;
         }
         let Some(track) = self.playback.tracks.get_mut(&priority) else {

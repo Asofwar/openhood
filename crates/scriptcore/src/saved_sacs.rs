@@ -12,6 +12,7 @@ use crate::saved_event_queues::{Event, SavedEventQueue};
 mod clip_names;
 mod props;
 mod request;
+pub(crate) mod targets;
 #[cfg(native_stubs)]
 pub(super) use props::Scene;
 #[cfg(any(native_stubs, test))]
@@ -63,6 +64,7 @@ struct Entry {
 pub(crate) struct ActiveClip {
     pub mirrored: bool,
     pub mask: Option<Tgi>,
+    pub targets: targets::Plan,
 }
 
 /// Owned driver with independent live bindings and shared graph declarations.

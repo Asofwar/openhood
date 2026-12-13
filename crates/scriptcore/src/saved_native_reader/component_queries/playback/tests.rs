@@ -36,6 +36,7 @@ pub(in crate::saved_native_reader) fn resource(frames: u16, step: f32) -> Vec<u8
 fn actor(id: u64, speed: f32, notify: bool) -> Actor {
     Actor {
         key: clip_key(key(id)),
+        targets: Vec::new(),
         duration: Some(duration(&resource(5, 0.125)).unwrap()),
         speed,
         notify,
@@ -345,6 +346,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
         nodes: [(
             8,
             Action::Animate {
+                bindings: Default::default(),
                 actor: Some(4),
                 clip: Some(ClipSource::Template("a_{AnimClipName}_x".into())),
                 mask: Some(mask),

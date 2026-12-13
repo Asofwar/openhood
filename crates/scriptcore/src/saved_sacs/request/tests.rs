@@ -93,6 +93,7 @@ fn an_active_actor_keeps_its_tracks_without_losing_the_owners_following_actions(
     let mut driver = fixture();
     driver.set_actor(23, 802);
     let stop = |actor| Action::Animate {
+        bindings: Default::default(),
         links: Vec::new(),
         actor: Some(actor),
         clip: None,
@@ -184,6 +185,7 @@ fn implicit_play_and_stop_follow_each_entering_actor() {
     driver.set_actor(23, 802);
     driver.mirrored.insert(23);
     let play = |actor, clip| Action::Animate {
+        bindings: Default::default(),
         actor,
         clip,
         mask: None,
@@ -236,6 +238,7 @@ fn implicit_play_and_stop_follow_each_entering_actor() {
 
 fn playback(instance: Option<u64>, links: &[u32]) -> Action {
     Action::Animate {
+        bindings: Default::default(),
         actor: None,
         clip: instance.map(|instance| {
             ClipSource::Key(Tgi {
@@ -410,6 +413,7 @@ fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
                 links: vec![1],
             },
             Action::Animate {
+                bindings: Default::default(),
                 actor: Some(22),
                 clip: Some(ClipSource::Key(Tgi {
                     type_id: oh_formats::types::CLIP,
@@ -454,6 +458,7 @@ fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
 fn request_priority_is_inherited_unless_the_node_overrides_it() {
     let mut driver = fixture();
     let stop = |flags| Action::Animate {
+        bindings: Default::default(),
         actor: Some(22),
         clip: None,
         mask: None,

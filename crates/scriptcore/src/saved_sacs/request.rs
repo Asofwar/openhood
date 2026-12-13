@@ -749,6 +749,7 @@ impl SavedDriver {
                     actor,
                     clip,
                     mask,
+                    bindings,
                     flags,
                     priority,
                     speed,
@@ -785,6 +786,7 @@ impl SavedDriver {
                             ticket: Arc::new(ActiveClip {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
+                                targets: targets::Plan::new(self, bindings),
                             }),
                         }
                     } else {
