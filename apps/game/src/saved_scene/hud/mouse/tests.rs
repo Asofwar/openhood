@@ -113,6 +113,59 @@ fn resize_precedes_hit_testing_in_the_same_pixels_as_the_painted_control() -> Re
 }
 
 #[test]
+fn wheel_steps_round_trip_the_full_signed_input_range() {
+    for raw in i16::MIN..=i16::MAX {
+        let lines = f32::from(raw) / 120.;
+        assert_eq!(wheel_delta(lines), (raw != 0).then_some(i32::from(raw)));
+    }
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 300., -300.] {
+        assert!(wheel_delta(invalid).is_none());
+    }
+}
+
+#[test]
+fn wheel_uses_the_position_at_the_event_and_preserves_signed_partial_steps() -> Result<()> {
+    use egui::MouseWheelUnit::{Line, Point};
+    let wheel = |unit, x, y| egui::Event::MouseWheel {
+        unit,
+        delta: egui::vec2(x, y),
+        modifiers: egui::Modifiers::SHIFT,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let mut hud = layer(true);
+    let _ = PACKETS.take();
+    assert!(!submit(
+        &mut hud,
+        vec![
+            wheel(Line, 0., 1.),
+            press(egui::PointerButton::Secondary, true, 200.),
+        ]
+    )?);
+    assert!(!submit(
+        &mut hud,
+        vec![
+            wheel(Line, 0., -0.5),
+            wheel(Line, 1., 0.),
+            wheel(Point, 0., 12.),
+            egui::Event::PointerMoved(egui::pos2(100., 90.)),
+            wheel(Line, 0., 2.),
+            egui::Event::PointerGone,
+            wheel(Line, 0., 1.),
+        ]
+    )?);
+    let events = PACKETS.take();
+    assert_eq!(
+        events.iter().map(|e| (e.kind, e.key)).collect::<Vec<_>>(),
+        [(6, 1002), (9, -60), (8, 0), (9, 240), (0, 0)]
+    );
+    assert_eq!(events[1].position, [0.75, 0.7]);
+    assert_eq!(events[1].modifiers, 33);
+    assert_eq!(events[3].position, [0.25, 0.7]);
+    Ok(())
+}
+
+#[test]
 fn raw_edges_keep_order_modifiers_and_capture_outside_the_viewport() -> Result<()> {
     use egui::PointerButton::{Primary, Secondary};
     let mut layer = layer(true);

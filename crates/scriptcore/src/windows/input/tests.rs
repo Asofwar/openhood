@@ -285,6 +285,45 @@ fn scene_messages_read_the_last_displayed_pick_and_capture_across_the_hud() {
 }
 
 #[test]
+fn a_scene_wheel_event_carries_the_signed_delta_without_generating_a_click() {
+    let windows = Mutex::new(WindowRegistry::new());
+    lock(&windows).windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some([0., 0., 100., 100.]);
+    let scene = init_scene_with(&windows, &|_| {}, 100, 100).unwrap();
+    lock(&windows)
+        .windows
+        .get_mut(&scene)
+        .unwrap()
+        .events
+        .extend([DOWN, UP, UiMouseV1::WHEEL, CLICK]);
+    let wheel = |key| UiMouseV1 {
+        key,
+        ..mouse(UiMouseV1::WHEEL, 0.5)
+    };
+    for invalid in [0, -32769, 32768] {
+        assert_eq!(queue_with(&windows, wheel(invalid)), 0);
+    }
+    assert_eq!(queue_with(&windows, wheel(-60)), 1);
+    let events = RefCell::new(Vec::new());
+    let callback = |e: UiEvent| {
+        events
+            .borrow_mut()
+            .push((e.kind, e.destination, e.argument, e.second, e.third));
+        0
+    };
+    let router = Router {
+        windows: &windows,
+        callback: &callback,
+    };
+    let packets = std::mem::take(&mut lock(&windows).input.queue);
+    for packet in packets {
+        router.pointer(packet);
+    }
+    assert_eq!(events.take(), [(9, scene, -60, -60, 1)]);
+    assert_eq!(router.slot(0).focus, None);
+    assert_eq!(router.slot(MOUSE).capture, None);
+}
+
+#[test]
 fn a_scene_click_is_not_an_hud_drag_but_capture_owns_the_next_press() {
     let (windows, scene, b) = panel();
     lock(&windows).windows.get_mut(&scene).unwrap().custom = SCENE_CUSTOM_CONTROL;
