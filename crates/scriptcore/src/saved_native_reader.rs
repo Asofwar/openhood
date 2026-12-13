@@ -2423,6 +2423,60 @@ pub(crate) fn world_object_set_position(guid: u64, position: [f32; 3], _level: i
     *count = count.saturating_add(1);
 }
 
+/// The one-argument entry point always uses the global manager. An owner
+/// already held by any manager gets neither a new list position nor a scene event.
+#[cfg(native_stubs)]
+pub(crate) fn add_object_to_manager(guid: u64) {
+    const ENTRY: &str = "World_AddObjectToObjectManagerImpl";
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let global = reader.global_object_group;
+    if global == 0 || manager_of_object(reader, guid) != Some(0) {
+        return;
+    }
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return;
+    };
+    if reader.dynamic.contains_key(&guid) {
+        if register_created_object(reader, handle, guid, global, None).is_none() {
+            record_unimplemented_in(reader, ENTRY);
+            return;
+        }
+    } else {
+        lot_roster::transfer_inventory(reader, guid, global);
+        index_managed_body(reader, handle, guid);
+    }
+    // Saved Audio still needs to know if the object left its manager previously.
+    let pending = scene_entry::enter(reader, guid, ENTRY);
+    reader.unmanaged.remove(&guid);
+    let world = reader.handle;
+    drop(readers);
+    resume_object_sounds(world, guid, pending);
+}
+
+#[cfg(native_stubs)]
+fn register_created_object(
+    reader: &mut Reader,
+    handle: u32,
+    guid: u64,
+    manager: u64,
+    transform: Option<NativeTransform>,
+) -> Option<()> {
+    let dynamic = reader.dynamic.get_mut(&guid)?;
+    if !reader.world.place_dynamic(handle, manager, transform) {
+        return None;
+    }
+    dynamic.manager = Some(manager);
+    reader.manager_adds += 1;
+    dynamic.manager_order = reader.manager_adds;
+    index_managed_body(reader, handle, guid);
+    Some(())
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn add_object_to_managers(
     guid: u64,
@@ -2461,13 +2515,7 @@ pub(crate) fn add_object_to_managers(
         } else {
             None
         };
-        if !reader.world.place_dynamic(handle, manager, transform) {
-            return None;
-        }
-        dynamic.manager = Some(manager);
-        reader.manager_adds += 1;
-        dynamic.manager_order = reader.manager_adds;
-        index_created_body(reader, handle, guid);
+        register_created_object(reader, handle, guid, manager, transform)?;
         Some(scene_entry::enter(
             reader,
             guid,
@@ -2491,10 +2539,11 @@ pub(crate) fn add_object_to_managers(
 /// The Physics component inserts its body when the manager accepts the
 /// object, independently of scene entry and simulator publication.
 #[cfg(native_stubs)]
-fn index_created_body(reader: &mut Reader, handle: u32, guid: u64) {
+fn index_managed_body(reader: &mut Reader, handle: u32, guid: u64) {
     if reader.world.get(handle).is_some_and(|object| {
         let spatial = object.spatial;
-        spatial.physics_visible_for_los.is_some() && (spatial.sim || spatial.model)
+        spatial.physics_visible_for_los.is_some()
+            && (object.managed_record.is_some() || spatial.sim || spatial.model)
     }) && !reader.spatial_guids.contains(&guid)
     {
         reader.spatial_guids.push(guid);
@@ -4840,14 +4889,8 @@ fn detach_in_world_group(reader: &mut Reader, guid: u64) -> bool {
         let Some(handle) = reader.world.handle_for_guid(child) else {
             return false;
         };
-        if !reader.world.place_dynamic(handle, global, None) {
+        if register_created_object(reader, handle, child, global, None).is_none() {
             return false;
-        }
-        reader.manager_adds += 1;
-        if let Some(dynamic) = reader.dynamic.get_mut(&child) {
-            dynamic.manager = Some(global);
-            dynamic.manager_order = reader.manager_adds;
-            index_created_body(reader, handle, child);
         }
     }
     true

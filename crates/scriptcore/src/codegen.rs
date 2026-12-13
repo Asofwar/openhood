@@ -2179,6 +2179,10 @@ fn native_forwarder(
                 Scalar("u16"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
                 "crate::saved_native_reader::rooms::features::mask(_arg0, _arg1.0)",
             ),
+            ("ScriptCore.World", "World_AddObjectToObjectManagerImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::add_object_to_manager(_arg0);",
+            ),
             ("ScriptCore.World", "World_AddObjectToObjectManagersImpl") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), AbiKind::Aggregate(12), Scalar("u32")],
                 "crate::saved_native_reader::add_object_to_managers(_arg0, _arg1, crate::native::read_vector3(_arg2.0), crate::native::read_vector3(_arg4.0))",
@@ -4976,8 +4980,12 @@ mod tests {
     }
 
     #[test]
-    fn binds_manager_removal_and_scene_entry_to_the_saved_world() {
+    fn binds_manager_changes_and_scene_entry_to_the_saved_world() {
         for (entry, call) in [
+            (
+                "World_AddObjectToObjectManagerImpl",
+                "crate::saved_native_reader::add_object_to_manager(_arg0);",
+            ),
             (
                 "World_RemoveObjectFromObjectManagerImpl",
                 "crate::saved_native_reader::remove_object_from_manager(_arg0);",
