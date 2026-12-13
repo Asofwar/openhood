@@ -218,7 +218,10 @@ pub(crate) struct Reader {
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
-    /// The world's user tool (`World+0x158`), 302 when the world is built (`0xC671E0`).
+    /// Each loaded world starts in Live independently of tool and view changes.
+    #[cfg(native_stubs)]
+    play_mode: crate::user_tools::PlayMode,
+    /// The world's user tool starts at 302.
     #[cfg(native_stubs)]
     tool: u32,
     lot_ids: BTreeSet<u64>,
@@ -633,6 +636,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             manager_adds: 0,
             #[cfg(native_stubs)]
+            play_mode: crate::user_tools::PlayMode::default(),
+            #[cfg(native_stubs)]
             tool: 0x12E,
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
@@ -853,13 +858,28 @@ pub(crate) fn record_unimplemented(entry_point: &'static str) {
     }
 }
 
-/// Whether a save world is mounted, as `[0x11ECBC4]` is set in the original.
+/// Whether a save world is mounted.
 #[cfg(native_stubs)]
 pub(crate) fn world_mounted() -> bool {
     READERS.lock().is_ok_and(|readers| readers.active.is_some())
 }
 
-/// `0xC62C80`: a different tool is stored and announced with message
+#[cfg(native_stubs)]
+pub(super) fn set_play_mode(mode: crate::user_tools::PlayMode) {
+    // Frame callbacks can read the world. Check the producer before locking it.
+    let has_view = crate::saved_frames::has_frame_producer();
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if !reader.play_mode.select(mode, has_view) {
+        record_unimplemented_in(reader, crate::user_tools::GENERIC);
+    }
+}
+
+/// A different tool is stored and announced with message
 /// `0x487C406`. Its listeners are the sound manager while world audio is
 /// initialised and the world view, which only the renderer reads.
 #[cfg(native_stubs)]
