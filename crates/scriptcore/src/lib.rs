@@ -97,6 +97,8 @@ mod key_search;
 #[cfg(any(native_stubs, test))]
 mod lunar_cycle;
 #[cfg(any(native_stubs, test))]
+mod mood;
+#[cfg(any(native_stubs, test))]
 mod name_guid_lookup;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

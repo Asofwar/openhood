@@ -1807,6 +1807,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::wall_exists_between(_arg0, _arg1.0, _arg2.0)",
             ),
+            ("ScriptCore.World", "World_UpdateMoodStateImpl") => (
+                Void, &[Scalar("u32"), Scalar("i8"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("i32")],
+                "crate::mood::update(_arg1 != 0, [_arg2, _arg3, _arg4], _arg5);",
+            ),
             ("ScriptCore.World", "World_ObjectSetNeverFade") => (
                 Void, &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::object_set_never_fade(_arg0,_arg1 as u8!=0);",
@@ -4137,6 +4141,31 @@ mod tests {
         assert!(source.contains("crate::saved_native_reader::placement::find_good_location("));
         assert!(source.contains("crate::native::vector3_argument(_arg1.0)"));
         assert!(!source.contains("record_initialization_stub"));
+    }
+
+    #[test]
+    fn binds_mood_state_to_accessory_output_using_the_installed_abi() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "World_UpdateMoodStateImpl",
+            "void",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.World");
+        declaration["arguments"] = json!([
+            {"name":"index","kind":"u32"},
+            {"name":"shown","kind":"i8"},
+            {"name":"red","kind":"f32"},
+            {"name":"green","kind":"f32"},
+            {"name":"blue","kind":"f32"},
+            {"name":"mood","kind":"i32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated
+            .rust_source
+            .contains("crate::mood::update(_arg1 != 0, [_arg2, _arg3, _arg4], _arg5)"));
+        assert!(!generated.rust_source.contains("record_initialization_stub"));
     }
 
     #[test]
