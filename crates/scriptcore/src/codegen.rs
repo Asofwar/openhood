@@ -930,6 +930,10 @@ fn native_forwarder(
                 Scalar("i8"), &[AbiKind::Aggregate(16), Scalar("u32")],
                 "i8::from(crate::resources::part_data::is_user(_arg0.0, _arg1))",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_FindReplacementPartForCategoryImpl") => (
+                AbiKind::Aggregate(72), &[AbiKind::Aggregate(16), Scalar("u32"), Scalar("u32"), Scalar("u32")],
+                "NativeAggregate72(crate::resources::replacement_cas_part(_arg0.0, _arg1, _arg2, _arg3))",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_GetCASPartImpl") => (
                 AbiKind::Aggregate(72), &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i8")],
                 "NativeAggregate72(crate::resources::select_cas_part(_arg0, _arg1, _arg2, _arg3 != 0))",
@@ -4105,6 +4109,28 @@ mod tests {
                 "{entry}"
             );
         }
+    }
+
+    #[test]
+    fn binds_category_replacement_with_an_inline_key_and_part() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "CASUtils_FindReplacementPartForCategoryImpl",
+            "aggregate:72",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.CASUtils");
+        declaration["arguments"] = json!([
+            {"name":"nakedKey","kind":"aggregate:16"},
+            {"name":"ageGenderSpecies","kind":"u32"},
+            {"name":"category","kind":"u32"},
+            {"name":"bodyType","kind":"u32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "NativeAggregate72(crate::resources::replacement_cas_part(_arg0.0, _arg1, _arg2, _arg3))"
+        ));
     }
 
     #[test]

@@ -26,7 +26,7 @@ mod cas_defaults;
 pub(crate) mod part_data;
 mod preset_xml;
 mod user_presets;
-pub(crate) use cas_catalog::select_cas_part;
+pub(crate) use cas_catalog::{replacement_cas_part, select_cas_part};
 
 const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const PRODUCT_PACKS: [&str; 20] = [

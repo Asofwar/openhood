@@ -26,10 +26,76 @@ fn draws() -> Draws {
 
 fn request(ages: u32, body: u32) -> Request {
     Request {
+        naked: None,
         ages,
         body,
         categories: EVERYDAY | VALID_FOR_RANDOM,
     }
+}
+
+#[test]
+fn replacement_requires_the_whole_naked_key_or_the_parts_own_key() {
+    let naked = Tgi {
+        group: 0x0080_0123,
+        ..key(0x1234_5678_1357_2468)
+    };
+    let mut linked = item(key(2), 0x3120, 5, u32::MAX);
+    linked[48..64].copy_from_slice(&managed_key_bytes(Some(naked)));
+    let linked = Part::from_record(linked);
+    let mut filter = request(0x1120, 5);
+    filter.naked = Some(managed_key_bytes(Some(naked)));
+    assert!(filter.matches(&linked, true));
+    assert!(filter.matches(&Part::from_record(item(naked, 0x1120, 5, u32::MAX)), true));
+
+    for index in [0, 4, 8, 12] {
+        let mut changed = filter;
+        changed.naked.as_mut().unwrap()[index] ^= 1;
+        assert!(!changed.matches(&linked, true));
+    }
+    let mut parent_only = item(key(3), 0x1120, 5, u32::MAX);
+    parent_only[32..48].copy_from_slice(&managed_key_bytes(Some(naked)));
+    assert!(!filter.matches(&Part::from_record(parent_only), true));
+}
+
+#[test]
+fn keyed_selection_never_relaxes_outerwear_or_shares_dog_sizes() {
+    let reference = key(1);
+    let bytes = managed_key_bytes(Some(reference));
+    let mut outer = request(0x1120, 3);
+    outer.categories = OUTERWEAR | VALID_FOR_RANDOM;
+    outer.naked = Some(bytes);
+    let everyday = Part::from_record(item(reference, 0x1120, 3, EVERYDAY | VALID_FOR_RANDOM));
+    assert!(!outer.matches(&everyday, true));
+    assert_eq!(outer.categories, OUTERWEAR | VALID_FOR_RANDOM);
+
+    let mut layer = request(0x1420, 53);
+    layer.naked = Some(bytes);
+    for (flags, body, categories) in [
+        (0x1520, 53, u32::MAX),
+        (0x2420, 53, u32::MAX),
+        (0x1410, 53, u32::MAX),
+        (0x1420, 54, u32::MAX),
+        (0x1420, 53, EVERYDAY),
+    ] {
+        assert!(!layer.matches(
+            &Part::from_record(item(reference, flags, body, categories)),
+            true
+        ));
+    }
+    assert!(layer.matches(
+        &Part::from_record(item(reference, 0x1420, 53, u32::MAX)),
+        true
+    ));
+}
+
+#[test]
+fn replacement_with_an_empty_type_uses_the_normal_random_pool() {
+    let zero_type = Tgi {
+        type_id: 0,
+        ..key(7)
+    };
+    let mut filter = Request::replacement(managed_key_bytes(Some(zero_type)), 0x1420, EVERYDAY, 53);
+    assert!(filter.matches(&Part::from_record(item(key(42), 0x1520, 53, 0)), true));
 }
 
 #[test]
@@ -88,6 +154,7 @@ fn both_sizes_of_dog_share_pelt_layers_but_subtypes_stay_distinct() {
 fn only_random_accessories_can_revert_to_everyday_for_the_remaining_walk() {
     for body in [3, 4, 5, 6, 7, 8] {
         let mut filter = Request {
+            naked: None,
             ages: 0x1020,
             body,
             categories: VALID_FOR_RANDOM | OUTERWEAR,
