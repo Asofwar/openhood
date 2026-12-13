@@ -631,11 +631,12 @@ pub(super) mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
 
-    /// Named visuals for synthetic graphs; every point is off lot.
+    /// Named visuals for synthetic graphs and an optional building.
     #[derive(Default)]
     pub(in super::super) struct TestHost {
         pub(in super::super) effects: HashMap<String, Arc<LoadedParticleEffect>>,
         checked: HashSet<String>,
+        pub(in super::super) lot: Option<Arc<super::super::surface::Building>>,
         /// Loads names missing from `effects` from the installed library.
         installed: bool,
     }
@@ -663,10 +664,10 @@ pub(super) mod tests {
             self.checked.remove(name);
         }
         fn lot_at(&self, _: [f32; 3]) -> Result<u64> {
-            Ok(0)
+            Ok(u64::from(self.lot.is_some()))
         }
         fn building(&mut self, _: u64) -> Result<Option<Arc<super::super::surface::Building>>> {
-            anyhow::bail!("not on a lot")
+            Ok(self.lot.clone())
         }
     }
 

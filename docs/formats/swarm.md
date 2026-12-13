@@ -195,10 +195,12 @@ system in which each particle owns a running child visual.
   update. One tests the particle against the floor and ceiling. A nonzero
   first point X sets a ceiling offset above the floor. The other tests
   the step against wall edges in the storey's horizontal plane. Neither
-  collides outside a building. Metaparticles support both on a lot. A
-  hit restores the previous position and applies bounce and slide to
-  the updated velocity. Ordinary particle emitters still report an error
-  on a lot for these two surfaces.
+  collides outside a building. Both particle and metaparticle emitters
+  keep the selected storey for subsequent updates. The collision flag
+  gates each authored record individually, including repeated pairs of
+  walls and floors. A hit restores the previous position and applies
+  bounce and slide to the updated velocity. A lethal contact preserves
+  the surface index for the corresponding death visual.
 - **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
   edges. On the emitter's first update (`0x929630`) the corners go
   through the component placement as particles are born, and the normal

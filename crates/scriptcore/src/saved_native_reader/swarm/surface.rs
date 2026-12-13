@@ -176,8 +176,7 @@ impl Surfaces {
         let mut contacts = Self::register(frame.pose, origin, building)?;
         contacts.planes = surfaces
             .iter()
-            .enumerate()
-            .map(|(index, s)| (s.id == PLANE_SURFACE).then(|| Plane::new(s, index, frame)))
+            .map(|s| (s.id == PLANE_SURFACE).then(|| Plane::new(s, frame)))
             .collect();
         Ok(contacts)
     }
@@ -214,6 +213,9 @@ impl Surfaces {
         rng: &mut ParticleRandom,
     ) -> Result<Option<usize>> {
         for (index, surface) in surfaces.iter().enumerate() {
+            if surface.flags & 1 == 0 {
+                continue;
+            }
             let normal = if let Some(Some(plane)) = self.planes.get(index) {
                 let Some(normal) = plane.contact(from, position, size) else {
                     continue;
@@ -267,7 +269,7 @@ impl Surfaces {
     }
 }
 
-pub(super) fn reflect(velocity: &mut [f32; 3], normal: [f32; 3], bounce: f32, slide: f32) {
+fn reflect(velocity: &mut [f32; 3], normal: [f32; 3], bounce: f32, slide: f32) {
     let projection = velocity[0] * normal[0] + velocity[1] * normal[1] + velocity[2] * normal[2];
     for i in 0..3 {
         let perpendicular = projection * normal[i];
@@ -277,4 +279,4 @@ pub(super) fn reflect(velocity: &mut [f32; 3], normal: [f32; 3], bounce: f32, sl
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
