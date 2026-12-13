@@ -356,6 +356,114 @@ fn display_position_follows_the_moved_lot_and_slot_chain_once() -> anyhow::Resul
     Ok(())
 }
 
+#[cfg(native_stubs)]
+#[test]
+fn destroying_a_saved_parent_releases_its_children_without_destroying_them() -> anyhow::Result<()> {
+    use super::super::{
+        begin_initialization, begin_pending_adds, destroy_saved, object_position,
+        remove_object_from_manager, set_publication_order, swarm,
+    };
+    use oh_world::native_objects::{attachment::NativeSlotFrame, effect::EffectCommand};
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut parent = object(1, None);
+    parent.managed_record = Some(0);
+    let mut child = object(RIDER, Some(1));
+    child.managed_record = Some(1);
+    let local = [3., 1., 5.];
+    child.transform.as_mut().unwrap().position = local;
+    let mut saved_effect = object(4, Some(1));
+    saved_effect.transform.as_mut().unwrap().parent = Some(NativeParent {
+        guid: 1,
+        slot_hash: 7,
+        flags: [0, 0],
+    });
+    let world = NativeObjects::from_saved_with_slots(
+        [parent, child, object(3, Some(RIDER)), saved_effect],
+        [((1, SEAT), FRAME), ((RIDER, SEAT), FRAME)],
+    )?;
+    let mounted =
+        SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    let handle = mounted.handle();
+    assert!(begin_initialization(handle));
+    assert!(begin_pending_adds(handle));
+    assert!(set_publication_order(handle, &[1, RIDER]));
+    let effect = swarm::create(Some(String::new()));
+    assert_ne!(effect, 0);
+    let offset = NativeTransform {
+        position: [1., 2., 3.],
+        rotation: [0., 1., 0., 0.],
+        parent: Some(NativeParent {
+            guid: 1,
+            slot_hash: 7,
+            flags: [0, 0],
+        }),
+    };
+    {
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        assert!(world.attach_effect_to_saved_slot(
+            effect,
+            offset,
+            NativeSlotFrame {
+                matrix: FRAME,
+                bone_hash: 8,
+                resting_bone_frame: Some(FRAME),
+            }
+        ));
+        assert_eq!(world.slot_occupant(1, SEAT), Some(RIDER));
+        assert!(world.world_pose(4).is_none());
+        assert_eq!(world.world_pose(effect).unwrap().position, [15., 5., 29.]);
+    }
+    assert_eq!(
+        swarm::transition(
+            effect,
+            EffectCommand::Start {
+                transition: 0,
+                notify: false
+            }
+        ),
+        1
+    );
+    assert_eq!(object_position(RIDER), [15., 3., 28.]);
+    remove_object_from_manager(1);
+    assert_eq!(destroy_saved(1)?, Some(true));
+    assert_eq!(destroy_saved(1)?, None);
+    assert_eq!(parent_id(RIDER), 0);
+    assert_eq!(parent_id(3), RIDER);
+    assert_eq!(object_position(RIDER), local);
+    assert_eq!(object_position(3), [5., 2., 8.]);
+    assert_eq!(parent_id(4), 0);
+    assert_eq!(object_position(4), [0.; 3]);
+    assert_eq!(parent_id(effect), 0);
+    assert_eq!(object_position(effect), offset.position);
+    assert_eq!(swarm::has_started(effect), 1);
+    assert_eq!(
+        crate::simulator_table::with(handle, |tables| tables.published_objects()),
+        Some(vec![RIDER])
+    );
+    {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(reader.world.handle_for_guid(1).is_none());
+        assert!(!reader.unmanaged.contains_key(&1));
+        assert!(reader.world.world_pose(4).is_some());
+        assert_eq!(reader.world.slot_occupant(1, SEAT), None);
+        assert_eq!(reader.world.slot_occupant(RIDER, SEAT), Some(3));
+        let child = reader
+            .world
+            .get(reader.world.handle_for_guid(effect).unwrap())
+            .unwrap();
+        assert_eq!(child.transform.unwrap().rotation, offset.rotation);
+    }
+    crate::object_factory::destroy(effect);
+    assert_eq!(swarm::has_started(effect), 0);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn detach_updates_script_queries_and_removes_inherited_state() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD

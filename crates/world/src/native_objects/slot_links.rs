@@ -86,6 +86,22 @@ impl NativeObjects {
     /// Releases the parent link, keeping the current world transform and any descendants.
     /// Returns `Some(false)` for a missing link. An unresolved pose leaves the link intact.
     pub fn detach_from_parent(&mut self, guid: u64) -> Option<bool> {
+        self.unlink(guid, true)
+    }
+
+    /// Transform event 6 snapshots the immediate children in attachment order.
+    /// It releases their links without the script wrapper's world pose override.
+    pub fn release_children(&mut self, owner: u64) -> Option<Vec<u64>> {
+        let children: Vec<_> = self.children(owner).map(|child| child.guid).collect();
+        for &guid in &children {
+            if !self.unlink(guid, false)? {
+                return None;
+            }
+        }
+        Some(children)
+    }
+
+    fn unlink(&mut self, guid: u64, keep_world_pose: bool) -> Option<bool> {
         let Some(handle) = self.handle_for_guid(guid) else {
             return Some(false);
         };
@@ -93,23 +109,31 @@ impl NativeObjects {
         let Some(parent) = state.transform.and_then(|transform| transform.parent) else {
             return Some(false);
         };
-        if let Some(effect) = self.dynamic.get(&handle) {
+        let dynamic = self.dynamic.get(&handle);
+        let pose = if !keep_world_pose {
+            NativeTransform {
+                parent: None,
+                ..state.transform?
+            }
+        } else if let Some(effect) = dynamic {
             let slot = self.world.get::<NativeSlotFrame>(effect.entity)?;
             let frame = if slot.bone_hash == 0 {
                 slot.matrix
             } else {
                 compose(&slot.resting_bone_frame?, &slot.matrix)
             };
-            let world = self
-                .saved_world_transform(parent.guid)?
+            self.saved_world_transform(parent.guid)?
                 .compose_child(NativeTransform::from_slot(&frame))
-                .compose_child(state.transform?);
-            if !self.place_dynamic(handle, state.group, Some(world)) {
+                .compose_child(state.transform?)
+        } else {
+            self.saved_world_transform(guid)?
+        };
+        if dynamic.is_some() {
+            if !self.place_dynamic(handle, state.group, Some(pose)) {
                 return None;
             }
         } else {
-            let world = self.saved_world_transform(guid)?;
-            self.replace_saved_transform(guid, world, world)?;
+            self.replace_saved_transform(guid, pose, pose)?;
             self.links.remove(guid, parent);
             self.reset_parent_visibility(guid);
         }
