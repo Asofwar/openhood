@@ -185,16 +185,21 @@ impl Router<'_> {
 #[no_mangle]
 #[allow(unsafe_code)]
 pub extern "C" fn oh_queue_ui_mouse_v1(input: UiMouseV1) -> i32 {
+    queue_with(&WINDOWS, input)
+}
+
+fn queue_with(windows: &Mutex<WindowRegistry>, input: UiMouseV1) -> i32 {
     if !input.position.iter().all(|v| v.is_finite())
         || !match input.kind {
             DOWN | UP => (1000..=1004).contains(&input.key),
             MOVE | UiMouseV1::CANCEL => input.key == 0,
+            UiMouseV1::WHEEL => input.key != 0 && i16::try_from(input.key).is_ok(),
             _ => false,
         }
     {
         return 0;
     }
-    let mut r = lock(&WINDOWS);
+    let mut r = lock(windows);
     let hud_press = input.kind == DOWN && r.hud_press(input.position);
     r.input.queue.push(input);
     1 + i32::from(hud_press)

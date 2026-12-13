@@ -110,6 +110,7 @@ pub const LIVE_POINTER_SYMBOL_V1: &[u8] = b"oh_get_live_pointer_v1\0";
 pub struct UiMouseV1 {
     pub kind: u32,
     pub position: [f32; 2],
+    /// Button code for edges, signed vertical delta for WHEEL, otherwise zero.
     pub key: i32,
     pub modifiers: i32,
 }
@@ -119,6 +120,7 @@ impl UiMouseV1 {
     pub const DOWN: u32 = 6;
     pub const UP: u32 = 7;
     pub const MOVE: u32 = 8;
+    pub const WHEEL: u32 = 9;
 }
 
 /// Zero rejects an invalid packet. A press returning two starts on the HUD

@@ -11,6 +11,14 @@ pub(super) struct State {
     held: i32,
     hud_buttons: u32,
     modifiers: egui::Modifiers,
+    position: Option<egui::Pos2>,
+}
+
+/// winit reports the signed high word of WM_MOUSEWHEEL divided by WHEEL_DELTA.
+/// Pixel scrolling has no corresponding count of wheel units.
+fn wheel_delta(lines: f32) -> Option<i32> {
+    let delta = (lines * 120.).round() as i32;
+    (delta != 0 && i16::try_from(delta).is_ok()).then_some(delta)
 }
 
 fn keyboard(m: egui::Modifiers) -> i32 {
@@ -58,6 +66,19 @@ impl Layer {
                         continue;
                     }
                     Event::PointerMoved(pos) => (UiMouseV1::MOVE, pos, 0, self.mouse.modifiers),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta,
+                        modifiers,
+                        ..
+                    } => {
+                        let (Some(pos), Some(delta)) = (self.mouse.position, wheel_delta(delta.y))
+                        else {
+                            continue;
+                        };
+                        self.mouse.modifiers = modifiers;
+                        (UiMouseV1::WHEEL, pos, delta, modifiers)
+                    }
                     Event::PointerButton {
                         pos,
                         button,
@@ -93,6 +114,7 @@ impl Layer {
                     }
                     _ => continue,
                 };
+                self.mouse.position = (kind != UiMouseV1::CANCEL).then_some(pos);
                 let point = (pos - viewport.min) / viewport.size();
                 let status = queue(UiMouseV1 {
                     kind,
