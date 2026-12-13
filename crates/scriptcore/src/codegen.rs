@@ -838,6 +838,22 @@ fn native_forwarder(
                 Void, &[Scalar("u32")],
                 "crate::resources::sim_outfit_free(_arg0);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_PartDataNumPresetsImpl") => (
+                Scalar("u32"), &[AbiKind::Aggregate(16)],
+                "crate::resources::part_data::count(_arg0.0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_PartDataGetPresetImpl") => (
+                Pointer, &[AbiKind::Aggregate(16), Scalar("u32")],
+                "crate::resources::part_data::text(_arg0.0, _arg1)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_PartDataGetPresetIdImpl") => (
+                Scalar("u32"), &[AbiKind::Aggregate(16), Scalar("u32")],
+                "crate::resources::part_data::id(_arg0.0, _arg1)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_PartDataIsUserPresetImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(16), Scalar("u32")],
+                "i8::from(crate::resources::part_data::is_user(_arg0.0, _arg1))",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_GetCASPartImpl") => (
                 AbiKind::Aggregate(72), &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i8")],
                 "NativeAggregate72(crate::resources::select_cas_part(_arg0, _arg1, _arg2, _arg3 != 0))",
@@ -3867,6 +3883,35 @@ mod tests {
             declaration["arguments"] = json!([{"name": "handle", "kind": "u32"}]);
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_cas_part_preset_queries_by_key_with_index_or_id() {
+        for (name, result, args, call) in [
+            ("NumPresets", "u32", 1, "count(_arg0.0)"),
+            ("GetPreset", "ptr", 2, "text(_arg0.0, _arg1)"),
+            ("GetPresetId", "u32", 2, "id(_arg0.0, _arg1)"),
+            ("IsUserPreset", "i8", 2, "is_user(_arg0.0, _arg1)"),
+        ] {
+            let entry = format!("CASUtils_PartData{name}Impl");
+            let mut row = import(0x0600_0001, "Sims3Common.dll", &entry, result);
+            row["assembly"] = json!("ScriptCore");
+            row["class"] = json!("ScriptCore.CASUtils");
+            row["arguments"] = json!([{"name":"key","kind":"aggregate:16"}]);
+            if args > 1 {
+                row["arguments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"id","kind":"u32"}));
+            }
+            let generated = generate_stubs(&json!([row]).to_string()).unwrap();
+            assert!(
+                generated
+                    .rust_source
+                    .contains(&format!("crate::resources::part_data::{call}")),
+                "{entry}"
+            );
         }
     }
 

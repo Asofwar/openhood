@@ -359,6 +359,7 @@ namespace OpenHood.Compat
                 "LocalizedStringService_GetLocalizedLogoSuffix",
                 "LocalizedStringService_GetLocalizedLogoSuffixEP");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 1, "CASUtils_CompoundBlendGetNameImpl");
+            AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_PartDataGetPresetImpl");
             AdjustStringReturns(module, "ScriptCore.EAText", 4,
                 "EAText_GetMoneyString",
                 "EAText_GetNumberString",

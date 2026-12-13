@@ -23,6 +23,9 @@ use oh_vfs::{GameInstall, Vfs};
 
 mod cas_catalog;
 mod cas_defaults;
+pub(crate) mod part_data;
+mod preset_xml;
+mod user_presets;
 pub(crate) use cas_catalog::select_cas_part;
 
 const MAX_XML_BYTES: usize = 64 * 1024 * 1024;

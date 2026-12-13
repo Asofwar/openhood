@@ -79,6 +79,7 @@ internal static class PInvokeRedirectTests
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
         CheckXmlResult(marshaler);
         CheckWideStringResult("CASUtils", "CASUtils_CompoundBlendGetNameImpl", 1);
+        CheckWideStringResult("CASUtils", "CASUtils_PartDataGetPresetImpl", 2);
         CheckWideStringResult("UIManager", "UIManager_GetStringPropertyImpl", 2);
         CheckWideStringResult("CASUtils", "CASUtils_FacialBlendGetNameImpl", 1);
         CheckWideStringResult("GameUtils", "GameUtils_WorldFileSearchGetCurrentImpl", 1);

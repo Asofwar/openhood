@@ -169,6 +169,67 @@ fn discovers_addons_and_applies_mod_config_priorities() {
 }
 
 #[test]
+fn mounts_only_the_named_profile_preset_package_at_priority_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    let profile = temp.path().join("profile");
+    let cache = temp.path().join("index");
+    package(
+        &game.join("GameData/base.package"),
+        &[(KEY, b"base", false)],
+    );
+    package(
+        &profile.join("unrelated.package"),
+        &[(OTHER, b"wrong", false)],
+    );
+    package(
+        &profile.join("nested/userPresets.package"),
+        &[(OTHER, b"nested", false)],
+    );
+    let discover = || GameInstall::discover_with_user_content(&game, Some(&profile)).unwrap();
+    let without = discover();
+    assert_eq!(without.sources().len(), 1);
+    assert!(!profile.join("userPresets.package").exists());
+    let path = profile.join("UserPresets.PACKAGE");
+    package(&path, &[(KEY, b"profile", true), (OTHER, b"preset", false)]);
+    let before = fs::read(&path).unwrap();
+    package(
+        &profile.join("Mods/Overrides/override.package"),
+        &[(OTHER, b"mod", false)],
+    );
+    let install = discover();
+    assert_eq!(install.sources().len(), 3);
+    let source = install
+        .sources()
+        .iter()
+        .find(|s| s.path().ends_with("UserPresets.PACKAGE"))
+        .unwrap();
+    assert_eq!(source.priority(), 0);
+    let vfs = Vfs::with_cache(install.sources().to_vec(), &cache).unwrap();
+    let resource = vfs.get(&KEY).unwrap();
+    assert_eq!(vfs.source(&resource).unwrap().1, "userPresets.package");
+    assert_eq!(vfs.read(&resource).unwrap().as_ref(), b"profile");
+    assert_eq!(
+        vfs.read(&vfs.get(&OTHER).unwrap()).unwrap().as_ref(),
+        b"mod"
+    );
+    drop(vfs);
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let exact = profile.join("userPresets.package");
+    if !exact.exists() {
+        package(&exact, &[(KEY, b"exact", false)]);
+        let install = discover();
+        assert_eq!(install.sources().len(), 3);
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &cache).unwrap();
+        assert_eq!(
+            vfs.read(&vfs.get(&KEY).unwrap()).unwrap().as_ref(),
+            b"exact"
+        );
+    }
+}
+
+#[test]
 fn rebuilds_invalid_cache() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("main.package");
