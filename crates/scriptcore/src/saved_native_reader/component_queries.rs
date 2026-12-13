@@ -14,6 +14,7 @@ use super::{record_unimplemented, saved_point_lot, READERS};
 use crate::saved_world_objects::SavedWorldObject;
 use crate::sim_frame::SimSampleV1;
 
+pub(crate) mod outfit;
 pub(crate) mod playback;
 
 const LOOK_ATS_HIDDEN: u32 = 1 << 13;
@@ -77,6 +78,8 @@ pub(crate) struct SavedComponents {
     animation: Option<AnimationTracks>,
     /// Present when the placement has a Sim component; `None` inside is a null outfit key.
     sim_outfit: Option<Option<Tgi>>,
+    /// Kept independently of the active outfit, including across save/load.
+    delayed_outfit: Option<Tgi>,
 }
 
 impl SavedComponents {
@@ -84,6 +87,7 @@ impl SavedComponents {
         Self {
             animation: animation.then(AnimationTracks::default),
             sim_outfit: Some(Some(outfit)),
+            delayed_outfit: None,
             tree: None,
         }
     }
@@ -104,6 +108,7 @@ impl SavedComponents {
                 ..Default::default()
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
+            delayed_outfit: object.delayed_outfit,
             tree: object
                 .plants
                 .as_ref()
@@ -187,6 +192,11 @@ impl SavedComponents {
         self.animation
             .as_ref()
             .map(|tracks| Arc::clone(&tracks.samples))
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn is_sim(&self) -> bool {
+        self.sim_outfit.is_some()
     }
 }
 
@@ -305,6 +315,21 @@ pub(crate) fn scuba_diving(guid: u64, enabled: bool) {
     if matches!(known, Known::Unmodelled) {
         record_unimplemented("Animation_EnableDisableScubaDivingMode");
     }
+}
+
+/// Cancel the Sim resource and the scene's separate delayed model by full GUID.
+/// The scene message is sent even if no Sim component was found.
+pub(crate) fn abort_delayed_model_swap(guid: u64) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if let Some(sim) = reader.components.get_mut(&guid).filter(|c| c.is_sim()) {
+        sim.delayed_outfit = None;
+    }
+    crate::sim_models::abort_delayed(reader.handle, guid);
 }
 
 /// `CASUtils_GetOutfitInGameObjectImpl`: the Sim component's current outfit key.
@@ -791,6 +816,68 @@ pub(crate) fn lot_text_string(lot: u64, text: LotText) -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::saved_native_reader::{SavedNativeReader, TEST_WORLD};
+
+    pub(super) fn mount<const N: usize>(guids: [u64; N]) -> anyhow::Result<SavedNativeReader> {
+        use oh_world::native_objects::{NativeObjectState, NativeObjects};
+        let objects = NativeObjects::from_saved(guids.map(|guid| NativeObjectState {
+            guid,
+            group: 13,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            sacs: false,
+            audio: false,
+            lighting_dimmer: None,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            location: None,
+            transform: None,
+        }))?;
+        SavedNativeReader::mount(objects, [], vec![], 13, vec![], Default::default(), None)
+    }
+
+    #[test]
+    fn abort_delayed_swap_preserves_active_outfit_and_other_sims() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guids = [0x1_0000_0057, 0x2_0000_0057, 8];
+        let _mounted = mount(guids)?;
+        let key = Tgi {
+            type_id: oh_formats::types::SIMO,
+            group: 2,
+            instance: 3,
+        };
+        let next = Tgi { instance: 4, ..key };
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            for &guid in &guids[..2] {
+                let mut sim = SavedComponents::created_sim(key, true);
+                sim.delayed_outfit = Some(next);
+                reader.components.insert(guid, sim);
+            }
+            reader.components.insert(8, SavedComponents::default());
+        }
+        for guid in [guids[0], guids[0], 8, 9] {
+            abort_delayed_model_swap(guid);
+        }
+        assert_eq!(outfit(guids[0]), key_bytes(Some(key)));
+        assert_eq!(outfit(guids[1]), key_bytes(Some(key)));
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert_eq!(reader.components[&guids[0]].delayed_outfit, None);
+        assert_eq!(reader.components[&guids[1]].delayed_outfit, Some(next));
+        assert!(!reader.components[&8].is_sim());
+        assert!(reader.unimplemented.is_empty());
+        Ok(())
+    }
 
     #[cfg(native_stubs)]
     #[test]

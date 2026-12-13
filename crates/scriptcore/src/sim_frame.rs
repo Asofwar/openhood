@@ -144,7 +144,7 @@ pub fn model_node(status: u32) -> oh_world::lot_detail::ModelNode {
 #[repr(C)]
 pub struct SimActorV2 {
     pub guid: u64,
-    /// Unique across replacement readers. This is not a truncated GUID.
+    /// Identifies immutable geometry when ready. Replaced with each new model.
     pub handle: u32,
     pub level: i32,
     /// World-space X axis, Y axis, Z axis and translation, in column order.
@@ -155,7 +155,7 @@ pub struct SimActorV2 {
     pub model: *const SimModelV2,
 }
 
-/// Returns one to request the immutable streams for the given GUID and native handle.
+/// Returns one to request the immutable streams for the given GUID and model handle.
 pub type NeedSimModelV1 = extern "system" fn(*mut c_void, u64, u32) -> i32;
 /// Called once per placement on the requested lot, in GUID order.
 pub type SimSinkV2 = extern "system" fn(*mut c_void, *const SimActorV2);

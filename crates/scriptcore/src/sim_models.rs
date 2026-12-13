@@ -13,10 +13,16 @@ use oh_assets::{character_assembly, game_character, AssetServer};
 use oh_dbpf::Tgi;
 use oh_formats::{sim_presets, types};
 
+#[cfg(native_stubs)]
+pub(crate) mod swap;
+
 pub(crate) const SIM_SCENE_TYPE: u32 = oh_world::lot_detail::SIM;
 
 /// The selected GEOM assets outlive the request and the worker pool.
 pub(crate) struct Model {
+    /// Frame cache identity of this immutable geometry, including across outfit changes.
+    #[cfg(native_stubs)]
+    pub(crate) frame_handle: u32,
     pub(crate) outfit_bytes: Vec<u8>,
     pub(crate) character: game_character::GameCharacter,
     pub(crate) scene: character_assembly::CharacterScene,
@@ -45,7 +51,19 @@ impl State {
 struct Registry {
     owner: u32,
     nodes: BTreeMap<u64, State>,
-    created: mpsc::Sender<SavedSim>,
+    #[cfg(native_stubs)]
+    delayed: BTreeMap<u64, swap::Replacement>,
+    #[cfg(native_stubs)]
+    activating: BTreeMap<u64, swap::Replacement>,
+    created: mpsc::Sender<Job>,
+}
+
+/// Each outfit change owns a distinct result slot, even when switching back
+/// to the same resource key. The worker never keeps a cancelled slot alive.
+pub(crate) struct Job {
+    pub(crate) sim: SavedSim,
+    #[cfg(native_stubs)]
+    replacement: Option<std::sync::Weak<std::sync::OnceLock<State>>>,
 }
 
 static MODELS: Mutex<Option<Registry>> = Mutex::new(None);
@@ -103,16 +121,20 @@ impl SavedSim {
 }
 
 #[cfg(test)]
-pub(crate) fn begin(owner: u32, guids: impl IntoIterator<Item = u64>) -> mpsc::Receiver<SavedSim> {
+pub(crate) fn begin(owner: u32, guids: impl IntoIterator<Item = u64>) -> mpsc::Receiver<Job> {
     register(owner, guids.into_iter().map(|guid| (guid, State::Building)))
 }
 
-fn register(owner: u32, nodes: impl IntoIterator<Item = (u64, State)>) -> mpsc::Receiver<SavedSim> {
+fn register(owner: u32, nodes: impl IntoIterator<Item = (u64, State)>) -> mpsc::Receiver<Job> {
     let nodes = nodes.into_iter().collect();
     let (created, requests) = mpsc::channel();
     *MODELS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Registry {
         owner,
         nodes,
+        #[cfg(native_stubs)]
+        delayed: BTreeMap::new(),
+        #[cfg(native_stubs)]
+        activating: BTreeMap::new(),
         created,
     });
     requests
@@ -134,7 +156,11 @@ pub(crate) fn add(owner: u32, sim: SavedSim) -> Result<()> {
     );
     registry
         .created
-        .send(sim)
+        .send(Job {
+            sim,
+            #[cfg(native_stubs)]
+            replacement: None,
+        })
         .context("Sim model worker disconnected")?;
     registry.nodes.insert(guid, state);
     Ok(())
@@ -165,6 +191,28 @@ pub(crate) fn snapshot<T>(owner: u32, mut select: impl FnMut(u64, &State) -> Opt
         .collect()
 }
 
+/// Borrow the outfit of a loaded Sim without keeping the registry locked
+/// while evaluating the character's bone adjustments and animation.
+#[cfg(all(test, native_stubs))]
+pub(crate) fn built_model(owner: u32, guid: u64) -> Option<Arc<Model>> {
+    let models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let registry = models.as_ref().filter(|r| r.owner == owner)?;
+    match registry.nodes.get(&guid)? {
+        State::Built(model) => Some(Arc::clone(model)),
+        State::Building | State::Failed => None,
+    }
+}
+
+/// Cancel only the queued replacement. A restored outfit key alone does not
+/// create a second scene node or replace the active geometry.
+#[cfg(native_stubs)]
+pub(crate) fn abort_delayed(owner: u32, guid: u64) {
+    let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(registry) = models.as_mut().filter(|registry| registry.owner == owner) {
+        registry.delayed.remove(&guid);
+    }
+}
+
 /// Drops the node of an object that left the world; its scene node goes with it.
 pub(crate) fn forget(guid: u64) {
     if let Some(registry) = MODELS
@@ -173,6 +221,11 @@ pub(crate) fn forget(guid: u64) {
         .as_mut()
     {
         registry.nodes.remove(&guid);
+        #[cfg(native_stubs)]
+        {
+            registry.delayed.remove(&guid);
+            registry.activating.remove(&guid);
+        }
     }
 }
 
@@ -262,6 +315,14 @@ fn queue(
 
 /// Assembles every saved Sim and marks each node as it finishes.
 pub(crate) fn assemble(server: &AssetServer, owner: u32, sims: &[SavedSim]) -> Summary {
+    assemble_into(server, sims, |guid, state| finish(owner, guid, state))
+}
+
+fn assemble_into(
+    server: &AssetServer,
+    sims: &[SavedSim],
+    mut deliver: impl FnMut(u64, State),
+) -> Summary {
     let mut summary = Summary::default();
     let mut pending = Vec::with_capacity(sims.len());
     for sim in sims {
@@ -270,17 +331,17 @@ pub(crate) fn assemble(server: &AssetServer, owner: u32, sims: &[SavedSim]) -> S
             Err(error) => {
                 report(sim.guid, &format!("{error:#}"));
                 summary.failed += 1;
-                finish(owner, sim.guid, State::Failed);
+                deliver(sim.guid, State::Failed);
             }
         }
     }
-    drain(owner, pending, &mut summary);
+    drain(pending, &mut summary, deliver);
     summary
 }
 
 /// Waits for the queued parts. A model is built when its parts are resolved
 /// and at least one mesh is drawable.
-fn drain(owner: u32, mut pending: Vec<Pending>, summary: &mut Summary) {
+fn drain(mut pending: Vec<Pending>, summary: &mut Summary, mut deliver: impl FnMut(u64, State)) {
     while !pending.is_empty() {
         for index in (0..pending.len()).rev() {
             let Some(scene) = pending[index].request.scene() else {
@@ -291,6 +352,8 @@ fn drain(owner: u32, mut pending: Vec<Pending>, summary: &mut Summary) {
                 summary.built += 1;
                 summary.without_rig += usize::from(!queued.rig);
                 State::Built(Arc::new(Model {
+                    #[cfg(native_stubs)]
+                    frame_handle: swap::next_frame_handle(),
                     outfit_bytes: queued.outfit_bytes,
                     character: queued.character,
                     scene,
@@ -300,7 +363,7 @@ fn drain(owner: u32, mut pending: Vec<Pending>, summary: &mut Summary) {
                 summary.failed += 1;
                 State::Failed
             };
-            finish(owner, queued.guid, state);
+            deliver(queued.guid, state);
         }
         if !pending.is_empty() {
             std::thread::sleep(Duration::from_millis(1));
@@ -358,7 +421,12 @@ pub(crate) fn start(owner: u32, sims: Vec<SavedSim>) {
             drop(sims);
             // Clearing the reader drops its only Sender. A late completion
             // can never recreate a node removed by rollback or destruction.
-            for sim in requests {
+            for job in requests {
+                if job.replacement.is_some() {
+                    swap::build(job, server.as_ref().ok());
+                    continue;
+                }
+                let sim = job.sim;
                 let active = MODELS.lock().unwrap_or_else(PoisonError::into_inner)
                     .as_ref().is_some_and(|r| r.owner == owner && r.nodes.contains_key(&sim.guid));
                 if active {
@@ -397,6 +465,44 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(native_stubs)]
+    #[test]
+    fn abort_releases_only_the_staged_model_in_the_owning_world() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        begin(55, [1, 2]);
+        finish(55, 1, State::Failed);
+        let delayed = || {
+            MODELS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .delayed
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        MODELS.lock().unwrap().as_mut().unwrap().delayed.extend([
+            (1, swap::Replacement::default()),
+            (2, swap::Replacement::default()),
+        ]);
+        abort_delayed(54, 1);
+        assert_eq!(delayed(), [1, 2]);
+        abort_delayed(55, 1);
+        abort_delayed(55, 1);
+        assert_eq!(delayed(), [2]);
+        assert_eq!(
+            snapshot(55, |id, s| Some((id, s.frame_status()))),
+            [
+                (1, crate::sim_frame::FAILED),
+                (2, crate::sim_frame::BUILDING)
+            ]
+        );
+        forget(2);
+        assert!(delayed().is_empty());
+        clear(55);
+    }
+
     #[test]
     fn creating_a_sim_keeps_the_world_and_cancelled_work_cannot_reappear() -> Result<()> {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -410,7 +516,7 @@ pub(crate) mod tests {
         add(25, sim())?;
         assert!(add(25, sim()).is_err());
         assert_eq!(snapshot(25, |guid, _| Some(guid)), [1, 2]);
-        let request = requests.try_recv()?;
+        let request = requests.try_recv()?.sim;
         assert_eq!(request.guid, 2);
         assert!(requests.try_recv().is_err());
         forget(request.guid);
@@ -551,7 +657,7 @@ pub(crate) mod tests {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut summary = Summary::default();
-        drain(11, queued, &mut summary);
+        drain(queued, &mut summary, |guid, state| finish(11, guid, state));
         assert_eq!(
             summary,
             Summary {

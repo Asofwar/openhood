@@ -811,6 +811,22 @@ fn native_forwarder(
                 AbiKind::Aggregate(16), &[Scalar("u64")],
                 "NativeAggregate16(crate::saved_native_reader::component_queries::outfit(_arg0))",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_AbortDelayedModelSwapImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::abort_delayed_model_swap(_arg0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CompleteDelayedModelSwapImpl") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::outfit::complete(_arg0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SetOutfitInGameObjectImpl") => (
+                Void, &[AbiKind::Aggregate(16), Scalar("u64"), Pointer],
+                "crate::saved_native_reader::component_queries::outfit::set(_arg0.0,_arg1,core::ptr::null_mut());",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SetOutfitInGameObjectDelayedImpl") => (
+                Void, &[AbiKind::Aggregate(16), Scalar("u64"), Pointer, Pointer],
+                "crate::saved_native_reader::component_queries::outfit::set(_arg0.0,_arg1,_arg2);",
+            ),
             ("ScriptCore.DeviceConfig", "DeviceConfig_GetCurrentResolution") => (
                 Void, &[Pointer, Pointer, Pointer, Pointer],
                 "unsafe { crate::device_config::get_current_resolution(_arg0, _arg1, _arg2, _arg3) }",
@@ -2798,6 +2814,34 @@ mod tests {
                 "aggregate:16",
                 json!([{"name": "id", "kind": "u64"}]),
                 "component_queries::outfit(_arg0)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_AbortDelayedModelSwapImpl",
+                "void",
+                json!([{"name": "id", "kind": "u64"}]),
+                "component_queries::abort_delayed_model_swap(_arg0)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_CompleteDelayedModelSwapImpl",
+                "void",
+                json!([{"name":"id","kind":"u64"}]),
+                "component_queries::outfit::complete(_arg0)",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_SetOutfitInGameObjectImpl",
+                "void",
+                json!([{"name":"outfit","kind":"aggregate:16"},{"name":"id","kind":"u64"},{"name":"callback","kind":"ptr"}]),
+                "component_queries::outfit::set(_arg0.0,_arg1,core::ptr::null_mut())",
+            ),
+            (
+                "ScriptCore.CASUtils",
+                "CASUtils_SetOutfitInGameObjectDelayedImpl",
+                "void",
+                json!([{"name":"outfit","kind":"aggregate:16"},{"name":"id","kind":"u64"},{"name":"ready","kind":"ptr"},{"name":"callback","kind":"ptr"}]),
+                "component_queries::outfit::set(_arg0.0,_arg1,_arg2)",
             ),
             (
                 "ScriptCore.DeviceConfig",
