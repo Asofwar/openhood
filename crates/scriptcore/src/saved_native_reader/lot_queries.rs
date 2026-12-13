@@ -50,6 +50,40 @@ fn interior_point(world: &SavedSearchWorld<'_>, lot: &LotView) -> Result<[f32; 3
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn camera_routable(x: f32, z: f32) -> bool {
+    let read = || {
+        let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
+        let readers = super::READERS.lock().map_err(|_| Unsupported)?;
+        let Some(reader) = readers.active.as_ref() else {
+            return Ok(false);
+        };
+        let routing = reader.routing.as_ref().ok_or(Unsupported)?;
+        let [left, near, right, far] = routing.extents.ok_or(Unsupported)?;
+        if !(left..right).contains(&x) || !(near..far).contains(&z) {
+            return Ok(false);
+        }
+        // The mask uses absolute cell indices. Out-of-mask points are allowed
+        // inside the world, even when the world starts at a negative coordinate.
+        if x < 0.
+            || z < 0.
+            || routing
+                .bounds
+                .value([x.floor() as usize, z.floor() as usize])
+                != Some(255)
+        {
+            return Ok(true);
+        }
+        with_world(reader, package.as_deref(), |world| {
+            Ok(world.lot_containing(x, z)?.is_some())
+        })
+    };
+    read().unwrap_or_else(|_| {
+        super::record_unimplemented("World_IsCameraRoutableImpl");
+        false
+    })
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn level_height(x: f32, z: f32, level: i32) -> f32 {
     let read = || {
         let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
@@ -153,23 +187,13 @@ mod tests {
     use oh_world::native_objects::NativeObjects;
 
     #[cfg(native_stubs)]
-    #[test]
-    fn level_height_uses_the_signed_floor_then_bare_terrain() -> anyhow::Result<()> {
+    fn routing_with_lot() -> anyhow::Result<crate::saved_world_routing::SavedWorldRouting> {
         use crate::{
             route_search::{geometry::tests::Fixture, height::terrain::Terrain},
-            save_resource_scope::mount_saved_world,
-            saved_native_reader::{
-                routes::direct_test::flat_ground, SavedNativeReader, TEST_WORLD,
-            },
+            saved_native_reader::routes::direct_test::flat_ground,
             saved_world_routing::routing_fixture,
         };
 
-        let _guard = TEST_WORLD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(level_height(1., 1., 1), 0.);
-
-        let _resources = mount_saved_world(lot_package(1.25, [0; 2]).into(), None, None)?;
         let mut routing = routing_fixture(0, false);
         let mut location = Fixture::on_floor(0).bytes();
         // Match the lot id in the synthetic height package.
@@ -182,6 +206,78 @@ mod tests {
         routing.heightmap = map;
         routing.extents = Some([0., 0., 16., 16.]);
         routing.sea_level = Some(99.);
+        Ok(routing)
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn camera_routability_uses_world_cells_and_closed_lot_edges() -> anyhow::Result<()> {
+        use crate::{
+            save_resource_scope::mount_saved_world,
+            saved_native_reader::{SavedNativeReader, TEST_WORLD},
+        };
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!camera_routable(1., 1.));
+        let _resources = mount_saved_world(lot_package(1.25, [0; 2]).into(), None, None)?;
+        let mut routing = routing_with_lot()?;
+        routing.extents = Some([-1., 0., 15., 16.]);
+        let mut mask = vec![0, 3, 0xff, 0xa5];
+        for word in [16_u32, 16, 16, 16, 1, 4 + 1 + 3 + 256, 1] {
+            mask.extend(word.to_le_bytes());
+        }
+        mask.extend([0; 4]);
+        let mut cells = [0; 256];
+        cells[16] = 255;
+        cells[16 + 2] = 255;
+        cells[16 + 3] = 128;
+        cells[16 + 4] = 255;
+        mask.extend(cells);
+        routing.bounds = oh_formats::world_bounds::parse(&mask)?;
+        let _reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            Some(routing),
+        )?;
+        assert!(camera_routable(-1., 1.));
+        assert!(camera_routable(0., 0.));
+        assert!(camera_routable(2., 1.));
+        assert!(!camera_routable(2.01, 1.));
+        assert!(camera_routable(3.99, 1.99));
+        assert!(!camera_routable(4., 1.));
+        assert!(camera_routable(4., 2.));
+        for (x, z) in [
+            (-1.01, 1.),
+            (15., 1.),
+            (1., 16.),
+            (1., -0.01),
+            (f32::NAN, 1.),
+            (1., f32::INFINITY),
+        ] {
+            assert!(!camera_routable(x, z));
+        }
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn level_height_uses_the_signed_floor_then_bare_terrain() -> anyhow::Result<()> {
+        use crate::{
+            save_resource_scope::mount_saved_world,
+            saved_native_reader::{SavedNativeReader, TEST_WORLD},
+        };
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(level_height(1., 1., 1), 0.);
+
+        let _resources = mount_saved_world(lot_package(1.25, [0; 2]).into(), None, None)?;
+        let routing = routing_with_lot()?;
         let _reader = SavedNativeReader::mount(
             NativeObjects::from_saved([])?,
             [],
