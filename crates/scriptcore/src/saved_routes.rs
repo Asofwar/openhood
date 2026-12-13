@@ -257,6 +257,18 @@ impl SavedRoute {
         }
     }
 
+    /// Plan from a point whose height has already been resolved by the world.
+    #[cfg(native_stubs)]
+    pub(crate) fn plan_from_point(
+        &mut self,
+        position: [f32; 3],
+        follower: Result<Option<FollowerPose>, Unsupported>,
+        search: &mut dyn RouteSearch,
+    ) -> Result<[u8; 72], Unsupported> {
+        self.replan_route()
+            .plan_from_point(position, follower, search)
+    }
+
     /// Plan from the follower without counting a replan.
     #[cfg(native_stubs)]
     pub(crate) fn plan(

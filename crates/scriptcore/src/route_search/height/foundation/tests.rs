@@ -57,6 +57,17 @@ fn mounted<'a>(
 }
 
 #[test]
+fn a_submerged_plan_from_point_uses_the_regular_level_rule_over_a_pool() {
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let package = package([11; 4], 0, 0.);
+    let mut world = mounted(&objects, &package, None);
+    let lot = &mut std::sync::Arc::get_mut(&mut world.lots).unwrap()[0];
+    lot.submerged = true;
+    assert_eq!(lot.nearest_level(lot.local([0.5, 7., 0.5]), true), Ok(1));
+    assert_eq!(lot.nearest_level(lot.local([1.5, 7., 1.5]), false), Ok(0));
+}
+
+#[test]
 fn deck_points_require_compatible_sectors_even_at_tile_centres() {
     let objects = NativeObjects::from_saved([]).unwrap();
     for (cell, expected) in [

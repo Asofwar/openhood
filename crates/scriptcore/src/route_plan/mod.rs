@@ -295,15 +295,25 @@ impl ReplanRoute<'_> {
         }
     }
 
-    /// An explicit start can use the nearby follower's facing. A completed
-    /// plan also projects the follower's actual position onto the first path.
     pub(crate) fn replan_from_position(
-        mut self,
+        self,
         position: [f32; 3],
         follower: Result<Option<FollowerPose>, Unsupported>,
         search: &mut dyn RouteSearch,
     ) -> Result<[u8; RESULT_SIZE], Unsupported> {
         self.state.replan_count = self.state.replan_count.wrapping_add(1);
+        self.plan_from_point(position, follower, search)
+    }
+
+    /// The caller supplies the prepared point, with or without a height snap.
+    /// A nearby follower can supply the facing. After a successful search its
+    /// actual position is projected onto the first path.
+    pub(crate) fn plan_from_point(
+        mut self,
+        position: [f32; 3],
+        follower: Result<Option<FollowerPose>, Unsupported>,
+        search: &mut dyn RouteSearch,
+    ) -> Result<[u8; RESULT_SIZE], Unsupported> {
         let level = search.start_level(None, position)?;
         let mut direction = [0.0; 3];
         let snaps = self.option(FOLLOWER_ORIENTATION, true)

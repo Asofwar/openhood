@@ -91,6 +91,28 @@ fn terrain_spiral(
 }
 
 impl SavedSearchWorld<'_> {
+    /// Resolve the Y of an explicit planning start. The subsequent point
+    /// search determines its own level at the corrected position.
+    pub(crate) fn plan_from_point_start(&self, point: [f32; 3]) -> Result<[f32; 3], Unsupported> {
+        self.trace_stage("start.height");
+        let [x, _, z] = point;
+        let (level, surface) = if let Some(lot) = self.lot_containing(x, z)? {
+            let local = lot.local(point);
+            let nearest = lot.nearest_level(local, true)?;
+            let basement = nearest < 0 && lot.basement_tile(local, nearest)?;
+            let level = if nearest < 0 && !basement && !lot.in_pool(local, nearest)? {
+                0
+            } else {
+                nearest
+            };
+            // The diving-lot test uses the original level, before promotion.
+            (level, !(basement || (lot.special && nearest == 0)))
+        } else {
+            (0, true)
+        };
+        Ok([x, self.route_height_at(x, z, level, true, surface)?, z])
+    }
+
     /// Ground-only and surface variants of a route search height query.
     pub(crate) fn route_height_at(
         &self,

@@ -208,6 +208,7 @@ fn search(
 #[derive(Clone, Copy)]
 pub(super) enum Request {
     Plan,
+    PlanFromPoint([f32; 3]),
     Replan,
     ReplanFromPosition([f32; 3]),
 }
@@ -216,6 +217,7 @@ impl Request {
     fn entry(self) -> &'static str {
         match self {
             Self::Plan => "Route_Plan",
+            Self::PlanFromPoint(_) => "Route_PlanFromPoint",
             Self::Replan => "Route_Replan",
             Self::ReplanFromPosition(_) => "Route_ReplanFromPosition",
         }
@@ -252,6 +254,10 @@ fn run_plan(
         Some(calls),
         |search| match request {
             Request::Plan => route.plan(follower, search),
+            Request::PlanFromPoint(point) => {
+                let start = search.world.plan_from_point_start(point)?;
+                route.plan_from_point(start, follower, search)
+            }
             Request::Replan => route.replan(follower, search),
             Request::ReplanFromPosition(start) => {
                 route.replan_from_position(start, follower, search)
