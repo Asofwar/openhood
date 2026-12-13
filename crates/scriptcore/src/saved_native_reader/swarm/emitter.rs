@@ -25,8 +25,9 @@ use oh_audio::ObjectSounds;
 use super::graph::{resolve, Host, View};
 use super::meta::{
     box_sample, child_pose, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus,
-    transform_point, velocity_frame, Child, Frame, Walk, FLOOR_SURFACE,
+    transform_point, velocity_frame, Child, Frame, Walk,
 };
+use super::surface::{LEVEL_FLOOR_SURFACE, WALL_SURFACE};
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
 const STEP: f32 = 0.01;
@@ -35,10 +36,6 @@ const NO_HEADING: f32 = -999.;
 /// The world surface of a quad given by a corner and two edges (vtable
 /// `0x1040D74`).
 const PLANE_SURFACE: u64 = 0x8e88_fab0;
-/// The world surface that collides with the floor of the building level
-/// holding the emitter (collide `0x927DB0`). Its first point's X raises
-/// that floor (`0x928837`).
-const LEVEL_FLOOR_SURFACE: u64 = 0x058b_9734;
 /// Surface flag bit 0: particles collide with the surface (`0x92B78F`).
 const SURFACE_COLLIDES: u32 = 1;
 
@@ -143,7 +140,7 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
     );
     if e.flags & SURFACES != 0 {
         for surface in &env.surfaces {
-            let floor = (surface.id == FLOOR_SURFACE && surface.points.is_empty()
+            let floor = (surface.id == WALL_SURFACE && surface.points.is_empty()
                 || surface.id == LEVEL_FLOOR_SURFACE && surface.points.len() <= 1)
                 && surface.flags & !SURFACE_COLLIDES == 0
                 && surface.death_effect.is_empty();
@@ -453,7 +450,7 @@ impl Emitter {
                 }
                 let world = child_pose(frame.pose, &frame.local).map(|row| row[3]);
                 ensure!(
-                    !host.on_lot(world)?,
+                    host.lot_at(world)? == 0,
                     "particle floor collision on a lot is not modelled"
                 );
             }
@@ -876,6 +873,11 @@ impl Emitter {
         };
         let axes = emitter_axes(e, &frame);
         let origin = frame.local.map(|row| row[3]);
+        let Some(center) = super::graph::bounds_center(self.particles.iter().map(|p| p.position))
+        else {
+            return;
+        };
+        let sort_center = world_point(&frame, center);
         for particle in &self.particles {
             let t = particle.age / particle.lifetime;
             let size = sample(&e.size, t, 1.) * particle.size * self.draw_size;
@@ -900,6 +902,7 @@ impl Emitter {
             visit(
                 source,
                 ParticleDrawable {
+                    sort_center,
                     position,
                     rgba,
                     size: [size.max(0.), size.max(0.) * aspect],
@@ -911,6 +914,7 @@ impl Emitter {
                     align_mode: e.align_mode,
                     texture,
                     model: world,
+                    ribbon: None,
                     draw: &e.draw,
                 },
             );
@@ -918,7 +922,7 @@ impl Emitter {
     }
 }
 
-fn dds(instance: u64) -> Tgi {
+pub(super) fn dds(instance: u64) -> Tgi {
     Tgi {
         type_id: types::DDS,
         group: 0,
@@ -1724,7 +1728,7 @@ mod tests {
             let reader = readers.active.as_mut().unwrap();
             reader
                 .particle_scene
-                .advance(0.1, &reader.world, &mut reader.sounds, &|_| Some(false));
+                .advance(0.1, &reader.world, &mut reader.sounds, &|_| Some(0));
         }
         let (_, hidden, incomplete) = particle_frame().unwrap();
         assert!(!incomplete);

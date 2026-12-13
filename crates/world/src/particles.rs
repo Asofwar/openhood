@@ -6,8 +6,18 @@ use oh_formats::swarm::ParticleDraw;
 /// Row-major world affine matrix, in the same coordinate frame as saved objects.
 pub type ParticlePose = [[f32; 4]; 3];
 
+/// A strip segment in world space, with each pair spanning the ribbon.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RibbonQuad {
+    pub corners: [[f32; 3]; 4],
+    pub colors: [[f32; 4]; 4],
+}
+
 /// One resolved particle instance and its original draw descriptor.
 pub struct ParticleDrawable<'a> {
+    /// The emitter's world-space bounds centre, shared by every sprite in its draw.
+    pub sort_center: [f32; 3],
     pub position: [f32; 3],
     pub rgba: [f32; 4],
     pub size: [f32; 2],
@@ -23,6 +33,8 @@ pub struct ParticleDrawable<'a> {
     pub texture: Tgi,
     /// The world transform of a model particle, size included; `None` for sprites.
     pub model: Option<ParticlePose>,
+    /// Explicit geometry when the command draws a trail.
+    pub ribbon: Option<RibbonQuad>,
     pub draw: &'a ParticleDraw,
 }
 

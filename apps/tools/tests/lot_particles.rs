@@ -75,6 +75,8 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
             .iter()
             .map(|&height| ParticleSprite {
                 key,
+                additive: true,
+                ribbon: None,
                 position: [2., height, 2.],
                 size: [0.5; 2],
                 rotation: 0.,
@@ -172,6 +174,8 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
     let mut silhouette = |speed| -> Result<(usize, usize)> {
         let sprite = ParticleSprite {
             key,
+            additive: true,
+            ribbon: None,
             position: [2., 0.5, 2.],
             size: [0.5; 2],
             rotation: 0.,
@@ -222,6 +226,72 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
         "native waterfall atlas projected {rest:?} then {moving:?}"
     );
     eprintln!("original waterfall atlas frame 3, GPU bounds {rest:?} then {moving:?}");
+    // Drawing the same atlas through two blend equations must not merge
+    // the batches. An opaque strip hides earlier sprites but accepts later ones.
+    let white = BTreeMap::from([(
+        (0, 0, 1),
+        PreparedTexture {
+            data: vec![255; 4],
+            size: [1; 2],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+        },
+    )]);
+    let mixed = |strip_first: bool, particles: &mut ParticlePass| -> Result<[u8; 4]> {
+        let marker = ParticleSprite {
+            key: (0, 0, 1),
+            position: [2., 0.5, 2.],
+            size: [1.; 2],
+            rotation: 0.,
+            velocity_basis: None,
+            light: None,
+            color: [0., 1., 0., 1.],
+            uv: [0., 0., 1., 1.],
+            additive: true,
+            ribbon: None,
+        };
+        let strip = ParticleSprite {
+            key: marker.key,
+            position: marker.position,
+            size: [0.; 2],
+            rotation: 0.,
+            velocity_basis: None,
+            light: None,
+            color: [0.; 4],
+            uv: marker.uv,
+            additive: false,
+            ribbon: Some(
+                [[1., 0.5, 1.], [1., 0.5, 3.], [3., 0.5, 1.], [3., 0.5, 3.]]
+                    .map(|position| (position, [1., 0., 0., 1.])),
+            ),
+        };
+        let sprites = if strip_first {
+            [strip, marker]
+        } else {
+            [marker, strip]
+        };
+        particles.prepare(&device, &queue, &camera, &sprites, &white)?;
+        renderer.draw_with_particles(
+            (&device, &queue),
+            &preview,
+            &target,
+            (&camera, 0., None, None),
+            &scene,
+            (
+                SceneLight {
+                    shadows: false,
+                    ..Default::default()
+                },
+                Some(particles),
+            ),
+        )?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        Ok(pixels[32 * 65 + 32])
+    };
+    let covered = mixed(false, &mut particles)?;
+    let exposed = mixed(true, &mut particles)?;
+    assert_eq!(covered[..3], [255, 0, 0]);
+    assert_eq!(exposed[..3], [255, 255, 0]);
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("{error}");
     }

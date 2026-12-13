@@ -182,9 +182,12 @@ struct Stats {
     drawn: usize,
 }
 
+pub(super) type ParticleAnchors = BTreeMap<u64, (u32, [f32; 3])>;
+
 #[derive(Default)]
 pub(super) struct Scene {
     actors: BTreeMap<u32, Actor>,
+    pub(super) particle_anchors: ParticleAnchors,
     pipelines: Option<Pipelines>,
     current: Stats,
     reported: Option<Stats>,
@@ -232,6 +235,7 @@ impl Scene {
         preview: &PreviewRenderer,
         selected: Option<u64>,
     ) -> Result<Option<Focus>> {
+        self.particle_anchors.clear();
         let Some(source) = source else {
             for &id in self.actors.keys() {
                 lot.set_actor_visible(id, false);
@@ -332,6 +336,7 @@ impl Scene {
                 actor.last = Some(signature);
             }
             let center = placement.transform_point3(actor.center).to_array();
+            self.particle_anchors.insert(input.guid, (level, center));
             if selected == Some(input.guid) {
                 focus = Some(Focus {
                     center: Vec3::from_array(center),

@@ -1,0 +1,237 @@
+//! Building surfaces used by metaparticles. Registration binds the emitter
+//! to one storey. The second surface tests its edges in plan view.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use oh_formats::{swarm::Surface, types};
+use oh_world::particles::{ParticlePose, ParticleRandom};
+
+use super::{
+    graph::Host,
+    meta::{split, transform_point, Frame},
+};
+use crate::{
+    lot_walls::STOREY,
+    route_search::height::foundation::Deck,
+    save_handles::{puddle_lot, PuddleLot},
+    scene_ray::{FloorLot, WallBox},
+};
+
+pub(super) const WALL_SURFACE: u64 = 0x058b_6f45;
+pub(super) const LEVEL_FLOOR_SURFACE: u64 = 0x058b_9734;
+
+pub(super) struct Building {
+    floors: PuddleLot,
+    deck: Deck,
+    walls: Vec<WallBox>,
+}
+
+impl Building {
+    pub(super) fn read(package: Arc<oh_dbpf::Package>, lot: u64) -> Result<Option<Self>> {
+        let Some(floors) = puddle_lot(package.clone(), lot, None)? else {
+            return Ok(None);
+        };
+        let deck = Deck::read(&package, lot, floors.dimensions(), floors.levels());
+        let walls = if package
+            .entries()
+            .iter()
+            .any(|entry| entry.tgi.type_id == types::LOT_WALL && entry.tgi.instance == lot)
+        {
+            floors.wall_boxes(&mut Default::default())?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(Self {
+            floors,
+            deck,
+            walls,
+        }))
+    }
+
+    fn local(&self, world: [f32; 3]) -> [f32; 2] {
+        let (origin, heading) = self.floors.frame();
+        let (sin, cos) = heading.sin_cos();
+        let x = world[0] - origin[0];
+        let z = world[2] - origin[2];
+        [cos * x - sin * z, sin * x + cos * z]
+    }
+
+    fn height(&self, level: i32, point: [f32; 2]) -> Result<Option<f32>> {
+        let Some(y) = self.floors.floor(level, point) else {
+            return Ok(None);
+        };
+        let raised = self
+            .deck
+            .fountain(point, level)
+            .map_err(|_| anyhow::anyhow!("unresolved Swarm foundation"))?;
+        let base = (y + f64::from(self.floors.frame().0[1])) as f32;
+        Ok(Some(if raised { base + 0.1875 } else { base }))
+    }
+
+    fn level(&self, world: [f32; 3]) -> Result<Option<i32>> {
+        let local = self.local(world);
+        let [low, high] = self.floors.levels();
+        for level in (low..=high).rev() {
+            if let Some(floor) = self.height(level, local)? {
+                if world[1] >= floor && world[1] < floor + STOREY {
+                    return Ok(Some(level));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn level_hit(&self, level: i32, end: [f32; 3], lift: f32) -> Result<Option<[f32; 3]>> {
+        let local = self.local(end);
+        let Some(floor) = self.height(level, local)? else {
+            return Ok(None);
+        };
+        let tile = local.map(|v| v.floor() as i32);
+        if end[1] < floor && self.floors.has_floor(level, tile, sector(local)) {
+            return Ok(Some([0., 1., 0.]));
+        }
+        let above = if lift != 0. {
+            end[1] > floor + lift
+        } else {
+            end[1] > floor + STOREY
+                && (0..4).any(|i| self.floors.has_floor(level + 1, tile, 1 << i))
+        };
+        Ok(above.then_some([0., -1., 0.]))
+    }
+
+    fn edge_hit(&self, level: i32, start: [f32; 3], end: [f32; 3]) -> Option<[f32; 3]> {
+        let from = self.local(start);
+        let to = self.local(end);
+        let [x, z] = self
+            .walls
+            .iter()
+            .filter(|wall| wall.level == level)
+            .find_map(|wall| crossed(from, to, wall.a, wall.b))?;
+        let (sin, cos) = self.floors.frame().1.sin_cos();
+        Some([cos * x + sin * z, 0., -sin * x + cos * z])
+    }
+}
+
+/// Select the nearer edge. Diagonal ties belong to the Z edge.
+fn sector([x, z]: [f32; 2]) -> u8 {
+    let [x, z] = [x.fract() - 0.5, z.fract() - 0.5];
+    if x.abs() > z.abs() {
+        if x > 0. {
+            2
+        } else {
+            8
+        }
+    } else if z > 0. {
+        4
+    } else {
+        1
+    }
+}
+
+fn crossed(from: [f32; 2], to: [f32; 2], a: [f32; 2], b: [f32; 2]) -> Option<[f32; 2]> {
+    let edge = [b[0] - a[0], b[1] - a[1]];
+    let motion = [to[0] - from[0], to[1] - from[1]];
+    let offset = [from[0] - a[0], from[1] - a[1]];
+    let cross = |p: [f32; 2], q: [f32; 2]| p[0] * q[1] - p[1] * q[0];
+    let det = cross(edge, motion);
+    if det == 0.
+        || !(0. ..=1.).contains(&(cross(offset, motion) / det))
+        || !(0. ..=1.).contains(&(cross(offset, edge) / det))
+    {
+        return None;
+    }
+    let length = (edge[0] * edge[0] + edge[1] * edge[1]).sqrt();
+    Some([-edge[1] / length, edge[0] / length])
+}
+
+pub(super) struct Floors {
+    building: Option<(Arc<Building>, i32)>,
+    owner: ParticlePose,
+    scale: f32,
+}
+
+impl Floors {
+    pub(super) fn resolve(frame: &Frame, host: &mut dyn Host) -> Result<Self> {
+        let [x, y, z] = frame.local.map(|row| row[3]);
+        let origin = [
+            frame.pose[0][3] - x,
+            frame.pose[1][3] + z,
+            frame.pose[2][3] + y,
+        ];
+        let lot = host.lot_at(origin)?;
+        let building = if lot == 0 { None } else { host.building(lot)? };
+        Self::register(frame.pose, origin, building)
+    }
+
+    fn register(
+        pose: ParticlePose,
+        origin: [f32; 3],
+        building: Option<Arc<Building>>,
+    ) -> Result<Self> {
+        let building = match building {
+            Some(lot) => lot.level(origin)?.map(|level| (lot, level)),
+            None => None,
+        };
+        let (rotation, scale) = split(&pose);
+        let owner =
+            std::array::from_fn(|i| [rotation[i][0], rotation[i][1], rotation[i][2], pose[i][3]]);
+        Ok(Self {
+            building,
+            owner,
+            scale,
+        })
+    }
+
+    /// A collision rolls the whole step back. True means the surface killed
+    /// the particle. Subsequent surfaces see the restored position.
+    pub(super) fn collide(
+        &self,
+        surfaces: &[Surface],
+        from: [f32; 3],
+        position: &mut [f32; 3],
+        velocity: &mut [f32; 3],
+        size: f32,
+        rng: &mut ParticleRandom,
+    ) -> Result<bool> {
+        let Some((building, level)) = &self.building else {
+            return Ok(false);
+        };
+        let world = |[x, y, z]: [f32; 3]| transform_point(&self.owner, [-x, z, y]);
+        let start = world(from);
+        for surface in surfaces {
+            let mut end = world(*position);
+            let travel: [f32; 3] = std::array::from_fn(|i| end[i] - start[i]);
+            if travel.iter().any(|v| v.abs() > f32::EPSILON) {
+                let length = travel.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let radius = surface.collision_radius * size * self.scale;
+                end = std::array::from_fn(|i| end[i] + travel[i] / length * radius);
+            }
+            let hit = if surface.id == WALL_SURFACE {
+                building.edge_hit(*level, start, end)
+            } else {
+                let lift = surface.points.first().map_or(0., |p| p[0]);
+                building.level_hit(*level, end, lift)?
+            };
+            let Some(normal) = hit else { continue };
+            *position = from;
+            let probability = surface.death_probability;
+            if probability == 1. || probability != 0. && rng.unit() < f64::from(probability) {
+                return Ok(true);
+            }
+            let axis = |i: usize| (0..3).map(|j| self.owner[j][i] * normal[j]).sum::<f32>();
+            let normal = [-axis(0), axis(2), axis(1)];
+            let projection = (0..3).map(|i| velocity[i] * normal[i]).sum::<f32>();
+            for i in 0..3 {
+                let perpendicular = projection * normal[i];
+                let tangent = velocity[i] - perpendicular;
+                velocity[i] -=
+                    perpendicular * (1. + surface.bounce) + tangent * (1. - surface.slide);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests;

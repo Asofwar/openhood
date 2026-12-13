@@ -917,7 +917,7 @@ impl SavedSceneRenderer {
             Some((sources, _world_seconds)) => self.particles.prepare(
                 sources.particles,
                 lot_id,
-                lot,
+                (lot, &sims.particle_anchors),
                 &camera,
                 light,
                 (&self.device, &self.queue),

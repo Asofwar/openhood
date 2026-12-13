@@ -64,6 +64,19 @@ pub type ParticleVisitorV3 = extern "C" fn(*mut c_void, *const ParticlePacketV3)
 pub type VisitParticleFrameV3 = extern "C" fn(Option<ParticleVisitorV3>, *mut c_void) -> isize;
 pub const SYMBOL_V3: &[u8] = b"openhood_visit_particle_frame_v3\0";
 
+/// V3 followed by explicit world-space geometry for a ribbon segment.
+/// Sprites have `ribbon == 0` and ignore the quad.
+#[repr(C)]
+pub struct ParticlePacketV4 {
+    pub base: ParticlePacketV3,
+    pub ribbon: u8,
+    pub quad: oh_world::particles::RibbonQuad,
+}
+
+pub type ParticleVisitorV4 = extern "C" fn(*mut c_void, *const ParticlePacketV4);
+pub type VisitParticleFrameV4 = extern "C" fn(Option<ParticleVisitorV4>, *mut c_void) -> isize;
+pub const SYMBOL_V4: &[u8] = b"openhood_visit_particle_frame_v4\0";
+
 /// Publishes world-space eye XYZ and forward XYZ for the next live Swarm step.
 /// Returns one if the active reader accepted a finite, nonzero direction.
 pub type SetParticleViewV1 = extern "C" fn(f32, f32, f32, f32, f32, f32) -> i32;

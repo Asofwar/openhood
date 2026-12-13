@@ -2400,11 +2400,16 @@ impl OpenLot {
     pub fn particle_object_light(
         &self,
         owner: u64,
+        actor: Option<(u32, [f32; 3])>,
     ) -> Result<Option<oh_world::lot_lighting::InteriorObjectLight>, &'static str> {
         if !self.minspec_shaders {
             return Err("shader-profile");
         }
-        let (level, center) = self.objects.particle_light_anchor(owner)?;
+        // A live Sim supplies its current level and transformed model centre.
+        let (level, center) = match actor {
+            Some(anchor) => anchor,
+            None => self.objects.particle_light_anchor(owner)?,
+        };
         let job = self.lot_lighting.as_ref().ok_or("missing-lighting")?;
         let index = self
             .lot_lighting_lowest_level
@@ -2418,7 +2423,7 @@ impl OpenLot {
             return Ok(None);
         }
         let light = job
-            .object_light(index, room, center, Some(owner))
+            .object_light(index, room, center, actor.is_none().then_some(owner))
             .ok_or("pending-room-light")?;
         Ok(Some(light))
     }
@@ -3081,6 +3086,20 @@ mod camera_tests {
         let point = [0.5, 1., 0.5];
         let before = lot.interior_light_at(1, point).unwrap();
         let object = lot.interior_object_light_at(1, point, None).unwrap();
+        // Live actors have no static placement. Their attachments share the
+        // evaluated light at the transformed model centre on the active floor.
+        let minspec = lot.minspec_shaders;
+        lot.minspec_shaders = true;
+        assert_eq!(lot.particle_object_light(7, None), Err("missing-placement"));
+        assert_eq!(
+            lot.particle_object_light(7, Some((1, point))),
+            Ok(Some(object))
+        );
+        assert_eq!(
+            lot.particle_object_light(7, Some((2, point))),
+            Err("missing-level")
+        );
+        lot.minspec_shaders = minspec;
         let first_block = |lot: &OpenLot| {
             lot.lot_lighting
                 .as_ref()

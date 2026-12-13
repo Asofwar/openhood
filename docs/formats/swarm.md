@@ -32,7 +32,7 @@ row 4778. The emitter references the original image
 `00B2D882:00000000:794456948D5D8EF7` in FullBuild2. The asset loader
 decodes that image through the normal DDS path and retains its alpha
 and the original draw flags. The visual graph reader resolves particle,
-sound, nested visual, metaparticle and sequence commands. Rows of every
+sound, nested visual, metaparticle, sequence and ribbon commands. Rows of every
 other section are typed by the component reader below, but the graph
 does not use them yet.
 Non-image draw formats require further support.
@@ -130,7 +130,9 @@ overlapping particles on a readback target.
 The frame trace reports submitted particles, unsupported rows and active
 emitters lacking a resolved parent pose. A standalone scene renderer with
 no mounted managed world reports the native visitor as unavailable. Version
-one supplies the decoded base image level.
+one supplies the decoded base image level. Version four includes explicit
+four-corner segments for camera-facing ribbons. Each edge carries its own
+colour values. The draw mode selects either additive or source-over blending.
 
 ## Metaparticles and sequences
 
@@ -189,15 +191,14 @@ system in which each particle owns a running child visual.
   position.
 - **Collision.** Surfaces act only in detailed motion, after each
   substep's velocity update (`0x8FC411`), and only when the row sets
-  flag bit 12. Two world surfaces collide with building levels: the floor
-  and ceiling collider `0x058B6F45` (collide `0x9278B0`) and the level
-  floor `0x058B9734` (collide `0x927DB0`, used by `fishLobsterInactive`),
-  whose first point's X raises the floor (`0x928837`). On its first update
-  each registers the emitter's point with the building manager
-  (`0x6AD210`). That picks a level only for a point inside a building
-  between the level's height and the next. Off lots there is no level, so
-  both never collide. OpenHood reports an error for such an emitter on a
-  lot, because building levels are not modelled yet.
+  flag bit 12. The two building surfaces select a storey on the first
+  update. One tests the particle against the floor and ceiling. A nonzero
+  first point X sets a ceiling offset above the floor. The other tests
+  the step against wall edges in the storey's horizontal plane. Neither
+  collides outside a building. Metaparticles support both on a lot. A
+  hit restores the previous position and applies bounce and slide to
+  the updated velocity. Ordinary particle emitters still report an error
+  on a lot for these two surfaces.
 - **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
   edges. On the emitter's first update (`0x929630`) the corners go
   through the component placement as particles are born, and the normal
@@ -361,7 +362,7 @@ Kind-specific content:
   path, and the version 2–5 additions: an unnamed vector with a point list,
   a byte, a float and one scale applied to all axes.
 - Metaparticle (2): a 64-bit flag word, emission parameters, rate curve
-  with its period and cycle count (here a float), size, pitch, roll and
+  with its period and unsigned 32-bit cycle count, size, pitch, roll and
   heading curves with their variations and offsets, color and alpha with
   variations. Then the name of the visual started for each particle and
   the name of the visual started at its death, align mode, directional and

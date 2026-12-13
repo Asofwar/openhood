@@ -12,11 +12,12 @@ use oh_render::preview::{
     PreparedTexture, SceneLight,
 };
 use oh_scriptcore::particle_frame::{
-    ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, SetParticleViewV1, VisitParticleFrameV1,
-    VisitParticleFrameV2, VisitParticleFrameV3, SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2,
-    SYMBOL_V3,
+    ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, ParticlePacketV4, SetParticleViewV1,
+    VisitParticleFrameV1, VisitParticleFrameV2, VisitParticleFrameV3, VisitParticleFrameV4,
+    SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2, SYMBOL_V3, SYMBOL_V4,
 };
 use oh_ui::lot_data::viewer::OpenLot;
+use oh_world::particles::RibbonQuad;
 
 mod projection;
 use projection::Projection;
@@ -32,13 +33,16 @@ enum Reader {
     V1(VisitParticleFrameV1),
     V2(VisitParticleFrameV2),
     V3(VisitParticleFrameV3),
+    V4(VisitParticleFrameV4),
 }
 
 impl Source {
     pub(super) fn load(library: &libloading::Library) -> Result<Self> {
         // SAFETY: the ScriptCore DLL defines these versioned function signatures.
         unsafe {
-            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV3>(SYMBOL_V3) {
+            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV4>(SYMBOL_V4) {
+                Reader::V4(*visitor)
+            } else if let Ok(visitor) = library.get::<VisitParticleFrameV3>(SYMBOL_V3) {
                 Reader::V3(*visitor)
             } else if let Ok(visitor) = library.get::<VisitParticleFrameV2>(SYMBOL_V2) {
                 Reader::V2(*visitor)
@@ -80,7 +84,7 @@ impl SceneParticles {
         &mut self,
         source: Source,
         lot_id: u64,
-        lot: &OpenLot,
+        (lot, actors): (&OpenLot, &super::sims::ParticleAnchors),
         camera: &CameraView,
         light: SceneLight,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
@@ -108,7 +112,9 @@ impl SceneParticles {
                 // Resolve each rig once per frame, including a pending model or light.
                 rigs.borrow_mut()
                     .entry(parent)
-                    .or_insert_with(|| projection::attached_light(lot, parent, light))
+                    .or_insert_with(|| {
+                        projection::attached_light(lot, parent, actors.get(&parent).copied(), light)
+                    })
                     .0
             },
         };
@@ -211,6 +217,7 @@ impl Frame {
             Reader::V1(read) => read(Some(visit), context),
             Reader::V2(read) => read(Some(visit_v2), context),
             Reader::V3(read) => read(Some(visit_v3), context),
+            Reader::V4(read) => read(Some(visit_v4), context),
         };
         if let Some(error) = collector.error {
             return Err(error);
@@ -234,7 +241,7 @@ extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V1 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(packet, None, 0)
+        state.push(packet, None, 0, None)
     });
 }
 
@@ -242,7 +249,7 @@ extern "C" fn visit_v2(context: *mut c_void, packet: *const ParticlePacketV2) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V2 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(&packet.base, Some(packet), 0)
+        state.push(&packet.base, Some(packet), 0, None)
     });
 }
 
@@ -250,7 +257,27 @@ extern "C" fn visit_v3(context: *mut c_void, packet: *const ParticlePacketV3) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V3 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(&packet.base.base, Some(&packet.base), packet.attached_to)
+        state.push(
+            &packet.base.base,
+            Some(&packet.base),
+            packet.attached_to,
+            None,
+        )
+    });
+}
+
+extern "C" fn visit_v4(context: *mut c_void, packet: *const ParticlePacketV4) {
+    receive(context, |state| {
+        // SAFETY: the synchronous visitor borrows this V4 packet for one call.
+        let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
+        ensure!(packet.ribbon <= 1, "invalid native particle shape");
+        let v3 = &packet.base;
+        state.push(
+            &v3.base.base,
+            Some(&v3.base),
+            v3.attached_to,
+            (packet.ribbon == 1).then_some(&packet.quad),
+        )
     });
 }
 
@@ -274,6 +301,7 @@ impl Collector<'_> {
         packet: &ParticlePacketV1,
         v2: Option<&ParticlePacketV2>,
         parent: u64,
+        quad: Option<&RibbonQuad>,
     ) -> Result<()> {
         if packet.lot_id != 0 && self.lot_id != packet.lot_id {
             return Ok(());
@@ -326,8 +354,25 @@ impl Collector<'_> {
                 layout: PixelLayout::Rgba8,
             });
         }
+        let ribbon = if let Some(quad) = quad {
+            let mut vertices = [([0.; 3], [0.; 4]); 4];
+            for (i, vertex) in vertices.iter_mut().enumerate() {
+                let point = (self.local_position)(quad.corners[i], false)
+                    .context("invalid ribbon position")?;
+                ensure!(
+                    point.into_iter().chain(quad.colors[i]).all(f32::is_finite),
+                    "nonfinite native ribbon vertex"
+                );
+                *vertex = (point, quad.colors[i]);
+            }
+            Some(vertices)
+        } else {
+            None
+        };
         self.frame.sprites.push(ParticleSprite {
             key,
+            additive: packet.mode == 0xc4,
+            ribbon,
             position,
             size: packet.size,
             rotation: packet.rotation,
@@ -503,6 +548,64 @@ mod tests {
         for sprite in frame.sprites {
             assert_eq!(sprite.light, Some([0.1, 0.2, 0.3]));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v4_preserves_trail_vertices_and_mix_order_in_lot_space() -> Result<()> {
+        extern "C" fn mixed(
+            visitor: Option<oh_scriptcore::particle_frame::ParticleVisitorV4>,
+            context: *mut c_void,
+        ) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [255; 4];
+            let mut packet = ParticlePacketV4 {
+                base: ParticlePacketV3 {
+                    base: ParticlePacketV2 {
+                        base: sprite(&pixels),
+                        velocity: [0.; 3],
+                        velocity_stretch: 0.,
+                        align_mode: 0,
+                        emitter_axes: [[0.; 3]; 2],
+                    },
+                    attached_to: 15,
+                },
+                ribbon: 0,
+                quad: RibbonQuad::default(),
+            };
+            visit(context, &packet);
+            packet.base.base.base.mode = 0xc0;
+            packet.base.base.base.flags = 0;
+            packet.ribbon = 1;
+            packet.quad.corners = [[0., 0., 1.], [0., 1., 1.], [2., 0., 1.], [2., 1., 1.]];
+            packet.quad.colors = [[1.; 4], [1.; 4], [0.25; 4], [0.25; 4]];
+            visit(context, &packet);
+            packet.ribbon = 0;
+            visit(context, &packet);
+            for layer in [1, 3] {
+                packet.base.base.base.layer = layer;
+                visit(context, &packet);
+            }
+            5
+        }
+        let projection = Projection {
+            light_at: &|_, parent| (parent == 15).then_some([0.5; 3]),
+            ..projection()
+        };
+        let frame = Frame::read(Reader::V4(mixed), 1, false, projection, &|[x, y, z], _| {
+            Some([z + 1., y, -x])
+        })?
+        .context("missing mixed frame")?;
+        assert_eq!(frame.unsupported, 0);
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.sprites.len(), 5);
+        assert!(frame.sprites[0].additive);
+        assert!(!frame.sprites[1].additive && !frame.sprites[2].additive);
+        assert_eq!(frame.sprites[1].light, Some([0.5; 3]));
+        let strip = frame.sprites[1].ribbon.context("missing ribbon")?;
+        assert_eq!(strip[0], ([2., 0., 0.], [1.; 4]));
+        assert_eq!(strip[3], ([2., 1., -2.], [0.25; 4]));
+        assert!(frame.sprites[2].ribbon.is_none());
         Ok(())
     }
 
