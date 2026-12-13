@@ -3,6 +3,8 @@
 use anyhow::Result;
 use oh_formats::lot::RoofPiece;
 
+pub(crate) mod outline;
+
 #[cfg(native_stubs)]
 use {
     anyhow::ensure,

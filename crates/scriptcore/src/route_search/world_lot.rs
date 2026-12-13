@@ -462,6 +462,17 @@ impl LotView {
     pub(crate) fn floor_present(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
         // `cvttss2si`, kept as the signed byte of the tile coordinate.
         let tile = [point.x as i32 as i8 as i32, point.z as i32 as i8 as i32];
+        self.floor_in_sectors(tile, level, 15)
+    }
+
+    /// The floor query accepts a mask of sectors. Vertical shelter checks
+    /// ask for one, whereas the level search asks for the whole cell.
+    pub(crate) fn floor_in_sectors(
+        &self,
+        tile: [i32; 2],
+        level: i32,
+        sectors: u8,
+    ) -> Result<bool, Unsupported> {
         let ground = level == 0 && !self.houseboat;
         let border = i32::from(level == 0 && self.houseboat);
         let inside = (border..self.width as i32 - border).contains(&tile[0])
@@ -471,16 +482,17 @@ impl LotView {
         };
         let mask_bytes = self.mask.as_deref().ok_or(Unsupported)?;
         let mask = lot::floors::FloorMask::parse(mask_bytes).map_err(|_| Unsupported)?;
-        let covered = mask.sectors(tile, layer).unwrap_or(0) != 0;
+        let covered = mask.sectors(tile, layer).unwrap_or(0) & sectors != 0;
         if ground || !covered {
             return Ok(covered);
         }
         let pattern_bytes = self.patterns.as_deref().ok_or(Unsupported)?;
         let patterns = lot::floors::FloorPatterns::parse(pattern_bytes).map_err(|_| Unsupported)?;
         Ok((0..4).any(|sector| {
-            patterns
-                .pattern(tile, layer, sector)
-                .is_some_and(|p| p != 0)
+            sectors & (1 << sector) != 0
+                && patterns
+                    .pattern(tile, layer, sector)
+                    .is_some_and(|p| p != 0)
         }))
     }
 
