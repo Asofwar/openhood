@@ -49,7 +49,7 @@ fn road_kind(
     }
 }
 
-fn publish(registry: &Mutex<WindowRegistry>, sample: ScenePickV1) -> i32 {
+fn publish(registry: &Mutex<WindowRegistry>, mut sample: ScenePickV1) -> i32 {
     let pointer = sample.pointer;
     if pointer.scene != 1
         || !sample.world.into_iter().all(f32::is_finite)
@@ -60,6 +60,16 @@ fn publish(registry: &Mutex<WindowRegistry>, sample: ScenePickV1) -> i32 {
             .all(|(p, size)| size.is_finite() && (0.0..size).contains(&p))
     {
         return -1;
+    }
+    if sample.kind == kind::OBJECT {
+        if let Some((target, is_sim)) =
+            crate::saved_native_reader::swarm::pick_override(sample.object)
+        {
+            sample.object = target;
+            if is_sim {
+                sample.kind = kind::SIM;
+            }
+        }
     }
     let [x, _, z] = sample.world;
     // Finish spatial queries before locking the window tree. No road

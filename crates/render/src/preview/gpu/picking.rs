@@ -15,6 +15,8 @@ pub enum PickedGeometry {
     },
     /// Absolute index into the shared transform stream, including the batch offset.
     Instance(usize),
+    /// Full scene owner of a pick-only Swarm sprite.
+    Particle(u64),
 }
 
 /// Position in the renderer's scene space before conversion to game coordinates.
@@ -47,6 +49,7 @@ struct Pipelines {
     fullbright_surface: RenderPipeline,
     fullbright_instance: RenderPipeline,
     water: RenderPipeline,
+    particle: RenderPipeline,
 }
 
 impl ScenePicker {
@@ -108,11 +111,24 @@ impl ScenePicker {
     /// the readback. The pointer uses normalized coordinates from the upper left.
     pub fn submit(
         &mut self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        view: (&CameraView, [u32; 2], Option<&SceneProbe>),
+        scene: &SceneBatches<'_>,
+        cursor: [f32; 2],
+    ) -> Result<()> {
+        self.submit_with_particles(gpu, preview, view, scene, cursor, None)
+    }
+
+    /// Include dedicated Swarm pick masks in the same one-pixel depth pass.
+    pub fn submit_with_particles(
+        &mut self,
         (device, queue): (&Device, &Queue),
         preview: &PreviewRenderer,
         (camera, size, probe): (&CameraView, [u32; 2], Option<&SceneProbe>),
         scene: &SceneBatches<'_>,
         [u, v]: [f32; 2],
+        particles: Option<&ParticlePass>,
     ) -> Result<()> {
         ensure!(
             self.pending
@@ -174,6 +190,11 @@ impl ScenePicker {
                 probe: probe.and_then(SceneProbe::captured_cube).is_some(),
             };
             draw.scene(scene)?;
+            if let Some(particles) = particles {
+                particles.draw_masks(&mut draw.pass, &self.pipelines.particle, |owner| {
+                    register(draw.slots, PickedGeometry::Particle(owner))
+                })?;
+            }
         }
         let color = self.color.texture();
         encoder.copy_texture_to_buffer(
@@ -424,15 +445,13 @@ impl PickDraw<'_, '_> {
             return Ok(());
         }
         let instances = match stream {
-            Stream::Surface(index) => {
-                self.slots.push(PickedGeometry::Surface {
+            Stream::Surface(index) => register(
+                self.slots,
+                PickedGeometry::Surface {
                     index: *index,
                     part,
-                });
-                let slot = u32::try_from(self.slots.len())?;
-                ensure!(slot < INSTANCE, "surface pick key overflow");
-                slot..slot + 1
-            }
+                },
+            )?,
             Stream::Instances(instances) => {
                 ensure!(instances.end <= INSTANCE, "instance pick key overflow");
                 instances.clone()
@@ -441,6 +460,13 @@ impl PickDraw<'_, '_> {
         self.pass.draw_indexed(range.clone(), 0, instances);
         Ok(())
     }
+}
+
+fn register(slots: &mut Vec<PickedGeometry>, geometry: PickedGeometry) -> Result<Range<u32>> {
+    slots.push(geometry);
+    let slot = u32::try_from(slots.len())?;
+    ensure!(slot < INSTANCE, "scene pick key overflow");
+    Ok(slot..slot + 1)
 }
 
 impl Pipelines {
@@ -464,7 +490,8 @@ impl Pipelines {
         };
         let regular = layout(&preview.material_layout);
         let sea = layout(&preview.sea_layout);
-        let pipeline = |layout, vertex, fragment, count| {
+        let particle = layout(&ParticlePass::atlas_layout(device));
+        let pipeline = |layout, vertex, fragment, buffers: &[Option<VertexBufferLayout<'_>>]| {
             device.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(fragment),
                 layout: Some(layout),
@@ -472,7 +499,7 @@ impl Pipelines {
                     module: &shader,
                     entry_point: Some(vertex),
                     compilation_options: Default::default(),
-                    buffers: &vertex_layouts(true)[..count],
+                    buffers,
                 },
                 primitive: PrimitiveState::default(),
                 depth_stencil: Some(DepthStencilState {
@@ -497,14 +524,23 @@ impl Pipelines {
                 cache: None,
             })
         };
+        let meshes = vertex_layouts(true);
+        let mesh =
+            |layout, vertex, fragment, count| pipeline(layout, vertex, fragment, &meshes[..count]);
         Self {
-            surface: pipeline(&regular, "pick_surface", "pick_material", 1),
-            baked: pipeline(&regular, "pick_surface", "pick_baked", 1),
-            instance: pipeline(&regular, "pick_instance", "pick_material", 2),
-            atlas: pipeline(&regular, "pick_atlas", "pick_material", 3),
-            fullbright_surface: pipeline(&regular, "pick_surface", "pick_fullbright", 1),
-            fullbright_instance: pipeline(&regular, "pick_instance", "pick_fullbright", 2),
-            water: pipeline(&sea, "pick_sea", "pick_water", 1),
+            surface: mesh(&regular, "pick_surface", "pick_material", 1),
+            baked: mesh(&regular, "pick_surface", "pick_baked", 1),
+            instance: mesh(&regular, "pick_instance", "pick_material", 2),
+            atlas: mesh(&regular, "pick_atlas", "pick_material", 3),
+            fullbright_surface: mesh(&regular, "pick_surface", "pick_fullbright", 1),
+            fullbright_instance: mesh(&regular, "pick_instance", "pick_fullbright", 2),
+            water: mesh(&sea, "pick_sea", "pick_water", 1),
+            particle: pipeline(
+                &particle,
+                "pick_sprite",
+                "pick_mask",
+                &[Some(ParticlePass::vertex_layout())],
+            ),
         }
     }
 }

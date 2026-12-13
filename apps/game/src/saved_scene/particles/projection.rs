@@ -48,9 +48,9 @@ impl Projection<'_> {
                 ),
             );
         };
-        // Bit 0 selects Particle instead of ParticleLight. Bit 5 does not
-        // suppress the main colour pass, which is the only one drawn here.
+        // PickParticle samples the texture alpha without applying a light rig.
         let light = match p.flags {
+            0x80 if p.mode == 0xc0 => None,
             1 | 0x21 => None,
             0 => match (self.light_at)(position, parent) {
                 Some(rgb) => Some(rgb),

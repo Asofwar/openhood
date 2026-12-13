@@ -18,6 +18,8 @@ pub struct Effect {
     pub hidden: bool,
     /// The last colour scale sent to the effect (Swarm parameter 6).
     pub color_scale: Option<[f32; 3]>,
+    /// A nonzero GUID is resolved in the scene when picking, even before playback.
+    pub pick_overrider: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +37,7 @@ impl Effect {
             hide_events: 0,
             hidden: false,
             color_scale: None,
+            pick_overrider: 0,
         }
     }
 
@@ -150,6 +153,13 @@ impl NativeObjects {
         self.bump_revision();
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.color_scale = Some(scale);
+        Some(())
+    }
+
+    pub fn set_effect_pick_overrider(&mut self, guid: u64, target: u64) -> Option<()> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world.get_mut::<Effect>(entity)?.pick_overrider = target;
+        self.bump_revision();
         Some(())
     }
 

@@ -127,6 +127,36 @@ pub(crate) fn set_color_scale(guid: u64, scale: [f32; 3]) -> i8 {
     0
 }
 
+pub(crate) fn set_pick_overrider(guid: u64, target: u64) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    if reader
+        .world
+        .set_effect_pick_overrider(guid, target)
+        .is_some()
+    {
+        return 1;
+    }
+    mark_unrestored(reader, guid, "Swarm_SetPickOverriderId");
+    0
+}
+
+/// Resolve a single hop against the current scene before locking the window.
+pub(crate) fn pick_override(guid: u64) -> Option<(u64, bool)> {
+    let readers = READERS.lock().ok()?;
+    let world = &readers.active.as_ref()?.world;
+    let target = world.effect(guid)?.pick_overrider;
+    if target == 0 {
+        return None;
+    }
+    let object = world.get(world.handle_for_guid(target)?)?;
+    Some((target, object.spatial.sim))
+}
+
 pub(crate) fn set_auto_destroy(guid: u64, enabled: bool) {
     let Ok(mut readers) = READERS.lock() else {
         return;

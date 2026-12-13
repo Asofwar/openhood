@@ -3009,8 +3009,13 @@ impl OpenLot {
                 },
             ),
         )?;
-        self.picking
-            .submit(gpu, preview, (camera, target.size, probe), &batches)?;
+        self.picking.submit(
+            gpu,
+            preview,
+            (camera, target.size, probe),
+            &batches,
+            particles,
+        )?;
         let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
             actors_drawn,

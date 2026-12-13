@@ -138,9 +138,10 @@ impl SceneParticles {
         let draws = self
             .models
             .prepare(lot.asset_vfs(), (device, queue, preview), &mut frame)?;
+        let submitted = frame.sprites.len() + frame.masks.len() + draws.len();
         self.telemetry = FrameTelemetry {
             available: true,
-            submitted: frame.sprites.len() + draws.len(),
+            submitted,
             unsupported: frame.unsupported,
             unresolved: frame.unresolved_emitters,
         };
@@ -160,14 +161,20 @@ impl SceneParticles {
                 let _ = writeln!(out, "PARTICLE_LOT lot={lot_id:016X} owner={owner:016X} primary={texture:016X} supported={supported} count={count}");
             }
         }
-        if frame.sprites.is_empty() && draws.is_empty() {
-            self.gpu = None;
+        if submitted == 0 && self.gpu.is_none() {
             return Ok(None);
         }
         let gpu = self.gpu.get_or_insert_with(|| ParticlePass::new(device));
         gpu.prepare_models(device, queue, draws)?;
-        gpu.prepare(device, queue, camera, &frame.sprites, &frame.images)?;
-        Ok(Some(gpu))
+        gpu.prepare_with_masks(
+            device,
+            queue,
+            camera,
+            &frame.sprites,
+            &frame.masks,
+            &frame.images,
+        )?;
+        Ok((submitted != 0).then_some(gpu))
     }
 
     pub(super) fn report_completed(&mut self, lot_id: u64) {
@@ -191,6 +198,7 @@ impl SceneParticles {
 struct Frame {
     traced: BTreeMap<(u64, u64, bool), usize>,
     sprites: Vec<ParticleSprite>,
+    masks: Vec<(u64, ParticleSprite)>,
     models: Vec<models::Placed>,
     images: BTreeMap<(u32, u32, u64), PreparedTexture>,
     unsupported: usize,
@@ -382,7 +390,7 @@ impl Collector<'_> {
         } else {
             None
         };
-        self.frame.sprites.push(ParticleSprite {
+        let sprite = ParticleSprite {
             key,
             additive: packet.mode == 0xc4,
             ribbon,
@@ -393,7 +401,12 @@ impl Collector<'_> {
             light: draw.light,
             uv: packet.uv,
             color: packet.color,
-        });
+        };
+        if packet.flags & 0x80 != 0 {
+            self.frame.masks.push((packet.owner, sprite));
+        } else {
+            self.frame.sprites.push(sprite);
+        }
         Ok(())
     }
 }
@@ -474,6 +487,50 @@ mod tests {
         let sprite = &frame.sprites[0];
         assert_eq!(sprite.position, [0., 2., 3.]);
         assert_eq!(frame.images[&sprite.key].data, [200, 100, 50, 150]);
+        Ok(())
+    }
+
+    #[test]
+    fn picking_preserves_owner_and_emitter_axes_without_lighting_or_color() -> Result<()> {
+        extern "C" fn masks(visitor: Option<ParticleVisitorV2>, context: *mut c_void) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [11, 22, 33, 44];
+            let mut base = sprite(&pixels);
+            base.flags = 0x80;
+            base.owner = (1 << 56) | 9;
+            base.mode = 0xc0;
+            base.rotation = 1.2;
+            let mut packet = ParticlePacketV2 {
+                base,
+                velocity: [0.; 3],
+                velocity_stretch: 0.,
+                align_mode: 1,
+                emitter_axes: [[0., 0., 1.], [0., 1., 0.]],
+            };
+            visit(context, &packet);
+            packet.base.owner = 9;
+            visit(context, &packet);
+            packet.base.flags |= 0x4000;
+            visit(context, &packet);
+            3
+        }
+        let mut view = projection();
+        view.local_vector = &|p| glam::Vec3::new(p.z, p.y, -p.x);
+        let frame = Frame::read(Reader::V2(masks), 1, false, view, &|p, _| Some(p))?
+            .context("expected masks")?;
+        assert!(frame.sprites.is_empty());
+        assert_eq!(frame.unsupported, 1);
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.masks.len(), 2);
+        assert_eq!(frame.masks[0].0, (1 << 56) | 9);
+        assert_eq!(frame.masks[1].0, 9);
+        let mask = &frame.masks[0].1;
+        assert_eq!(mask.rotation, 1.2);
+        assert_eq!(
+            mask.velocity_basis.as_ref().unwrap().axes,
+            [[1., 0., 0.], [0., 1., 0.]]
+        );
+        assert_eq!(mask.light, None);
         Ok(())
     }
 

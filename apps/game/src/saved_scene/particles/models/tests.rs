@@ -171,6 +171,7 @@ fn installed_beetle_animates_in_the_lot_color_pass() -> Result<()> {
         adapter.get_info().name
     );
     assert!(visible > 100 && moved > 10);
+    check_pick_masks((&device, &queue, &preview), &renderer, &child)?;
     if let Some(dir) = env::var_os("OPENHOOD_TEST_SWARM_OUTPUT").map(PathBuf::from) {
         std::fs::create_dir_all(&dir)?;
         for (name, pixels) in [("beetle", first), ("beetle-next", later)] {
@@ -183,5 +184,145 @@ fn installed_beetle_animates_in_the_lot_color_pass() -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+fn check_pick_masks(
+    (device, queue, preview): Gpu<'_>,
+    renderer: &SceneRenderer,
+    child: &oh_assets::swarm::LoadedParticleEffect,
+) -> Result<()> {
+    use oh_render::preview::{
+        ParticleSprite, PickedGeometry, PixelLayout, PreparedTexture, ScenePicker, StaticBatch,
+    };
+    use oh_render::terrain::TerrainGrid;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let emitter = child
+        .effect
+        .emitters
+        .iter()
+        .find(|e| e.draw.flags == 0x80)
+        .context("mask")?;
+    let authored = child
+        .textures
+        .get(&emitter.draw.primary)
+        .context("mask texture")?;
+    let real = (
+        authored.key.type_id,
+        authored.key.group,
+        authored.key.instance,
+    );
+    let atlas = (types::DDS, 0, 77);
+    let images = BTreeMap::from([
+        (
+            real,
+            PreparedTexture {
+                data: authored.rgba8.clone(),
+                size: authored.dimensions,
+                row_pitch: authored.dimensions[0] * 4,
+                layout: PixelLayout::Rgba8,
+            },
+        ),
+        (
+            atlas,
+            PreparedTexture {
+                data: vec![255, 255, 255, 0, 255, 255, 255, 128],
+                size: [2, 1],
+                row_pitch: 8,
+                layout: PixelLayout::Rgba8,
+            },
+        ),
+    ]);
+    let gpu = (device, queue);
+    let target = RenderTarget::new(device, [65; 2]);
+    let camera = CameraView::look_at([2., 5., 2.], [2., 0., 2.], 1., [0.1, 100.])?;
+    let floor = TerrainGrid::new([1; 2], 4., &[0.; 4])?.mesh(1)?;
+    let mesh = preview.upload(
+        device,
+        &floor,
+        &preview.upload_images(device, queue, &[]),
+        &[None],
+    )?;
+    let scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &mesh,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let mut particles = ParticlePass::new(device);
+    let mut picker = ScenePicker::new(device, preview);
+    finish_gpu_work(device, validation)?;
+    let mut probe = |masks: &[(u64, ParticleSprite)]| -> Result<_> {
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        particles.prepare_with_masks(device, queue, &camera, &[], masks, &images)?;
+        renderer.draw_with_particles(
+            gpu,
+            preview,
+            &target,
+            (&camera, 0., None, None),
+            &scene,
+            (
+                SceneLight {
+                    shadows: false,
+                    ..Default::default()
+                },
+                Some(&particles),
+            ),
+        )?;
+        picker.submit_with_particles(
+            gpu,
+            preview,
+            (&camera, target.size, None),
+            &scene,
+            [0.5; 2],
+            Some(&particles),
+        )?;
+        finish_gpu_work(device, validation)?;
+        Ok((
+            picker.sample()?.context("floor or mask")?,
+            readback(gpu, &target)?,
+        ))
+    };
+    let mask = |key, height, alpha, uv| ParticleSprite {
+        key,
+        position: [2., height, 2.],
+        size: [0.5; 2],
+        rotation: 0.25,
+        velocity_basis: Some(oh_render::preview::ParticleVelocityBasis {
+            axes: [[-1., 0., 0.], [0., 0., 1.]],
+            velocity: [0.; 3],
+            stretch: 0.,
+        }),
+        uv,
+        color: [1., 1., 1., alpha],
+        light: None,
+        additive: false,
+        ribbon: None,
+    };
+    let (ground, empty) = probe(&[])?;
+    assert!(matches!(ground.geometry, PickedGeometry::Surface { .. }));
+    let owner = (1u64 << 56) | 7;
+    let first = [0., 0., 1., 1.];
+    let mut masks = [
+        (owner, mask(real, 1., 1., first)),
+        (7, mask(real, 0.5, 1., first)),
+    ];
+    let (hit, color) = probe(&masks)?;
+    assert_eq!(hit.geometry, PickedGeometry::Particle(owner));
+    assert!((hit.position[1] - 1.).abs() < 1e-4);
+    assert_eq!(color, empty);
+    masks.swap(0, 1);
+    assert_eq!(probe(&masks)?.0, hit);
+    let left = [0., 0., 0.5, 1.];
+    let right = [0.5, 0., 1., 1.];
+    for (y, alpha, uv) in [(-0.5, 1., right), (1., 1., left), (1., 0.19, right)] {
+        assert_eq!(probe(&[(owner, mask(atlas, y, alpha, uv))])?.0, ground);
+    }
+    assert_eq!(
+        probe(&[(owner, mask(atlas, 1., 0.21, right))])?.0.geometry,
+        PickedGeometry::Particle(owner)
+    );
+    assert_eq!(probe(&[])?.0, ground);
     Ok(())
 }

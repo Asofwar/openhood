@@ -26,6 +26,19 @@ fn pick_vertex(v: VertexOutput, key: u32) -> PickVertex {
 }
 
 @vertex
+fn pick_sprite(
+    @location(0) position: vec4<f32>, @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>, @builtin(instance_index) slot: u32,
+) -> PickVertex {
+    var v: VertexOutput;
+    v.position = view_projection * position;
+    v.world = position.xyz;
+    v.uv = uv;
+    v.secondary_uv = vec2(color.a, 0.0);
+    return pick_vertex(v, slot);
+}
+
+@vertex
 fn pick_surface(
     @location(0) position: vec3<f32>, @location(2) uv: vec2<f32>,
     @builtin(instance_index) slot: u32,
@@ -80,6 +93,14 @@ fn picked(v: PickVertex) -> vec4<u32> {
     if denominator == 0.0 { discard; }
     let distance = dot(normal, v.world - eye) / denominator;
     return vec4(bitcast<vec3<u32>>(eye + ray * distance), v.key);
+}
+
+@fragment
+fn pick_mask(v: PickVertex) -> @location(0) vec4<u32> {
+    let alpha = textureSample(diffuse, diffuse_sampler, v.uv).a * v.secondary.x;
+    let hit = picked(v);
+    if alpha < 0.1 { discard; }
+    return hit;
 }
 
 @fragment

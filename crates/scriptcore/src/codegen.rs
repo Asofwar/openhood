@@ -2086,6 +2086,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::swarm::set_color_scale(_arg0, crate::native::read_vector3(_arg1.0))",
             ),
+            ("ScriptCore.VisualEffect", "Swarm_SetPickOverriderId") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u64")],
+                "crate::saved_native_reader::swarm::set_pick_overrider(_arg0, _arg1)",
+            ),
             ("ScriptCore.VisualEffect", "Swarm_HasEffectStarted") => (
                 Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::swarm::has_started(_arg0)",
             ),

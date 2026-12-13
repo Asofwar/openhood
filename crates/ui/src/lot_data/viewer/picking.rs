@@ -120,6 +120,7 @@ impl ScenePicking {
         preview: &PreviewRenderer,
         view: (&CameraView, [u32; 2], Option<&SceneProbe>),
         batches: &SceneBatches<'_>,
+        particles: Option<&oh_render::preview::ParticlePass>,
     ) -> Result<()> {
         let Some(cursor) = self.cursor.take() else {
             return Ok(());
@@ -133,7 +134,7 @@ impl ScenePicking {
         let picker = self
             .picker
             .get_or_insert_with(|| ScenePicker::new(gpu.0, preview));
-        picker.submit(gpu, preview, view, batches, cursor)?;
+        picker.submit_with_particles(gpu, preview, view, batches, cursor, particles)?;
         self.submitted_eye = Some(view.0.eye());
         Ok(())
     }
@@ -182,6 +183,7 @@ impl OpenLot {
         let state = &self.picking;
         let signed = |level| self.lot_lighting_lowest_level.checked_add_unsigned(level);
         Some(match geometry {
+            PickedGeometry::Particle(owner) => (Kind::Object, owner, None),
             PickedGeometry::Instance(index) => {
                 let (owner, level) = self.objects.pick_owner(*state.placements.get(index)?)?;
                 (Kind::Object, owner, signed(level))

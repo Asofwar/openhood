@@ -106,6 +106,79 @@ fn hover(registry: &Mutex<WindowRegistry>, handle: u32) -> LivePointerV1 {
 }
 
 #[test]
+fn particle_pick_resolves_one_live_override_per_sample() -> anyhow::Result<()> {
+    use crate::saved_native_reader::{destroy_dynamic, swarm, SavedNativeReader, TEST_WORLD};
+    use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeSpatialComponents};
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sim = (1u64 << 41) | 93;
+    let world = NativeObjects::from_saved([NativeObjectState {
+        guid: sim,
+        group: 7,
+        group_origin: [0.; 3],
+        group_heading: 0.,
+        destination_frame: None,
+        spatial: NativeSpatialComponents {
+            sim: true,
+            ..Default::default()
+        },
+        lighting_dimmer: None,
+        sacs: false,
+        audio: false,
+        catalog: None,
+        preset: None,
+        visual: None,
+        slot_resource: None,
+        managed_record: None,
+        location: None,
+        transform: None,
+    }])?;
+    let _reader = SavedNativeReader::mount(world, [], vec![], 7, vec![], Default::default(), None)?;
+    let registry = Mutex::new(WindowRegistry::new());
+    let scene = init_scene_with(&registry, &|_| {}, 640, 480).unwrap();
+    let effect = swarm::create(Some("source".into()));
+    let target = swarm::create(Some("target".into()));
+    assert!(target > u64::from(u32::MAX));
+    let sample = ScenePickV1 {
+        pointer: hover(&registry, scene),
+        kind: kind::OBJECT,
+        object: effect,
+        world: [1., 2., 3.],
+        cas_id: -1,
+    };
+    let pick = || {
+        assert_eq!(publish(&registry, sample), 1);
+        let hit = read(&registry, scene);
+        assert_eq!(hit.world, sample.world);
+        assert_eq!(hit.kind, kind::OBJECT);
+        hit.object
+    };
+    assert_eq!(pick(), effect);
+    assert_eq!(swarm::set_pick_overrider(0, target), 0);
+    assert_eq!(swarm::set_pick_overrider(effect, target ^ (1 << 33)), 1);
+    assert_eq!(pick(), effect);
+    assert_eq!(swarm::set_pick_overrider(effect, target), 1);
+    assert_eq!(swarm::set_pick_overrider(target, effect), 1);
+    assert_eq!(pick(), target);
+    assert_eq!(swarm::set_pick_overrider(effect, 0), 1);
+    assert_eq!(pick(), effect);
+    assert_eq!(swarm::set_pick_overrider(effect, target), 1);
+    assert_eq!(pick(), target);
+    assert_eq!(destroy_dynamic(target), Some(false));
+    assert_eq!(read(&registry, scene).object, target);
+    assert_eq!(pick(), effect);
+    assert_eq!(swarm::set_pick_overrider(sim, effect), 0);
+    assert_eq!(swarm::set_pick_overrider(effect, sim), 1);
+    assert_eq!(publish(&registry, sample), 1);
+    let hit = read(&registry, scene);
+    assert_eq!(hit.object, sim);
+    assert_eq!(hit.kind, kind::SIM);
+    assert_eq!(hit.world, sample.world);
+    Ok(())
+}
+
+#[test]
 fn the_displayed_sample_replaces_the_previous_hit_even_when_the_ray_misses() {
     let registry = Mutex::new(WindowRegistry::new());
     let scene = init_scene_with(&registry, &|_| {}, 640, 480).unwrap();
