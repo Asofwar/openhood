@@ -3,7 +3,7 @@ use super::*;
 use crate::route_search::world_lot::tests::lot_package;
 use oh_formats::lot;
 
-fn building() -> Result<Building> {
+pub(in super::super) fn building() -> Result<Building> {
     let package = lot_package(0., [1, 2]);
     let mut writer = oh_dbpf::PackageWriter::new();
     for entry in package.entries() {

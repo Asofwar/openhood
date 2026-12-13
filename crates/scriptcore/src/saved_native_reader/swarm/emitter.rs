@@ -27,7 +27,7 @@ use super::meta::{
     box_sample, child_pose, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus,
     transform_point, velocity_frame, Child, Frame, Walk,
 };
-use super::surface::{reflect, LEVEL_FLOOR_SURFACE, PLANE_SURFACE, WALL_SURFACE};
+use super::surface::{Surfaces, LEVEL_FLOOR_SURFACE, PLANE_SURFACE, WALL_SURFACE};
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
 const STEP: f32 = 0.01;
@@ -206,12 +206,11 @@ pub(super) struct Emitter {
     walk: Walk,
     /// The frame of the last update, used to draw.
     frame: Option<Frame>,
-    /// Set once the surfaces are placed (`0x8FF5B4`, flag `+0x1F8`).
-    surfaces_resolved: bool,
-    planes: Vec<Plane>,
+    /// Registration is stable for the lifetime of this emitter.
+    surfaces: Option<Surfaces>,
     /// The death visual of each authored surface, resolved up front.
     surface_deaths: Vec<Option<Arc<LoadedParticleEffect>>>,
-    /// Particles a plane killed this update: where, and which plane.
+    /// Contact position and authored surface for particles killed this update.
     struck: Vec<([f32; 3], usize)>,
     /// Death visuals started at struck particles, which TS3W leaves to run
     /// on their own (`0x92B510`).
@@ -268,8 +267,7 @@ impl Emitter {
             particles: Vec::new(),
             walk: Walk::default(),
             frame: None,
-            surfaces_resolved: false,
-            planes: Vec::new(),
+            surfaces: None,
             surface_deaths,
             struck: Vec::new(),
             lingering: Vec::new(),
@@ -439,24 +437,13 @@ impl Emitter {
         if e.flags & EMITTER_WALK != 0 {
             self.walk.apply(&mut self.force);
         }
-        if e.flags & SURFACES != 0 && !self.surfaces_resolved {
-            for (index, surface) in e.environment.surfaces.iter().enumerate() {
-                if surface.id == PLANE_SURFACE {
-                    self.planes.push(Plane::new(surface, index, frame));
-                    continue;
-                }
-                let world = child_pose(frame.pose, &frame.local).map(|row| row[3]);
-                ensure!(
-                    host.lot_at(world)? == 0,
-                    "particle floor collision on a lot is not modelled"
-                );
-            }
-            self.surfaces_resolved = true;
+        if e.flags & SURFACES != 0 && self.surfaces.is_none() {
+            self.surfaces = Some(Surfaces::resolve(frame, &e.environment.surfaces, host)?);
         }
         let mut index = self.particles.len();
         while index > 0 {
             index -= 1;
-            if !self.step(index, dt, frame) {
+            if !self.step(index, dt, frame, rng)? {
                 let particle = self.particles.remove(index);
                 self.retire(particle);
             }
@@ -516,30 +503,36 @@ impl Emitter {
     }
 
     /// One particle step by its physics; `false` once it has died.
-    fn step(&mut self, index: usize, dt: f32, frame: &Frame) -> bool {
+    fn step(
+        &mut self,
+        index: usize,
+        dt: f32,
+        frame: &Frame,
+        rng: &mut ParticleRandom,
+    ) -> Result<bool> {
         let effect = self.effect.clone();
         let e = &effect.emitters[self.index];
         let force = self.force;
         let (attractor, weight) = (self.attractor, self.attractor_weight);
-        let planes = &self.planes;
         let particle = &mut self.particles[index];
         let motion = Motion {
             force,
             attractor,
             weight,
-            planes,
+            surfaces: self.surfaces.as_ref(),
+            rng,
             size: self.draw_size,
             struck: &mut self.struck,
         };
         match e.physics_type {
-            2 => path_step(e, particle, dt, &frame.local),
+            2 => Ok(path_step(e, particle, dt, &frame.local)),
             1 => detailed(e, particle, dt, motion, frame),
             _ if e.drag * dt > 0.05 => detailed(e, particle, dt, motion, frame),
             _ => {
                 // `0x8F3520`: one trapezoidal step.
                 particle.age += dt;
                 if particle.age >= particle.lifetime {
-                    return false;
+                    return Ok(false);
                 }
                 let damping = 1. - e.drag * dt;
                 for axis in 0..3 {
@@ -548,7 +541,7 @@ impl Emitter {
                     particle.velocity[axis] = after;
                     particle.position[axis] += (after + before) * 0.5 * dt;
                 }
-                true
+                Ok(true)
             }
         }
     }
@@ -604,7 +597,7 @@ impl Emitter {
         }
         self.particles.push(particle);
         let index = self.particles.len() - 1;
-        if !self.step(index, age, frame) {
+        if !self.step(index, age, frame, rng)? {
             let particle = self.particles.remove(index);
             self.retire(particle);
         }
@@ -936,7 +929,8 @@ struct Motion<'a> {
     force: [f32; 3],
     attractor: [f32; 3],
     weight: f32,
-    planes: &'a [Plane],
+    surfaces: Option<&'a Surfaces>,
+    rng: &'a mut ParticleRandom,
     /// The emitter's draw size multiplier, which scales collision radii.
     size: f32,
     struck: &'a mut Vec<([f32; 3], usize)>,
@@ -944,24 +938,19 @@ struct Motion<'a> {
 
 /// A placed quad shared by particle and metaparticle emitters.
 pub(super) struct Plane {
-    /// The authored surface, which names the death visual.
-    surface: usize,
     normal: [f32; 3],
     offset: f32,
     corners: [[f32; 3]; 4],
     axis: usize,
     /// The authored radius times the owner's world scale (`+0x110`).
     radius: f32,
-    bounce: f32,
-    slide: f32,
-    kills: bool,
 }
 
 impl Plane {
     /// The quad spans a corner and two edges; the normal is the edges' cross
     /// product. Both go through the component placement, as particles are
     /// born.
-    pub(super) fn new(surface: &oh_formats::swarm::Surface, index: usize, frame: &Frame) -> Self {
+    pub(super) fn new(surface: &oh_formats::swarm::Surface, frame: &Frame) -> Self {
         let local = &frame.local;
         let [p, u, v] = [surface.points[0], surface.points[1], surface.points[2]];
         let corner = |a: f32, b: f32| -> [f32; 3] {
@@ -995,15 +984,11 @@ impl Plane {
             2
         };
         Self {
-            surface: index,
             normal,
             offset,
             corners,
             axis,
             radius: surface.collision_radius * split(&frame.pose).1,
-            bounce: surface.bounce,
-            slide: surface.slide,
-            kills: surface.death_probability == 1.,
         }
     }
 
@@ -1054,27 +1039,6 @@ impl Plane {
         *position = self.hit(from, *position, self.radius * size)?;
         Some(self.normal)
     }
-
-    /// A hit particle stops at the surface, then dies or bounces
-    /// off it with the normal part scaled by `1 + bounce` and the tangential
-    /// part by `1 - slide`.
-    fn collide(
-        &self,
-        from: [f32; 3],
-        particle: &mut Particle,
-        size: f32,
-        struck: &mut Vec<([f32; 3], usize)>,
-    ) -> bool {
-        let Some(normal) = self.contact(from, &mut particle.position, size) else {
-            return true;
-        };
-        if self.kills {
-            struck.push((particle.position, self.surface));
-            return false;
-        }
-        reflect(&mut particle.velocity, normal, self.bounce, self.slide);
-        true
-    }
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -1088,18 +1052,19 @@ fn detailed(
     dt: f32,
     motion: Motion,
     frame: &Frame,
-) -> bool {
+) -> Result<bool> {
     let Motion {
         force,
         attractor,
         weight,
-        planes,
+        surfaces,
+        rng,
         size,
         struck,
     } = motion;
     particle.age += dt;
     if particle.age >= particle.lifetime {
-        return false;
+        return Ok(false);
     }
     // Without its own origin the attractor is compared with the particle
     // offset by the owner's world position (`0x8FC301`).
@@ -1125,7 +1090,7 @@ fn detailed(
             if squared > 0. {
                 let distance = squared.sqrt();
                 if e.attractor.kill_range > distance {
-                    return false;
+                    return Ok(false);
                 }
                 let t = (distance / e.attractor.range).min(1.);
                 let strength = sample(&e.attractor.strength, t, 0.) * weight;
@@ -1138,22 +1103,24 @@ fn detailed(
         for axis in 0..3 {
             particle.velocity[axis] = (particle.velocity[axis] + f[axis] * h) * damping;
         }
-        // `0x8FC411`: building-level surfaces never collide off lots
-        // (checked on the first update), so only planes act here.
-        if e.flags & SURFACES != 0 {
-            // `0x8F3DDA`: radii scale with the particle's drawn size.
+        if let Some(surfaces) = surfaces {
             let t = particle.age / particle.lifetime;
             let size = sample(&e.size, t, 1.) * particle.size * size;
-            if !planes
-                .iter()
-                .all(|p| p.collide(from, particle, size, struck))
-            {
-                return false;
+            if let Some(index) = surfaces.collide(
+                &e.environment.surfaces,
+                from,
+                &mut particle.position,
+                &mut particle.velocity,
+                size,
+                rng,
+            )? {
+                struck.push((particle.position, index));
+                return Ok(false);
             }
         }
         remaining -= h;
         if remaining <= 0. {
-            return true;
+            return Ok(true);
         }
     }
 }
@@ -1891,26 +1858,9 @@ mod tests {
         }
     }
 
-    fn moving(position: [f32; 3], velocity: [f32; 3]) -> Particle {
-        Particle {
-            age: 0.,
-            lifetime: 10.,
-            frame: 0,
-            position,
-            velocity,
-            size: 1.,
-            aspect: 1.,
-            rotation: 1.,
-            alpha: 1.,
-            color: [1.; 3],
-            axis: [0.; 3],
-            heading: NO_HEADING,
-        }
-    }
-
     #[test]
     fn a_plane_is_hit_only_inside_its_quad_and_against_its_normal() {
-        let plane = Plane::new(&lid(1.), 0, &FRAME);
+        let plane = Plane::new(&lid(1.), &FRAME);
         assert_eq!(plane.normal, [0., 0., -1.]);
         assert_eq!(plane.axis, 2);
         assert_eq!(
@@ -1935,20 +1885,83 @@ mod tests {
     }
 
     #[test]
-    fn a_plane_kills_or_bounces_a_hit_particle() {
-        let mut struck = Vec::new();
-        let mut particle = moving([0., 0., 0.6], [0.3, 0., 1.]);
-        let plane = Plane::new(&lid(1.), 3, &FRAME);
-        assert!(!plane.collide([0., 0., 0.4], &mut particle, 1., &mut struck));
-        assert_eq!(struck, [([0., 0., 0.5], 3)]);
-        let mut particle = moving([0., 0., 0.6], [0.3, 0., 1.]);
-        let plane = Plane::new(&lid(0.), 0, &FRAME);
-        assert!(plane.collide([0., 0., 0.4], &mut particle, 1., &mut struck));
-        assert_eq!(struck.len(), 1);
-        assert_eq!(particle.position, [0., 0., 0.5]);
-        // Slide 1 keeps the tangential part; bounce 0.5 reverses half the
-        // normal part.
-        assert_eq!(particle.velocity, [0.3, 0., -0.5]);
+    fn a_plane_kills_or_bounces_a_hit_particle() -> Result<()> {
+        let mut host = TestHost::default();
+        let mut random = ParticleRandom::new(12);
+        for (chance, killed) in [(1., Some(1)), (0., None)] {
+            let wall = Surface {
+                id: WALL_SURFACE,
+                points: Vec::new(),
+                ..lid(1.)
+            };
+            let authored = [wall, lid(chance)];
+            let surfaces = Surfaces::resolve(&FRAME, &authored, &mut host)?;
+            let mut position = [0., 0., 0.6];
+            let mut velocity = [0.3, 0., 1.];
+            assert_eq!(
+                surfaces.collide(
+                    &authored,
+                    [0., 0., 0.4],
+                    &mut position,
+                    &mut velocity,
+                    1.,
+                    &mut random
+                )?,
+                killed
+            );
+            assert_eq!(position, [0., 0., 0.5]);
+            assert_eq!(
+                velocity,
+                if killed.is_some() {
+                    [0.3, 0., 1.]
+                } else {
+                    [0.3, 0., -0.5]
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn detailed_emitter_bounces_at_the_registered_storey() -> Result<()> {
+        let mut host = TestHost::default();
+        host.lot = Some(Arc::new(super::super::surface::tests::building()?));
+        let mut r = row(SURFACES | BURST);
+        r.emitter.physics_type = 1;
+        r.emitter.rate = vec![1.];
+        let surface = |id| Surface {
+            id,
+            flags: 1,
+            points: Vec::new(),
+            bounce: 0.5,
+            slide: 0.25,
+            ..lid(0.)
+        };
+        r.environment.surfaces = vec![
+            surface(WALL_SURFACE),
+            surface(LEVEL_FLOOR_SURFACE),
+            surface(WALL_SURFACE),
+            surface(LEVEL_FLOOR_SURFACE),
+        ];
+        let mut e = emitter(r)?;
+        let mut frame = FRAME;
+        frame.pose[0][3] = 0.1;
+        frame.pose[1][3] = 5.;
+        frame.pose[2][3] = 0.1;
+        let mut rng = ParticleRandom::new(1);
+        let mut mixer = ObjectSounds::default();
+        e.start(&mut rng);
+        e.advance(0.01, &frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(e.particles.len(), 1);
+        let p = &mut e.particles[0];
+        p.position = [0., 0., 0.02];
+        p.velocity = [1., 2., -4.];
+        host.lot = None;
+        e.advance(0.009, &frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(e.particles[0].position, [0., 0., 0.02]);
+        assert_eq!(e.particles[0].velocity, [0.25, 0.5, 2.]);
+        assert!(e.struck.is_empty());
+        Ok(())
     }
 
     #[test]
