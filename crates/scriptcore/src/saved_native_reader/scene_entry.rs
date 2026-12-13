@@ -31,7 +31,9 @@ pub(crate) fn configure(object: StagedObject, receivers: Receivers) -> Result<()
         reader.world.handle_for_guid(object.guid) == Some(object.handle)
             && reader.world.configure_dynamic_receivers(
                 object.handle,
-                receivers.audio,
+                // Catalog creation expands the component mask before the
+                // script constructor. Transform also requests Audio.
+                receivers.audio || dynamic.has_transform,
                 receivers.effect,
                 receivers.tree
             ),
@@ -42,19 +44,20 @@ pub(crate) fn configure(object: StagedObject, receivers: Receivers) -> Result<()
 }
 
 /// Post event 0x0B. The default scene is independent of the object's manager.
-/// Only the already-active saved Audio path is known to require no extra work.
-pub(super) fn enter(reader: &mut Reader, guid: u64, origin: &'static str) {
+/// The caller submits deferred sounds after releasing the reader lock.
+pub(super) fn enter(reader: &mut Reader, guid: u64, origin: &'static str) -> Vec<(u32, String)> {
     let Some(object) = reader
         .world
         .handle_for_guid(guid)
         .and_then(|handle| reader.world.get(handle))
     else {
-        return;
+        return Vec::new();
     };
     let mut spatial = object.spatial;
     spatial.effect |= reader.world.effect(guid).is_some();
-    let audio_ready = !object.audio
-        || (!reader.dynamic.contains_key(&guid) && !reader.unmanaged.contains_key(&guid));
+    let audio = object.audio;
+    let audio_ready =
+        !audio || reader.dynamic.contains_key(&guid) || !reader.unmanaged.contains_key(&guid);
     if !deliver_scene_entry(spatial, audio_ready, || {
         reader.world.queue_model_scene_entry(guid)
     }) {
@@ -66,6 +69,20 @@ pub(super) fn enter(reader: &mut Reader, guid: u64, origin: &'static str) {
             dynamic.scene_floor = floor;
         }
     }
+    if let Some(dynamic) = reader
+        .dynamic
+        .get_mut(&guid)
+        .filter(|d| audio && !d.audio_active)
+    {
+        dynamic.audio_active = true;
+        reader.sounds.reactivate(guid);
+        return reader
+            .sounds
+            .pending(guid)
+            .map(|(id, name)| (id, name.to_owned()))
+            .collect();
+    }
+    Vec::new()
 }
 
 // A manager can register a model before the first Objects_SetPosition. Only

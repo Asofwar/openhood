@@ -71,6 +71,115 @@ fn nonretained_requests_check_camera_range_before_reserving_an_id() -> Result<()
     Ok(())
 }
 
+fn create_model(transform: bool, audio: bool) -> Result<u64> {
+    use oh_world::native_objects::appearance::Appearance;
+
+    let catalog = Tgi {
+        type_id: oh_formats::types::OBJD,
+        group: 0,
+        instance: 9,
+    };
+    let object = stage_object(
+        catalog,
+        None,
+        None,
+        None,
+        transform,
+        Appearance::from_catalog(true, true),
+    )?;
+    scene_entry::configure(
+        object,
+        scene_entry::Receivers {
+            audio,
+            effect: false,
+            tree: false,
+            allow_hiding: true,
+        },
+    )?;
+    assert!(publish_object(object));
+    Ok(object.guid)
+}
+
+#[test]
+fn a_model_without_transform_or_audio_uses_no_id() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let owner = create_model(false, false)?;
+    add_object_to_scene(owner);
+    for retain in [0, 1] {
+        assert_eq!(start_object_sound(owner, "shot", retain, START), 0);
+    }
+    update(|reader| {
+        assert!(reader.sound_sources.is_empty());
+        reader.sound_sources.insert("shot".into(), Source::Deleted);
+    });
+    assert_eq!(start_object_sound(OWNER, "shot", 0, START), 1);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_transform_adds_audio_and_entry_enables_transient_events_within_camera_range() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let owner = create_model(true, false)?;
+    assert_eq!(start_object_sound(owner, "shot", 0, START), 0);
+    update(|reader| {
+        reader.sound_sources.insert("shot".into(), Source::Deleted);
+        reader.applied_camera = Some(SavedCameraView {
+            eye: [3., 4., 206.],
+            target: [0.; 3],
+        });
+    });
+    assert_eq!(
+        add_object_to_managers(owner, 1, [3., 4., 5.], [0., 0., 1.]),
+        1
+    );
+    assert_eq!(start_object_sound(owner, "shot", 0, START), 0);
+    update(|reader| reader.applied_camera.as_mut().unwrap().eye[2] = 205.);
+    assert_eq!(start_object_sound(owner, "shot", 0, START), 1);
+    update(|reader| {
+        report_unmanaged(reader);
+        reader.sounds.process_completions();
+        assert_eq!(reader.sounds.take_finished(), [(1, Some(owner))]);
+        assert!(!reader.sounds.complete(1));
+    });
+    remove_object_from_manager(owner);
+    assert_eq!(start_object_sound(owner, "shot", 0, START), 0);
+    assert_eq!(destroy_dynamic(owner), Some(true));
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn explicit_scene_entry_submits_each_retained_request_once_with_the_reserved_id() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let owner = create_model(false, true)?;
+    update(|reader| {
+        reader
+            .sound_sources
+            .insert("loop".into(), Source::QualityRejected);
+    });
+    assert_eq!(start_object_sound(owner, "loop", 1, START), 1);
+    update(|reader| assert_eq!(reader.sounds.pending(owner).next(), Some((1, "loop"))));
+    add_object_to_scene(owner);
+    update(|reader| {
+        assert!(reader.sounds.pending(owner).next().is_none());
+        reader.sounds.process_completions();
+        assert_eq!(reader.sounds.take_finished(), [(1, Some(owner))]);
+    });
+    add_object_to_scene(owner);
+    update(|reader| {
+        report_unmanaged(reader);
+        reader.sounds.process_completions();
+        assert!(reader.sounds.take_finished().is_empty());
+    });
+    assert_eq!(start_object_sound(owner, "loop", 0, START), 2);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
 #[test]
 fn inactive_components_ignore_nonretained_sounds_without_using_an_id() -> Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
