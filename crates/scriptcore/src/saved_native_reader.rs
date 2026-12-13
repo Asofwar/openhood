@@ -3712,7 +3712,7 @@ pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<V
         return 0;
     }
     use oh_world::native_objects::appearance::{
-        ALIEN_FIXUP, FROSTED_GLASS, METEOR_SHADOW, TAN_FIXUP,
+        switchable_fixup, FROSTED_GLASS, METEOR_SHADOW, TAN_FIXUP,
     };
     if let Some(timestamp) = timestamp {
         if let Some(fields) = values.as_deref().and_then(|v| v.get(..6)) {
@@ -3725,13 +3725,13 @@ pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<V
         }
         return 1;
     }
+    if let Some(property) = switchable_fixup(kind) {
+        return reader
+            .world
+            .set_visual_fixup(owner, property, Vec::new(), false) as i8;
+    }
     match (kind, &values) {
-        (6, _) => {
-            reader
-                .world
-                .set_visual_fixup(owner, ALIEN_FIXUP, Vec::new(), false);
-            return 1;
-        }
+        (0, _) => return reader.world.reset_visual_overrides(owner) as i8,
         (7 | 10, Some(values)) if values.len() == 9 => {
             reader
                 .world

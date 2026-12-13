@@ -49,6 +49,8 @@ pub struct ModelDrawState {
     /// Named shader property switches and visual override effects of the scene model.
     pub shader_switches: std::collections::BTreeMap<u32, bool>,
     pub visual_overrides: std::collections::BTreeMap<u32, Vec<f32>>,
+    /// Occult appearance filters retained by the model but switched off by None.
+    pub disabled_fixups: std::collections::BTreeSet<u32>,
     /// Whether the stored tan fixup uses the female (kind 10) coloration.
     pub tan_fixup_female: bool,
     pub blend_weight: Option<f32>,
@@ -63,7 +65,27 @@ pub struct ModelDrawState {
 
 /// The two animation vectors of a meteor shadow, with the frame clock first.
 pub const METEOR_SHADOW: u32 = 0x0954_9326;
+pub const VAMPIRE_FIXUP: u32 = 0x09ff_7876;
+pub const HEAT_VISION_FIXUP: u32 = 0x0a8a_2eb5;
+pub const GENIE_FIXUP: u32 = 0x0c92_9e36;
+pub const WEREWOLF_FIXUP: u32 = 0x0d64_5077;
 pub const ALIEN_FIXUP: u32 = 0x0cd3_7d4a;
+pub const JET_RATE: u32 = 0x0d91_794e;
+
+const SWITCHABLE_FIXUPS: [u32; 5] = [
+    VAMPIRE_FIXUP,
+    HEAT_VISION_FIXUP,
+    GENIE_FIXUP,
+    WEREWOLF_FIXUP,
+    ALIEN_FIXUP,
+];
+
+/// Scene selectors 2 through 6 use a property that can be reactivated.
+pub fn switchable_fixup(kind: u16) -> Option<u32> {
+    SWITCHABLE_FIXUPS
+        .get(usize::from(kind.checked_sub(2)?))
+        .copied()
+}
 pub const TAN_FIXUP: u32 = 0x2463_ae7d;
 /// Frosted glass of a vehicle (`eVisualOverrideTypes.FrostedGlass`).
 pub const FROSTED_GLASS: u32 = 0x0d64_6e03;
@@ -388,13 +410,24 @@ impl NativeObjects {
             if property == TAN_FIXUP {
                 draw.tan_fixup_female = female;
             }
+            draw.disabled_fixups.remove(&property);
             draw.visual_overrides.insert(property, values);
             draw.revision = draw.revision.wrapping_add(1);
         }
         true
     }
 
+    /// Setting None is a reset of this model, distinct from
+    /// removing selector zero. Unrelated material properties survive it.
+    pub fn reset_visual_overrides(&mut self, owner: u64) -> bool {
+        self.update_visual_overrides(owner, None)
+    }
+
     pub fn remove_visual_override(&mut self, owner: u64, kind: u16) -> bool {
+        self.update_visual_overrides(owner, Some(kind))
+    }
+
+    fn update_visual_overrides(&mut self, owner: u64, remove: Option<u16>) -> bool {
         self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(owner)
@@ -405,18 +438,35 @@ impl NativeObjects {
         if !self.has_visual_state(owner) {
             return false;
         }
-        let property = match kind {
-            1 => METEOR_SHADOW,
-            2 => 0x09ff_7876,
-            3 => 0x0a8a_2eb5,
-            4 => 0x0c92_9e36,
-            6 => 0x0cd3_7d4a,
-            7 | 10 => 0x2463_ae7d,
-            8 => 0x0d64_6e03,
-            _ => return true,
-        };
         if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
-            draw.visual_overrides.remove(&property);
+            if let Some(kind) = remove {
+                let property = match kind {
+                    1 => METEOR_SHADOW,
+                    2 => VAMPIRE_FIXUP,
+                    3 => HEAT_VISION_FIXUP,
+                    4 => GENIE_FIXUP,
+                    6 => ALIEN_FIXUP,
+                    7 | 10 => TAN_FIXUP,
+                    8 => FROSTED_GLASS,
+                    9 => JET_RATE,
+                    _ => return true,
+                };
+                draw.disabled_fixups.remove(&property);
+                draw.visual_overrides.remove(&property);
+                if property == TAN_FIXUP {
+                    draw.tan_fixup_female = false;
+                }
+            } else {
+                for property in SWITCHABLE_FIXUPS {
+                    if draw.visual_overrides.remove(&property).is_some() {
+                        draw.disabled_fixups.insert(property);
+                    }
+                }
+                for property in [METEOR_SHADOW, TAN_FIXUP, FROSTED_GLASS, JET_RATE] {
+                    draw.visual_overrides.remove(&property);
+                }
+                draw.tan_fixup_female = false;
+            }
             draw.revision = draw.revision.wrapping_add(1);
         }
         true

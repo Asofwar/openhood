@@ -432,6 +432,96 @@ mod tests {
     }
 
     #[test]
+    fn visual_none_finishes_impact_and_preserves_unrelated_materials() -> Result<()> {
+        use oh_world::native_objects::appearance::{ALIEN_FIXUP, METEOR_SHADOW, WEREWOLF_FIXUP};
+
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let guid = reserve(false)?.guid;
+        let draw = || {
+            let readers = READERS.lock().unwrap();
+            let draw = readers
+                .active
+                .as_ref()
+                .unwrap()
+                .world
+                .model_draw_state(guid)
+                .unwrap();
+            (
+                draw.visual_overrides.clone(),
+                draw.tan_fixup_female,
+                draw.disabled_fixups.clone(),
+            )
+        };
+        let set = |kind, values| reader::set_visual_override(guid, kind, Some(values));
+        assert_eq!(set(1, Some(vec![2.; 6])), 1);
+        assert_eq!(set(6, None), 1);
+        assert_eq!(set(10, Some(vec![0.5; 9])), 1);
+        assert_eq!(set(8, None), 1);
+        assert!(READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .world
+            .set_visual_fixup(guid, 0x1234, vec![7.], false));
+        assert_eq!(draw().0.len(), 5);
+        assert_eq!(reader::object_remove_visual_override(guid, 0), 1);
+        assert!(draw().0.contains_key(&METEOR_SHADOW));
+        assert_eq!(set(0, Some(vec![0.; 10])), 0);
+        assert!(draw().1);
+        assert_eq!(set(0, Some(Vec::new())), 1);
+        let reset = draw();
+        assert_eq!(reset.0.len(), 1);
+        assert_eq!(reset.0[&0x1234], vec![7.]);
+        assert!(!reset.1);
+        assert_eq!(
+            reset.2.iter().copied().collect::<Vec<_>>(),
+            vec![ALIEN_FIXUP]
+        );
+        assert_eq!(set(0, None), 1);
+        assert_eq!(draw(), reset);
+        assert_eq!(set(6, None), 1);
+        assert!(draw().0.contains_key(&ALIEN_FIXUP));
+        assert!(draw().2.is_empty());
+
+        for kind in 2..=5 {
+            assert_eq!(set(kind, Some(vec![42.])), 1);
+        }
+        assert_eq!(reader::object_remove_visual_override(guid, 5), 1);
+        assert!(draw().0.contains_key(&WEREWOLF_FIXUP));
+        assert_eq!(set(0, None), 1);
+        assert_eq!(draw().2.len(), 5);
+        for kind in [2, 3, 4, 6] {
+            assert_eq!(reader::object_remove_visual_override(guid, kind), 1);
+        }
+        assert_eq!(
+            draw().2.into_iter().collect::<Vec<_>>(),
+            vec![WEREWOLF_FIXUP]
+        );
+        assert!(READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn entry_delivers_one_live_node_until_exit_or_destruction() -> Result<()> {
         let _lock = reader::TEST_WORLD
             .lock()
