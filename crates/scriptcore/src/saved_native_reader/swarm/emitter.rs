@@ -26,14 +26,12 @@ use super::meta::{
     box_sample, child_pose, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus,
     transform_point, velocity_frame, Child, Frame, Walk,
 };
-use super::surface::{Surfaces, LEVEL_FLOOR_SURFACE, PLANE_SURFACE, WALL_SURFACE};
+use super::surface::{supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES};
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
 const STEP: f32 = 0.01;
 /// The heading of a model particle that has not been drawn yet.
 const NO_HEADING: f32 = -999.;
-/// Surface flag bit 0: particles collide with the surface.
-const SURFACE_COLLIDES: u32 = 1;
 
 const BURST: u32 = 1 << 0;
 const MAINTAIN: u32 = 1 << 1;
@@ -136,10 +134,7 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
     );
     if e.flags & SURFACES != 0 {
         for surface in &env.surfaces {
-            let floor = (surface.id == WALL_SURFACE && surface.points.is_empty()
-                || surface.id == LEVEL_FLOOR_SURFACE && surface.points.len() <= 1)
-                && surface.flags & !SURFACE_COLLIDES == 0
-                && surface.death_effect.is_empty();
+            let floor = supported_storey(surface) && surface.death_effect.is_empty();
             // A plane hit always kills at probability 1 and never at probability 0.
             // Intermediate probabilities require a draw from the global generator.
             let plane = surface.id == PLANE_SURFACE
@@ -1409,6 +1404,7 @@ mod tests {
     use super::super::graph::tests::TestHost;
     use super::super::graph::{Graph, IDENTITY};
     use super::super::meta::tests::{effect_with, placement};
+    use super::super::surface::{LEVEL_FLOOR_SURFACE, WALL_SURFACE};
     use super::*;
     use oh_formats::swarm::{
         Attractor, CommandTarget, Environment, ParticleDraw, ParticleEmitter, PathPoint,
