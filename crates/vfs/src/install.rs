@@ -14,6 +14,8 @@ const MATCH_OPTIONS: MatchOptions = MatchOptions {
     require_literal_leading_dot: false,
 };
 
+const USER_PRESETS: &str = "userPresets.package";
+
 const PACK_ORDER: &[&str] = &[
     "EP1", "SP1", "EP2", "SP2", "EP3", "SP3", "EP4", "SP4", "EP5", "SP5", "EP6", "SP6", "EP7",
     "SP7", "EP8", "SP8", "EP9", "SP9", "EP10", "EP11",
@@ -70,6 +72,9 @@ impl GameInstall {
         let root = root
             .canonicalize()
             .with_context(|| format!("cannot resolve {}", root.display()))?;
+        if let Some(path) = user_presets(&root)? {
+            self.add_file(path, USER_PRESETS, 0);
+        }
         for (name, priority) in [
             ("DCCache", 500),
             ("InstalledWorlds", 500),
@@ -155,6 +160,22 @@ impl GameInstall {
             label: label.to_owned(),
         });
     }
+}
+
+fn user_presets(root: &Path) -> io::Result<Option<PathBuf>> {
+    // A case-sensitive profile may contain several spellings of the same file.
+    let mut matches = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.eq_ignore_ascii_case(USER_PRESETS) && entry.file_type()?.is_file() {
+            if name == USER_PRESETS {
+                return Ok(Some(entry.path()));
+            }
+            matches.push(entry.path());
+        }
+    }
+    Ok(matches.into_iter().min())
 }
 
 struct Rule {
