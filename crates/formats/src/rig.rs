@@ -63,11 +63,15 @@ pub struct Rig<'a> {
     pub bones: Vec<Bone<'a>>,
 }
 
-/// Reads the bone table and skeleton name. The optional IK data is outside this
-/// reader's scope. An animation consumer validates the complete joint graph.
+/// Reads the bone table and skeleton name without requiring an IK section.
+/// Use [`parse_with_ik`] when the animation needs the version-four chains.
 pub fn parse(data: &[u8]) -> Result<Rig<'_>, Error> {
+    read_skeleton(data).map(|(rig, _)| rig)
+}
+
+fn read_skeleton(data: &[u8]) -> Result<(Rig<'_>, Reader<'_>), Error> {
     if data.starts_with(&GRANNY_MAGIC[0]) && data.len() > GRANNY_MAGIC[0].len() {
-        return granny::parse(data);
+        return granny::parse(data).map(|rig| (rig, Reader(&[])));
     }
     if GRANNY_MAGIC.iter().any(|magic| data.starts_with(magic)) {
         return Err(Error::LegacyGranny);
@@ -125,12 +129,144 @@ pub fn parse(data: &[u8]) -> Result<Rig<'_>, Error> {
         });
     }
     let name = reader.name("skeleton name")?;
-    Ok(Rig {
-        major,
-        minor,
-        name: name.into(),
-        bones,
-    })
+    Ok((
+        Rig {
+            major,
+            minor,
+            name: name.into(),
+            bones,
+        },
+        reader,
+    ))
+}
+
+/// A version-four chain. All indices address the original bone table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IkChain {
+    /// Joints in solver order, ending with the effector.
+    pub bones: Vec<usize>,
+    /// Target indices in the clip select these bones; absent entries keep their positions.
+    pub info: [Option<usize>; 11],
+    /// Reference bone for the bend plane.
+    pub pole: Option<usize>,
+    /// Local attachment used for this chain.
+    pub slot: Option<usize>,
+    /// Bone carrying the sampled translation and rotation of the slot offset.
+    pub slot_offset: Option<usize>,
+    /// Difference between the last bone to update and the first joint.
+    pub span: usize,
+}
+
+/// Failure reading an IK-enabled skeleton.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum IkError {
+    #[error(transparent)]
+    Rig(#[from] Error),
+    #[error("empty IK chain {0}")]
+    EmptyChain(usize),
+    #[error("invalid {field} index {index} in IK chain {chain}")]
+    Bone {
+        chain: usize,
+        field: &'static str,
+        index: u32,
+    },
+    #[error("invalid update span {span} in IK chain {chain}")]
+    Span { chain: usize, span: usize },
+    #[error("parent cycle at bone {0} while resolving IK spans")]
+    Cycle(usize),
+}
+
+/// Read a skeleton and its version-four IK chains in resource order. The
+/// supported older representations supply only the skeleton through this API.
+pub fn parse_with_ik(data: &[u8]) -> Result<(Rig<'_>, Vec<IkChain>), IkError> {
+    let (rig, mut reader) = read_skeleton(data)?;
+    if rig.major != 4 {
+        return Ok((rig, Vec::new()));
+    }
+    let count = reader.word("IK chain count")? as usize;
+    // Count, eleven control indices, three attachment indices and span.
+    const FIXED_WORDS: usize = 16;
+    if count > reader.0.len() / (4 * FIXED_WORDS) {
+        return Err(Error::Truncated("IK chain table").into());
+    }
+    let mut chains = Vec::with_capacity(count);
+    let mut last = None;
+    for chain in 0..count {
+        let len = reader.word("IK joint count")? as usize;
+        if len == 0 {
+            return Err(IkError::EmptyChain(chain));
+        }
+        if len > reader.0.len() / 4 {
+            return Err(Error::Truncated("IK joints").into());
+        }
+        let checked = |field: &'static str, index: u32| -> Result<usize, IkError> {
+            if (index as usize) >= rig.bones.len() {
+                return Err(IkError::Bone {
+                    chain,
+                    field,
+                    index,
+                });
+            }
+            Ok(index as usize)
+        };
+        let mut bones = Vec::with_capacity(len);
+        for _ in 0..len {
+            bones.push(checked("IK joint", reader.word("IK joint")?)?);
+        }
+        let mut optional = |field| -> Result<Option<usize>, IkError> {
+            let index = reader.word(field)?;
+            (index != u32::MAX)
+                .then(|| checked(field, index))
+                .transpose()
+        };
+        let mut info = [None; 11];
+        for slot in &mut info {
+            *slot = optional("IK info")?;
+        }
+        let pole = optional("IK pole")?;
+        let slot = optional("IK slot")?;
+        let slot_offset = optional("IK slot offset")?;
+        let mut span = reader.word("IK update span")? as usize;
+        let root = bones[0];
+        if span == 0 {
+            let ends = match &last {
+                Some(ends) => ends,
+                None => last.insert(last_descendants(&rig.bones)?),
+            };
+            span = ends[root] - root;
+        } else if span >= rig.bones.len() - root {
+            return Err(IkError::Span { chain, span });
+        }
+        chains.push(IkChain {
+            bones,
+            info,
+            pole,
+            slot,
+            slot_offset,
+            span,
+        });
+    }
+    Ok((rig, chains))
+}
+
+// Visit tips in descending file order. Each ancestor's first visit records
+// its highest descendant even when the file stores a child before its parent.
+fn last_descendants(bones: &[Bone<'_>]) -> Result<Vec<usize>, IkError> {
+    let mut last = vec![usize::MAX; bones.len()];
+    for tip in (0..bones.len()).rev() {
+        let mut next = Some(tip);
+        while let Some(i) = next {
+            if last[i] == tip {
+                return Err(IkError::Cycle(i));
+            }
+            if last[i] != usize::MAX {
+                break;
+            }
+            last[i] = tip;
+            next = bones[i].parent;
+        }
+    }
+    Ok(last)
 }
 
 struct Reader<'a>(&'a [u8]);
