@@ -563,7 +563,7 @@ fn callback_rejection_advances_without_retesting_prior_cells() {
             |(point, angle)| {
                 assert_eq!(angle, point[0] - point[2]);
                 visited.push(point);
-                Ok(point[2] < 11.)
+                Ok((point[2] < 11.).then_some((point, angle)))
             },
         )
         .unwrap();
@@ -575,11 +575,11 @@ fn callback_rejection_advances_without_retesting_prior_cells() {
 fn missing_input_is_distinct_from_a_search_without_a_free_point() {
     let mut probes = search(0, -1, 0., 10);
     assert_eq!(
-        probes.find_placement(|_| Err(Unsupported), |_| unreachable!()),
+        probes.find_placement::<Pose>(|_| Err(Unsupported), |_| unreachable!()),
         Err(Unsupported)
     );
     assert_eq!(
-        probes.find_placement(|_| Ok(None), |_| unreachable!()),
+        probes.find_placement::<Pose>(|_| Ok(None), |_| unreachable!()),
         Ok(None)
     );
     assert_eq!(

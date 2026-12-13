@@ -14,6 +14,7 @@ impl LotSearch {
     /// Use the inset anchor for offsets and the original point for distances.
     pub(super) fn new(
         [x, z]: [f32; 2],
+        [cx, cz]: [f32; 2],
         size: [u32; 2],
         direction: i32,
         initial: i32,
@@ -26,7 +27,7 @@ impl LotSearch {
         }
         let side = size[0].max(size[1]);
         let size = size.map(|n| n as i32);
-        let offsets = Search::new([x, 0., z], direction, initial.max(0) & 7, radius, side)?;
+        let offsets = Search::new([cx, 0., cz], direction, initial.max(0) & 7, radius, side)?;
         Ok(Self {
             offsets,
             origin: [
@@ -139,7 +140,7 @@ mod tests {
     #[test]
     fn radius_uses_the_corner_and_the_unclamped_fractional_start() {
         let search = |radius| {
-            LotSearch::new([0.75, 2.], [6, 5], -1, -1, 1, radius)
+            LotSearch::new([0.75, 2.], [0.75, 2.], [6, 5], -1, -1, 1, radius)
                 .unwrap()
                 .collect::<Vec<_>>()
         };
@@ -150,7 +151,7 @@ mod tests {
 
     #[test]
     fn the_anchor_is_inset_but_the_rest_of_the_lot_is_reachable() {
-        let mut search = LotSearch::new([6., 0.1], [6, 5], -1, -1, 1, f32::MAX).unwrap();
+        let mut search = LotSearch::new([6., 0.1], [6., 0.1], [6, 5], -1, -1, 1, f32::MAX).unwrap();
         assert_eq!(search.origin, [4, 1]);
         assert_eq!(
             search.by_ref().take(4).collect::<Vec<_>>(),
@@ -161,12 +162,12 @@ mod tests {
 
     #[test]
     fn rays_alternate_at_the_requested_step_past_the_shorter_edge() {
-        let search = LotSearch::new([2., 2.], [10, 6], 0, -1, 2, 1_000_001.).unwrap();
+        let search = LotSearch::new([2., 2.], [2., 2.], [10, 6], 0, -1, 2, 1_000_001.).unwrap();
         assert_eq!(
             search.collect::<Vec<_>>(),
             [[2, 2], [4, 2], [0, 2], [6, 2], [8, 2]]
         );
-        assert!(LotSearch::new([2., 2.], [10, 6], 0, -1, 0, 10.).is_err());
+        assert!(LotSearch::new([2., 2.], [2., 2.], [10, 6], 0, -1, 0, 10.).is_err());
     }
 
     #[test]

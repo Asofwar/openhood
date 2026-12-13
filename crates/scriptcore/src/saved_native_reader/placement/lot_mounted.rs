@@ -82,6 +82,7 @@ impl Placement {
         subject: &NativeObjectState,
         world: &SavedSearchWorld<'_>,
         lot: &LotView,
+        anchor: [f32; 3],
     ) -> Result<Option<Self>, Unsupported> {
         let options = &request.lot;
         // The alternate area mask affects whole-tile and footprint tests.
@@ -99,7 +100,8 @@ impl Placement {
         if subject.location.is_none() {
             return Ok(None);
         }
-        let start = lot.local(request.start);
+        let start = lot.local(anchor);
+        let center = lot.local(request.start);
         let level = lot.nearest_level(start, false)?;
         if level < 0 {
             return Err(Unsupported);
@@ -108,6 +110,7 @@ impl Placement {
             crate::save_handles::lot_frame(package, lot.id).map_err(|_| Unsupported)?;
         let tiles = LotSearch::new(
             [start.x, start.z],
+            [center.x, center.z],
             size,
             request.direction,
             request.initial,

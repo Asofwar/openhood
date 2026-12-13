@@ -167,13 +167,13 @@ impl Search {
         }
     }
 
-    fn find_placement(
+    fn find_placement<T>(
         &mut self,
-        mut next_free: impl FnMut(&mut Self) -> Result<Option<Pose>, Unsupported>,
-        mut validate: impl FnMut(Pose) -> Result<bool, Unsupported>,
+        mut next_free: impl FnMut(&mut Self) -> Result<Option<T>, Unsupported>,
+        mut finish: impl FnMut(T) -> Result<Option<Pose>, Unsupported>,
     ) -> Result<Option<Pose>, Unsupported> {
-        while let Some(point) = next_free(self)? {
-            if validate(point)? {
+        while let Some(probe) = next_free(self)? {
+            if let Some(point) = finish(probe)? {
                 return Ok(Some(point));
             }
         }
