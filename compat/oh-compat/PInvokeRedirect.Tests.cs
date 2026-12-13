@@ -86,6 +86,7 @@ internal static class PInvokeRedirectTests
         CheckWideStringResult("DownloadContent", "DownloadContent_GetExportBinPackageNamesImpl", 0);
         CheckWideStringResult("DownloadContent", "DownloadContent_GetExportBinPackageInfoImpl", 1);
         CheckWideStringResult("GameUtils", "GameUtils_WorldFileSearchGetCurrentImpl", 1);
+        CheckWideStringResult("World", "World_GetWorldFileName", 0);
         CheckCameraFollowEvent();
         CheckSlotNamesResult();
         CheckSlotChildrenResult();

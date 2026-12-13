@@ -10,7 +10,7 @@ use std::sync::{Mutex, PoisonError};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
-use oh_formats::{lot, types};
+use oh_formats::{lot, save_metadata, types};
 use oh_vfs::GameInstall;
 
 #[cfg(native_stubs)]
@@ -28,7 +28,7 @@ pub(crate) struct WorldLots {
 }
 
 enum LoadRequest {
-    InstalledWorld,
+    InstalledWorld(PathBuf),
     SelectedSave,
 }
 
@@ -71,7 +71,9 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
             );
         }
     }
-    store(Some(outcome.map(|_| LoadRequest::InstalledWorld)));
+    store(Some(
+        outcome.map(|world| LoadRequest::InstalledWorld(world.path)),
+    ));
 }
 
 fn store(outcome: Option<Result<LoadRequest>>) {
@@ -88,10 +90,54 @@ pub extern "system" fn oh_world_load_status() -> i32 {
     let _profile = crate::profile::native_call("oh-scriptcore::oh_world_load_status");
     match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
         None => 0,
-        Some(Ok(LoadRequest::InstalledWorld)) => 1,
+        Some(Ok(LoadRequest::InstalledWorld(_))) => 1,
         Some(Ok(LoadRequest::SelectedSave)) => 2,
         Some(Err(_)) => -1,
     }
+}
+
+fn current_file_name() -> Result<Option<String>> {
+    let load = WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner);
+    match &*load {
+        Some(Ok(LoadRequest::InstalledWorld(path))) => {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("invalid world file name")?;
+            Ok(Some(name.to_owned()))
+        }
+        Some(Ok(LoadRequest::SelectedSave)) => {
+            drop(load);
+            let name = crate::save_resource_scope::with_resource(
+                &save_metadata::WORLD_FILE_KEY,
+                |bytes| Ok(save_metadata::parse_world_file_name(bytes)?),
+            )?;
+            // A selection may precede the mount or survive its release.
+            #[cfg(native_stubs)]
+            ensure!(
+                name.is_some() || crate::save_resource_scope::active_package()?.is_none(),
+                "missing base world file record"
+            );
+            Ok(name)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The base world name is a fresh LPWStr for each managed call.
+#[cfg(native_stubs)]
+pub(crate) fn file_name() -> *mut std::ffi::c_void {
+    let read = || -> Result<_> {
+        let Some(name) = current_file_name()? else {
+            return Ok(std::ptr::null_mut());
+        };
+        let units: Vec<_> = name.encode_utf16().collect();
+        Ok(crate::resources::task_string(&units, 0u16)?.cast())
+    };
+    read().unwrap_or_else(|_| {
+        crate::saved_native_reader::record_unimplemented("World_GetWorldFileName");
+        std::ptr::null_mut()
+    })
 }
 
 fn index_world(name: &str) -> Result<IndexedWorld> {
@@ -226,16 +272,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_later_request_replaces_the_previous_outcome() {
-        store(Some(Ok(LoadRequest::InstalledWorld)));
+    fn a_later_request_replaces_the_previous_outcome() -> Result<()> {
+        let _guard = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        store(Some(Ok(LoadRequest::InstalledWorld(
+            "folder/First.World".into(),
+        ))));
         assert_eq!(oh_world_load_status(), 1);
+        assert_eq!(current_file_name()?.as_deref(), Some("First.World"));
         store(Some(Ok(LoadRequest::SelectedSave)));
         assert_eq!(oh_world_load_status(), 2);
+        assert_eq!(current_file_name()?, None);
         // An invalid selection fails before any filesystem access.
         request(std::ffi::OsStr::new(""));
         assert_eq!(oh_world_load_status(), -1);
+        assert_eq!(current_file_name()?, None);
         store(None);
         assert_eq!(oh_world_load_status(), 0);
+        assert_eq!(current_file_name()?, None);
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn saved_world_uses_the_active_header_and_returns_a_mono_owned_copy() -> Result<()> {
+        use crate::save_resource_scope::{mount_saved_world, set_file_name};
+        use oh_dbpf::PackageWriter;
+        extern "system" {
+            fn CoTaskMemFree(block: *mut std::ffi::c_void);
+        }
+
+        let _guard = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        store(Some(Ok(LoadRequest::SelectedSave)));
+        let name = "Тест 🌐.world";
+        let units: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let mut header = vec![1, b'S', b'3', 0, 4, 0, 0, 0, 0];
+        header.extend([0; 8]);
+        header.extend(((units.len() - 1) as u32).to_le_bytes());
+        header.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        let key = save_metadata::WORLD_FILE_KEY;
+        let mut package = PackageWriter::new();
+        package.add(oh_dbpf::Tgi { group: 0, ..key }, b"other", false)?;
+        package.add(key, &header, true)?;
+        let mount = mount_saved_world(Package::from_bytes(package.finish()?)?.into(), None, None)?;
+        set_file_name(Some("Other_0x12345678.nhd".into()));
+        let buffer = file_name();
+        drop(mount);
+        assert!(file_name().is_null());
+        assert!(!buffer.is_null());
+        // The marshaler owns the UTF-16 buffer even after the world is gone.
+        unsafe {
+            assert_eq!(
+                std::slice::from_raw_parts(buffer.cast::<u16>(), units.len()),
+                units
+            );
+            CoTaskMemFree(buffer);
+        }
+
+        let mut package = PackageWriter::new();
+        package.add(oh_dbpf::Tgi { group: 0, ..key }, &header, false)?;
+        let _mount = mount_saved_world(Package::from_bytes(package.finish()?)?.into(), None, None)?;
+        assert!(current_file_name().is_err());
+        store(None);
+        Ok(())
     }
 
     // The fixtures use Windows path semantics (drive letters, verbatim prefixes).
