@@ -4,7 +4,7 @@ use super::super::{
     ground_height, index_node, manager_of_object, rounding_margin, sight, with_query_cache,
     NativeObjectState, RangeCache, RangeRecord, Reader, READERS,
 };
-use super::{Candidate, Search, Unsupported};
+use super::{lot_mounted, Candidate, Search, Unsupported};
 use crate::route_search::{
     candidate::CandidateWorld,
     planner::job::JobRandom,
@@ -20,8 +20,31 @@ use std::{
 };
 
 const CLEARANCE: f32 = 1.3;
-// The placement step is one representable float below FRAC_PI_4.
-const ANGLE_STEP_BITS: u32 = 0x3f49_0fda;
+/// The placement step is one representable float below FRAC_PI_4.
+pub(super) fn angle_step() -> f32 {
+    f32::from_bits(0x3f49_0fda)
+}
+
+pub(super) struct LotOptions {
+    pub(super) facings: u32,
+    pub(super) room: i32,
+    pub(super) platform: i32,
+    pub(super) has_ignored: bool,
+    pub(super) scale: i32,
+}
+
+#[cfg(test)]
+impl Default for LotOptions {
+    fn default() -> Self {
+        Self {
+            facings: 255,
+            room: -1,
+            platform: -1,
+            has_ignored: false,
+            scale: 1,
+        }
+    }
+}
 
 pub(super) struct Request {
     pub(super) object: u64,
@@ -31,21 +54,26 @@ pub(super) struct Request {
     pub(super) flags: u32,
     pub(super) world_only: bool,
     pub(super) radius: f32,
+    pub(super) lot: LotOptions,
 }
 
-fn orientation() -> f32 {
-    static PLACEMENT: LazyLock<Mutex<JobRandom>> = LazyLock::new(|| {
-        let seed = if crate::random::configured_seed().is_some() {
-            1337
-        } else {
-            crate::random::clock_seed()
-        };
-        Mutex::new(JobRandom(seed))
-    });
-    let mut random = PLACEMENT
+fn new_random() -> Mutex<JobRandom> {
+    let seed = if crate::random::configured_seed().is_some() {
+        1337
+    } else {
+        crate::random::clock_seed()
+    };
+    Mutex::new(JobRandom(seed))
+}
+
+/// World and lot probes keep independent sequences between requests.
+pub(super) fn draw_facing(on_lot: bool) -> u32 {
+    static WORLD: LazyLock<Mutex<JobRandom>> = LazyLock::new(new_random);
+    static LOT: LazyLock<Mutex<JobRandom>> = LazyLock::new(new_random);
+    let mut random = if on_lot { &LOT } else { &WORLD }
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    random.below(8) as f32 * f32::from_bits(ANGLE_STEP_BITS)
+    random.below(8)
 }
 
 /// The script query cache covers saved script owners. The physics query
@@ -195,38 +223,59 @@ fn candidate(
     Ok(open.then_some(point.position))
 }
 
+/// Dispatch the initial probe before drawing a world-space angle.
 pub(super) fn find(
     request: Request,
     package: Option<&oh_dbpf::Package>,
     mut validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
 ) -> Result<Option<([f32; 3], f32)>, Unsupported> {
-    let (handle, mut probes) = {
+    let (handle, lot, extents) = {
         let readers = READERS.lock().map_err(|_| Unsupported)?;
         let reader = readers.active.as_ref().ok_or(Unsupported)?;
-        if reader.world.handle_for_guid(request.object).is_none() {
+        let Some(subject) = reader
+            .world
+            .handle_for_guid(request.object)
+            .and_then(|h| reader.world.get(h))
+        else {
             return Ok(None);
+        };
+        let package = package.ok_or(Unsupported)?;
+        let mut search = None;
+        if !request.world_only {
+            let ground = |x, z| ground_height(reader, package, x, z);
+            let world =
+                SavedSearchWorld::for_lot_queries(reader, package, &reader.routes.cache, &ground)
+                    .ok_or(Unsupported)?;
+            let [x, _, z] = request.start;
+            if let Some(lot) = world.lot_containing(x, z)? {
+                search =
+                    lot_mounted::Placement::new(&request, package, reader, subject, &world, lot)?;
+                if search.is_none() {
+                    return Ok(None);
+                }
+            }
         }
-        let [x0, z0, x1, z1] = reader
-            .routing
-            .as_ref()
-            .and_then(|w| w.extents)
-            .ok_or(Unsupported)?;
-        let side = (x1 - x0).max(z1 - z0) as u32;
         (
             reader.handle,
-            Search::new(
-                request.start,
-                request.direction,
-                request.initial,
-                request.radius,
-                side,
-            )?,
+            search,
+            reader.routing.as_ref().and_then(|w| w.extents),
         )
     };
     let package = package.ok_or(Unsupported)?;
-    let angle = orientation();
+    if let Some(search) = lot {
+        return search.find(&request, package, handle, validate);
+    }
+    let [x0, z0, x1, z1] = extents.ok_or(Unsupported)?;
+    let side = (x1 - x0).max(z1 - z0) as u32;
+    let mut probes = Search::new(
+        request.start,
+        request.direction,
+        request.initial,
+        request.radius,
+        side,
+    )?;
+    let angle = draw_facing(false) as f32 * angle_step();
     let mut pending_lot = false;
-    let mut first = true;
     let point = probes.find_placement(
         |points| {
             // Release READERS before invoking a script that may call us again.
@@ -248,11 +297,6 @@ pub(super) fn find(
             )
             .ok_or(Unsupported)?;
             world.world_failure()?;
-            if first && !request.world_only {
-                let [x, _, z] = request.start;
-                pending_lot = world.lot_at(x, z).is_some();
-            }
-            first = false;
             if pending_lot {
                 return Err(Unsupported);
             }

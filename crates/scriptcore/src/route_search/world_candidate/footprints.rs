@@ -118,6 +118,63 @@ impl<'a> Footprint<'a> {
 }
 
 impl SavedSearchWorld<'_> {
+    /// Placement tests the centre against the lot's routing map only.
+    #[cfg(native_stubs)]
+    pub(crate) fn placement_centre_clear(
+        &self,
+        lot: u64,
+        position: [f32; 3],
+        level: i32,
+    ) -> Result<bool, Unsupported> {
+        Ok(self
+            .lot_footprints_at(
+                lot,
+                &RoutePoint::at(position, level),
+                0.01,
+                true,
+                &PortalCheckCache::default(),
+            )?
+            .is_empty())
+    }
+
+    /// Test the actual local outline, including selectors skipped by a
+    /// passability-only query. The object's own shape is not an obstacle.
+    #[cfg(native_stubs)]
+    pub(crate) fn placement_shape_clear(
+        &self,
+        lot: u64,
+        level: i32,
+        object: u64,
+        polygon: &[[f32; 2]],
+    ) -> Result<bool, Unsupported> {
+        let (key, tables) = self.lot_register(lot)?;
+        let geometry = tables.geometry.as_ref().ok_or(Unsupported)?;
+        let ids = geometry.footprints_in(
+            level,
+            Probe::Convex(polygon),
+            false,
+            &PortalCheckCache::default(),
+        )?;
+        let mut conditional = false;
+        for id in ids {
+            let hit = self.footprint(key | u64::from(id))?;
+            if hit.owner()? == object {
+                continue;
+            }
+            match hit.kind()? {
+                2 | 4 | 9 | 12 | 13 | 17 | 19 | 21 | 23 | 24 => return Ok(false),
+                // Selector 18 depends on an additional routing-manager flag.
+                18 => conditional = true,
+                _ => {}
+            }
+        }
+        if conditional {
+            Err(Unsupported)
+        } else {
+            Ok(true)
+        }
+    }
+
     pub(in crate::route_search) fn footprint_blocks(
         &self,
         handle: u64,

@@ -525,7 +525,7 @@ fn saved_lot_point(
 
 /// The fifth of the six lot wall graphs (`0xB4A93E`: group `0x2E7B1E`), the one
 /// `World_WallExistsBetweenImpl` searches.
-const WALL_QUERY_GRAPH_GROUP: u32 = 0x002e_7b1e;
+pub(super) const WALL_QUERY_GRAPH_GROUP: u32 = 0x002e_7b1e;
 
 /// `World_WallExistsBetweenImpl` (`0x785A60`): whether a wall of the saved lot
 /// separates the centres of two tiles. Only walls whose first vertex lies on the
