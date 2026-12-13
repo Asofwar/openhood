@@ -34,7 +34,13 @@ impl Building {
         let Some(floors) = puddle_lot(package.clone(), lot, None)? else {
             return Ok(None);
         };
-        let deck = Deck::read(&package, lot, floors.dimensions(), floors.levels());
+        let deck = Deck::read(
+            &package,
+            lot,
+            floors.dimensions(),
+            floors.levels(),
+            floors.version,
+        );
         let walls = if package
             .entries()
             .iter()

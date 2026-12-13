@@ -9,7 +9,7 @@ use oh_formats::{
 
 use super::read_lot_resource;
 use crate::route_search::{
-    height::foundation::{cell_kind, sector_mask, FoundationCell},
+    height::foundation::{cell_kind, deck_bytes, sector_mask, FoundationCell},
     world_lot::LotView,
 };
 
@@ -42,7 +42,6 @@ pub(crate) fn lot_surface(
     );
     let level = 0_i32.clamp(low, high);
     let layer = (level - low) as u32;
-    let [width, depth] = desc.dimensions;
     let [dx, dz] = [x - desc.origin[0], z - desc.origin[2]];
     let (sin, cos) = f64::from(desc.heading).sin_cos();
     let (sin, cos) = (sin as f32, cos as f32);
@@ -59,12 +58,13 @@ pub(crate) fn lot_surface(
     let entry = |key| package.entries().iter().find(|item| item.tgi == key);
 
     if let Some(deck) = entry(floors::deck_foundation_key(lot_id)) {
-        let bytes = package.read(deck)?;
+        let bytes = deck_bytes(
+            package.read(deck)?,
+            desc.dimensions,
+            desc.level_range,
+            desc.version,
+        )?;
         let grid = floors::DeckFoundationLayer::parse(&bytes)?;
-        ensure!(
-            grid.dimensions() == [width, depth, (high - low + 1) as u32],
-            "deck foundation layer does not match LDES"
-        );
         let mut curves = None;
         for base in [level, level - 1] {
             if base < low {

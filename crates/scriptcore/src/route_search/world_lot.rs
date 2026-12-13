@@ -122,6 +122,7 @@ impl LotView {
                 id,
                 desc.dimensions,
                 desc.level_range,
+                desc.version,
             ),
         })
     }
@@ -844,7 +845,7 @@ pub(crate) mod tests {
             .add(lot::floors::deck_foundation_key(lot.id), &deck, false)
             .unwrap();
         let foundations = Package::from_bytes(writer.finish().unwrap()).unwrap();
-        lot.deck = Deck::read(&foundations, lot.id, [2, 2], [-1, 0]);
+        lot.deck = Deck::read(&foundations, lot.id, [2, 2], [-1, 0], 40);
         lot.deck.cache_kind(9, Some(3));
         assert_eq!(
             world.plan_from_point_start([0.5, 5., 0.5]),

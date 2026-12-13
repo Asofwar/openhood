@@ -182,6 +182,45 @@ fn malformed_deck_does_not_mean_an_empty_lot() {
         .add(floors::deck_foundation_key(1), &[0; 12], false)
         .unwrap();
     let package = Package::from_bytes(writer.finish().unwrap()).unwrap();
-    let deck = super::Deck::read(&package, 1, [2, 2], [0, 1]);
+    let deck = super::Deck::read(&package, 1, [2, 2], [0, 1], 40);
     assert_eq!(deck.material([0, 0], 0), Err(Unsupported));
+}
+
+#[test]
+fn legacy_grids_start_at_ground_and_only_default_pool_sectors_move_down() {
+    let raw: Vec<_> = [1_i32, 1, 1, 3, 17, 44, -1, 17, 17, 22, 33, 44, 9, 9, 9, 9]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let aligned = super::align((&raw[..]).into(), [1, 1], [-2, 1], 39, || Ok(Some(17))).unwrap();
+    let view = floors::DeckFoundationLayer::parse(&aligned).unwrap();
+    assert_eq!(view.dimensions(), [1, 1, 4]);
+    assert_eq!(view.products([0, 0], 0), Some([-1; 4]));
+    assert_eq!(view.products([0, 0], 1), Some([17, -1, -1, 17]));
+    assert_eq!(view.products([0, 0], 2), Some([-1, 44, -1, -1]));
+    assert_eq!(view.products([0, 0], 3), Some([17, 22, 33, 44]));
+    assert_eq!(view.products([0, 0], 4), None);
+    let missing = super::align((&raw[..]).into(), [1, 1], [-1, 2], 32, || Ok(None)).unwrap();
+    let view = floors::DeckFoundationLayer::parse(&missing).unwrap();
+    assert_eq!(view.products([0, 0], 0), Some([-1; 4]));
+    assert_eq!(view.products([0, 0], 1), Some([17, 44, -1, 17]));
+}
+
+#[test]
+fn modern_and_inconsistent_decks_do_not_request_a_legacy_pool() {
+    let raw: Vec<_> = [1_i32, 1, 1, 1, 17, 44, -1, 17]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let align = |size, levels, version| {
+        super::align((&raw[..]).into(), size, levels, version, || {
+            panic!("unexpected catalog lookup")
+        })
+    };
+    assert!(align([1, 1], [-1, 0], 40).is_err());
+    assert!(align([1, 1], [-1, 1], 39).is_err());
+    assert!(align([2, 1], [-1, 0], 39).is_err());
+    assert!(align([1, 1], [i32::MIN, 0], 39).is_err());
+    assert_eq!(align([1, 1], [0, 0], 40).unwrap(), raw);
+    assert_eq!(align([1, 1], [0, 0], 39).unwrap(), raw);
 }

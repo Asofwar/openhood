@@ -1,8 +1,8 @@
 //! Lot foundations used by both routing and terrain queries.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{borrow::Cow, collections::HashMap, sync::Mutex};
 
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
 use oh_formats::lot::{self, floors::DeckFoundationLayer};
 
@@ -10,6 +10,100 @@ use crate::route_plan::Unsupported;
 
 #[cfg(test)]
 mod tests;
+
+/// The mounted catalog is immutable. Resolve its first default pool by
+/// full instance, then retain the low 32 bits stored in the sector records.
+#[cfg(native_stubs)]
+fn legacy_pool() -> Result<Option<i32>> {
+    use std::sync::OnceLock;
+
+    use oh_formats::catalog_foundation as catalog;
+
+    static PRODUCT: OnceLock<Option<i32>> = OnceLock::new();
+    if let Some(&product) = PRODUCT.get() {
+        return Ok(product);
+    }
+    let vfs = crate::resources::player_vfs()?;
+    let mut entries: Vec<_> = vfs.iter_type(catalog::TYPE).collect();
+    entries.sort_by_key(|entry| entry.tgi().instance);
+    let mut product = None;
+    for entry in entries {
+        if catalog::is_legacy_pool(&vfs.read(&entry)?)? {
+            product = Some(entry.tgi().instance as i32);
+            break;
+        }
+    }
+    Ok(*PRODUCT.get_or_init(|| product))
+}
+
+/// Normalize the grid in memory only. Older descriptors count the deck
+/// layers from ground, even when other grids already include basements.
+pub(crate) fn deck_bytes(
+    bytes: Cow<'_, [u8]>,
+    size: [u32; 2],
+    levels: [i32; 2],
+    version: u16,
+) -> Result<Cow<'_, [u8]>> {
+    #[cfg(not(native_stubs))]
+    let legacy_pool = || anyhow::bail!("foundation catalog unavailable");
+    align(bytes, size, levels, version, legacy_pool)
+}
+
+fn align(
+    bytes: Cow<'_, [u8]>,
+    size: [u32; 2],
+    [low, high]: [i32; 2],
+    version: u16,
+    pool: impl FnOnce() -> Result<Option<i32>>,
+) -> Result<Cow<'_, [u8]>> {
+    const HEADER: usize = 16;
+    let [width, depth, stored] = DeckFoundationLayer::parse(&bytes)?.dimensions();
+    ensure!([width, depth] == size, "deck footprint does not match LDES");
+    let count = u32::try_from(i64::from(high) - i64::from(low) + 1)?;
+    if version >= 40 {
+        ensure!(stored == count, "deck foundation layer does not match LDES");
+        return Ok(bytes);
+    }
+    ensure!(
+        (i32::from(i8::MIN)..=0).contains(&low)
+            && (0..=i32::from(i8::MAX)).contains(&high)
+            && stored > high as u32,
+        "incomplete legacy deck"
+    );
+    if low == 0 && stored == count {
+        return Ok(bytes);
+    }
+    let stride = (bytes.len() - HEADER) / stored as usize;
+    let retained = HEADER + (high as usize + 1) * stride;
+    let mut data = bytes.into_owned();
+    data.truncate(retained);
+    if low < 0 {
+        let shift = stride
+            .checked_mul(low.unsigned_abs() as usize)
+            .context("oversized deck")?;
+        let end = retained.checked_add(shift).context("oversized deck")?;
+        data.try_reserve_exact(shift)?;
+        data.resize(end, 0xff);
+        data.copy_within(HEADER..retained, HEADER + shift);
+        let (below, upper) = data.split_at_mut(HEADER + shift);
+        below[HEADER..].fill(0xff);
+        if let Some(product) = pool()? {
+            // Move just the matching sectors from ground to signed level -1.
+            let basement = &mut below[HEADER + shift - stride..];
+            for (src, dst) in upper[..stride]
+                .chunks_exact_mut(4)
+                .zip(basement.chunks_exact_mut(4))
+            {
+                if src == product.to_le_bytes() {
+                    dst.copy_from_slice(src);
+                    src.fill(0xff);
+                }
+            }
+        }
+    }
+    data[12..HEADER].copy_from_slice(&count.to_le_bytes());
+    Ok(Cow::Owned(data))
+}
 
 /// The lot's optional grid and its resolved catalog products. Absent and
 /// unreadable resources have different semantics.
@@ -20,7 +114,13 @@ pub(crate) struct Deck {
 }
 
 impl Deck {
-    pub(crate) fn read(package: &Package, id: u64, size: [u32; 2], levels: [i32; 2]) -> Self {
+    pub(crate) fn read(
+        package: &Package,
+        id: u64,
+        size: [u32; 2],
+        levels: [i32; 2],
+        version: u16,
+    ) -> Self {
         let key = lot::floors::deck_foundation_key(id);
         let bytes = package
             .entries()
@@ -28,18 +128,9 @@ impl Deck {
             .find(|entry| entry.tgi == key)
             .map(|entry| {
                 let bytes = package.read(entry).map_err(|_| Unsupported)?;
-                let grid = DeckFoundationLayer::parse(&bytes).map_err(|_| Unsupported)?;
-                let count = i64::from(levels[1]) - i64::from(levels[0]) + 1;
-                if grid.dimensions()
-                    != [
-                        size[0],
-                        size[1],
-                        u32::try_from(count).map_err(|_| Unsupported)?,
-                    ]
-                {
-                    return Err(Unsupported);
-                }
-                Ok(bytes.into_owned())
+                deck_bytes(bytes, size, levels, version)
+                    .map(Cow::into_owned)
+                    .map_err(|_| Unsupported)
             })
             .transpose();
         Self {
