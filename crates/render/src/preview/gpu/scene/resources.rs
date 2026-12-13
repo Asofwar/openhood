@@ -46,6 +46,7 @@ pub(super) struct TerrainShadowView {
 pub(super) struct MaterialPipelines {
     pub regular: RenderPipeline,
     pub billboards: RenderPipeline,
+    pub meteor_shadow: Option<RenderPipeline>,
     pub terrain: Option<RenderPipeline>,
     pub baked_terrain_fog: Option<RenderPipeline>,
     pub baked_lot: Option<RenderPipeline>,
@@ -234,7 +235,7 @@ impl Resources {
                 Some((&terrain_layout, "shaded_terrain_probe")),
             )
         };
-        let depth = scene_pipelines(
+        let mut depth = scene_pipelines(
             device,
             &depth_layout,
             &shader,
@@ -246,7 +247,7 @@ impl Resources {
             }),
             None,
         );
-        let terrain_depth = scene_pipelines(
+        let mut terrain_depth = scene_pipelines(
             device,
             &depth_layout,
             &shader,
@@ -258,6 +259,9 @@ impl Resources {
             }),
             None,
         );
+        let meteor = meteor_pipeline(device, &view_layout, &shader);
+        depth.meteor_shadow = Some(meteor.clone());
+        terrain_depth.meteor_shadow = Some(meteor);
         Self {
             color,
             sea,
@@ -515,6 +519,40 @@ pub(super) fn uniform(device: &Device, label: &str, size: u64) -> Buffer {
     })
 }
 
+fn meteor_pipeline(
+    device: &Device,
+    view: &BindGroupLayout,
+    shader: &ShaderModule,
+) -> RenderPipeline {
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("Meteor shadow projection"),
+        bind_group_layouts: &[Some(view)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Meteor shadow"),
+        layout: Some(&layout),
+        vertex: VertexState {
+            module: shader,
+            entry_point: Some("meteor_shadow"),
+            compilation_options: Default::default(),
+            buffers: &vertex_layouts(false),
+        },
+        primitive: PrimitiveState::default(),
+        depth_stencil: Some(DepthStencilState {
+            format: SHADOW_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: DepthBiasState::default(),
+        }),
+        multisample: MultisampleState::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn scene_pipelines(
     device: &Device,
     layout: &PipelineLayout,
@@ -524,6 +562,7 @@ fn scene_pipelines(
     terrain: Option<(&PipelineLayout, &str)>,
 ) -> MaterialPipelines {
     MaterialPipelines {
+        meteor_shadow: None,
         regular: scene_pipeline(
             device,
             layout,

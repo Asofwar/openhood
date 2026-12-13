@@ -244,6 +244,7 @@ mod tests {
             level: slot.level,
             in_room: false,
             allow_hiding: false,
+            meteor: None,
         };
         let mut nodes = vec![
             created,

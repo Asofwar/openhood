@@ -12,6 +12,7 @@ struct LiveClock {
     last_frame: Instant,
     horizon: u64,
     pending_seconds: f32,
+    effect_seconds: f32,
     shader_seconds: f32,
     // None while a callback can reenter the bridge, or after a failed delivery.
     routed_through: Option<u64>,
@@ -42,6 +43,7 @@ impl GameTime {
             last_frame: now,
             horizon,
             pending_seconds: 0.0,
+            effect_seconds: 0.,
             shader_seconds: 0.,
             routed_through: Some(horizon),
         });
@@ -67,6 +69,7 @@ impl GameTime {
             let interval = seconds * self.scale;
             // The frame shader clock uses the continuous scaled interval.
             // The scheduler quantizes and limits its own backlog separately.
+            live.effect_seconds += interval;
             live.shader_seconds = (live.shader_seconds + interval) % 50_000.;
             live.pending_seconds += interval;
             let due = (live.pending_seconds * TICK_SECONDS.recip()) as u32;
@@ -167,6 +170,11 @@ pub(crate) fn paused() -> i8 {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn effect_seconds() -> f32 {
+    state().live.as_ref().map_or(0., |time| time.effect_seconds)
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn shader_seconds() -> f32 {
     state().live.as_ref().map_or(0., |time| time.shader_seconds)
 }
@@ -207,9 +215,11 @@ mod tests {
         time.next_frame(start + Duration::from_secs(5));
         assert_eq!(time.live.as_ref().unwrap().shader_seconds, 0.02);
         time.live.as_mut().unwrap().shader_seconds = 49_999.875;
+        time.live.as_mut().unwrap().effect_seconds = 49_999.875;
         time.paused = false;
         time.next_frame(start + Duration::from_millis(5125));
         assert_eq!(time.live.as_ref().unwrap().shader_seconds, 0.125);
+        assert_eq!(time.live.as_ref().unwrap().effect_seconds, 50_000.125);
     }
 
     #[test]

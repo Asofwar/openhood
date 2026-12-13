@@ -61,6 +61,8 @@ pub struct ModelDrawState {
     pub bound_geometry: Vec<oh_formats::rcol::mlod::GeometryVariant>,
 }
 
+/// The two animation vectors of a meteor shadow, with the frame clock first.
+pub const METEOR_SHADOW: u32 = 0x0954_9326;
 pub const ALIEN_FIXUP: u32 = 0x0cd3_7d4a;
 pub const TAN_FIXUP: u32 = 0x2463_ae7d;
 /// Frosted glass of a vehicle (`eVisualOverrideTypes.FrostedGlass`).
@@ -405,7 +407,7 @@ impl NativeObjects {
             return false;
         }
         let property = match kind {
-            1 => 0x0954_9326,
+            1 => METEOR_SHADOW,
             2 => 0x09ff_7876,
             3 => 0x0a8a_2eb5,
             4 => 0x0c92_9e36,

@@ -111,6 +111,7 @@ pub struct GpuMesh {
     terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
     sea_surface: Option<sea::SeaSurface>,
     is_terrain: bool,
+    meteor_shadow: bool,
     is_baked_lot: bool,
     baked_lot_parts: Vec<Option<BindGroup>>,
     lighting_parts: Vec<Option<BindGroup>>,
@@ -217,7 +218,8 @@ impl GpuMesh {
     }
 
     fn has_solid_part(&self, part: usize) -> bool {
-        (!self.is_baked_lot || self.part_images[part].is_some())
+        !self.meteor_shadow
+            && (!self.is_baked_lot || self.part_images[part].is_some())
             && self
                 .drop_shadows
                 .binary_search_by_key(&part, |shadow| shadow.ordinal)
@@ -226,6 +228,13 @@ impl GpuMesh {
                 .mirrors
                 .as_ref()
                 .is_none_or(|mirrors| mirrors.ordinals.binary_search(&part).is_err())
+    }
+
+    /// Select the depth-only technique on this batch's copy of the model.
+    pub fn mark_as_meteor_shadow(&mut self) {
+        self.meteor_shadow = true;
+        self.drop_shadows.clear();
+        self.mirrors = None;
     }
 
     /// Marks a ground surface so its baked color can receive terrain fog.
@@ -1391,6 +1400,7 @@ impl PreviewRenderer {
             terrain_paint: None,
             sea_surface: None,
             is_terrain: false,
+            meteor_shadow: false,
             is_baked_lot: false,
             baked_lot_parts: Vec::new(),
             lighting_parts: Vec::new(),

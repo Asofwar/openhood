@@ -16,6 +16,10 @@ pub struct CreatedModel {
     pub level: i32,
     pub in_room: bool,
     pub allow_hiding: bool,
+    /// MeteorShadow clocks, curve and spin, in the published shader parameter order:
+    /// set time, duration, elapsed at set, final scale, acceleration, angular speed,
+    /// velocity fraction, current shader time. Absence restores the model's own material.
+    pub meteor: Option<[f32; 8]>,
 }
 
 impl OpenLot {
@@ -35,8 +39,19 @@ impl OpenLot {
                 .context("invalid created model world position")?;
             let axis = |i: usize| self.world_vector_to_lot(Vec3::from_array(node.world[i]));
             let basis = Mat3::from_cols(axis(0), axis(1), axis(2));
-            let yaw =
-                instance_yaw(basis).with_context(|| format!("created model {:016X}", node.guid))?;
+            let meteor = node
+                .meteor
+                .map(|data| {
+                    // The technique's default rotation axis is (1, 1, 1) in world space.
+                    meteor_pose(data, basis, self.world_vector_to_lot(Vec3::ONE).normalize())
+                })
+                .transpose()
+                .with_context(|| format!("meteor model {:016X}", node.guid))?;
+            let yaw = if meteor.is_some() {
+                basis.z_axis.x.atan2(basis.z_axis.z)
+            } else {
+                instance_yaw(basis).with_context(|| format!("created model {:016X}", node.guid))?
+            };
             local.push(CreatedPlacement {
                 guid: node.guid,
                 handle: node.handle,
@@ -46,6 +61,7 @@ impl OpenLot {
                 level,
                 in_room: node.in_room,
                 allow_hiding: node.allow_hiding,
+                meteor,
             });
         }
         let count = self.objects.set_created_models(&local)?;
@@ -54,6 +70,27 @@ impl OpenLot {
         }
         self.object_gpu.reserve_instances(device, count)
     }
+}
+
+fn meteor_pose(data: [f32; 8], basis: Mat3, axis: Vec3) -> Result<(f32, Mat3)> {
+    let [set, duration, start, end_scale, acceleration, rotation, velocity, now] = data;
+    ensure!(
+        data.into_iter().all(f32::is_finite) && duration > 0. && axis.is_normalized(),
+        "invalid meteor animation parameters"
+    );
+    let left = ((set - now) + (duration - start)).max(0.) * duration.recip();
+    let accelerated = left * (1. + acceleration) * (left + acceleration).recip();
+    let weight = (accelerated + velocity * left) * (1. + velocity).recip();
+    let scale = end_scale + weight * (0.01 - end_scale);
+    // Reduce the phase before spinning the already oriented model about its origin.
+    let cycles = rotation * now * std::f32::consts::TAU.recip() + 0.5;
+    let angle = (cycles - cycles.floor()) * std::f32::consts::TAU - std::f32::consts::PI;
+    let rotated = Mat3::from_axis_angle(axis, angle) * basis;
+    ensure!(
+        scale.is_finite() && rotated.is_finite(),
+        "invalid meteor transform"
+    );
+    Ok((scale, rotated))
 }
 
 fn instance_yaw(basis: Mat3) -> Result<f32> {
@@ -72,6 +109,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn meteor_curve_uses_the_set_clock_and_does_not_restart_on_pause() -> Result<()> {
+        let axis = Vec3::ONE.normalize();
+        let at = |now| meteor_pose([30., 8., 2., 4., 0.5, 0., 2., now], Mat3::IDENTITY, axis);
+        let (size, _) = at(28.)?;
+        assert!((size - 0.01).abs() < 1e-6);
+        let (size, pose) = at(32.)?;
+        // Half the remaining duration gives a weight of (0.75 + 1) / 3.
+        assert!((size - (4. + (0.01 - 4.) * (1.75 / 3.))).abs() < 1e-6);
+        assert_eq!(at(32.)?, (size, pose));
+        assert_eq!(at(36.)?.0, 4.);
+        assert_eq!(at(37.)?.0, 4.);
+        assert!(meteor_pose([0.; 8], Mat3::IDENTITY, axis).is_err());
+        assert!(meteor_pose([f32::NAN; 8], Mat3::IDENTITY, axis).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn meteor_rotation_is_about_the_world_axis_after_applying_the_model_basis() -> Result<()> {
+        let lot = Mat3::from_rotation_y(-0.7);
+        let world = Mat3::from_rotation_y(0.4);
+        let axis = Vec3::ONE.normalize();
+        let (size, basis) = meteor_pose(
+            [4., 2., 0., 3., 0.5, std::f32::consts::FRAC_PI_4, 2., 6.],
+            lot * world,
+            lot * axis,
+        )?;
+        let expected = lot * Mat3::from_axis_angle(axis, -std::f32::consts::FRAC_PI_2) * world;
+        assert!(basis.abs_diff_eq(expected, 1e-5));
+        assert_eq!(size, 3.);
+        Ok(())
+    }
+
+    #[test]
     fn world_heading_is_removed_before_yaw_reaches_the_instance() -> Result<()> {
         let lot = Mat3::from_rotation_y(1.3);
         let world = lot * Mat3::from_rotation_y(-0.7);
@@ -80,6 +150,163 @@ mod tests {
         let scaled = Mat3::from_diagonal(Vec3::new(0.95, 1., 1. / 0.95));
         assert!(instance_yaw(scaled).is_err());
         assert!(instance_yaw(Mat3::ZERO).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with EP2 and an offscreen wgpu adapter"]
+    fn installed_meteor_shadow_projects_the_animated_model_only_into_depth() -> Result<()> {
+        use crate::lot_data::{demo, objects::LotObjects, viewer::open_lot};
+        use oh_render::preview::{
+            CameraView, CascadeSettings, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
+            SceneRenderer, StaticBatch, TerrainShadowCamera, TerrainShadowFrame,
+        };
+        use std::{
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+        let root =
+            PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").context("missing game directory")?);
+        let package = root.join("EP2/GameData/Shared/Packages/FullBuild_p04.package");
+        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let info = adapter.get_info();
+        println!(
+            "MeteorShadow adapter={} backend={:?}",
+            info.name, info.backend
+        );
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let check = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let scene = SceneRenderer::new(
+            &device,
+            &preview,
+            CascadeSettings {
+                resolution: 256,
+                ..Default::default()
+            },
+        )?;
+        let target = RenderTarget::new(&device, [1, 1]);
+        let mut lot = open_lot(
+            demo::PRESET,
+            &[package],
+            0,
+            32 << 20,
+            (&device, &queue),
+            &preview,
+        )?;
+        lot.world_origin = Some([0.; 3]);
+        let mut empty = demo::courtyard();
+        empty.objects.clear();
+        lot.objects = LotObjects::new(&empty, 32.)?;
+        let camera = CameraView::look_at([12., 7., 17.], [12., 0., 10.], 1., [0.1, 40.])?;
+        let light = [0.01, 1., 0.];
+        let shadow = TerrainShadowFrame {
+            projection: TerrainShadowCamera::default()
+                .projection(&camera, light)
+                .context("shadow projection")?,
+            resolution: 1024,
+        };
+        // Keep the source entirely below the receiver. Normal model depth could never shade it.
+        let node = |now| CreatedModel {
+            guid: 1,
+            handle: 1,
+            key: Tgi {
+                type_id: oh_formats::types::OBJD,
+                group: 0x1800_0000,
+                instance: 10_001_853,
+            },
+            world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [13., -10., 10.]],
+            level: 1,
+            in_room: false,
+            allow_hiding: false,
+            meteor: Some([3., 8., 0., 4., 0.5, 0.4, 1., now]),
+        };
+        let pixel = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut sample = |nodes: &[CreatedModel], shadows: bool| -> Result<([u8; 4], usize)> {
+            lot.set_created_models(&device, nodes)?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let frame = loop {
+                let frame = lot.objects.update(&lot.assets, &camera);
+                if frame.groups.len() == nodes.len() {
+                    break frame;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "meteor not ready: {:?}",
+                    frame.objects
+                );
+                std::thread::yield_now();
+            };
+            assert!(frame.missing_textures.is_empty());
+            let draw = lot
+                .object_gpu
+                .prepare((&device, &queue), &preview, &frame)?;
+            assert_eq!(draw.scene_instances().draw_calls(), 0);
+            assert_eq!(draw.stats.texture_uploads, 0);
+            scene.draw_with_terrain_shadow(
+                (&device, &queue),
+                &preview,
+                &target,
+                (&camera, 0., None, Some(shadow)),
+                &SceneBatches {
+                    surfaces: &[StaticBatch {
+                        mesh: &lot.terrain,
+                        parts: None,
+                    }],
+                    objects: Some(draw.scene_instances()),
+                },
+                SceneLight {
+                    toward_light: light,
+                    shadows,
+                    timestamps: false,
+                },
+            )?;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                target.color.texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &pixel,
+                    layout: Default::default(),
+                },
+                target.color.texture().size(),
+            );
+            encoder.map_buffer_on_submit(&pixel, wgpu::MapMode::Read, .., |result| result.unwrap());
+            queue.submit([encoder.finish()]);
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            let rgba = *pixel
+                .slice(..)
+                .get_mapped_range()?
+                .first_chunk::<4>()
+                .unwrap();
+            pixel.unmap();
+            println!(
+                "MeteorShadow time={:?} shadows={shadows} rgba={rgba:?} stats={:?}",
+                nodes
+                    .first()
+                    .and_then(|node| node.meteor)
+                    .map(|data| data[7]),
+                draw.stats
+            );
+            Ok((rgba, draw.stats.mesh_uploads))
+        };
+        let (lit, _) = sample(&[], true)?;
+        let (start, loaded) = sample(&[node(3.)], true)?;
+        let (dark, reused) = sample(&[node(11.)], true)?;
+        assert_eq!((loaded, reused), (1, 0));
+        assert_eq!(lit, start);
+        assert!(dark[1] < lit[1], "lit {lit:?} shadow {dark:?}");
+        assert_eq!(dark, sample(&[node(11.)], true)?.0);
+        let mut above_ground = node(11.);
+        above_ground.world[3] = [12., 1., 10.];
+        assert_eq!(sample(&[above_ground], false)?.0, sample(&[], false)?.0);
+        assert_eq!(lit, sample(&[], true)?.0);
+        assert!(pollster::block_on(check.pop()).is_none());
         Ok(())
     }
 }

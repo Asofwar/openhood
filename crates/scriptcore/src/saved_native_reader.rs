@@ -3679,17 +3679,13 @@ pub(crate) fn stop_object_sound(owner: u64, handle: Option<u32>) {
     }
 }
 
-/// `World_ObjectSetVisualOverride` (`0x78D180`): TS3W refuses more than nine
-/// values or an unknown object, and otherwise posts the values to the
-/// object's render instance. OpenHood records the alien fixup (kind 6, its
-/// values ignored) and the tan fixup (kinds 7 and 10 with nine values) on the
-/// model as the scene stores them; other counts leave the scene unchanged. Only the fountain
-/// jet rate at its authored value (`ParticleJetRate`, `[1, 1]`) leaves the
-/// frame unchanged here; any other override needs render work OpenHood does
-/// not do yet.
+/// The managed call submits at most nine values to VisualState. The
+/// receiving scene can ignore a short payload without rejecting the call.
 #[cfg(native_stubs)]
 pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<Vec<f32>>>) -> i8 {
-    const PARTICLE_JET_RATE: u32 = 9;
+    const PARTICLE_JET_RATE: u16 = 9;
+    let kind = kind as u16;
+    let timestamp = (kind == 1).then(crate::game_time::effect_seconds);
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
@@ -3703,11 +3699,23 @@ pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<V
             .or_default() += 1;
         return 0;
     };
-    if values.as_ref().is_some_and(|v| v.len() > 9) || reader.world.handle_for_guid(owner).is_none()
-    {
+    if values.as_ref().is_some_and(|v| v.len() > 9) || !reader.world.has_visual_state(owner) {
         return 0;
     }
-    use oh_world::native_objects::appearance::{ALIEN_FIXUP, FROSTED_GLASS, TAN_FIXUP};
+    use oh_world::native_objects::appearance::{
+        ALIEN_FIXUP, FROSTED_GLASS, METEOR_SHADOW, TAN_FIXUP,
+    };
+    if let Some(timestamp) = timestamp {
+        if let Some(fields) = values.as_deref().and_then(|v| v.get(..6)) {
+            let mut shadow = Vec::with_capacity(7);
+            shadow.push(timestamp);
+            shadow.extend_from_slice(fields);
+            reader
+                .world
+                .set_visual_fixup(owner, METEOR_SHADOW, shadow, false);
+        }
+        return 1;
+    }
     match (kind, &values) {
         (6, _) => {
             reader
