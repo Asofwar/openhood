@@ -468,7 +468,7 @@ impl WindowRegistry {
 
 pub(crate) fn image_layers(handle: u32) -> Option<Vec<UiImageV1>> {
     let snapshot = lock(&WINDOWS).snapshot(handle, &|key| {
-        crate::resources::installed_resource_exists(key) == Some(true)
+        crate::resources::image_resource_exists(key) == Some(true)
     })?;
     Some(snapshot.position())
 }

@@ -430,7 +430,7 @@ pub(super) fn set_image_property_with(
 pub(crate) fn image_property(handle: u32, property: u32, index: u32) -> Option<u32> {
     image_property_with(
         &WINDOWS,
-        &crate::resources::installed_resource_exists,
+        &crate::resources::image_resource_exists,
         handle,
         property,
         index,

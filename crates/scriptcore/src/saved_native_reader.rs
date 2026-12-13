@@ -300,6 +300,8 @@ mod motion;
 pub(crate) use motion::set_object_forward;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod outside_lot;
+#[cfg(native_stubs)]
+mod photo;
 #[cfg(any(native_stubs, test))]
 mod physics_bodies;
 #[cfg(any(native_stubs, test))]

@@ -299,12 +299,32 @@ impl LotCamera {
         focus_distance: f32,
         size: [u32; 2],
     ) -> Result<CameraView> {
+        self.project(eye, target, focus_distance, size, None)
+    }
+
+    fn project(
+        self,
+        eye: Vec3,
+        target: Vec3,
+        focus_distance: f32,
+        size: [u32; 2],
+        photo_fov: Option<f32>,
+    ) -> Result<CameraView> {
         let eye = eye.to_array();
         let target = target.to_array();
         let aspect = size[0] as f32 / size[1] as f32;
         let preview_depths = [0.08, 2_000.];
         match self.projection {
-            LotProjection::Preview => CameraView::look_at(eye, target, aspect, preview_depths),
+            LotProjection::Preview => match photo_fov {
+                Some(fov) => CameraView::look_at_with_horizontal_fov(
+                    eye,
+                    target,
+                    aspect,
+                    preview_depths,
+                    fov,
+                ),
+                None => CameraView::look_at(eye, target, aspect, preview_depths),
+            },
             LotProjection::Installed(profile) => {
                 let mut view = CameraView::look_at_with_horizontal_fov(
                     eye,
@@ -313,7 +333,7 @@ impl LotCamera {
                     profile.map_or(preview_depths, |profile| {
                         profile.clipping_planes(focus_distance)
                     }),
-                    WORLD_FOV,
+                    photo_fov.unwrap_or(WORLD_FOV),
                 )?;
                 if let Some(sky) = self.clear_noon_sky {
                     view = view.with_sky_gradient(sky);
@@ -1906,11 +1926,37 @@ fn read_live_paint(
 }
 
 mod created_models;
+mod photo;
 mod picking;
 pub use super::objects::ClockPose;
 pub use created_models::CreatedModel;
+pub use photo::PhotoView;
 use picking::Surface;
 pub use picking::{SceneHit, SceneHitKind};
+
+enum ScenePass<'a> {
+    Live(Option<&'a oh_render::preview::ParticlePass>),
+    Photograph,
+}
+
+impl ScenePass<'_> {
+    fn terrain_shadow(
+        &self,
+        shadow: &mut WorldTerrainShadow,
+        camera: &CameraView,
+        light: [f32; 3],
+    ) -> Option<TerrainShadowFrame> {
+        // Only the live camera retains its sub-metre shadow anchor across frames.
+        let projection = match self {
+            Self::Live(_) => shadow.camera.projection(camera, light),
+            Self::Photograph => TerrainShadowCamera::default().projection(camera, light),
+        }?;
+        Some(TerrainShadowFrame {
+            projection,
+            resolution: shadow.resolution,
+        })
+    }
+}
 
 // Detail traversal starts at ground level and ends at the first missing root.
 fn detail_roots(levels: &[LevelSpec], lowest: i32) -> impl Iterator<Item = u32> + '_ {
@@ -2456,9 +2502,35 @@ impl OpenLot {
         camera: &CameraView,
         (options, particles): (&LotFrameOptions, Option<&oh_render::preview::ParticlePass>),
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.draw_view(
+            gpu,
+            preview,
+            renderer,
+            target,
+            camera,
+            (options, ScenePass::Live(particles)),
+        )
+    }
+
+    fn draw_view(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        renderer: &SceneRenderer,
+        target: &RenderTarget,
+        camera: &CameraView,
+        (options, pass): (&LotFrameOptions, ScenePass<'_>),
+    ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         self.picking.begin_frame();
-        self.advance_lot_lighting(camera, options)?;
-        self.refresh_interior_lightmaps(gpu, preview)?;
+        let live = matches!(pass, ScenePass::Live(_));
+        let particles = match pass {
+            ScenePass::Live(particles) => {
+                self.advance_lot_lighting(camera, options)?;
+                self.refresh_interior_lightmaps(gpu, preview)?;
+                particles
+            }
+            ScenePass::Photograph => None,
+        };
         let solver = self.lot_lighting.as_ref().map(|job| {
             interior_lightmap_solver::SolverLightmaps::new(job, self.lot_lighting_lowest_level)
         });
@@ -2484,15 +2556,7 @@ impl OpenLot {
             .filter(|shadow| {
                 uses_distant_terrain && shadow.resolution <= gpu.0.limits().max_texture_dimension_2d
             })
-            .and_then(|shadow| {
-                let projection = shadow
-                    .camera
-                    .projection(camera, options.light.toward_light)?;
-                Some(TerrainShadowFrame {
-                    projection,
-                    resolution: shadow.resolution,
-                })
-            });
+            .and_then(|shadow| pass.terrain_shadow(shadow, camera, options.light.toward_light));
         let terrain = StaticBatch {
             mesh: &self.terrain,
             parts: None,
@@ -2566,7 +2630,7 @@ impl OpenLot {
         // level are lit like those of the full building, while room surfaces choose
         // their own model in the shader.
         let exterior = options.view != BuildingView::SavedExterior;
-        if let Some(probe) = &mut self.exterior_probe {
+        if let Some(probe) = self.exterior_probe.as_mut().filter(|_| live) {
             if exterior {
                 if let Err(error) = probe.target.prepare_diffuse_fallback(gpu) {
                     self.structure_issues
@@ -2581,7 +2645,7 @@ impl OpenLot {
             }
         }
         if let Some(probe) = self.exterior_probe.as_mut().filter(|probe| {
-            exterior && !probe.target.is_pending() && probe.until_capture().is_zero()
+            live && exterior && !probe.target.is_pending() && probe.until_capture().is_zero()
         }) {
             let result = (|| -> Result<()> {
                 let views = SceneProbe::views(camera, self.probe_yaw)?;

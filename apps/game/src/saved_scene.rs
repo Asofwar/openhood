@@ -17,6 +17,7 @@ use oh_render::preview::{
 };
 use oh_scriptcore::{
     lot_focus::{GetLotFocusV1, LotFocusV1, GET_LOT_FOCUS_SYMBOL_V1},
+    photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
     saved_camera::{
         GetSavedCameraV1, GetWallCutawayFocusV1, SavedCameraView, GET_SAVED_CAMERA_SYMBOL_V1,
         GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
@@ -39,6 +40,8 @@ mod clocks;
 mod created_models;
 mod hud;
 mod particles;
+mod photo;
+mod photo_queue;
 mod pick;
 mod sims;
 mod window;
@@ -89,6 +92,7 @@ struct LiveSceneSources {
     focus: GetLotFocusV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     camera: GetSavedCameraV1,
+    photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
     submission: Option<SubmissionMarker>,
 }
@@ -113,6 +117,13 @@ impl LiveSceneSources {
         // SAFETY: the DLL's versioned camera export writes one SavedCameraView.
         let camera = *unsafe { library.get::<GetSavedCameraV1>(GET_SAVED_CAMERA_SYMBOL_V1) }
             .context("find the active world camera")?;
+        // SAFETY: the versioned export traces a borrowed batch in the active reader.
+        let photo_trace = *unsafe {
+            library.get::<oh_scriptcore::photo_frame::TracePhotoV1>(
+                oh_scriptcore::photo_frame::TRACE_PHOTO_V1,
+            )
+        }
+        .context("find photo obstacle tracing")?;
         // SAFETY: ScriptCore returns a snapshot by value for this versioned export.
         let wall_focus =
             *unsafe { library.get::<GetWallCutawayFocusV1>(GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1) }
@@ -135,6 +146,7 @@ impl LiveSceneSources {
             focus,
             clocks,
             camera,
+            photo_trace,
             wall_focus,
             submission,
         })
@@ -193,6 +205,7 @@ static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
 /// Keeps the producer registered on the same native library that Mono imports.
 pub(super) struct SavedSceneBinding {
     setter: SetFrameProducer,
+    set_photo: SetPhotoProducerV1,
     set_display: SetDisplayModeV1,
     detail_status_setter: SetSceneMonitor,
     detail_priority_setter: SetLotDetailCallback,
@@ -247,6 +260,9 @@ impl SavedSceneBinding {
         let spatial_readiness =
             *unsafe { library.get::<LotSpatialReadiness>(b"oh_saved_lot_spatial_readiness") }
                 .context("find the saved lot spatial readiness export")?;
+        // SAFETY: This registration function belongs to the same native library.
+        let set_photo = *unsafe { library.get::<SetPhotoProducerV1>(SET_PHOTO_PRODUCER_V1) }
+            .context("find the memory photo registration export")?;
         let worker = SavedSceneWorker::start(game, save, Some(sources), spatial_readiness)?;
         let mut requests = REQUESTS
             .lock()
@@ -271,10 +287,18 @@ impl SavedSceneBinding {
             requests.take();
             anyhow::bail!("native library rejected saved lot detail priority registration");
         }
+        if set_photo(Some(photo_queue::capture)) != 1 {
+            (detail_priority_setter)(None);
+            (detail_status_setter)(None);
+            (setter)(None);
+            requests.take();
+            anyhow::bail!("native library rejected memory photo registration");
+        }
         // The offscreen texture has no presentation clock or fullscreen surface.
         set_display(FRAME_SIZE[0], FRAME_SIZE[1], 0, 0);
         Ok(Self {
             setter,
+            set_photo,
             set_display,
             detail_status_setter,
             detail_priority_setter,
@@ -287,6 +311,7 @@ impl SavedSceneBinding {
 impl Drop for SavedSceneBinding {
     fn drop(&mut self) {
         // Unregister waits until any native frame callback has returned.
+        (self.set_photo)(None);
         (self.setter)(None);
         (self.set_display)(0, 0, 0, 0);
         (self.detail_priority_setter)(None);
@@ -397,6 +422,7 @@ struct FrameRequest {
 enum SceneRequest {
     Frame(FrameRequest),
     Portrait(sims::portrait::Request, Sender<Result<Vec<u8>>>),
+    Photo(photo_queue::Request, Sender<Result<Vec<u8>>>),
     Window(
         hud::Source,
         window::ManualCamera,
@@ -489,6 +515,13 @@ impl SavedSceneWorker {
                                 renderer.window = Some(window);
                                 Ok(live)
                             });
+                            let _ = reply.send(result);
+                        }
+                        SceneRequest::Photo(request, reply) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                let renderer = saved_renderer(&mut renderer)?;
+                                renderer.capture_photo(active_lot, request.style, &request.subjects, live.map(|source| source.photo_trace))
+                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("photo renderer panicked")));
                             let _ = reply.send(result);
                         }
                         SceneRequest::Portrait(request, reply) => {

@@ -38,7 +38,7 @@ impl PosedClock {
 
 type Binding = std::result::Result<Arc<ObjectSkin>, Arc<str>>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ClockBindings {
     by_guid: BTreeMap<u64, ClockPose>,
     by_lod: BTreeMap<(Tgi, Tgi, u32, Tgi), Binding>,

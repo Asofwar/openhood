@@ -305,12 +305,15 @@ impl Scene {
 
 // The UI may apply several original masks to one render. Read RGBA once,
 // respecting the transfer row pitch even for small or non-square portraits.
-fn readback((device, queue): Gpu<'_>, target: &RenderTarget) -> Result<Vec<u8>> {
+pub(in crate::saved_scene) fn readback(
+    (device, queue): Gpu<'_>,
+    target: &RenderTarget,
+) -> Result<Vec<u8>> {
     let [width, height] = target.size;
     let row = width * 4;
     let pitch = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let output = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Portrait pixels"),
+        label: Some("Offscreen RGBA pixels"),
         mapped_at_creation: false,
         size: u64::from(pitch) * u64::from(height),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,

@@ -1103,7 +1103,7 @@ fn native_forwarder(
             ),
             ("ScriptCore.RouteManager", "RouteManager_IsOkToIdleAtCurrentLocation") => (
                 Scalar("u32"), &[Scalar("u64"), Pointer, Scalar("f32"), Scalar("u32")],
-                "crate::saved_native_reader::idle_at_current_location(_arg0, || unsafe { crate::native::ignored_object_ids(_arg1) }, _arg2, _arg3)",
+                "crate::saved_native_reader::idle_at_current_location(_arg0, || unsafe { crate::native::object_ids(_arg1) }, _arg2, _arg3)",
             ),
             ("ScriptCore.RouteManager", "RouteManager_RoutingBlockerCheck2d") => (
                 Scalar("i32"),
@@ -1596,6 +1596,10 @@ fn native_forwarder(
             ),
             ("ScriptCore.World", "World_GetNumPonds") => (
                 Scalar("u32"), &[Scalar("u64")], "crate::saved_native_reader::ponds::pond_count(_arg0)",
+            ),
+            ("ScriptCore.World", "World_CapturePhoto") => (
+                Void, &[Scalar("u32"), Pointer, Pointer],
+                "crate::photo_capture::request(_arg0, unsafe { crate::native::object_ids(_arg1) }, _arg2)",
             ),
             ("ScriptCore.World", "World_GetPondAtPoint") => (
                 Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(12)],
@@ -3279,7 +3283,7 @@ mod tests {
         let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
         assert!(generated
             .rust_source
-            .contains("crate::saved_native_reader::idle_at_current_location(_arg0, || unsafe { crate::native::ignored_object_ids(_arg1) }, _arg2, _arg3)"));
+            .contains("crate::saved_native_reader::idle_at_current_location(_arg0, || unsafe { crate::native::object_ids(_arg1) }, _arg2, _arg3)"));
     }
 
     #[test]
@@ -3487,6 +3491,13 @@ mod tests {
     #[test]
     fn binds_saved_world_activation_services_with_the_installed_abi() {
         for (class, entry, result, arguments, call) in [
+            (
+                "ScriptCore.World",
+                "World_CapturePhoto",
+                "void",
+                json!([{"name":"style","kind":"u32"},{"name":"objects","kind":"ptr"},{"name":"callback","kind":"ptr"}]),
+                "crate::photo_capture::request(_arg0, unsafe { crate::native::object_ids(_arg1) }, _arg2)",
+            ),
             (
                 "ScriptCore.SocialFeatures",
                 "SocialFeaturesHost_IsLoggedIn",

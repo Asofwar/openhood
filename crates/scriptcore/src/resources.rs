@@ -486,6 +486,14 @@ pub(crate) fn installed_resource_exists(key: &Tgi) -> Option<bool> {
         .map(|resources| resources.vfs.get(key).is_some())
 }
 
+/// The UI can also load memory images before any save is written.
+pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
+    if crate::photo_resource::is_photo(key) && save_resource_scope::contains(key) {
+        return Some(true);
+    }
+    installed_resource_exists(key)
+}
+
 pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
     (key.type_id != XML && save_resource_scope::contains(key))
         || XML_RESOURCES
@@ -616,9 +624,16 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
 /// how many it found. Its only caller discards the result, so OpenHood
 /// reports whether the winning key exists without counting shadowed copies.
 pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
-    XML_RESOURCES.get().map_or(0, |resources| {
-        counted_resource(&resources.vfs, type_id, group, instance)
-    })
+    let key = Tgi {
+        type_id,
+        group,
+        instance,
+    };
+    let saved = crate::photo_resource::is_photo(&key) && save_resource_scope::contains(&key);
+    u32::from(saved)
+        + XML_RESOURCES.get().map_or(0, |resources| {
+            counted_resource(&resources.vfs, type_id, group, instance)
+        })
 }
 
 fn counted_resource(vfs: &Vfs, type_id: u32, group: u32, instance: u64) -> u32 {

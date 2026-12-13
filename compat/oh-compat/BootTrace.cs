@@ -343,6 +343,7 @@ namespace OpenHood.Compat
             Stage("bind animation completion");
             AnimationPlaybackBridge.Enable();
             CasModelBridge.Enable();
+            PhotoBridge.Enable();
             Stage("bind camera follow events");
             CameraFollowBridge.Enable();
             Stage("bind sound finished callbacks");

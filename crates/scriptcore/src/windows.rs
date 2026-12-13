@@ -2842,7 +2842,7 @@ fn image_handle(instance: u64, group: u32, type_id: u32, hit_mask: bool) -> Opti
         group,
         instance,
     };
-    if !crate::resources::installed_resource_exists(&key)? {
+    if !crate::resources::image_resource_exists(&key)? {
         return Some(0);
     }
     lock(&WINDOWS).register_image(ImageObject::from_key(key, hit_mask))

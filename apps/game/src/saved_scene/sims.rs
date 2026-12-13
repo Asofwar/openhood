@@ -29,6 +29,9 @@ mod pose;
 mod installed;
 
 #[cfg(test)]
+mod photo_test;
+
+#[cfg(test)]
 mod tests;
 
 pub(super) fn load(library: &libloading::Library) -> Result<VisitSimFrameV2> {
@@ -211,6 +214,15 @@ pub(super) struct Focus {
 }
 
 impl Scene {
+    /// The current deformation, including actors outside the live frustum.
+    pub(super) fn photo_actor(
+        &self,
+        guid: u64,
+    ) -> Option<(u32, &wgpu::Buffer, &oh_anim::Skeleton)> {
+        let (&id, actor) = self.actors.iter().find(|(_, actor)| actor.guid == guid)?;
+        Some((id, actor.skin.vertices(), &actor.rig.skeleton))
+    }
+
     pub(super) fn prepare(
         &mut self,
         source: Option<VisitSimFrameV2>,

@@ -15,6 +15,7 @@ pub mod lot_focus;
 pub mod model_frame;
 pub mod parallel;
 pub mod particle_frame;
+pub mod photo_frame;
 pub mod saved_camera;
 pub mod scene_pick;
 pub mod sim_frame;
@@ -23,6 +24,10 @@ pub mod ui_image_frame;
 
 #[cfg(any(native_stubs, test))]
 mod random;
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod photo_capture;
 
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
@@ -96,6 +101,8 @@ mod object_audio;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod object_factory;
+#[cfg(native_stubs)]
+mod photo_resource;
 #[cfg(any(native_stubs, test))]
 mod pond_water;
 #[cfg(any(native_stubs, test))]

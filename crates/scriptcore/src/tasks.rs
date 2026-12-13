@@ -669,6 +669,96 @@ mod tests {
     }
 
     #[test]
+    fn photo_key_is_published_on_the_resumed_worker() -> anyhow::Result<()> {
+        use crate::{photo_capture, photo_frame, save_resource_scope};
+        use oh_dbpf::{Package, PackageWriter, Tgi};
+        use std::{sync::Arc, thread, time::Instant};
+
+        const ID: u64 = 0x1_0000_0007;
+        unsafe extern "system" fn renderer(
+            style: u32,
+            list: *const u64,
+            count: usize,
+            rgba: *mut u8,
+            size: usize,
+        ) -> i32 {
+            if style != 0 || count != 1 || size != photo_frame::PHOTO_BYTES {
+                return 0;
+            }
+            // SAFETY: The producer receives one readable GUID and a complete output buffer.
+            unsafe {
+                if list.read() != ID + 1 {
+                    return 0;
+                }
+                rgba.write_bytes(0xff, size);
+            }
+            1
+        }
+
+        extern "system" fn receive(
+            context: *mut c_void,
+            task: u64,
+            instance: u64,
+            type_id: u32,
+            group: u32,
+        ) -> i32 {
+            if task != ID || oh_task_current() != ID {
+                return 0;
+            }
+            let key = Tgi {
+                instance,
+                type_id,
+                group,
+            };
+            if !save_resource_scope::contains(&key) {
+                return 0;
+            }
+            // SAFETY: The context is the worker's borrowed result slot below.
+            unsafe { context.cast::<Option<Tgi>>().write(Some(key)) };
+            1
+        }
+
+        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let package = Package::from_bytes(PackageWriter::new().finish()?)?;
+        let mount = save_resource_scope::mount_saved_world(Arc::new(package), None, None)?;
+        assert_eq!(photo_capture::oh_set_photo_producer_v1(Some(renderer)), 1);
+        assert_eq!(photo_capture::oh_enable_photo_results_v1(Some(receive)), 1);
+        let runtime = TaskRuntime::new(0);
+        let worker = runtime.register(ID).unwrap();
+        let join = thread::spawn(move || {
+            let task = worker.wait_for_start().unwrap().unwrap();
+            WORKER.with(|slot| {
+                *slot.borrow_mut() = Some(ActiveTask {
+                    task,
+                    granted: true,
+                });
+            });
+            let mut key: Option<Tgi> = None;
+            photo_capture::request(
+                0,
+                Some(Some(vec![ID + 1])),
+                std::ptr::addr_of_mut!(key).cast(),
+            );
+            assert_eq!(oh_task_finish(), 1);
+            key
+        });
+        assert_eq!(runtime.dispatch(0).unwrap(), Some(ID));
+        assert!(runtime.wait_until_idle(Duration::from_secs(5)).unwrap());
+        assert!(save_resource_scope::keys_of_type(oh_formats::types::DDS).is_empty());
+        let start = Instant::now();
+        while runtime.dispatch(1).unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        let key = join.join().unwrap().expect("photo delivered");
+        assert_eq!(photo_capture::oh_set_photo_producer_v1(None), 1);
+        assert!(crate::photo_resource::is_photo(&key));
+        drop(mount);
+        assert!(!save_resource_scope::contains(&key));
+        Ok(())
+    }
+
+    #[test]
     fn external_result_is_visible_only_after_reacquiring_the_worker_permit() {
         use std::{sync::mpsc, thread, time::Instant};
 
