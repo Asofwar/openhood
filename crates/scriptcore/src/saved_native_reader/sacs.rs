@@ -84,6 +84,14 @@ fn commit(reader: &mut Reader, frame: &mut Frame) {
             .components
             .get_mut(&object)
             .is_some_and(|components| components.apply_sacs(change));
+        if applied
+            && reader
+                .components
+                .get(&object)
+                .is_some_and(|c| c.is_sim() && c.has_target_slots())
+        {
+            reader.look_at.track_pose(object);
+        }
         if !applied && reader.world.handle_for_guid(object).is_some() {
             unsupported(reader, REQUEST);
         }

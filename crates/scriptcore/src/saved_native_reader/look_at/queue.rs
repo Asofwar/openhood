@@ -122,6 +122,11 @@ impl Queue {
         count
     }
 
+    /// A JAZZ play can install a pose controller without a LookAt task.
+    pub(in crate::saved_native_reader) fn track_pose(&mut self, owner: u64) {
+        self.motion.entry(owner).or_default();
+    }
+
     pub(super) fn owners(&self) -> Vec<u64> {
         let mut owners: Vec<_> = self.tracks.keys().copied().collect();
         owners.extend(

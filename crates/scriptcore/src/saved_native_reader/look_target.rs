@@ -1,5 +1,7 @@
 //! Resolve a LookAt task in the mounted world. The caller holds the reader lock.
 
+mod grips;
+
 use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -21,10 +23,11 @@ pub(super) struct Target {
     sim: Option<Arc<Sample>>,
 }
 
-struct Sample {
+pub(super) struct Sample {
+    motion: Option<grips::Motion>,
     binding: Arc<Binding>,
     tracks: Arc<[SimSampleV1]>,
-    pose: oh_anim::Pose,
+    pub(super) pose: oh_anim::Pose,
 }
 
 impl Target {
@@ -34,21 +37,34 @@ impl Target {
         rig: Tgi,
         model: &Arc<crate::sim_models::Model>,
         tracks: Arc<[SimSampleV1]>,
+        solve: bool,
     ) -> Result<Arc<Sample>> {
         let binding = match self
             .sim
             .as_ref()
             .filter(|s| s.binding.matches(guid, rig, model))
         {
-            Some(sample) if sample.tracks == tracks => return Ok(Arc::clone(sample)),
+            Some(sample) if sample.tracks == tracks && sample.motion.is_some() == solve => {
+                return Ok(Arc::clone(sample))
+            }
             Some(sample) => Arc::clone(&sample.binding),
             None => {
                 self.sim = None;
                 Arc::new(Binding::load(guid, rig, model)?)
             }
         };
-        let pose = binding.full_pose(&tracks)?;
+        let (pose, motion) = if solve {
+            let rig = match self.sim.as_ref().and_then(|sample| sample.motion.as_ref()) {
+                Some(previous) => Arc::clone(&previous.rig),
+                None => Arc::new(grips::Rig::load(rig, &binding)?),
+            };
+            let (pose, tracks) = binding.full_pose_with_tracks(&tracks)?;
+            (pose, Some(grips::Motion { rig, tracks }))
+        } else {
+            (binding.full_pose(&tracks)?, None)
+        };
         let sample = Arc::new(Sample {
+            motion,
             binding,
             tracks,
             pose,
@@ -64,6 +80,16 @@ pub(super) fn with_pose<T>(
     reader: &Reader,
     guid: u64,
     apply: impl FnOnce(&oh_anim::Skeleton, &oh_anim::Pose) -> Result<T>,
+) -> Result<Option<T>> {
+    with_sample(reader, guid, |sample| {
+        apply(&sample.binding.skeleton, &sample.pose)
+    })
+}
+
+pub(super) fn with_sample<T>(
+    reader: &Reader,
+    guid: u64,
+    apply: impl FnOnce(&Sample) -> Result<T>,
 ) -> Result<Option<T>> {
     let input = reader
         .components
@@ -87,8 +113,14 @@ pub(super) fn with_pose<T>(
         .borrow_mut()
         .entry(guid)
         .or_default()
-        .sample(guid, rig, &model, tracks)?;
-    apply(&sample.binding.skeleton, &sample.pose).map(Some)
+        .sample(
+            guid,
+            rig,
+            &model,
+            tracks,
+            reader.components[&guid].has_target_slots(),
+        )?;
+    apply(&sample).map(Some)
 }
 
 fn named_slot(reader: &Reader, target: u64, name: u32) -> Result<Option<StaticSlot>> {
@@ -170,13 +202,19 @@ fn resource(key: Tgi) -> Result<std::borrow::Cow<'static, [u8]>> {
 }
 
 /// Non-Sim model joints use the active object tracks or a local clock rotation.
-fn object_joint(reader: &Reader, target: u64, key: Tgi, bone: u32) -> Result<Option<Frame>> {
+fn object_slot(
+    reader: &Reader,
+    target: u64,
+    key: Tgi,
+    select: impl FnOnce(&oh_formats::rig::Rig<'_>) -> u32,
+) -> Result<Option<Frame>> {
     ensure!(
         key.type_id == oh_formats::types::RIG,
         "invalid LookAt skeleton"
     );
     let bytes = resource(key)?;
     let mut rig = oh_formats::rig::parse(&bytes)?;
+    let bone = select(&rig);
     if !rig.bones.iter().any(|joint| joint.hash == bone) {
         return Ok(None);
     }
@@ -243,7 +281,7 @@ pub(super) fn current(
             };
             frame
         } else {
-            object_joint(reader, target, rig, bone)?
+            object_slot(reader, target, rig, |_| bone)?
         };
         if let Some(frame) = joint {
             let point = owner.transform_affine(frame).map(|row| row[3]);

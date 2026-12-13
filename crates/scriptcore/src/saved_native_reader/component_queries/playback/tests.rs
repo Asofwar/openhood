@@ -27,6 +27,7 @@ pub(in crate::saved_native_reader) fn resource(frames: u16, step: f32) -> Vec<u8
     }
     body.extend(b"pose\0\0\0\0");
     let mut bytes = vec![0; 56];
+    bytes[..4].copy_from_slice(&oh_formats::types::CLIP.to_le_bytes());
     bytes[8..12].copy_from_slice(&(body.len() as u32).to_le_bytes());
     bytes[12..16].copy_from_slice(&44u32.to_le_bytes());
     bytes.extend(body);
@@ -225,7 +226,16 @@ fn mounted_clip_advances_and_notifies_managed_code_outside_the_world_lock() -> a
     };
     let mut writer = PackageWriter::new();
     writer.add(clip_key(clip), &resource(5, 0.125), true)?;
-    writer.add(named, &resource(5, 0.125), true)?;
+    let mut bound = resource(5, 0.125);
+    // One chain with a single target at control index seven. Only the
+    // assignment on the Play node can bind this anonymous target.
+    let offset = (bound.len() - 16) as u32;
+    bound[16..20].copy_from_slice(&offset.to_le_bytes());
+    for word in [1u32, 4, 0, 1, 4, 7] {
+        bound.extend(word.to_le_bytes());
+    }
+    bound.resize(bound.len() + 1024, 0);
+    writer.add(named, &bound, true)?;
     let data = Arc::new(Package::from_bytes(writer.finish()?)?);
     let _overlay = crate::save_resource_scope::mount_saved_world(data, None, None)?;
     let resolved = crate::clip_ids::named_instance(Some("a_fixture_x".into()));
@@ -325,7 +335,9 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
         enter_sacs_state, has_pending_sacs, sacs::request_state, update_sacs,
     };
     use crate::saved_sacs::SavedDriver;
-    use oh_formats::save_native::sacs::{Action, ClipSource, GraphDefinitions, State};
+    use oh_formats::save_native::sacs::{
+        Action, ClipSource, GraphDefinitions, PlayBindings, SlotAssignment, State,
+    };
     let mask = Tgi {
         type_id: oh_formats::types::TRACK_MASK,
         group: 6,
@@ -346,7 +358,16 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
         nodes: [(
             8,
             Action::Animate {
-                bindings: Default::default(),
+                bindings: PlayBindings {
+                    assignments: vec![SlotAssignment {
+                        chain: 0,
+                        reserved: 0,
+                        target: 0,
+                        actor: 4,
+                        slot: 123,
+                    }],
+                    ..Default::default()
+                },
                 actor: Some(4),
                 clip: Some(ClipSource::Template("a_{AnimClipName}_x".into())),
                 mask: Some(mask),
@@ -393,6 +414,19 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
     assert_eq!(super::super::has_animation(guid, 11), 0);
     assert_eq!(update_sacs(), 1);
     assert_eq!(super::super::has_animation(guid, 11), 1);
+    {
+        let readers = READERS.lock().unwrap();
+        let component = &readers.active.as_ref().unwrap().components[&guid];
+        assert!(component.has_target_slots());
+        let targets = component.target_slots(11);
+        assert_eq!(targets.len(), 1);
+        let target = &targets[0];
+        assert_eq!(
+            (target.chain, target.index, target.object, target.slot),
+            (0, 7, guid, 123)
+        );
+        assert!(component.target_slots(12).is_empty());
+    }
     assert!(advance(0.125, 0.));
     assert!(has_pending_sacs());
     let sample = || {
@@ -417,6 +451,8 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
     assert!(advance(0.125, 0.));
     assert_eq!(sample().seconds, 0.125);
     assert_eq!(sample().mask.key(), None);
+    // A direct play of the same resource must not inherit JAZZ assignments.
+    assert!(!READERS.lock().unwrap().active.as_ref().unwrap().components[&guid].has_target_slots());
     assert!(READERS
         .lock()
         .unwrap()

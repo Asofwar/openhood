@@ -24,7 +24,7 @@ pub(in crate::saved_native_reader) struct Binding {
     rig: Tgi,
     model: Weak<Model>,
     pub(in crate::saved_native_reader) skeleton: Skeleton,
-    adjustments: Vec<(BoneDelta, f32)>,
+    pub(in crate::saved_native_reader) adjustments: Vec<(BoneDelta, f32)>,
     last: Option<Sample>,
 }
 
@@ -80,6 +80,13 @@ impl Binding {
         tracks: &[SimSampleV1],
     ) -> Result<oh_anim::Pose> {
         pose::sample_pose(&self.skeleton, tracks, &self.adjustments, read)
+    }
+
+    pub(in crate::saved_native_reader) fn full_pose_with_tracks(
+        &self,
+        tracks: &[SimSampleV1],
+    ) -> Result<(oh_anim::Pose, Vec<pose::SampledTrack>)> {
+        pose::sample_pose_with_tracks(&self.skeleton, tracks, &self.adjustments, read)
     }
 
     fn sample<'a>(

@@ -64,16 +64,12 @@ impl Motion {
         let aim = look_target::local_target(reader, owner, self.point)?;
         let parameters = Parameters::from_words(rates.words, rates.extra)
             .with_head_target(aim.unscaled, aim.scale);
-        let updates = look_target::with_pose(reader, owner, |skeleton, pose| {
-            let mut local = pose.local().to_vec();
-            self.state.apply(
-                skeleton,
-                &mut local,
-                aim.point,
-                input.is_some(),
-                dt,
-                &parameters,
-            )?;
+        let updates = look_target::with_sample(reader, owner, |sample| {
+            let pose = &sample.pose;
+            let local = sample.controlled(reader, owner, |skeleton, local| {
+                self.state
+                    .apply(skeleton, local, aim.point, input.is_some(), dt, &parameters)
+            })?;
             let mut rotations = Vec::new();
             let mut translations = Vec::new();
             for (i, (previous, next)) in pose.local().iter().zip(local).enumerate() {
