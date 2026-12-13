@@ -3,13 +3,21 @@
 
 use crate::random::ScriptRandom;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicPtr, AtomicU64, Ordering},
     LazyLock,
 };
 
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod host;
+
+// The managed service roots the delegate. Registration replaces the single
+// process-wide slot, including when the service supplies a null pointer.
+static SIM_SAVED_CALLBACK: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+pub(crate) fn set_sim_saved_callback(callback: *mut std::ffi::c_void) {
+    SIM_SAVED_CALLBACK.store(callback, Ordering::Release);
+}
 
 #[cfg(native_stubs)]
 pub(crate) fn generate_guid() -> u64 {

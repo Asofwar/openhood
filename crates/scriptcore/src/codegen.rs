@@ -1176,6 +1176,9 @@ fn native_forwarder(
                 Scalar("i32"), &[AbiKind::WideString, Scalar("i32")],
                 "crate::device_config::get_property(unsafe { crate::wide_path(_arg0) }, _arg1)",
             ),
+            ("ScriptCore.DownloadContent", "DownloadContent_SetSimSavedCallbackImpl") => (
+                Void, &[Pointer], "crate::download_content::set_sim_saved_callback(_arg0);",
+            ),
             ("ScriptCore.DownloadContent", "DownloadContent_GenerateGUIDImpl") => (
                 Scalar("u64"), &[], "crate::download_content::generate_guid()",
             ),
@@ -3319,6 +3322,13 @@ mod tests {
                 "void",
                 json!([{"name":"outfit","kind":"aggregate:16"},{"name":"id","kind":"u64"},{"name":"ready","kind":"ptr"},{"name":"callback","kind":"ptr"}]),
                 "component_queries::outfit::set(_arg0.0,_arg1,_arg2)",
+            ),
+            (
+                "ScriptCore.DownloadContent",
+                "DownloadContent_SetSimSavedCallbackImpl",
+                "void",
+                json!([{"name":"callback","kind":"ptr"}]),
+                "crate::download_content::set_sim_saved_callback(_arg0)",
             ),
             (
                 "ScriptCore.DownloadContent",
