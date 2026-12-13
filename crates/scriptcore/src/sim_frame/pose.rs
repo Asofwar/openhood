@@ -10,6 +10,36 @@ use oh_formats::{clip, morphs::BoneDelta, rig, types};
 
 use super::SimSampleV1;
 
+/// Parameters for one draw of a private head scene. The material mask is
+/// independent of whether the animation component installed a pose node.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PieMenuV1 {
+    pub radius: f32,
+    pub fade_y: f32,
+    pub fade_z: f32,
+    pub is_active: u32,
+    pub(crate) angles: [f32; 2],
+    pub(crate) gaze: [f32; 3],
+    pub(crate) eye_limit: f32,
+}
+
+/// Apply the menu node only after evaluating the same CLIP and BOND layers
+/// used by the rest of the character. No cursor advances during a draw.
+pub fn sample_pie_pose<'a>(
+    skeleton: &Skeleton,
+    samples: &[SimSampleV1],
+    adjustments: &[(BoneDelta, f32)],
+    read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    pie: PieMenuV1,
+) -> Result<Pose> {
+    let pose = sample_pose(skeleton, samples, adjustments, read)?;
+    if pie.is_active == 0 {
+        return Ok(pose);
+    }
+    skeleton.apply_menu_aim(pose, pie.angles, pie.gaze, pie.eye_limit)
+}
+
 /// Load the skeleton named by Animation, retaining the original joint order.
 pub fn load_skeleton<'a>(
     key: Tgi,
@@ -119,6 +149,18 @@ fn blend(a: Transform, b: Transform, alpha: f32) -> Transform {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_mask_alone_preserves_the_sampled_pose() -> Result<()> {
+        let (skeleton, _) = linear_clip()?;
+        let params = PieMenuV1 {
+            radius: 0.7,
+            ..Default::default()
+        };
+        let pose = sample_pie_pose(&skeleton, &[], &[], |_| unreachable!(), params)?;
+        assert_eq!(pose.local(), skeleton.rest_pose()?.local());
+        Ok(())
+    }
 
     pub(crate) fn linear_clip() -> Result<(Skeleton, Vec<u8>)> {
         let skeleton = Skeleton::from_json(
