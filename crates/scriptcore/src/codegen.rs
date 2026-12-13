@@ -1018,6 +1018,10 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), AbiKind::WideString],
                 "unsafe { crate::native::set_steering_debug_identifier(_arg0, _arg1) }",
             ),
+            ("ScriptCore.RouteManager", "RouteManager_ResetSteering") => (
+                Void, &[Scalar("u64")],
+                "crate::saved_native_reader::reset_steering(_arg0);",
+            ),
             ("ScriptCore.RouteManager", "RouteManager_SetTravellingEventInterval") => (
                 Void, &[Scalar("u64"), Scalar("f32")],
                 "crate::saved_native_reader::set_travel_interval(_arg0, _arg1);",
@@ -4670,6 +4674,12 @@ mod tests {
                 "RouteManager_SetMinimumDistanceForBoatTravel",
                 json!([{"name": "d", "kind": "f32"}]),
                 "crate::travel_settings::set_minimum_boat_distance(_arg0);",
+            ),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_ResetSteering",
+                json!([{"name": "guid", "kind": "u64"}]),
+                "crate::saved_native_reader::reset_steering(_arg0);",
             ),
             (
                 "ScriptCore.RouteManager",
