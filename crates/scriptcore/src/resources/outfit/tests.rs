@@ -7,6 +7,37 @@ extern "system" {
 }
 
 #[test]
+fn sim_outfit_keeps_empty_blend_slots_without_exposing_their_weights() {
+    use oh_formats::sim_presets::FaceBlend;
+
+    let key = Tgi {
+        type_id: 1,
+        group: 3,
+        instance: 7,
+    };
+    let mut data = parsed(0x2410, &[]);
+    data.face_blends = [
+        None,
+        Some(Tgi { type_id: 0, ..key }),
+        Some(Tgi {
+            instance: crate::compound_blend::EXCLUDED_INSTANCE,
+            ..key
+        }),
+        Some(key),
+    ]
+    .map(|key| FaceBlend { key, weight: -0.5 })
+    .into();
+    let h = resources::register_sim_outfit(data, None);
+    assert_eq!(blend_count(h), 4);
+    for i in 0..3 {
+        assert_eq!(blend(h, i), [0; 24]);
+    }
+    assert_eq!(&blend(h, 3)[..16], &managed_key_bytes(Some(key)));
+    assert_eq!(&blend(h, 3)[16..20], &(-0.5_f32).to_le_bytes());
+    resources::sim_outfit_free(h);
+}
+
+#[test]
 #[ignore = "requires OPENHOOD_GAME_DIR, reads the installation without a profile"]
 fn sim_outfit_uses_the_installed_palette_only_for_legacy_colors() {
     let mut data = parsed(0x1120, &[]);
@@ -18,6 +49,43 @@ fn sim_outfit_uses_the_installed_palette_only_for_legacy_colors() {
     assert!(colors.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
     assert!(colors[0] != colors[1] && colors[1] != colors[2]);
     assert_eq!(color(handle, 0), [0.; 3]);
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH without a profile"]
+fn sim_outfit_installed_versions_use_the_same_resource_queries() -> anyhow::Result<()> {
+    use std::collections::BTreeMap;
+    let _world = crate::saved_native_reader::TEST_WORLD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    anyhow::ensure!(
+        std::env::var_os("OPENHOOD_USER_DIR").is_none(),
+        "requires a clean installation"
+    );
+    let vfs = resources::player_vfs()?;
+    let mut versions = BTreeMap::new();
+    let mut tested = 0;
+    for resource in vfs.iter_type(types::SIMO) {
+        let data = oh_formats::sim_presets::parse_simo(&vfs.read(&resource)?)?;
+        *versions.entry(data.version).or_insert(0) += 1;
+        let h = resources::sim_outfit_load(managed_key_bytes(Some(resource.tgi())));
+        anyhow::ensure!(h != 0, "SIMO lookup failed");
+        assert_eq!(
+            resources::sim_outfit_part_count(h) as usize,
+            data.parts.len()
+        );
+        assert_eq!(blend_count(h) as usize, data.face_blends.len());
+        assert_eq!(uniform(h), data.uniform_components);
+        for index in 0..3 {
+            let rgb = color(h, index);
+            assert!(rgb.iter().all(|v| (0.0..=1.0).contains(v)));
+        }
+        resources::sim_outfit_free(h);
+        tested += 1;
+    }
+    assert!(tested > 0);
+    eprintln!("Installed SIMO handles checked: {tested}, versions: {versions:?}");
+    Ok(())
 }
 
 #[test]
