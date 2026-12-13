@@ -29,16 +29,41 @@ pub(super) fn resolve(colors: [Option<u32>; 3]) -> Result<[u32; 3]> {
 }
 
 fn installed_defaults() -> Result<[u32; 3]> {
-    let root = std::env::var_os("OPENHOOD_GAME_DIR")
-        .filter(|dir| !dir.is_empty())
-        .context("missing installation for SimBuilder colors")?;
-    let mut file = File::open(PathBuf::from(root).join("Game/Bin/TS3W.exe"))?;
-    palette(&readonly_data(&mut file)?)
+    palette(&section(&mut installed_file()?, Palette::Builder)?)
 }
 
-// Read only the headers and the unique read-only initialized data section of
-// the installed PE32 file. Do not map it or read any executable section.
-fn readonly_data(file: &mut (impl Read + Seek)) -> Result<Vec<u8>> {
+fn installed_file() -> Result<File> {
+    let root = std::env::var_os("OPENHOOD_GAME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .context("missing installation for CAS colors")?;
+    Ok(File::open(PathBuf::from(root).join("Game/Bin/TS3W.exe"))?)
+}
+
+/// A SIMO without serialized hair colors uses the outfit constructor's
+/// packed palette, which differs slightly from the builder's float palette.
+pub(crate) fn legacy_outfit_colors() -> Result<[u32; 3]> {
+    static OUTFIT: OnceLock<[u32; 3]> = OnceLock::new();
+    if let Some(colors) = OUTFIT.get() {
+        return Ok(*colors);
+    }
+    let builder = resolve([None; 3])?;
+    let bytes = section(&mut installed_file()?, Palette::LegacyOutfit)?;
+    let colors = legacy_palette(&bytes, builder)?;
+    Ok(*OUTFIT.get_or_init(|| colors))
+}
+
+enum Palette {
+    Builder,
+    LegacyOutfit,
+}
+
+// Read the file as ordinary data. Never map or run the image. A builder
+// query reads only .rdata, a legacy outfit query can also read .text.
+fn section(file: &mut (impl Read + Seek), source: Palette) -> Result<Vec<u8>> {
+    let (name, flags) = match source {
+        Palette::Builder => (b".rdata\0\0", 0x4000_0040),
+        Palette::LegacyOutfit => (b".text\0\0\0", 0x6000_0020),
+    };
     let len = file.seek(SeekFrom::End(0))?;
     let mut dos = [0; 64];
     file.rewind()?;
@@ -83,22 +108,19 @@ fn readonly_data(file: &mut (impl Read + Seek)) -> Result<Vec<u8>> {
             );
             ranges.push((start, end));
         }
-        if entry.starts_with(b".rdata\0\0") {
+        if entry.starts_with(name) {
             ensure!(
-                section.is_none() && word(&entry, 36) == 0x4000_0040 && size != 0,
-                "ambiguous or invalid read-only section"
+                section.is_none() && word(&entry, 36) == flags && size != 0,
+                "ambiguous or invalid CAS palette section"
             );
             section = Some((start, size.min(word(&entry, 8))));
         }
     }
-    let (start, size) = section.context("no read-only data section")?;
+    let (start, size) = section.context("missing CAS palette section")?;
     file.seek(SeekFrom::Start(start))?;
     let mut data = Vec::new();
     file.take(u64::from(size)).read_to_end(&mut data)?;
-    ensure!(
-        data.len() == size as usize,
-        "truncated read-only data section"
-    );
+    ensure!(data.len() == size as usize, "truncated CAS palette section");
     Ok(data)
 }
 
@@ -108,6 +130,38 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
             .try_into()
             .expect("word in fixed record"),
     )
+}
+
+// Seek three opaque ARGB words in consecutive, equally shaped writes to
+// adjacent aligned fields. Only the palette corroborated by the builder
+// data is accepted. No instruction bytes, addresses or colors are fixed.
+fn legacy_palette(data: &[u8], builder: [u32; 3]) -> Result<[u32; 3]> {
+    let mut found = None;
+    for row in data.windows(21) {
+        if row[6] != 255
+            || row[13] != 255
+            || row[20] != 255
+            || row[..2] != row[7..9]
+            || row[..2] != row[14..16]
+            || row[2] & 3 != 0
+            || row[2].checked_add(4) != Some(row[9])
+            || row[2].checked_add(8) != Some(row[16])
+        {
+            continue;
+        }
+        let colors = [3, 10, 17].map(|offset| word(row, offset));
+        if colors.into_iter().zip(builder).all(|(packed, reference)| {
+            packed
+                .to_le_bytes()
+                .into_iter()
+                .zip(reference.to_le_bytes())
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+        }) {
+            ensure!(found.is_none(), "ambiguous legacy outfit palette");
+            found = Some(colors);
+        }
+    }
+    found.context("no verified legacy outfit palette")
 }
 
 // The two adjacent model-builder container names delimit eight floats in

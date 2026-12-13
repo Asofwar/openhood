@@ -70,10 +70,27 @@ pub(crate) fn morph(handle: u32, index: usize) -> f32 {
 }
 
 pub(crate) fn color(handle: u32, index: usize) -> [f32; 3] {
-    appearance(handle, |a| {
-        let [blue, green, red, _] = a.hair_colors?.get(index)?.to_le_bytes();
-        Some([red, green, blue].map(|byte| f32::from(byte) * (1.0 / 255.0)))
-    })
+    const GETTERS: [&str; 3] = [
+        "CASUtils_SimOutfitGetHairBaseColorImpl",
+        "CASUtils_SimOutfitGetHairHaloLowColorImpl",
+        "CASUtils_SimOutfitGetHairHaloHighColorImpl",
+    ];
+    let Some(&getter) = GETTERS.get(index) else {
+        return [0.; 3];
+    };
+    let Some(stored) = with_sim_outfit(handle, |loaded| loaded.data.appearance.hair_colors) else {
+        return [0.; 3];
+    };
+    let colors = match stored.map_or_else(crate::sim_builder::legacy_outfit_colors, Ok) {
+        Ok(colors) => colors,
+        Err(error) => {
+            eprintln!("Cannot load legacy SIMO hair colors: {error:#}");
+            crate::saved_native_reader::record_unimplemented(getter);
+            return [0.; 3];
+        }
+    };
+    let [blue, green, red, _] = colors[index].to_le_bytes();
+    [red, green, blue].map(|byte| f32::from(byte) * (1.0 / 255.0))
 }
 
 pub(crate) fn uniform(handle: u32) -> u64 {

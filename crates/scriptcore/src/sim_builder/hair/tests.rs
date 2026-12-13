@@ -37,7 +37,37 @@ fn fixture() -> Vec<u8> {
 }
 
 fn read(bytes: Vec<u8>) -> Result<[u32; 3]> {
-    palette(&readonly_data(&mut Cursor::new(bytes))?)
+    palette(&section(&mut Cursor::new(bytes), Palette::Builder)?)
+}
+
+#[test]
+fn legacy_palette_requires_unique_aligned_colors_matching_the_builder() -> Result<()> {
+    let mut image = fixture();
+    let builder = read(image.clone())?;
+    let colors = [0xfffe_0100u32, 0xff01_fe40, 0xff00_81ff];
+    let mut row = Vec::new();
+    for (offset, color) in [4, 8, 12].into_iter().zip(colors) {
+        row.extend([b'x', b'y', offset]);
+        row.extend(color.to_le_bytes());
+    }
+    let lookup = |bytes: &[u8]| {
+        legacy_palette(
+            &section(&mut Cursor::new(bytes), Palette::LegacyOutfit)?,
+            builder,
+        )
+    };
+    image[DATA + 300..DATA + 321].copy_from_slice(&row);
+    assert!(lookup(&image).is_err());
+    image[600..621].copy_from_slice(&row);
+    assert_eq!(lookup(&image)?, colors);
+    for offset in [600, 602, 604, 606, 609, 616, 620, TABLE + 36] {
+        let mut damaged = image.clone();
+        damaged[offset] ^= 32;
+        assert!(lookup(&damaged).is_err());
+    }
+    image[700..721].copy_from_slice(&row);
+    assert!(lookup(&image).is_err());
+    Ok(())
 }
 
 #[test]
