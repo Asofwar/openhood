@@ -4,7 +4,7 @@ use super::Unsupported;
 
 use oh_world::native_objects::rotate_vector;
 
-pub(super) type Bounds = [[f32; 3]; 2];
+pub(in crate::saved_native_reader) type Bounds = [[f32; 3]; 2];
 
 /// Settings absent from a world and a zero value both select the engine's
 /// built-in limit. Other sections may use the same key.
@@ -36,7 +36,7 @@ fn exempt(flags: u32, categories: u32) -> bool {
     flags & 0xa_0000 != 0 || categories & 0x800 != 0
 }
 
-pub(super) fn flat(
+pub(in crate::saved_native_reader) fn flat(
     [x, _, z]: [f32; 3],
     rotation: [f32; 4],
     bounds: Option<Bounds>,
@@ -82,7 +82,7 @@ fn mounted_limit() -> Result<f32, Unsupported> {
 /// No active placement areas means no exemption. Registration controls
 /// spatial queries, but the object's own areas count even before insertion.
 #[cfg(native_stubs)]
-pub(super) fn limit(
+pub(in crate::saved_native_reader) fn limit(
     reader: &super::super::Reader,
     world: &crate::route_search::world::SavedSearchWorld<'_>,
     subject: &oh_world::native_objects::NativeObjectState,
