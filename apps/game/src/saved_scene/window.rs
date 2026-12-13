@@ -7,7 +7,7 @@ use eframe::{egui, egui_wgpu};
 use glam::Vec3;
 use oh_render::preview::{CameraView, RenderTarget};
 use oh_scriptcore::saved_camera::{
-    ScreenCameraPlanes, SetManualCameraV1, SET_MANUAL_CAMERA_SYMBOL_V1,
+    ManualCameraView, ScreenCameraPlanes, SetManualCameraV2, SET_MANUAL_CAMERA_SYMBOL_V2,
 };
 use oh_ui::{
     lot_data::{
@@ -66,10 +66,10 @@ struct Follow {
     active: Option<(u64, u32)>,
 }
 
-/// Only the interactive window may replace the camera used for screen queries.
+/// Only the interactive window may replace the current controller view.
 pub(super) struct ManualCamera {
-    setter: SetManualCameraV1,
-    last: Option<ScreenCameraPlanes>,
+    setter: SetManualCameraV2,
+    last: Option<ManualCameraView>,
     // Keep the setter mapped until the window has released its last view.
     _library: Option<Arc<libloading::Library>>,
 }
@@ -77,7 +77,7 @@ pub(super) struct ManualCamera {
 impl ManualCamera {
     pub(super) fn load(library: Arc<libloading::Library>) -> Result<Self> {
         // SAFETY: the versioned setter's ABI is shared with ScriptCore.
-        let setter = *unsafe { library.get::<SetManualCameraV1>(SET_MANUAL_CAMERA_SYMBOL_V1) }
+        let setter = *unsafe { library.get::<SetManualCameraV2>(SET_MANUAL_CAMERA_SYMBOL_V2) }
             .context("find the live screen camera setter")?;
         Ok(Self {
             setter,
@@ -86,12 +86,12 @@ impl ManualCamera {
         })
     }
 
-    fn publish(&mut self, view: Option<ScreenCameraPlanes>) -> Result<()> {
+    fn publish(&mut self, view: Option<ManualCameraView>) -> Result<()> {
         if self.last == view {
             return Ok(());
         }
         let ptr = view.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-        // SAFETY: ScriptCore copies the planes synchronously. Null releases the view.
+        // SAFETY: ScriptCore copies the whole view synchronously. Null releases it.
         ensure!(
             unsafe { (self.setter)(ptr) } == 1,
             "live screen camera was rejected"
@@ -213,16 +213,22 @@ impl Viewport {
                 .view(target.size)?,
         };
         if let Some(manual) = &mut self.manual {
-            let planes = if self.free_camera {
-                Some(ScreenCameraPlanes {
-                    planes: lot
-                        .camera_world_planes(&camera)
-                        .context("cannot place the manual camera in the saved world")?,
+            let view = if self.free_camera {
+                let (eye, target) = lot
+                    .camera_world_pose(&camera)
+                    .context("cannot place the manual camera in the saved world")?;
+                Some(ManualCameraView {
+                    pose: SavedCameraView { eye, target },
+                    frustum: ScreenCameraPlanes {
+                        planes: lot
+                            .camera_world_planes(&camera)
+                            .context("cannot place the manual frustum in the saved world")?,
+                    },
                 })
             } else {
                 None
             };
-            manual.publish(planes)?;
+            manual.publish(view)?;
         }
         Ok((target, camera, view))
     }
@@ -505,8 +511,8 @@ mod tests {
 
     #[test]
     fn manual_screen_is_interactive_only_and_cleared_on_release() -> Result<()> {
-        static PUBLISHED: Mutex<Vec<Option<ScreenCameraPlanes>>> = Mutex::new(Vec::new());
-        unsafe extern "C" fn record(view: *const ScreenCameraPlanes) -> i32 {
+        static PUBLISHED: Mutex<Vec<Option<ManualCameraView>>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn record(view: *const ManualCameraView) -> i32 {
             let Ok(mut calls) = PUBLISHED.lock() else {
                 return 0;
             };
@@ -530,18 +536,27 @@ mod tests {
         assert!(viewport.interactive());
         let manual = viewport.manual.as_mut().unwrap();
         let view = CameraView::look_at([0., 2., 8.], [0., 2., 0.], 1., [0.25, 40.])?;
-        let planes = ScreenCameraPlanes {
-            planes: view.world_planes([0.; 3], 0.).unwrap(),
+        let frame = ManualCameraView {
+            pose: SavedCameraView {
+                eye: view.eye(),
+                target: view.target(),
+            },
+            frustum: ScreenCameraPlanes {
+                planes: view.world_planes([0.; 3], 0.).unwrap(),
+            },
         };
+        let mut further = frame;
+        further.pose.target[2] -= 10.;
         manual.publish(None)?;
-        manual.publish(Some(planes))?;
-        manual.publish(Some(planes))?;
+        manual.publish(Some(frame))?;
+        manual.publish(Some(frame))?;
+        manual.publish(Some(further))?;
         manual.publish(None)?;
-        manual.publish(Some(planes))?;
+        manual.publish(Some(frame))?;
         viewport.manual.take();
         assert_eq!(
             *PUBLISHED.lock().unwrap(),
-            [Some(planes), None, Some(planes), None]
+            [Some(frame), Some(further), None, Some(frame), None]
         );
         Ok(())
     }

@@ -85,7 +85,7 @@ struct Orbit {
     yaw: f32,
 }
 
-fn separation(eye: [f32; 3], point: [f32; 3]) -> f32 {
+pub(super) fn separation(eye: [f32; 3], point: [f32; 3]) -> f32 {
     let [x, y, z]: [f32; 3] = std::array::from_fn(|i| point[i] - eye[i]);
     (z * z + y * y + x * x).sqrt()
 }
@@ -231,7 +231,7 @@ pub(in crate::saved_native_reader) struct Transition {
 }
 
 impl Transition {
-    fn centre(&self, view: SavedCameraView) -> [f32; 3] {
+    pub(super) fn centre(&self, view: SavedCameraView) -> [f32; 3] {
         match self.sky {
             None => view.target,
             Some(sky) => std::array::from_fn(|i| sky.centre[i] + (view.target[i] - sky.target[i])),

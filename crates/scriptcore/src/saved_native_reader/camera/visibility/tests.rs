@@ -1,8 +1,9 @@
 use super::*;
+use crate::saved_camera::ManualCameraView;
 use crate::saved_native_reader::{
     camera::{
-        self, object_on_screen, openhood_set_manual_camera_v1, set_position_and_target,
-        tests::object,
+        self, object_on_screen, openhood_set_manual_camera_v1, openhood_set_manual_camera_v2,
+        set_position_and_target, tests::object,
     },
     can_post_load, SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
 };
@@ -190,6 +191,7 @@ fn manual_view_changes_screen_only_and_clears_to_the_updated_pose() -> anyhow::R
     assert_eq!(object_on_screen(11), 1);
     assert_eq!(object_on_screen(12), 0);
     assert_eq!(unsafe { openhood_set_manual_camera_v1(&manual) }, 1);
+    assert_eq!(camera::target(), CAMERA.target);
     let mut invalid = manual;
     invalid.planes[0][0] = f32::NAN;
     assert_eq!(unsafe { openhood_set_manual_camera_v1(&invalid) }, 0);
@@ -207,6 +209,53 @@ fn manual_view_changes_screen_only_and_clears_to_the_updated_pose() -> anyhow::R
     assert_eq!(object_on_screen(13), 1);
     assert_eq!(object_on_screen(12), 0);
     assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn manual_frame_is_atomic_and_preserves_the_script_pose() -> anyhow::Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let mounted = mount([object(11, Some([0., 0., -10.]))])?;
+    let pose = SavedCameraView {
+        eye: [3., 2., 1.],
+        target: [3., 2., 18.],
+    };
+    let manual = ManualCameraView {
+        pose,
+        frustum: projection().frustum(pose, false).unwrap(),
+    };
+    // SAFETY: the setter borrows these stack values for this call only.
+    let publish = |view: &ManualCameraView| unsafe { openhood_set_manual_camera_v2(view) };
+    assert_eq!(publish(&manual), 1);
+    assert_eq!(camera::target(), pose.target);
+    assert_eq!(camera::view(), None);
+    set_position_and_target(CAMERA.eye, CAMERA.target);
+    assert_eq!(camera::view(), Some(CAMERA));
+    assert_eq!(camera::position(), pose.eye);
+    assert_eq!(camera::zoom(), 17.);
+    assert_eq!(camera::lod_interest_position(), pose.target);
+    assert_eq!(object_on_screen(11), 0);
+    let mut invalid = manual;
+    invalid.pose.target = invalid.pose.eye;
+    assert_eq!(publish(&invalid), 0);
+    invalid.pose.target[0] = f32::INFINITY;
+    assert_eq!(publish(&invalid), 0);
+    invalid.pose = CAMERA;
+    invalid.frustum.planes[0][0] = f32::NAN;
+    assert_eq!(publish(&invalid), 0);
+    assert_eq!(camera::target(), pose.target);
+    assert_eq!(object_on_screen(11), 0);
+    assert_eq!(
+        unsafe { openhood_set_manual_camera_v2(std::ptr::null()) },
+        1
+    );
+    assert_eq!(camera::target(), CAMERA.target);
+    assert_eq!(object_on_screen(11), 1);
+    assert!(can_post_load(mounted.handle()));
+    drop(mounted);
+    assert_eq!(publish(&manual), 0);
+    assert_eq!(camera::target(), [0.; 3]);
     Ok(())
 }
 
