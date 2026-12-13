@@ -1200,6 +1200,9 @@ fn native_forwarder(
                 Scalar("u64"), &[AbiKind::Aggregate(12), Pointer, Scalar("i32")],
                 "crate::saved_native_reader::component_queries::lot_location(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
             ),
+            ("ScriptCore.World", "World_GetSeaLevelImpl") => (
+                Scalar("f32"), &[], "crate::saved_native_reader::ponds::sea_level()",
+            ),
             ("ScriptCore.World", "World_GetTerrainExtentsImpl") => (
                 AbiKind::Aggregate(16), &[],
                 "NativeAggregate16(crate::saved_native_reader::terrain_extents())",
@@ -3424,6 +3427,13 @@ mod tests {
                 "void",
                 json!([{"name": "lot", "kind": "u64"}]),
                 "display_level::roof_up(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetSeaLevelImpl",
+                "f32",
+                json!([]),
+                "ponds::sea_level()",
             ),
             (
                 "ScriptCore.World",
