@@ -592,6 +592,7 @@ pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), 
     for child in children {
         detach(windows, events, child);
     }
+    super::input::detach(windows, &super::script_reply, handle);
     let mut registry = lock(windows);
     if let Some(window) = registry.windows.get_mut(&handle) {
         window.attached = false;
@@ -599,6 +600,8 @@ pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), 
             registry.hooks.retain(|_, (owner, _)| *owner != handle);
         }
         registry.sync_tick(handle);
+        registry.input.forget(handle);
+        registry.cursor.forget_window(handle);
     }
 }
 

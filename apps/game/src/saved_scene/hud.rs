@@ -12,8 +12,8 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
 use oh_scriptcore::{
     ui_frame::{
-        UiCursorV1, UiWindowV1, VisitUiFrameV1, VisitUiPointerFrameV1, UI_FRAME_SYMBOL_V1,
-        UI_POINTER_FRAME_SYMBOL_V1,
+        QueueUiMouseV1, UiCursorV1, UiWindowV1, VisitUiFrameV1, VisitUiPointerFrameV1,
+        QUEUE_UI_MOUSE_SYMBOL_V1, UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
     },
     ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
 };
@@ -22,6 +22,7 @@ mod bitmap;
 mod cursor;
 mod drawable;
 mod geometry;
+mod mouse;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -32,6 +33,7 @@ use geometry::{tint, Plane};
 pub(super) struct Source {
     windows: VisitUiFrameV1,
     pointer: Option<VisitUiPointerFrameV1>,
+    queue_mouse: Option<QueueUiMouseV1>,
     images: VisitUiImageV1,
     bytes: VisitUiImageBytesV1,
     _library: Option<Arc<libloading::Library>>,
@@ -50,6 +52,11 @@ impl Source {
                     *library
                         .get::<VisitUiPointerFrameV1>(UI_POINTER_FRAME_SYMBOL_V1)
                         .context("find the live UI pointer visitor")?,
+                ),
+                queue_mouse: Some(
+                    *library
+                        .get::<QueueUiMouseV1>(QUEUE_UI_MOUSE_SYMBOL_V1)
+                        .context("find the live UI mouse queue")?,
                 ),
                 images: *library
                     .get::<VisitUiImageV1>(b"oh_visit_ui_image_v1")
@@ -153,6 +160,7 @@ impl Source {
         Self {
             windows,
             pointer: None,
+            queue_mouse: None,
             images,
             bytes,
             _library: None,
@@ -185,12 +193,14 @@ pub(super) struct Layer {
     fonts: text::Fonts,
     last: Option<Counts>,
     cursor: cursor::State,
+    mouse: mouse::State,
 }
 
 impl Layer {
     pub(super) fn for_window(mut source: Source, interactive: bool) -> Self {
         if !interactive {
             source.pointer = None;
+            source.queue_mouse = None;
         }
         Self::new(source)
     }
@@ -203,6 +213,7 @@ impl Layer {
             fonts: Default::default(),
             last: None,
             cursor: Default::default(),
+            mouse: Default::default(),
         }
     }
 

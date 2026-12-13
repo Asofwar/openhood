@@ -1862,6 +1862,31 @@ fn native_forwarder(
             &[Pointer],
             "unsafe { crate::windows::cursor_position(_arg0) };",
         ),
+        ("ScriptCore.UIManager", "UIManager_GetCaptureTargetImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32")],
+            "crate::windows::input::get_capture(_arg0)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_GetFocusImpl") => (
+            Scalar("u32"),
+            &[Scalar("u32")],
+            "crate::windows::input::get_focus(_arg0)",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetCaptureTargetImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32"), Scalar("i32")],
+            "crate::windows::input::set_capture(_arg0, _arg1, _arg2 != 0);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_ReleaseCaptureImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::input::release_capture(_arg0, _arg1);",
+        ),
+        ("ScriptCore.UIManager", "UIManager_SetFocusImpl") => (
+            Void,
+            &[Scalar("u32"), Scalar("u32")],
+            "crate::windows::input::set_focus(_arg0, _arg1);",
+        ),
         ("ScriptCore.UIManager", "UIManager_GetWindowFromPointImpl") => (
             Scalar("u32"),
             &[Pointer],
@@ -4166,6 +4191,36 @@ mod tests {
                 "void",
                 json!([{"name": "p", "kind": "ptr"}]),
                 "unsafe { crate::windows::cursor_position(_arg0) };",
+            ),
+            (
+                "UIManager_GetCaptureTargetImpl",
+                "u32",
+                json!([{"name":"a0","kind":"u32"}]),
+                "crate::windows::input::get_capture(_arg0)",
+            ),
+            (
+                "UIManager_GetFocusImpl",
+                "u32",
+                json!([{"name":"a0","kind":"u32"}]),
+                "crate::windows::input::get_focus(_arg0)",
+            ),
+            (
+                "UIManager_SetCaptureTargetImpl",
+                "void",
+                json!([{"name":"a0","kind":"u32"}, {"name":"a1","kind":"u32"}, {"name":"a2","kind":"i32"}]),
+                "crate::windows::input::set_capture(_arg0, _arg1, _arg2 != 0);",
+            ),
+            (
+                "UIManager_ReleaseCaptureImpl",
+                "void",
+                json!([{"name":"a0","kind":"u32"}, {"name":"a1","kind":"u32"}]),
+                "crate::windows::input::release_capture(_arg0, _arg1);",
+            ),
+            (
+                "UIManager_SetFocusImpl",
+                "void",
+                json!([{"name":"a0","kind":"u32"}, {"name":"a1","kind":"u32"}]),
+                "crate::windows::input::set_focus(_arg0, _arg1);",
             ),
             (
                 "UIManager_GetWindowFromPointImpl",
