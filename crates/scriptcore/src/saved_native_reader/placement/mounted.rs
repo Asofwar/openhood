@@ -8,14 +8,13 @@ use super::{lot_mounted, slope_facing, Candidate, Pose, Search, Unsupported, ROU
 use crate::route_search::{
     candidate::CandidateWorld,
     planner::job::JobRandom,
-    radial::RadialWorld,
     world::{RouteFilter, SavedSearchWorld},
     world_candidate::WorldSources,
     SearchWorld,
 };
 use std::{
     cell::OnceCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex},
 };
 
@@ -200,14 +199,13 @@ fn candidate(
     world: &SavedSearchWorld<'_>,
     request: &Request,
     initial: u32,
-    [x, z]: [f32; 2],
+    [x, y, z]: [f32; 3],
 ) -> Result<Option<Pose>, Unsupported> {
     let flags = request.flags;
     // Custom depth, pond and ocean-facing searches have separate placement rules.
     if flags & (0x100_0000 | 0x80_0000 | 0x40_0000) != 0 {
         return Err(Unsupported);
     }
-    let y = world.ground_sample([x, z], 0, true, true, false)?;
     let mut point = Candidate {
         position: [x, y, z],
         routable: world.world_point_routable(
@@ -266,6 +264,39 @@ fn candidate(
     Ok(open.then_some((point.position, facing as f32 * angle_step())))
 }
 
+struct WorldProbe {
+    pose: Option<Pose>,
+    crossing: Option<(u64, [f32; 3])>,
+}
+
+/// Reacquire the current subject and lot after any rejected managed probe.
+fn crossed_lot(
+    request: &Request,
+    package: &oh_dbpf::Package,
+    handle: u32,
+    id: u64,
+    anchor: [f32; 3],
+) -> Result<Option<lot_mounted::Placement>, Unsupported> {
+    let readers = READERS.lock().map_err(|_| Unsupported)?;
+    let reader = readers
+        .active
+        .as_ref()
+        .filter(|r| r.handle == handle)
+        .ok_or(Unsupported)?;
+    let Some(subject) = reader
+        .world
+        .handle_for_guid(request.object)
+        .and_then(|key| reader.world.get(key))
+    else {
+        return Ok(None);
+    };
+    let ground = |x, z| ground_height(reader, package, x, z);
+    let world = SavedSearchWorld::for_lot_queries(reader, package, &reader.routes.cache, &ground)
+        .ok_or(Unsupported)?;
+    let lot = world.lot(id).ok_or(Unsupported)?;
+    lot_mounted::Placement::new(request, package, reader, subject, &world, lot, anchor)
+}
+
 /// Dispatch the initial probe before drawing a world-space angle.
 pub(super) fn find(
     request: Request,
@@ -297,8 +328,15 @@ pub(super) fn find(
                 SavedSearchWorld::for_lot_queries(reader, package, &reader.routes.cache, &ground)
                     .ok_or(Unsupported)?;
             if let Some(lot) = world.lot_containing(x, z)? {
-                search =
-                    lot_mounted::Placement::new(&request, package, reader, subject, &world, lot)?;
+                search = lot_mounted::Placement::new(
+                    &request,
+                    package,
+                    reader,
+                    subject,
+                    &world,
+                    lot,
+                    request.start,
+                )?;
                 if search.is_none() {
                     return Ok(None);
                 }
@@ -324,7 +362,7 @@ pub(super) fn find(
         side,
     )?;
     let initial = draw_facing(false);
-    let mut pending_lot = false;
+    let mut tried = HashSet::new();
     probes.find_placement(
         |points| {
             // Release READERS before invoking a script that may call us again.
@@ -346,9 +384,6 @@ pub(super) fn find(
             )
             .ok_or(Unsupported)?;
             world.world_failure()?;
-            if pending_lot {
-                return Err(Unsupported);
-            }
             // A validator can change the set of objects between probes.
             let Some(subject) = reader
                 .world
@@ -358,20 +393,39 @@ pub(super) fn find(
                 return Ok(None);
             };
             let cache = ProbeCache::default();
-            for at in points {
-                let point = candidate(reader, &cache, subject, &world, &request, initial, at)?;
-                pending_lot = !request.world_only && world.lot_at(at[0], at[1]).is_some();
-                if point.is_some() {
-                    return Ok(point);
-                }
-                if pending_lot {
-                    // A rejected world point may start an independent search on its lot.
-                    return Err(Unsupported);
+            for [x, z] in points {
+                let y = world.ground_sample([x, z], 0, true, true, false)?;
+                let anchor = [x, y, z];
+                let pose = candidate(reader, &cache, subject, &world, &request, initial, anchor)?;
+                let crossing = if request.world_only {
+                    None
+                } else {
+                    world
+                        .lot_containing(x, z)?
+                        .filter(|lot| tried.insert(lot.id))
+                        .map(|lot| (lot.id, anchor))
+                };
+                if pose.is_some() || crossing.is_some() {
+                    return Ok(Some(WorldProbe { pose, crossing }));
                 }
             }
             Ok(None)
         },
-        |(point, angle)| validate(point, angle),
+        |probe| {
+            if let Some((position, angle)) = probe.pose {
+                if validate(position, angle)? {
+                    return Ok(probe.pose);
+                }
+            }
+            // Exhaust a lot at most once, then resume at the next world offset.
+            // Its tile anchor uses the sampled ground, even for floating objects.
+            if let Some((id, anchor)) = probe.crossing {
+                if let Some(search) = crossed_lot(&request, package, handle, id, anchor)? {
+                    return search.find(&request, package, handle, &mut validate);
+                }
+            }
+            Ok(None)
+        },
     )
 }
 

@@ -202,6 +202,12 @@ fn with_lot_frame(frame: [f32; 4], run: impl FnOnce(&Package)) {
     let (package, lot) = package(frame);
     let _resources = mount_saved_world(package.clone(), None, None).unwrap();
     let mut routing = routing_fixture(7, false);
+    let (terrain, heights) = crate::saved_native_reader::routes::direct_test::flat_ground();
+    routing.terrain =
+        crate::route_search::height::terrain::Terrain::read(&terrain, &terrain, &heights).unwrap();
+    routing.heightmap = heights;
+    routing.extents = Some([0., 0., 16., 16.]);
+    routing.sea_level = Some(0.);
     routing.lots.push(lot);
     routing.portal_locks.insert(LOT, false);
     let sim = NativeObjectState {
@@ -477,6 +483,101 @@ fn a_rotated_platform_lifts_the_answer_only_after_validation() {
             Ok(true)
         });
         assert_eq!(answer, Ok(Some(([14.259704, 5.1875, 29.306368], 0.25))));
+    });
+}
+
+#[test]
+fn world_rejection_searches_the_crossed_lot_before_the_next_world_step() {
+    with_lot_frame([6., 1., 8., 0.], |package| {
+        let mut query = request();
+        query.start = [5.75, 20., 9.25];
+        query.flags = 0;
+        query.radius = 2.;
+        let mut seen = Vec::new();
+        let result = mounted::find(query, Some(package), |point, _| {
+            assert!(READERS.try_lock().is_ok());
+            seen.push(point);
+            Ok(point[0].fract() == 0.5)
+        });
+        assert_eq!(
+            seen,
+            [[5.75, 1., 9.25], [6.75, 1., 9.25], [7.5, 1., 9.5]],
+            "{result:?}",
+        );
+        assert_eq!(result.unwrap().unwrap().0, seen[2]);
+    });
+}
+
+#[test]
+fn a_crossing_keeps_the_original_radius_and_exhausts_each_lot_once() {
+    with_lot_frame([6., 1., 8., 0.], |package| {
+        let collect = |world_only, radius| {
+            let mut query = request();
+            query.start = [5.75, 20., 9.25];
+            query.flags = 0;
+            query.radius = radius;
+            query.world_only = world_only;
+            let mut seen = Vec::new();
+            let result = mounted::find(query, Some(package), |point, _| {
+                assert!(READERS.try_lock().is_ok());
+                seen.push(point);
+                Ok(false)
+            });
+            assert_eq!(result, Ok(None));
+            seen
+        };
+        let only = collect(true, 2.);
+        let all = collect(false, 2.);
+        let is_world = |p: &&[f32; 3]| p[0].fract() == 0.75;
+        assert_eq!(only.len(), 13);
+        assert_eq!(
+            all.iter().filter(is_world).copied().collect::<Vec<_>>(),
+            only
+        );
+        let lot = all
+            .iter()
+            .filter(|p| !is_world(p))
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(!lot.is_empty());
+        assert_eq!(all[2..2 + lot.len()], lot);
+        for (i, p) in lot.iter().enumerate() {
+            assert!(!lot[..i].contains(p));
+        }
+        // The first tile is 1.27 m from the original center, but just 0.35 m
+        // from the crossing. A radius of 1 m excludes it.
+        let narrow = collect(false, 1.);
+        assert!(!narrow.contains(&[7.5, 1., 9.5]));
+        assert!(narrow.contains(&[6.5, 1., 9.5]));
+    });
+}
+
+#[test]
+fn a_world_hit_and_a_callback_error_both_preempt_lot_probes() {
+    with_lot_frame([6., 1., 8., 0.], |package| {
+        for error in [false, true] {
+            let mut query = request();
+            query.start = [5.75, 1., 9.25];
+            query.flags = 0;
+            query.lot.has_ignored = true;
+            let mut calls = 0;
+            let result = mounted::find(query, Some(package), |[x, _, _], _| {
+                calls += 1;
+                if x < 6. {
+                    Ok(false)
+                } else if error {
+                    Err(Unsupported)
+                } else {
+                    Ok(true)
+                }
+            });
+            assert_eq!(calls, 2);
+            if error {
+                assert_eq!(result, Err(Unsupported));
+            } else {
+                assert_eq!(result.unwrap().unwrap().0, [6.75, 1., 9.25]);
+            }
+        }
     });
 }
 
