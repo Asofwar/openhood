@@ -2117,6 +2117,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     }
     let handle = reader.world.handle_for_guid(guid)?;
     let remove_proxy = reader.world.effect(guid).is_none();
+    let release_pose = reader.particle_scene.release_pose(&reader.world, guid);
     if !reader.world.remove_dynamic(handle) {
         return None;
     }
@@ -2125,7 +2126,9 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     reader.routes.intervals.remove(&guid);
     #[cfg(native_stubs)]
     reader.sounds.remove_owner(guid);
-    reader.particle_scene.remove(guid, &mut reader.sounds);
+    reader
+        .particle_scene
+        .release(guid, release_pose, &mut reader.sounds);
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);

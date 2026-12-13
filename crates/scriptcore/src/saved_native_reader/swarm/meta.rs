@@ -111,7 +111,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
         "metaparticle surface flag without surfaces"
     );
     ensure!(
-        !m.rate.is_empty() && m.rate_period > 0. && m.rate_cycles >= 0.,
+        !m.rate.is_empty() && m.rate_period > 0.,
         "invalid metaparticle rate"
     );
     ensure!(
@@ -757,7 +757,7 @@ impl Meta {
         let m = &effect.metaparticles[self.index];
         let scale = self.emission_scale(frame);
         let period = f64::from(m.rate_period);
-        let cycles = m.rate_cycles as u32;
+        let cycles = m.rate_cycles;
         while remaining > 0. {
             let mut step = remaining.min(STEP);
             self.phase += f64::from(step) / period;
@@ -821,7 +821,7 @@ impl Meta {
         let effect = self.effect.clone();
         let m = &effect.metaparticles[self.index];
         let period = f64::from(m.rate_period);
-        let cycles = m.rate_cycles as u32;
+        let cycles = m.rate_cycles;
         self.phase += f64::from(dt) / period;
         if f64::from(self.cycle) > self.phase {
             return Ok(());
@@ -1206,7 +1206,7 @@ pub(super) mod tests {
             },
             rate: vec![3.],
             rate_period: 1.,
-            rate_cycles: 2.,
+            rate_cycles: 2,
             size: vec![1.],
             size_variation: 0.,
             pitch: vec![0.],
@@ -1334,7 +1334,7 @@ pub(super) mod tests {
         let mut host = host();
         let mut continuous = row(0, "child");
         continuous.rate = vec![10.];
-        continuous.rate_cycles = 0.;
+        continuous.rate_cycles = 0;
         continuous.emit.lifetime = [100.; 2];
         let mut meta = meta(continuous, &mut host)?;
         let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());

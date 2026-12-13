@@ -173,7 +173,7 @@ pub struct Metaparticle {
     pub emit: EmitParams,
     pub rate: Curve,
     pub rate_period: f32,
-    pub rate_cycles: f32,
+    pub rate_cycles: u32,
     pub size: Curve,
     pub size_variation: f32,
     pub pitch: Curve,
@@ -766,7 +766,7 @@ fn read_metaparticle(reader: &mut Reader<'_>) -> Result<Metaparticle, Error> {
         emit: read_emit(reader, true)?,
         rate: curve(reader)?,
         rate_period: reader.float()?,
-        rate_cycles: reader.float()?,
+        rate_cycles: reader.u32()?,
         size: curve(reader)?,
         size_variation: reader.float()?,
         pitch: curve(reader)?,
@@ -1170,7 +1170,7 @@ mod tests {
             .emit(true)
             .curve(4.0)
             .f(1.0)
-            .f(2.0)
+            .u32(2)
             .curve(1.0)
             .f(0.0)
             .curve(0.1)
@@ -1208,6 +1208,7 @@ mod tests {
         assert_eq!(meta.flags, 0x10);
         assert_eq!(meta.emit.torus_width, Some(0.1));
         assert_eq!(meta.rate, [4.0]);
+        assert_eq!(meta.rate_cycles, 2);
         assert_eq!(meta.orientation_offset, [1.0, 2.0, 3.0]);
         assert_eq!(meta.component, "butterflyWings");
         assert_eq!(meta.death_component, "");

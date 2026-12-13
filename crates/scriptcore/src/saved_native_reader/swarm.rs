@@ -5,7 +5,10 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use oh_assets::swarm::{load_particle_effect, LoadedParticleEffect};
-use oh_world::{native_objects::NativeObjects, particles::ParticleRandom};
+use oh_world::{
+    native_objects::NativeObjects,
+    particles::{ParticlePose, ParticleRandom},
+};
 pub(super) mod attachment;
 mod emitter;
 mod graph;
@@ -121,6 +124,22 @@ pub(crate) fn set_color_scale(guid: u64, scale: [f32; 3]) -> i8 {
     0
 }
 
+pub(crate) fn set_auto_destroy(guid: u64, enabled: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(effect) = reader.world.set_effect_auto_destroy(guid, enabled) else {
+        mark_unrestored(reader, guid, "Swarm_SetAutoDestroy");
+        return;
+    };
+    if let Some(instance) = reader.particle_scene.instances.get_mut(&guid) {
+        instance.sync_auto_destroy(effect, &mut reader.sounds);
+    }
+}
+
 pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
@@ -157,6 +176,11 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
             let result = reader
                 .particle_scene
                 .apply(guid, name, command, &mut reader.sounds, pose);
+            if result.is_ok() && matches!(command, EffectCommand::Start { .. }) {
+                if let Some(instance) = reader.particle_scene.instances.get_mut(&guid) {
+                    instance.sync_auto_destroy(effect, &mut reader.sounds);
+                }
+            }
             if let Err(error) = result {
                 if matches!(command, EffectCommand::Start { .. }) {
                     reader
@@ -180,6 +204,33 @@ struct Instance {
     runtime: graph::Graph,
     attachment: Option<Box<attachment::Binding>>,
     frame_error: Option<String>,
+    stop_on_hide: Option<u32>,
+    detached: Option<ParticlePose>,
+}
+
+impl Instance {
+    fn sync_auto_destroy(&mut self, effect: &Effect, mixer: &mut oh_audio::ObjectSounds) {
+        self.apply_visibility(effect, mixer);
+        if effect.auto_destroy && self.runtime.accepts_parameters() {
+            // Parameter 5 latches on the visual even if the component is later reset.
+            self.stop_on_hide = Some(effect.hide_events());
+            if effect.hidden {
+                self.runtime.stop(true, mixer);
+            }
+        }
+    }
+
+    fn pending_hide(&self, effect: &Effect) -> bool {
+        self.stop_on_hide
+            .is_some_and(|last| last != effect.hide_events())
+    }
+
+    fn apply_visibility(&mut self, effect: &Effect, mixer: &mut oh_audio::ObjectSounds) {
+        if self.pending_hide(effect) {
+            self.stop_on_hide = Some(effect.hide_events());
+            self.runtime.stop(true, mixer);
+        }
+    }
 }
 
 type Sources = HashMap<String, Result<Option<Arc<LoadedParticleEffect>>, String>>;
@@ -306,6 +357,8 @@ impl Scene {
                         runtime,
                         attachment: None,
                         frame_error: None,
+                        stop_on_hide: None,
+                        detached: None,
                     });
                 }
                 if let Some(instance) = self.instances.get_mut(&guid) {
@@ -335,6 +388,31 @@ impl Scene {
         Ok(())
     }
 
+    pub(super) fn release_pose(&self, world: &NativeObjects, guid: u64) -> Option<ParticlePose> {
+        let effect = world.effect(guid)?;
+        let instance = self.instances.get(&guid)?;
+        if !effect.auto_destroy || instance.pending_hide(effect) {
+            return None;
+        }
+        Some(world.world_pose(guid)?.transform_affine(graph::IDENTITY))
+    }
+
+    pub(super) fn release(
+        &mut self,
+        guid: u64,
+        pose: Option<ParticlePose>,
+        mixer: &mut oh_audio::ObjectSounds,
+    ) {
+        if let (Some(instance), Some(pose)) = (self.instances.get_mut(&guid), pose) {
+            // No reparent event is sent while the object is being destroyed.
+            // The first view tick can still select and start the burst.
+            instance.attachment = None;
+            instance.detached = Some(pose);
+        } else {
+            self.remove(guid, mixer);
+        }
+    }
+
     pub(super) fn remove(&mut self, guid: u64, mixer: &mut oh_audio::ObjectSounds) {
         if let Some(mut instance) = self.instances.remove(&guid) {
             instance.runtime.stop(true, mixer);
@@ -359,18 +437,19 @@ impl Scene {
         let mut random = PARTICLE_RANDOM
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (&guid, instance) in &mut self.instances {
-            if let Some(pose) = world.world_pose(guid) {
+        self.instances.retain(|&guid, instance| {
+            if let Some(effect) = world.effect(guid) {
+                instance.apply_visibility(effect, mixer);
+            }
+            let pose = instance.detached.or_else(|| {
+                world
+                    .world_pose(guid)
+                    .map(|p| p.transform_affine(graph::IDENTITY))
+            });
+            if let Some(pose) = pose {
                 let error = instance
                     .runtime
-                    .advance(
-                        seconds,
-                        pose.transform_affine(graph::IDENTITY),
-                        eye,
-                        &mut random,
-                        mixer,
-                        &mut host,
-                    )
+                    .advance(seconds, pose, eye, &mut random, mixer, &mut host)
                     .err()
                     .map(|error| format!("{error:#}"));
                 if error != instance.frame_error {
@@ -380,7 +459,8 @@ impl Scene {
                     instance.frame_error = error;
                 }
             }
-        }
+            instance.detached.is_none() || instance.runtime.is_live()
+        });
     }
 }
 
@@ -508,15 +588,15 @@ fn particle_frame() -> Option<(
             .any(|&guid| reader.world.effect(guid).is_some_and(Effect::started));
         for (&guid, instance) in &reader.particle_scene.instances {
             let effect = reader.world.effect(guid);
-            if effect.is_some_and(Effect::started)
-                && (reader.world.world_pose(guid).is_none()
+            if (instance.detached.is_some() || effect.is_some_and(Effect::started))
+                && ((instance.detached.is_none() && reader.world.world_pose(guid).is_none())
                     || reader.particle_scene.view.is_none()
                     || instance.frame_error.is_some())
             {
                 incomplete = true;
                 continue;
             }
-            if effect.is_some_and(|e| e.hidden) {
+            if effect.is_some_and(|e| e.hidden || instance.pending_hide(e)) {
                 continue;
             }
             let object = reader
@@ -644,6 +724,56 @@ mod tests {
         sprites.sort_by_key(|(layer, center, _)| draw_order(*layer, *center, [0.; 3]));
         assert_eq!(sprites.map(|s| s.2), [5, 3, 4, 1, 2]);
     }
+
+    #[test]
+    #[ignore = "uses the installed Swarm library, textures and sound"]
+    fn installed_auto_destroy_keeps_a_burst_alive_until_its_last_frame() -> Result<()> {
+        let _fixture = super::super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reader = super::super::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            7,
+            vec![],
+            HashMap::new(),
+            None,
+        )?;
+        ensure!(openhood_set_swarm_view_v1(0., 0., -4., 0., 0., 1.) == 1);
+        let start = EffectCommand::Start {
+            transition: 0,
+            notify: false,
+        };
+        let guid = create(Some("ep4MemoriesUnhappyFx".into()));
+        set_frame(guid, [0.; 3], [0., 0., 1.], [0., 1., 0.]);
+        ensure!(transition(guid, start) == 1);
+        set_auto_destroy(guid, true);
+        ensure!(has_started(guid) == 1);
+        ensure!(super::super::destroy_dynamic(guid) == Some(false));
+        ensure!(has_started(guid) == 0);
+        let mut layers = HashSet::new();
+        for _ in 0..600 {
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader
+                    .particle_scene
+                    .advance(1. / 60., &reader.world, &mut reader.sounds, &|_| Some(0));
+                reader.sounds.render(&mut [[0.; 2]; 800]);
+                if !reader.particle_scene.instances.contains_key(&guid) {
+                    ensure!(layers.is_superset(&HashSet::from([0, 1, 3])));
+                    return Ok(());
+                }
+            }
+            let (packets, _, incomplete) = particle_frame().context("frame")?;
+            ensure!(!incomplete);
+            ensure!(packets.windows(2).all(|pair| pair[0].2 <= pair[1].2));
+            layers.extend(packets.iter().map(|(p, _, _)| p.base.base.base.layer));
+        }
+        bail!("unowned burst did not expire")
+    }
+
     #[test]
     #[ignore = "uses mounted original Swarm library and textures"]
     fn installed_effect_reaches_the_frame_visitor_and_disposes() -> Result<()> {

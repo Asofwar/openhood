@@ -1741,6 +1741,22 @@ mod tests {
             reader.world.advance_material_blends(0.);
         }
         assert_eq!(particle_frame().unwrap().1.len(), 10);
+        super::super::set_auto_destroy(guid, true);
+        super::super::set_auto_destroy(guid, false);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            assert!(!reader.world.effect(guid).unwrap().auto_destroy);
+            assert!(reader.world.set_object_visible(guid, false));
+            reader.world.advance_material_blends(0.);
+            reader
+                .particle_scene
+                .advance(0.1, &reader.world, &mut reader.sounds, &|_| Some(0));
+            assert!(reader.world.set_object_visible(guid, true));
+            reader.world.advance_material_blends(0.);
+        }
+        assert_eq!(has_started(guid), 1);
+        assert!(particle_frame().unwrap().1.is_empty());
         Ok(())
     }
 
