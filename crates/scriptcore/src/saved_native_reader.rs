@@ -321,7 +321,7 @@ pub(crate) use routes::{
     },
     obstruction::{
         idle_at_current_location, route_destination_obstruction, route_point_obstruction,
-        route_sim_obstruction,
+        route_point_routable, route_sim_obstruction,
     },
     route_start_argument,
 };

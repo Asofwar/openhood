@@ -1,10 +1,10 @@
-//! Route queries for the object obstructing a point.
-//! See docs/scriptcore/RouteObstruction.md.
+//! Point checks and route obstruction queries.
+//! See docs/scriptcore/RouteCandidateWorld.md and RouteObstruction.md.
 
 use super::{
     ground_height, Reader, RouteFilter, SavedPayload, SavedRoute, SavedSearchWorld, Unsupported,
 };
-use crate::route_search::planner::path::RoutingPath;
+use crate::route_search::planner::{path::RoutingPath, portal_state::PlanParams};
 use crate::saved_native_reader::{record_unimplemented_in, READERS};
 
 mod waiting;
@@ -14,6 +14,7 @@ pub(crate) use waiting::idle_at_current_location;
 pub(super) mod tests;
 
 enum Query {
+    Routable([f32; 3]),
     Sim([f32; 3]),
     Point([f32; 3]),
     Destination,
@@ -78,6 +79,18 @@ fn resolve(reader: &Reader, handle: u32, query: Query) -> Result<u64, Unsupporte
     let route = route.try_borrow().map_err(|_| Unsupported)?;
     let plan = route.plan_state();
     let position = match query {
+        Query::Routable(position) => {
+            if reader.routing.is_none() {
+                return Ok(0);
+            }
+            let params = PlanParams {
+                path_type: plan.path_type,
+                router: route.follower(),
+            };
+            return query_world(reader, route.filter_copy(), |world| {
+                world.routable_origin(position, Some(params)).map(u64::from)
+            });
+        }
         Query::Sim(position) => {
             return query_world(reader, route.filter_copy(), |world| {
                 world.sim_obstruction(position, route.follower(), plan.path_type)
@@ -160,6 +173,10 @@ fn run(handle: u32, query: Query, name: &'static str) -> u64 {
         record_unimplemented_in(reader, name);
         0
     })
+}
+
+pub(crate) fn route_point_routable(handle: u32, position: [f32; 3]) -> bool {
+    run(handle, Query::Routable(position), "Route_IsPointRoutable") != 0
 }
 
 pub(crate) fn route_sim_obstruction(handle: u32, position: [f32; 3]) -> u64 {
