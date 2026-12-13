@@ -42,6 +42,7 @@ mod clocks;
 mod created_models;
 mod floor_marks;
 mod hud;
+mod materials;
 mod particles;
 mod photo;
 mod photo_queue;
@@ -98,6 +99,7 @@ struct LiveSceneSources {
     focus: GetLotFocusV1,
     terrain: CopyLotTerrainV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
+    materials: oh_scriptcore::model_frame::materials::VisitObjectMaterialsV1,
     camera: GetSavedCameraV2,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
@@ -167,6 +169,7 @@ impl LiveSceneSources {
             focus,
             terrain,
             clocks,
+            materials: materials::load(library)?,
             camera,
             photo_trace,
             wall_focus,
@@ -896,6 +899,11 @@ impl SavedSceneRenderer {
             Some((sources, Some(seconds))) => clocks::read(sources.clocks, lot_id, seconds)?,
             _ => Vec::new(),
         };
+        let bound = live
+            .map(|(sources, _)| materials::read(sources.materials, lot.material_owners()))
+            .transpose()?
+            .unwrap_or_default();
+        lot.set_object_materials(&bound);
         lot.set_clock_poses(&poses);
         lot.set_focus_visibility(focus.map_or(true, |state| {
             state.visible(lot_id, lot.houseboat, focused_houseboat)

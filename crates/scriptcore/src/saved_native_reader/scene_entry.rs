@@ -162,6 +162,16 @@ pub(crate) fn particle_jet(guid: u64) -> crate::model_frame::ParticleJetFrameV1 
     }
 }
 
+pub(crate) fn object_materials(
+    owners: &[u64],
+) -> Option<Vec<crate::model_frame::materials::ObjectMaterialV1>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    crate::model_frame::materials::collect(owners, |guid| reader.world.model_draw_state(guid))
+}
+
 pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
     use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
@@ -396,6 +406,122 @@ mod tests {
         pump();
         assert!(frame(lot).unwrap().is_empty());
         assert_eq!(reader::destroy_dynamic(object.guid), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn only_delivered_materials_reach_callbacks_after_unlock() -> Result<()> {
+        use crate::model_frame::materials::{oh_saved_visit_object_materials_v1, ObjectMaterialV1};
+        use oh_formats::rcol::{MaterialVariant, TextureBinding, DIFFUSE_MAP};
+        use oh_world::native_objects::appearance::{CatalogMaterials, Command};
+        use oh_world::native_objects::NativeObjectState;
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guid = (1 << 51) + 8;
+        let mut world = NativeObjects::from_saved([NativeObjectState {
+            guid,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        }])?;
+        world.restore_appearance(guid, Appearance::from_saved(Some(0), Some((0, u32::MAX))));
+        let _world = reader::SavedNativeReader::mount(
+            world,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let lod = Tgi {
+            type_id: types::MLOD,
+            group: 3,
+            instance: 907,
+        };
+        {
+            let mut readers = READERS.lock().unwrap();
+            let world = &mut readers.active.as_mut().unwrap().world;
+            world.bind_catalog_materials(
+                guid,
+                CatalogMaterials {
+                    materials: vec![MaterialVariant {
+                        lod,
+                        group: 4,
+                        name: 18,
+                        material: Tgi {
+                            type_id: types::MATD,
+                            ..lod
+                        },
+                        textures: vec![TextureBinding {
+                            parameter: DIFFUSE_MAP,
+                            texture: Tgi {
+                                type_id: types::DDS,
+                                ..lod
+                            },
+                        }],
+                    }]
+                    .into(),
+                    geometry: Default::default(),
+                    base_geometry: Default::default(),
+                },
+            );
+            world.update_appearance(
+                guid,
+                Command::Material {
+                    name: 18,
+                    transition: true,
+                    duration: 0.,
+                },
+            );
+        }
+        assert!(object_materials(&[guid]).unwrap().is_empty());
+        pump();
+        extern "system" fn receive(context: *mut std::ffi::c_void, _: *const ObjectMaterialV1) {
+            // SAFETY: the caller supplies its local flag as context.
+            unsafe { *context.cast::<bool>() = READERS.try_lock().is_ok() };
+        }
+        let mut unlocked = false;
+        // SAFETY: this call borrows one GUID and a writable local flag.
+        let count = unsafe {
+            oh_saved_visit_object_materials_v1(
+                &guid,
+                1,
+                Some(receive),
+                (&mut unlocked as *mut bool).cast(),
+            )
+        };
+        assert_eq!(count, 1);
+        assert!(unlocked);
+        assert_eq!(object_materials(&[guid]).unwrap()[0].mesh_group, 4);
+        {
+            let mut readers = READERS.lock().unwrap();
+            readers.active.as_mut().unwrap().world.update_appearance(
+                guid,
+                Command::Material {
+                    name: 0,
+                    transition: true,
+                    duration: 0.,
+                },
+            );
+        }
+        assert_eq!(object_materials(&[guid]).unwrap().len(), 1);
+        pump();
+        assert!(object_materials(&[guid]).unwrap().is_empty());
         Ok(())
     }
 

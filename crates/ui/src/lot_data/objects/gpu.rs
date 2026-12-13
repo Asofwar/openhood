@@ -703,7 +703,7 @@ mod tests {
             instances: Vec::new(),
             lod_index: 0,
             distance: 0.,
-            diffuse: None,
+            surface: Default::default(),
             colors: vec![Some(TextureFrame {
                 key: authored,
                 index: 1,
@@ -744,7 +744,7 @@ mod tests {
             .batch_key(&model)
             .fullbright_part(&model.lods[0], 0)
             .is_none());
-        group.diffuse = Some(fallback);
+        group.surface.diffuse = Some(fallback);
         assert!(group
             .batch_key(&model)
             .fullbright_part(&model.lods[0], 0)
@@ -752,7 +752,7 @@ mod tests {
 
         model.lods[0].fullbright_parts[0].as_mut().unwrap().texture = texture(types::TXTC, 3);
         let replacement = group.batch_key(&model);
-        group.diffuse = None;
+        group.surface.diffuse = None;
         let unrelated = group.batch_key(&model);
         assert!(replacement != unrelated);
         assert_eq!(

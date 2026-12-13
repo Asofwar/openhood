@@ -1,5 +1,7 @@
-//! Created catalog models in the default scene. Sims use their own skinned frame.
+//! Catalog models and saved material bindings. Sims use their own skinned frame.
 use std::ffi::c_void;
+
+pub mod materials;
 
 /// A borrowed world-space transform and the current Model component resource.
 #[repr(C)]

@@ -30,8 +30,10 @@ pub use clocks::ClockPose;
 use clocks::{ClockBindings, PosedClock};
 pub(super) use created::CreatedPlacement;
 mod gpu;
+mod materials;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
+pub use materials::ObjectMaterial;
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
@@ -127,6 +129,7 @@ fn register_decoders(
                 lod.mesh.buffer_bytes()
                     + std::mem::size_of_val(lod.mesh.indicators.as_slice())
                     + std::mem::size_of_val(lod.mesh.parts.as_slice())
+                    + std::mem::size_of_val(lod.source_groups.as_ref())
                     + std::mem::size_of_val(lod.colors.as_slice())
                     + std::mem::size_of_val(lod.fullbright_parts.as_ref())
                     + std::mem::size_of_val(lod.particle_jets.as_slice())
@@ -248,7 +251,7 @@ pub struct ObjectGroup {
     pub instances: Vec<ObjectInstance>,
     lod_index: usize,
     distance: f32,
-    diffuse: Option<Tgi>,
+    surface: materials::Surface,
     colors: Vec<Option<TextureFrame>>,
 }
 
@@ -284,13 +287,14 @@ fn allows_fullbright_placement(lod: &ColorLod, index: usize, source: Tgi) -> boo
 
 impl ObjectGroup {
     pub(super) fn uses_placement_diffuse(&self) -> bool {
-        self.diffuse
+        self.surface
+            .diffuse
             .is_some_and(|key| self.colors.iter().flatten().any(|image| image.key == key))
     }
 
     fn batch_key(&self, model: &ObjectModel) -> BatchKey {
         let lod = &model.lods[self.lod_index];
-        let fullbright_placement = self.diffuse.filter(|&key| {
+        let fullbright_placement = self.surface.diffuse.filter(|&key| {
             lod.fullbright_parts
                 .iter()
                 .zip(&self.colors)
@@ -375,6 +379,7 @@ impl ObjectFrame {
 #[derive(Clone)]
 pub struct LotObjects {
     clock_bindings: ClockBindings,
+    materials: materials::Bindings,
     placements: Vec<Placement>,
     /// The trailing placements are the latest published catalog models.
     created_count: usize,
@@ -409,6 +414,7 @@ impl LotObjects {
             placements: Vec::new(),
             created_count: 0,
             clock_bindings: ClockBindings::default(),
+            materials: materials::Bindings::default(),
             models: BTreeMap::new(),
             switching_lods: BTreeMap::new(),
             images: BTreeMap::new(),
@@ -440,6 +446,8 @@ impl LotObjects {
             placement.native_id = ids.get(&placement.id).copied();
             placement.allow_hiding = hideable.contains(&placement.id);
         }
+        self.materials
+            .bind(self.placements.iter().filter_map(|p| p.native_id));
     }
 
     pub(super) fn pick_owner(&self, index: usize) -> Option<(u64, u32)> {
@@ -850,7 +858,7 @@ impl LotObjects {
                         model,
                         lod,
                         distance,
-                        placement.diffuse,
+                        self.materials.surface(placement, model.lods[lod].key),
                         ObjectInstance {
                             id: placement.id,
                             model: placement.key,
@@ -876,7 +884,7 @@ impl LotObjects {
                         model,
                         lod,
                         eye.distance(placement.position),
-                        placement.diffuse,
+                        self.materials.surface(placement, model.lods[lod].key),
                         ObjectInstance {
                             id: placement.id,
                             model: placement.key,
@@ -955,7 +963,7 @@ impl LotObjects {
                             model,
                             previous,
                             eye.distance(placement.position),
-                            placement.diffuse,
+                            self.materials.surface(placement, model.lods[previous].key),
                             instance,
                         );
                     }
@@ -1000,7 +1008,7 @@ impl LotObjects {
     }
 }
 
-type GroupKey = (Tgi, usize, Option<Tgi>, Option<u64>, bool);
+type GroupKey = (Tgi, usize, materials::Surface, Option<u64>, bool);
 
 fn add_to_group(
     groups: &mut BTreeMap<GroupKey, ObjectGroup>,
@@ -1008,7 +1016,7 @@ fn add_to_group(
     model: &ObjectModel,
     lod: usize,
     distance: f32,
-    diffuse: Option<Tgi>,
+    surface: materials::Surface,
     instance: ObjectInstance,
 ) {
     let meteor = instance.transform.is_meteor_shadow();
@@ -1016,7 +1024,7 @@ fn add_to_group(
         .entry((
             instance.model,
             lod,
-            diffuse,
+            surface.clone(),
             clock.as_ref().map(|pose| pose.guid),
             meteor,
         ))
@@ -1027,7 +1035,7 @@ fn add_to_group(
             lod: model.lods[lod].id,
             lod_index: lod,
             distance,
-            diffuse,
+            surface,
             instances: Vec::new(),
             colors: Vec::new(),
         });
@@ -1060,10 +1068,12 @@ fn resolve_colors(
         .particle_jets
         .iter()
         .map(|jet| (jet.material.ramp.as_slice(), false));
-    for (candidates, placement_diffuse) in parts.chain(ramps) {
-        let authored = group.diffuse.filter(|_| placement_diffuse);
+    for (index, (candidates, placement_diffuse)) in parts.chain(ramps).enumerate() {
+        let sources = group
+            .surface
+            .sources(lod, index, placement_diffuse, candidates);
         let mut color = None;
-        for key in authored.into_iter().chain(candidates.iter().copied()) {
+        for key in sources {
             active.insert(key);
             let texture = TextureFrame { key, index: 0 };
             if let Some(bytes) = assets
