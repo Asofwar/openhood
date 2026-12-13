@@ -1,10 +1,10 @@
-//! Zoom and pitch interpolation for the main camera's map transitions.
+//! Main camera orbit shared by scripted views and map mode transitions.
 use super::{CameraTuning, SavedCameraView};
 
 #[cfg(test)]
 mod tests;
 
-/// Missing distance and pitch arguments are independent in the script ABI.
+/// Each missing component is independent in the script ABI.
 const UNSET: f32 = -100.;
 
 #[derive(Clone, Copy, Debug)]
@@ -116,22 +116,51 @@ impl Orbit {
         let (sin_pitch, cos_pitch) = pitch.sin_cos();
         [sin_yaw * cos_pitch, sin_pitch, -cos_yaw * cos_pitch].map(|v| v * self.distance)
     }
+
+    /// A half turn is not shortened. Its sign follows the caller's choice.
+    fn unwrapped_yaw(self, degrees: f32) -> f32 {
+        let end = degrees.to_radians();
+        let delta = end - self.yaw;
+        if delta > std::f32::consts::PI {
+            end - std::f32::consts::TAU
+        } else if delta < -std::f32::consts::PI {
+            end + std::f32::consts::TAU
+        } else {
+            end
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Regular,
+    Entering,
+    Map,
+    Leaving,
+}
+
+impl Mode {
+    fn map(self) -> bool {
+        matches!(self, Self::Map | Self::Entering)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Curve {
     limits: Limits,
     start: Orbit,
-    end_distance: f32,
-    end_pitch: f32,
-    entering: bool,
+    end: Orbit,
+    mode: Mode,
+    zoom: bool,
+    rotate: bool,
+    source: &'static str,
     elapsed: f32,
     duration: f32,
 }
 
 impl Curve {
     fn sample(&mut self, current: Orbit, seconds: f32) -> Option<Orbit> {
-        let near = self.limits.zoom[0];
+        let [near, _, regular, map] = self.limits.zoom;
         // A curve that completed on the previous tick is no longer sampled.
         if self.elapsed + f32::EPSILON >= self.duration {
             return None;
@@ -140,25 +169,38 @@ impl Curve {
         let fraction = (self.elapsed / self.duration).min(1.);
         let remaining = (1. - f64::from(fraction)).powi(3);
         let amount = 1. - remaining;
-        let distance = (remaining * f64::from(self.start.distance)
-            + amount * f64::from(self.end_distance)) as f32;
-        let pitch = self.start.pitch + (self.end_pitch - self.start.pitch) * amount as f32;
-        let distance = if self.entering {
-            distance
+        let distance = if self.zoom {
+            (remaining * f64::from(self.start.distance) + amount * f64::from(self.end.distance))
+                as f32
         } else {
-            // On exit the ordinary zoom velocity can only accelerate inward.
-            distance.min(current.distance)
+            current.distance
+        };
+        let distance = match self.mode {
+            Mode::Regular => distance.min(regular),
+            Mode::Map => map,
+            Mode::Entering => distance,
+            // Only a return from the map can use the ordinary inward velocity.
+            Mode::Leaving => distance.min(current.distance),
+        };
+        let (pitch, yaw) = if self.rotate {
+            let lerp = |from: f32, to: f32| from + (to - from) * amount as f32;
+            (
+                lerp(self.start.pitch, self.end.pitch),
+                lerp(self.start.yaw, self.end.yaw).rem_euclid(std::f32::consts::TAU),
+            )
+        } else {
+            (current.pitch, current.yaw)
         };
         Some(Orbit {
             distance: distance.max(near),
             pitch,
-            yaw: self.start.yaw,
+            yaw,
         })
     }
 
     fn settled(&self, current: Orbit) -> Orbit {
         let [near, _, regular, map] = self.limits.zoom;
-        let distance = if self.entering {
+        let distance = if self.mode.map() {
             map
         } else {
             current.distance.clamp(near, regular)
@@ -198,6 +240,68 @@ impl Transition {
 
     pub(super) fn zoom(&self, view: SavedCameraView) -> f32 {
         separation(view.eye, self.centre(view))
+    }
+
+    pub(super) fn source(&self) -> Option<&'static str> {
+        self.curve.map(|c| c.source)
+    }
+
+    /// A script may change any subset of the three components. A new
+    /// request replaces the old endpoints, preserving the active channels.
+    pub(super) fn lerp(
+        &mut self,
+        view: SavedCameraView,
+        tuning: &CameraTuning,
+        map: bool,
+        [zoom, pitch, yaw, duration]: [f32; 4],
+    ) -> bool {
+        let (Some(start), Some(limits)) = (
+            Orbit::from_view(view, self.centre(view)),
+            Limits::read(tuning),
+        ) else {
+            return false;
+        };
+        if ![zoom, pitch, yaw, duration].into_iter().all(f32::is_finite) {
+            return false;
+        }
+        let mut end = start;
+        if zoom != UNSET {
+            end.distance = zoom.clamp(limits.zoom[0], limits.zoom[3]);
+        }
+        if pitch != UNSET {
+            end.pitch = pitch.to_radians();
+        }
+        if yaw != UNSET {
+            end.yaw = start.unwrapped_yaw(yaw);
+        }
+
+        // Test the distance of the projected endpoint. At large world
+        // coordinates the subtraction can round across the map threshold.
+        let centre = self.centre(view);
+        let offset = end.offset(end.pitch);
+        let eye = std::array::from_fn(|i| centre[i] - offset[i]);
+        let desired = separation(eye, centre) + 2. > limits.zoom[3];
+        let mode = match (map, desired) {
+            (false, true) => Mode::Entering,
+            (true, false) => Mode::Leaving,
+            _ => self
+                .curve
+                .map_or(if map { Mode::Map } else { Mode::Regular }, |c| c.mode),
+        };
+        let rotate = pitch != UNSET || yaw != UNSET || self.curve.is_some_and(|c| c.rotate);
+        let zoom = zoom != UNSET || self.curve.is_some_and(|c| c.zoom);
+        self.curve = Some(Curve {
+            limits,
+            start,
+            end,
+            mode,
+            zoom,
+            rotate,
+            source: super::map::LERP,
+            elapsed: 0.,
+            duration,
+        });
+        true
     }
 
     pub(super) fn enable(
@@ -265,25 +369,36 @@ impl Transition {
         self.curve = Some(Curve {
             limits,
             start,
-            end_distance,
-            // The map controller hands its angles to the common zoom API in degrees.
-            end_pitch: pitch.to_degrees().to_radians(),
+            end: Orbit {
+                distance: end_distance,
+                // The map controller hands its angles to the common zoom API in degrees.
+                pitch: pitch.to_degrees().to_radians(),
+                yaw: start.yaw,
+            },
             // A requested exit can cross back into the map range. The common
             // zoom limiter compares the requested distance plus two units.
-            entering: end_distance + 2. > map,
+            mode: if end_distance + 2. > map {
+                Mode::Entering
+            } else {
+                Mode::Leaving
+            },
+            zoom: true,
+            rotate: true,
+            source: super::map::entry(exit.is_none()),
             elapsed: 0.,
             duration,
         });
         true
     }
 
+    #[cfg(test)]
     pub(super) fn active(&self) -> bool {
         self.curve.is_some()
     }
 
     /// Effective mode during the pending transition, after the zoom limiter.
     pub(super) fn effective_map(&self) -> bool {
-        self.curve.is_some_and(|curve| curve.entering)
+        self.curve.is_some_and(|curve| curve.mode.map())
     }
 
     /// Sample the moving orbit centre from the current frame so that object

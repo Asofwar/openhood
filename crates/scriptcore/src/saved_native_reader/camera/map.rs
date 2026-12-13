@@ -1,4 +1,4 @@
-//! Map mode of the saved world's main camera and its two boolean events.
+//! Scripted orbit changes, map mode and the main camera's two boolean events.
 use super::{apply_pose, record_unimplemented_in, Reader, READERS};
 use std::sync::OnceLock;
 
@@ -7,6 +7,7 @@ mod tests;
 
 const MAP_VIEW_ENABLED: u32 = 3;
 const AT_MAX_ZOOM: u32 = 4;
+pub(super) const LERP: &str = "Camera_RequestLerpToZoomAndRotation";
 type MapSink = extern "system" fn(u32, u32) -> i32;
 static MAP_EVENTS: OnceLock<MapSink> = OnceLock::new();
 
@@ -38,12 +39,43 @@ pub(crate) fn disable(distance: f32, pitch_degrees: f32, seconds: f32) {
     request(seconds, Some((distance, pitch_degrees)));
 }
 
-fn entry(entering: bool) -> &'static str {
+pub(super) fn entry(entering: bool) -> &'static str {
     if entering {
         "Camera_EnableMapViewMode"
     } else {
         "Camera_DisableMapViewMode"
     }
+}
+
+/// Unlike an explicit map toggle, a new view can replace a running curve
+/// without changing mode or saving a return pose.
+pub(crate) fn lerp(zoom: f32, pitch: f32, yaw: f32, seconds: f32) {
+    let enabled = {
+        let Ok(mut readers) = READERS.lock() else {
+            return;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return;
+        };
+        let transition = &mut reader.camera_transition;
+        let accepted = match (reader.applied_camera, reader.camera_tuning.get(&0)) {
+            (Some(view), Some(tuning)) => {
+                transition.lerp(view, tuning, reader.camera_map, [zoom, pitch, yaw, seconds])
+            }
+            _ => false,
+        };
+        if !accepted {
+            record_unimplemented_in(reader, LERP);
+            return;
+        }
+        let enabled = transition.effective_map();
+        if reader.camera_map == enabled {
+            return;
+        }
+        reader.camera_map = enabled;
+        enabled
+    };
+    notify(MAP_VIEW_ENABLED, enabled);
 }
 
 fn request(seconds: f32, exit: Option<(f32, f32)>) {
@@ -104,15 +136,13 @@ fn request(seconds: f32, exit: Option<(f32, f32)>) {
 /// Apply the sampled pose to the same view used by scripts, particles and
 /// sound. Return a zoom callback for delivery once the reader is unlocked.
 pub(in crate::saved_native_reader) fn advance(reader: &mut Reader, seconds: f32) -> Option<bool> {
-    if !reader.camera_transition.active() {
-        return None;
-    }
+    let source = reader.camera_transition.source()?;
     let Some(view) = reader.applied_camera else {
-        record_unimplemented_in(reader, entry(reader.camera_map));
+        record_unimplemented_in(reader, source);
         return None;
     };
     let Some(&regular_max) = reader.camera_tuning.get(&0).and_then(|t| t.values.get(51)) else {
-        record_unimplemented_in(reader, entry(reader.camera_map));
+        record_unimplemented_in(reader, source);
         return None;
     };
     let mut transition = reader.camera_transition;
@@ -122,7 +152,7 @@ pub(in crate::saved_native_reader) fn advance(reader: &mut Reader, seconds: f32)
         .advance(view, seconds)
         .filter(|next| apply_pose(reader, next.eye, next.target))
     else {
-        record_unimplemented_in(reader, entry(reader.camera_map));
+        record_unimplemented_in(reader, source);
         return None;
     };
     reader.camera_transition = transition;
