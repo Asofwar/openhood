@@ -17,7 +17,7 @@ mod mesh;
 pub(crate) mod reader;
 mod skin;
 
-pub use material::MaterialVariant;
+pub use material::{IndicatorMaterial, MaterialVariant};
 pub use mesh::{FullBrightMaterial, Mesh, MeshPart, TextureBinding};
 pub use skin::{MeshSkin, SkinJoint};
 

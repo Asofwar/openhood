@@ -71,6 +71,8 @@ pub struct Mesh {
     pub drop_shadow_offsets: Vec<f32>,
     /// Selected FullBright materials by part ordinal, with trailing absences omitted.
     pub part_full_bright: Vec<Option<FullBrightMaterial>>,
+    /// Parts using the refractive actor indicator technique and their authored inputs.
+    pub indicators: Vec<(usize, super::IndicatorMaterial)>,
     /// LOD metadata when decoded via a MODL link.
     pub lods: Vec<Lod>,
 }
@@ -213,6 +215,9 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
         mesh.texture_refs
             .extend(material.textures.iter().map(|binding| binding.texture));
         mesh.part_shaders.push(material.surface.shader);
+        if let Some(indicator) = material.surface.indicator {
+            mesh.indicators.push((mesh.parts.len(), indicator));
+        }
         if full_bright {
             mesh.part_full_bright.resize_with(mesh.parts.len(), || None);
             mesh.part_full_bright.push(Some(FullBrightMaterial {

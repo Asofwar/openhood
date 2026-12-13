@@ -39,6 +39,7 @@ pub struct LotObjectGpu {
     reflection_probe: Option<(Arc<GpuCube>, u64)>,
     mirror_mode: MirrorMode,
     scene_probe_bytes: u64,
+    indicator_bytes: u64,
 }
 
 /// A prepared and budgeted instance stream for the common scene passes.
@@ -194,6 +195,7 @@ impl LotObjectGpu {
             reflection_probe: None,
             mirror_mode: MirrorMode::Sharp,
             scene_probe_bytes: 0,
+            indicator_bytes: 0,
         })
     }
 
@@ -235,8 +237,10 @@ impl LotObjectGpu {
         Ok(())
     }
 
-    pub(in crate::lot_data) fn has_reflection_probe(&self) -> bool {
-        self.reflection_probe.is_some()
+    pub(in crate::lot_data) fn reflection_probe(&self) -> Option<Arc<GpuCube>> {
+        self.reflection_probe
+            .as_ref()
+            .map(|(cube, _)| Arc::clone(cube))
     }
 
     pub(in crate::lot_data) fn reserve_scene_probe(&mut self, bytes: u64) -> Result<()> {
@@ -246,6 +250,16 @@ impl LotObjectGpu {
             "exterior reflection probe exceeds the lot object budget"
         );
         self.scene_probe_bytes = bytes;
+        Ok(())
+    }
+
+    pub(in crate::lot_data) fn reserve_indicators(&mut self, bytes: u64) -> Result<()> {
+        let other = self.fixed_bytes() - self.indicator_bytes;
+        ensure!(
+            other.saturating_add(bytes) <= self.budget,
+            "actor indicators exceed the lot object budget"
+        );
+        self.indicator_bytes = bytes;
         Ok(())
     }
 
@@ -498,6 +512,7 @@ impl LotObjectGpu {
     fn fixed_bytes(&self) -> u64 {
         self.buffer.bytes()
             + self.scene_probe_bytes
+            + self.indicator_bytes
             + self
                 .reflection_probe
                 .as_ref()

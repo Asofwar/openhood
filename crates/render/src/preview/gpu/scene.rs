@@ -15,6 +15,8 @@ use crate::preview::TerrainFog;
 mod bloom;
 mod diffuse_probe;
 mod gamma;
+mod indicator;
+pub use indicator::IndicatorDraw;
 mod particles;
 pub use particles::{ParticlePass, ParticleSprite, ParticleVelocityBasis};
 mod probe;
@@ -117,11 +119,20 @@ enum TerrainShadow<'r> {
     Prepared(PreparedTerrainShadow<'r>),
 }
 
+/// Live effects rendered after the opaque scene and before output correction.
+#[derive(Default)]
+pub struct SceneEffects<'a> {
+    pub particles: Option<&'a ParticlePass>,
+    pub indicators: &'a [IndicatorDraw<'a>],
+    pub fallback: Option<&'a GpuCube>,
+}
+
 /// Draws authored surfaces and object instances with a common directional light.
 pub struct SceneRenderer {
     settings: CascadeSettings,
     resources: Resources,
     terrain_shadow: Mutex<()>,
+    indicators: Mutex<Option<indicator::IndicatorPass>>,
 }
 
 impl SceneRenderer {
@@ -140,6 +151,7 @@ impl SceneRenderer {
             settings,
             resources: Resources::new(device, preview, settings.resolution),
             terrain_shadow: Mutex::new(()),
+            indicators: Mutex::new(None),
         })
     }
 
@@ -227,7 +239,7 @@ impl SceneRenderer {
                 probe_yaw,
                 probe,
                 terrain_shadow.map(TerrainShadow::Inline),
-                None,
+                SceneEffects::default(),
             ),
             scene,
             light,
@@ -294,7 +306,7 @@ impl SceneRenderer {
                 probe_yaw,
                 probe,
                 terrain_shadow.map(TerrainShadow::Prepared),
-                None,
+                SceneEffects::default(),
             ),
             scene,
             light,
@@ -316,6 +328,37 @@ impl SceneRenderer {
         scene: &SceneBatches<'_>,
         (light, particles): (SceneLight, Option<&ParticlePass>),
     ) -> Result<Option<PendingSceneTiming>> {
+        self.draw_with_effects(
+            gpu,
+            preview,
+            target,
+            (camera, yaw, probe, shadow),
+            scene,
+            (
+                light,
+                SceneEffects {
+                    particles,
+                    ..Default::default()
+                },
+            ),
+        )
+    }
+
+    /// Draws active slot meshes and particle effects in their scene order.
+    pub fn draw_with_effects(
+        &self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        target: &RenderTarget,
+        (camera, yaw, probe, shadow): (
+            &CameraView,
+            f32,
+            Option<&SceneProbe>,
+            Option<PreparedTerrainShadow<'_>>,
+        ),
+        scene: &SceneBatches<'_>,
+        (light, effects): (SceneLight, SceneEffects<'_>),
+    ) -> Result<Option<PendingSceneTiming>> {
         self.draw_scene(
             gpu,
             preview,
@@ -325,7 +368,7 @@ impl SceneRenderer {
                 yaw,
                 probe,
                 shadow.map(TerrainShadow::Prepared),
-                particles,
+                effects,
             ),
             scene,
             light,
@@ -337,12 +380,12 @@ impl SceneRenderer {
         (device, queue): (&Device, &Queue),
         preview: &PreviewRenderer,
         target: &RenderTarget,
-        (camera, probe_yaw, probe, terrain_shadow, particles): (
+        (camera, probe_yaw, probe, terrain_shadow, effects): (
             &CameraView,
             f32,
             Option<&SceneProbe>,
             Option<TerrainShadow<'_>>,
-            Option<&ParticlePass>,
+            SceneEffects<'_>,
         ),
         scene: &SceneBatches<'_>,
         light: SceneLight,
@@ -497,19 +540,26 @@ impl SceneRenderer {
             let vertex_count = sky.write(queue, camera, gradient);
             (sky, vertex_count)
         });
+        let color = gamma
+            .as_deref()
+            .map_or(&target.color, gamma::GammaBlit::source);
+        let refract = !effects.indicators.is_empty();
         {
-            let mut pass = color_pass(
+            let mut pass = scene_pass(
                 &mut encoder,
-                gamma
-                    .as_deref()
-                    .map_or(&target.color, gamma::GammaBlit::source),
+                color,
                 &target.depth,
                 "Lot color",
-                Color {
+                Some(Color {
                     r: 0.09,
                     g: 0.11,
                     b: 0.14,
                     a: f64::from(u8::from(bloom.is_none())),
+                }),
+                if refract {
+                    StoreOp::Store
+                } else {
+                    StoreOp::Discard
                 },
                 queries
                     .as_ref()
@@ -561,7 +611,41 @@ impl SceneRenderer {
                     surface.draw(&mut pass, batch.mesh, batch.parts);
                 }
             }
-            if let Some(particles) = particles {
+            if let Some(particles) = effects.particles.filter(|_| !refract) {
+                particles.draw(&mut pass);
+            }
+        }
+        if refract {
+            let cube = probe
+                .and_then(SceneProbe::captured_cube)
+                .or(effects.fallback)
+                .context("missing indicator reflection probe")?;
+            let draws = effects.indicators;
+            let mut cache = self
+                .indicators
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pipeline = cache.get_or_insert_with(|| {
+                indicator::IndicatorPass::new(device, preview, target.size, draws.len())
+            });
+            pipeline.prepare(
+                (device, queue),
+                &mut encoder,
+                color.texture(),
+                draws,
+                (camera, direction, [world_sin, world_cos]),
+            )?;
+            let mut pass = scene_pass(
+                &mut encoder,
+                color,
+                &target.depth,
+                "Actor slot effects",
+                None,
+                StoreOp::Discard,
+                None,
+            );
+            pipeline.draw(&mut pass, preview, cube, draws);
+            if let Some(particles) = effects.particles {
                 particles.draw(&mut pass);
             }
         }
@@ -664,6 +748,26 @@ pub(super) fn color_pass<'a>(
     clear: Color,
     timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
 ) -> RenderPass<'a> {
+    scene_pass(
+        encoder,
+        color,
+        depth,
+        label,
+        Some(clear),
+        StoreOp::Discard,
+        timestamp_writes,
+    )
+}
+
+fn scene_pass<'a>(
+    encoder: &'a mut CommandEncoder,
+    color: &TextureView,
+    depth: &TextureView,
+    label: &str,
+    clear: Option<Color>,
+    keep_depth: StoreOp,
+    timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
+) -> RenderPass<'a> {
     encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -671,15 +775,15 @@ pub(super) fn color_pass<'a>(
             depth_slice: None,
             resolve_target: None,
             ops: Operations {
-                load: LoadOp::Clear(clear),
+                load: clear.map_or(LoadOp::Load, LoadOp::Clear),
                 store: StoreOp::Store,
             },
         })],
         depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
             view: depth,
             depth_ops: Some(Operations {
-                load: LoadOp::Clear(1.0),
-                store: StoreOp::Discard,
+                load: clear.map_or(LoadOp::Load, |_| LoadOp::Clear(1.0)),
+                store: keep_depth,
             }),
             stencil_ops: None,
         }),

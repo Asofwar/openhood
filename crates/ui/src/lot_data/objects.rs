@@ -33,8 +33,8 @@ mod gpu;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
 
-struct ObjectModel {
-    lods: Vec<ColorLod>,
+pub(super) struct ObjectModel {
+    pub(super) lods: Vec<ColorLod>,
     radius: f32,
 }
 
@@ -125,6 +125,7 @@ fn register_decoders(
             .iter()
             .map(|lod| {
                 lod.mesh.buffer_bytes()
+                    + std::mem::size_of_val(lod.mesh.indicators.as_slice())
                     + std::mem::size_of_val(lod.mesh.parts.as_slice())
                     + std::mem::size_of_val(lod.colors.as_slice())
                     + std::mem::size_of_val(lod.fullbright_parts.as_ref())

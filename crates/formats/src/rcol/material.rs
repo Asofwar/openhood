@@ -13,10 +13,65 @@ const POS_OFFSET: u32 = 0x790e_bf2c;
 const BLOOM_FACTOR: u32 = 0x4168_508b;
 const VERTEX_COLOR_SCALE: u32 = 0xa2fd_73ca;
 const ALPHA_MASK_THRESHOLD: u32 = 0xe77a_2b60;
+const INDICATOR_SHADER: u32 = 0xdef1_6564;
+
+/// MATD parameters used by the Plumbob technique. The model supplies both
+/// its motion and its optical properties, even without texture references.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IndicatorMaterial {
+    pub rotation_speed: f32,
+    pub bounce: f32,
+    pub diffuse: [f32; 3],
+    pub specular: [f32; 3],
+    pub fresnel: f32,
+    pub refraction: f32,
+}
+
+impl IndicatorMaterial {
+    fn read(block: &[u8]) -> Result<Self, Error> {
+        let mut diffuse = None;
+        let mut specular = None;
+        let mut rotation_speed = None;
+        let mut bounce = None;
+        let mut fresnel = None;
+        let mut refraction = None;
+        let invalid = || Error::Invalid("indicator material");
+        for field in parameters(block)? {
+            let Parameter {
+                hash,
+                kind,
+                words,
+                mut value,
+            } = field?;
+            let mut scalar = || {
+                let n = f32::from_le_bytes(value.array()?);
+                n.is_finite().then_some(n).ok_or_else(invalid)
+            };
+            match (hash, kind, words) {
+                (0x637d_aa05, 1, 3) => diffuse = Some([scalar()?, scalar()?, scalar()?]),
+                (0x2ce1_1842, 1, 3) => specular = Some([scalar()?, scalar()?, scalar()?]),
+                (0x3200_3ad4, 1, 1) => rotation_speed = Some(scalar()?),
+                (0xd854_2d8b, 1, 1) => bounce = Some(scalar()?),
+                (0xfb66_a8cb, 1, 1) => fresnel = Some(scalar()?),
+                (0xc3c4_72a1, 1, 1) => refraction = Some(scalar()?),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            diffuse: diffuse.ok_or_else(invalid)?,
+            specular: specular.ok_or_else(invalid)?,
+            rotation_speed: rotation_speed.ok_or_else(invalid)?,
+            bounce: bounce.ok_or_else(invalid)?,
+            fresnel: fresnel.ok_or_else(invalid)?,
+            refraction: refraction.ok_or_else(invalid)?,
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Surface {
     pub(super) shader: Option<u32>,
+    pub(super) indicator: Option<IndicatorMaterial>,
     pub(super) bloom_factor: Option<f32>,
     pub(super) diffuse: Option<Tgi>,
     pub(super) vertex_color_scale: Option<[f32; 3]>,
@@ -174,6 +229,9 @@ impl Material {
         }
         let mut surface = Surface {
             shader: (shader != 0).then_some(shader),
+            indicator: (shader == INDICATOR_SHADER)
+                .then(|| IndicatorMaterial::read(header.remaining()))
+                .transpose()?,
             ..Surface::default()
         };
         for parameter in parameters(header.remaining())? {
@@ -329,6 +387,66 @@ mod tests {
             }
         }
         bytes
+    }
+
+    #[test]
+    fn indicator_reads_named_constants_only_from_the_selected_material() {
+        let mut bytes = b"MATD".to_vec();
+        for word in [0x103_u32, 0, 0xdef1_6564, 0, 0, 0] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(b"MTNF");
+        let values: &[(u32, &[f32])] = &[
+            (0x3200_3ad4, &[3.]),
+            (0xfb66_a8cb, &[0.125]),
+            (0x2ce1_1842, &[0., 1., 0.]),
+            (0xd854_2d8b, &[0.25]),
+            (0xc3c4_72a1, &[2.]),
+            (0x637d_aa05, &[1., 0., 0.5]),
+        ];
+        let mut body = Vec::new();
+        let count = values.len() as u32;
+        for word in [0, 0, count] {
+            bytes.extend(word.to_le_bytes());
+        }
+        for &(hash, floats) in values {
+            for word in [
+                hash,
+                1,
+                floats.len() as u32,
+                16 + 16 * count + body.len() as u32,
+            ] {
+                bytes.extend(word.to_le_bytes());
+            }
+            body.extend(floats.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        bytes.extend(body);
+        let graph = Rcol {
+            version: 1,
+            public: 0,
+            chunks: vec![],
+            external: vec![],
+        };
+        let parse = |bytes: &[u8]| {
+            Material::default()
+                .read_material(&graph, bytes)
+                .map(|s| s.indicator)
+        };
+        let p = parse(&bytes).unwrap().unwrap();
+        assert_eq!(p.rotation_speed, 3.);
+        assert_eq!(p.bounce, 0.25);
+        assert_eq!(p.fresnel, 0.125);
+        assert_eq!(p.refraction, 2.);
+        assert_eq!(p.specular, [0., 1., 0.]);
+        assert_eq!(p.diffuse, [1., 0., 0.5]);
+        for n in 0..bytes.len() {
+            assert!(parse(&bytes[..n]).is_err());
+        }
+        let end = bytes.len();
+        bytes[end - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse(&bytes).is_err());
+        bytes[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(parse(&bytes).unwrap().is_none());
     }
 
     #[test]

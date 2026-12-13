@@ -55,6 +55,94 @@ fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
 
 #[cfg(native_stubs)]
 #[test]
+fn saved_actor_slot_models_follow_the_parent_lot_visibility_and_detach() -> anyhow::Result<()> {
+    use super::super::scene_entry;
+    use crate::sim_models;
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _models = sim_models::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = oh_dbpf::Tgi {
+        type_id: oh_formats::types::MODL,
+        group: 8,
+        instance: 17,
+    };
+    let mut child = object(2, Some(RIDER));
+    child
+        .transform
+        .as_mut()
+        .unwrap()
+        .parent
+        .as_mut()
+        .unwrap()
+        .flags = [0, 0];
+    child.location = None;
+    child.spatial.model = true;
+    let mut world = NativeObjects::from_saved_with_slots(
+        [object(RIDER, None), child, object(3, Some(RIDER))],
+        [((RIDER, SEAT), FRAME)],
+    )?;
+    world.restore_appearance(RIDER, Appearance::from_catalog(true, true));
+    world.restore_appearance(
+        2,
+        Appearance {
+            model_source: Some(key),
+            ..Appearance::from_saved(Some(0), Some((0, 0xff82_06ab)))
+        },
+    );
+    let mounted = SavedNativeReader::mount(
+        world,
+        [],
+        vec![],
+        42,
+        vec![],
+        [(
+            RIDER,
+            SavedPlacedLocation {
+                lot: 23,
+                level: -1,
+                room: Some(4),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    )?;
+    let _jobs = sim_models::begin(mounted.handle(), [RIDER]);
+    let frame = || scene_entry::slot_models(23).unwrap();
+    let nodes = frame();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        (nodes[0].guid, nodes[0].actor, nodes[0].level),
+        (2, RIDER, -1)
+    );
+    assert_eq!(nodes[0].world[3], [12., 2., 23.]);
+    assert_eq!(nodes[0].argb, 0xff82_06ab);
+    assert_eq!(nodes[0].instance, 17);
+    assert!(scene_entry::slot_models(42).unwrap().is_empty());
+    assert!(scene_entry::frame(23).unwrap().is_empty());
+    let show = |owner, visible| {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.world.set_object_visible(owner, visible);
+        reader.world.advance_material_blends(0.);
+    };
+    for owner in [RIDER, 2] {
+        show(owner, false);
+        assert!(frame().is_empty());
+        show(owner, true);
+        assert_eq!(frame().len(), 1);
+    }
+    assert_eq!(detach_from_parent(2), 1);
+    assert!(frame().is_empty());
+    sim_models::clear(mounted.handle());
+    Ok(())
+}
+
+#[cfg(native_stubs)]
+#[test]
 fn parent_visibility_keeps_self_hiding_and_footprint_registration_independent() -> anyhow::Result<()>
 {
     use super::super::{

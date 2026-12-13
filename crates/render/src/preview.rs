@@ -8,11 +8,11 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    FullBrightPart, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, Influence,
-    InstanceBatch, InstanceBuffer, InteriorLightmapPart, MirrorMode, OrbitCamera, PartLighting,
-    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PickSample,
-    PickedGeometry, PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches,
-    SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneTimes,
+    FullBrightPart, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, IndicatorDraw,
+    Influence, InstanceBatch, InstanceBuffer, InteriorLightmapPart, MirrorMode, OrbitCamera,
+    PartLighting, ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming,
+    PickSample, PickedGeometry, PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches,
+    SceneEffects, SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneTimes,
     SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer,
     TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
     WorldTerrainNormalMaps, WorldTerrainPaint,
@@ -39,6 +39,8 @@ pub struct PreparedMesh {
     pub parts: Vec<Range<u32>>,
     /// Ordinals drawn after the opaque scene with the DropShadow blend state.
     drop_shadows: Vec<usize>,
+    /// Refractive actor indicator parts and their material parameters.
+    pub indicators: Vec<(usize, oh_formats::rcol::IndicatorMaterial)>,
     pub center: [f32; 3],
     pub radius: f32,
 }
@@ -151,6 +153,7 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
         lines,
         parts,
         drop_shadows,
+        indicators: mesh.indicators.clone(),
         center,
         radius,
     })
