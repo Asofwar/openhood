@@ -97,6 +97,39 @@ fn slope_keeps_a_good_first_facing_or_rejects_the_entire_point() {
 }
 
 #[test]
+fn only_optional_routes_on_blocked_cells_consider_the_floating_catalog_bit() {
+    for (routable, flags) in [(true, 0), (false, ROUTABLE), (false, BRIDGES | ROUTABLE)] {
+        let mut point = Candidate {
+            position: [1., 2., 3.],
+            routable,
+        };
+        point
+            .apply_pond_height(flags, || unreachable!(), || unreachable!())
+            .unwrap();
+        assert_eq!(point.position, [1., 2., 3.]);
+    }
+    let mut point = Candidate {
+        position: [1., 2., 3.],
+        routable: false,
+    };
+    point
+        .apply_pond_height(0, || Ok(0x2_0000), || unreachable!())
+        .unwrap();
+    point
+        .apply_pond_height(0, || Ok(0x8_0000), || Ok(None))
+        .unwrap();
+    assert_eq!(point.position, [1., 2., 3.]);
+    point
+        .apply_pond_height(0, || Ok(0x8_0000), || Ok(Some(4.)))
+        .unwrap();
+    assert_eq!(point.position, [1., 4., 3.]);
+    assert_eq!(
+        point.apply_pond_height(0, || Ok(0x8_0000), || Err(Unsupported)),
+        Err(Unsupported)
+    );
+}
+
+#[test]
 fn slope_is_checked_between_routing_and_streets() {
     let probe = |routable| {
         let point = Candidate {
@@ -167,6 +200,17 @@ fn rejected_world_points_do_not_require_the_objects_slope_or_collision_data() {
 #[cfg(native_stubs)]
 #[test]
 fn a_created_model_is_probed_before_its_first_world_position() {
+    probe_created_model(0x14);
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn a_world_collectible_checks_slope_and_retries_a_validator_without_a_route_requirement() {
+    probe_created_model(0);
+}
+
+#[cfg(native_stubs)]
+fn probe_created_model(flags: u32) {
     use crate::{
         clouds, save_resource_scope,
         saved_native_reader::{
@@ -220,7 +264,7 @@ fn a_created_model_is_probed_before_its_first_world_position() {
             start: [11., -2., 8.],
             direction: -1,
             initial: -1,
-            flags: 0x14,
+            flags,
             lot: mounted::LotOptions {
                 room: 0,
                 ..Default::default()
