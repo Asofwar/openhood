@@ -123,7 +123,7 @@ fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
     let sample = |driver: &mut SavedDriver, state: &State| {
         let mut changes = Vec::new();
         assert!(driver
-            .decide(state, &mut changes, &|_| true, &mut || 0.)
+            .decide(22, state, &mut changes, &|_| true, &mut || 0.)
             .is_some());
         let [TrackChange::Play { ticket, .. }] = changes.as_slice() else {
             unreachable!()
@@ -179,6 +179,60 @@ fn request_priority_is_inherited_unless_the_node_overrides_it() {
             }
         ]
     );
+}
+
+#[cfg(native_stubs)]
+#[test]
+#[ignore = "uses installed JAZZ graphs and animation packages"]
+fn installed_paired_transition_resolves_both_keys() -> Result<()> {
+    let vfs = crate::resources::player_vfs()?;
+    let (key, graph) = vfs
+        .iter_type(oh_formats::save_native::sacs::GRAPH_TYPE)
+        .find_map(|entry| {
+            let graph =
+                oh_formats::save_native::sacs::parse_graph_definitions(&vfs.read(&entry).ok()?)
+                    .ok()?;
+            (graph.name == 0xa8f2_cc5e).then_some((entry.tgi(), Arc::new(graph)))
+        })
+        .context("paired state machine")?;
+    let mut driver = SavedDriver::new_runtime(key, Arc::clone(&graph), -2);
+    for (actor, object) in [(0x050c_5d67, 701), (0x050c_5d66, 702)] {
+        driver.set_actor(actor, object);
+    }
+    let mut changes = Vec::new();
+    for state in [0x4c7c_d393, 0x9a9d_c2f7] {
+        driver
+            .decide(
+                0x050c_5d67,
+                &graph.transitions[&state],
+                &mut changes,
+                &|_| true,
+                &mut || 0.,
+            )
+            .context("paired playback")?;
+    }
+    assert_eq!(changes.len(), 2);
+    for change in changes {
+        let TrackChange::Play { clip, .. } = change else {
+            anyhow::bail!("expected a clip on each actor")
+        };
+        let mut originals = graph
+            .transitions
+            .values()
+            .flat_map(|state| state.nodes.values())
+            .filter_map(|action| match action {
+                Action::Animate {
+                    clip: Some(ClipSource::Key(key)),
+                    ..
+                } => Some(key.instance),
+                _ => None,
+            });
+        assert!(originals.any(|base| (base ^ clip.instance) << 16 == 0));
+        let entry = vfs.get(&clip).with_context(|| format!("missing {clip}"))?;
+        let bytes = vfs.read(&entry)?;
+        assert!(oh_formats::clip::parse(&bytes)?.frame_count > 1);
+    }
+    Ok(())
 }
 
 #[test]

@@ -1,7 +1,9 @@
 //! Stateful request and animation phases of the SACS driver.
 
 use super::*;
-use oh_formats::save_native::sacs::{Action, ClipSource, State};
+#[cfg(test)]
+use oh_formats::save_native::sacs::ClipSource;
+use oh_formats::save_native::sacs::{Action, State};
 use std::collections::{BTreeSet, VecDeque};
 
 const CLEAR: u32 = 1;
@@ -497,7 +499,7 @@ impl SavedDriver {
             return false;
         };
         let mut changes = Vec::new();
-        let Some(next) = self.decide(state, &mut changes, is_live, random) else {
+        let Some(next) = self.decide(actor, state, &mut changes, is_live, random) else {
             self.emit(&mut out.events, 1, (-7_i32) as u32);
             return false;
         };
@@ -599,6 +601,7 @@ impl SavedDriver {
 
     fn decide(
         &mut self,
+        owner: u32,
         state: &State,
         changes: &mut Vec<TrackChange>,
         is_live: &impl Fn(u64) -> bool,
@@ -674,12 +677,18 @@ impl SavedDriver {
                         TrackChange::Play {
                             object,
                             priority,
-                            clip: match clip {
-                                ClipSource::Key(key) => *key,
-                                ClipSource::Template(template) => {
-                                    self.named_clip(*actor, template)?
+                            clip: self.resolve_clip(owner, *actor, *flags, clip, |key| {
+                                #[cfg(native_stubs)]
+                                if let Some(installed) =
+                                    crate::resources::installed_resource_exists(key)
+                                {
+                                    return installed || crate::save_resource_scope::contains(key);
                                 }
-                            },
+                                // Without a mounted catalog the graph can still
+                                // select its primary key. Playback checks it again.
+                                let _ = key;
+                                true
+                            })?,
                             speed,
                             flags: *flags,
                             ticket: Arc::new(ActiveClip {

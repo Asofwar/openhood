@@ -84,9 +84,14 @@ pub(crate) fn clip_instance_for_ages(name: &str, actor_age: u32, target_age: u32
         return None;
     }
     let base = name_hash(&normalized_name(name.as_bytes())) & !(1 << 63);
+    Some(instance_for_ages(base, actor_age, target_age))
+}
+
+/// Apply the age mask to an already normalized clip instance.
+pub(crate) fn instance_for_ages(base: u64, actor_age: u32, target_age: u32) -> u64 {
     let ages = (age_code(actor_age) << 56) | (age_code(target_age) << 48);
     let flag = if ages == 0 { 0 } else { 1 << 63 };
-    Some((base ^ ages) | flag)
+    (base ^ ages) | flag
 }
 
 /// Resolves a named movement clip using the age codes embedded in its prefix.
