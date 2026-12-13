@@ -62,6 +62,34 @@ fn uses_the_clip_type_and_preserves_the_group_and_the_full_instance() {
 }
 
 #[test]
+fn realtime_and_ordinary_tracks_choose_different_clocks_on_pause_and_fast_forward() {
+    for realtime in [false, true] {
+        for poses in [false, true] {
+            let mut owner = SavedComponents::created_object(true);
+            owner.apply_animation_options(realtime, poses);
+            let flags = owner.animation_flags().unwrap();
+            assert_eq!(flags & (1 << 31) != 0, realtime);
+            assert_eq!(flags & (1 << 10) != 0, poses);
+            assert_eq!(flags & 8, 8);
+            let tracks = owner.animation_mut().unwrap();
+            tracks.play(1, actor(22, 1., true));
+            tracks.advance_frame(0., 0.125);
+            assert_eq!(tracks.samples[0].seconds, if realtime { 0.125 } else { 0. });
+            tracks.advance_frame(0.375, 0.0625);
+            assert_eq!(
+                tracks.samples[0].seconds,
+                if realtime { 0.1875 } else { 0.375 }
+            );
+            tracks.advance_frame(0.25, 0.);
+            assert_eq!(tracks.take_finished(), usize::from(!realtime));
+        }
+    }
+    let mut missing = SavedComponents::created_object(false);
+    missing.apply_animation_options(true, true);
+    assert_eq!(missing.animation_flags(), None);
+}
+
+#[test]
 fn non_yielding_replaces_the_track_and_keeps_its_final_pose() {
     let mut owner = SavedComponents::created_sim(key(2), true);
     let tracks = owner.animation_mut().unwrap();
@@ -248,7 +276,7 @@ fn mounted_clip_advances_and_notifies_managed_code_outside_the_world_lock() -> a
     set_finished_callback(std::ptr::null_mut());
     play_animation(guid, 10_000, bytes, 2., true);
     assert_eq!(super::super::has_animation(guid, 10_000), 1);
-    assert!(advance(0.125));
+    assert!(advance(0.125, 0.));
     let samples = || {
         READERS.lock().unwrap().active.as_ref().unwrap().components[&guid]
             .samples()
@@ -259,11 +287,11 @@ fn mounted_clip_advances_and_notifies_managed_code_outside_the_world_lock() -> a
     assert_eq!(before[0].clip_group, clip.group);
     assert_eq!(before[0].clip_instance, clip.instance);
     assert_eq!(FINISHED.load(Ordering::Acquire), 0);
-    assert!(advance(0.25));
+    assert!(advance(0.25, 0.));
     assert_eq!(FINISHED.swap(0, Ordering::AcqRel), guid);
     assert_eq!(before[0].seconds, 0.25);
     assert_eq!(samples()[0].seconds, 0.75);
-    assert!(advance(0.1));
+    assert!(advance(0.1, 0.));
     assert_eq!(FINISHED.load(Ordering::Acquire), 0);
     play_animation(guid, 10_000, bytes, 1., true);
     super::super::play_pose(guid, 10_000, bytes);
@@ -274,7 +302,7 @@ fn mounted_clip_advances_and_notifies_managed_code_outside_the_world_lock() -> a
         }),
         Known::Saved(true)
     ));
-    assert!(advance(0.75));
+    assert!(advance(0.75, 0.));
     assert_eq!(samples()[0].seconds, 0.25);
     assert_eq!(samples()[1].seconds, 0.);
 
@@ -361,7 +389,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
     assert_eq!(super::super::has_animation(guid, 11), 0);
     assert_eq!(update_sacs(), 1);
     assert_eq!(super::super::has_animation(guid, 11), 1);
-    assert!(advance(0.125));
+    assert!(advance(0.125, 0.));
     assert!(has_pending_sacs());
     let sample = || {
         READERS.lock().unwrap().active.as_ref().unwrap().components[&guid]
@@ -372,7 +400,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
     assert_eq!(sample().clip_group, clip.group);
     assert_eq!(sample().clip_instance, clip.instance);
     assert_eq!(sample().mask.key(), Some(mask));
-    assert!(advance(0.25));
+    assert!(advance(0.25, 0.));
     assert_eq!(update_sacs(), 1);
     assert!(!has_pending_sacs());
     assert_eq!(request_state(handle, 4, 1, 0x200, 0, 0, 0), 0);
@@ -382,7 +410,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
     play_animation(guid, 11, key_bytes(Some(clip)), 1., false);
     assert_eq!(update_sacs(), 1);
     assert!(!has_pending_sacs());
-    assert!(advance(0.125));
+    assert!(advance(0.125, 0.));
     assert_eq!(sample().seconds, 0.125);
     assert_eq!(sample().mask.key(), None);
     assert!(READERS

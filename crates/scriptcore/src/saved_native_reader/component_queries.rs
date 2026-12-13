@@ -17,7 +17,9 @@ use crate::sim_frame::SimSampleV1;
 pub(crate) mod outfit;
 pub(crate) mod playback;
 
+const SIM_POSE_PROCESSING: u32 = 1 << 10;
 const LOOK_ATS_HIDDEN: u32 = 1 << 13;
+const RUNS_IN_REALTIME: u32 = 1 << 31;
 const DISCONTINUOUS_PARENTING_OFF: u32 = 1 << 17;
 const SCUBA: u32 = 1 << 19;
 const SCUBA_ROUTE: u32 = 1 << 20;
@@ -87,6 +89,18 @@ impl SavedComponents {
         Self {
             animation: animation.then(AnimationTracks::default),
             ..Self::default()
+        }
+    }
+
+    /// Creation properties only add flags to a receiving Animation component.
+    pub(super) fn apply_animation_options(&mut self, realtime: bool, sim_pose: bool) {
+        if let Some(tracks) = self.animation_mut() {
+            if realtime {
+                tracks.flags |= RUNS_IN_REALTIME;
+            }
+            if sim_pose {
+                tracks.flags |= SIM_POSE_PROCESSING;
+            }
         }
     }
 

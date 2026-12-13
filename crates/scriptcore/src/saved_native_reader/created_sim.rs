@@ -241,6 +241,8 @@ mod tests {
                 effect: false,
                 tree: false,
                 allow_hiding: true,
+                sim_pose: false,
+                realtime: false,
             },
         )?;
         assert_eq!(

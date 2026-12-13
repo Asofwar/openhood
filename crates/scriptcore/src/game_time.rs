@@ -12,6 +12,8 @@ struct LiveClock {
     last_frame: Instant,
     horizon: u64,
     pending_seconds: f32,
+    // Consumed once by real-time Animation components, even on pause.
+    frame_seconds: f32,
     effect_seconds: f32,
     shader_seconds: f32,
     // None while a callback can reenter the bridge, or after a failed delivery.
@@ -43,6 +45,7 @@ impl GameTime {
             last_frame: now,
             horizon,
             pending_seconds: 0.0,
+            frame_seconds: 0.0,
             effect_seconds: 0.,
             shader_seconds: 0.,
             routed_through: Some(horizon),
@@ -65,6 +68,7 @@ impl GameTime {
             .as_secs_f32()
             .min(MAX_FRAME_SECONDS);
         live.last_frame = now;
+        live.frame_seconds = seconds;
         if !self.paused && self.scale > 0.0 {
             let interval = seconds * self.scale;
             // The frame shader clock uses the continuous scaled interval.
@@ -92,9 +96,14 @@ static GAME_TIME: Mutex<GameTime> = Mutex::new(GameTime::new());
 #[cfg(native_stubs)]
 pub(crate) fn dispatch_simulation(runtime: &TaskRuntime) -> bool {
     use crate::saved_native_reader::{advance_routes, component_queries::playback, update_sacs};
-    dispatch_interval(&GAME_TIME, runtime, |end, seconds| {
-        update_sacs();
-        advance_routes(end, seconds) && playback::advance(seconds)
+    dispatch_interval(&GAME_TIME, runtime, |end, seconds, unscaled| {
+        if seconds > 0. {
+            update_sacs();
+            if !advance_routes(end, seconds) {
+                return false;
+            }
+        }
+        playback::advance(seconds, unscaled)
     })
 }
 
@@ -103,13 +112,13 @@ pub(crate) fn dispatch_simulation(runtime: &TaskRuntime) -> bool {
 fn dispatch_interval(
     clock: &Mutex<GameTime>,
     runtime: &TaskRuntime,
-    advance: impl FnOnce(u64, f32) -> bool,
+    advance: impl FnOnce(u64, f32, f32) -> bool,
 ) -> bool {
     let Ok(now) = runtime.now() else {
         return false;
     };
     let state = || clock.lock().unwrap_or_else(PoisonError::into_inner);
-    let end = {
+    let (end, unscaled) = {
         let mut time = state();
         let Some(live) = time.live.as_mut() else {
             return true;
@@ -117,15 +126,16 @@ fn dispatch_interval(
         if live.routed_through != Some(now) {
             return false;
         }
-        if live.horizon == now {
+        let unscaled = std::mem::take(&mut live.frame_seconds);
+        if live.horizon == now && unscaled == 0. {
             return true;
         }
         live.routed_through = None;
-        live.horizon
+        (live.horizon, unscaled)
     };
 
     // The managed listener can read the clock, register a worker or wake a task.
-    if !advance(end, (end - now) as f32 * TICK_SECONDS) {
+    if !advance(end, (end - now) as f32 * TICK_SECONDS, unscaled) {
         return false;
     }
     let mut time = state();
@@ -255,15 +265,19 @@ mod tests {
             .unwrap();
         assert_eq!(end, tick + 3);
         runtime.begin_pass().unwrap();
-        assert!(dispatch_interval(&clock, &runtime, |horizon, seconds| {
-            calls.push((horizon, seconds));
-            assert_eq!(runtime.now().unwrap(), tick);
-            assert_eq!(clock.try_lock().unwrap().next_live_frame(start), None);
-            assert!(!dispatch_interval(&clock, &runtime, |_, _| panic!(
-                "recursive movement"
-            )));
-            runtime.wake(7).unwrap()
-        }));
+        assert!(dispatch_interval(
+            &clock,
+            &runtime,
+            |horizon, seconds, _| {
+                calls.push((horizon, seconds));
+                assert_eq!(runtime.now().unwrap(), tick);
+                assert_eq!(clock.try_lock().unwrap().next_live_frame(start), None);
+                assert!(!dispatch_interval(&clock, &runtime, |_, _, _| panic!(
+                    "recursive movement"
+                )));
+                runtime.wake(7).unwrap()
+            }
+        ));
         assert_eq!(calls, [(tick + 3, 0.10000001)]);
         assert_eq!(runtime.dispatch(end).unwrap(), Some(7));
         assert_eq!(runtime.now().unwrap(), tick);
@@ -277,9 +291,48 @@ mod tests {
         assert_eq!(runtime.now().unwrap(), tick + 2);
         due.wait_for_start().unwrap().unwrap().finish().unwrap();
         assert_eq!(runtime.dispatch(end).unwrap(), None);
-        assert!(dispatch_interval(&clock, &runtime, |_, _| panic!(
+        assert!(dispatch_interval(&clock, &runtime, |_, _, _| panic!(
             "duplicate movement"
         )));
+    }
+
+    #[test]
+    fn unscaled_frame_delivery_survives_a_frozen_horizon_without_replay() {
+        let start = Instant::now();
+        let runtime = TaskRuntime::new(17);
+        let mut time = GameTime::new();
+        assert!(time.start(17, start));
+        time.paused = true;
+        let clock = Mutex::new(time);
+        let mut frames = Vec::new();
+        for millis in [15, 17, 1000] {
+            assert_eq!(
+                clock
+                    .lock()
+                    .unwrap()
+                    .next_live_frame(start + Duration::from_millis(millis)),
+                Some(17)
+            );
+            assert!(dispatch_interval(
+                &clock,
+                &runtime,
+                |end, scaled, unscaled| {
+                    frames.push((end, scaled, unscaled));
+                    true
+                }
+            ));
+            assert!(dispatch_interval(&clock, &runtime, |_, _, _| panic!(
+                "duplicate frame"
+            )));
+        }
+        assert_eq!(
+            frames,
+            [
+                (17, 0., 0.015),
+                (17, 0., 0.002),
+                (17, 0., MAX_FRAME_SECONDS)
+            ]
+        );
     }
 
     #[test]
@@ -289,8 +342,10 @@ mod tests {
         let start = Instant::now();
         let mut intervals = Vec::new();
         let mut deliver = || {
-            assert!(dispatch_interval(&clock, &runtime, |end, seconds| {
-                intervals.push((end, seconds));
+            assert!(dispatch_interval(&clock, &runtime, |end, seconds, _| {
+                if seconds > 0. {
+                    intervals.push((end, seconds));
+                }
                 true
             }));
         };
@@ -336,17 +391,17 @@ mod tests {
         );
         let clock = Mutex::new(time);
         let runtime = TaskRuntime::new(99);
-        assert!(!dispatch_interval(&clock, &runtime, |_, _| panic!(
+        assert!(!dispatch_interval(&clock, &runtime, |_, _, _| panic!(
             "clock mismatch"
         )));
         assert_eq!(runtime.dispatch(100).unwrap(), None);
         let mut calls = 0;
-        assert!(!dispatch_interval(&clock, &runtime, |_, _| {
+        assert!(!dispatch_interval(&clock, &runtime, |_, _, _| {
             calls += 1;
             false
         }));
         assert_eq!(calls, 1);
-        assert!(!dispatch_interval(&clock, &runtime, |_, _| panic!(
+        assert!(!dispatch_interval(&clock, &runtime, |_, _, _| panic!(
             "replayed after failure"
         )));
         assert_eq!(
@@ -370,7 +425,7 @@ mod tests {
         );
         let clock = Mutex::new(time);
         let runtime = TaskRuntime::new(last_tick - 2);
-        assert!(!dispatch_interval(&clock, &runtime, |end, seconds| {
+        assert!(!dispatch_interval(&clock, &runtime, |end, seconds, _| {
             assert_eq!((end, seconds), (last_tick, 0.06666667));
             let mut time = clock.try_lock().unwrap();
             time.live = None;

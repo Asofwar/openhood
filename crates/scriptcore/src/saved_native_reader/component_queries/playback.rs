@@ -78,7 +78,7 @@ pub(crate) fn play_animation(guid: u64, priority: u32, key: [u8; 16], speed: f32
     }
 }
 
-pub(crate) fn advance(seconds: f32) -> bool {
+pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
     let mut finished = Vec::new();
     {
         let Ok(mut readers) = READERS.lock() else {
@@ -89,7 +89,9 @@ pub(crate) fn advance(seconds: f32) -> bool {
         };
         for (&owner, components) in &mut reader.components {
             if let Some(tracks) = components.animation_mut() {
-                tracks.advance(seconds);
+                if !tracks.advance_frame(seconds, unscaled) {
+                    continue;
+                }
                 let count = tracks.take_finished();
                 if count != 0 {
                     finished.push((owner, count));
@@ -347,6 +349,20 @@ impl AnimationTracks {
             .map(Track::cancellations)
             .sum::<usize>();
         self.playback.tracks.clear();
+    }
+
+    // A frozen controller must not expire or promote a queued successor.
+    fn advance_frame(&mut self, seconds: f32, unscaled: f32) -> bool {
+        let interval = if self.flags & super::RUNS_IN_REALTIME != 0 {
+            unscaled
+        } else {
+            seconds
+        };
+        if interval == 0. {
+            return false;
+        }
+        self.advance(interval);
+        true
     }
 
     pub(in crate::saved_native_reader) fn advance(&mut self, seconds: f32) {
