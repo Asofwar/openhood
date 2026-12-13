@@ -96,6 +96,25 @@ pub unsafe extern "system" fn oh_object_create(
     guid
 }
 
+pub(crate) fn disable_script(guid: u64) {
+    const ENTRY: &str = "Simulator_DisableScriptImpl";
+    if guid == 0 {
+        return;
+    }
+    match reader::disable_script(guid) {
+        Ok(Some(true)) => remove_managed_proxy(guid, ENTRY),
+        Ok(Some(false)) => {}
+        Ok(None) => {
+            // A standalone task has no Script component. Both disable and
+            // destroy retire its simulator entry, including pending work.
+            if crate::tasks::remove_legacy_proxy(guid).is_err() {
+                reader::record_unimplemented(ENTRY);
+            }
+        }
+        Err(_) => reader::record_unimplemented(ENTRY),
+    }
+}
+
 pub(crate) fn destroy(guid: u64) {
     // A standalone ITask has no native object in the saved world.
     match crate::tasks::remove_legacy_proxy(guid) {
@@ -119,12 +138,17 @@ pub(crate) fn destroy(guid: u64) {
             return;
         }
     };
-    if remove_proxy
-        && !CALLBACKS
-            .get()
-            .is_some_and(|callbacks| (callbacks.remove)(guid) == 1)
+    if remove_proxy {
+        remove_managed_proxy(guid, "Simulator_DestroyObjectImpl");
+    }
+}
+
+fn remove_managed_proxy(guid: u64, entry: &'static str) {
+    if !CALLBACKS
+        .get()
+        .is_some_and(|callbacks| (callbacks.remove)(guid) == 1)
     {
-        reader::record_unimplemented("Simulator_DestroyObjectImpl");
+        reader::record_unimplemented(entry);
     }
 }
 

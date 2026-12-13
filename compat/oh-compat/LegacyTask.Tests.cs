@@ -28,6 +28,9 @@ internal static class LegacyTaskTests
     [DllImport("OpenHoodTaskBridge", EntryPoint = "Simulator_DestroyObjectImpl", ExactSpelling = true)]
     private static extern void Remove(ulong id);
 
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "Simulator_DisableScriptImpl", ExactSpelling = true)]
+    private static extern void Disable(ulong id);
+
     private sealed class Actor : Sims3.SimIFace.ITask
     {
         public Sims3.SimIFace.TaskId ObjectId { get; set; }
@@ -96,6 +99,23 @@ internal static class LegacyTaskTests
         ManagedTaskBridge.AdvanceTo(0);
         Require(once.Calls == 1 && once.Disposals == 1 && once.Stops == 0,
             "one-shot registration must survive until explicit removal");
+
+        // Disabling an independent timer terminates its script even when the
+        // UI does not immediately follow it with a call to DestroyObject.
+        var disabled = new Actor { ExecuteType = 4, Step = () => { } };
+        Add(disabled, 0);
+        ManagedTaskBridge.AdvanceTo(0);
+        Disable(0);
+        Disable(disabled.ObjectId.Value);
+        Disable(disabled.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(disabled.Calls == 1 && disabled.Disposals == 1, "disabled timer ran again");
+        var notification = new Actor { ExecuteType = 4, Step = () => { } };
+        Add(notification, 0);
+        Disable(notification.ObjectId.Value);
+        Remove(notification.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(0);
+        Require(notification.Calls == 0 && notification.Disposals == 1, "disable then destroy cleanup");
 
         const ulong id = 0x100000001UL;
         var retired = new Actor { ObjectId = new Sims3.SimIFace.TaskId(id), ExecuteType = 4, Step = () => { } };

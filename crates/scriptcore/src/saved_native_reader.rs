@@ -201,6 +201,9 @@ pub(crate) struct Reader {
     room_markers: crate::room_markers::RoomMarkers,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
+    /// Native objects that remain alive after losing their script binding.
+    #[cfg(native_stubs)]
+    disabled_scripts: HashSet<u64>,
     #[cfg(native_stubs)]
     // Inventory GUID to the destination manager and the order it joined.
     inventory_managers: HashMap<u64, (u64, u64)>,
@@ -625,6 +628,8 @@ impl SavedNativeReader {
             room_markers: crate::room_markers::RoomMarkers::default(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
+            #[cfg(native_stubs)]
+            disabled_scripts: HashSet::new(),
             #[cfg(native_stubs)]
             inventory_managers: HashMap::new(),
             #[cfg(native_stubs)]
@@ -2027,6 +2032,7 @@ pub(super) fn publish_object(object: StagedObject) -> bool {
     // pending table until the next simulator step.
     #[cfg(native_stubs)]
     if reader.pending_adds_started
+        && !reader.disabled_scripts.contains(&object.guid)
         && crate::simulator_table::with(reader.handle, |tables| tables.add_created(object.guid))
             .is_some_and(|added| added.is_none())
     {
@@ -2063,9 +2069,41 @@ pub(super) fn rollback_object(object: StagedObject) {
                 reader.query_revision = reader.query_revision.wrapping_add(1);
                 reader.locations.remove(&object.guid);
                 reader.dynamic.remove(&object.guid);
+                #[cfg(native_stubs)]
+                reader.disabled_scripts.remove(&object.guid);
             }
         }
     }
+}
+
+/// Detach just the script. A missing native owner can name a standalone task.
+/// Return whether a managed proxy still needs to be retired outside the lock.
+#[cfg(native_stubs)]
+pub(super) fn disable_script(guid: u64) -> Result<Option<bool>> {
+    let mut readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+    let Some(reader) = readers.active.as_mut() else {
+        return Ok(None);
+    };
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return Ok(None);
+    };
+    let bound = if let Some(dynamic) = reader.dynamic.get(&guid) {
+        dynamic.script.is_some()
+    } else {
+        reader
+            .world
+            .get(handle)
+            .is_some_and(|object| object.managed_record.is_some())
+    };
+    if !bound || !reader.disabled_scripts.insert(guid) {
+        return Ok(Some(false));
+    }
+    queue_removal(reader, guid);
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.reset_requests.remove(&guid);
+    Ok(Some(true))
 }
 
 #[cfg(native_stubs)]
@@ -2093,7 +2131,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     created_sim::remove(reader, guid);
     reader.dynamic.remove(&guid);
     scene_entry::forget(reader, guid);
-    Some(remove_proxy)
+    Some(remove_proxy && !reader.disabled_scripts.remove(&guid))
 }
 
 #[cfg(native_stubs)]
@@ -2207,7 +2245,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     reader.animation_rigs.remove(&guid);
     reader.reset_requests.remove(&guid);
     scene_entry::forget(reader, guid);
-    Ok(Some(remove_proxy))
+    Ok(Some(remove_proxy && !reader.disabled_scripts.remove(&guid)))
 }
 
 /// Event 6 of the SACS component (`0x94E8D0`) drops the component's
@@ -2239,6 +2277,10 @@ fn can_get_proxy(guid: u64, pre_init: bool) -> bool {
     let Some(reader) = readers.active.as_ref() else {
         return false;
     };
+    #[cfg(native_stubs)]
+    if reader.disabled_scripts.contains(&guid) {
+        return false;
+    }
     if let Some(dynamic) = reader.dynamic.get(&guid) {
         return reader.world.effect(guid).is_none() && (pre_init || dynamic.published);
     }
@@ -5420,7 +5462,10 @@ fn table_query_candidates(walk: fn(&SimulatorTables) -> Vec<u64>) -> Option<Quer
             .iter()
             .filter(|(_, dynamic)| dynamic.published)
             .map(|(&guid, _)| guid);
-        let expected: HashSet<u64> = saved.chain(added).collect();
+        let expected: HashSet<u64> = saved
+            .chain(added)
+            .filter(|guid| !reader.disabled_scripts.contains(guid))
+            .collect();
         let Some((listed, held)) = crate::simulator_table::with(reader.handle, |tables| {
             let held: HashSet<u64> = expected
                 .iter()
@@ -7029,6 +7074,21 @@ mod tests {
             assert!(!reader.object_handles.contains_key(&driver));
             assert!(reader.object_handles.contains_key(&other_route));
             assert!(!reader.sacs_drivers.contains_key(&guid));
+        }
+        #[cfg(native_stubs)]
+        {
+            assert_eq!(disable_script(0)?, None);
+            assert_eq!(disable_script(created.guid)?, Some(true));
+            assert_eq!(disable_script(created.guid)?, Some(false));
+            assert!(!can_get_proxy(created.guid, true));
+            assert!(!can_get_proxy(created.guid, false));
+            assert_eq!(object_manager_id(created.guid), 59);
+            assert_eq!(object_position(created.guid), [33.0, 9.0, 12.0]);
+            assert_eq!(destroy_dynamic(created.guid), Some(false));
+            assert_eq!(disable_script(created.guid)?, None);
+            assert_eq!(disable_script(guid)?, Some(true));
+            assert!(!can_get_proxy(guid, false));
+            assert_eq!(object_is_valid(guid), 1);
         }
         let mut next = None;
         let uncached = Tgi { group: 3, ..jazz };
