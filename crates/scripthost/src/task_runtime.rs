@@ -70,11 +70,17 @@ impl Shared {
     }
 
     fn wait_for_permit(&self, id: TaskId, mut state: MutexGuard<'_, State>) -> Result<bool> {
+        #[cfg(feature = "tracy")]
+        let mut span = None;
         while state.registrations.get(&id) == Some(&Registration::Active)
             && state.scheduler.running() != Some(id)
         {
+            // The collector can attach after a worker starts sleeping. Once connected,
+            // keep one zone across notifications intended for other workers.
             #[cfg(feature = "tracy")]
-            let _span = wait_span("oh-scripthost::worker_permit_wait");
+            if span.is_none() {
+                span = wait_span("oh-scripthost::worker_permit_wait");
+            }
             state = self
                 .changed
                 .wait(state)
@@ -367,6 +373,88 @@ mod tests {
 
     fn idle(runtime: &TaskRuntime) {
         assert!(runtime.wait_until_idle(TIMEOUT).unwrap());
+    }
+
+    #[cfg(feature = "tracy")]
+    #[test]
+    #[ignore = "requires local Tracy tools and an isolated TRACY_PORT"]
+    fn continuous_permit_wait_has_one_zone() -> anyhow::Result<()> {
+        use std::{env, net::TcpListener, path::PathBuf, process::Command, time::Instant};
+        use tracy_client::Client;
+
+        let tools = PathBuf::from(env::var("OPENHOOD_TEST_TRACY_TOOLS")?);
+        let command = |tool: &str| {
+            let mut command =
+                Command::new(tools.join(format!("{tool}{}", env::consts::EXE_SUFFIX)));
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
+            }
+            command
+        };
+        let port = env::var("TRACY_PORT")?.parse::<u16>()?;
+        anyhow::ensure!(port != 0 && port != 8086, "use an isolated Tracy port");
+        drop(TcpListener::bind(("127.0.0.1", port))?);
+        let temp = tempfile::tempdir()?;
+        let trace = temp.path().join("permits.tracy");
+        let runtime = TaskRuntime::new(0);
+        let sleeper = |id| {
+            let worker = runtime.register_worker(id, FirstPermit::Waiting).unwrap();
+            let (started, ready) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                let state = worker.shared.lock().unwrap();
+                started.send(()).unwrap();
+                worker.shared.wait_for_permit(id, state).unwrap()
+            });
+            ready.recv_timeout(TIMEOUT).unwrap();
+            // Acquiring the lock proves the worker reached its first condvar wait.
+            drop(runtime.shared.lock().unwrap());
+            handle
+        };
+        let before_connection = sleeper(1);
+        let _client = Client::start();
+        let mut collector = command("tracy-capture")
+            .args(["-a", "127.0.0.1", "-p", &port.to_string(), "-s", "2", "-o"])
+            .arg(&trace)
+            .spawn()?;
+        let deadline = Instant::now() + TIMEOUT;
+        while !Client::is_connected() {
+            if collector.try_wait()?.is_some() || Instant::now() > deadline {
+                let _ = collector.kill();
+                let _ = collector.wait();
+                anyhow::bail!("collector did not connect");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let after_connection = sleeper(2);
+        for _ in 0..16 {
+            // Dispatch and completion notify both sleepers. The immediate grant never waits.
+            let immediate = runtime.register(3)?;
+            assert_eq!(runtime.dispatch(0)?, Some(3));
+            immediate.wait_for_start()?.unwrap().finish()?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(runtime.cancel(2)?);
+        assert!(!after_connection.join().unwrap());
+        assert!(runtime.wake(1)?);
+        assert_eq!(runtime.dispatch(0)?, Some(1));
+        assert!(before_connection.join().unwrap());
+        assert!(collector.wait()?.success());
+        let csv = command("tracy-csvexport")
+            .args(["--unwrap", "--sep", "|"])
+            .arg(trace)
+            .output()?;
+        assert!(csv.status.success());
+        let csv = String::from_utf8(csv.stdout)?;
+        let workers: Vec<_> = csv
+            .lines()
+            .filter(|line| line.starts_with("oh-scripthost::worker_permit_wait|"))
+            .map(|line| line.split('|').nth(5).unwrap())
+            .collect();
+        assert_eq!(workers.len(), 2);
+        assert_ne!(workers[0], workers[1]);
+        Ok(())
     }
 
     #[test]

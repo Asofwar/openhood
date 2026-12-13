@@ -328,6 +328,28 @@ mod tests {
     }
 
     #[test]
+    fn continuous_permit_wait_covers_wakeups_only_on_the_blocked_thread() -> Result<()> {
+        let csv = trace(&[
+            (WORKLOAD_ZONE, 10, 90, 1),
+            ("oh-scripthost::worker_permit_wait", 30, 60, 2),
+            ("oh-scriptcore::oh_task_dispatch", 45, 10, 1),
+            ("oh-scriptcore::oh_task_dispatch", 75, 5, 1),
+            ("oh-scriptcore::sleep", 20, 75, 2),
+            (MANAGED_ENTER_ZONE, 10, 1, 2),
+            (MANAGED_LEAVE_ZONE, 100, 1, 2),
+            ("oh-scripthost::worker_permit_wait", 4, 120, 3),
+        ]);
+        let timeline = summarize(csv.as_bytes())?;
+        assert_eq!(timeline.threads[&1].native_ns, 15);
+        assert_eq!(timeline.threads[&1].wait_ns, 0);
+        assert_eq!(timeline.threads[&2].wait_ns, 60);
+        assert_eq!(timeline.threads[&2].native_ns, 15);
+        assert_eq!(timeline.threads[&2].managed_ns, 15);
+        assert_eq!(timeline.threads[&3].wait_ns, 90);
+        Ok(())
+    }
+
+    #[test]
     fn pairs_managed_boundaries_by_thread_and_uses_start_timestamps_for_intervals() -> Result<()> {
         let csv = trace(&[
             (WORKLOAD_ZONE, 10, 90, 1),
