@@ -21,6 +21,7 @@ use oh_scriptcore::{
         GetSavedCameraV1, GetWallCutawayFocusV1, SavedCameraView, GET_SAVED_CAMERA_SYMBOL_V1,
         GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
+    ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
     SavedLotSelection,
 };
 use oh_ui::lot_data::{
@@ -189,6 +190,7 @@ static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
 /// Keeps the producer registered on the same native library that Mono imports.
 pub(super) struct SavedSceneBinding {
     setter: SetFrameProducer,
+    set_display: SetDisplayModeV1,
     detail_status_setter: SetSceneMonitor,
     detail_priority_setter: SetLotDetailCallback,
     _worker: SavedSceneWorker,
@@ -208,6 +210,7 @@ impl SavedSceneBinding {
             .send(SceneRequest::Window(
                 hud::Source::load(Arc::clone(&self.library))?,
                 camera,
+                self.set_display,
                 reply,
             ))
             .context("request the saved renderer's GPU for the live window")?;
@@ -224,6 +227,9 @@ impl SavedSceneBinding {
         let setter =
             *unsafe { library.get::<SetFrameProducer>(b"oh_saved_set_timed_frame_producer") }
                 .context("find the saved frame registration export")?;
+        // SAFETY: the shared ABI takes four scalars. This binding owns the library.
+        let set_display = *unsafe { library.get::<SetDisplayModeV1>(SET_DISPLAY_MODE_SYMBOL_V1) }
+            .context("find the active display mode export")?;
         // SAFETY: the V2 callback returns a by-value C Poll and takes a scan number.
         // The priority callback retains its separate lot and priority ABI.
         let detail_status_setter =
@@ -262,8 +268,11 @@ impl SavedSceneBinding {
             requests.take();
             anyhow::bail!("native library rejected saved lot detail priority registration");
         }
+        // The offscreen texture has no presentation clock or fullscreen surface.
+        set_display(FRAME_SIZE[0], FRAME_SIZE[1], 0, 0);
         Ok(Self {
             setter,
+            set_display,
             detail_status_setter,
             detail_priority_setter,
             library: Arc::new(library),
@@ -276,6 +285,7 @@ impl Drop for SavedSceneBinding {
     fn drop(&mut self) {
         // Unregister waits until any native frame callback has returned.
         (self.setter)(None);
+        (self.set_display)(0, 0, 0, 0);
         (self.detail_priority_setter)(None);
         (self.detail_status_setter)(None);
         REQUESTS
@@ -386,6 +396,7 @@ enum SceneRequest {
     Window(
         hud::Source,
         window::ManualCamera,
+        SetDisplayModeV1,
         Sender<Result<LiveWindow>>,
     ),
     Detail(DetailRequest),
@@ -451,10 +462,10 @@ impl SavedSceneWorker {
                 let mut renderer = None;
                 for message in incoming {
                     match message {
-                        SceneRequest::Window(source, camera, reply) => {
+                        SceneRequest::Window(source, camera, set_display, reply) => {
                             let result = saved_renderer(&mut renderer).and_then(|renderer| {
                                 ensure!(renderer.window.is_none(), "live window already attached");
-                                let window = window::Surface::new(active_lot);
+                                let window = window::Surface::new(active_lot, set_display);
                                 let live = LiveWindow::new(renderer, &window, source, Some(camera));
                                 renderer.window = Some(window);
                                 Ok(live)
