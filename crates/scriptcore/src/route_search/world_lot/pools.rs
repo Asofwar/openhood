@@ -183,7 +183,7 @@ impl LotView {
             && matches!(self.foundation_kind(tile, base)?, Some(3 | 6)))
     }
 
-    pub(in crate::route_search) fn pool_shape_at(
+    pub(crate) fn pool_shape_at(
         &self,
         tile: [i32; 2],
         level: i32,

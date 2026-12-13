@@ -2550,26 +2550,23 @@ fn terrain_type_at(
         0,
         [x, 0., z],
     )?;
-    if lot != reader.global_object_group {
-        return crate::save_handles::terrain_type_on_lot(
-            package?,
-            lot,
-            [x, z],
-            level,
-            routing.sea_level,
-            &routing.ponds,
-        )
-        .ok()?;
-    }
+    let on_lot = lot != reader.global_object_group;
     if level == 0 {
         let water = ponds::SavedWater::new(reader, routing, package);
-        let height = routing
-            .heightmap
-            .sample_height(x, z)
+        let floor = if on_lot {
+            floor_at_lot(package?, lot, x, z)?
+        } else {
+            None
+        };
+        let height = floor
+            .or_else(|| routing.heightmap.sample_height(x, z))
             .unwrap_or(OUTSIDE_WORLD_HEIGHT);
         if let Some(kind) = crate::pond_water::terrain_water(&water, [x, z], height) {
             return Some(kind);
         }
+    }
+    if on_lot {
+        return crate::save_handles::lot_surface(package?, lot, [x, z], &mut foundation_kind).ok();
     }
     // The road query excludes sidewalks and standalone footpaths.
     Some(
@@ -2667,6 +2664,11 @@ fn lot_floor_height(
     if lot == reader.global_object_group {
         return Some(None);
     }
+    floor_at_lot(package, lot, x, z)
+}
+
+#[cfg(native_stubs)]
+fn floor_at_lot(package: &oh_dbpf::Package, lot: u64, x: f32, z: f32) -> Option<Option<f32>> {
     let height =
         crate::save_handles::lot_terrain_height(package, lot, [x, z], &mut foundation_kind).ok()?;
     // A floor at the outside-world height counts as no floor.
