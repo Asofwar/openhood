@@ -12,6 +12,7 @@ use crate::character_material::{ComposedMaterial, ComposedTexture, Map, Material
 use crate::gpu_texture::{image, upload};
 
 mod drop_shadow;
+mod particle_jet;
 mod picking;
 mod scene;
 mod sea;
@@ -105,6 +106,7 @@ pub struct GpuMesh {
     part_images: Vec<Option<usize>>,
     bloom_parts: Vec<Option<BindGroup>>,
     fullbright: Option<FullBrightMesh>,
+    particle_jets: Vec<particle_jet::Part>,
     draws: Vec<std::ops::Range<u32>>,
     drop_shadows: Vec<drop_shadow::Part>,
     mirrors: Option<MirrorParts>,
@@ -236,6 +238,7 @@ impl GpuMesh {
 
     fn has_solid_part(&self, part: usize) -> bool {
         !self.meteor_shadow
+            && !self.particle_jets.iter().any(|jet| jet.ordinal == part)
             && (!self.is_baked_lot || self.part_images[part].is_some())
             && self
                 .drop_shadows
@@ -595,6 +598,8 @@ impl RenderTarget {
 
 /// Preview pipelines sharing geometry, camera and texture bindings.
 pub struct PreviewRenderer {
+    jet_layout: BindGroupLayout,
+    jet_instances: std::sync::Mutex<Option<Buffer>>,
     filled: RenderPipeline,
     filled_billboards: RenderPipeline,
     drop_shadow: RenderPipeline,
@@ -798,6 +803,8 @@ impl PreviewRenderer {
             &mirrors.sharp.get_bind_group_layout(2),
         );
         Self {
+            jet_layout: particle_jet::layout(device),
+            jet_instances: std::sync::Mutex::new(None),
             filled,
             filled_billboards,
             drop_shadow,
@@ -1411,6 +1418,7 @@ impl PreviewRenderer {
             part_images: part_images.to_vec(),
             bloom_parts: Vec::new(),
             fullbright: None,
+            particle_jets: Vec::new(),
             draws: mesh.parts.clone(),
             drop_shadows: self.bind_drop_shadows(device, mesh, materials, part_images),
             mirrors: None,

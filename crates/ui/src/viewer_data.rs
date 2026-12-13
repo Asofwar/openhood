@@ -113,6 +113,7 @@ pub(crate) struct ColorLod {
     pub mesh: PreparedMesh,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
+    pub particle_jets: Vec<rcol::ParticleJet>,
     pub vertex_colors: Box<[[f32; 3]]>,
     pub placement_diffuse: Vec<bool>,
     pub mirror_parts: Vec<usize>,
@@ -275,7 +276,11 @@ pub(crate) fn load_geometry(
             let accepts_preset = |index| {
                 !matches!(
                     lod.mesh.part_shader(index),
-                    Some(rcol::FLAT_MIRROR_SHADER | rcol::DROP_SHADOW_SHADER)
+                    Some(
+                        rcol::FLAT_MIRROR_SHADER
+                            | rcol::DROP_SHADOW_SHADER
+                            | rcol::PARTICLE_JET_SHADER
+                    )
                 )
             };
             let mirror_parts = (0..mesh.parts.len())
@@ -344,6 +349,11 @@ pub(crate) fn load_geometry(
                 })
                 .collect();
             colors.resize_with(mesh.parts.len(), Vec::new);
+            // A jet owns its atlas. A preset or another group's diffuse map
+            // must never replace the jet, even when they share one model.
+            for jet in &lod.mesh.particle_jets {
+                colors[jet.part] = jet.material.texture.into_iter().collect();
+            }
             let vertex_colors = if fullbright_parts
                 .iter()
                 .flatten()
@@ -360,6 +370,7 @@ pub(crate) fn load_geometry(
                 mesh,
                 colors,
                 fullbright_parts,
+                particle_jets: lod.mesh.particle_jets,
                 vertex_colors,
                 placement_diffuse,
                 mirror_parts,
@@ -490,6 +501,85 @@ mod tests {
         assert!(part_textures(shadow, &bindings[..1], &[key(3)]).is_empty());
         assert_eq!(part_textures(None, &bindings, &[key(3)]), [key(1), key(3)]);
         assert!(part_textures(Some(rcol::FLAT_MIRROR_SHADER), &bindings, &[key(3)]).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with ParticleJet models"]
+    fn installed_particle_jet_defaults_and_texture_bindings() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        let install = GameInstall::discover(&PathBuf::from(root))?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let catalog = Catalog::new(&vfs, 0)?;
+        let mut textures = BTreeSet::new();
+        let mut parts = 0;
+        let mut lods = 0;
+        for kind in [types::MLOD, types::MODL] {
+            for resource in vfs.iter_type(kind) {
+                let bytes = match vfs.read(&resource) {
+                    Ok(bytes) => bytes,
+                    Err(e)
+                        if matches!(
+                            e.downcast_ref::<oh_dbpf::DbpfError>(),
+                            Some(oh_dbpf::DbpfError::NoResourceStream(_))
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(e) => return Err(e),
+                };
+                let Ok(graph) = rcol::parse(&bytes) else {
+                    continue;
+                };
+                if !graph.chunks.iter().any(|chunk| {
+                    chunk.has_tag(b"MATD")
+                        && chunk.data.get(12..16)
+                            == Some(rcol::PARTICLE_JET_SHADER.to_le_bytes().as_slice())
+                }) {
+                    continue;
+                }
+                let mesh = graph.decode_mesh()?;
+                for jet in &mesh.particle_jets {
+                    assert_eq!(mesh.part_shader(jet.part), Some(rcol::PARTICLE_JET_SHADER));
+                    assert!(jet.material.timeline[0] > 0.);
+                    let range = mesh.parts[jet.part].indices.clone();
+                    assert!(mesh.indices[range].iter().all(|&i| i
+                        .checked_sub(jet.first_vertex)
+                        .is_some_and(|j| (j as usize) < jet.vertices.len())));
+                    textures.extend(
+                        [jet.material.texture, jet.material.ramp]
+                            .into_iter()
+                            .flatten(),
+                    );
+                    parts += 1;
+                }
+                for lod in load_geometry(&vfs, &catalog, resource.tgi())?.2 {
+                    for jet in lod.particle_jets {
+                        assert_eq!(
+                            lod.colors[jet.part].as_slice(),
+                            jet.material.texture.as_slice()
+                        );
+                        assert!(!lod.placement_diffuse[jet.part]);
+                        lods += 1;
+                    }
+                }
+            }
+        }
+        assert!(parts > 0 && lods > 0 && !textures.is_empty());
+        for &key in &textures {
+            read_texture(
+                &vfs,
+                key,
+                TextureOptions {
+                    bc: false,
+                    max_dimension: 4096,
+                },
+            )?;
+        }
+        eprintln!(
+            "{parts} jet parts, {lods} draws across loaded LODs, {} textures",
+            textures.len()
+        );
+        Ok(())
     }
 
     #[test]

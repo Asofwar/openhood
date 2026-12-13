@@ -129,6 +129,12 @@ fn register_decoders(
                     + std::mem::size_of_val(lod.mesh.parts.as_slice())
                     + std::mem::size_of_val(lod.colors.as_slice())
                     + std::mem::size_of_val(lod.fullbright_parts.as_ref())
+                    + std::mem::size_of_val(lod.particle_jets.as_slice())
+                    + lod
+                        .particle_jets
+                        .iter()
+                        .map(|jet| std::mem::size_of_val(jet.vertices.as_slice()))
+                        .sum::<usize>()
                     + std::mem::size_of_val(lod.vertex_colors.as_ref())
                     + std::mem::size_of_val(lod.placement_diffuse.as_slice())
                     + std::mem::size_of_val(lod.mirror_parts.as_slice())
@@ -553,6 +559,27 @@ impl LotObjects {
 
     pub(super) fn set_clock_poses(&mut self, poses: &[ClockPose]) {
         self.clock_bindings.set(poses);
+    }
+
+    pub(super) fn apply_particle_jet_rates(
+        &self,
+        frame: &mut ObjectFrame,
+        read: &super::viewer::ParticleJetReader<'_>,
+    ) {
+        for group in &mut frame.groups {
+            if group.meteor
+                || frame.models[&group.key].lods[group.lod_index]
+                    .particle_jets
+                    .is_empty()
+            {
+                continue;
+            }
+            for object in &mut group.instances {
+                let placement = &self.placements[object.placement_index];
+                let (seconds, control) = read(placement.native_id.unwrap_or_default());
+                object.transform = object.transform.with_particle_jet(seconds, control);
+            }
+        }
     }
 
     pub(super) fn set_world_heading(&mut self, heading: f32) {
@@ -1022,7 +1049,18 @@ fn resolve_colors(
         group.colors.resize(lod.mesh.parts.len(), None);
         return true;
     }
-    for (candidates, &placement_diffuse) in lod.colors.iter().zip(&lod.placement_diffuse) {
+    // The first entries follow part ordinals. One optional ramp per jet
+    // follows them, sharing the frame's texture cache and residency budget.
+    let parts = lod
+        .colors
+        .iter()
+        .zip(&lod.placement_diffuse)
+        .map(|(keys, &preset)| (keys.as_slice(), preset));
+    let ramps = lod
+        .particle_jets
+        .iter()
+        .map(|jet| (jet.material.ramp.as_slice(), false));
+    for (candidates, placement_diffuse) in parts.chain(ramps) {
         let authored = group.diffuse.filter(|_| placement_diffuse);
         let mut color = None;
         for key in authored.into_iter().chain(candidates.iter().copied()) {
@@ -1104,6 +1142,68 @@ mod tests {
     use oh_vfs::GameInstall;
     use std::path::PathBuf;
     use std::sync::Mutex;
+
+    #[test]
+    fn particle_jet_follows_the_full_saved_guid_in_a_shared_batch() -> Result<()> {
+        use crate::lot_data::demo;
+        use oh_formats::rcol::ParticleJet;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(2);
+        lot.objects[1].model = lot.objects[0].model;
+        lot.objects[0].position = [5., 0., 5.];
+        lot.objects[1].position = [6., 0., 5.];
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let first = 19u64;
+        let second = first | (1 << 45);
+        objects.bind_native_ids(
+            &BTreeMap::from([(lot.objects[0].id, first), (lot.objects[1].id, second)]),
+            &BTreeSet::new(),
+        );
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 1024)?;
+        server.register(|_, key| {
+            let mut lods = demo::model(key)?.unwrap();
+            for lod in &mut lods {
+                lod.colors.iter_mut().for_each(Vec::clear);
+                lod.particle_jets.push(ParticleJet {
+                    part: 0,
+                    first_vertex: 0,
+                    material: Default::default(),
+                    vertices: Vec::new(),
+                });
+            }
+            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
+        })?;
+        let camera = CameraView::look_at([5., 3., 12.], [5., 3., 5.], 1., [0.1, 40.])?;
+        let start = Instant::now();
+        let mut frame = loop {
+            let frame = objects.update(&server, &camera);
+            if !frame.groups.is_empty() {
+                break frame;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "jet group never became visible"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(frame.groups.len(), 1);
+        let reads = std::cell::RefCell::new(BTreeSet::new());
+        objects.apply_particle_jet_rates(&mut frame, &|guid| {
+            reads.borrow_mut().insert(guid);
+            (3., (guid == second).then_some([1., 0., 51., 1.]))
+        });
+        assert_eq!(reads.into_inner(), BTreeSet::from([first, second]));
+        assert_eq!(frame.groups[0].instances.len(), 2);
+        assert_eq!(
+            frame.groups[0].colors.len(),
+            frame.models[&frame.groups[0].key].lods[frame.groups[0].lod_index]
+                .mesh
+                .parts
+                .len()
+                + 1
+        );
+        Ok(())
+    }
 
     #[test]
     fn hidden_model_blocks_its_level_only_until_primary_failure() -> Result<()> {

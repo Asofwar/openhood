@@ -14,11 +14,13 @@ pub mod vrtf;
 
 pub(crate) mod material;
 mod mesh;
+mod particle_jet;
 pub(crate) mod reader;
 mod skin;
 
 pub use material::{IndicatorMaterial, MaterialVariant};
 pub use mesh::{FullBrightMaterial, Mesh, MeshPart, TextureBinding};
+pub use particle_jet::{JetMaterial, JetVertex, ParticleJet, PARTICLE_JET_SHADER};
 pub use skin::{MeshSkin, SkinJoint};
 
 use reader::Reader;

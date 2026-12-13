@@ -1951,8 +1951,18 @@ pub use photo::PhotoView;
 use picking::Surface;
 pub use picking::{SceneHit, SceneHitKind};
 
+/// Read the current shader time and optional rate control for a full model GUID.
+pub type ParticleJetReader<'a> = dyn Fn(u64) -> (f32, Option<[f32; 4]>) + 'a;
+
+/// Inputs borrowed only for one draw. Mesh jets and Swarm have separate clocks.
+#[derive(Clone, Copy, Default)]
+pub struct LotParticles<'a> {
+    pub swarm: Option<&'a oh_render::preview::ParticlePass>,
+    pub jet_rate: Option<&'a ParticleJetReader<'a>>,
+}
+
 enum ScenePass<'a> {
-    Live(Option<&'a oh_render::preview::ParticlePass>),
+    Live(Option<LotParticles<'a>>),
     Photograph,
 }
 
@@ -2541,13 +2551,40 @@ impl OpenLot {
         camera: &CameraView,
         (options, particles): (&LotFrameOptions, Option<&oh_render::preview::ParticlePass>),
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.draw_with_particle_sources(
+            gpu,
+            preview,
+            renderer,
+            target,
+            camera,
+            (
+                options,
+                LotParticles {
+                    swarm: particles,
+                    jet_rate: None,
+                },
+            ),
+        )
+    }
+
+    /// Draw the visible model groups with their current jet rates. Only
+    /// selected jet LODs need to read the scene model, even on the first draw.
+    pub fn draw_with_particle_sources(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        renderer: &SceneRenderer,
+        target: &RenderTarget,
+        camera: &CameraView,
+        (options, particles): (&LotFrameOptions, LotParticles<'_>),
+    ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         self.draw_view(
             gpu,
             preview,
             renderer,
             target,
             camera,
-            (options, ScenePass::Live(particles)),
+            (options, ScenePass::Live(Some(particles))),
         )
     }
 
@@ -2562,13 +2599,16 @@ impl OpenLot {
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         self.picking.begin_frame();
         let live = matches!(pass, ScenePass::Live(_));
-        let particles = match pass {
+        let LotParticles {
+            swarm: particles,
+            jet_rate,
+        } = match pass {
             ScenePass::Live(particles) => {
                 self.advance_lot_lighting(camera, options)?;
                 self.refresh_interior_lightmaps(gpu, preview)?;
-                particles
+                particles.unwrap_or_default()
             }
-            ScenePass::Photograph => None,
+            ScenePass::Photograph => LotParticles::default(),
         };
         let solver = self.lot_lighting.as_ref().map(|job| {
             interior_lightmap_solver::SolverLightmaps::new(job, self.lot_lighting_lowest_level)
@@ -2705,6 +2745,9 @@ impl OpenLot {
                         source,
                     );
                 }
+                if let Some(read) = jet_rate {
+                    probe.objects.apply_particle_jet_rates(&mut frame, read);
+                }
                 let mut visible_parts = Vec::new();
                 let mut capture_surfaces = vec![StaticBatch {
                     mesh: &self.terrain,
@@ -2804,6 +2847,9 @@ impl OpenLot {
         if let Some(source) = &solver {
             self.objects
                 .apply_interior_light(&mut frame, &self.interior_lightmaps.rooms, source);
+        }
+        if let Some(read) = jet_rate {
+            self.objects.apply_particle_jet_rates(&mut frame, read);
         }
         let shadow_redraw = casters.as_ref().and_then(|casters| {
             let loading = casters

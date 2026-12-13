@@ -1090,15 +1090,6 @@ pub(crate) fn object_remove_visual_override(guid: u64, kind: u16) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    if kind == 9
-        && reader.world.has_visual_state(guid)
-        && INITIALIZING_READER.load(Ordering::Acquire) == reader.handle
-    {
-        *reader
-            .unimplemented
-            .entry("World_ObjectRemoveVisualOverride")
-            .or_default() += 1;
-    }
     reader.world.remove_visual_override(guid, kind) as i8
 }
 
@@ -3708,9 +3699,9 @@ pub(crate) fn stop_object_sound(owner: u64, handle: Option<u32>) {
 /// receiving scene can ignore a short payload without rejecting the call.
 #[cfg(native_stubs)]
 pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<Vec<f32>>>) -> i8 {
-    const PARTICLE_JET_RATE: u16 = 9;
     let kind = kind as u16;
     let timestamp = (kind == 1).then(crate::game_time::effect_seconds);
+    let jet_time = (kind == 9).then(crate::game_time::shader_seconds);
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
@@ -3741,6 +3732,12 @@ pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<V
         }
         return 1;
     }
+    if let Some(now) = jet_time {
+        if let Some(&[rate, duration]) = values.as_deref() {
+            reader.world.set_jet_rate(owner, rate, duration, now);
+        }
+        return 1;
+    }
     if let Some(property) = switchable_fixup(kind) {
         return reader
             .world
@@ -3767,12 +3764,10 @@ pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<V
         }
         _ => {}
     }
-    if kind != PARTICLE_JET_RATE || values.as_deref() != Some(&[1., 1.]) {
-        *reader
-            .unimplemented
-            .entry("World_ObjectSetVisualOverride")
-            .or_default() += 1;
-    }
+    *reader
+        .unimplemented
+        .entry("World_ObjectSetVisualOverride")
+        .or_default() += 1;
     1
 }
 

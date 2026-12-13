@@ -3,7 +3,7 @@ use std::{
     sync::{Mutex, OnceLock, PoisonError},
 };
 
-use super::super::sea;
+use super::super::{particle_jet, sea};
 use super::gamma::GammaBlit;
 use super::sky::SkyPass;
 use super::{
@@ -61,6 +61,7 @@ pub(super) struct TerrainBloomPipelines {
 pub(super) struct Resources {
     pub color: MaterialPipelines,
     pub sea: RenderPipeline,
+    pub jets: [RenderPipeline; 2],
     pub fullbright: RenderPipeline,
     pub interior: RenderPipeline,
     pub terrain_bloom: TerrainBloomPipelines,
@@ -113,7 +114,9 @@ impl Resources {
                     "\n",
                     include_str!("../scene.wgsl"),
                     "\n",
-                    include_str!("../sea.wgsl")
+                    include_str!("../sea.wgsl"),
+                    "\n",
+                    include_str!("../particle_jet.wgsl")
                 )
                 .into(),
             ),
@@ -142,6 +145,7 @@ impl Resources {
             bind_group_layouts: &[Some(&view_layout), Some(&preview.material_layout)],
             immediate_size: 0,
         });
+        let jets = particle_jet::pipelines(device, &shader, preview, &lighting_bindings.layout);
         let sea = sea::pipeline(
             device,
             &shader,
@@ -265,6 +269,7 @@ impl Resources {
         Self {
             color,
             sea,
+            jets,
             fullbright,
             interior,
             terrain_bloom,

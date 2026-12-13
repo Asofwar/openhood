@@ -28,7 +28,7 @@ use oh_scriptcore::{
 };
 use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
-    viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, OpenLot},
+    viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, LotParticles, OpenLot},
 };
 use oh_world::lot_detail::{
     Components, Poll, Registry as LotDetails, Request as DetailRequest, Status, OBJECT, SIM,
@@ -89,6 +89,7 @@ struct LiveSceneSources {
     sims: oh_scriptcore::sim_frame::VisitSimFrameV2,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
+    particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
     particles: particles::Source,
     pick: pick::Source,
     focus: GetLotFocusV1,
@@ -103,6 +104,11 @@ struct LiveSceneSources {
 impl LiveSceneSources {
     fn load(library: &libloading::Library) -> Result<Self> {
         let particles = particles::Source::load(library)?;
+        // SAFETY: the versioned export returns one ParticleJetFrameV1 by value.
+        let particle_jet = *unsafe {
+            library.get::<oh_scriptcore::model_frame::GetParticleJetV1>(b"oh_saved_particle_jet_v1")
+        }
+        .context("find the live particle jet rate")?;
         // SAFETY: this versioned export takes no pointers and returns a Win32 Boolean.
         let scene_draw =
             *unsafe { library.get::<extern "system" fn() -> i32>(b"oh_scene_draw_begin_v1") }
@@ -148,6 +154,7 @@ impl LiveSceneSources {
             sims: sims::load(library)?,
             created_models: created_models::load(library)?,
             slot_models: created_models::load_slots(library)?,
+            particle_jet,
             particles,
             pick: pick::Source::load(library)?,
             focus,
@@ -932,6 +939,12 @@ impl SavedSceneRenderer {
         slots.retain(|slot| sims.particle_anchors.contains_key(&slot.actor));
         lot.set_slot_models(&self.device, &self.preview, &slots, &mut created)?;
         lot.set_created_models(&self.device, &created)?;
+        let jet_rate = |guid| {
+            let jet = live.map_or_else(Default::default, |(sources, _)| {
+                (sources.particle_jet)(guid)
+            });
+            (jet.seconds, (jet.enabled != 0).then_some(jet.control))
+        };
         let (target, camera, view) = if let Some(viewport) = &mut viewport {
             viewport.prepare(lot, frame, focus)?
         } else {
@@ -974,7 +987,7 @@ impl SavedSceneRenderer {
         let submission = live
             .and_then(|(sources, _)| sources.submission)
             .map(Submission::begin);
-        let frame = lot.draw_with_particles(
+        let frame = lot.draw_with_particle_sources(
             (&self.device, &self.queue),
             &self.preview,
             &self.renderer,
@@ -986,7 +999,10 @@ impl SavedSceneRenderer {
                     roofs: RoofVisibility::ExteriorOnly,
                     light,
                 },
-                particle_pass,
+                LotParticles {
+                    swarm: particle_pass,
+                    jet_rate: Some(&jet_rate),
+                },
             ),
         );
         drop(submission);
