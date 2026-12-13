@@ -3,25 +3,51 @@ using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Root an individual model-ready delegate across asynchronous asset work.</summary>
+    /// <summary>Deliver model-ready and part-clear results to the requesting scripts.</summary>
     internal static class CasModelBridge
     {
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr RetainCallback(IntPtr borrowed);
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int FinishCallback(IntPtr token, ulong owner, int invoke);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ClearCallback(IntPtr callback, ulong task);
 
         private static readonly RetainCallback retain = Retain;
         private static readonly FinishCallback finish = Finish;
+        private static readonly ClearCallback cleared = Cleared;
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_cas_enable_swaps", ExactSpelling = true)]
         private static extern int EnableNative(IntPtr acquire, IntPtr release);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_cas_enable_clear_parts", ExactSpelling = true)]
+        private static extern int EnableClear(IntPtr callback);
 
         internal static void Enable()
         {
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(retain),
                 Marshal.GetFunctionPointerForDelegate(finish)) != 1)
                 throw new InvalidOperationException("Cannot register the model swap callbacks.");
+            if (EnableClear(Marshal.GetFunctionPointerForDelegate(cleared)) != 1)
+                throw new InvalidOperationException("Cannot register the builder clear callback.");
+        }
+
+        private static int Cleared(IntPtr callback, ulong task)
+        {
+            if (callback == IntPtr.Zero)
+                return 0;
+            try
+            {
+                const int boolean = 4;
+                var target = (Delegate)Marshal.GetObjectForIUnknown(callback);
+                target.DynamicInvoke(task, false, boolean, false);
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Cannot deliver SimBuilder clear result. " + error);
+                return 0;
+            }
         }
 
         private static IntPtr Retain(IntPtr borrowed)

@@ -9,6 +9,8 @@ use oh_dbpf::Tgi;
 
 use crate::resource_handle;
 
+pub(crate) mod parts;
+
 const ALL_ATLASES: u32 = 0x1f;
 const TEXTURE_SETTINGS: u32 = 0x4f00;
 const FACE: u32 = 0x5000;
@@ -28,6 +30,8 @@ struct Builder {
     curl_pixel_radius: f32,
     fur_map: [u8; 16],
     facial_blends: BTreeMap<Tgi, f32>,
+    parts: Vec<parts::Part>,
+    object_id: u64,
     dirty: u32,
     dirty_atlases: [u32; 2],
     rig_dirty: bool,

@@ -866,6 +866,28 @@ fn native_forwarder(
                 Void, &[Scalar("u32")],
                 "crate::sim_builder::clear_facial_blends(_arg0);",
             ),
+            // Both managed overloads are bound to one receiver. It reads
+            // the builder and key only, regardless of the optional tbIndex.
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderAddPartImpl") if arguments.len() == 3 => (
+                Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(16), Scalar("i32")],
+                "i8::from(crate::sim_builder::parts::add(_arg0, _arg1.0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderAddPartImpl") => (
+                Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(16)],
+                "i8::from(crate::sim_builder::parts::add(_arg0, _arg1.0))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderRemovePartImpl") => (
+                Void, &[Scalar("u32"), AbiKind::Aggregate(16)],
+                "crate::sim_builder::parts::remove(_arg0, _arg1.0);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderClearPartsImpl") => (
+                Void, &[Scalar("u32"), Scalar("i8"), Pointer],
+                "crate::sim_builder::parts::clear(_arg0, _arg1 != 0, _arg2);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetPartPresetImpl") => (
+                Void, &[Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString],
+                "crate::sim_builder::parts::set_preset(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) });",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetTextureSizeImpl") => (
                 Void, &[Scalar("u32"), Scalar("u32")],
                 "crate::sim_builder::set_texture_size(_arg0, _arg1);",
@@ -2879,6 +2901,39 @@ mod tests {
         assert!(generated
             .rust_source
             .contains("crate::saved_native_reader::detach_from_parent(_arg0)"));
+    }
+
+    #[test]
+    fn sim_builder_add_part_uses_the_same_receiver_for_both_aliases() {
+        let declaration = |token, indexed| {
+            let mut row = import(token, "Sims3Common", "CASUtils_SimBuilderAddPartImpl", "i8");
+            row["assembly"] = json!("ScriptCore");
+            row["class"] = json!("ScriptCore.CASUtils");
+            row["arguments"] =
+                json!([{"name":"handle","kind":"u32"}, {"name":"key","kind":"aggregate:16"}]);
+            if indexed {
+                row["arguments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"tbIndex", "kind":"i32"}));
+            }
+            row
+        };
+        let plain = declaration(0x0600_0001, false);
+        let mut indexed = declaration(0x0600_0002, true);
+        let source = generate_stubs(&json!([plain, indexed.clone()]).to_string())
+            .unwrap()
+            .rust_source;
+        assert!(source.contains("__openhood_stub_0"));
+        assert!(source.contains("__openhood_stub_1"));
+        assert_eq!(
+            source
+                .matches("crate::sim_builder::parts::add(_arg0, _arg1.0)")
+                .count(),
+            3
+        );
+        indexed["arguments"][2]["kind"] = json!("u64");
+        assert!(generate_stubs(&json!([indexed]).to_string()).is_err());
     }
 
     #[test]
