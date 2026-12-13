@@ -83,7 +83,10 @@ struct SeaSurface {
 
 #[derive(Clone, Copy)]
 struct NeighborhoodSource<'a> {
+    /// The terrain package supplies streets and sea even when the lot comes from a save.
     world: &'a Path,
+    /// The package listing the lots and their current distance models.
+    lots: &'a Path,
     /// The world a save overrides; it holds the distance models the save leaves out.
     base_world: Option<&'a Path>,
     instance: u64,
@@ -1149,8 +1152,7 @@ fn prepare_open_lot(
     let mut sea = None;
     let mut streets = None;
     let mut neighborhood_lods = Vec::new();
-    // A saved neighborhood holds the lot, not the world around it: the ground's
-    // package is the installed world for both installed and saved lots.
+    // Terrain may come from the installed world while the save replaces individual lots.
     let context_world = world_ground
         .as_ref()
         .map(|ground| ground.world.clone())
@@ -1197,6 +1199,7 @@ fn prepare_open_lot(
         {
             let source = NeighborhoodSource {
                 world,
+                lots: world_source.as_deref().unwrap_or(world),
                 base_world: base_world.as_deref(),
                 instance,
                 origin,
@@ -1661,7 +1664,7 @@ fn plan_neighborhood_lods(
     complete: bool,
     issues: &mut Vec<String>,
 ) -> Result<NeighborhoodPlan> {
-    let sources = lot_context::DistanceSources::open(source.world, source.base_world)?;
+    let sources = lot_context::DistanceSources::open(source.lots, source.base_world)?;
     let context = lot_context::read(
         &sources,
         source.instance,
@@ -1877,10 +1880,7 @@ fn read_live_paint(
     if layers.is_empty() {
         return Ok(([0; 2], Vec::new()));
     }
-    ensure!(
-        (1..=4).contains(&layers.len()) && lot.cell_size == 1.0,
-        "expected one group of local paint layers on a metre grid"
-    );
+    ensure!(lot.cell_size == 1.0, "expected local paint on a metre grid");
     let mask_size = lot.size.map(|side| side * 4 + 1);
     let mut mips = Vec::with_capacity(layers.len());
     for layer in layers {
@@ -3048,6 +3048,100 @@ mod camera_tests {
         assert!(holes[4 * 20 + 10] && holes[20 + 6]);
         assert!(!holes[20 + 5]);
         assert!(!holes[25 * 20 + 18]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_SAVED_LOT_NHD, OPENHOOD_TEST_WORLD and OPENHOOD_GAME_DIR"]
+    fn saved_aurora_camera_reads_all_local_and_world_paint_layers() -> Result<()> {
+        let path = |name| std::env::var_os(name).map(PathBuf::from).context(name);
+        let save = path("OPENHOOD_SAVED_LOT_NHD")?;
+        let base = path("OPENHOOD_TEST_WORLD")?;
+        let install = GameInstall::discover(&path("OPENHOOD_GAME_DIR")?)?;
+        let mut sources = install.sources().to_vec();
+        sources.push(Source::new(&base, -1));
+        let dir = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(sources, &dir.path().join("paint.idx"))?;
+        let imported = installed::read_lot_with_ground_context(
+            &save,
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+            Some(&base),
+        )?;
+        let mut remaining = 128 << 20;
+        let (size, colors) = read_live_paint(&vfs, &imported.spec, &mut remaining)?;
+        assert_eq!(size, [257; 2]);
+        assert_eq!(colors.len(), 6);
+        assert!(colors
+            .iter()
+            .all(|mips| mips.len() == 11 && mips[0].size == [1024; 2]));
+        let ground = imported
+            .catalog
+            .world_ground
+            .context("missing saved lot terrain")?;
+        let paint = installed::world_ground::camera_paint(&vfs, &ground, remaining)?;
+        assert_eq!(paint.chunks.len(), 1);
+        assert_eq!(paint.chunks[0].layers.len(), 8);
+        assert_eq!(paint.chunks[0].masks.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_SAVED_LOT_NHD and OPENHOOD_TEST_WORLD for Aurora Skies"]
+    fn saved_neighbors_use_rebuilt_models_and_keep_unmodified_world_models() -> Result<()> {
+        let save =
+            PathBuf::from(std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("missing saved NHD")?);
+        let base = PathBuf::from(std::env::var_os("OPENHOOD_TEST_WORLD").context("missing world")?);
+        let imported = installed::read_lot_with_ground_context(
+            &save,
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+            Some(&base),
+        )?;
+        let lot = imported.catalog;
+        let ground = lot.world_ground.context("missing saved lot terrain")?;
+        assert_eq!(ground.world, base);
+        let source = NeighborhoodSource {
+            world: &ground.world,
+            lots: &save,
+            base_world: lot.base_world.as_deref(),
+            instance: lot.instance,
+            origin: lot.origin,
+            heading: lot.heading,
+        };
+        let mut issues = Vec::new();
+        let origins: Vec<_> = (0..64).map(|i| [(i % 8) * 256, (i / 8) * 256]).collect();
+        let plan = plan_neighborhood_lods(
+            source,
+            &origins,
+            TextureOptions {
+                bc: true,
+                max_dimension: 8192,
+            },
+            256 << 20,
+            true,
+            &mut issues,
+        )?;
+        assert!(issues.is_empty());
+        let triangles = |id| {
+            plan.models
+                .iter()
+                .find(|model| model.instance == id)
+                .map(|model| model.mesh.triangles.len() / 3)
+        };
+        assert_eq!(triangles(0xae66_0050_4969_0b10), Some(300));
+        assert_eq!(triangles(0xae66_0050_4969_0ac0), Some(12));
+        assert_eq!(triangles(lot.instance), None);
+        assert_eq!(plan.models.len(), 83);
+        let save = oh_dbpf::Package::open(&save)?;
+        let mut saved_atlases = 0;
+        for (key, image) in &plan.images {
+            if let Some(entry) = save.entries().iter().find(|entry| entry.tgi == *key) {
+                let bytes = save.read(entry)?;
+                let texture = oh_formats::texture::parse(&bytes)?;
+                assert!(image.data == texture.mips()[0].data(), "stale atlas {key}");
+                saved_atlases += 1;
+            }
+        }
+        assert_eq!(saved_atlases, 7 * 2);
         Ok(())
     }
 

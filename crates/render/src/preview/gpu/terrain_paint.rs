@@ -64,7 +64,7 @@ pub(super) fn layout(device: &Device) -> BindGroupLayout {
         entries: &[
             entry(0, texture(TextureViewDimension::D2Array)),
             entry(1, sampler),
-            entry(2, texture(TextureViewDimension::D2)),
+            entry(2, texture(TextureViewDimension::D2Array)),
             entry(3, sampler),
             entry(
                 4,
@@ -112,7 +112,7 @@ pub(super) fn bind_far_tile(
         entries: &[
             entry(0, colors.clone()),
             entry(1, sampler.clone()),
-            entry(2, BindingResource::TextureView(&atlas.unused_local_mask)),
+            entry(2, colors.clone()),
             entry(3, sampler.clone()),
             entry(4, far_tile_parameters.as_entire_binding()),
             entry(5, colors.clone()),
@@ -145,6 +145,7 @@ pub(super) fn bind_far_tile(
 struct UploadPlan {
     colors: ColorArrayPlan,
     mask_size: [u32; 2],
+    mask_count: u32,
     mask_pitch: u32,
     mask_bytes: usize,
     bytes: usize,
@@ -157,8 +158,11 @@ fn plan(
     budget: usize,
     fallback: &[PreparedTexture],
 ) -> Result<UploadPlan> {
+    // World-only surfaces still need a valid texture bound for the unused local mask.
+    let mask_count = u32::try_from(layers.len().div_ceil(CHANNELS).max(1))?;
     ensure!(
-        layers.len() <= CHANNELS && PARAMETER_BYTES as u64 <= limits.max_buffer_size,
+        mask_count <= limits.max_texture_array_layers
+            && PARAMETER_BYTES as u64 <= limits.max_buffer_size,
         "terrain paint resources exceed GPU limits"
     );
     let max_size = limits.max_texture_dimension_2d;
@@ -198,7 +202,8 @@ fn plan(
         world_terrain::plan_colors(limits, layers.iter().map(|layer| layer.mips), false)?
     };
     let bytes = mask_bytes
-        .checked_add(PARAMETER_BYTES)
+        .checked_mul(mask_count as usize)
+        .and_then(|bytes| bytes.checked_add(PARAMETER_BYTES))
         .and_then(|bytes| bytes.checked_add(colors.bytes))
         .context("terrain paint size overflow")?;
     ensure!(
@@ -208,6 +213,7 @@ fn plan(
     Ok(UploadPlan {
         colors,
         mask_size,
+        mask_count,
         mask_pitch,
         mask_bytes,
         bytes,
@@ -272,14 +278,34 @@ pub(super) fn upload(
         normals,
         budget - plan.bytes,
     )?;
-    let mask = PreparedTexture {
-        size: plan.mask_size,
-        row_pitch: plan.mask_pitch,
-        layout: PixelLayout::Rgba8,
-        data: pack_mask(layers, mask_size, plan.mask_size, plan.mask_bytes),
-    };
-    let mask = crate::gpu_texture::upload(device, queue, &mask, false);
-    let mask_view = mask.create_view(&TextureViewDescriptor::default());
+    let masks = world_terrain::array_texture(
+        device,
+        "Terrain paint masks",
+        plan.mask_size,
+        plan.mask_count,
+        1,
+        TextureFormat::Rgba8Unorm,
+    );
+    for group in 0..plan.mask_count {
+        let first = group as usize * CHANNELS;
+        let end = (first + CHANNELS).min(layers.len());
+        let data = pack_mask(
+            &layers[first..end],
+            mask_size,
+            plan.mask_size,
+            plan.mask_bytes,
+        );
+        world_terrain::write_slice(
+            queue,
+            &masks,
+            0,
+            group,
+            plan.mask_size,
+            plan.mask_pitch,
+            &data,
+        );
+    }
+    let mask_view = world_terrain::array_view(&masks);
 
     let colors_view = if layers.is_empty() {
         world_terrain::upload_colors(
@@ -411,6 +437,29 @@ mod tests {
             &[],
         )
         .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn each_partial_or_full_group_has_its_own_padded_mask() -> Result<()> {
+        let mips = [mip([1, 1])];
+        let layer = || TerrainPaintLayer {
+            mips: &mips,
+            coverage: &[0; 6],
+        };
+        let layers: [_; 9] = std::array::from_fn(|_| layer());
+        let limits = Limits::default();
+        for (count, masks) in [(4, 1), (5, 2), (6, 2), (8, 2), (9, 3)] {
+            let bytes = PARAMETER_BYTES + 4 * count + 32 * masks;
+            let upload = plan(&limits, &layers[..count], [3, 2], bytes, &[])?;
+            assert_eq!(upload.bytes, bytes);
+            assert!(plan(&limits, &layers[..count], [3, 2], bytes - 1, &[]).is_err());
+        }
+        let limited = Limits {
+            max_texture_array_layers: 5,
+            ..limits
+        };
+        assert!(plan(&limited, &layers[..6], [3, 2], 4096, &[]).is_err());
         Ok(())
     }
 

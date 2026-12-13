@@ -1027,6 +1027,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn world_leaf_lookup_uses_its_own_dds_family_and_metre_coordinates() -> Result<()> {
+        let expected: Tgi = "00B2D882:00000001:0009000006000300".parse()?;
+        assert_eq!(world_tile_key(0x0009_0000, 3, 6), expected);
+        assert_ne!(world_tile_key(DISTANT_LIGHT.prefix, 3, 6), expected);
+        assert_ne!(baked_color_key(3, 6), expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed Aurora Skies.world file in OPENHOOD_TEST_WORLD"]
+    fn installed_aurora_needs_no_world_leaf_generation_when_drawing_starts() -> Result<()> {
+        let path =
+            std::env::var_os("OPENHOOD_TEST_WORLD").context("missing OPENHOOD_TEST_WORLD")?;
+        let package = Package::open(path)?;
+        let bytes = super::super::resource(&package, key(world_ground::TEXTURES))?;
+        let (table, records) = world_ground::parse_chunk_table(&bytes)?;
+        let origins = full_atlas_origins(table.size, &records)?;
+        let leaf = WorldTileFamily {
+            prefix: 0x0009_0000,
+            format: texture::Format::Bc3,
+            levels: 4,
+        };
+        // Even if every chunk has settled at detail 4, the resource check skips them all.
+        let maps = read_world_tiles(&package, &origins, table.size, leaf, leaf.rgba_bytes(64))?;
+        assert_eq!(maps.len(), 64);
+        Ok(())
+    }
+
+    #[test]
     fn reads_default_tile_scale_from_world_specific_settings() {
         assert!(check_tile_scale(b"[WorldSpecificParams]\nGameEntryFlyThrough=1").is_ok());
         assert!(check_tile_scale(
