@@ -41,6 +41,57 @@ fn binds_named_visual_components_to_particle_rows() {
 }
 
 #[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with the installed Swarm library"]
+fn resolves_the_trail_and_the_child_of_a_metaparticle() -> Result<(), Box<dyn std::error::Error>> {
+    let game = std::path::PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").ok_or("game dir")?);
+    let package = Package::open(game.join("GameData/Shared/Packages/DeltaBuild0.package"))?;
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == RESOURCE_KEY)
+        .ok_or("missing Swarm resource")?;
+    let data = package.read(entry)?;
+    let effect = particle_effect(&data, "ep5fleas_buff")?.ok_or("missing named visual")?;
+    let name = &effect
+        .metaparticles
+        .first()
+        .ok_or("missing emitter")?
+        .component;
+    let trail = particle_effect(&data, name)?.ok_or("missing child visual")?;
+    assert_eq!(trail.commands.len(), 2);
+    assert_eq!(trail.commands[0].target, CommandTarget::Ribbon(0));
+    assert_eq!(trail.ribbons.len(), 1);
+    assert_eq!(trail.commands[1].target, CommandTarget::Visual(0));
+    assert_eq!(
+        trail.subvisuals[0].commands[0].target,
+        CommandTarget::Particle(0)
+    );
+    Ok(())
+}
+
+#[test]
+fn ribbon_references_resolve_distinctly_from_the_particle_section() {
+    let mut data = synthetic_swarm(14);
+    assert_eq!(
+        particle_effect(&data, "fixture_effect"),
+        Err(Error::Invalid("ribbon index"))
+    );
+    let mut section = Vec::from(14u16.to_be_bytes());
+    section.extend(2u16.to_be_bytes());
+    section.extend(1u32.to_be_bytes());
+    section.extend([0; 12 + 8 + 12 + 8 * 4]);
+    section.extend(5i32.to_be_bytes());
+    section.extend(0.25f32.to_be_bytes());
+    section.extend([0; 26 + 56]);
+    data.splice(2..2, section);
+    let visual = particle_effect(&data, "fixture_effect").unwrap().unwrap();
+    assert!(visual.emitters.is_empty());
+    assert_eq!(visual.commands[0].target, CommandTarget::Ribbon(0));
+    assert_eq!(visual.ribbons[0].segment_count, 5);
+    assert_eq!(visual.ribbons[0].segment_length, 0.25);
+}
+
+#[test]
 fn rejects_each_truncation_of_a_complete_swarm() {
     let data = synthetic_swarm(1);
     for end in 0..data.len() {

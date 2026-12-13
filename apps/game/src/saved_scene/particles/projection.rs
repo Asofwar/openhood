@@ -28,8 +28,7 @@ impl Projection<'_> {
         if p.texture_type != oh_formats::types::DDS
             || p.texture_group != 0
             || p.format != 0
-            || p.mode != 0xc4
-            || p.layer != 0
+            || !matches!((p.mode, p.layer), (0xc0, 0 | 1 | 3) | (0xc4, 0))
             || p.buffer != 0
             || p.mode_word != 0
             || p.mode_byte != 0
@@ -41,10 +40,12 @@ impl Projection<'_> {
         let Some(v) = v2 else {
             // V1 has no orientation fields. Keep its one verified camera-facing row.
             return Ok(
-                (p.flags == 1 && p.primary == 0x7944_5694_8d5d_8ef7).then_some(Draw {
-                    basis: None,
-                    light: None,
-                }),
+                (p.mode == 0xc4 && p.flags == 1 && p.primary == 0x7944_5694_8d5d_8ef7).then_some(
+                    Draw {
+                        basis: None,
+                        light: None,
+                    },
+                ),
             );
         };
         // Bit 0 selects Particle instead of ParticleLight. Bit 5 does not
@@ -90,12 +91,13 @@ impl Projection<'_> {
 pub(super) fn attached_light(
     lot: &OpenLot,
     parent: u64,
+    actor: Option<(u32, [f32; 3])>,
     exterior: Option<[f32; 3]>,
 ) -> (Option<[f32; 3]>, &'static str) {
     let Some(exterior) = exterior else {
         return (None, "lighting-profile");
     };
-    match lot.particle_object_light(parent) {
+    match lot.particle_object_light(parent, actor) {
         Ok(None) => (Some(exterior), "exterior"),
         Ok(Some(rig)) => {
             let rgb =

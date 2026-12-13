@@ -62,16 +62,18 @@ pub fn load_particle_effect(vfs: &Vfs, name: &str) -> Result<Option<LoadedPartic
         return Ok(None);
     };
     let mut textures = BTreeMap::new();
-    for emitter in &effect.emitters {
-        ensure!(
-            emitter.draw.format == 0,
-            "unsupported Swarm draw resource format"
-        );
-        let primary = emitter.draw.primary;
-        if emitter.flags & MODEL_PARTICLES != 0 || textures.contains_key(&primary) {
+    let particles = effect
+        .emitters
+        .iter()
+        .map(|e| (&e.draw, e.flags & MODEL_PARTICLES != 0));
+    let ribbons = effect.ribbons.iter().map(|r| (&r.draw, false));
+    for (draw, model) in particles.chain(ribbons) {
+        ensure!(draw.format == 0, "unsupported Swarm draw resource format");
+        let primary = draw.primary;
+        if model || textures.contains_key(&primary) {
             continue;
         }
-        let image = if emitter.draw.mode & 0x3f == MATERIAL_MODE {
+        let image = if draw.mode & 0x3f == MATERIAL_MODE {
             material_diffuse(&bytes, primary)?
         } else {
             Some(primary)

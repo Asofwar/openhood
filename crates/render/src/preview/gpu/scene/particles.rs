@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, ops::Range};
 use wgpu::{util::DeviceExt, *};
 
 type TextureKey = (u32, u32, u64);
+type StripVertex = ([f32; 3], [f32; 4]);
 
 /// One live Swarm sprite in the coordinate frame of the lot camera.
 pub struct ParticleSprite {
@@ -20,6 +21,10 @@ pub struct ParticleSprite {
     pub color: [f32; 4],
     /// Minimum-tier ParticleLight multiplier applied after sampling the atlas.
     pub light: Option<[f32; 3]>,
+    /// Additive or ordinary source-alpha blending, independently of texture.
+    pub additive: bool,
+    /// Two explicit edges in lot space. Sprites instead use the camera basis.
+    pub ribbon: Option<[StripVertex; 4]>,
 }
 
 pub struct ParticleVelocityBasis {
@@ -78,65 +83,124 @@ struct Vertex {
     light: [f32; 4],
 }
 
-/// Prepared GPU draws for the additive particle layer of the main color pass.
+impl ParticleSprite {
+    fn vertices(&self, matrix: Mat4, camera: &ParticleVelocityBasis) -> [Vertex; 6] {
+        let [u0, v0, u1, v1] = self.uv;
+        let light = self.light.map_or([0.; 4], |[r, g, b]| [r, g, b, 1.]);
+        let points = match self.ribbon {
+            // The source stores the two ends of each cross section together.
+            Some([a, b, c, d]) => [a, c, b, d],
+            None => {
+                let basis = self.velocity_basis.as_ref().unwrap_or(camera);
+                let (x, y) = basis.quad_axes(self.size, self.rotation);
+                let center = Vec3::from_array(self.position);
+                [-x + y, x + y, -x - y, x - y]
+                    .map(|offset| ((center + offset).to_array(), self.color))
+            }
+        };
+        let uv = [[u0, v0], [u1, v0], [u0, v1], [u1, v1]];
+        [0, 2, 1, 1, 2, 3].map(|i| {
+            let (position, color) = points[i];
+            Vertex {
+                clip: (matrix * Vec3::from_array(position).extend(1.)).to_array(),
+                uv: uv[i],
+                color,
+                light,
+            }
+        })
+    }
+}
+
+/// Prepared GPU draws for the particle layer of the main color pass.
 pub struct ParticlePass {
-    pipeline: RenderPipeline,
+    alpha: RenderPipeline,
+    additive: RenderPipeline,
+    layout: BindGroupLayout,
     sampler: Sampler,
     images: BTreeMap<TextureKey, BindGroup>,
     vertices: Option<Buffer>,
-    batches: Vec<(TextureKey, Range<u32>)>,
+    batches: Vec<(TextureKey, bool, Range<u32>)>,
 }
 
 impl ParticlePass {
-    /// Builds the non-depth-writing, straight-alpha additive Swarm pipeline.
+    /// Both blend equations use the same textures, light and depth test.
     pub fn new(device: &Device) -> Self {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Swarm particle sprite"),
             source: ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
         });
-        let blend = BlendComponent {
-            src_factor: BlendFactor::SrcAlpha,
-            dst_factor: BlendFactor::One,
-            operation: BlendOperation::Add,
+        let entry = |binding, ty| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::FRAGMENT,
+            ty,
+            count: None,
         };
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Swarm additive particles"),
-            layout: None,
-            vertex: VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[Some(VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: &vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
-                })],
-            },
-            primitive: PrimitiveState::default(),
-            depth_stencil: Some(DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(ColorTargetState {
-                    format: COLOR,
-                    blend: Some(BlendState {
-                        color: blend,
-                        alpha: blend,
-                    }),
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Swarm atlas bindings"),
+            entries: &[
+                entry(
+                    0,
+                    BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                entry(1, BindingType::Sampler(SamplerBindingType::Filtering)),
+            ],
         });
+        let shared = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Swarm particle layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = |label, dst_factor| {
+            let blend = BlendComponent {
+                src_factor: BlendFactor::SrcAlpha,
+                dst_factor,
+                operation: BlendOperation::Add,
+            };
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&shared),
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("vertex"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: VertexStepMode::Vertex,
+                        attributes: &vertex_attr_array![
+                            0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4
+                        ],
+                    })],
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: Some(DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some("fragment"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: COLOR,
+                        blend: Some(BlendState {
+                            color: blend,
+                            alpha: blend,
+                        }),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("Swarm particle texture sampler"),
             mag_filter: FilterMode::Linear,
@@ -144,7 +208,9 @@ impl ParticlePass {
             ..Default::default()
         });
         Self {
-            pipeline,
+            alpha: pipeline("Swarm alpha particles", BlendFactor::OneMinusSrcAlpha),
+            additive: pipeline("Swarm additive particles", BlendFactor::One),
+            layout,
             sampler,
             images: BTreeMap::new(),
             vertices: None,
@@ -190,7 +256,7 @@ impl ParticlePass {
                 let view = texture.create_view(&Default::default());
                 slot.insert(device.create_bind_group(&BindGroupDescriptor {
                     label: Some("Swarm particle texture"),
-                    layout: &self.pipeline.get_bind_group_layout(0),
+                    layout: &self.layout,
                     entries: &[
                         BindGroupEntry {
                             binding: 0,
@@ -204,30 +270,15 @@ impl ParticlePass {
                 }));
             }
             let first = u32::try_from(vertices.len())?;
-            let [u0, v0, u1, v1] = sprite.uv;
-            let basis = sprite.velocity_basis.as_ref().unwrap_or(&camera_basis);
-            let (x, y) = basis.quad_axes(sprite.size, sprite.rotation);
-            let light = sprite.light.map_or([0.; 4], |[r, g, b]| [r, g, b, 1.]);
-            let center = Vec3::from_array(sprite.position);
-            let corners = [
-                (-x + y, [u0, v0]),
-                (x + y, [u1, v0]),
-                (-x - y, [u0, v1]),
-                (x - y, [u1, v1]),
-            ];
-            for index in [0, 2, 1, 1, 2, 3] {
-                let (offset, uv) = corners[index];
-                vertices.push(Vertex {
-                    clip: (matrix * (center + offset).extend(1.)).to_array(),
-                    uv,
-                    color: sprite.color,
-                    light,
-                });
-            }
+            vertices.extend(sprite.vertices(matrix, &camera_basis));
             let end = u32::try_from(vertices.len())?;
             match self.batches.last_mut() {
-                Some((key, range)) if *key == sprite.key => range.end = end,
-                _ => self.batches.push((sprite.key, first..end)),
+                Some((key, additive, range))
+                    if *key == sprite.key && *additive == sprite.additive =>
+                {
+                    range.end = end
+                }
+                _ => self.batches.push((sprite.key, sprite.additive, first..end)),
             }
         }
         let bytes = bytemuck::cast_slice(&vertices);
@@ -251,13 +302,17 @@ impl ParticlePass {
         if self.batches.is_empty() {
             return;
         }
-        pass.push_debug_group("Swarm additive particles");
-        pass.set_pipeline(&self.pipeline);
+        pass.push_debug_group("Swarm particles");
         pass.set_vertex_buffer(
             0,
             self.vertices.as_ref().expect("prepared vertices").slice(..),
         );
-        for (key, range) in &self.batches {
+        for (key, additive, range) in &self.batches {
+            pass.set_pipeline(if *additive {
+                &self.additive
+            } else {
+                &self.alpha
+            });
             pass.set_bind_group(0, &self.images[key], &[]);
             pass.draw(range.clone(), 0..1);
         }
@@ -268,6 +323,40 @@ impl ParticlePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ribbon_uv_runs_along_the_path_and_preserves_both_edge_colors() {
+        let camera = ParticleVelocityBasis {
+            axes: [[0.; 3]; 2],
+            velocity: [0.; 3],
+            stretch: 0.,
+        };
+        let ribbon = [
+            ([0., -1., 0.], [1.; 4]),
+            ([0., 1., 0.], [1.; 4]),
+            ([2., -0.5, 0.], [0.25; 4]),
+            ([2., 0.5, 0.], [0.25; 4]),
+        ];
+        let sprite = ParticleSprite {
+            key: (0, 0, 1),
+            position: [0.; 3],
+            size: [0.; 2],
+            rotation: 0.,
+            color: [0.; 4],
+            uv: [0.125, 0., 0.25, 1.],
+            velocity_basis: None,
+            light: None,
+            additive: false,
+            ribbon: Some(ribbon),
+        };
+        let vertices = sprite.vertices(Mat4::IDENTITY, &camera);
+        for (v, index) in vertices.iter().zip([0, 1, 2, 2, 1, 3]) {
+            assert_eq!(v.clip[..3], ribbon[index].0);
+            assert_eq!(v.color, ribbon[index].1);
+            assert_eq!(v.uv[0], if index < 2 { 0.125 } else { 0.25 });
+            assert_eq!(v.uv[1], (index % 2) as f32);
+        }
+    }
 
     #[test]
     fn waterfall_velocity_sets_longitudinal_v_and_preserves_atlas_orientation() {

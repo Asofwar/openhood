@@ -3079,12 +3079,13 @@ pub(crate) fn process_sound_completions() {
             swarm::attachment::refresh(reader);
             let global = reader.global_object_group;
             let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
-            let on_lot = |position: [f32; 3]| {
-                manager_for_position(global, lots, routing, 0, position).map(|lot| lot != global)
+            let lot_at = |position: [f32; 3]| {
+                let lot = manager_for_position(global, lots, routing, 0, position)?;
+                Some(if lot == global { 0 } else { lot })
             };
             reader
                 .particle_scene
-                .advance(seconds, &reader.world, &mut reader.sounds, &on_lot);
+                .advance(seconds, &reader.world, &mut reader.sounds, &lot_at);
             ambience::update(reader, seconds);
             reader.scene_clock = now;
             report_unmanaged(reader);

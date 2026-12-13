@@ -14,11 +14,10 @@ use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, Random
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use super::graph::{compose, Graph, Host, View};
+use super::surface::{Floors, LEVEL_FLOOR_SURFACE, WALL_SURFACE};
 
 /// Integration steps never exceed one fifteenth of a second.
 const STEP: f32 = 1. / 15.;
-/// The world surface that collides with building floors and ceilings.
-pub(super) const FLOOR_SURFACE: u64 = 0x058b_6f45;
 
 const BURST: u64 = 1 << 0;
 const MAINTAIN: u64 = 1 << 1;
@@ -98,9 +97,9 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     );
     for surface in &env.surfaces {
         ensure!(
-            surface.id == FLOOR_SURFACE
+            (surface.id == WALL_SURFACE && surface.points.is_empty()
+                || surface.id == LEVEL_FLOOR_SURFACE && surface.points.len() <= 1)
                 && surface.flags == 1
-                && surface.points.is_empty()
                 && surface.hit_effect.is_empty()
                 && surface.death_effect.is_empty(),
             "unsupported metaparticle surface {:#x}",
@@ -320,7 +319,7 @@ pub(super) struct Meta {
     particles: Vec<Particle>,
     lingering: Vec<Child>,
     /// Resolved once, on the first update with surfaces.
-    floor_resolved: bool,
+    floors: Option<Floors>,
     // Per-update state.
     emit: f32,
     size: f32,
@@ -362,7 +361,7 @@ impl Meta {
             delay: 0.,
             particles: Vec::new(),
             lingering: Vec::new(),
-            floor_resolved: false,
+            floors: None,
             emit: 1.,
             size: 1.,
             alpha: 1.,
@@ -452,19 +451,13 @@ impl Meta {
         }
         // Gravity and wind are zero in every accepted row.
         self.force = m.directional_force;
-        if m.flags & SURFACES != 0 && !self.floor_resolved {
-            let origin =
-                compose(frame.pose, super::graph::from_swarm(frame.local)).map(|row| row[3]);
-            ensure!(
-                !host.on_lot(origin)?,
-                "metaparticle floor collision on a lot is not modelled"
-            );
-            self.floor_resolved = true;
+        if m.flags & SURFACES != 0 && self.floors.is_none() {
+            self.floors = Some(Floors::resolve(frame, host)?);
         }
         let mut index = self.particles.len();
         while index > 0 {
             index -= 1;
-            if !self.step(index, dt, rng) {
+            if !self.step(index, dt, rng)? {
                 let particle = self.particles.remove(index);
                 self.die(particle, frame, rng, mixer, host)?;
             }
@@ -506,7 +499,7 @@ impl Meta {
 
     /// `0x8E8680`: advances one particle; `false` once it has died.
     #[allow(clippy::needless_range_loop)]
-    fn step(&mut self, index: usize, dt: f32, rng: &mut ParticleRandom) -> bool {
+    fn step(&mut self, index: usize, dt: f32, rng: &mut ParticleRandom) -> Result<bool> {
         let effect = self.effect.clone();
         let m = &effect.metaparticles[self.index];
         let force = self.force;
@@ -516,7 +509,7 @@ impl Meta {
             // `0x8E4BC0`: one trapezoidal step.
             particle.age += dt;
             if particle.age >= particle.lifetime {
-                return false;
+                return Ok(false);
             }
             let damping = 1. - m.drag * dt;
             for axis in 0..3 {
@@ -525,16 +518,17 @@ impl Meta {
                 particle.velocity[axis] = after;
                 particle.position[axis] += (after + before) * 0.5 * dt;
             }
-            return true;
+            return Ok(true);
         }
         // `0x8E80D0`: substeps of at most a fifteenth of a second.
         particle.age += dt;
         if particle.age >= particle.lifetime {
-            return false;
+            return Ok(false);
         }
         let mut remaining = dt;
         loop {
             let h = remaining.min(STEP);
+            let before = particle.position;
             for axis in 0..3 {
                 particle.position[axis] += particle.velocity[axis] * h;
             }
@@ -560,7 +554,7 @@ impl Meta {
                 if squared > 0. {
                     let distance = squared.sqrt();
                     if m.attractor.kill_range > distance {
-                        return false;
+                        return Ok(false);
                     }
                     let t = (distance / m.attractor.range).min(1.);
                     let strength = sample(&m.attractor.strength, t, 0.);
@@ -573,11 +567,21 @@ impl Meta {
             for axis in 0..3 {
                 particle.velocity[axis] = (particle.velocity[axis] + f[axis] * h) * damping;
             }
-            // Floor surfaces never collide off lots (checked when the
-            // component first updates), so their collision step is a no-op.
+            if let Some(floors) = &self.floors {
+                if floors.collide(
+                    &m.environment.surfaces,
+                    before,
+                    &mut particle.position,
+                    &mut particle.velocity,
+                    particle.size * sample(&m.size, particle.age / particle.lifetime, 1.),
+                    rng,
+                )? {
+                    return Ok(false);
+                }
+            }
             remaining -= h;
             if remaining <= 0. {
-                return true;
+                return Ok(true);
             }
         }
     }
@@ -678,7 +682,7 @@ impl Meta {
         let particle = self.spawn(frame, rng, mixer, host)?;
         self.particles.push(particle);
         let index = self.particles.len() - 1;
-        if !self.step(index, age, rng) {
+        if !self.step(index, age, rng)? {
             let particle = self.particles.remove(index);
             self.die(particle, frame, rng, mixer, host)?;
         }
@@ -911,6 +915,7 @@ impl Meta {
                     })
                 });
                 child.pose = child_pose(frame.pose, &transform);
+                child.graph.set_particle_pose(frame.pose, transform);
                 let alpha = sample(&m.alpha, phase, 1.) * self.alpha * particle.alpha;
                 let color = sample_color(&m.color, phase);
                 let rgb: [f32; 3] =
@@ -1148,6 +1153,7 @@ pub(super) mod tests {
             subvisuals: Vec::new(),
             metaparticles,
             sequences,
+            ribbons: Vec::new(),
         }
     }
 

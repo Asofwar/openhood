@@ -6,7 +6,7 @@ use oh_audio::ObjectSounds;
 use oh_formats::swarm::{CommandTarget, ComponentPlacement, ParticleEffect, VisualCommand};
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
-use super::{emitter, meta, sequence};
+use super::{emitter, meta, ribbon, sequence};
 use crate::object_audio::{prepare_swarm_sound, PreparedSwarmSound, SwarmSoundInstance};
 
 /// What a visual graph needs from the scene that owns it.
@@ -17,8 +17,9 @@ pub(super) trait Host {
     fn begin_check(&mut self, name: &str) -> bool;
     /// Forgets a check that failed so the error is reported again.
     fn fail_check(&mut self, name: &str);
-    /// Whether a world point lies on a lot, where building levels can exist.
-    fn on_lot(&self, position: [f32; 3]) -> Result<bool>;
+    /// Lot at a world point. Zero denotes open world.
+    fn lot_at(&self, position: [f32; 3]) -> Result<u64>;
+    fn building(&mut self, lot: u64) -> Result<Option<Arc<super::surface::Building>>>;
 }
 
 /// Resolves a visual started by name (`0x91AC60`). An empty or unknown name
@@ -58,6 +59,7 @@ enum Child {
         voice: Option<SwarmSoundInstance>,
     },
     Meta(Box<meta::Meta>),
+    Ribbon(Box<ribbon::Trail>),
     Sequence(Box<sequence::Sequence>),
 }
 
@@ -136,8 +138,25 @@ pub(super) struct Graph {
     occurrences: Vec<Occurrence>,
     started: bool,
     quality: Option<u8>,
+    /// A metaparticle supplies its own local motion separately from the
+    /// transform of the object that carries the whole trail.
+    particle_pose: Option<(ParticlePose, ParticlePose)>,
     /// Colour and alpha multipliers set by a parent metaparticle (parameters 6 and 5).
     tint: [f32; 4],
+}
+
+/// The symmetric size padding of the draw bounds does not change their centre.
+pub(super) fn bounds_center(mut points: impl Iterator<Item = [f32; 3]>) -> Option<[f32; 3]> {
+    let first = points.next()?;
+    let mut lo = first;
+    let mut hi = first;
+    for p in points {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    Some(std::array::from_fn(|i| (lo[i] + hi[i]) * 0.5))
 }
 
 impl Graph {
@@ -151,6 +170,7 @@ impl Graph {
             source,
             occurrences: Vec::new(),
             started: false,
+            particle_pose: None,
             quality: crate::object_audio::player_quality(b"visualeffects")
                 .and_then(|q| u8::try_from(q).ok()),
             tint: [1.; 4],
@@ -281,6 +301,13 @@ impl Graph {
                             .with_context(|| format!("Swarm metaparticle {index}"))?,
                     ))
                 }
+                CommandTarget::Ribbon(index) => {
+                    frame = compose(parent, local_frame(placement));
+                    Child::Ribbon(Box::new(
+                        ribbon::Trail::new(effect.clone(), index, placement)
+                            .with_context(|| format!("Swarm ribbon {index}"))?,
+                    ))
+                }
                 CommandTarget::Sequence(index) => {
                     ensure!(
                         placement.flags == 0
@@ -368,6 +395,7 @@ impl Graph {
             Child::Particles(emitter) => emitter.is_active(),
             Child::Sound { voice, .. } => voice.is_some(),
             Child::Meta(meta) => meta.is_active(),
+            Child::Ribbon(trail) => trail.is_active(),
             Child::Sequence(sequence) => sequence.is_active(),
         })
     }
@@ -386,6 +414,10 @@ impl Graph {
 
     pub(super) fn set_tint(&mut self, tint: [f32; 4]) {
         self.tint = tint;
+    }
+
+    pub(super) fn set_particle_pose(&mut self, owner: ParticlePose, local: ParticlePose) {
+        self.particle_pose = Some((owner, from_swarm(local)));
     }
 
     pub(super) fn advance(
@@ -437,6 +469,16 @@ impl Graph {
                     };
                     meta.advance(seconds, &frame, view, random, mixer, host)?;
                 }
+                Child::Ribbon(trail) => {
+                    let (owner, local) = self.particle_pose.unwrap_or((pose, IDENTITY));
+                    trail.advance(
+                        seconds,
+                        owner,
+                        compose(local, occurrence.parent),
+                        view,
+                        occurrence.scales,
+                    );
+                }
                 Child::Sequence(sequence) => {
                     sequence.advance(seconds, world, view, random, mixer, host)?;
                 }
@@ -459,6 +501,7 @@ impl Graph {
                 Child::Particles(emitter) => emitter.visit(&self.source, tint, visit),
                 Child::Sound { .. } => {}
                 Child::Meta(meta) => meta.visit(tint, visit),
+                Child::Ribbon(trail) => trail.visit(&self.source, tint, visit),
                 Child::Sequence(sequence) => sequence.visit(tint, visit),
             }
         }
@@ -475,6 +518,7 @@ impl Occurrence {
         match &mut self.child {
             Child::Particles(emitter) => emitter.start(rng),
             Child::Meta(meta) => meta.start(rng),
+            Child::Ribbon(trail) => trail.start(rng),
             Child::Sequence(sequence) => sequence.start(),
             Child::Sound { prepared, voice } if voice.is_none() => {
                 let world = compose(pose.context("unresolved Swarm sound pose")?, self.parent);
@@ -504,6 +548,7 @@ impl Occurrence {
                 }
             }
             Child::Meta(meta) => meta.stop(mode, mixer),
+            Child::Ribbon(trail) => trail.stop(),
             Child::Sequence(sequence) => sequence.stop(mode, mixer),
         }
     }
@@ -609,8 +654,11 @@ pub(super) mod tests {
         fn fail_check(&mut self, name: &str) {
             self.checked.remove(name);
         }
-        fn on_lot(&self, _: [f32; 3]) -> Result<bool> {
-            Ok(false)
+        fn lot_at(&self, _: [f32; 3]) -> Result<u64> {
+            Ok(0)
+        }
+        fn building(&mut self, _: u64) -> Result<Option<Arc<super::super::surface::Building>>> {
+            anyhow::bail!("not on a lot")
         }
     }
 
@@ -655,6 +703,50 @@ pub(super) mod tests {
         assert_eq!(far.sample(IDENTITY, [100., 0., 0.]), Some([2.; 3]));
         assert_eq!(far.sample(IDENTITY, [5000., 0., 0.]), Some([2.; 3]));
         assert_eq!(far.sample(IDENTITY, [10., 0., 0.]), None);
+    }
+
+    #[test]
+    #[ignore = "requires the installed Pets Swarm library"]
+    fn installed_metaparticle_starts_three_independent_sprite_and_trail_graphs() -> Result<()> {
+        let mut host = TestHost {
+            installed: true,
+            ..TestHost::default()
+        };
+        let source = resolve(&mut host, "ep5fleas_buff")?.context("Pets effect")?;
+        let mut random = ParticleRandom::new(31);
+        let mut mixer = ObjectSounds::default();
+        let mut graphs = Vec::new();
+        for _ in 0..3 {
+            let mut graph = Graph::new(source.clone(), &mut host)?;
+            graph.start(&mut mixer, Some(IDENTITY), &mut random)?;
+            graphs.push(graph);
+        }
+        let view = View {
+            eye: [0., 1., -2.],
+            forward: [0., 0., 1.],
+        };
+        let mut seen = [[false; 2]; 3];
+        for _ in 0..300 {
+            for (graph, visible) in graphs.iter_mut().zip(&mut seen) {
+                graph.advance(1. / 60., IDENTITY, view, &mut random, &mut mixer, &mut host)?;
+                graph.visit([1.; 4], &mut |source, drawable| {
+                    assert!(source.textures.contains_key(&drawable.draw.primary));
+                    if let Some(quad) = drawable.ribbon {
+                        assert!(quad.corners.iter().flatten().all(|v| v.is_finite()));
+                        visible[1] |= quad.corners[0] != quad.corners[1]
+                            && quad.colors.iter().any(|rgba| rgba[3] > 0.);
+                    } else {
+                        visible[0] = true;
+                    }
+                });
+            }
+        }
+        assert_eq!(seen, [[true; 2]; 3]);
+        for graph in &mut graphs {
+            graph.stop(true, &mut mixer);
+            assert!(drawables(graph).is_empty());
+        }
+        Ok(())
     }
 
     #[test]

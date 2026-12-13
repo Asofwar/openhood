@@ -10,7 +10,9 @@ pub(super) mod attachment;
 mod emitter;
 mod graph;
 mod meta;
+mod ribbon;
 mod sequence;
+mod surface;
 mod trace;
 
 use oh_world::native_objects::{
@@ -189,6 +191,7 @@ pub(super) struct Scene {
     instances: BTreeMap<u64, Instance>,
     failed_starts: HashMap<u64, String>,
     sources: Sources,
+    buildings: HashMap<u64, Option<Arc<surface::Building>>>,
     /// Names whose visual graphs were built once without error.
     checked: HashSet<String>,
 }
@@ -196,8 +199,9 @@ pub(super) struct Scene {
 /// Loads named visuals for graphs and answers where a point lies.
 struct SceneHost<'a> {
     sources: &'a mut Sources,
+    buildings: &'a mut HashMap<u64, Option<Arc<surface::Building>>>,
     checked: &'a mut HashSet<String>,
-    on_lot: Option<&'a dyn Fn([f32; 3]) -> Option<bool>>,
+    lot_at: Option<&'a dyn Fn([f32; 3]) -> Option<u64>>,
 }
 
 impl graph::Host for SceneHost<'_> {
@@ -222,10 +226,20 @@ impl graph::Host for SceneHost<'_> {
         self.checked.remove(&name.to_ascii_lowercase());
     }
 
-    fn on_lot(&self, position: [f32; 3]) -> Result<bool> {
-        self.on_lot
-            .and_then(|on_lot| on_lot(position))
+    fn lot_at(&self, position: [f32; 3]) -> Result<u64> {
+        self.lot_at
+            .and_then(|lot_at| lot_at(position))
             .context("Swarm point without a resolved lot")
+    }
+
+    fn building(&mut self, lot: u64) -> Result<Option<Arc<surface::Building>>> {
+        if let Some(found) = self.buildings.get(&lot) {
+            return Ok(found.clone());
+        }
+        let package = crate::save_resource_scope::active_package()?.context("missing Swarm lot")?;
+        let found = surface::Building::read(package, lot)?.map(Arc::new);
+        self.buildings.insert(lot, found.clone());
+        Ok(found)
     }
 }
 
@@ -279,8 +293,9 @@ impl Scene {
             } => {
                 let mut host = SceneHost {
                     sources: &mut self.sources,
+                    buildings: &mut self.buildings,
                     checked: &mut self.checked,
-                    on_lot: None,
+                    lot_at: None,
                 };
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.instances.entry(guid)
                 {
@@ -332,13 +347,14 @@ impl Scene {
         seconds: f32,
         world: &NativeObjects,
         mixer: &mut oh_audio::ObjectSounds,
-        on_lot: &dyn Fn([f32; 3]) -> Option<bool>,
+        lot_at: &dyn Fn([f32; 3]) -> Option<u64>,
     ) {
         let Some(eye) = self.view else { return };
         let mut host = SceneHost {
             sources: &mut self.sources,
+            buildings: &mut self.buildings,
             checked: &mut self.checked,
-            on_lot: Some(on_lot),
+            lot_at: Some(lot_at),
         };
         let mut random = PARTICLE_RANDOM
             .lock()
@@ -376,7 +392,7 @@ pub extern "C" fn openhood_visit_particle_frame_v1(
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(visit) = visit else { return -1 };
-    visit_particle_frame(|packet| visit(context, &packet.base.base))
+    visit_particle_frame(false, |packet| visit(context, &packet.base.base.base))
 }
 
 #[allow(unsafe_code)]
@@ -386,7 +402,7 @@ pub extern "C" fn openhood_visit_particle_frame_v2(
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(visit) = visit else { return -1 };
-    visit_particle_frame(|packet| visit(context, &packet.base))
+    visit_particle_frame(false, |packet| visit(context, &packet.base.base))
 }
 
 #[allow(unsafe_code)]
@@ -396,7 +412,17 @@ pub extern "C" fn openhood_visit_particle_frame_v3(
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(visit) = visit else { return -1 };
-    visit_particle_frame(|packet| visit(context, packet))
+    visit_particle_frame(false, |packet| visit(context, &packet.base))
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v4(
+    visit: Option<crate::particle_frame::ParticleVisitorV4>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(visit) = visit else { return -1 };
+    visit_particle_frame(true, |packet| visit(context, packet))
 }
 
 #[allow(unsafe_code)]
@@ -419,23 +445,42 @@ pub extern "C" fn openhood_visit_particle_models_v1(
     }
 }
 
-fn visit_particle_frame(visit: impl Fn(&crate::particle_frame::ParticlePacketV3)) -> isize {
+fn visit_particle_frame(
+    include_ribbons: bool,
+    visit: impl Fn(&crate::particle_frame::ParticlePacketV4),
+) -> isize {
     let Some((sprites, _, incomplete)) = particle_frame() else {
         return -1;
     };
-    for (packet, _keep_textures_alive) in &sprites {
-        visit(packet);
+    let mut count = 0;
+    for (packet, _keep_textures_alive, _) in &sprites {
+        if include_ribbons || packet.ribbon == 0 {
+            visit(packet);
+            count += 1;
+        }
     }
     if incomplete {
         -2
     } else {
-        sprites.len() as isize
+        count
     }
 }
 
+type DrawOrder = (bool, std::cmp::Reverse<u32>);
+
+/// In the supported colour passes, layer one precedes the ordinary alpha
+/// pass. Within a pass the high nibble is the layer and distant draws go first.
+fn draw_order(layer: i16, center: [f32; 3], eye: [f32; 3]) -> DrawOrder {
+    let [x, y, z] = std::array::from_fn(|i| center[i] - eye[i]);
+    let distance = (f64::from(x * x + z * z + y * y) * 100.) as u64;
+    let key = ((layer as u32) << 28).wrapping_add(distance as u32);
+    (layer != 1, std::cmp::Reverse(key))
+}
+
 type SpritePackets = Vec<(
-    crate::particle_frame::ParticlePacketV3,
+    crate::particle_frame::ParticlePacketV4,
     Arc<oh_assets::swarm::LoadedParticleEffect>,
+    DrawOrder,
 )>;
 
 /// A stable copy of the current frame's sprites and model particles, and
@@ -447,6 +492,7 @@ fn particle_frame() -> Option<(
 )> {
     use crate::particle_frame::{
         ParticleModelPacketV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3,
+        ParticlePacketV4,
     };
     let mut snapshot = Vec::new();
     let mut models = Vec::new();
@@ -547,11 +593,20 @@ fn particle_frame() -> Option<(
                     emitter_axes: particle.emitter_axes,
                 };
                 snapshot.push((
-                    ParticlePacketV3 {
-                        base,
-                        attached_to: parent.map_or(0, |p| p.guid),
+                    ParticlePacketV4 {
+                        base: ParticlePacketV3 {
+                            base,
+                            attached_to: parent.map_or(0, |p| p.guid),
+                        },
+                        ribbon: u8::from(particle.ribbon.is_some()),
+                        quad: particle.ribbon.unwrap_or_default(),
                     },
                     Arc::clone(source),
+                    draw_order(
+                        draw.layer,
+                        particle.sort_center,
+                        reader.particle_scene.view?.eye,
+                    ),
                 ));
             }
         }
@@ -566,12 +621,29 @@ fn particle_frame() -> Option<(
     if let Some(groups) = groups {
         trace::report(groups);
     }
+    snapshot.sort_by_key(|(_, _, order)| *order);
     Some((snapshot, models, incomplete))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_pass_precedes_distance_and_groups_retain_their_internal_order() {
+        let points = [[0., 0., 1.], [0., 0., 9.], [0., 0., 1.]];
+        let center = graph::bounds_center(points.into_iter()).unwrap();
+        assert_eq!(center, [0., 0., 5.]);
+        let mut sprites = [
+            (0, center, 1),
+            (0, center, 2),
+            (3, [0.; 3], 3),
+            (0, [0., 0., 6.], 4),
+            (1, [0.; 3], 5),
+        ];
+        sprites.sort_by_key(|(layer, center, _)| draw_order(*layer, *center, [0.; 3]));
+        assert_eq!(sprites.map(|s| s.2), [5, 3, 4, 1, 2]);
+    }
     #[test]
     #[ignore = "uses mounted original Swarm library and textures"]
     fn installed_effect_reaches_the_frame_visitor_and_disposes() -> Result<()> {
@@ -606,9 +678,7 @@ mod tests {
             for _ in 0..120 {
                 reader
                     .particle_scene
-                    .advance(1. / 60., &reader.world, &mut reader.sounds, &|_| {
-                        Some(false)
-                    });
+                    .advance(1. / 60., &reader.world, &mut reader.sounds, &|_| Some(0));
             }
         }
         #[allow(unsafe_code)]
@@ -652,6 +722,17 @@ mod tests {
             visit_v2(context, &packet.base);
         }
         ensure!(openhood_visit_particle_frame_v3(Some(visit_v3), ctx) == count && ok);
+        #[allow(unsafe_code)]
+        extern "C" fn visit_v4(
+            context: *mut std::ffi::c_void,
+            packet: *const crate::particle_frame::ParticlePacketV4,
+        ) {
+            // SAFETY: The packet and the context are borrowed for this call.
+            let (packet, ok) = unsafe { (&*packet, &mut *context.cast::<bool>()) };
+            *ok &= packet.ribbon == 0;
+            visit_v3(context, &packet.base);
+        }
+        ensure!(openhood_visit_particle_frame_v4(Some(visit_v4), ctx) == count && ok);
         ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);
         ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == 0);
         ensure!(super::super::destroy_dynamic(guid) == Some(false));
