@@ -109,6 +109,17 @@ pub struct CatalogMaterials {
     pub geometry: std::sync::Arc<[oh_formats::rcol::mlod::GeometryVariant]>,
 }
 
+impl CatalogMaterials {
+    /// A mesh uses its first matching MTST entry. A zero or unknown name
+    /// selects the base MATD, already carried by the unmodified model.
+    fn overrides(&self, name: u32) -> impl Iterator<Item = &oh_formats::rcol::MaterialVariant> {
+        let mut selected = std::collections::HashSet::new();
+        self.materials.iter().filter(move |entry| {
+            name != 0 && entry.name == name && selected.insert((entry.lod, entry.group))
+        })
+    }
+}
+
 /// Restored Model and VisualState fields, owned by the object's ECS entity.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Appearance {
@@ -665,13 +676,9 @@ impl NativeObjects {
         let Some(bindings) = self.catalog_bindings(owner) else {
             return false;
         };
-        let mut selected = bindings
-            .materials
-            .iter()
-            .filter(|v| v.name == name)
-            .peekable();
-        selected.peek().is_some()
-            && selected.all(|v| v.textures.iter().all(|t| has_texture(t.texture)))
+        bindings
+            .overrides(name)
+            .all(|v| v.textures.iter().all(|t| has_texture(t.texture)))
     }
 
     pub fn can_bind_geometry(&self, owner: u64, name: u32) -> bool {
@@ -823,16 +830,9 @@ impl NativeObjects {
                 };
                 match message.action {
                     SceneAction::Material(name) => {
-                        let groups: Vec<_> = variants
-                            .materials
-                            .iter()
-                            .filter(|v| v.name == name)
-                            .cloned()
-                            .collect();
-                        if groups.is_empty() {
-                            continue;
-                        }
-                        draw.bound_materials = groups;
+                        // Replace the complete selection so a missing name on any
+                        // mesh also releases its previous override.
+                        draw.bound_materials = variants.overrides(name).cloned().collect();
                     }
                     SceneAction::Geometry(name) => {
                         let groups: Vec<_> = variants
