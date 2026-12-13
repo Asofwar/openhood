@@ -31,12 +31,10 @@ fn overlay_alpha_is_per_owner_and_does_not_change_the_base_texture() -> Result<(
     assert!(base == draw(None)?);
     let mut sides = [0; 2];
     let mut blended = 0;
-    for (index, ((a, b), c)) in base
-        .chunks_exact(4)
-        .zip(half.chunks_exact(4))
-        .zip(solid.chunks_exact(4))
-        .enumerate()
-    {
+    let (base, _) = base.as_chunks::<4>();
+    let (half, _) = half.as_chunks::<4>();
+    let (solid, _) = solid.as_chunks::<4>();
+    for (index, ((a, b), c)) in base.iter().zip(half).zip(solid).enumerate() {
         if a != c {
             sides[index % 128 / 64] += 1;
             // The source is linearized before interpolation and gamma-corrected after lighting.
@@ -189,9 +187,11 @@ fn installed_scratch_and_reset_match_each_furniture_lod() -> Result<()> {
         let (reset, reused) = draw(false)?;
         assert!(marked == again && base == reset);
         assert_eq!((repeat, reused), (0, 0));
-        let changed = base
-            .chunks_exact(4)
-            .zip(marked.chunks_exact(4))
+        let (before, _) = base.as_chunks::<4>();
+        let (after, _) = marked.as_chunks::<4>();
+        let changed = before
+            .iter()
+            .zip(after)
             .filter(|(a, b)| a[..3] != b[..3])
             .count();
         eprintln!("model {model} lod {index} changed {changed} uploads {uploads} repeat {repeat} reset {reused}");
