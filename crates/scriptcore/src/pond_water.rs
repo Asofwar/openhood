@@ -32,11 +32,12 @@ pub(crate) fn pond_at(
     point: [f32; 2],
     skip_bridges: bool,
 ) -> Option<usize> {
-    let ground = world.ground(point).unwrap_or(NO_WATER);
-    let pond = world
-        .ponds()
-        .iter()
-        .position(|pond| pond.water_at(point) && pond.water_level > ground)?;
+    let mut ground = None;
+    let pond = world.ponds().iter().position(|pond| {
+        pond.water_at(point)
+            && pond.water_level
+                > *ground.get_or_insert_with(|| world.ground(point).unwrap_or(NO_WATER))
+    })?;
     (!(skip_bridges && world.under_bridge(point))).then_some(pond)
 }
 
@@ -44,6 +45,17 @@ pub(crate) fn pond_at(
 /// bridges.
 pub(crate) fn pond_level(world: &impl WaterWorld, point: [f32; 2]) -> Option<f32> {
     pond_at(world, point, true).map(|pond| world.ponds()[pond].water_level)
+}
+
+/// The sea uses terrain height, including fountain surfaces. A world pond
+/// uses the underlying floor and leaves out water below road bridges.
+pub(crate) fn terrain_water(world: &impl WaterWorld, point: [f32; 2], height: f32) -> Option<i32> {
+    const SEA: i32 = 2;
+    const WORLD_POND: i32 = 8;
+    if world.sea_level().is_some_and(|sea| sea > height) {
+        return Some(SEA);
+    }
+    pond_at(world, point, true).map(|_| WORLD_POND)
 }
 
 /// Whether the point is under the sea or in a pond, bridges included.
@@ -119,6 +131,24 @@ mod tests {
         fn under_bridge(&self, _: [f32; 2]) -> bool {
             self.bridge
         }
+    }
+
+    #[test]
+    fn terrain_checks_the_sea_strictly_before_ponds_and_excludes_bridges() {
+        let mut lake = Lake {
+            ponds: vec![pond([0, 0, 20, 20], 12.)],
+            bridge: false,
+        };
+        let point = [5., 5.];
+        assert_eq!(terrain_water(&lake, point, 4.9), Some(2));
+        assert_eq!(terrain_water(&lake, point, 5.), Some(8));
+        assert_eq!(terrain_water(&lake, [21., 5.], 10.), None);
+        lake.bridge = true;
+        assert_eq!(terrain_water(&lake, point, 4.9), Some(2));
+        assert_eq!(terrain_water(&lake, point, 10.), None);
+        lake.bridge = false;
+        lake.ponds[0].water_level = 10.;
+        assert_eq!(terrain_water(&lake, point, 10.), None);
     }
 
     #[test]

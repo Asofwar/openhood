@@ -23,7 +23,22 @@ pub(crate) struct SavedWater<'a> {
     pub(crate) footprints: &'a HashMap<u64, ObjectFootprint>,
 }
 
-impl SavedWater<'_> {
+impl<'a> SavedWater<'a> {
+    pub(super) fn new(
+        reader: &'a super::Reader,
+        routing: &'a SavedWorldRouting,
+        package: Option<&'a Package>,
+    ) -> Self {
+        Self {
+            global: reader.global_object_group,
+            lots: &reader.lot_ids,
+            routing,
+            package,
+            objects: &reader.world,
+            footprints: &reader.footprints,
+        }
+    }
+
     /// Whether the bridge object's footprint, placed at the object's pose,
     /// holds the point; `false` when the object or its footprint is missing.
     fn footprint_holds(&self, guid: u64, [x, z]: [f32; 2]) -> bool {
@@ -139,14 +154,7 @@ pub(crate) fn with_water<T>(query: impl FnOnce(&SavedWater<'_>) -> T) -> Option<
     let package = crate::save_resource_scope::active_package().ok()?;
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
-    let water = SavedWater {
-        global: reader.global_object_group,
-        lots: &reader.lot_ids,
-        routing: reader.routing.as_ref()?,
-        package: package.as_deref(),
-        objects: &reader.world,
-        footprints: &reader.footprints,
-    };
+    let water = SavedWater::new(reader, reader.routing.as_ref()?, package.as_deref());
     Some(query(&water))
 }
 

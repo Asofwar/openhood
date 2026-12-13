@@ -2552,10 +2552,27 @@ fn terrain_type_at(
         )
         .ok()?;
     }
-    world_terrain_type(
-        level,
-        routing.heightmap.sample_height(x, z),
-        routing.sea_level?,
+    if level == 0 {
+        let water = ponds::SavedWater::new(reader, routing, package);
+        let height = routing
+            .heightmap
+            .sample_height(x, z)
+            .unwrap_or(OUTSIDE_WORLD_HEIGHT);
+        if let Some(kind) = crate::pond_water::terrain_water(&water, [x, z], height) {
+            return Some(kind);
+        }
+    }
+    // The road query excludes sidewalks and standalone footpaths.
+    Some(
+        if routing
+            .roads
+            .as_ref()
+            .is_some_and(|roads| roads.on_road([x, z]))
+        {
+            TERRAIN_ROAD
+        } else {
+            TERRAIN_WORLD
+        },
     )
 }
 
@@ -2755,24 +2772,11 @@ pub(crate) fn lot_main_entrance(lot: u64) -> Option<[f32; 3]> {
 
 #[cfg(native_stubs)]
 const TERRAIN_WORLD: i32 = 1;
-#[cfg(any(native_stubs, test))]
-const TERRAIN_SEA: i32 = 2;
+#[cfg(native_stubs)]
+const TERRAIN_ROAD: i32 = 4;
 /// The terrain height of a point outside the world (`0x1078624`).
-#[cfg(any(native_stubs, test))]
+#[cfg(native_stubs)]
 const OUTSIDE_WORLD_HEIGHT: f32 = -100.;
-
-/// The off-lot part of `0x789890` that OpenHood reproduces. On level 0 a
-/// point whose terrain lies below the sea level is sea (`0x7898D4`); off lots
-/// the terrain is the world heightmap (`0xC6A50A`), and outside the world it
-/// is -100. World ponds (`0xC60E70`), roads (`0xB87D30`) and plain world
-/// ground are not modelled yet.
-#[cfg(any(native_stubs, test))]
-fn world_terrain_type(level: i32, height: Option<f32>, sea_level: f32) -> Option<i32> {
-    if level != 0 {
-        return None;
-    }
-    (sea_level > height.unwrap_or(OUTSIDE_WORLD_HEIGHT)).then_some(TERRAIN_SEA)
-}
 
 #[cfg(native_stubs)]
 type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
@@ -7181,14 +7185,116 @@ mod tests {
         );
     }
 
+    #[cfg(native_stubs)]
     #[test]
-    fn terrain_below_the_sea_level_off_lots_is_sea() {
-        assert_eq!(world_terrain_type(0, Some(9.5), 10.1), Some(TERRAIN_SEA));
-        // Outside the heightmap the terrain is far below any sea.
-        assert_eq!(world_terrain_type(0, None, 10.1), Some(TERRAIN_SEA));
-        // Land and upper levels need data OpenHood does not model.
-        assert_eq!(world_terrain_type(0, Some(10.1), 10.1), None);
-        assert_eq!(world_terrain_type(1, Some(9.5), 10.1), None);
+    #[ignore = "requires the Aurora Skies save and installed world"]
+    fn an_aurora_sidewalk_can_be_a_route_goal_when_roads_are_forbidden() -> anyhow::Result<()> {
+        use crate::save_slot::IndexedSaveSlot;
+        use crate::saved_world_routing::SavedWorldRouting;
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").unwrap();
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let routing = SavedWorldRouting::open(&slot)?;
+        let point = [1428.8386, 1519.505];
+        let roads = routing.roads.as_ref().unwrap();
+        assert!(roads.on_sidewalk(point, true));
+        assert!(!roads.on_road(point));
+        let _guard = super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = super::SavedNativeReader::mount(
+            oh_world::native_objects::NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            0x99,
+            vec![],
+            Default::default(),
+            Some(routing),
+        )?;
+        let kind = {
+            let readers = super::READERS.lock().unwrap();
+            super::terrain_type_at(
+                readers.active.as_ref().unwrap(),
+                Some(slot.active_world()),
+                point[0],
+                point[1],
+                0,
+            )
+        };
+        assert_eq!(kind, Some(1));
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn terrain_off_lots_distinguishes_water_driving_lanes_and_sidewalks() {
+        use oh_formats::world_roads::{Spline, WorldRoads};
+        let mut routing = crate::saved_world_routing::routing_fixture(0, false);
+        let ground = routing.heightmap.sample_height(8., 7.).unwrap();
+        routing.sea_level = Some(ground);
+        routing.roads = Some(crate::road_network::Roads::new(WorldRoads {
+            roads: vec![Spline {
+                points: [[2., 7.], [6., 7.], [10., 7.], [14., 7.]],
+                texture_set: 0,
+                flag: false,
+                flag_b: false,
+                flag_c: false,
+                links: vec![],
+            }],
+            version: 13,
+            ..Default::default()
+        }));
+        assert!(routing.roads.as_ref().unwrap().on_sidewalk([8., 12.], true));
+        let _guard = super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = super::SavedNativeReader::mount(
+            oh_world::native_objects::NativeObjects::from_saved([]).unwrap(),
+            [],
+            vec![],
+            0x99,
+            vec![],
+            Default::default(),
+            Some(routing),
+        )
+        .unwrap();
+        let at = |x, z, level| {
+            let readers = super::READERS.lock().unwrap();
+            super::terrain_type_at(readers.active.as_ref().unwrap(), None, x, z, level)
+        };
+        let set_sea = |sea| {
+            let mut readers = super::READERS.lock().unwrap();
+            readers
+                .active
+                .as_mut()
+                .unwrap()
+                .routing
+                .as_mut()
+                .unwrap()
+                .sea_level = sea;
+        };
+        assert_eq!(at(8., 7., 0), Some(4));
+        // Beyond both the heightmap and the width of the road.
+        assert_eq!(at(-10., 7., 0), Some(2));
+        assert_eq!(at(-10., 7., 1), Some(1));
+        set_sea(Some(ground + 1.));
+        assert_eq!(at(8., 7., 0), Some(2));
+        assert_eq!(at(8., 7., -1), Some(4));
+        set_sea(None);
+        assert_eq!(at(8., 7., 0), Some(4));
+        // Five metres from the road axis is a sidewalk.
+        assert_eq!(at(8., 12., 0), Some(1));
+        {
+            let mut readers = super::READERS.lock().unwrap();
+            readers
+                .active
+                .as_mut()
+                .unwrap()
+                .routing
+                .as_mut()
+                .unwrap()
+                .roads = None;
+        }
+        assert_eq!(at(8., 7., 0), Some(1));
     }
 
     #[test]
