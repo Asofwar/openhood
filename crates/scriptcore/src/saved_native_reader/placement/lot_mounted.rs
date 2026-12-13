@@ -3,7 +3,7 @@
 use super::{
     lot::{facings, LotSearch, Rooms},
     mounted::{angle_step, draw_facing, Request},
-    Unsupported, BRIDGES, ROUTABLE, SIDEWALKS, STREETS,
+    PlacementSubject, PlacementTest, Unsupported, BRIDGES, ROUTABLE, SIDEWALKS, STREETS,
 };
 use crate::{
     route_search::{
@@ -15,7 +15,7 @@ use crate::{
     saved_native_reader::{ground_height, Reader, READERS},
 };
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot, objd, types};
+use oh_formats::{lot, types};
 use oh_world::native_objects::NativeObjectState;
 use std::{cell::OnceCell, collections::HashSet};
 
@@ -40,7 +40,7 @@ pub(super) struct Placement {
     level: i32,
     heading: f32,
     base: u32,
-    sim_outline: bool,
+    subject: PlacementSubject,
     tiles: LotSearch,
     rooms: Rooms,
     walls: OnceCell<Result<HashSet<[i32; 2]>, Unsupported>>,
@@ -72,57 +72,6 @@ fn diagonals(package: &Package, id: u64, level: i32) -> Result<HashSet<[i32; 2]>
         }
     }
     Ok(tiles)
-}
-
-/// Only Sims get a fallback area without a Footprint component. A model's
-/// visual bounds do not create a placement area on a lot.
-fn ordinary_subject(reader: &Reader, subject: &NativeObjectState) -> Result<(), Unsupported> {
-    if subject.spatial.tree
-        || subject.spatial.footprint
-        || reader.footprints.contains_key(&subject.guid)
-        || reader.world.children(subject.guid).next().is_some()
-    {
-        return Err(Unsupported);
-    }
-    let key = subject
-        .catalog
-        .filter(|key| key.type_id == types::OBJD)
-        .ok_or(Unsupported)?;
-    let data = crate::object_factory::saved_or_catalog(key)
-        .map_err(|_| Unsupported)?
-        .ok_or(Unsupported)?;
-    let profile = objd::parse(&data).map_err(|_| Unsupported)?;
-    let ordinary = if subject.spatial.sim {
-        profile.object_flags == 2 && matches!(profile.movement_flags, 0 | 0x1c)
-    } else {
-        subject.spatial.model
-            && !subject.spatial.steering
-            && !subject.spatial.effect
-            && profile.object_flags == 0
-            && profile.movement_flags == 0
-    };
-    if !ordinary
-        || profile.secondary_flags != 0
-        || profile.wall_placement != 0
-        || !profile.wall_cutouts.is_empty()
-        || profile.placement_masks != 0
-        || profile.build_categories != 0
-    {
-        return Err(Unsupported);
-    }
-    Ok(())
-}
-
-fn outline([x, z]: [f32; 2], angle: f32) -> [[f32; 2]; 8] {
-    let (s, c) = f64::from(angle).sin_cos();
-    let (s, c) = (s as f32, c as f32);
-    let mut t = 0f32;
-    std::array::from_fn(|_| {
-        let (v, u) = f64::from(t).sin_cos();
-        t += std::f32::consts::FRAC_PI_4;
-        let (u, v) = ((u * 0.25) as f32, (v * 0.25) as f32);
-        [u * c + v * s + x, v * c - u * s + z]
-    })
 }
 
 impl Placement {
@@ -173,7 +122,7 @@ impl Placement {
         else {
             return Ok(None);
         };
-        ordinary_subject(reader, subject)?;
+        let profile = PlacementSubject::new(reader, subject.guid)?;
         let angle = world.placement_angle(subject.guid, lot.id, frame.heading)?;
         let base = (angle / angle_step()).round_ties_even() as i32 as u32 & 7;
         Ok(Some(Self {
@@ -181,7 +130,7 @@ impl Placement {
             level,
             heading: frame.heading,
             base,
-            sim_outline: subject.spatial.sim,
+            subject: profile,
             tiles,
             rooms,
             walls: OnceCell::new(),
@@ -255,7 +204,7 @@ impl Placement {
             let [x, z] = tile.map(|v| v as f32);
             let square = [[x, z], [x + 1., z], [x + 1., z + 1.], [x, z + 1.]];
             if request.flags & CHECK_TILE != 0
-                && world.sim_placement_blocked(self.lot, &square, level, true)?
+                && world.sim_placement_blocked(self.lot, &square, level, true, |_| false)?
             {
                 continue;
             }
@@ -293,7 +242,17 @@ impl Placement {
                 draw_facing(true),
             ) {
                 let angle = facing as f32 * angle_step();
-                if !self.sim_outline {
+                let test = PlacementTest {
+                    lot: self.lot,
+                    local: centre,
+                    level,
+                    angle,
+                    ignored: &[],
+                };
+                if !self.subject.can_place(&world, test)? {
+                    continue;
+                }
+                if !self.subject.sim_outline {
                     // The validator gets the unadjusted floor. The returned
                     // position includes the platform offset for plain models.
                     let lift = if lot.deck.fountain(centre, level)? {
@@ -307,18 +266,13 @@ impl Placement {
                         lift,
                     }));
                 }
-                if !lot.placement_floor(tile, level)? {
-                    break;
-                }
-                if lot.in_pool(point, level - 1)? || lot.deck.fountain(centre, level)? {
-                    return Err(Unsupported);
-                }
-                let shape = outline(centre, angle);
-                if world.sim_placement_blocked(self.lot, &shape, level, false)? {
-                    continue;
-                }
                 if !routable
-                    || world.placement_shape_clear(self.lot, level, request.object, &shape)?
+                    || world.placement_shape_clear(
+                        self.lot,
+                        level,
+                        request.object,
+                        &test.outline(),
+                    )?
                 {
                     return Ok(Some(Probe {
                         position,

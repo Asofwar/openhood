@@ -204,6 +204,16 @@ impl FootprintState {
             .map(|(shape, _)| shape.points.as_slice())
     }
 
+    /// The Sim fallback is used only when neither list contains an
+    /// enabled placement area, regardless of registration or floor.
+    #[cfg(native_stubs)]
+    pub(crate) fn has_placement_area(&self) -> bool {
+        const REQUIRED: u32 = AREA_ENABLED | 1;
+        self.lists
+            .iter()
+            .any(|list| list.states.iter().any(|flags| flags & REQUIRED == REQUIRED))
+    }
+
     /// Slope exemptions apply only when at least one active placement
     /// area exists and every such area has the requested surface flag.
     pub(crate) fn all_placement_surfaces(&self, mask: u32) -> bool {
