@@ -304,6 +304,8 @@ mod photo;
 mod physics_bodies;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod placement;
+#[cfg(native_stubs)]
+pub(crate) mod placement_pqi;
 #[cfg(any(native_stubs, test))]
 mod plant_bounds;
 #[cfg(any(native_stubs, test))]

@@ -12,18 +12,45 @@ pub(super) struct Actor {
     moving: Vec<Result<IndexItem, Unsupported>>,
 }
 
-/// The steering list only contributes active followers. The request has
-/// no ignore list and the subject never obstructs its own placement.
+/// The steering list only contributes active followers. The subject never
+/// obstructs its own placement.
 fn others(
     subject: u64,
+    ignored: &[u64],
     active: impl IntoIterator<Item = u64>,
     mut lookup: impl FnMut(u64) -> Result<Option<IndexItem>, Unsupported>,
 ) -> Vec<Result<IndexItem, Unsupported>> {
     active
         .into_iter()
-        .filter(|&owner| owner != subject)
+        .filter(|&owner| owner != subject && !ignored.contains(&owner))
         .filter_map(|owner| lookup(owner).transpose())
         .collect()
+}
+
+#[cfg(native_stubs)]
+fn body(reader: &super::super::Reader, owner: u64) -> Result<Option<IndexItem>, Unsupported> {
+    // A component receives its spatial body on insertion into a group.
+    if super::super::manager_of_object(reader, owner) == Some(0) {
+        return Ok(None);
+    }
+    reader.shape_for_ray(owner)
+}
+
+#[cfg(native_stubs)]
+pub(in crate::saved_native_reader) fn followers_allow(
+    reader: &super::super::Reader,
+    subject: u64,
+    ignored: &[u64],
+    place: RoadPlace,
+    bounds: Option<slope::Bounds>,
+) -> Result<bool, Unsupported> {
+    let moving = others(
+        subject,
+        ignored,
+        reader.routes.followers.keys().copied(),
+        |id| body(reader, id),
+    );
+    clear(place, bounds, &moving)
 }
 
 impl Actor {
@@ -33,7 +60,7 @@ impl Actor {
         world: &crate::route_search::world::SavedSearchWorld<'_>,
         object: u64,
     ) -> Result<Option<Self>, Unsupported> {
-        use super::super::{manager_of_object, sight};
+        use super::super::sight;
         if object == 0 {
             return Ok(None);
         }
@@ -54,20 +81,15 @@ impl Actor {
         } else {
             None
         };
-        // A component receives its spatial body on insertion into a group.
-        let body = |owner| {
-            if manager_of_object(reader, owner) == Some(0) {
-                return Ok(None);
-            }
-            reader.shape_for_ray(owner)
-        };
-        let radius = body(object)?.map_or(1., |item| item.bound_squared.sqrt());
+        let radius = body(reader, object)?.map_or(1., |item| item.bound_squared.sqrt());
         Ok(Some(Self {
             bounds,
             limit: slope::limit(reader, world, subject)?,
             location: subject.location.is_some(),
             radius,
-            moving: others(object, reader.routes.followers.keys().copied(), body),
+            moving: others(object, &[], reader.routes.followers.keys().copied(), |id| {
+                body(reader, id)
+            }),
         }))
     }
 
@@ -87,22 +109,30 @@ impl Actor {
             }
         }
 
-        let mut center = place.position;
-        let mut half = [1.; 3];
-        if let Some([low, high]) = self.bounds {
-            half = std::array::from_fn(|i| (high[i] - low[i]) * 0.5);
-            center[1] += half[1];
-        }
-        let mut result = Ok(true);
-        for other in &self.moving {
-            match other {
-                Ok(body) if body.overlaps_box(half, center, place.rotation) => return Ok(false),
-                Ok(_) => {}
-                Err(Unsupported) => result = Err(Unsupported),
-            }
-        }
-        result
+        clear(place, self.bounds, &self.moving)
     }
+}
+
+fn clear(
+    place: RoadPlace,
+    bounds: Option<slope::Bounds>,
+    moving: &[Result<IndexItem, Unsupported>],
+) -> Result<bool, Unsupported> {
+    let mut center = place.position;
+    let mut half = [1.; 3];
+    if let Some([low, high]) = bounds {
+        half = std::array::from_fn(|i| (high[i] - low[i]) * 0.5);
+        center[1] += half[1];
+    }
+    let mut result = Ok(true);
+    for other in moving {
+        match other {
+            Ok(body) if body.overlaps_box(half, center, place.rotation) => return Ok(false),
+            Ok(_) => {}
+            Err(Unsupported) => result = Err(Unsupported),
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -142,12 +172,13 @@ mod tests {
     }
 
     #[test]
-    fn ignore_the_subject_and_followers_without_a_body() {
+    fn ignore_the_subject_excluded_guids_and_followers_without_a_body() {
         let mut actor = subject();
-        actor.moving = others(3, [3, 4, 5], |owner| match owner {
+        let excluded = (1 << 40) + 5;
+        actor.moving = others(3, &[excluded], [3, 4, 5, excluded], |owner| match owner {
             4 => Ok(None),
             5 => Ok(Some(body([0., 0., 0.]))),
-            _ => panic!("queried the subject as a moving obstacle"),
+            _ => panic!("queried an excluded follower"),
         });
         assert_eq!(actor.moving.len(), 1);
         assert_eq!(free(&actor, PLACE), Ok(true));
