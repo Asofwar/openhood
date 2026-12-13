@@ -12,6 +12,7 @@ use crate::{sky_time::SkyTimes, world_name::WorldIdentity};
 struct SavedWorld {
     package: Arc<Package>,
     entries: HashMap<Tgi, usize>,
+    photos: HashMap<Tgi, Arc<[u8]>>,
     identity: Option<WorldIdentity>,
     sky_times: Option<SkyTimes>,
     /// File name of the package the world was read from, as TS3W's resource
@@ -58,6 +59,7 @@ pub(crate) fn mount_saved_world(
         *mounted = Some(SavedWorld {
             package,
             entries,
+            photos: HashMap::new(),
             identity,
             sky_times,
             file_name: None,
@@ -110,7 +112,7 @@ pub(crate) fn contains(key: &Tgi) -> bool {
     SAVED_WORLD.lock().is_ok_and(|mounted| {
         mounted
             .as_ref()
-            .is_some_and(|world| world.entries.contains_key(key))
+            .is_some_and(|world| world.entries.contains_key(key) || world.photos.contains_key(key))
     }) || saved_outfit(key).is_some()
 }
 
@@ -190,6 +192,7 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
                 world
                     .entries
                     .keys()
+                    .chain(world.photos.keys())
                     .filter(|key| key.type_id == type_id)
                     .copied()
                     .collect()
@@ -207,6 +210,27 @@ pub(crate) fn active_package() -> Result<Option<Arc<Package>>> {
     Ok(mounted.as_ref().map(|world| Arc::clone(&world.package)))
 }
 
+/// Publish the complete image atomically in the world that requested it.
+#[cfg(native_stubs)]
+pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, bytes: Vec<u8>) -> Result<Tgi> {
+    let data = Arc::from(bytes);
+    let mut mounted = SAVED_WORLD
+        .lock()
+        .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
+    let world = mounted
+        .as_mut()
+        .filter(|world| Arc::ptr_eq(&world.package, package))
+        .context("photo capture world was unloaded")?;
+    while world.entries.contains_key(&key)
+        || world.photos.contains_key(&key)
+        || crate::resources::installed_resource_exists(&key) == Some(true)
+    {
+        key.instance = key.instance.wrapping_add(1);
+    }
+    world.photos.insert(key, data);
+    Ok(key)
+}
+
 /// Reads an exact saved resource without holding the mount lock during decoding or inspection.
 pub(crate) fn with_resource<R>(
     key: &Tgi,
@@ -216,6 +240,14 @@ pub(crate) fn with_resource<R>(
         let mounted = SAVED_WORLD
             .lock()
             .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
+        if let Some(photo) = mounted
+            .as_ref()
+            .and_then(|world| world.photos.get(key))
+            .cloned()
+        {
+            drop(mounted);
+            return read(&photo).map(Some);
+        }
         mounted.as_ref().and_then(|world| {
             world
                 .entries
@@ -264,6 +296,9 @@ pub(crate) mod tests {
 
     #[test]
     fn mounts_exact_resources_exclusively_and_releases_on_all_outcomes() -> Result<()> {
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         assert!(!contains(&KEY));
         assert_eq!(with_resource(&KEY, |_| Ok(()))?, None);
 

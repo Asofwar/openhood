@@ -177,6 +177,7 @@ pub fn read_image(vfs: &Vfs, key: Tgi, textures: TextureOptions) -> Result<Prepa
     read_texture(vfs, key, textures)
 }
 
+#[derive(Clone)]
 struct Placement {
     native_id: Option<u64>,
     allow_hiding: bool,
@@ -325,6 +326,7 @@ struct SceneImage {
     next_frame: Option<Duration>,
 }
 
+#[derive(Clone)]
 struct ImageRequest {
     handle: Handle<ObjectImage>,
     started: Option<Instant>,
@@ -360,6 +362,7 @@ impl ObjectFrame {
 }
 
 /// Object placements, shared resource leases, and stable LOD state for one lot.
+#[derive(Clone)]
 pub struct LotObjects {
     clock_bindings: ClockBindings,
     placements: Vec<Placement>,
@@ -432,6 +435,29 @@ impl LotObjects {
     pub(super) fn pick_owner(&self, index: usize) -> Option<(u64, u32)> {
         let placement = self.placements.get(index)?;
         Some((placement.native_id.unwrap_or_default(), placement.level))
+    }
+
+    /// Inspect resident models without culling against the last camera or
+    /// requesting another asset. Keep each model pinned through the callback.
+    pub(super) fn visit_models(
+        &self,
+        mut visit: impl FnMut(Option<u64>, u32, Instance, &oh_render::preview::PreparedMesh),
+    ) {
+        for placement in &self.placements {
+            let Some(handle) = self.models.get(&placement.key) else {
+                continue;
+            };
+            if let AssetState::Ready(model) = handle.state() {
+                if let Some(lod) = model.lods.get(placement.lod.unwrap_or_default()) {
+                    visit(
+                        placement.native_id,
+                        placement.level,
+                        placement.transform,
+                        &lod.mesh,
+                    );
+                }
+            }
+        }
     }
 
     pub(super) fn set_focus_visibility(&mut self, visible: bool) {

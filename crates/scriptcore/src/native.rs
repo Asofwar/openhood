@@ -256,13 +256,11 @@ pub(crate) unsafe fn route_slot_hashes(buffer: *const core::ffi::c_void) -> Opti
     unsafe { counted_array(buffer) }.flatten()
 }
 
-/// Reads the optional exclusion list. Its count measures GUIDs, not 32-bit words.
+/// Reads a counted list of object GUIDs for a routing exclusion or photo.
 ///
 /// # Safety
 /// A non-null pointer must reference a count followed by that many packed u64s.
-pub(crate) unsafe fn ignored_object_ids(
-    buffer: *const core::ffi::c_void,
-) -> Option<Option<Vec<u64>>> {
+pub(crate) unsafe fn object_ids(buffer: *const core::ffi::c_void) -> Option<Option<Vec<u64>>> {
     unsafe { counted_array(buffer) }
 }
 
@@ -614,15 +612,15 @@ mod tests {
         // SAFETY: every positive count has that many complete u64s.
         unsafe {
             assert_eq!(
-                super::ignored_object_ids(data.as_ptr().cast()),
+                super::object_ids(data.as_ptr().cast()),
                 Some(Some(ids.to_vec()))
             );
-            assert_eq!(super::ignored_object_ids(std::ptr::null()), Some(None));
+            assert_eq!(super::object_ids(std::ptr::null()), Some(None));
             assert_eq!(
-                super::ignored_object_ids([0_i32].as_ptr().cast()),
+                super::object_ids([0_i32].as_ptr().cast()),
                 Some(Some(vec![]))
             );
-            assert_eq!(super::ignored_object_ids([-1_i32].as_ptr().cast()), None);
+            assert_eq!(super::object_ids([-1_i32].as_ptr().cast()), None);
         }
     }
 
