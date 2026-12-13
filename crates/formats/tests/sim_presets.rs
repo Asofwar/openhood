@@ -297,8 +297,22 @@ fn tgi(bytes: &mut Vec<u8>, key: Tgi) {
     bytes.extend(key.instance.to_le_bytes());
 }
 
+fn builder_part(key: Tgi, preset: Vec<u16>) -> presets::BuilderPart {
+    let null = Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    };
+    presets::BuilderPart {
+        key,
+        category: 3,
+        preset,
+        materials: [[null; 2]; 5],
+    }
+}
+
 fn cached<'a>(
-    parts: &'a [(Tgi, u32, Vec<u16>)],
+    parts: &'a [presets::BuilderPart],
     face_blends: &'a [(Tgi, f32)],
 ) -> presets::BuilderOutfit<'a> {
     presets::BuilderOutfit {
@@ -321,7 +335,10 @@ fn cached<'a>(
 fn builder_outfit_roundtrips_the_wide_directory_and_empty_xml_slots() {
     let part = key(types::CASP, 11);
     let xml: Vec<_> = "<preset value='Ω🌱'/>".encode_utf16().collect();
-    let parts = [(part, 3, xml.clone()), (part, 3, Vec::new())];
+    let parts = [
+        builder_part(part, xml.clone()),
+        builder_part(part, Vec::new()),
+    ];
     let blends = [(key(types::FACE, 5), 0.0), (key(types::PET_BLEND, 7), -0.5)];
     let source = cached(&parts, &blends);
     let bytes = source.encode().unwrap();
@@ -366,18 +383,46 @@ fn builder_outfit_roundtrips_the_wide_directory_and_empty_xml_slots() {
 }
 
 #[test]
+fn builder_outfit_keeps_both_channels_and_distinct_groups_in_atlas_order() {
+    let mut slot = builder_part(key(types::CASP, 8), Vec::new());
+    let main = key(types::TXTC, 7);
+    let specular = Tgi {
+        group: main.group + 1,
+        ..main
+    };
+    let overlay = key(types::TXTF, 7);
+    slot.materials[1] = [main, specular];
+    slot.materials[2][0] = overlay;
+    slot.materials[4][1] = main;
+    let bytes = cached(&[slot], &[]).encode().unwrap();
+    let parsed = presets::parse_simo(&bytes).unwrap();
+    assert_eq!(
+        parsed.parts[0].material_pairs,
+        [
+            [None, None],
+            [Some(main), Some(specular)],
+            [Some(overlay), None],
+            [None, None],
+            [None, Some(main)]
+        ]
+    );
+    let table = 8 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[table..table + 2], &6u16.to_le_bytes());
+}
+
+#[test]
 fn builder_outfit_checks_counts_and_uses_indices_beyond_one_byte() {
     let mut parts = (0..255)
-        .map(|i| (key(types::CASP, i), 1, Vec::new()))
+        .map(|i| builder_part(key(types::CASP, i), Vec::new()))
         .collect::<Vec<_>>();
     let mut blends = (0..255)
         .map(|i| (key(types::FACE, i), 0.25))
         .collect::<Vec<_>>();
     let bytes = cached(&parts, &blends).encode().unwrap();
     let value = presets::parse_simo(&bytes).unwrap();
-    assert_eq!(value.parts[254].key, Some(parts[254].0));
+    assert_eq!(value.parts[254].key, Some(parts[254].key));
     assert_eq!(value.face_blends[254].key, Some(blends[254].0));
-    parts.push(parts[0].clone());
+    parts.push(builder_part(parts[0].key, Vec::new()));
     blends.push(blends[0]);
     assert!(cached(&parts, &[]).encode().is_err());
     assert!(cached(&[], &blends).encode().is_err());

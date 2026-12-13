@@ -6,7 +6,7 @@ use oh_formats::types;
 use super::{hair, with};
 use crate::{
     game_locale::string_key,
-    outfit_cache::{self, Outfit},
+    outfit_cache::{self, Outfit, Part},
     resources::{self, managed_key, managed_key_bytes},
 };
 
@@ -42,7 +42,7 @@ fn publish(
     category: impl Fn(Tgi) -> Option<u32>,
 ) -> Result<Option<Tgi>> {
     // Keep resource lookups and registration outside the builder lock.
-    let Some((surface, mut parts, face_blends)) = with(handle, |b| {
+    let Some((surface, mut parts, face_blends, _preset_refs)) = with(handle, |b| {
         let surface = hair::resolve(b.hair_colors).map(|hair_colors| Outfit {
             uniform_components,
             age_gender_species: b.age_gender_species & 0xff7f,
@@ -60,7 +60,12 @@ fn publish(
         let parts = b
             .parts
             .iter()
-            .map(|part| (part.key, 0, part.preset.clone()))
+            .map(|part| Part {
+                key: part.key,
+                category: 0,
+                preset: part.preset.clone(),
+                materials: part.materials(),
+            })
             .collect::<Vec<_>>();
         let teen = crate::clip_ids::name_hash(b"bodyTeen");
         let blends = b
@@ -72,16 +77,23 @@ fn publish(
             })
             .map(|w| (w.key, w.amount))
             .collect::<Vec<_>>();
-        Some((surface, parts, blends))
+        // Transfer all temporary references, even those of excluded parts.
+        // Drop them after storing this snapshot, never those of a later edit.
+        let preset_refs = b
+            .parts
+            .iter_mut()
+            .map(|p| p.release_preset_refs())
+            .collect::<Vec<_>>();
+        Some((surface, parts, blends, preset_refs))
     }) else {
         return Ok(None);
     };
     let surface = surface?;
-    parts.retain_mut(|(key, body, _)| {
-        let Some(index) = category(*key) else {
+    parts.retain_mut(|part| {
+        let Some(index) = category(part.key) else {
             return false;
         };
-        *body = index;
+        part.category = index;
         (uniform_components.checked_shr(index).unwrap_or(0) & 1) != 0
     });
     let Some(key) = choose_key(

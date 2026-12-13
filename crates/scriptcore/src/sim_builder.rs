@@ -7,6 +7,7 @@ use std::{
 
 use crate::resource_handle;
 
+pub(crate) mod apply_preset;
 pub(crate) mod blends;
 pub(crate) mod cache;
 mod hair;
@@ -34,6 +35,7 @@ struct Builder {
     fur_map: [u8; 16],
     facial_blends: VecDeque<blends::Weight>,
     parts: Vec<parts::Part>,
+    material_seed: u32,
     object_id: u64,
     dirty: u32,
     dirty_atlases: [u32; 2],
@@ -43,6 +45,7 @@ struct Builder {
 impl Builder {
     fn new() -> Self {
         Self {
+            material_seed: crate::random::clock_seed(),
             texture_size: 512,
             ..Self::default()
         }

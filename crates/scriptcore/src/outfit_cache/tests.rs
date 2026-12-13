@@ -10,7 +10,16 @@ const KEY: Tgi = Tgi {
     instance: 42,
 };
 
-fn fixture(parts: &[(Tgi, u32, Vec<u16>)]) -> Outfit<'_> {
+fn part(key: Tgi) -> Part {
+    Part {
+        key,
+        category: 3,
+        preset: Vec::new(),
+        materials: [[resources::managed_key([0; 16]); 2]; 5],
+    }
+}
+
+fn fixture(parts: &[Part]) -> Outfit<'_> {
     Outfit {
         uniform_components: 0x1abc_def0_0000_0008,
         age_gender_species: 0x2410,
@@ -42,7 +51,7 @@ fn fixture(parts: &[(Tgi, u32, Vec<u16>)]) -> Outfit<'_> {
     }
 }
 
-pub(crate) fn store_model_outfit(key: Tgi, part: Tgi) -> Result<()> {
+pub(crate) fn store_model_outfit(key: Tgi, casp: Tgi) -> Result<()> {
     let empty = resources::managed_key([0; 16]);
     store(
         key,
@@ -51,7 +60,7 @@ pub(crate) fn store_model_outfit(key: Tgi, part: Tgi) -> Result<()> {
             skin_tone: empty,
             fur_map: empty,
             face_blends: &[],
-            ..fixture(&[(part, 3, Vec::new())])
+            ..fixture(&[part(casp)])
         },
     )
 }
@@ -63,16 +72,12 @@ fn world_cache_is_distinct_from_handles_and_owned_model_bytes() -> Result<()> {
     assert!(store(KEY, fixture(&[])).is_err());
     let package = Arc::new(Package::from_bytes(PackageWriter::new().finish()?)?);
     let scope = save_resource_scope::mount_saved_world(package.clone(), None, None)?;
-    let parts = [(
-        Tgi {
-            type_id: types::CASP,
-            group: 0,
-            instance: 5,
-        },
-        3,
-        Vec::new(),
-    )];
-    assert!(store(parts[0].0, fixture(&parts)).is_err());
+    let parts = [part(Tgi {
+        type_id: types::CASP,
+        group: 0,
+        instance: 5,
+    })];
+    assert!(store(parts[0].key, fixture(&parts)).is_err());
     store(KEY, fixture(&parts))?;
     assert!(store(KEY, fixture(&[])).is_err());
     assert_eq!(resources::resource_exists(key), 1);
@@ -93,7 +98,7 @@ fn world_cache_is_distinct_from_handles_and_owned_model_bytes() -> Result<()> {
     assert_eq!(uncache(key), 0);
     assert_eq!(resources::resource_exists(key), 0);
     assert_eq!(resources::sim_outfit_age_gender_species(second), 0x2410);
-    assert_eq!(parse_simo(&bytes)?.parts[0].key, Some(parts[0].0));
+    assert_eq!(parse_simo(&bytes)?.parts[0].key, Some(parts[0].key));
     resources::sim_outfit_free(second);
     store(KEY, fixture(&[]))?;
     drop(scope);

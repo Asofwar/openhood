@@ -1,6 +1,14 @@
-//! In-memory CAS builder output with XML presets and no external texture recipes.
+//! In-memory CAS builder output with XML presets and atlas recipe keys.
 
 use super::{Error, Tgi, EVERYDAY_OUTFIT};
+
+/// One selected CASP with its UTF-16 preset and primary/specular keys per atlas.
+pub struct BuilderPart {
+    pub key: Tgi,
+    pub category: u32,
+    pub preset: Vec<u16>,
+    pub materials: [[Tgi; 2]; 5],
+}
 
 /// Selected builder slots, already filtered by the uniform mask.
 pub struct BuilderOutfit<'a> {
@@ -14,8 +22,7 @@ pub struct BuilderOutfit<'a> {
     pub num_curls: f32,
     pub curl_pixel_radius: f32,
     pub fur_map: Tgi,
-    /// Full CASP key, body category, and preset in UTF-16 units, in part order.
-    pub parts: &'a [(Tgi, u32, Vec<u16>)],
+    pub parts: &'a [BuilderPart],
     pub face_blends: &'a [(Tgi, f32)],
 }
 
@@ -27,7 +34,8 @@ impl BuilderOutfit<'_> {
         let mut data = 21u32.to_le_bytes().to_vec();
         data.extend(0u32.to_le_bytes());
         data.extend(u32::from(parts).to_le_bytes());
-        for (_, _, preset) in self.parts {
+        for part in self.parts {
+            let preset = &part.preset;
             let count =
                 u32::try_from(preset.len()).map_err(|_| Error::Invalid("SIMO XML length"))?;
             data.push(0);
@@ -59,18 +67,13 @@ impl BuilderOutfit<'_> {
         data.extend(self.fur_map.group.to_le_bytes());
         data.extend(self.fur_map.instance.to_le_bytes());
         data.push(parts);
-        for (part, category, _) in self.parts {
-            index(&mut data, &mut keys, *part);
-            data.extend(category.to_le_bytes());
-            data.push(5);
-            // Five primary/specular atlas pairs. A null key also has a directory slot.
-            let empty = Tgi {
-                type_id: 0,
-                group: 0,
-                instance: 0,
-            };
-            for _ in 0..10 {
-                index(&mut data, &mut keys, empty);
+        for part in self.parts {
+            index(&mut data, &mut keys, part.key);
+            data.extend(part.category.to_le_bytes());
+            data.push(part.materials.len() as u8);
+            // A null key also has a directory slot.
+            for &key in part.materials.iter().flatten() {
+                index(&mut data, &mut keys, key);
             }
         }
         data.push(0);
@@ -106,7 +109,7 @@ fn float(data: &mut Vec<u8>, value: f32) -> Result<(), Error> {
     Ok(())
 }
 
-// At most 255 parts, 255 blends, the skin tone and the null slot.
+// At most 255 * (one part + ten materials), 255 blends and one skin tone.
 fn index(data: &mut Vec<u8>, keys: &mut Vec<Tgi>, key: Tgi) {
     let slot = keys
         .iter()
