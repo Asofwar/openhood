@@ -909,6 +909,22 @@ fn native_forwarder(
                 Scalar("f32"), &[Scalar("u32")],
                 "crate::resources::outfit::morph(_arg0, 3)",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitSetMorphWeightAImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::resources::outfit::set_morph(_arg0, 0, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitSetMorphWeightBImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::resources::outfit::set_morph(_arg0, 1, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitSetMorphWeightCImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::resources::outfit::set_morph(_arg0, 2, _arg1);",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitSetMorphWeightDImpl") => (
+                Void, &[Scalar("u32"), Scalar("f32")],
+                "crate::resources::outfit::set_morph(_arg0, 3, _arg1);",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitGetHairBaseColorImpl") => (
                 AbiKind::Aggregate(12), &[Scalar("u32")],
                 "NativeAggregate12(crate::native::write_vector3(crate::resources::outfit::color(_arg0, 0)))",
@@ -4164,6 +4180,22 @@ mod tests {
                     .contains(&format!("crate::resources::outfit::{dispatch}")),
                 "{entry}"
             );
+        }
+    }
+
+    #[test]
+    fn binds_each_outfit_morph_write_by_handle_and_scalar() {
+        for (i, letter) in ["A", "B", "C", "D"].into_iter().enumerate() {
+            let entry = format!("CASUtils_SimOutfitSetMorphWeight{letter}Impl");
+            let mut decl = import(0x0600_0001, "Sims3Common.dll", &entry, "void");
+            decl["assembly"] = json!("ScriptCore");
+            decl["class"] = json!("ScriptCore.CASUtils");
+            decl["arguments"] =
+                json!([{"name":"handle","kind":"u32"},{"name":"weight","kind":"f32"}]);
+            let generated = generate_stubs(&json!([decl]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(&format!(
+                "crate::resources::outfit::set_morph(_arg0, {i}, _arg1);"
+            )));
         }
     }
 

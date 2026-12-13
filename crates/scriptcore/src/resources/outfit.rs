@@ -1,4 +1,4 @@
-//! Read the same immutable SIMO snapshot for package, save and builder outfits.
+//! Outfit queries and live body weights for package, save and builder SIMOs.
 
 use std::{ffi::c_void, ptr::null_mut, sync::Arc};
 
@@ -64,10 +64,28 @@ pub(crate) fn normal(handle: u32, index: u32) -> f32 {
 }
 
 pub(crate) fn morph(handle: u32, index: usize) -> f32 {
-    appearance(handle, |a| match index {
-        3 => a.morph_d,
-        _ => a.body_weights?.get(index).copied(),
-    })
+    with_sim_outfit(handle, |loaded| loaded.morphs().get(index).copied())
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// One raw scalar write to the live resource. The SimBuilder and source
+/// stream have separate lifetimes and are not mutated through this handle.
+pub(crate) fn set_morph(handle: u32, index: usize, value: f32) {
+    let Ok(mut outfits) = super::SIM_OUTFITS.lock() else {
+        return;
+    };
+    let Some(loaded) = outfits
+        .iter_mut()
+        .find(|entry| entry.handles.contains(&handle))
+    else {
+        return;
+    };
+    let mut weights = loaded.morphs();
+    if let Some(channel) = weights.get_mut(index) {
+        *channel = value;
+        loaded.weights = Some(weights);
+    }
 }
 
 pub(crate) fn color(handle: u32, index: usize) -> [f32; 3] {

@@ -401,6 +401,48 @@ pub(crate) fn with_resource<R>(
     key: &Tgi,
     read: impl FnOnce(&[u8]) -> Result<R>,
 ) -> Result<Option<R>> {
+    read_resource(key, |bytes, _| read(bytes))
+}
+
+/// Distinguish a re-cached SIMO with the same key from a resource still
+/// referenced by old handles, without keeping the whole package mounted.
+#[cfg(native_stubs)]
+pub(crate) enum OutfitOrigin {
+    Installed,
+    Entry(std::sync::Weak<Package>),
+    Cached(std::sync::Weak<[u8]>),
+}
+
+#[cfg(native_stubs)]
+impl PartialEq for OutfitOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Installed, Self::Installed) => true,
+            (Self::Entry(a), Self::Entry(b)) => a.ptr_eq(b),
+            (Self::Cached(a), Self::Cached(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn with_outfit_origin<R>(
+    key: &Tgi,
+    read: impl FnOnce(&[u8], OutfitOrigin) -> Result<R>,
+) -> Result<Option<R>> {
+    read_resource(key, |bytes, resource| {
+        let origin = match resource {
+            Resource::Entry(package, _) => OutfitOrigin::Entry(Arc::downgrade(package)),
+            Resource::Bytes(data) => OutfitOrigin::Cached(Arc::downgrade(data)),
+        };
+        read(bytes, origin)
+    })
+}
+
+fn read_resource<R>(
+    key: &Tgi,
+    read: impl FnOnce(&[u8], &Resource) -> Result<R>,
+) -> Result<Option<R>> {
     let resource = {
         let mounted = SAVED_WORLD
             .lock()
@@ -413,13 +455,15 @@ pub(crate) fn with_resource<R>(
                 .or_else(|| world.photos.get(key).cloned())
         })
     };
-    match resource.or_else(|| saved_outfit(key).map(Resource::Bytes)) {
-        Some(Resource::Entry(package, index)) => {
-            let bytes = package.read(&package.entries()[index])?;
-            read(&bytes).map(Some)
+    let Some(resource) = resource.or_else(|| saved_outfit(key).map(Resource::Bytes)) else {
+        return Ok(None);
+    };
+    match &resource {
+        Resource::Entry(package, index) => {
+            let bytes = package.read(&package.entries()[*index])?;
+            read(&bytes, &resource).map(Some)
         }
-        Some(Resource::Bytes(bytes)) => read(&bytes).map(Some),
-        None => Ok(None),
+        Resource::Bytes(bytes) => read(bytes, &resource).map(Some),
     }
 }
 

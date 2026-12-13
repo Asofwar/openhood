@@ -96,9 +96,30 @@ fn property_stream(properties: &[(u32, &[u8])]) -> Vec<u8> {
     stream
 }
 
+fn check_morph_copy(source: &[u8]) {
+    let before = presets::parse_simo(source).unwrap();
+    let weights = [0.625, -1.25, 1.5, -0.0];
+    let changed = presets::copy_simo_with_morph_weights(source, weights).unwrap();
+    assert_eq!(changed.len(), source.len());
+    let after = presets::parse_simo(&changed).unwrap();
+    assert_eq!(after.appearance.body_weights, Some([0.625, -1.25, 1.5]));
+    assert_eq!(
+        after.appearance.morph_d.map(f32::to_bits),
+        (before.version >= 10).then_some((-0.0_f32).to_bits())
+    );
+    let [a, b, c] = before.appearance.body_weights.unwrap();
+    let old = [a, b, c, before.appearance.morph_d.unwrap_or_default()];
+    assert_eq!(
+        presets::copy_simo_with_morph_weights(&changed, old).unwrap(),
+        source
+    );
+    assert!(presets::copy_simo_with_morph_weights(&source[..source.len() - 1], weights).is_err());
+}
+
 #[test]
 fn reads_current_outfit_and_checks_wide_material_indices() {
     let bytes = outfit(0);
+    check_morph_copy(&bytes);
     let parsed = presets::parse_simo(&bytes).unwrap();
     assert_eq!(parsed.version, 21);
     assert_eq!(parsed.parts[0].key, Some(key(types::CASP, 1)));
@@ -278,6 +299,7 @@ fn early_indexed_outfits_keep_tones_morphs_and_preset_positions() {
         }
         let outfit =
             presets::parse_simo(&bytes).unwrap_or_else(|e| panic!("version {version}: {e}"));
+        check_morph_copy(&bytes);
         let a = &outfit.appearance;
         assert_eq!(a.body_weights, Some([0.1, 0.2, 0.3]));
         assert_eq!(a.morph_d, (version >= 10).then_some(0.4));
@@ -338,6 +360,7 @@ fn reads_version_seven_inline_casp_and_tones() {
     assert_eq!(outfit.appearance.gender, 0x1000);
     assert_eq!(outfit.appearance.species, Some(0x10000));
     assert_eq!(outfit.appearance.age_gender_species(), 0x1120);
+    check_morph_copy(&bytes);
     bytes[24..28].fill(0);
     let explicit_zero = presets::parse_simo(&bytes).unwrap().appearance;
     assert_eq!(explicit_zero.species, Some(0));

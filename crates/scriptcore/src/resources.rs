@@ -354,9 +354,21 @@ pub(crate) mod outfit;
 static SIM_OUTFITS: Mutex<Vec<LoadedOutfit>> = Mutex::new(Vec::new());
 
 struct LoadedOutfit {
-    handle: u32,
+    handles: Vec<u32>,
+    source: Option<(Tgi, save_resource_scope::OutfitOrigin)>,
     rig: Option<Tgi>,
     data: Arc<sim_presets::Outfit>,
+    weights: Option<[f32; 4]>,
+}
+
+impl LoadedOutfit {
+    fn morphs(&self) -> [f32; 4] {
+        self.weights.unwrap_or_else(|| {
+            let appearance = &self.data.appearance;
+            let [a, b, c] = appearance.body_weights.unwrap_or_default();
+            [a, b, c, appearance.morph_d.unwrap_or_default()]
+        })
+    }
 }
 
 pub(super) fn outfit_rig(flags: u32) -> Option<Tgi> {
@@ -379,8 +391,32 @@ pub(crate) fn sim_outfit_rig_key(handle: u32) -> [u8; 16] {
 
 /// Resolve an exact outfit before the managed constructor can release its resource handle.
 pub(super) fn with_outfit<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Result<R> {
+    with_outfit_source(key, |bytes, origin| {
+        let source = (key, origin);
+        let weights = SIM_OUTFITS
+            .lock()
+            .map_err(|_| anyhow!("outfit handle lock is poisoned"))?
+            .iter()
+            .find(|entry| entry.source.as_ref() == Some(&source))
+            .and_then(|entry| entry.weights);
+        match weights {
+            Some(weights) => read(&sim_presets::copy_simo_with_morph_weights(bytes, weights)?),
+            None => read(bytes),
+        }
+    })
+}
+
+fn with_outfit_source<R>(
+    key: Tgi,
+    read: impl Fn(&[u8], save_resource_scope::OutfitOrigin) -> Result<R>,
+) -> Result<R> {
     ensure!(key.type_id == types::SIMO, "outfit key {key} is not a SIMO");
-    with_cas_resource(key, read)
+    if let Some(value) = save_resource_scope::with_outfit_origin(&key, &read)? {
+        return Ok(value);
+    }
+    with_installed_cas_resource(key, |bytes| {
+        read(bytes, save_resource_scope::OutfitOrigin::Installed)
+    })
 }
 
 /// A saved object can override an installed resource with the same complete key.
@@ -388,6 +424,10 @@ fn with_cas_resource<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Result<R
     if let Some(value) = save_resource_scope::with_resource(&key, &read)? {
         return Ok(value);
     }
+    with_installed_cas_resource(key, read)
+}
+
+fn with_installed_cas_resource<R>(key: Tgi, read: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
     let vfs = player_vfs()?;
     let entry = vfs
         .get(&key)
@@ -431,14 +471,28 @@ fn counted_bytes(data: &[u8]) -> Result<*mut c_void> {
 /// world or the mounted packages and returns 0 when none parses.
 pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
     let key = managed_key(resource_key);
-    let outfit = with_outfit(key, |bytes| Ok(sim_presets::parse_simo(bytes)?));
-    outfit.map_or(0, |outfit| {
+    with_outfit_source(key, |bytes, origin| {
+        let outfit = sim_presets::parse_simo(bytes)?;
         let flags = outfit.appearance.age_gender_species();
-        register_sim_outfit(outfit, outfit_rig(flags))
+        Ok(register_outfit_source(
+            outfit,
+            outfit_rig(flags),
+            Some((key, origin)),
+        ))
     })
+    .unwrap_or_default()
 }
 
+#[cfg(test)]
 fn register_sim_outfit(data: sim_presets::Outfit, rig: Option<Tgi>) -> u32 {
+    register_outfit_source(data, rig, None)
+}
+
+fn register_outfit_source(
+    data: sim_presets::Outfit,
+    rig: Option<Tgi>,
+    source: Option<(Tgi, save_resource_scope::OutfitOrigin)>,
+) -> u32 {
     let Ok(mut outfits) = SIM_OUTFITS.lock() else {
         return 0;
     };
@@ -446,10 +500,18 @@ fn register_sim_outfit(data: sim_presets::Outfit, rig: Option<Tgi>) -> u32 {
     if handle == 0 {
         return 0;
     }
+    if source.is_some() {
+        if let Some(existing) = outfits.iter_mut().find(|entry| entry.source == source) {
+            existing.handles.push(handle);
+            return handle;
+        }
+    }
     outfits.push(LoadedOutfit {
-        handle,
+        handles: vec![handle],
+        source,
         rig,
         data: Arc::new(data),
+        weights: None,
     });
     handle
 }
@@ -458,7 +520,7 @@ fn with_sim_outfit<R>(handle: u32, read: impl FnOnce(&LoadedOutfit) -> R) -> Opt
     let outfits = SIM_OUTFITS.lock().ok()?;
     outfits
         .iter()
-        .find(|entry| entry.handle == handle)
+        .find(|entry| entry.handles.contains(&handle))
         .map(read)
 }
 
@@ -489,8 +551,17 @@ pub(crate) fn sim_outfit_part(handle: u32, index: u32) -> [u8; 72] {
 /// `CASUtils_SimOutfitFreeImpl`.
 pub(crate) fn sim_outfit_free(handle: u32) {
     if let Ok(mut outfits) = SIM_OUTFITS.lock() {
-        if let Some(index) = outfits.iter().position(|entry| entry.handle == handle) {
-            outfits.swap_remove(index);
+        if let Some((index, slot)) = outfits.iter().enumerate().find_map(|(i, entry)| {
+            entry
+                .handles
+                .iter()
+                .position(|&h| h == handle)
+                .map(|slot| (i, slot))
+        }) {
+            outfits[index].handles.swap_remove(slot);
+            if outfits[index].handles.is_empty() {
+                outfits.swap_remove(index);
+            }
             crate::resource_handle::release(handle);
         }
     }

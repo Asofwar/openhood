@@ -164,6 +164,38 @@ fn sim_outfit_getters_share_package_and_builder_semantics() -> Result<()> {
 }
 
 #[test]
+fn outfit_aliases_and_model_requests_follow_the_loaded_resource_generation() -> Result<()> {
+    use crate::resources::outfit::{morph, set_morph};
+
+    let _world = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let package = Arc::new(Package::from_bytes(PackageWriter::new().finish()?)?);
+    let _scope = save_resource_scope::mount_saved_world(package, None, None)?;
+    let source = fixture(&[]);
+    store(KEY, fixture(&[]))?;
+    let key = resources::managed_key_bytes(Some(KEY));
+    let first = resources::sim_outfit_load(key);
+    let other = resources::sim_outfit_load(key);
+    assert_ne!(first, other);
+    set_morph(first, 1, 0.875);
+    set_morph(first, 3, -0.25);
+    resources::sim_outfit_free(first);
+    assert_eq!(morph(other, 1), 0.875);
+    let model = resources::with_outfit(KEY, |bytes| Ok(parse_simo(bytes)?.appearance))?;
+    assert_eq!(model.body_weights.unwrap()[1], 0.875);
+    assert_eq!(model.morph_d, Some(-0.25));
+    let original = save_resource_scope::with_resource(&KEY, |bytes| Ok(bytes.to_vec()))?;
+    assert_eq!(original.unwrap(), source.encode()?);
+    assert_eq!(uncache(key), 1);
+    store(KEY, fixture(&[]))?;
+    let next = resources::sim_outfit_load(key);
+    assert_eq!(morph(next, 1), source.morph_weights[1]);
+    assert_eq!(morph(other, 3), -0.25);
+    resources::sim_outfit_free(other);
+    resources::sim_outfit_free(next);
+    Ok(())
+}
+
+#[test]
 fn world_cache_is_distinct_from_handles_and_owned_model_bytes() -> Result<()> {
     let _world = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
     let key = resources::managed_key_bytes(Some(KEY));
