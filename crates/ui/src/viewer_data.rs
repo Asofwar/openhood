@@ -272,9 +272,14 @@ pub(crate) fn load_geometry(
             let Ok(mesh) = prepare_mesh(&lod.mesh) else {
                 return;
             };
-            let is_mirror = |index| lod.mesh.part_shader(index) == Some(rcol::FLAT_MIRROR_SHADER);
+            let accepts_preset = |index| {
+                !matches!(
+                    lod.mesh.part_shader(index),
+                    Some(rcol::FLAT_MIRROR_SHADER | rcol::DROP_SHADOW_SHADER)
+                )
+            };
             let mirror_parts = (0..mesh.parts.len())
-                .filter(|&index| is_mirror(index))
+                .filter(|&index| lod.mesh.part_shader(index) == Some(rcol::FLAT_MIRROR_SHADER))
                 .collect();
             let fullbright_parts: Box<[_]> = (0..mesh.parts.len())
                 .map(|index| {
@@ -312,7 +317,7 @@ pub(crate) fn load_geometry(
                 .parts
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| !is_mirror(*index))
+                .filter(|(index, _)| accepts_preset(*index))
                 .map(|(_, part)| part)
                 .filter_map(material_diffuse)
                 .filter(|key| key.type_id == types::TXTC)
@@ -323,7 +328,7 @@ pub(crate) fn load_geometry(
                 .iter()
                 .enumerate()
                 .map(|(index, part)| {
-                    !is_mirror(index)
+                    accepts_preset(index)
                         && material_recipes.len() == 1
                         && material_diffuse(part).is_some_and(|key| key.type_id == types::TXTC)
                 })
@@ -335,15 +340,7 @@ pub(crate) fn load_geometry(
                 .iter()
                 .enumerate()
                 .map(|(index, part)| {
-                    if is_mirror(index) {
-                        return Vec::new();
-                    }
-                    part.textures
-                        .iter()
-                        .filter(|binding| binding.parameter == rcol::DIFFUSE_MAP)
-                        .map(|binding| binding.texture)
-                        .chain(presets.iter().copied())
-                        .collect()
+                    part_textures(lod.mesh.part_shader(index), &part.textures, &presets)
                 })
                 .collect();
             colors.resize_with(mesh.parts.len(), Vec::new);
@@ -378,6 +375,27 @@ pub(crate) fn load_geometry(
     }
     lods.sort_by_key(|lod| lod.id);
     Ok((selected_model, name, lods))
+}
+
+fn part_textures(
+    shader: Option<u32>,
+    bindings: &[rcol::TextureBinding],
+    presets: &[Tgi],
+) -> Vec<Tgi> {
+    let textures = |parameter| {
+        bindings
+            .iter()
+            .filter(move |binding| binding.parameter == parameter)
+            .map(|binding| binding.texture)
+    };
+    match shader {
+        Some(rcol::FLAT_MIRROR_SHADER) => Vec::new(),
+        // A missing atlas cannot be replaced with the object's color preset.
+        Some(rcol::DROP_SHADOW_SHADER) => textures(rcol::DROP_SHADOW_ATLAS).take(1).collect(),
+        _ => textures(rcol::DIFFUSE_MAP)
+            .chain(presets.iter().copied())
+            .collect(),
+    }
 }
 
 fn find_texture(
@@ -449,6 +467,30 @@ mod tests {
     use oh_vfs::GameInstall;
 
     use super::*;
+
+    #[test]
+    fn shadow_uses_only_its_atlas_even_when_a_diffuse_and_preset_exist() {
+        let key = |instance| Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance,
+        };
+        let bindings = [
+            rcol::TextureBinding {
+                parameter: rcol::DIFFUSE_MAP,
+                texture: key(1),
+            },
+            rcol::TextureBinding {
+                parameter: rcol::DROP_SHADOW_ATLAS,
+                texture: key(2),
+            },
+        ];
+        let shadow = Some(rcol::DROP_SHADOW_SHADER);
+        assert_eq!(part_textures(shadow, &bindings, &[key(3)]), [key(2)]);
+        assert!(part_textures(shadow, &bindings[..1], &[key(3)]).is_empty());
+        assert_eq!(part_textures(None, &bindings, &[key(3)]), [key(1), key(3)]);
+        assert!(part_textures(Some(rcol::FLAT_MIRROR_SHADER), &bindings, &[key(3)]).is_empty());
+    }
 
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR pointing to a base-game installation"]

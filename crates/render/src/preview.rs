@@ -37,6 +37,8 @@ pub struct PreparedMesh {
     pub triangles: Vec<u32>,
     pub lines: Vec<u32>,
     pub parts: Vec<Range<u32>>,
+    /// Ordinals drawn after the opaque scene with the DropShadow blend state.
+    drop_shadows: Vec<usize>,
     pub center: [f32; 3],
     pub radius: f32,
 }
@@ -96,7 +98,7 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
     let half = std::array::from_fn::<_, 3, _>(|axis| max[axis] - center[axis]);
     let radius = half[0].hypot(half[1]).hypot(half[2]).max(0.001);
     ensure!(radius.is_finite(), "mesh bounds overflow");
-    let vertices = mesh
+    let mut vertices: Vec<_> = mesh
         .positions
         .iter()
         .zip(&mesh.normals)
@@ -115,7 +117,8 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
         .flat_map(|face| [face[0], face[1], face[1], face[2], face[2], face[0]])
         .collect();
     let mut parts = Vec::with_capacity(mesh.parts.len().max(1));
-    for part in &mesh.parts {
+    let mut drop_shadows = Vec::new();
+    for (index, part) in mesh.parts.iter().enumerate() {
         let range = &part.indices;
         ensure!(
             range.start <= range.end
@@ -124,6 +127,19 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
                 && range.end.is_multiple_of(3),
             "invalid mesh part range"
         );
+        if mesh.part_shader(index) == Some(oh_formats::rcol::DROP_SHADOW_SHADER) {
+            drop_shadows.push(index);
+            // This vertex declaration has no normal. Reuse its input slot
+            // for the extra atlas coordinate without growing every vertex.
+            for &vertex in &mesh.indices[range.clone()] {
+                let vertex = vertex as usize;
+                vertices[vertex].normal = [
+                    mesh.drop_shadow_offsets.get(vertex).copied().unwrap_or(0.),
+                    0.,
+                    0.,
+                ];
+            }
+        }
         parts.push(range.start as u32..range.end as u32);
     }
     if parts.is_empty() {
@@ -134,6 +150,7 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
         triangles: mesh.indices.clone(),
         lines,
         parts,
+        drop_shadows,
         center,
         radius,
     })

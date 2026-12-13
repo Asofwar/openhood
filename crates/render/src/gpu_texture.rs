@@ -18,6 +18,7 @@ fn image_with_mips(
     usage: TextureUsages,
     mip_level_count: u32,
 ) -> Texture {
+    let linear = format.remove_srgb_suffix();
     device.create_texture(&TextureDescriptor {
         label: Some("Model texture"),
         size: extent(size),
@@ -26,7 +27,13 @@ fn image_with_mips(
         dimension: TextureDimension::D2,
         format,
         usage,
-        view_formats: &[],
+        // DropShadow reads the stored red channel of an atlas that may also
+        // be resident as a color image. The two views share one allocation.
+        view_formats: if format.is_srgb() {
+            std::slice::from_ref(&linear)
+        } else {
+            &[]
+        },
     })
 }
 

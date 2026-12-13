@@ -541,6 +541,7 @@ impl SceneRenderer {
                     preserve_alpha: bloom.is_some(),
                 },
             );
+            draw_batches(preview, &mut pass, scene, BatchPass::DropShadow);
             let mut sea = scene
                 .surfaces
                 .iter()
@@ -689,6 +690,7 @@ pub(super) fn color_pass<'a>(
 
 #[derive(Clone, Copy)]
 enum BatchPass<'a> {
+    DropShadow,
     Material(
         &'a MaterialPipelines,
         Option<&'a TerrainBloomPipelines>,
@@ -744,6 +746,7 @@ fn draw_batches_with_casters(
                         }),
                 );
             }
+            BatchPass::DropShadow => preview.draw_drop_shadows(pass, mesh, parts, instances),
             BatchPass::Mirror {
                 probe,
                 preserve_alpha,
