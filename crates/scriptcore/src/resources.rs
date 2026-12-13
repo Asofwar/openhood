@@ -681,7 +681,18 @@ fn read_resource(resources: &XmlResources, key: Tgi) -> Result<Option<Cow<'_, [u
     let Some(entry) = resources.vfs.get(&key) else {
         return Ok(None);
     };
-    let bytes = resources.vfs.read(&entry)?;
+    let bytes = match resources.vfs.read(&entry) {
+        Ok(bytes) => bytes,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<oh_dbpf::DbpfError>(),
+                Some(oh_dbpf::DbpfError::NoResourceStream(_))
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
     ensure!(
         (1..=MAX_XML_BYTES).contains(&bytes.len()),
         "unsupported XML resource size {}",
@@ -809,6 +820,61 @@ mod tests {
         assert_eq!(super::sim_outfit_age_gender_species(handle), 0);
         assert_eq!(super::sim_outfit_part_count(handle), 0);
         assert_eq!(super::sim_outfit_load([0; 16]), 0);
+    }
+
+    #[test]
+    fn a_suppressed_document_has_no_stream_even_when_a_lower_package_has_xml() -> anyhow::Result<()>
+    {
+        use super::{parse_resource, read_resource, XmlResources};
+        use oh_dbpf::PackageWriter;
+        use oh_vfs::{Source, Vfs};
+
+        extern "system" fn parsed(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::NonNull::dangling().as_ptr()
+        }
+
+        let temp = tempfile::tempdir()?;
+        let key = Tgi {
+            type_id: 0x12345678,
+            group: 0,
+            instance: 10,
+        };
+        let active = Tgi {
+            instance: 12,
+            ..key
+        };
+        let base = temp.path().join("original.package");
+        let patch = temp.path().join("patch.package");
+        let mut writer = PackageWriter::new();
+        writer.add(key, b"<previous/>", false)?;
+        writer.add(active, b"<visible/>", false)?;
+        std::fs::write(&base, writer.finish()?)?;
+        let mut writer = PackageWriter::new();
+        writer.add(key, &[0], false)?;
+        let mut suppressed = writer.finish()?;
+        let size = suppressed.len() - 8;
+        suppressed[size..size + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&patch, suppressed)?;
+
+        let resources = XmlResources {
+            vfs: Vfs::with_cache(
+                vec![Source::new(base, 0), Source::new(patch, 1)],
+                &temp.path().join("index"),
+            )?,
+            name_guids: Default::default(),
+            dynamic_avoidance: Default::default(),
+            parser: parsed,
+            product_flags: 1,
+        };
+        assert!(resources.vfs.get(&key).is_some());
+        assert!(read_resource(&resources, key)?.is_none());
+        assert!(parse_resource(&resources, key)?.is_null());
+        assert_eq!(
+            read_resource(&resources, active)?.as_deref(),
+            Some(&b"<visible/>"[..])
+        );
+        assert!(!parse_resource(&resources, active)?.is_null());
+        Ok(())
     }
 
     #[test]
