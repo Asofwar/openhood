@@ -1,10 +1,6 @@
 //! Colors set through CAS or, for untouched channels, supplied by the installation.
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::PathBuf,
-    sync::OnceLock,
-};
+use crate::installed_image::{installed_file, section, word, Section};
+use std::sync::OnceLock;
 
 use anyhow::{ensure, Context, Result};
 
@@ -29,14 +25,7 @@ pub(super) fn resolve(colors: [Option<u32>; 3]) -> Result<[u32; 3]> {
 }
 
 fn installed_defaults() -> Result<[u32; 3]> {
-    palette(&section(&mut installed_file()?, Palette::Builder)?)
-}
-
-fn installed_file() -> Result<File> {
-    let root = std::env::var_os("OPENHOOD_GAME_DIR")
-        .filter(|dir| !dir.is_empty())
-        .context("missing installation for CAS colors")?;
-    Ok(File::open(PathBuf::from(root).join("Game/Bin/TS3W.exe"))?)
+    palette(&section(&mut installed_file()?, Section::ReadOnly)?.bytes)
 }
 
 /// A SIMO without serialized hair colors uses the outfit constructor's
@@ -47,89 +36,9 @@ pub(crate) fn legacy_outfit_colors() -> Result<[u32; 3]> {
         return Ok(*colors);
     }
     let builder = resolve([None; 3])?;
-    let bytes = section(&mut installed_file()?, Palette::LegacyOutfit)?;
+    let bytes = section(&mut installed_file()?, Section::Text)?.bytes;
     let colors = legacy_palette(&bytes, builder)?;
     Ok(*OUTFIT.get_or_init(|| colors))
-}
-
-enum Palette {
-    Builder,
-    LegacyOutfit,
-}
-
-// Read the file as ordinary data. Never map or run the image. A builder
-// query reads only .rdata, a legacy outfit query can also read .text.
-fn section(file: &mut (impl Read + Seek), source: Palette) -> Result<Vec<u8>> {
-    let (name, flags) = match source {
-        Palette::Builder => (b".rdata\0\0", 0x4000_0040),
-        Palette::LegacyOutfit => (b".text\0\0\0", 0x6000_0020),
-    };
-    let len = file.seek(SeekFrom::End(0))?;
-    let mut dos = [0; 64];
-    file.rewind()?;
-    file.read_exact(&mut dos)?;
-    ensure!(dos.starts_with(b"MZ"), "missing DOS header");
-    let pe = u64::from(word(&dos, 60));
-    ensure!(pe >= 64, "invalid PE offset");
-    file.seek(SeekFrom::Start(pe))?;
-    let mut nt = [0; 24];
-    file.read_exact(&mut nt)?;
-    ensure!(nt.starts_with(b"PE\0\0\x4c\x01"), "expected i386 PE file");
-    let count = u16::from_le_bytes([nt[6], nt[7]]);
-    let optional = u64::from(u16::from_le_bytes([nt[20], nt[21]]));
-    ensure!(
-        (1..=96).contains(&count) && optional >= 64,
-        "invalid PE table"
-    );
-    let mut header = [0; 64];
-    file.read_exact(&mut header)?;
-    let headers_end = u64::from(word(&header, 60));
-    let table = pe + 24 + optional;
-    ensure!(
-        header.starts_with(b"\x0b\x01")
-            && table + u64::from(count) * 40 <= headers_end
-            && headers_end <= len,
-        "invalid PE32 header"
-    );
-    file.seek(SeekFrom::Start(table))?;
-    let mut ranges = Vec::new();
-    let mut section = None;
-    for _ in 0..count {
-        let mut entry = [0; 40];
-        file.read_exact(&mut entry)?;
-        let size = word(&entry, 16);
-        let start = u64::from(word(&entry, 20));
-        let end = start + u64::from(size);
-        if size != 0 {
-            ensure!(start >= headers_end && end <= len, "invalid section bounds");
-            ensure!(
-                ranges.iter().all(|&(a, b)| end <= a || start >= b),
-                "overlapping sections"
-            );
-            ranges.push((start, end));
-        }
-        if entry.starts_with(name) {
-            ensure!(
-                section.is_none() && word(&entry, 36) == flags && size != 0,
-                "ambiguous or invalid CAS palette section"
-            );
-            section = Some((start, size.min(word(&entry, 8))));
-        }
-    }
-    let (start, size) = section.context("missing CAS palette section")?;
-    file.seek(SeekFrom::Start(start))?;
-    let mut data = Vec::new();
-    file.take(u64::from(size)).read_to_end(&mut data)?;
-    ensure!(data.len() == size as usize, "truncated CAS palette section");
-    Ok(data)
-}
-
-fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(
-        bytes[offset..offset + 4]
-            .try_into()
-            .expect("word in fixed record"),
-    )
 }
 
 // Seek three opaque ARGB words in consecutive, equally shaped writes to
