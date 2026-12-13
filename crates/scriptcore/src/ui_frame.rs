@@ -1,6 +1,11 @@
 //! Synchronous window snapshots shared by the script DLL and the saved-world renderer.
 use std::ffi::c_void;
 
+/// Physical render size, display refresh rate in Hz and fullscreen status.
+/// Four zeroes detach the rendering device.
+pub type SetDisplayModeV1 = extern "system" fn(u32, u32, u32, u8);
+pub const SET_DISPLAY_MODE_SYMBOL_V1: &[u8] = b"oh_set_display_mode_v1\0";
+
 /// One visible window. Both UTF-8 strings are borrowed until the sink returns.
 /// Positions are in root UI units. Colours use packed ARGB, straight alpha.
 #[repr(C)]

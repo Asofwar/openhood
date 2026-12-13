@@ -27,15 +27,30 @@ use super::{
 #[derive(Clone)]
 pub(super) struct Surface {
     pub(super) lot: u64,
+    set_display: super::SetDisplayModeV1,
     viewport: Arc<Mutex<Viewport>>,
 }
 
 impl Surface {
-    pub(super) fn new(lot: u64) -> Self {
+    pub(super) fn new(lot: u64, set_display: super::SetDisplayModeV1) -> Self {
         Self {
             lot,
+            set_display,
             viewport: Arc::default(),
         }
+    }
+
+    fn publish_display(&self, [width, height]: [u32; 2], info: &egui::ViewportInfo) {
+        let refresh = info
+            .monitor_refresh_rate
+            .filter(|hz| hz.is_finite() && *hz > 0.)
+            .map_or(0, |hz| hz.round() as u32);
+        (self.set_display)(
+            width,
+            height,
+            refresh,
+            u8::from(info.fullscreen == Some(true)),
+        );
     }
 
     pub(super) fn lock(&self) -> Result<MutexGuard<'_, Viewport>> {
@@ -346,6 +361,7 @@ impl LiveWindow {
             }),
         )
         .map_err(|error| anyhow::anyhow!("open the live window: {error}"));
+        (surface.set_display)(super::FRAME_SIZE[0], super::FRAME_SIZE[1], 0, 0);
         surface.lock()?.manual.take();
         run?;
         result
@@ -377,12 +393,13 @@ impl LiveApp<'_> {
                 viewport.controls(ui, &response)
             };
             viewport.completed_seconds = None;
+            let (target, id) = viewport
+                .image
+                .as_ref()
+                .context("allocate a live render target")?;
+            ui.input(|input| self.surface.publish_display(target.size, input.viewport()));
             (
-                viewport
-                    .image
-                    .as_ref()
-                    .context("allocate a live render target")?
-                    .1,
+                *id,
                 speed,
                 self.target.is_none() && viewport.follow.is_some(),
             )
@@ -451,6 +468,33 @@ mod tests {
         structures::RoofVisibility,
         viewer::{open_courtyard, LotFrameOptions},
     };
+
+    #[test]
+    fn display_tracks_target_pixels_monitor_refresh_and_fullscreen_independently() {
+        static MODES: Mutex<Vec<[u32; 4]>> = Mutex::new(Vec::new());
+        extern "system" fn record(w: u32, h: u32, refresh: u32, fullscreen: u8) {
+            MODES
+                .lock()
+                .unwrap()
+                .push([w, h, refresh, fullscreen.into()]);
+        }
+        let surface = Surface::new(7, record);
+        let mut info = egui::ViewportInfo {
+            monitor_refresh_rate: Some(59.94),
+            fullscreen: Some(false),
+            maximized: Some(true),
+            ..Default::default()
+        };
+        surface.publish_display([1632, 918], &info);
+        info.fullscreen = Some(true);
+        info.monitor_refresh_rate = Some(143.97);
+        surface.publish_display([1920, 1080], &info);
+        surface.publish_display([800, 600], &egui::ViewportInfo::default());
+        assert_eq!(
+            *MODES.lock().unwrap(),
+            [[1632, 918, 60, 0], [1920, 1080, 144, 1], [800, 600, 0, 0]]
+        );
+    }
 
     #[test]
     fn manual_screen_is_interactive_only_and_cleared_on_release() -> Result<()> {
@@ -653,7 +697,14 @@ mod tests {
             (&renderer.device, &renderer.queue),
             &renderer.preview,
         )?;
-        let surface = Surface::new(7);
+        extern "system" fn display(width: u32, height: u32, refresh: u32, fullscreen: u8) {
+            DISPLAY
+                .lock()
+                .unwrap()
+                .replace((width, height, refresh, fullscreen));
+        }
+        static DISPLAY: Mutex<Option<(u32, u32, u32, u8)>> = Mutex::new(None);
+        let surface = Surface::new(7, display);
         let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture(), None);
         let gpu = pollster::block_on(egui_wgpu::RenderState::create(
             &egui_wgpu::WgpuConfiguration {
@@ -668,6 +719,7 @@ mod tests {
         let mut count = 0;
         let mut render = ProfileDriver(|speed| {
             assert_eq!(speed, -1);
+            assert_eq!(*DISPLAY.lock().unwrap(), Some((320, 180, 0, 0)));
             count += 1;
             if count == 1 {
                 let mut viewport = surface.lock()?;

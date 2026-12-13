@@ -2,6 +2,70 @@
 //!
 //! The rules are described in `docs/scriptcore/DeviceConfig.md`.
 
+#[cfg(native_stubs)]
+use std::{ffi::c_void, sync::Mutex};
+
+#[cfg(native_stubs)]
+#[derive(Clone, Copy)]
+struct DisplayMode {
+    width: u32,
+    height: u32,
+    refresh: u32,
+    fullscreen: u8,
+}
+
+#[cfg(native_stubs)]
+static DISPLAY: Mutex<Option<DisplayMode>> = Mutex::new(None);
+
+/// The frame producer owns the current mode. A reader sees a single resize
+/// even when the simulation and the window are on different threads.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_set_display_mode_v1(
+    width: u32,
+    height: u32,
+    refresh: u32,
+    fullscreen: u8,
+) {
+    let mode = (width != 0 && height != 0).then_some(DisplayMode {
+        width,
+        height,
+        refresh,
+        fullscreen: u8::from(fullscreen != 0),
+    });
+    *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+}
+
+/// The three by-reference integers precede a single I1 flag. With no
+/// rendering device the native call leaves all four outputs untouched.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn get_current_resolution(
+    width: *mut c_void,
+    height: *mut c_void,
+    refresh: *mut c_void,
+    fullscreen: *mut c_void,
+) {
+    let Some(mode) = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return;
+    };
+    for (out, value) in [
+        (width, mode.width),
+        (height, mode.height),
+        (refresh, mode.refresh),
+    ] {
+        if !out.is_null() {
+            // SAFETY: a non-null managed out parameter names four writable bytes.
+            unsafe { out.cast::<u32>().write_unaligned(value) };
+        }
+    }
+    if !fullscreen.is_null() {
+        // SAFETY: the caller marshals the Boolean as a single writable byte.
+        unsafe { fullscreen.cast::<u8>().write(mode.fullscreen) };
+    }
+}
+
 /// Option names declared by `option <Name>` lines, in file order.
 pub(crate) fn declared_options(rules: &str) -> Vec<&str> {
     rules
@@ -246,6 +310,34 @@ pub(crate) unsafe fn get_option(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(native_stubs)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn current_resolution_copies_the_device_snapshot_and_one_byte_flag() {
+        let publish: crate::ui_frame::SetDisplayModeV1 = oh_set_display_mode_v1;
+        let read = || {
+            let mut dimensions = [u32::MAX; 3];
+            let mut flags = [0xa5_u8; 2];
+            let [width, height, refresh] = &mut dimensions;
+            // SAFETY: these four output buffers are disjoint and live for the call.
+            unsafe {
+                get_current_resolution(
+                    std::ptr::from_mut(width).cast(),
+                    std::ptr::from_mut(height).cast(),
+                    std::ptr::from_mut(refresh).cast(),
+                    flags.as_mut_ptr().cast(),
+                );
+            }
+            (dimensions, flags)
+        };
+        publish(640, 360, 0, 0);
+        assert_eq!(read(), ([640, 360, 0], [0, 0xa5]));
+        publish(2560, 1440, 144, 1);
+        assert_eq!(read(), ([2560, 1440, 144], [1, 0xa5]));
+        publish(0, 0, 0, 0);
+        assert_eq!(read(), ([u32::MAX; 3], [0xa5; 2]));
+    }
 
     const RULES: &str = "seti cardLevel 1\noption SimQuality\n  setOption x 1\n\toption   SnowEnabled \n# option Hidden\n";
 

@@ -792,6 +792,10 @@ fn native_forwarder(
                 AbiKind::Aggregate(16), &[Scalar("u64")],
                 "NativeAggregate16(crate::saved_native_reader::component_queries::outfit(_arg0))",
             ),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetCurrentResolution") => (
+                Void, &[Pointer, Pointer, Pointer, Pointer],
+                "unsafe { crate::device_config::get_current_resolution(_arg0, _arg1, _arg2, _arg3) }",
+            ),
             ("ScriptCore.DeviceConfig", "DeviceConfig_GetProcessorLevel") => (
                 Scalar("i32"), &[],
                 "crate::device_config::processor_level()",
@@ -2740,6 +2744,18 @@ mod tests {
                 "aggregate:16",
                 json!([{"name": "id", "kind": "u64"}]),
                 "component_queries::outfit(_arg0)",
+            ),
+            (
+                "ScriptCore.DeviceConfig",
+                "DeviceConfig_GetCurrentResolution",
+                "void",
+                json!([
+                    {"name": "width", "kind": "ptr"},
+                    {"name": "height", "kind": "ptr"},
+                    {"name": "refresh", "kind": "ptr"},
+                    {"name": "fullscreen", "kind": "ptr"}
+                ]),
+                "crate::device_config::get_current_resolution(_arg0, _arg1, _arg2, _arg3)",
             ),
             (
                 "ScriptCore.DeviceConfig",
