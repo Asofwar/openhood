@@ -155,6 +155,7 @@ mod tests {
             catalog,
             Some(visual),
             None,
+            None,
             true,
             Appearance {
                 model_source: Some(visual),

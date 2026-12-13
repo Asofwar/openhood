@@ -1927,6 +1927,8 @@ pub(super) fn stage_object(
     visual: Option<Tgi>,
     // Some(None) is an existing slot component with a null resource key.
     slots: Option<Option<Tgi>>,
+    // A Footprint can own a lock even when both resource keys are null.
+    footprint: Option<[Option<Tgi>; 2]>,
     has_transform: bool,
     appearance: oh_world::native_objects::appearance::Appearance,
 ) -> Result<StagedObject> {
@@ -1946,6 +1948,7 @@ pub(super) fn stage_object(
         destination_frame: has_transform.then_some(Default::default()),
         spatial: oh_world::native_objects::NativeSpatialComponents {
             slots: slots.is_some(),
+            footprint: footprint.is_some(),
             model: appearance.material.is_some(),
             ..Default::default()
         },
@@ -1976,6 +1979,12 @@ pub(super) fn stage_object(
         }),
     })?;
     reader.world.restore_appearance(guid, appearance);
+    #[cfg(native_stubs)]
+    if let Some(keys) = footprint {
+        reader
+            .footprints
+            .insert(guid, footprints::ObjectFootprint::Created(keys, true));
+    }
     reader.dynamic.insert(
         guid,
         DynamicObject {
@@ -4062,30 +4071,25 @@ pub(crate) fn change_footprint_lock(
     };
     #[cfg(native_stubs)]
     let had_lock = reader.world.has_footprint_lock(guid);
-    let affected = reader.world.change_footprint_lock(guid, change);
+    if !reader.world.change_footprint_lock(guid, change) {
+        return;
+    }
     #[cfg(native_stubs)]
-    if affected && !reader.dynamic.contains_key(&guid) {
-        let lot = reader
-            .world
-            .handle_for_guid(guid)
-            .and_then(|handle| reader.world.get(handle))
-            .map(|object| object.group);
-        if let Some((lot, routing)) = lot.zip(reader.routing.as_mut()) {
-            if routing.update_saved_footprint_lock(lot, guid, !had_lock) {
-                return;
-            }
-        }
+    if footprints::bind_lock(reader, guid, !had_lock) {
+        return;
     }
-    if affected || reader.dynamic.contains_key(&guid) {
-        let entry = match change {
-            Set(..) => "RouteManager_FootprintSetLockKeys",
-            Add(..) => "RouteManager_FootprintAddLockKey",
-            Remove(..) => "RouteManager_FootprintRemoveLockKey",
-            Clear => "RouteManager_FootprintClearLockKeys",
-        };
-        let count = reader.unimplemented.entry(entry).or_default();
-        *count = count.saturating_add(1);
+    #[cfg(not(native_stubs))]
+    if reader.dynamic.contains_key(&guid) {
+        return;
     }
+    let entry = match change {
+        Set(..) => "RouteManager_FootprintSetLockKeys",
+        Add(..) => "RouteManager_FootprintAddLockKey",
+        Remove(..) => "RouteManager_FootprintRemoveLockKey",
+        Clear => "RouteManager_FootprintClearLockKeys",
+    };
+    let count = reader.unimplemented.entry(entry).or_default();
+    *count = count.saturating_add(1);
 }
 
 #[cfg(native_stubs)]
@@ -4096,19 +4100,12 @@ pub(super) fn set_footprint_lock_keys(owner: u64, selector: u32, keys: &[u64]) {
 
 #[cfg(any(native_stubs, test))]
 pub(crate) fn footprint_has_lock_key(guid: u64, kind: u32, key: u64) -> i8 {
-    let Ok(mut readers) = READERS.lock() else {
+    let Ok(readers) = READERS.lock() else {
         return 0;
     };
-    let Some(reader) = readers.active.as_mut() else {
+    let Some(reader) = readers.active.as_ref() else {
         return 0;
     };
-    if kind < 2 && reader.dynamic.contains_key(&guid) {
-        let count = reader
-            .unimplemented
-            .entry("RouteManager_FootprintHasLockKey")
-            .or_default();
-        *count = count.saturating_add(1);
-    }
     i8::from(reader.world.footprint_has_lock_key(guid, kind, key))
 }
 
@@ -6828,7 +6825,7 @@ mod tests {
             oh_world::native_objects::appearance::Appearance::from_catalog(false, false);
         #[cfg(native_stubs)]
         let description = crate::download_content::generate_guid();
-        let first = stage_object(jazz, None, None, false, appearance)?;
+        let first = stage_object(jazz, None, None, None, false, appearance)?;
         #[cfg(native_stubs)]
         {
             assert_eq!(first.guid, description + 16);
@@ -6849,7 +6846,7 @@ mod tests {
             assert_eq!(&object_transform(first.guid)[48..60], &[0; 12]);
             assert_eq!(slot_enabled(first.guid, 5), 0);
             assert_eq!(enable_slot(first.guid, 5, 0), 0);
-            let empty = stage_object(jazz, None, Some(None), true, appearance)?;
+            let empty = stage_object(jazz, None, Some(None), None, true, appearance)?;
             assert_eq!(enable_slot(empty.guid, 5, 0), 1);
             assert_eq!(slot_enabled(empty.guid, 5), 1);
             assert_eq!(enable_slot(empty.guid, 0, 0), 1);
@@ -6877,7 +6874,14 @@ mod tests {
             type_id: oh_formats::lot::RSLT_TYPE,
             ..jazz
         };
-        let created = stage_object(jazz, None, Some(Some(slot_resource)), true, appearance)?;
+        let created = stage_object(
+            jazz,
+            None,
+            Some(Some(slot_resource)),
+            None,
+            true,
+            appearance,
+        )?;
         assert_ne!(created.guid, first.guid);
         #[cfg(native_stubs)]
         {
