@@ -1915,6 +1915,9 @@ struct DynamicObject {
     manager_order: u64,
     #[cfg(native_stubs)]
     has_transform: bool,
+    /// Audio becomes active on scene entry, even without a manager.
+    #[cfg(native_stubs)]
+    audio_active: bool,
     #[cfg(native_stubs)]
     disallow_hiding: bool,
     #[cfg(native_stubs)]
@@ -2065,6 +2068,8 @@ pub(super) fn rollback_object(object: StagedObject) {
                 .is_some_and(|dynamic| !dynamic.published)
                 && reader.world.remove_dynamic(object.handle)
             {
+                #[cfg(native_stubs)]
+                reader.sounds.remove_owner(object.guid);
                 #[cfg(native_stubs)]
                 reader.time_controllers.remove(&object.guid);
                 #[cfg(native_stubs)]
@@ -2334,6 +2339,8 @@ pub(crate) fn world_object_set_position(guid: u64, position: [f32; 3], _level: i
             && reader.world.place_dynamic(handle, 0, None)
         {
             dynamic.manager = None;
+            dynamic.audio_active = false;
+            reader.sounds.deactivate(guid);
             reader.world.queue_model_scene_exit(guid);
             if reader.spatial_shapes.contains_key(&guid) {
                 reader.spatial_guids.retain(|&candidate| candidate != guid);
@@ -2398,17 +2405,23 @@ pub(crate) fn add_object_to_managers(
         }
         reader.manager_adds += 1;
         dynamic.manager_order = reader.manager_adds;
-        scene_entry::enter(reader, guid, "World_AddObjectToObjectManagersImpl");
-        Some(())
+        Some(scene_entry::enter(
+            reader,
+            guid,
+            "World_AddObjectToObjectManagersImpl",
+        ))
     })();
-    if placed.is_none() {
+    let Some(pending) = placed else {
         let count = reader
             .unimplemented
             .entry("World_AddObjectToObjectManagersImpl")
             .or_default();
         *count = count.saturating_add(1);
         return 0;
-    }
+    };
+    let world = reader.handle;
+    drop(readers);
+    resume_object_sounds(world, guid, pending);
     1
 }
 
@@ -3137,7 +3150,10 @@ pub(crate) fn add_object_to_scene(guid: u64) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    scene_entry::enter(reader, guid, "World_AddObjectToSceneImpl");
+    let pending = scene_entry::enter(reader, guid, "World_AddObjectToSceneImpl");
+    let world = reader.handle;
+    drop(readers);
+    resume_object_sounds(world, guid, pending);
 }
 
 /// Model receives the event even when another component still needs support.
@@ -3180,6 +3196,10 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
                 .or_default();
             *count = count.saturating_add(1);
         }
+    }
+    if let Some(dynamic) = reader.dynamic.get_mut(&guid) {
+        dynamic.audio_active = false;
+        reader.sounds.deactivate(guid);
     }
     reader.world.queue_model_scene_exit(guid);
     reader.unmanaged.insert(guid, false);
@@ -3230,19 +3250,6 @@ fn has_audio(reader: &Reader, owner: u64) -> bool {
 
 #[cfg(native_stubs)]
 fn accepts_transient_sound(reader: &Reader, owner: u64) -> Option<bool> {
-    // Removal deactivates Audio. A newly constructed component starts
-    // inactive and cannot keep a transient request for a later scene entry.
-    if reader.unmanaged.contains_key(&owner) {
-        return Some(false);
-    }
-    if let Some(dynamic) = reader.dynamic.get(&owner) {
-        if dynamic.manager.is_none() && !reader.scene_entries.keys().any(|&(guid, _)| guid == owner)
-        {
-            return Some(false);
-        }
-        // Audio activation on created objects is still unresolved.
-        return None;
-    }
     // This test precedes ID allocation and uses the world camera, even
     // for events that have no distance curve in the mixer.
     let object = reader.world.get(reader.world.handle_for_guid(owner)?)?;
@@ -3257,12 +3264,28 @@ fn accepts_transient_sound(reader: &Reader, owner: u64) -> Option<bool> {
 }
 
 #[cfg(native_stubs)]
+fn resume_object_sounds(world: u32, owner: u64, pending: Vec<(u32, String)>) {
+    for (id, name) in pending {
+        submit_object_sound(
+            world,
+            owner,
+            &name,
+            true,
+            Some(id),
+            "Audio_StartObjectSoundImpl",
+        );
+    }
+}
+
+#[cfg(native_stubs)]
+fn unsupported_object_sound(reader: &mut Reader, entry: &'static str) {
+    if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
+        record_unimplemented_in(reader, entry);
+    }
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'static str) -> u32 {
-    let unsupported = |reader: &mut Reader| {
-        if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
-            *reader.unimplemented.entry(entry).or_default() += 1;
-        }
-    };
     let retain = flags == 1;
     let world = {
         let Ok(mut readers) = READERS.lock() else {
@@ -3272,8 +3295,10 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
             return 0;
         };
         if !has_audio(reader, owner) {
-            if reader.dynamic.contains_key(&owner) {
-                unsupported(reader);
+            // A standalone effect does not pass through catalog setup.
+            // Its Transform alone does not establish the Audio contract.
+            if reader.world.effect(owner).is_some() {
+                unsupported_object_sound(reader, entry);
             }
             return 0;
         }
@@ -3283,21 +3308,47 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
             || name.starts_with("base_tv")
             || (!retain && name.starts_with("vo_"))
         {
-            unsupported(reader);
+            unsupported_object_sound(reader, entry);
             return 0;
         }
+        // The component reserves a retained name while inactive. Name
+        // modifiers and the mixer only run when the scene activates it.
+        if reader.dynamic.get(&owner).is_some_and(|d| !d.audio_active) {
+            return if retain {
+                advance_sound_clock(reader);
+                reader.sounds.reserve_event(owner, name, true)
+            } else {
+                0
+            };
+        }
         if !retain {
+            if !reader.dynamic.contains_key(&owner) && reader.unmanaged.contains_key(&owner) {
+                return 0;
+            }
             match accepts_transient_sound(reader, owner) {
                 Some(true) => {}
                 Some(false) => return 0,
                 None => {
-                    unsupported(reader);
+                    unsupported_object_sound(reader, entry);
                     return 0;
                 }
             }
         }
         reader.handle
     };
+    submit_object_sound(world, owner, name, retain, None, entry)
+}
+
+#[cfg(native_stubs)]
+fn submit_object_sound(
+    world: u32,
+    owner: u64,
+    name: &str,
+    retain: bool,
+    reserved: Option<u32>,
+    entry: &'static str,
+) -> u32 {
+    let unsupported = |reader: &mut Reader| unsupported_object_sound(reader, entry);
     // Name modifiers can reenter ScriptCore. Recheck the world and the
     // component after invoking the managed callback without the reader lock.
     let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name);
@@ -3308,7 +3359,11 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    if reader.handle != world || !has_audio(reader, owner) {
+    if reader.handle != world
+        || !has_audio(reader, owner)
+        || reader.dynamic.get(&owner).is_some_and(|d| !d.audio_active)
+        || reserved.is_some_and(|id| !reader.sounds.pending(owner).any(|(other, _)| id == other))
+    {
         return 0;
     }
     if name.is_empty() || !name.is_ascii() {
@@ -3316,7 +3371,7 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
         return 0;
     }
     advance_sound_clock(reader);
-    let handle = reader.sounds.reserve_event(owner, name, retain);
+    let handle = reserved.unwrap_or_else(|| reader.sounds.reserve_event(owner, name, retain));
     if handle == 0 {
         return 0;
     }
