@@ -980,6 +980,71 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[ignore = "requires the installed base game Swarm library and audio"]
+    fn installed_free_beetles() -> Result<()> {
+        let mut host = TestHost {
+            installed: true,
+            ..TestHost::default()
+        };
+        let source = host.effect("beetleLightFree")?.context("beetle effect")?;
+        let row = source.effect.metaparticles.first().context("beetles")?;
+        let floor = row.environment.surfaces.first().context("floor")?;
+        assert_eq!(floor.id, super::super::surface::LEVEL_FLOOR_SURFACE);
+        assert_eq!(floor.flags, 0);
+        assert_eq!(floor.points.len(), 1);
+        let beetle = host.effect(&row.component)?.context("beetle visual")?;
+        let mut graph = Graph::new(source, &mut host)?;
+        let mut mixer = ObjectSounds::default();
+        let mut random = ParticleRandom::new(1);
+        graph.start(&mut mixer, Some(IDENTITY), &mut random)?;
+        let view = View {
+            eye: [0., 1., -5.],
+            forward: [0., 0., 1.],
+        };
+        let mut model = None;
+        let mut glow = None;
+        let mut previous = None;
+        let mut moved = false;
+        let mut sounded = false;
+        for _ in 0..1200 {
+            graph.advance(1. / 30., IDENTITY, view, &mut random, &mut mixer, &mut host)?;
+            sounded |= graph
+                .occurrences
+                .iter()
+                .any(|o| matches!(o.child, Child::Sound { voice: Some(_), .. }));
+            let mut position = None;
+            graph.visit([1.; 4], &mut |owner, draw| {
+                assert!(Arc::ptr_eq(owner, &beetle));
+                if let Some(matrix) = draw.model {
+                    assert!(matrix.iter().flatten().all(|v| v.is_finite()));
+                    model = Some(draw.texture);
+                    position.get_or_insert(draw.position);
+                } else if draw.rgba[3] > 0. {
+                    glow = Some(draw.texture);
+                }
+            });
+            moved |= previous.is_some() && position.is_some() && previous != position;
+            previous = position;
+        }
+        assert!(sounded);
+        assert!(moved);
+        let vfs = crate::resources::player_vfs()?;
+        for key in [
+            model.context("missing beetle model")?,
+            glow.context("missing glow")?,
+        ] {
+            assert!(vfs.get(&key).is_some(), "{key:?}");
+        }
+        graph.stop(false, &mut mixer);
+        for _ in 0..1200 {
+            graph.advance(1. / 30., IDENTITY, view, &mut random, &mut mixer, &mut host)?;
+        }
+        assert!(!graph.is_live());
+        assert!(drawables(&graph).is_empty());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the installed base game Swarm library"]
     fn installed_butterflies_fly_as_child_visuals_of_one_metaparticle() -> Result<()> {
         let mut host = TestHost {

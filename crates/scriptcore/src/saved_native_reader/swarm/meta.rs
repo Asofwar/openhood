@@ -13,7 +13,7 @@ use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, Random
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use super::graph::{compose, Graph, Host, View};
-use super::surface::{Surfaces, LEVEL_FLOOR_SURFACE, PLANE_SURFACE, WALL_SURFACE};
+use super::surface::{supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES};
 
 /// Integration steps never exceed one fifteenth of a second.
 const STEP: f32 = 1. / 15.;
@@ -96,10 +96,10 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     );
     for surface in &env.surfaces {
         ensure!(
-            (surface.id == WALL_SURFACE && surface.points.is_empty()
-                || surface.id == LEVEL_FLOOR_SURFACE && surface.points.len() <= 1
-                || surface.id == PLANE_SURFACE && surface.points.len() == 3)
-                && surface.flags == 1
+            (supported_storey(surface)
+                || surface.id == PLANE_SURFACE
+                    && surface.points.len() == 3
+                    && surface.flags == SURFACE_COLLIDES)
                 && surface.collision_radius >= 0.
                 && surface.hit_effect.is_empty(),
             "unsupported metaparticle surface {:#x}",
@@ -1152,6 +1152,7 @@ pub(super) fn velocity_frame(mode: u8, velocity: [f32; 3]) -> [[f32; 3]; 3] {
 pub(super) mod tests {
     use super::super::graph::tests::TestHost;
     use super::super::graph::IDENTITY;
+    use super::super::surface::LEVEL_FLOOR_SURFACE;
     use super::*;
     use oh_formats::swarm::{Attractor, EmitParams, Environment};
 
@@ -1368,6 +1369,44 @@ pub(super) mod tests {
             death_effect: "puff".into(),
             points: vec![[-1., -1., 0.], [2., 0., 0.], [0., 2., 0.]],
         }
+    }
+
+    #[test]
+    fn passive_storey_preserves_motion_and_the_next_surface_index() -> Result<()> {
+        let mut floor = quad(1.);
+        floor.id = LEVEL_FLOOR_SURFACE;
+        floor.flags = 0;
+        floor.points = vec![[0.; 3]];
+        floor.collision_radius = 0.;
+        let mut host = host();
+        host.lot = Some(Arc::new(super::super::surface::tests::building()?));
+        let mut frame = FRAME;
+        frame.pose[1][3] = 5.;
+        for active in [false, true] {
+            let mut source = row(BURST | SURFACES, "child");
+            source.rate = vec![1.];
+            source.environment.surfaces.push(floor.clone());
+            if active {
+                let mut second = floor.clone();
+                second.flags = SURFACE_COLLIDES;
+                source.environment.surfaces.push(second);
+            }
+            let mut meta = meta(source, &mut host)?;
+            let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+            meta.start(&mut rng);
+            meta.advance(0.01, &frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+            let p = &mut meta.particles[0];
+            p.position = [-0.25, 0.1, 0.02];
+            p.velocity = [0., 0., -1.];
+            assert_eq!(meta.step(0, 0.05, &mut rng)?, !active);
+            let p = &meta.particles[0];
+            assert_eq!(p.killed_by, active.then_some(1));
+            if !active {
+                assert!((p.position[2] + 0.03).abs() < 1e-6);
+                assert_eq!(p.velocity, [0., 0., -1.]);
+            }
+        }
+        Ok(())
     }
 
     #[test]

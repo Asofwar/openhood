@@ -23,6 +23,15 @@ pub(super) const PLANE_SURFACE: u64 = 0x8e88_fab0;
 pub(super) const WALL_SURFACE: u64 = 0x058b_6f45;
 pub(super) const LEVEL_FLOOR_SURFACE: u64 = 0x058b_9734;
 
+pub(super) const SURFACE_COLLIDES: u32 = 1;
+
+/// A storey binding can be present with its collision response disabled.
+pub(super) fn supported_storey(surface: &Surface) -> bool {
+    (surface.id == WALL_SURFACE && surface.points.is_empty()
+        || surface.id == LEVEL_FLOOR_SURFACE && surface.points.len() <= 1)
+        && surface.flags & !SURFACE_COLLIDES == 0
+}
+
 pub(super) struct Building {
     floors: PuddleLot,
     deck: Deck,
@@ -219,7 +228,7 @@ impl Surfaces {
         rng: &mut ParticleRandom,
     ) -> Result<Option<usize>> {
         for (index, surface) in surfaces.iter().enumerate() {
-            if surface.flags & 1 == 0 {
+            if surface.flags & SURFACE_COLLIDES == 0 {
                 continue;
             }
             let normal = if let Some(Some(plane)) = self.planes.get(index) {
