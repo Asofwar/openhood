@@ -18,8 +18,10 @@ namespace OpenHood.Compat
         private static readonly StringBuilder trace = new StringBuilder();
         private static readonly LegacyRegistration legacyRegistration = RegisterLegacy;
         private static readonly LegacyRemoval legacyRemoval = RemoveLegacy;
-        private static readonly Dictionary<ulong, PassTask> passTasks = new Dictionary<ulong, PassTask>();
+        private static readonly Dictionary<ulong, LegacyTask> legacyTasks = new Dictionary<ulong, LegacyTask>();
         private static readonly Queue<ulong> pendingRemovals = new Queue<ulong>();
+        private static readonly Queue<ulong> pendingIdleRemovals = new Queue<ulong>();
+        private static readonly Dictionary<Thread, Removal> removals = new Dictionary<Thread, Removal>();
         private static readonly TickPublisher tickPublisher = PublishSimClockTick;
         private static FieldInfo simClockTick;
         private static Func<float?> sampleCalendar;
@@ -172,7 +174,7 @@ namespace OpenHood.Compat
         }
 
         private static ulong StartCore(ulong id, Action action, Action<ulong> assignId, out Thread worker,
-            int createdExecution = 0, PassTask passTask = null)
+            int createdExecution = 0, LegacyTask legacyTask = null)
         {
             if (action == null)
                 throw new ArgumentNullException("action");
@@ -185,25 +187,26 @@ namespace OpenHood.Compat
                 {
                     if (allocateId)
                         id = checked((ulong)++nextManagedId);
-                    status = createdExecution != 0 ? Native.RegisterCreated(id, createdExecution)
-                        : passTask == null ? Native.Register(id) : Native.RegisterIdle(id);
+                    status = legacyTasks.ContainsKey(id) ? 0
+                        : createdExecution != 0 ? Native.RegisterCreated(id, createdExecution)
+                        : legacyTask != null && legacyTask.Repeat ? Native.RegisterIdle(id) : Native.Register(id);
                 } while (allocateId && status == 0);
                 RequireSuccess(status, "register");
                 try
                 {
                     if (assignId != null)
                         assignId(id);
-                    if (passTask != null)
-                        passTasks.Add(id, passTask);
+                    if (legacyTask != null)
+                        legacyTasks.Add(id, legacyTask);
                     worker = StartWorker(id, action);
-                    if (passTask != null)
-                        passTask.Worker = worker;
+                    if (legacyTask != null)
+                        legacyTask.Worker = worker;
                     return id;
                 }
                 catch
                 {
-                    if (passTask != null)
-                        passTasks.Remove(id);
+                    if (legacyTask != null)
+                        legacyTasks.Remove(id);
                     Native.Abandon(id);
                     throw;
                 }
@@ -293,6 +296,48 @@ namespace OpenHood.Compat
             SavedTaskResume.Discard(id);
         }
 
+        // Destruction interrupts a suspended script. Releasing an entire
+        // saved world instead drops the workers without requesting a reset.
+        private sealed class Removal
+        {
+            internal Exception Reset;
+        }
+
+        private static Removal CurrentRemoval()
+        {
+            Removal removal;
+            lock (removals)
+                return removals.TryGetValue(Thread.CurrentThread, out removal) ? removal : null;
+        }
+
+        internal static bool RetireRemoved(ulong id, Thread worker)
+        {
+            var removal = new Removal();
+            lock (removals)
+                removals.Add(worker, removal);
+            try
+            {
+                RetireParked(id, worker);
+                return removal.Reset != null;
+            }
+            finally
+            {
+                lock (removals)
+                    removals.Remove(worker);
+            }
+        }
+
+        /// <summary>Delivers the removal reset at the interrupted simulator sleep.</summary>
+        public static void InterruptRemovedSleep(RuntimeTypeHandle simulator)
+        {
+            var removal = CurrentRemoval();
+            if (removal == null || removal.Reset != null)
+                return;
+            var type = Type.GetTypeFromHandle(simulator).Assembly.GetType("Sims3.SimIFace.ResetException", true);
+            removal.Reset = (Exception)Activator.CreateInstance(type);
+            throw removal.Reset;
+        }
+
         /// <summary>Dispatches tasks up to an absolute game tick with bounded worker waits.</summary>
         public static int AdvanceTo(long through)
         {
@@ -338,7 +383,7 @@ namespace OpenHood.Compat
             if (enteredLiveState == null && BootTrace.HasPreparedSave())
                 throw new InvalidOperationException("The prepared saved world has not reached scene readiness.");
 
-            RetirePassTasks();
+            RetireLegacyTasks(true);
             RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
             int count = 0;
@@ -384,7 +429,9 @@ namespace OpenHood.Compat
                     throw new TimeoutException("Managed task " + id + " did not release its permit within "
                         + wait + " ms" + (hang < timeoutMillis && wait >= hang ? " (hang limit)." : " (pass budget)."));
                 RequireSuccess(idle, "wait for worker");
-                BootTrace.RetireDestroyedWorker(id);
+                BootTrace.RetireDestroyedWorkers();
+                // A threaded task's timer can expire later in this very pass.
+                RetireLegacyTasks(false);
                 count = checked(count + 1);
             }
             CheckFailures();
@@ -523,14 +570,15 @@ namespace OpenHood.Compat
             return true;
         }
 
-        // ScriptExecuteType.Task returns to the scheduler between calls. A sleep
-        // inside Simulate retains that same call and resumes its existing stack.
-        private sealed class PassTask
+        // All executable ITask instances can be removed during a sleep.
+        // Only ScriptExecuteType.Task starts a new call after a normal return.
+        private sealed class LegacyTask
         {
             internal Action Simulate;
             internal Action Stop;
             internal IDisposable Target;
             internal Thread Worker;
+            internal bool Repeat;
             internal volatile bool InCall;
             internal bool Removing;
 
@@ -541,6 +589,8 @@ namespace OpenHood.Compat
                     InCall = true;
                     try { Simulate(); }
                     finally { InCall = false; }
+                    if (!Repeat)
+                        return;
                     int result = Native.YieldPass();
                     if (result == 0)
                         return;
@@ -555,12 +605,12 @@ namespace OpenHood.Compat
             {
                 lock (dispatchSync)
                 {
-                    PassTask task;
-                    if (!passTasks.TryGetValue(id, out task))
+                    LegacyTask task;
+                    if (!legacyTasks.TryGetValue(id, out task))
                         return 0;
                     if (!task.Removing)
                     {
-                        pendingRemovals.Enqueue(id);
+                        (task.Repeat ? pendingIdleRemovals : pendingRemovals).Enqueue(id);
                         task.Removing = true;
                     }
                     return 1;
@@ -575,30 +625,37 @@ namespace OpenHood.Compat
 
         // A task can request its own destruction. Wait until no worker holds a
         // permit, and never hold dispatchSync while the task unwinds or disposes.
-        private static void RetirePassTasks()
+        private static void RetireLegacyTasks(bool beginPass)
         {
-            int count;
-            lock (dispatchSync)
-                count = pendingRemovals.Count;
-            while (count-- > 0)
+            while (true)
             {
                 ulong id;
-                PassTask task;
+                LegacyTask task;
                 lock (dispatchSync)
                 {
-                    id = pendingRemovals.Dequeue();
-                    task = passTasks[id];
-                    passTasks.Remove(id);
+                    if (pendingRemovals.Count != 0)
+                        id = pendingRemovals.Dequeue();
+                    else if (beginPass && pendingIdleRemovals.Count != 0)
+                        id = pendingIdleRemovals.Dequeue();
+                    else
+                        return;
+                    task = legacyTasks[id];
                 }
+                bool inCall = task.InCall;
+                bool reset = RetireRemoved(id, task.Worker);
                 try
                 {
-                    if (task.InCall)
+                    if (inCall && !reset)
                         task.Stop();
                 }
                 finally
                 {
-                    RetireParked(id, task.Worker);
-                    task.Target.Dispose();
+                    try { task.Target.Dispose(); }
+                    finally
+                    {
+                        lock (dispatchSync)
+                            legacyTasks.Remove(id);
+                    }
                 }
             }
         }
@@ -622,22 +679,24 @@ namespace OpenHood.Compat
                         break;
 
                     var action = (Action)Delegate.CreateDelegate(typeof(Action), task, simulate);
-                    PassTask passTask = null;
-                    if (Convert.ToInt32(contract.GetProperty("ExecuteType").GetValue(task, null)) == 4)
+                    int execution = Convert.ToInt32(contract.GetProperty("ExecuteType").GetValue(task, null));
+                    LegacyTask legacyTask = null;
+                    if (execution >= 2 && execution <= 4)
                     {
-                        passTask = new PassTask
+                        legacyTask = new LegacyTask
                         {
+                            Repeat = execution == 4,
                             Simulate = action,
                             Stop = (Action)Delegate.CreateDelegate(typeof(Action), task,
                                 contract.GetMethod("Stop", Type.EmptyTypes)),
                             Target = (IDisposable)task
                         };
-                        action = passTask.Run;
+                        action = legacyTask.Run;
                     }
                     Thread worker;
                     if (id != 0)
                     {
-                        StartCore(id, action, null, out worker, passTask: passTask);
+                        StartCore(id, action, null, out worker, legacyTask: legacyTask);
                         return 1;
                     }
 
@@ -651,7 +710,7 @@ namespace OpenHood.Compat
                         {
                             object guid = Activator.CreateInstance(objectId.PropertyType, new object[] { assigned });
                             objectId.SetValue(task, guid, null);
-                        }, out worker, passTask: passTask);
+                        }, out worker, legacyTask: legacyTask);
                     }
                     catch
                     {
@@ -676,7 +735,11 @@ namespace OpenHood.Compat
             {
                 int status = Native.Enter(id);
                 if (status == 0)
+                {
+                    if (CurrentRemoval() != null)
+                        SavedTaskResume.InterruptBeforeEntry(id);
                     return;
+                }
                 RequireSuccess(status, "enter");
                 entered = true;
                 action();
@@ -687,7 +750,11 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ReportFailure(id, error);
+                // Only the exact exception supplied to the interpreter for
+                // this removal may escape the root without a script failure.
+                var removal = CurrentRemoval();
+                if (removal == null || !ReferenceEquals(error, removal.Reset))
+                    ReportFailure(id, error);
             }
             finally
             {

@@ -41,7 +41,9 @@ namespace OpenHood.Compat
             internal readonly Dictionary<ulong, CreatedProxy> Created = new Dictionary<ulong, CreatedProxy>();
             internal readonly List<ulong> CreatedOrder = new List<ulong>();
             internal readonly Dictionary<ulong, Thread> Workers = new Dictionary<ulong, Thread>();
-            internal ulong RetiringWorker;
+            internal readonly Queue<KeyValuePair<ulong, IDisposable>> RetiringWorkers =
+                new Queue<KeyValuePair<ulong, IDisposable>>();
+            internal bool DrainingRetirements;
             internal WorldReadyBarrier Readiness;
             internal readonly SavedWorldActivation Activation = new SavedWorldActivation();
             internal object Household;
@@ -1528,21 +1530,24 @@ namespace OpenHood.Compat
             SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
             if (scope == null)
                 return 0;
-            bool created;
+            CreatedProxy created;
             lock (scope.Created)
             {
-                created = scope.Created.Remove(guid);
-                if (created)
+                if (scope.Created.TryGetValue(guid, out created))
+                {
+                    scope.Created.Remove(guid);
                     scope.CreatedOrder.Remove(guid);
+                }
             }
-            return created ? RetireObjectWorker(scope, guid) : RemoveBoundSavedProxy(scope, guid);
+            return created != null ? RetireObjectWorker(scope, guid, created.Proxy) : RemoveBoundSavedProxy(scope, guid);
         }
 
         private static int RemoveBoundSavedProxy(SavedProxyScope scope, ulong guid)
         {
+            object proxy;
             lock (scope.Proxies)
             {
-                if (!scope.Proxies.ContainsKey(guid) || !scope.RemovedSaved.Add(guid))
+                if (!scope.Proxies.TryGetValue(guid, out proxy) || !scope.RemovedSaved.Add(guid))
                     return 0;
                 if (scope.Promoted != null && scope.Promoted.ContainsKey(guid))
                 {
@@ -1551,14 +1556,24 @@ namespace OpenHood.Compat
                     scope.Promoted = snapshot;
                 }
             }
-            return RetireObjectWorker(scope, guid);
+            return RetireObjectWorker(scope, guid, proxy);
         }
 
-        private static int RetireObjectWorker(SavedProxyScope scope, ulong guid)
+        private static int RetireObjectWorker(SavedProxyScope scope, ulong guid, object proxy)
         {
             try
             {
-                RetireOrDefer(scope, guid);
+                bool retire;
+                lock (scope.Workers)
+                {
+                    retire = scope.Workers.ContainsKey(guid);
+                    if (retire)
+                        scope.RetiringWorkers.Enqueue(new KeyValuePair<ulong, IDisposable>(guid, (IDisposable)proxy));
+                }
+                if (!retire)
+                    SavedTaskResume.Discard(guid);
+                else if (ManagedTaskBridge.CurrentTask() == 0)
+                    RetireDestroyedWorkers();
                 if (scope.Readiness != null)
                     scope.Readiness.Remove(guid);
                 return 1;
@@ -1570,32 +1585,45 @@ namespace OpenHood.Compat
             }
         }
 
-        private static void RetireOrDefer(SavedProxyScope scope, ulong guid)
-        {
-            Thread worker;
-            lock (scope.Workers)
-                scope.Workers.TryGetValue(guid, out worker);
-            // Only one worker holds a permit. Let it finish its current call.
-            if (worker == Thread.CurrentThread)
-                Volatile.Write(ref scope.RetiringWorker, guid);
-            else if (worker == null)
-                SavedTaskResume.Discard(guid);
-            else
-            {
-                // A cancelled worker's finally blocks may need the registry.
-                ManagedTaskBridge.RetireParked(guid, worker);
-                lock (scope.Workers)
-                    scope.Workers.Remove(guid);
-            }
-        }
-
-        internal static void RetireDestroyedWorker(ulong guid)
+        // The deleting script must first release its permit. Both self-removal
+        // and removal of another sleeper can run managed reset handlers.
+        internal static void RetireDestroyedWorkers()
         {
             var scope = Volatile.Read(ref postLoadProxyScope);
-            if (scope == null || Volatile.Read(ref scope.RetiringWorker) != guid)
+            if (scope == null)
                 return;
-            RetireOrDefer(scope, guid);
-            Volatile.Write(ref scope.RetiringWorker, 0UL);
+            lock (scope.Workers)
+            {
+                // OnReset and Dispose can request another removal. Append it
+                // to this batch instead of recursively joining its worker.
+                if (scope.DrainingRetirements || scope.RetiringWorkers.Count == 0)
+                    return;
+                scope.DrainingRetirements = true;
+            }
+            try
+            {
+                while (true)
+                {
+                    KeyValuePair<ulong, IDisposable> removal;
+                    Thread worker;
+                    lock (scope.Workers)
+                    {
+                        if (scope.RetiringWorkers.Count == 0)
+                            return;
+                        removal = scope.RetiringWorkers.Dequeue();
+                        worker = scope.Workers[removal.Key];
+                    }
+                    ManagedTaskBridge.RetireRemoved(removal.Key, worker);
+                    lock (scope.Workers)
+                        scope.Workers.Remove(removal.Key);
+                    removal.Value.Dispose();
+                }
+            }
+            finally
+            {
+                lock (scope.Workers)
+                    scope.DrainingRetirements = false;
+            }
         }
 
         private static object FindCreatedProxy(SavedProxyScope scope, ulong guid, out bool ready)
