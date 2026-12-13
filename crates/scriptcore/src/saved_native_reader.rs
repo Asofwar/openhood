@@ -361,12 +361,22 @@ pub(crate) mod special_lot;
 #[cfg(native_stubs)]
 pub(crate) mod swarm;
 
-/// Resolved position on an ordinary lot, with its room when the grid is available.
+/// Resolved position, with lot zero for a known point outside all lots.
 #[derive(Debug, PartialEq)]
 pub(crate) struct SavedPlacedLocation {
     pub(crate) lot: u64,
     pub(super) level: i32,
     pub(super) room: Option<i16>,
+}
+
+impl SavedPlacedLocation {
+    fn outside(level: i32) -> Self {
+        Self {
+            lot: 0,
+            level,
+            room: Some(-1),
+        }
+    }
 }
 
 /// Reports completion of the detailed renderer's lot-local object refresh.
@@ -4265,11 +4275,7 @@ impl Reader {
         if let Some(placed) = self.locations.get(&guid) {
             return Some(SavedPlacedLocation { ..*placed });
         }
-        let outside = SavedPlacedLocation {
-            lot: 0,
-            level: location.level,
-            room: Some(-1),
-        };
+        let outside = SavedPlacedLocation::outside(location.level);
         #[cfg(any(native_stubs, test))]
         if self.dynamic.contains_key(&guid) {
             return Some(outside);

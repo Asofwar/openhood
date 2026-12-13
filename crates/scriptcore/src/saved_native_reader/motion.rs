@@ -111,7 +111,7 @@ pub(super) fn saved_position(
         0,
         position,
     )?;
-    let placed = reader.locations.get(&guid);
+    let placed = reader.locations.get(&guid).filter(|p| p.lot != 0);
     let on_lot = placed.is_some();
     let existing = placed.map_or(global, |p| p.lot);
     // A Sim's Location follows the transform event. It can stand on a lot
@@ -160,7 +160,12 @@ pub(super) fn saved_position(
     }
     if let Some((location, placed)) = update {
         reader.world.set_saved_location(guid, location)?;
-        if let Some(placed) = placed {
+        // An off-lot to off-lot move can preserve a finite saved level.
+        // Keep the resolved zero lot, as route movement does, even when the
+        // raw Location alone cannot distinguish it from an unloaded lot.
+        if let Some(placed) =
+            placed.or_else(|| sim.then(|| SavedPlacedLocation::outside(location.level)))
+        {
             reader.locations.insert(guid, placed);
         } else {
             reader.locations.remove(&guid);
