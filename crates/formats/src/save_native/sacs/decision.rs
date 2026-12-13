@@ -22,6 +22,67 @@ pub enum ClipSource {
     Template(String),
 }
 
+/// One authored replacement for a target of a CLIP chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SlotAssignment {
+    /// Zero-based chain ordinal.
+    pub chain: u16,
+    /// Additional word paired with the ordinal, preserved verbatim.
+    pub reserved: u16,
+    /// Ordinal within that chain, independent of the target's control index.
+    pub target: u32,
+    /// Hash of the target actor's name.
+    pub actor: u32,
+    /// Hash of the target slot's name.
+    pub slot: u32,
+}
+
+/// Slot overrides applied before the clip's targets are evaluated.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlayBindings {
+    /// Materialized targets, in authored order.
+    pub assignments: Vec<SlotAssignment>,
+    /// Target actor and parameter naming the suffix to append to a slot.
+    pub suffixes: Vec<(u32, u32)>,
+}
+
+impl PlayBindings {
+    fn parse(data: &mut Reader<'_>) -> Result<Self, rcol::Error> {
+        let count = data.count()?;
+        data.skip(12)?;
+        if count > data.remaining().len() / 16 {
+            return Err(rcol::Error::Truncated("JAZZ slot assignments"));
+        }
+        let mut assignments = Vec::with_capacity(count);
+        for _ in 0..count {
+            assignments.push(SlotAssignment {
+                chain: u16::from_le_bytes(data.array()?),
+                reserved: u16::from_le_bytes(data.array()?),
+                target: data.word()?,
+                actor: data.word()?,
+                slot: data.word()?,
+            });
+        }
+        let count = data.count()?;
+        if count > data.remaining().len() / 8 {
+            return Err(rcol::Error::Truncated("JAZZ slot suffixes"));
+        }
+        let mut suffixes = Vec::with_capacity(count);
+        for _ in 0..count {
+            suffixes.push((data.word()?, data.word()?));
+        }
+        Ok(Self {
+            assignments,
+            suffixes,
+        })
+    }
+
+    /// True when playback needs no per-target overrides.
+    pub fn is_empty(&self) -> bool {
+        self.assignments.is_empty() && self.suffixes.is_empty()
+    }
+}
+
 /// Directed links and local decision nodes of a single state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct State {
@@ -84,6 +145,8 @@ pub enum Action {
         clip: Option<ClipSource>,
         /// Optional bone weights for this layer.
         mask: Option<Tgi>,
+        /// Target and slot overrides for the clip.
+        bindings: PlayBindings,
         /// Playback flags.
         flags: u32,
         /// Requested animation priority.
@@ -121,7 +184,9 @@ fn sentinel(data: &mut Reader<'_>) -> Result<(), rcol::Error> {
     Ok(())
 }
 
-fn clip_source(data: &mut Reader<'_>) -> Result<(ClipSource, Option<Tgi>), rcol::Error> {
+fn clip_source(
+    data: &mut Reader<'_>,
+) -> Result<(ClipSource, Option<Tgi>, PlayBindings), rcol::Error> {
     let key = data.itg()?;
     let mask = data.itg()?;
     let mask = match mask.type_id {
@@ -129,7 +194,7 @@ fn clip_source(data: &mut Reader<'_>) -> Result<(ClipSource, Option<Tgi>), rcol:
         crate::types::TRACK_MASK => Some(mask),
         _ => return Err(rcol::Error::Invalid("JAZZ clip mask")),
     };
-    data.skip(20)?;
+    let bindings = PlayBindings::parse(data)?;
     sentinel(data)?;
     data.skip(16)?;
     let count = data.count()?;
@@ -162,7 +227,7 @@ fn clip_source(data: &mut Reader<'_>) -> Result<(ClipSource, Option<Tgi>), rcol:
         return Err(rcol::Error::Invalid("JAZZ secondary clip name"));
     }
     sentinel(data)?;
-    Ok((source, mask))
+    Ok((source, mask, bindings))
 }
 
 fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
@@ -232,11 +297,11 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
             }
         }
         (PLAY_NODE_TYPE, b"Play", 0x105) | (STOP_TYPE, b"Stop", 0x104) => {
-            let (clip, mask) = if chunk.tgi.type_id == PLAY_NODE_TYPE {
-                let (clip, mask) = clip_source(&mut data)?;
-                (Some(clip), mask)
+            let (clip, mask, bindings) = if chunk.tgi.type_id == PLAY_NODE_TYPE {
+                let (clip, mask, bindings) = clip_source(&mut data)?;
+                (Some(clip), mask, bindings)
             } else {
-                (None, None)
+                (None, None, PlayBindings::default())
             };
             let flags = data.word()?;
             let priority = data.word()?;
@@ -252,6 +317,7 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
                 actor,
                 clip,
                 mask,
+                bindings,
                 flags,
                 priority,
                 speed,
@@ -341,10 +407,11 @@ impl State {
                     actor,
                     clip: Some(ClipSource::Key(clip)),
                     mask: None,
+                    ref bindings,
                     flags,
                     ref links,
                     ..
-                } if links.is_empty() => Some(PlayNode { actor, clip, flags }),
+                } if links.is_empty() && bindings.is_empty() => Some(PlayNode { actor, clip, flags }),
                 _ => None,
             })
             .collect()

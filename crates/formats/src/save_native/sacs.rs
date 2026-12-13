@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::rcol::{self, reader::Reader, Target};
 
 mod decision;
-pub use decision::{Action, ClipSource, State};
+pub use decision::{Action, ClipSource, PlayBindings, SlotAssignment, State};
 
 /// Persistence type selected by the native object reader for a SACS driver.
 pub const DRIVER_TYPE: u32 = 0x2860_B6D5;

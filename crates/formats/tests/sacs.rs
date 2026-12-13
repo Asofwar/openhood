@@ -500,6 +500,37 @@ fn masked_fixed_clips_require_the_full_animation_controller() {
 }
 
 #[test]
+fn play_slot_assignment_and_suffix_tables_precede_the_clip_name() {
+    let mut words = play_words(0x1000_0001, 0);
+    let parse =
+        |words: &[u32]| sacs::parse_graph_definitions(&play_graph(0x103, words, b"/DGN")).unwrap();
+    words.splice(9..14, [1, 0, 0, 0, 0x1234_0002, 1, 31, 47, 2, 5, 6, 7, 8]);
+    let graph = parse(&words);
+    let sacs::Action::Animate { bindings, .. } =
+        &graph.transitions[&0x60e2_831a].nodes[&0x1000_0005]
+    else {
+        panic!("expected Play")
+    };
+    assert_eq!(
+        bindings.assignments,
+        [sacs::SlotAssignment {
+            chain: 2,
+            reserved: 0x1234,
+            target: 1,
+            actor: 31,
+            slot: 47
+        }]
+    );
+    assert_eq!(bindings.suffixes, [(5, 6), (7, 8)]);
+    assert!(graph.play_states.is_empty());
+    for index in [9, 17] {
+        let mut broken = words.clone();
+        broken[index] = u32::MAX;
+        assert!(parse(&broken).transitions.is_empty());
+    }
+}
+
+#[test]
 fn null_actor_uses_the_state_owner_but_dangling_actors_are_invalid() {
     let parse = |actor| {
         sacs::parse_graph_definitions(&play_graph(0x103, &play_words(actor, 0), b"/DGN")).unwrap()
