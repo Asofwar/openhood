@@ -232,6 +232,18 @@ fn with_lot(run: impl FnOnce(&Package)) {
 }
 
 #[test]
+fn a_room_of_definition_three_is_not_enough_for_a_platform() {
+    with_lot(|_| {
+        for point in [[0.5, 5., 0.5], [6., 5., 4.], [7., 5., 4.]] {
+            assert_eq!(super::super::is_on_platform(point), 0);
+        }
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(!reader.unimplemented.contains_key("World_IsOnPlatformImpl"));
+    });
+}
+
+#[test]
 fn skip_route_obstacle_diagonal_wall_and_floor_hole_before_validation() {
     with_lot(|package| {
         let mut calls = vec![];

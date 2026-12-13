@@ -1223,6 +1223,10 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64")],
                 "i8::from(crate::saved_native_reader::component_queries::is_on_roof(_arg0))",
             ),
+            ("ScriptCore.World", "World_IsOnPlatformImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::placement::is_on_platform(crate::native::read_vector3(_arg0.0))",
+            ),
             ("ScriptCore.World", "World_GetObjectTombRoomIdImpl") => (
                 Scalar("i16"), &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::tomb_room(_arg0)",
@@ -3469,6 +3473,13 @@ mod tests {
                 "i8",
                 json!([{"name": "id", "kind": "u64"}]),
                 "component_queries::is_on_roof(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_IsOnPlatformImpl",
+                "i8",
+                json!([{"name": "position", "kind": "aggregate:12"}]),
+                "placement::is_on_platform(crate::native::read_vector3(_arg0.0))",
             ),
             (
                 "ScriptCore.World",

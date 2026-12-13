@@ -59,6 +59,11 @@ impl Deck {
             .map_err(|_| Unsupported)
     }
 
+    #[cfg(test)]
+    pub(crate) fn cache_kind(&self, product: i32, kind: Option<u32>) {
+        self.products.lock().unwrap().insert(product, kind);
+    }
+
     fn kind(&self, product: i32) -> Result<Option<u32>> {
         if let Some(&kind) = self
             .products
