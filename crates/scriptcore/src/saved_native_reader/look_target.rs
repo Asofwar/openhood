@@ -1,10 +1,95 @@
 //! Resolve a LookAt task in the mounted world. The caller holds the reader lock.
 
-use anyhow::{anyhow, ensure, Context, Result};
-use oh_formats::lot::{parse_slot_table, StaticSlot};
-use oh_world::native_objects::NativeWorldPose;
+use std::sync::Arc;
 
-use super::{queried_pose_in, Reader};
+use anyhow::{anyhow, ensure, Context, Result};
+use oh_dbpf::Tgi;
+use oh_formats::lot::{parse_slot_table, StaticSlot};
+use oh_world::native_objects::{
+    attachment::resting_bone_frame, rotate_vector, slot_rotation, NativeWorldPose,
+};
+
+use super::{queried_pose_in, swarm::attachment::Binding, Reader};
+use crate::{
+    estimates::{inverse_sqrt, reciprocal},
+    sim_frame::{pose::sample_pose, SimSampleV1},
+};
+
+#[derive(Default)]
+pub(super) struct Target {
+    slot: Option<(Tgi, u32, Option<StaticSlot>)>,
+    sim: Option<Arc<Sample>>,
+}
+
+struct Sample {
+    binding: Arc<Binding>,
+    tracks: Arc<[SimSampleV1]>,
+    pose: oh_anim::Pose,
+}
+
+impl Target {
+    fn sample(
+        &mut self,
+        guid: u64,
+        rig: Tgi,
+        model: &Arc<crate::sim_models::Model>,
+        tracks: Arc<[SimSampleV1]>,
+    ) -> Result<Arc<Sample>> {
+        let binding = match self
+            .sim
+            .as_ref()
+            .filter(|s| s.binding.matches(guid, rig, model))
+        {
+            Some(sample) if sample.tracks == tracks => return Ok(Arc::clone(sample)),
+            Some(sample) => Arc::clone(&sample.binding),
+            None => {
+                self.sim = None;
+                Arc::new(Binding::load(guid, rig, model)?)
+            }
+        };
+        let pose = binding.full_pose(&tracks)?;
+        let sample = Arc::new(Sample {
+            binding,
+            tracks,
+            pose,
+        });
+        self.sim = Some(Arc::clone(&sample));
+        Ok(sample)
+    }
+}
+
+/// Supply the same unmodified pose to each task, including when an observer
+/// becomes a target. The cache borrow must end before another target is queried.
+pub(super) fn with_pose<T>(
+    reader: &Reader,
+    guid: u64,
+    apply: impl FnOnce(&oh_anim::Skeleton, &oh_anim::Pose) -> Result<T>,
+) -> Result<Option<T>> {
+    let input = reader
+        .components
+        .get(&guid)
+        .filter(|item| item.is_sim())
+        .and_then(|sim| sim.samples())
+        .zip(reader.animation_rigs.get(&guid))
+        .zip(crate::sim_models::built_model(reader.handle, guid));
+    let Some(((tracks, &(rig, _)), model)) = input else {
+        if let Some(cached) = reader.look_bindings.borrow_mut().get_mut(&guid) {
+            cached.sim = None;
+        }
+        return Ok(None);
+    };
+    ensure!(
+        !reader.time_controllers.contains_key(&guid),
+        "clock controller on a Sim"
+    );
+    let sample = reader
+        .look_bindings
+        .borrow_mut()
+        .entry(guid)
+        .or_default()
+        .sample(guid, rig, &model, tracks)?;
+    apply(&sample.binding.skeleton, &sample.pose).map(Some)
+}
 
 fn named_slot(reader: &Reader, target: u64, name: u32) -> Result<Option<StaticSlot>> {
     if name == 0 {
@@ -19,7 +104,14 @@ fn named_slot(reader: &Reader, target: u64, name: u32) -> Result<Option<StaticSl
         return Ok(None);
     };
     // LookAt searches the full table, regardless of availability for routing.
-    Ok(crate::slots::find_slot_resource(key, |bytes| {
+    let mut cache = reader.look_bindings.borrow_mut();
+    let cached = &mut cache.entry(target).or_default().slot;
+    if let Some((table, previous, row)) = *cached {
+        if table == key && previous == name {
+            return Ok(row);
+        }
+    }
+    let row = crate::slots::find_slot_resource(key, |bytes| {
         let table = parse_slot_table(bytes)?;
         let Some(mut slot) = table.named_slot(name).copied() else {
             return Ok(None);
@@ -30,7 +122,9 @@ fn named_slot(reader: &Reader, target: u64, name: u32) -> Result<Option<StaticSl
         }
         Ok(Some(slot))
     })?
-    .flatten())
+    .flatten();
+    *cached = Some((key, name, row));
+    Ok(row)
 }
 
 fn pose(reader: &Reader, guid: u64) -> Result<Option<NativeWorldPose>> {
@@ -66,6 +160,147 @@ pub(super) fn resolve(
     );
     let [x, y, z] = offset;
     Ok(frame.map(|[right, up, forward, origin]| x * right + origin + y * up + z * forward))
+}
+
+type Frame = [[f32; 4]; 3];
+
+fn resource(key: Tgi) -> Result<std::borrow::Cow<'static, [u8]>> {
+    crate::object_factory::saved_or_catalog(key)?
+        .with_context(|| format!("missing LookAt animation resource {key}"))
+}
+
+/// Non-Sim model joints use the active object tracks or a local clock rotation.
+fn object_joint(reader: &Reader, target: u64, key: Tgi, bone: u32) -> Result<Option<Frame>> {
+    ensure!(
+        key.type_id == oh_formats::types::RIG,
+        "invalid LookAt skeleton"
+    );
+    let bytes = resource(key)?;
+    let mut rig = oh_formats::rig::parse(&bytes)?;
+    if !rig.bones.iter().any(|joint| joint.hash == bone) {
+        return Ok(None);
+    }
+    let samples = reader
+        .components
+        .get(&target)
+        .and_then(|item| item.samples())
+        .unwrap_or_default();
+    if let Some(clock) = reader.time_controllers.get(&target) {
+        ensure!(
+            samples.is_empty(),
+            "mixed clock and CLIP tracks on LookAt target"
+        );
+        let tick = i64::try_from(crate::tasks::oh_task_now())?;
+        let seconds = crate::ambient_world::seconds_of_day(tick);
+        for joint in &mut rig.bones {
+            if let Some(rotation) = clock.rotation_at(joint.hash, seconds) {
+                joint.rotation = rotation;
+            }
+        }
+    }
+    if samples.is_empty() {
+        return resting_bone_frame(&rig, bone)
+            .context("invalid LookAt joint chain")
+            .map(Some);
+    }
+    let skeleton = oh_anim::Skeleton::from_rig(&rig)?;
+    let index = skeleton.slot(bone).context("missing LookAt joint")?;
+    let pose = sample_pose(&skeleton, &samples, &[], resource)?;
+    let [x, y, z, _] = pose.world()[index].transpose().to_cols_array_2d();
+    Ok(Some([x, y, z]))
+}
+
+/// The animator tracks a joint origin, independent of the task's slot offset.
+/// Without a model the caller retains the previous world point.
+pub(super) fn current(
+    reader: &Reader,
+    target: u64,
+    slot: u32,
+    height_factor: f32,
+) -> Result<Option<[f32; 3]>> {
+    let Some(object) = reader
+        .world
+        .handle_for_guid(target)
+        .and_then(|handle| reader.world.get(handle))
+        .filter(|object| object.spatial.model)
+    else {
+        return Ok(None);
+    };
+    let Some(owner) = pose(reader, target)? else {
+        return Ok(None);
+    };
+    let bone = named_slot(reader, target, slot)?.map_or(0, |row| row.bone_hash);
+    if let Some(&(rig, _)) = reader.animation_rigs.get(&target).filter(|_| bone != 0) {
+        let joint = if object.spatial.sim {
+            let Some(frame) = with_pose(reader, target, |skeleton, pose| {
+                Ok(skeleton.slot(bone).map(|index| {
+                    let [x, y, z, _] = pose.world()[index].transpose().to_cols_array_2d();
+                    [x, y, z]
+                }))
+            })?
+            else {
+                return Ok(None);
+            };
+            frame
+        } else {
+            object_joint(reader, target, rig, bone)?
+        };
+        if let Some(frame) = joint {
+            let point = owner.transform_affine(frame).map(|row| row[3]);
+            ensure!(
+                point.into_iter().all(f32::is_finite),
+                "invalid LookAt joint position"
+            );
+            return Ok(Some(point));
+        }
+    }
+    // Only the minimum corner is transformed. Height is measured in model space.
+    let [min, max] = super::map_tag::local_bounds(reader, object)?;
+    let [x, _, z] = owner.position;
+    let y = owner.transform_point(min)[1] + (max[1] - min[1]) * height_factor;
+    Ok(Some([x, y, z]))
+}
+
+fn norm_squared([x, y, z, w]: [f32; 4]) -> f32 {
+    (z * z + x * x) + (w * w + y * y)
+}
+
+#[derive(Debug)]
+pub(super) struct LocalTarget {
+    pub(super) point: [f32; 3],
+    pub(super) unscaled: [f32; 3],
+    pub(super) scale: [f32; 3],
+}
+
+/// The worker inverts the owner's translation and scale separately. In particular
+/// only the world point is scaled before the two rotations.
+pub(super) fn local_target(reader: &Reader, owner: u64, world: [f32; 3]) -> Result<LocalTarget> {
+    let frame = pose(reader, owner)?.context("missing LookAt owner")?;
+    let axes = [frame.x_axis(), frame.up, frame.z_axis()];
+    let q = slot_rotation(axes[0], axes[1], axes[2]);
+    let factor = inverse_sqrt(norm_squared(q), 2);
+    let [x, y, z, w] = q.map(|value| value * factor);
+    let inv_norm = reciprocal(norm_squared([x, y, z, w]));
+    let inv = [-x, -y, -z, w].map(|value| value * inv_norm);
+    let scale = axes.map(|[x, y, z]| (z * z + y * y + x * x).sqrt());
+    let scaled = std::array::from_fn(|i| world[i] * reciprocal(scale[i]));
+    let point = rotate_vector(inv, scaled);
+    let origin = rotate_vector(inv, frame.position);
+    let point: [f32; 3] = std::array::from_fn(|i| point[i] - origin[i]);
+    let unscaled = rotate_vector(inv, std::array::from_fn(|i| world[i] - frame.position[i]));
+    ensure!(
+        point
+            .into_iter()
+            .chain(unscaled)
+            .chain(scale)
+            .all(f32::is_finite),
+        "invalid LookAt owner frame"
+    );
+    Ok(LocalTarget {
+        point,
+        unscaled,
+        scale,
+    })
 }
 
 #[cfg(test)]
@@ -138,6 +373,168 @@ mod tests {
             .collect();
         data.extend(chunk);
         data
+    }
+
+    fn rig() -> Vec<u8> {
+        let mut data: Vec<_> = [4u32, 2, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        for (id, parent, position) in [(2u32, u32::MAX, [0f32, 1., 0.]), (3, 0, [1., 0.5, 0.])] {
+            data.extend(
+                position
+                    .into_iter()
+                    .chain([0., 0., 0., 1., 1., 1., 1.])
+                    .flat_map(f32::to_le_bytes),
+            );
+            data.extend(1u32.to_le_bytes());
+            data.push(b'a' + id as u8);
+            data.extend([0, parent, id, 0].into_iter().flat_map(u32::to_le_bytes));
+        }
+        data.extend(0u32.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn animator_uses_controller_time_instead_of_the_authored_frame() -> Result<()> {
+        use crate::saved_native_reader::component_queries::{
+            playback::ROUTE_PRIORITY, SavedComponents,
+        };
+        use crate::sim_frame::{pose::tests::linear_clip, SimSampleV1};
+        use oh_formats::types;
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rig_key = Tgi {
+            type_id: types::RIG,
+            ..SLOTS
+        };
+        let clip_key = Tgi {
+            type_id: types::CLIP,
+            ..SLOTS
+        };
+        let mut package = PackageWriter::new();
+        package.add(SLOTS, &table(), false)?;
+        package.add(rig_key, &rig(), false)?;
+        package.add(clip_key, &linear_clip()?.1, false)?;
+        let broken = Tgi {
+            instance: 8,
+            ..rig_key
+        };
+        package.add(broken, &[1; 6], false)?;
+        let _resources = crate::save_resource_scope::mount_saved_world(
+            Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
+        let mut target = owner();
+        target.spatial.model = true;
+        let world = NativeObjects::from_saved([
+            target,
+            NativeObjectState {
+                guid: 12,
+                ..owner()
+            },
+        ])?;
+        let mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        for target in [0, 12, 99] {
+            assert_eq!(current(reader, target, 10, 0.25)?, None);
+        }
+        assert_eq!(current(reader, 11, 10, 0.25)?, Some([10., 4.25, 30.]));
+        reader.animation_rigs.insert(11, (rig_key, true));
+        reader
+            .components
+            .insert(11, SavedComponents::created_object(true));
+        for name in [0, 7, 9, 11] {
+            assert_eq!(current(reader, 11, name, 0.25)?, Some([10., 4.25, 30.]));
+        }
+        assert_eq!(current(reader, 11, 10, 0.25)?, Some([9., 5.5, 30.]));
+        for (seconds, y) in [(0.25, 6.), (0.75, 8.)] {
+            let sample = SimSampleV1 {
+                clip_instance: clip_key.instance,
+                seconds,
+                weight: 1.,
+                priority: ROUTE_PRIORITY,
+                ..Default::default()
+            };
+            reader
+                .components
+                .get_mut(&11)
+                .unwrap()
+                .animation_mut()
+                .unwrap()
+                .route_samples(1, &[sample]);
+            // The CLIP replaces the entire local translation, including X.
+            assert_eq!(current(reader, 11, 10, 0.25)?, Some([10., y, 30.]));
+        }
+        reader.animation_rigs.insert(11, (broken, false));
+        assert!(current(reader, 11, 10, 0.25).is_err());
+        let world = [7., 10., 33.];
+        let local = local_target(reader, 11, world)?;
+        assert_eq!(local.scale, [1.; 3]);
+        for vector in [local.point, local.unscaled] {
+            for (actual, expected) in vector.into_iter().zip([3., 6., -3.]) {
+                // Two separately rotated positions round at world scale.
+                assert!(
+                    (actual - expected).abs() <= 4. * f32::EPSILON * 33.,
+                    "{local:?}"
+                );
+            }
+        }
+        assert!(local_target(reader, 99, world).is_err());
+        assert!(reader.look_bindings.borrow().contains_key(&11));
+        drop(readers);
+        assert!(crate::saved_native_reader::begin_initialization(
+            mounted.handle()
+        ));
+        assert_eq!(crate::saved_native_reader::destroy_saved(11)?, Some(false));
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(!reader.look_bindings.borrow().contains_key(&11));
+        assert_eq!(current(reader, 11, 10, 0.25)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_scale_applies_to_the_point_before_subtracting_the_origin() -> Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut parent = owner();
+        parent.transform.as_mut().unwrap().rotation = [0., 0., 0., 1.];
+        let child = NativeObjectState {
+            guid: 12,
+            transform: Some(NativeTransform {
+                position: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+                parent: Some(oh_world::native_objects::NativeParent {
+                    guid: 11,
+                    slot_hash: 7,
+                    flags: [1, 0],
+                }),
+            }),
+            ..owner()
+        };
+        let matrix = [[2., 0., 0., 0.], [0., 4., 0., 0.], [0., 0., 8., 0.]];
+        let world = NativeObjects::from_saved_with_slots([parent, child], [((11, 7), matrix)])?;
+        let _mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let target = local_target(reader, 12, [20., 16., 40.])?;
+        assert_eq!(target.scale, [2., 4., 8.]);
+        for (actual, expected) in target
+            .point
+            .into_iter()
+            .zip([0., 0., -25.])
+            .chain(target.unscaled.into_iter().zip([10., 12., 10.]))
+        {
+            assert!((actual - expected).abs() < 1e-5, "{target:?}");
+        }
+        Ok(())
     }
 
     #[test]

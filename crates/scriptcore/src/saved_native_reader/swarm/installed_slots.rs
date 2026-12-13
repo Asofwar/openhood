@@ -2,7 +2,7 @@
 use super::*;
 use crate::saved_native_reader::{
     component_queries::{playback::ROUTE_PRIORITY, SavedComponents},
-    SavedNativeReader, TEST_WORLD,
+    look_target, SavedNativeReader, TEST_WORLD,
 };
 use crate::sim_frame::SimSampleV1;
 use crate::sim_models;
@@ -179,7 +179,8 @@ fn installed_pet_slots_follow_three_trails_and_a_memory_on_the_same_actor() -> R
     ] {
         owners.push(start(slot(joint)?, "ep5fleas_buff")?);
     }
-    let memory = start(slot("b__DomeTarget_slot")?, "ep4MemoriesUnhappyFx")?;
+    let head = slot("b__DomeTarget_slot")?;
+    let memory = start(head, "ep4MemoriesUnhappyFx")?;
     set_auto_destroy(memory, true);
     ensure!(!particle_frame().context("initial particle frame")?.2);
     {
@@ -197,6 +198,105 @@ fn installed_pet_slots_follow_three_trails_and_a_memory_on_the_same_actor() -> R
                 .world_pose(memory)
                 .context("updated head joint")?;
             assert_eq!(actual == moving, !tracks.is_empty());
+            let joint = look_target::with_pose(reader, PARENT, |skeleton, pose| {
+                let hash = table.named_slot(head).unwrap().bone_hash;
+                let index = skeleton.slot(hash).context("head joint")?;
+                let frame = reader.world.world_pose(PARENT).unwrap();
+                let [x, y, z, _] = pose.world()[index].transpose().to_cols_array_2d();
+                let point = frame.transform_affine([x, y, z]).map(|row| row[3]);
+                // A shared snapshot must also work during another target lookup.
+                assert_eq!(look_target::current(reader, PARENT, head, 0.)?, Some(point));
+                look_target::with_pose(reader, PARENT, |_, again| {
+                    ensure!(std::ptr::eq(again, pose));
+                    Ok(())
+                })?
+                .context("missing cached pose")?;
+                Ok(point)
+            })?;
+            assert_eq!(joint, Some(actual.position));
+        }
+        let invalid = Tgi {
+            type_id: 0,
+            ..rig.tgi()
+        };
+        reader.animation_rigs.insert(PARENT, (invalid, true));
+        assert!(look_target::current(reader, PARENT, head, 0.).is_err());
+        reader.animation_rigs.insert(PARENT, (rig.tgi(), true));
+        assert_eq!(
+            look_target::current(reader, PARENT, head, 0.)?,
+            Some(moving.position)
+        );
+    }
+    // Keep the CLIP cursor unchanged. The controller overlay alone should
+    // rotate a head attachment. The base pose used for targeting stays stable.
+    {
+        use crate::saved_native_reader::look_at;
+        let id = look_at::create(PARENT, 2, 7);
+        ensure!(id >> 24 == 0x46);
+        look_at::set_target(id, PARENT);
+        look_at::write(id, true, |t| t.target.slot = head);
+        ensure!(look_at::enable(id) == 1);
+        let handle = sim_models::built_model(mounted.handle(), PARENT)
+            .unwrap()
+            .frame_handle;
+        for _ in 0..10 {
+            ensure!(look_at::advance(1. / 30., 1. / 30.));
+        }
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let turns = reader.look_at.rotations(PARENT, handle);
+            ensure!(
+                !turns.is_empty(),
+                "no head motion for the selected look target"
+            );
+            ensure!(reader
+                .look_at
+                .rotations(PARENT, handle.wrapping_add(1))
+                .is_empty());
+            attachment::refresh(reader);
+            let before =
+                look_target::current(reader, PARENT, head, 0.)?.context("unmodified target")?;
+            let moved = reader
+                .world
+                .world_pose(memory)
+                .context("rotated attachment")?;
+            ensure!(
+                before != moved.position,
+                "the attachment reused an unmodified pose"
+            );
+            let wanted = look_target::with_pose(reader, PARENT, |skeleton, pose| {
+                let sampled =
+                    skeleton.apply_bone_morphs(pose.local().to_vec(), std::iter::empty())?;
+                let applied = crate::sim_frame::pose::apply_rotations(skeleton, sampled, &turns)?;
+                let i = skeleton
+                    .slot(table.named_slot(head).unwrap().bone_hash)
+                    .context("target joint")?;
+                let [x, y, z, _] = applied.world()[i].transpose().to_cols_array_2d();
+                Ok(reader
+                    .world
+                    .world_pose(PARENT)
+                    .unwrap()
+                    .transform_affine([x, y, z])
+                    .map(|r| r[3]))
+            })?
+            .context("rotated pose")?;
+            for (a, b) in wanted.into_iter().zip(moved.position) {
+                ensure!((a - b).abs() < 1e-5);
+            }
+        }
+        look_at::stop(id, true);
+        look_at::destroy(id);
+        for _ in 0..60 {
+            ensure!(look_at::advance(1. / 30., 1. / 30.));
+        }
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        attachment::refresh(reader);
+        let head_location = reader.world.world_pose(memory).unwrap().position;
+        let base = look_target::current(reader, PARENT, head, 0.)?.unwrap();
+        for (a, b) in base.into_iter().zip(head_location) {
+            ensure!((a - b).abs() < 1e-5);
         }
     }
     let mut sprites = HashSet::new();
@@ -236,7 +336,9 @@ fn installed_pet_slots_follow_three_trails_and_a_memory_on_the_same_actor() -> R
     sim_models::forget(PARENT);
     {
         let mut readers = READERS.lock().unwrap();
-        attachment::refresh(readers.active.as_mut().unwrap());
+        let reader = readers.active.as_mut().unwrap();
+        attachment::refresh(reader);
+        assert_eq!(look_target::current(reader, PARENT, head, 0.)?, None);
     }
     ensure!(particle_frame().context("unassembled actor")?.2);
     Ok(())

@@ -14,6 +14,7 @@ struct Track {
 pub(in crate::saved_native_reader) struct Queue {
     pub(super) tasks: BTreeMap<u32, Task>,
     tracks: BTreeMap<u64, Track>,
+    pub(super) motion: BTreeMap<u64, super::motion::Motion>,
     pub(super) events: Vec<(u32, Event)>,
 }
 
@@ -75,6 +76,7 @@ impl Queue {
 
     pub(in crate::saved_native_reader) fn forget(&mut self, owner: u64) {
         self.tracks.remove(&owner);
+        self.motion.remove(&owner);
         self.tasks.retain(|_, task| task.owner != owner);
     }
 
@@ -121,7 +123,14 @@ impl Queue {
     }
 
     pub(super) fn owners(&self) -> Vec<u64> {
-        self.tracks.keys().copied().collect()
+        let mut owners: Vec<_> = self.tracks.keys().copied().collect();
+        owners.extend(
+            self.motion
+                .keys()
+                .filter(|owner| !self.tracks.contains_key(*owner))
+                .copied(),
+        );
+        owners
     }
 
     pub(super) fn select(&mut self, owner: u64) -> Vec<u32> {
@@ -166,11 +175,9 @@ impl Queue {
         owner: u64,
         dt: f32,
         mut angle: impl FnMut(&Task) -> Option<f32>,
-    ) {
+    ) -> Option<super::phase::Target> {
         let selected = self.select(owner);
-        let Some(track) = self.tracks.get_mut(&owner) else {
-            return;
-        };
+        let track = self.tracks.get_mut(&owner)?;
         track.clock += dt;
         let wrap = track.clock > 3600.;
         if wrap {
@@ -195,5 +202,10 @@ impl Queue {
                 }
             }
         }
+        selected
+            .into_iter()
+            .map(|id| &self.tasks[&id])
+            .find(|t| t.phase != Phase::Finished)
+            .map(|t| t.target)
     }
 }

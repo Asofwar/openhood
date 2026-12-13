@@ -19,7 +19,7 @@ pub(crate) mod playback;
 
 const SIM_POSE_PROCESSING: u32 = 1 << 10;
 pub(super) const PIE_MENU_POSE: u32 = 1 << 12;
-const LOOK_ATS_HIDDEN: u32 = 1 << 13;
+pub(super) const LOOK_ATS_HIDDEN: u32 = 1 << 13;
 pub(super) const RUNS_IN_REALTIME: u32 = 1 << 31;
 const DISCONTINUOUS_PARENTING_OFF: u32 = 1 << 17;
 const SCUBA: u32 = 1 << 19;

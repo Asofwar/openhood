@@ -13,17 +13,17 @@ use oh_world::particles::ParticlePose;
 
 use crate::{
     saved_native_reader::Reader,
-    sim_frame::{pose, SimSampleV1},
+    sim_frame::{pose, JointRotationV1, SimSampleV1},
     sim_models::{self, Model},
 };
 
 /// Keep the skeleton while this emitter follows the same outfit. A weak
 /// reference lets the registry release old geometry as soon as it is replaced.
-pub(super) struct Binding {
+pub(in crate::saved_native_reader) struct Binding {
     pub(super) parent: u64,
     rig: Tgi,
     model: Weak<Model>,
-    skeleton: Skeleton,
+    pub(in crate::saved_native_reader) skeleton: Skeleton,
     adjustments: Vec<(BoneDelta, f32)>,
     last: Option<Sample>,
 }
@@ -31,6 +31,7 @@ pub(super) struct Binding {
 struct Sample {
     bone: u32,
     tracks: Arc<[SimSampleV1]>,
+    rotations: Arc<[JointRotationV1]>,
     frame: Option<ParticlePose>,
 }
 
@@ -40,7 +41,11 @@ fn read(key: Tgi) -> Result<Cow<'static, [u8]>> {
 }
 
 impl Binding {
-    fn load(parent: u64, rig: Tgi, model: &Arc<Model>) -> Result<Self> {
+    pub(in crate::saved_native_reader) fn load(
+        parent: u64,
+        rig: Tgi,
+        model: &Arc<Model>,
+    ) -> Result<Self> {
         let skeleton = pose::load_skeleton(rig, read)?;
         let adjustments = model
             .character
@@ -59,24 +64,38 @@ impl Binding {
         })
     }
 
-    fn matches(&self, parent: u64, rig: Tgi, model: &Arc<Model>) -> bool {
+    pub(in crate::saved_native_reader) fn matches(
+        &self,
+        parent: u64,
+        rig: Tgi,
+        model: &Arc<Model>,
+    ) -> bool {
         self.parent == parent && self.rig == rig && self.model.as_ptr() == Arc::as_ptr(model)
+    }
+
+    /// Sample every joint with this outfit's bone adjustments.
+    pub(in crate::saved_native_reader) fn full_pose(
+        &self,
+        tracks: &[SimSampleV1],
+    ) -> Result<oh_anim::Pose> {
+        pose::sample_pose(&self.skeleton, tracks, &self.adjustments, read)
     }
 
     fn sample<'a>(
         &mut self,
         bone: u32,
         tracks: Arc<[SimSampleV1]>,
+        rotations: Arc<[JointRotationV1]>,
         source: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
     ) -> Option<ParticlePose> {
         if let Some(sample) = self
             .last
             .as_ref()
-            .filter(|s| s.bone == bone && s.tracks == tracks)
+            .filter(|s| s.bone == bone && s.tracks == tracks && s.rotations == rotations)
         {
             return sample.frame;
         }
-        let result = self.evaluate(bone, &tracks, source);
+        let result = self.evaluate(bone, &tracks, &rotations, source);
         if let Err(error) = &result {
             eprintln!(
                 "Swarm attachment {:016X} bone {bone:08X}: {error:#}",
@@ -87,6 +106,7 @@ impl Binding {
         self.last = Some(Sample {
             bone,
             tracks,
+            rotations,
             frame,
         });
         frame
@@ -96,6 +116,7 @@ impl Binding {
         &self,
         bone: u32,
         tracks: &[SimSampleV1],
+        rotations: &[JointRotationV1],
         source: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
     ) -> Result<ParticlePose> {
         let index = self
@@ -103,6 +124,7 @@ impl Binding {
             .slot(bone)
             .context("missing attachment joint")?;
         let pose = pose::sample_pose(&self.skeleton, tracks, &self.adjustments, source)?;
+        let pose = pose::apply_rotations(&self.skeleton, pose, rotations)?;
         // Native transforms store the three rows of a model matrix.
         let [x, y, z, _] = pose.world()[index].transpose().to_cols_array_2d();
         Ok([x, y, z])
@@ -158,9 +180,14 @@ fn update(reader: &mut Reader, starting: Option<u64>) -> Option<Box<Binding>> {
                 }
                 // An animator with zero tracks still has its outfit-adjusted
                 // skeleton, just like the Sim renderer.
-                *frame = cache
-                    .as_mut()
-                    .and_then(|binding| binding.sample(bone, tracks, read));
+                *frame = cache.as_mut().and_then(|binding| {
+                    binding.sample(
+                        bone,
+                        tracks,
+                        reader.look_at.rotations(parent, model.frame_handle),
+                        read,
+                    )
+                });
             });
     };
     let instances = &mut reader.particle_scene.instances;
@@ -214,27 +241,64 @@ mod tests {
             }])
         };
         let asset = |_| Ok(Cow::Borrowed(bytes.as_slice()));
-        let first = binding.sample(3, layer(0.25), asset).unwrap();
+        let first = binding
+            .sample(3, layer(0.25), Arc::default(), asset)
+            .unwrap();
         assert_eq!(
             first,
             [[1., 0., 0., 0.], [0., 1., 0., 2.125], [0., 0., 1., 0.]]
         );
         assert_eq!(
-            binding.sample(3, layer(0.25), |_| panic!("held pose read the CLIP again")),
+            binding.sample(3, layer(0.25), Arc::default(), |_| panic!(
+                "held pose read the CLIP again"
+            )),
             Some(first)
         );
-        assert_eq!(binding.sample(3, layer(0.75), asset).unwrap()[1][3], 4.125);
+        let turn = Arc::from([JointRotationV1 {
+            index: binding.skeleton.slot(3).unwrap() as u32,
+            rotation: [0., 1., 0., 0.],
+        }]);
+        let rotated = binding.sample(3, layer(0.25), turn, asset).unwrap();
+        assert_eq!(rotated[0][0], -1.);
+        assert_eq!(rotated[1][3], first[1][3]);
+        assert_eq!(
+            binding.sample(3, layer(0.25), Arc::default(), asset),
+            Some(first)
+        );
+        assert_eq!(
+            binding
+                .sample(3, layer(0.75), Arc::default(), asset)
+                .unwrap()[1][3],
+            4.125
+        );
         let resting = binding
-            .sample(3, Arc::default(), |_| panic!("no active clips"))
+            .sample(3, Arc::default(), Arc::default(), |_| {
+                panic!("no active clips")
+            })
             .unwrap();
         assert_eq!(resting[1][3], 1.625);
-        assert_eq!(binding.sample(3, layer(0.25), asset), Some(first));
-        assert_eq!(binding.sample(2, layer(0.75), asset).unwrap()[1][3], 1.);
-        assert!(binding.sample(99, layer(0.75), asset).is_none());
+        assert_eq!(
+            binding.sample(3, layer(0.25), Arc::default(), asset),
+            Some(first)
+        );
+        assert_eq!(
+            binding
+                .sample(2, layer(0.75), Arc::default(), asset)
+                .unwrap()[1][3],
+            1.
+        );
         assert!(binding
-            .sample(3, layer(0.5), |_| anyhow::bail!("missing clip"))
+            .sample(99, layer(0.75), Arc::default(), asset)
             .is_none());
-        assert_eq!(binding.sample(3, layer(0.25), asset), Some(first));
+        assert!(binding
+            .sample(3, layer(0.5), Arc::default(), |_| anyhow::bail!(
+                "missing clip"
+            ))
+            .is_none());
+        assert_eq!(
+            binding.sample(3, layer(0.25), Arc::default(), asset),
+            Some(first)
+        );
         Ok(())
     }
 }

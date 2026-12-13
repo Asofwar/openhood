@@ -1,7 +1,9 @@
 //! The script handle, queue entry and currently animated joints have
 //! different lifetimes. Invoke managed callbacks only after unlocking READERS.
 
+mod motion;
 mod phase;
+mod pose_rates;
 mod queue;
 mod rates;
 #[cfg(test)]
@@ -264,7 +266,8 @@ pub(crate) fn flush(owner: u64, priority: i32) -> i32 {
 }
 
 pub(super) fn advance(seconds: f32, unscaled: f32) -> bool {
-    update(|queue, reader, angle| {
+    let (failed, ok) = update(|queue, reader, angle| {
+        let mut failed = false;
         for owner in queue.owners() {
             let Some(flags) = reader
                 .components
@@ -280,9 +283,16 @@ pub(super) fn advance(seconds: f32, unscaled: f32) -> bool {
                 seconds
             };
             if dt > 0. {
-                queue.tick(owner, dt, &mut *angle);
+                let request = queue.tick(owner, dt, &mut *angle);
+                let target =
+                    request.filter(|_| flags & super::component_queries::LOOK_ATS_HIDDEN == 0);
+                if let Err(error) = queue.animate(reader, owner, target, dt) {
+                    eprintln!("Animation: {error:#}");
+                    failed = true;
+                }
             }
         }
-    })
-    .1
+        failed
+    });
+    ok && !failed
 }

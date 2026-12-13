@@ -179,6 +179,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     animation_rigs: HashMap<u64, (Tgi, bool)>,
     #[cfg(native_stubs)]
+    look_bindings: std::cell::RefCell<HashMap<u64, look_target::Target>>,
+    #[cfg(native_stubs)]
     components: HashMap<u64, component_queries::SavedComponents>,
     /// `Some(refreshed)` per saved group; `None` when the result is unknown.
     #[cfg(native_stubs)]
@@ -649,6 +651,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             animation_rigs: HashMap::new(),
             #[cfg(native_stubs)]
+            look_bindings: Default::default(),
+            #[cfg(native_stubs)]
             components: HashMap::new(),
             #[cfg(native_stubs)]
             refreshed_lots: HashMap::new(),
@@ -801,6 +805,7 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")?;
         reader.visual_bindings = bindings;
         reader.animation_rigs = animation_rigs;
+        reader.look_bindings.get_mut().clear();
         Ok(())
     }
 
@@ -1889,6 +1894,7 @@ fn sim_nodes(
             level,
             world,
             rig: reader.animation_rigs.get(&guid).map(|&(rig, _)| rig),
+            rotations: reader.look_at.rotations(guid, handle),
             samples: reader
                 .components
                 .get(&guid)
@@ -2177,6 +2183,8 @@ pub(super) fn rollback_object(object: StagedObject) {
                 #[cfg(native_stubs)]
                 reader.time_controllers.remove(&object.guid);
                 #[cfg(native_stubs)]
+                reader.look_bindings.get_mut().remove(&object.guid);
+                #[cfg(native_stubs)]
                 reader.footprints.remove(&object.guid);
                 #[cfg(native_stubs)]
                 created_sim::remove(reader, object.guid);
@@ -2246,6 +2254,7 @@ pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);
+    reader.look_bindings.get_mut().remove(&guid);
     reader.footprints.remove(&guid);
     created_sim::remove(reader, guid);
     reader.dynamic.remove(&guid);
@@ -2362,6 +2371,7 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     reader.components.remove(&guid);
     crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);
+    reader.look_bindings.get_mut().remove(&guid);
     reader.reset_requests.remove(&guid);
     scene_entry::forget(reader, guid);
     Ok(Some(remove_proxy && !reader.disabled_scripts.remove(&guid)))

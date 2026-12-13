@@ -706,8 +706,8 @@ pub(crate) mod tests {
     #[allow(unsafe_code)]
     fn visit_retained_model(model: Arc<Model>, vfs: &Vfs) -> Result<()> {
         use crate::sim_frame::{
-            publish::{visit_nodes, Node},
-            SimActorV2, SimSampleV1, READY,
+            publish::{visit_nodes, Node, Sink},
+            JointRotationV1, SimActorV2, SimActorV3, SimSampleV1, READY,
         };
         use std::ffi::c_void;
         #[derive(Default)]
@@ -715,6 +715,7 @@ pub(crate) mod tests {
             seen: Vec<(u64, u32, u32, u64)>,
             uploads: Vec<(u32, usize, usize)>,
             outfit: Vec<u8>,
+            rotations: Vec<JointRotationV1>,
         }
         extern "system" fn cached(_: *mut c_void, _: u64, _: u32) -> i32 {
             0
@@ -741,7 +742,26 @@ pub(crate) mod tests {
                 }
             }
         }
-        let nodes = [Node {
+        extern "system" fn live(ctx: *mut c_void, frame: *const SimActorV3) {
+            // SAFETY: visit_nodes lends the frame and its rotation slice for this call.
+            unsafe {
+                let frame = &*frame;
+                sink(ctx, &frame.base);
+                let changes = &frame.rotations;
+                (*ctx.cast::<Visits>())
+                    .rotations
+                    .extend_from_slice(std::slice::from_raw_parts(changes.data, changes.len));
+            }
+        }
+        let first = JointRotationV1 {
+            index: 0,
+            rotation: [0., 1., 0., 0.],
+        };
+        let second = JointRotationV1 {
+            index: 0,
+            rotation: [0., 0., 1., 0.],
+        };
+        let mut nodes = [Node {
             guid: 0x1_0000_0004,
             handle: 7,
             level: -1,
@@ -752,18 +772,49 @@ pub(crate) mod tests {
                 weight: 1.,
                 ..Default::default()
             }]),
+            rotations: Arc::from([first]),
             rig: Some(key(types::RIG, 23)),
         }];
         let mut visits = Visits::default();
         let context = std::ptr::from_mut(&mut visits).cast();
-        assert_eq!(visit_nodes(&nodes, || Ok(vfs), None, sink, context)?, 1);
         assert_eq!(
-            visit_nodes(&nodes, || unreachable!(), Some(cached), sink, context)?,
+            visit_nodes(&nodes, || Ok(vfs), None, Sink::V2(sink), context)?,
+            1
+        );
+        assert_eq!(
+            visit_nodes(
+                &nodes,
+                || unreachable!(),
+                Some(cached),
+                Sink::V2(sink),
+                context
+            )?,
             1
         );
         assert_eq!(visits.seen, [(0x1_0000_0004, 7, READY, 23); 2]);
         assert_eq!(visits.uploads, [(3, 3, 3)]);
         assert_eq!(visits.outfit, 21u32.to_le_bytes());
+        assert!(visits.rotations.is_empty());
+        let mut visits = Visits::default();
+        let context = std::ptr::from_mut(&mut visits).cast();
+        assert_eq!(
+            visit_nodes(&nodes, || Ok(vfs), None, Sink::V3(live), context)?,
+            1
+        );
+        nodes[0].rotations = Arc::from([second]);
+        assert_eq!(
+            visit_nodes(
+                &nodes,
+                || unreachable!(),
+                Some(cached),
+                Sink::V3(live),
+                context
+            )?,
+            1
+        );
+        assert_eq!(visits.seen, [(0x1_0000_0004, 7, READY, 23); 2]);
+        assert_eq!(visits.uploads, [(3, 3, 3)]);
+        assert_eq!(visits.rotations, [first, second]);
         Ok(())
     }
 
