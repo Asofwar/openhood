@@ -168,7 +168,7 @@ impl SavedSearchWorld<'_> {
     }
 }
 
-pub(super) fn local_matrix(slot: &StaticSlot) -> Matrix {
+pub(crate) fn local_matrix(slot: &StaticSlot) -> Matrix {
     let [x, y, z] = slot.matrix;
     let rows: Matrix = std::array::from_fn(|i| [x[i], y[i], z[i], f32::from(i == 3)]);
     let Some([tx, ty, tz, rx, ry, rz]) = slot.offset else {

@@ -103,6 +103,10 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
     for (owner, count) in finished {
         ok &= deliver(owner, count);
     }
+    #[cfg(native_stubs)]
+    {
+        ok &= super::super::look_at::advance(seconds, unscaled);
+    }
     ok
 }
 

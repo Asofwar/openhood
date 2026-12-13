@@ -125,6 +125,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     pending_adds_started: bool,
     #[cfg(native_stubs)]
+    look_at: look_at::Queue,
+    #[cfg(native_stubs)]
     sounds: oh_audio::ObjectSounds,
     #[cfg(native_stubs)]
     sound_sources: HashMap<String, crate::object_audio::Source>,
@@ -288,6 +290,10 @@ pub(crate) mod display_level;
 pub(crate) mod footprints;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
+#[cfg(native_stubs)]
+pub(crate) mod look_at;
+#[cfg(native_stubs)]
+mod look_target;
 #[cfg(native_stubs)]
 pub(crate) mod lot_focus;
 #[cfg(any(native_stubs, test))]
@@ -589,6 +595,8 @@ impl SavedNativeReader {
             handle,
             #[cfg(native_stubs)]
             pending_adds_started: false,
+            #[cfg(native_stubs)]
+            look_at: look_at::Queue::default(),
             #[cfg(native_stubs)]
             sounds: {
                 let mut sounds = oh_audio::ObjectSounds::default();
