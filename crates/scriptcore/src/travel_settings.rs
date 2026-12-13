@@ -6,7 +6,7 @@
 
 use std::sync::Mutex;
 
-/// Minimum route distances of the route manager (`0x8292D0`).
+/// Minimum route lengths for car and boat travel in the route manager.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct TravelDistances {
     /// `+0x968`, copied to `+0x8C` of the car planner at `+0x960`.
@@ -15,12 +15,12 @@ pub(crate) struct TravelDistances {
     pub(crate) boat: Option<f32>,
 }
 
-/// The debug overlay switches of `0xEC0060` and the view flag `+0x26F`.
+/// Debug overlay switches and the visibility flag at `+0x26F` in the view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DebugInfo {
-    /// `0x1195F98`: starts at 2.
+    /// The overlay starts in mode 2.
     pub(crate) mode: u32,
-    /// `0x1195FA4`: starts at 1.
+    /// The overlay toggle starts at 1.
     pub(crate) toggle: u32,
     pub(crate) shown: Option<bool>,
 }
@@ -34,9 +34,9 @@ impl DebugInfo {
         }
     }
 
-    /// `GameUtils_ToggleDebugInfo` (`0xEC14C0`).
+    /// `GameUtils_ToggleDebugInfo` records the requested visibility and updates the overlay.
     fn toggle(&mut self, on: bool) {
-        // `0xEC0060`: mode 1 ignores a request to switch off.
+        // Mode 1 ignores requests to switch off, but the view still records them.
         if self.mode != 1 || on {
             self.mode = if on { 2 } else { 0 };
             if on {
@@ -53,14 +53,14 @@ static DISTANCES: Mutex<TravelDistances> = Mutex::new(TravelDistances {
 });
 static DEBUG_INFO: Mutex<DebugInfo> = Mutex::new(DebugInfo::new());
 
-/// `RouteManager_SetMinimumDistanceForCarTravel` (`0x74B500` -> `0x82A590`).
+/// `RouteManager_SetMinimumDistanceForCarTravel` sets the car travel threshold.
 pub(crate) fn set_minimum_car_distance(distance: f32) {
     if let Ok(mut distances) = DISTANCES.lock() {
         distances.car = Some(distance);
     }
 }
 
-/// `RouteManager_SetMinimumDistanceForBoatTravel` (`0x74B520`).
+/// `RouteManager_SetMinimumDistanceForBoatTravel` sets the boat travel threshold.
 pub(crate) fn set_minimum_boat_distance(distance: f32) {
     if let Ok(mut distances) = DISTANCES.lock() {
         distances.boat = Some(distance);

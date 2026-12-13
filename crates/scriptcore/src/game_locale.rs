@@ -74,9 +74,8 @@ pub(crate) fn configured() -> String {
     .unwrap_or_else(|| "en-US".to_owned())
 }
 
-/// The locale string service keeps (`0x59C430`): ASCII letters lowered and
-/// at most five UTF-16 units, as `LocalizedStringService_GetLocale`
-/// (`0x59C890`) returns it.
+/// `LocalizedStringService_GetLocale` returns up to five UTF-16 units of
+/// the configured locale with ASCII letters converted to lowercase.
 pub(crate) fn service_locale(configured: &str) -> Vec<u16> {
     configured
         .encode_utf16()
@@ -89,8 +88,8 @@ pub(crate) fn service_locale(configured: &str) -> Vec<u16> {
         .collect()
 }
 
-/// The logo suffix of a service locale: `0x59B390` for the base game and
-/// `0x59B860` for expansion logos. An unlisted locale falls back to `en_us`.
+/// Selects a logo suffix from the base game or expansion locale list.
+/// Both lists fall back to `en_us` for unlisted locales.
 pub(crate) fn logo_suffix(locale: &str, expansion: bool) -> &'static str {
     match locale {
         "zh-cn" | "zh-sg" => "zh_cn",
@@ -137,15 +136,14 @@ pub(crate) fn localized_logo_suffix(expansion: bool) -> *mut std::ffi::c_void {
     managed(&suffix.encode_utf16().collect::<Vec<_>>())
 }
 
-/// Locales in the order of the service's table (`0x1152D30`); a string
-/// key's high byte is the index of its locale.
+/// The high byte of a string key indexes this ordered list of service locales.
 const LOCALES: [&str; 23] = [
     "en-us", "zh-cn", "zh-tw", "cs-cz", "da-dk", "nl-nl", "fi-fi", "fr-fr", "de-de", "el-gr",
     "hu-hu", "it-it", "ja-jp", "ko-kr", "no-no", "pl-pl", "pt-pt", "pt-br", "ru-ru", "es-es",
     "es-mx", "sv-se", "th-th",
 ];
 
-/// `0x59ABA0`: the table index of a locale, 0 when it is not listed.
+/// Returns the locale index, defaulting to 0 for an unlisted locale.
 fn locale_index(locale: &str) -> u8 {
     LOCALES
         .iter()
@@ -153,7 +151,7 @@ fn locale_index(locale: &str) -> u8 {
         .map_or(0, |index| index as u8)
 }
 
-/// `0x59AC00`: the locale whose tables follow the service locale's own.
+/// Selects the locale to search after the active locale's own tables.
 fn fallback_locale(locale: &str) -> &str {
     match locale {
         "es-mx" => "es-es",
@@ -171,8 +169,8 @@ pub(crate) struct LocalizedStrings {
 }
 
 impl LocalizedStrings {
-    /// Merges tables in the order `0x59BDE0` lists them: the locale's own,
-    /// then those of its fallback.
+    /// Keeps the first nonempty value per key. The service supplies the
+    /// active locale's tables before the fallback tables.
     pub(crate) fn new<'a>(
         locale: &str,
         tables: impl IntoIterator<Item = &'a oh_formats::stbl::StringTable>,
@@ -191,9 +189,8 @@ impl LocalizedStrings {
         }
     }
 
-    /// `0x59C5B0`: the string of a key, or an empty string. A string from
-    /// any table but the first spells the copyright sign `(C)` outside
-    /// Japanese.
+    /// Returns an empty string for a missing key. Outside Japanese, values
+    /// from tables after the first use `(C)` for the copyright sign.
     pub(crate) fn text(&self, key: u64) -> String {
         match self.strings.get(&key) {
             Some((true, text)) => text.clone(),
@@ -218,8 +215,8 @@ impl LocalizedStrings {
     }
 }
 
-/// `0x7CFE40`: FNV-1 64 over the UTF-16 units of a name, each lowered by
-/// CRT `towlower`, which in the C locale changes only `A`-`Z`.
+/// Computes a 64-bit FNV-1 hash over UTF-16 units. Lowercasing follows
+/// CRT `towlower` in the C locale, which changes only `A` through `Z`.
 pub(crate) fn string_key(name: &[u16]) -> u64 {
     name.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &unit| {
         let lowered = u8::try_from(unit).map_or(unit, |byte| u16::from(byte.to_ascii_lowercase()));
@@ -274,7 +271,7 @@ pub(crate) fn layout_string(key: u64) -> String {
     strings().map_or_else(String::new, |strings| strings.layout_text(key))
 }
 
-/// `LocalizedStringService_GetLocalizedStringByUInt64` (`0x743790`).
+/// `LocalizedStringService_GetLocalizedStringByUInt64`.
 pub(crate) fn localized_string(key: u64) -> *mut std::ffi::c_void {
     let Some(strings) = strings() else {
         crate::saved_native_reader::record_initialization_stub(
@@ -285,7 +282,8 @@ pub(crate) fn localized_string(key: u64) -> *mut std::ffi::c_void {
     managed(&strings.text(key).encode_utf16().collect::<Vec<_>>())
 }
 
-/// `LocalizedStringService_GetLocalizedStringByString` (`0x7437E0`).
+/// `LocalizedStringService_GetLocalizedStringByString` hashes the supplied name
+/// before looking up the localized text.
 pub(crate) fn localized_string_by_name(name: &[u16]) -> *mut std::ffi::c_void {
     let Some(strings) = strings() else {
         crate::saved_native_reader::record_initialization_stub(

@@ -187,8 +187,7 @@ pub(crate) fn rules() -> Option<&'static str> {
         .as_deref()
 }
 
-/// The machine description TS3W gives the processor rules (`0x613890`,
-/// `0x613B10`, `0x590330`).
+/// Collects the Windows and CPUID values used by the processor rules.
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 fn processor() -> Option<crate::graphics_rules::Processor> {
@@ -243,7 +242,7 @@ fn processor() -> Option<crate::graphics_rules::Processor> {
             &mut bytes,
         )
     };
-    // `0x6138F1`: only a positive speed replaces the measured one.
+    // Only a positive registry speed overrides the measured frequency.
     if status != 0 || speed == 0 {
         return None;
     }
@@ -272,7 +271,7 @@ fn processor() -> Option<crate::graphics_rules::Processor> {
     })
 }
 
-/// `DeviceConfig_GetProcessorLevel` (`0x741130`): `cpuLevel` of the rules.
+/// `DeviceConfig_GetProcessorLevel` caches the `cpuLevel` selected by the rules.
 #[cfg(native_stubs)]
 pub(crate) fn processor_level() -> i32 {
     use std::sync::OnceLock;

@@ -1,5 +1,4 @@
-//! Physics bodies that objects place in the TS3W spatial index
-//! (`0x94E120`), the records most sight lines meet.
+//! Object physics bodies in the spatial index account for most sight-line hits.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::line_of_sight::{IndexItem, Shape};
@@ -9,12 +8,12 @@ const SIM_KIND: u32 = 0x40;
 /// Kind of a model box; objects with a Steering component use `0x20`.
 const MODEL_KIND: u32 = 0x10;
 const STEERING_MODEL_KIND: u32 = 0x20;
-/// Set from bit 0 of the VisualState flags (`0x94DE15`).
+/// Set from bit 0 of the VisualState flags.
 const ENABLED: u32 = 0x1_0000;
-/// Set from the Physics component's line-of-sight flag (`0x94DDA3`).
+/// Set from the Physics component's line-of-sight flag.
 const VISIBLE_FOR_LOS: u32 = 0x8_0000;
 
-/// What `0x94E120` builds a body from.
+/// Geometry used to construct the indexed physics body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BodySource {
     /// Sim component of a human.

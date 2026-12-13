@@ -526,13 +526,13 @@ fn saved_lot_point(
     Ok(([x, z], [width, depth, levels], lowest, level))
 }
 
-/// The fifth of the six lot wall graphs (`0xB4A93E`: group `0x2E7B1E`), the one
+/// The fifth of the six lot wall graphs (group `0x2E7B1E`), the one
 /// `World_WallExistsBetweenImpl` searches.
 pub(super) const WALL_QUERY_GRAPH_GROUP: u32 = 0x002e_7b1e;
 
-/// `World_WallExistsBetweenImpl` (`0x785A60`): whether a wall of the saved lot
+/// `World_WallExistsBetweenImpl` tests whether a wall of the saved lot
 /// separates the centres of two tiles. Only walls whose first vertex lies on the
-/// first tile's level count (`0xC41FD0`).
+/// first tile's level count.
 pub(super) fn wall_between_tiles(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -556,8 +556,8 @@ pub(super) fn wall_between_tiles(
     }))
 }
 
-/// The crossing test of `0xC41FD0`: overlapping boxes, wall ends on both sides of
-/// (or on) the query line, and query ends strictly on both sides of the wall.
+/// A crossing requires overlapping boxes and wall ends on opposite sides of
+/// (or on) the query line. Query ends must lie strictly on opposite sides of the wall.
 fn segment_crosses_wall(query: [[f32; 2]; 2], wall: [[f32; 2]; 2]) -> bool {
     let [p, q] = query;
     let [a, b] = wall;
@@ -601,7 +601,7 @@ fn a_wall_separates_tile_centres_only_when_crossed() {
 }
 
 /// Lot-local X/Z and routing level of a world position on an ordinary saved
-/// lot, as `RouteManager_AddPortal` derives a portal endpoint (`0xADD800`).
+/// lot, as `RouteManager_AddPortal` derives a portal endpoint.
 pub(super) fn portal_endpoint_on_lot(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -765,8 +765,8 @@ pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 
         dimensions: desc.dimensions,
         level_range: desc.level_range,
     };
-    // `0xAB8EE0` moves a point outside the lot 0.01 inwards on each axis
-    // and answers -100 for one that is still outside.
+    // The floor query nudges an outside point 0.01 inwards on each axis
+    // and returns -100 if the point is still outside.
     const NUDGE: f32 = 0.01;
     let [width, depth] = desc.dimensions.map(|value| value as f32);
     let inward = |value: f32, size: f32| {
@@ -790,13 +790,12 @@ pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 
     Ok(floor + desc.origin[1])
 }
 
-/// What `0xAB8EE0` answers for a point outside the lot.
+/// The floor query result for a point outside the lot.
 const OUTSIDE_LOT_FLOOR: f32 = -100.0;
 
-/// Terrain height of a world point on an ordinary saved lot, as `0xC6A250`
-/// measures it there: the level-0 floor (`0xAB8EE0`), lifted by `0.1875` at a
-/// fountain (`0xB06A10`). `kind` gives the catalog foundation kind of a
-/// product, `None` for a product the catalog lacks.
+/// World terrain queries on an ordinary saved lot use the level-0 floor,
+/// raised by `0.1875` at fountains. `kind` returns the catalog foundation
+/// kind for a product or `None` if the product is missing.
 pub(super) fn lot_terrain_height(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -911,17 +910,17 @@ pub(super) fn lot_location_on_lot(
     Ok((local.map(|value| value.floor() as i32), level, room))
 }
 
-/// `World_GetLotLocationAtFloorImpl` (`0x7850F0`) on an ordinary saved lot:
-/// the tile, the level `0xAB78B0` picks with its floor test on, and the room.
+/// `World_GetLotLocationAtFloorImpl` returns the tile, level and room on an
+/// ordinary saved lot. It selects the level with the floor test enabled.
 ///
 /// Levels are tried from the highest down. A level qualifies when the point
 /// lies above its floor less 0.075 and, above level 0, above the water surface
 /// boundary. A diving lot accepts levels up to 1 at once. Otherwise the tile
-/// must hold a floor (`0xA8FBE0`): on level 0 a set floor-mask sector, or any
-/// position off the tile grid; above it a sector with a pattern and a set mask
-/// sector. A curved pool under the point (`0xAD0A50`) sends the search down;
-/// only the curved-pool resource fills that manager, so a lot without it never
-/// has one. The lowest level is the fallback.
+/// must hold a floor. On level 0 this requires a set floor-mask sector, or any
+/// position off the tile grid. Higher levels require a pattern and a set mask
+/// sector. A curved pool under the point sends the search down. Only the
+/// curved-pool resource fills that manager, so a lot without it never has one.
+/// The lowest level is the fallback.
 pub(super) fn lot_location_at_floor_on_lot(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -988,10 +987,6 @@ fn lot_point_level(
     Ok((local, level, grid.room(local, layer)))
 }
 
-/// `World_GetRoomIdImpl` (`0x785210`): the room of a definition at the corner
-/// of a lot tile. `0xAF9770` keeps the low byte of each floored coordinate,
-/// which `0xC05430` reads back signed, and the corner falls in the sector
-/// `0xAF9580` codes as 8. A tile or level outside the grid gives -1.
 /// The lowest level of the mounted save's lot description (`Lot+0x17C`).
 pub(super) fn lot_lowest_level(lot_id: u64) -> Option<i32> {
     let key = Tgi {
@@ -1007,6 +1002,9 @@ pub(super) fn lot_lowest_level(lot_id: u64) -> Option<i32> {
     .flatten()
 }
 
+/// `World_GetRoomIdImpl` looks up the selected room definition at a tile corner.
+/// It keeps the low byte of each floored coordinate, reads it back signed,
+/// and uses sector code 8 at the corner. A tile or level outside the grid gives -1.
 pub(super) fn room_at_lot_tile(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -1719,9 +1717,8 @@ pub(super) struct DoorRoomPose {
     pub(super) octant: i32,
 }
 
-/// `0xC46B40`: turns a cutout segment by the object's eighth turns. Odd turns
-/// mirror one coordinate by the direction of the segment and add the pair
-/// index the caller passes (`0x7983F2`).
+/// Rotates a cutout segment by the object's eighth turns. Odd turns mirror one
+/// coordinate according to the segment direction and add the caller's pair index.
 fn rotate_door_segment([a, b]: [[f32; 2]; 2], octant: i32, index: u32) -> [[f32; 2]; 2] {
     let t = index as f32;
     let [[ax, az], [bx, bz]] = [a, b];
@@ -1750,9 +1747,8 @@ fn rotate_door_segment([a, b]: [[f32; 2]; 2], octant: i32, index: u32) -> [[f32;
     }
 }
 
-/// `0xC46EF0` and `0xC47040`: the tile and the first sector of the side of
-/// a directed wall segment. Diagonal segments cover two sectors, and the
-/// room lookup (`0xC05430`) takes the lowest one.
+/// Finds the tile and first sector on one side of a directed wall segment.
+/// Diagonal segments cover two sectors. Room lookup uses the lowest one.
 fn wall_side([x0, z0]: [i32; 2], [x1, z1]: [i32; 2]) -> ([i32; 2], usize) {
     use std::cmp::Ordering::*;
     match (z1.cmp(&z0), x1.cmp(&x0)) {

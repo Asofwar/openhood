@@ -16,7 +16,7 @@ pub fn height_grid_key(lot_id: u64) -> Tgi {
 }
 
 /// Identifies the lot's water surface grid (`LotTerrain` field `+0xC8`), which
-/// the level search samples as its level-0 boundary (`0xAEC0A0`).
+/// the level search samples as its level-0 boundary.
 pub fn terrain_grid_key(lot_id: u64) -> Tgi {
     Tgi {
         type_id: 0x05FF_6BA4,

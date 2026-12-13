@@ -55,9 +55,8 @@ impl FootprintState {
     /// Joins saved flags with the placement areas of the first resource and
     /// the slot areas of the second. Returns `None` when a list cannot be matched.
     ///
-    /// Without its resource a list is empty: the component's resource pointer
-    /// (`+0x28` or `+0x30`) stays null and `0x947160` skips the list, so its
-    /// saved flag words are never read.
+    /// A missing resource leaves the pointer at `+0x28` or `+0x30` null.
+    /// The corresponding list stays empty, so its saved flag words are skipped.
     pub(crate) fn new(saved: SavedFootprint, resources: [Option<&Footprint>; 2]) -> Option<Self> {
         let [placement, slots] = resources;
         let areas: [Option<&[Area]>; 2] = [
@@ -99,9 +98,8 @@ impl FootprintState {
         })
     }
 
-    /// State of a component created with its object (`0x948E20`): the
-    /// placement list takes the authored flags of the areas, and the slot
-    /// list is resized from empty, so its words are 0.
+    /// New objects inherit the placement flags authored on each area.
+    /// The slot list grows from empty, so each flag word starts at 0.
     pub(crate) fn created(
         resources: [Option<Tgi>; 2],
         footprints: [Option<&Footprint>; 2],

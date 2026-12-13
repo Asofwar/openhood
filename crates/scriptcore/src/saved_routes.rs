@@ -22,7 +22,7 @@ pub(crate) struct SavedRoute {
     route: Route,
     goal: Option<Arc<RouteGoal>>,
     /// Filter list `+0x68` of portals the route may not pass. The filter
-    /// serializer (`0x81C9F0`) does not write it, so a loaded route starts
+    /// serializer does not write it, so a loaded route starts
     /// with it empty.
     forbidden_portals: Vec<u64>,
     /// Last result supplied by the route action. It is separate from the plan status.
@@ -98,14 +98,14 @@ impl SavedRoute {
     }
 
     #[cfg(any(native_stubs, test))]
-    /// `Route_ClearObjectToIgnoreForRoute` (`0x754490`) empties the filter's
+    /// `Route_ClearObjectToIgnoreForRoute` empties the filter's
     /// list of owners ignored along the route.
     pub(super) fn clear_ignored_objects(&mut self) {
         self.route.filter.leading_lists[1].clear();
     }
 
     #[cfg(any(native_stubs, test))]
-    /// `Route_AddObjectToIgnoreForRoute` (`0x762980`) appends an owner that
+    /// `Route_AddObjectToIgnoreForRoute` appends an owner that
     /// the list does not hold yet.
     pub(super) fn add_ignored_object(&mut self, owner: u64) {
         let ignored = &mut self.route.filter.leading_lists[1];
@@ -115,13 +115,13 @@ impl SavedRoute {
     }
 
     #[cfg(any(native_stubs, test))]
-    /// `Route_ClearForbiddenPortalList` (`0x750ED0`) empties the list.
+    /// `Route_ClearForbiddenPortalList` empties the list.
     pub(super) fn clear_forbidden_portals(&mut self) {
         self.forbidden_portals.clear();
     }
 
     #[cfg(any(native_stubs, test))]
-    /// `Route_AddObjectToForbiddenPortalList` (`0x762B20`) appends a portal
+    /// `Route_AddObjectToForbiddenPortalList` appends a portal
     /// that the list does not hold yet.
     pub(super) fn forbid_portal(&mut self, portal: u64) {
         if !self.forbidden_portals.contains(&portal) {
@@ -130,13 +130,13 @@ impl SavedRoute {
     }
 
     #[cfg(any(native_stubs, test))]
-    /// `Route_GetRouteMetaType` (`0x74D0E0`) reads `+0x1F0`.
+    /// `Route_GetRouteMetaType` reads `+0x1F0`.
     pub(crate) fn meta_type(&self) -> u32 {
         self.meta_type
     }
 
     #[cfg(any(native_stubs, test))]
-    /// `Route_SetRouteMetaType` (`0x74D120`) writes `+0x1F0`.
+    /// `Route_SetRouteMetaType` writes `+0x1F0`.
     pub(crate) fn set_meta_type(&mut self, meta_type: u32) {
         self.meta_type = meta_type;
     }
@@ -280,7 +280,7 @@ impl SavedRoute {
     }
 
     #[cfg(native_stubs)]
-    /// `Route_Replan` (`0x765490`).
+    /// `Route_Replan` starts a new search from the follower's pose.
     pub(crate) fn replan(
         &mut self,
         follower: Result<Option<FollowerPose>, Unsupported>,
@@ -290,7 +290,7 @@ impl SavedRoute {
     }
 
     #[cfg(native_stubs)]
-    /// `Route_ReplanFromPosition` (`0x765550`).
+    /// `Route_ReplanFromPosition` starts a new search from an explicit world point.
     pub(crate) fn replan_from_position(
         &mut self,
         position: [f32; 3],
@@ -302,13 +302,13 @@ impl SavedRoute {
     }
 
     #[cfg(native_stubs)]
-    /// `Route_GetDestPoint` (`0x7532D0`).
+    /// `Route_GetDestPoint` follows consecutive nonempty subpaths to their last point.
     pub(crate) fn dest_point(&self) -> Option<[f32; 3]> {
         self.plan.dest_point()
     }
 
     #[cfg(native_stubs)]
-    /// `Route_StopFollowingRoute` (`0x753230`).
+    /// `Route_StopFollowingRoute` requests a stop in the specified mode.
     pub(crate) fn stop_following(
         &mut self,
         request: Option<&mut route_plan::StopRequest>,

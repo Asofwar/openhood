@@ -38,7 +38,7 @@ impl Spatial {
         }
     }
 
-    /// TS3W 0x869A10: full level inside the near limit, then
+    /// The TS3W mixer keeps full level inside the near limit, then uses
     /// `1 / (rolloff * (distance / min - 1) + 1)` with no far clamp.
     pub fn attenuation(&self, distance: f32) -> f32 {
         if self.min_distance > distance || self.rolloff == 0. {
@@ -47,12 +47,12 @@ impl Spatial {
         1. / (self.rolloff * (distance / self.min_distance - 1.) + 1.)
     }
 
-    /// TS3W 0x8B7C7C: voice creation fails past the far limit.
+    /// Past the far limit, voice creation fails unless `out_of_range` is set.
     pub fn culls(&self, distance: f32) -> bool {
         !self.out_of_range && distance > self.max_distance
     }
 
-    /// TS3W 0x8B7B40: the voice's priority at creation. Full gain inside the
+    /// The voice's priority at creation. Full gain inside the
     /// near limit or without rolloff, none past the far limit, otherwise the
     /// gain weighted by the curve at the normalized distance (identity curve
     /// when the event has none).
@@ -72,8 +72,8 @@ impl Spatial {
     }
 }
 
-/// Piecewise-linear response curve of the audio tuning data (TS3W 0x8AAAD0,
-/// evaluated by 0x8AA6B0): constant before the first and after the last point.
+/// Piecewise-linear response curve from audio tuning. Evaluation holds the
+/// endpoint values before the first point and after the last.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResponseCurve(Arc<[[f32; 2]]>);
 
@@ -172,7 +172,7 @@ impl DistanceFilters {
         self.lowpass.set(Some(cutoff), Pass::Low);
     }
 
-    /// TS3W 0x8AD188: cutoffs from the curves at the listener distance.
+    /// Update the filter cutoffs from the curves at the listener distance.
     pub(crate) fn update(&mut self, spatial: &Spatial, distance: f32) {
         let cutoff = |curve: &Option<ResponseCurve>| curve.as_ref().map(|c| c.evaluate(distance));
         self.lowpass
@@ -191,8 +191,8 @@ enum Pass {
     High,
 }
 
-/// Second-order section with unit Q (TS3W 0xEF0CB0 and 0xEF0710), direct
-/// form I. `None` coefficients bypass the stage with cleared history.
+/// Second-order filter with unit Q in direct form I. `None` coefficients
+/// bypass the stage and clear its history.
 #[derive(Clone, Debug, Default)]
 struct Biquad {
     coefficients: Option<[f32; 5]>,
@@ -201,8 +201,8 @@ struct Biquad {
 
 impl Biquad {
     fn set(&mut self, cutoff: Option<f32>, pass: Pass) {
-        // 0xEF9270 and 0xEF8D70: the stage is bypassed past the Nyquist
-        // edge (low pass) or at zero (high pass); the other edge is clamped.
+        // Bypass the low-pass stage near or above Nyquist and the high-pass
+        // stage near or below zero. Clamp the cutoff at the opposite edge.
         const EDGE: f32 = 0.001 * std::f32::consts::PI;
         const NYQUIST: f32 = 0.999 * std::f32::consts::PI;
         let omega = cutoff.map(|hz| hz * std::f32::consts::TAU / SAMPLE_RATE as f32);

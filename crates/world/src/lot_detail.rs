@@ -191,7 +191,7 @@ impl Registry {
     }
 
     /// Whether the world's lot manager holds `lot`. TS3W's
-    /// `World_LotSetDetailPriority` (`0x788600`) ignores other lot ids.
+    /// `World_LotSetDetailPriority` ignores other lot ids.
     pub fn contains(&self, lot: u64) -> bool {
         self.lots.contains_key(&lot)
     }

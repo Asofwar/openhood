@@ -59,8 +59,8 @@ impl ParticleRandom {
         self.next()
     }
 
-    /// TS3W 1.67.2 `0x8D9750`: a draw between the bounds, computed in double
-    /// precision and limited to the authored interval.
+    /// TS3W 1.67.2 draws a value between the bounds in double precision
+    /// and clamps it to the authored interval.
     pub fn uniform(&mut self, [min, max]: [f32; 2]) -> f32 {
         let (min, max) = (f64::from(min), f64::from(max));
         let value = min + (max - min) * self.next();

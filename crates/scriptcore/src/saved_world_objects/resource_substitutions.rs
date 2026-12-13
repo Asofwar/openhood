@@ -1,7 +1,7 @@
 //! Signature checks for the normal version-20 OBJN catalog refresh path.
 //!
 //! The Steam 1.67 loader compares group signatures with mounted SignatureMap
-//! resources before trying the two catalog keys (RVA 0x539ECC).
+//! resources before trying the primary and fallback catalog keys.
 
 use std::collections::{HashMap, HashSet};
 
@@ -360,7 +360,7 @@ impl InstalledSignatures {
     }
 }
 
-/// Whether the lot loader marks a group refreshed (Steam 1.67, RVA 0xC70320).
+/// Whether the Steam 1.67 lot loader marks this object group as refreshed.
 ///
 /// `None` when a row depends on installed signature copies that disagree or the
 /// catalog path of one of its objects is unknown.

@@ -269,9 +269,8 @@ fn with_footprint<R>(
 struct ShapeContext<'a> {
     routing: Option<&'a mut crate::saved_world_routing::SavedWorldRouting>,
     pose: Option<NativeWorldPose>,
-    /// The owner was created by the scripts. A change to its flags would
-    /// reach routing through `0x833560`, which OpenHood does not model for
-    /// created objects.
+    /// The scripts created this owner. OpenHood cannot yet propagate changes
+    /// to its footprint flags to the routing geometry of a created object.
     created: bool,
 }
 

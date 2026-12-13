@@ -19,9 +19,9 @@ pub(crate) fn set_display_level(lot: u64, level: i32) {
     with_lot(lot, |levels| levels.set(level));
 }
 
-/// `World_LotRoofUpImpl` (`0x786480` → `0xAC2190`): the same clamp and apply
-/// as Set (`0xAC0570`) for one level above the highest, so a lot with a roof
-/// on its top level shows everything and any other lot shows its top level.
+/// `World_LotRoofUpImpl` requests one level above the highest and applies
+/// the `World_LotSetDisplayLevelImpl` clamp. It shows everything when the top level
+/// has a roof and otherwise shows the top level.
 pub(crate) fn roof_up(lot: u64) {
     with_lot(lot, |levels| levels.set(levels.max.saturating_add(1)));
 }
@@ -42,9 +42,8 @@ pub(crate) fn display_level_info(lot: u64) -> [u8; 24] {
     bytes
 }
 
-/// `World_SetActiveLotImpl` (`0x786B90` -> `0xC63040`): on a change the
-/// previous lot's objects lose VisualState bit `0x40` and the new lot's
-/// objects gain it (`0xACBBA0`).
+/// On a `World_SetActiveLotImpl` change, objects on the previous lot lose
+/// VisualState bit `0x40` and objects on the new lot gain it.
 pub(crate) fn set_active_lot(lot: u64) {
     let previous = display_levels::active().unwrap_or(0);
     if previous == lot {

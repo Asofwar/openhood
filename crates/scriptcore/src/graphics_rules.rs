@@ -502,7 +502,7 @@ fn glob(text: &str, pattern: &str) -> bool {
     matches[text.len()]
 }
 
-/// The machine description `0x590330`..`0x5906C6` gives the processor rules.
+/// Machine properties available to the processor rules.
 pub(crate) struct Processor {
     /// Vendor string of CPUID leaf 0 (`cpu`).
     pub(crate) vendor: String,
@@ -517,7 +517,7 @@ pub(crate) struct Processor {
     pub(crate) os_major: i64,
 }
 
-/// `DeviceConfig_GetProcessorLevel` (`0x741130`): `atol` of `cpuLevel`.
+/// `DeviceConfig_GetProcessorLevel` converts the resulting `cpuLevel` with `atol`.
 pub(crate) fn processor_level(rules: &str, processor: &Processor) -> Result<Option<i32>> {
     let machine: Variables = [
         ("cpu", Value::Text(processor.vendor.clone())),

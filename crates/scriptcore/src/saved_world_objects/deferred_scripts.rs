@@ -38,7 +38,7 @@ impl DeferredScriptChanges {
     }
 }
 
-/// Classifies the Script v6 refresh branch (TS3W.exe RVA 0x54F9B0).
+/// Identifies Script v6 catalog refreshes that defer creation of a replacement proxy.
 pub(crate) fn inspect(
     objects: &[SavedWorldObject],
     graph: &SavedObjects<'_>,

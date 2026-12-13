@@ -1,7 +1,6 @@
-//! The grid window (`Grid`, constructor `0x52B2D0`) behind
-//! `UIManager_GridGenericImpl`: the cell table, the column and row sizes,
-//! the cell windows inside the grid's own child window and the layout pass
-//! that places them. See `docs/scriptcore/UIManager.md`, «Сетка».
+//! `UIManager_GridGenericImpl` manages the `Grid` cell table, column and row
+//! sizes, and the layout of cell windows inside the grid's own child window.
+//! See `docs/scriptcore/UIManager.md`, «Сетка».
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -28,7 +27,7 @@ pub(super) const GRID_CELL_FORMAT_PROPERTY: u32 = 0xeec2_b010;
 /// `ClipGutter` (`+0x270`), zero from the constructor.
 pub(super) const GRID_CLIP_GUTTER_PROPERTY: u32 = 0xeec2_b011;
 pub(super) const GRID_SCROLLBAR_OFFSETS_PROPERTY: u32 = 0xaf58_f7d3;
-/// `GridFlags` from the grid constructor (`0x52B2D0`, `+0x254`).
+/// Default `GridFlags` stored at `+0x254` by the grid constructor.
 pub(super) const GRID_DEFAULT_FLAGS: u32 = 0x0801_9be6;
 const GRID_HORIZONTAL_SCROLLBAR: u32 = 2;
 const GRID_VERTICAL_SCROLLBAR: u32 = 4;
@@ -49,19 +48,19 @@ const HEADER_ROW_HEIGHT: f32 = 20.0;
 const HEADER_COLUMN_WIDTH: f32 = 80.0;
 /// Window flag `0x10000` (`+0x70`): the scroll bar shows without a count.
 const ALWAYS_SCROLL: u32 = 0x1_0000;
-/// Flags the grid constructor gives its cell window (`0x524200`).
+/// Initial flags for the grid's inner window.
 const CELL_WINDOW_FLAGS: u32 = 0x10 | 0x400;
-/// `-1.0`, the unset size of a column or row (`0xFAA210`).
+/// `-1.0` marks an unset column width or row height.
 const UNSET: f32 = -1.0;
 /// The most columns or rows one layout pass measures in OpenHood.
 const MAX_MEASURED_TRACKS: u32 = 1 << 16;
 /// `0x3D4CCCCD`: a partly visible cell counts when more than this part shows.
 const PARTLY_VISIBLE: f32 = 0.05;
-/// `2^-16` (`0x100DE2C`), the tolerance of the extra data scope.
+/// The extra data getter allows a scope tolerance of `2^-16`.
 const SCOPE_TOLERANCE: f32 = 1.525_878_9e-5;
 
-/// The operations of `UIManager_GridGenericImpl` (`0x77C030`, jump table
-/// `0x77C950` indexed by the operation minus one) that OpenHood models.
+/// Supported `UIManager_GridGenericImpl` operations. Native dispatch indexes
+/// the jump table by the operation minus one.
 pub(super) const GRID_SCROLL_CELL_H: u32 = 1;
 pub(super) const GRID_SCROLL_CELL_V: u32 = 2;
 pub(super) const GRID_SCROLL_TO_COLUMN: u32 = 5;
@@ -97,7 +96,7 @@ pub(super) const GRID_SCROLL_UNITS_V: u32 = 48;
 pub(super) const GRID_HORIZONTAL_SCROLL_METRICS: u32 = 49;
 pub(super) const GRID_VERTICAL_SCROLL_METRICS: u32 = 50;
 
-/// The window messages of a detach (`0x50C7E0`).
+/// Window messages sent during detach.
 const DETACH_MESSAGE: u32 = 0x11;
 
 /// One cell of the table (`+0x380`, 0x1C bytes): kind 1 holds a window
@@ -136,8 +135,7 @@ impl Default for CellFormat {
     }
 }
 
-/// Grid fields that only `UIManager_GridGenericImpl` reaches, as the grid
-/// constructor (`0x52B2D0`) sets them.
+/// Constructor defaults for fields used only by `UIManager_GridGenericImpl`.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct GridState {
     /// The selection rule and the most cells selected (`+0x30C`, `+0x310`):
@@ -194,8 +192,7 @@ impl Default for GridState {
 }
 
 impl GridState {
-    /// `0x527D80`: the last column and row that hold a cell, zero for an
-    /// empty table.
+    /// Last occupied column and row, or zero for an empty table.
     pub(super) fn last_cell(&self) -> [i32; 2] {
         let column = self.cells.keys().map(|&(column, _)| column).max();
         let row = self.cells.keys().map(|&(_, row)| row).max();
@@ -250,10 +247,9 @@ fn wide_sum(left: f32, right: f32) -> f64 {
     f64::from(left) + f64::from(right)
 }
 
-/// `0x524F50` (column) and `0x524FE0` (row): the smooth offset goes to
-/// zero, and a new first cell is clamped below the count when the grid
-/// draws past its last cell, and otherwise below the last cell plus one
-/// (`0x527D80`). The row is also kept from going below zero.
+/// Reset the smooth offset. When changing the first column or row, keep it
+/// below the positive count if drawing past the last cell, otherwise at or
+/// before the last occupied index. Rows also have a lower bound of zero.
 fn grid_scroll_to(grid: &mut GridState, axis: usize, mut cell: i32, count: i32, past: bool) {
     grid.offset[axis] = 0.0;
     if cell == grid.first[axis] {
@@ -275,7 +271,7 @@ fn grid_scroll_to(grid: &mut GridState, axis: usize, mut cell: i32, count: i32, 
     grid.first[axis] = cell;
 }
 
-/// What `0x525490` does with a cell window.
+/// Visibility and placement of a cell window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Placement {
     /// Outside the visible cells: window flag 1 is cleared.
@@ -313,9 +309,8 @@ fn rect(window: &Window, property: u32, default: f32) -> Option<[f32; 4]> {
 }
 
 impl WindowRegistry {
-    /// The grid constructor (`0x52B2D0`) makes a plain window (`0x515C80`),
-    /// gives it shade colour 0 and flags `0x10` and `0x400` (`0x524200`) and
-    /// adds it as the grid's first child (`0x514FA0`).
+    /// The grid creates a plain window as its first child with shade colour 0
+    /// and flags `0x10` and `0x400`.
     pub(super) fn add_grid_cell_window(&mut self, grid: u32) -> Option<()> {
         let inner = self.allocate()?;
         let mut window = Window::new(WINDOW_CLASS);
@@ -342,8 +337,8 @@ impl WindowRegistry {
             .map(|window| &mut window.grid)
     }
 
-    /// Slot `0x1C` (`0x5243C0`): the area in use less `Gutters`, from the
-    /// gutters' top left corner.
+    /// Slot `0x1C` insets the actual area by `Gutters`, starting at the top
+    /// left gutter.
     fn cell_area(&self, grid: u32) -> Option<[f32; 4]> {
         let window = self.grid_window(grid)?;
         let [left, top, right, bottom] = window.actual?;
@@ -356,8 +351,8 @@ impl WindowRegistry {
         ])
     }
 
-    /// Slot `0x20` (`0x524430`): the cell area moved past the header row
-    /// (flag 8) and header column (flag `0x10`), less the grid's own bars.
+    /// Slot `0x20` excludes the header row (flag 8), header column (flag
+    /// `0x10`) and the grid's own bars from the cell area.
     fn client_area(&self, grid: u32) -> Option<[f32; 4]> {
         let window = self.grid_window(grid)?;
         let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
@@ -381,9 +376,8 @@ impl WindowRegistry {
         Some(area[3 - axis] - area[1 - axis])
     }
 
-    /// The width (`axis` 0) or height (1) a cell asks for (`0x528660`,
-    /// `0x52E130`): the window's area in use, or the default size for a
-    /// cell without a window, plus both cell gutters.
+    /// For width (`axis` 0) or height (1), start with the window's actual size
+    /// or the default size when there is no window. Add both cell gutters.
     fn cell_extent(&self, grid: u32, column: i32, row: i32, axis: usize) -> Option<f64> {
         let window = self.grid_window(grid)?;
         let default = default_size(window, axis)?;
@@ -400,12 +394,11 @@ impl WindowRegistry {
         Some(wide_sum(gutters[axis + 2], gutters[axis]) + f64::from(content))
     }
 
-    /// `0x52DFD0` (columns) and `0x52F500` (rows). A set size wins, then a
-    /// measured one. Without an entry a column or row that holds no cell
-    /// has the default size (`DefaultColumnWidth`, `DefaultRowHeight`);
-    /// otherwise the largest cell (at least the default, which for rows is
-    /// the client height divided by a positive `RowCount`) is measured and
-    /// kept (`0x52CD80`, `0x52CBD0`).
+    /// Use the explicit size first, then a cached measurement. An empty column
+    /// or row with no entry uses `DefaultColumnWidth` or `DefaultRowHeight`.
+    /// Otherwise cache the largest cell size, at least the default. For a
+    /// positive `RowCount`, the minimum row height is the client height
+    /// divided by `RowCount`.
     pub(super) fn track_size(&mut self, grid: u32, axis: usize, index: i32) -> Option<f32> {
         let window = self.grid_window(grid)?;
         let plain = default_size(window, axis)?;
@@ -458,8 +451,7 @@ impl WindowRegistry {
         Some(largest)
     }
 
-    /// `0x52F4B0` and `0x531980`: the sizes of `count` columns or rows from
-    /// `start`, summed in `f32`.
+    /// Sum `count` column widths or row heights from `start` in `f32`.
     pub(super) fn track_sum(
         &mut self,
         grid: u32,
@@ -474,9 +466,9 @@ impl WindowRegistry {
         Some(sum)
     }
 
-    /// `0x530BD0` (slot `0x1C0`): the cell's rectangle in the cell window,
-    /// less the hidden columns and rows, moved by the client area origin and
-    /// the smooth offsets.
+    /// Slot `0x1C0` computes the cell rectangle relative to the inner window.
+    /// Subtract hidden columns and rows and apply the client origin and smooth
+    /// offsets.
     fn cell_rect(&mut self, grid: u32, column: i32, row: i32) -> Option<[f32; 4]> {
         let left = self.track_sum(grid, 0, 0, column)?;
         let right = left + self.track_size(grid, 0, column)?;
@@ -504,13 +496,12 @@ impl WindowRegistry {
         ])
     }
 
-    /// `0x525490`: a cell window outside the visible cells (`0x523C00`,
-    /// first cell plus the visible counts rounded up) is hidden. Otherwise
-    /// its area starts at the cell rectangle inside the cell gutters, in
-    /// the cell window's coordinates, keeps its size and stretches to the
-    /// cell's right and bottom edges as asked. A window that does not
-    /// stretch at all is aligned by the default cell format (left, centred
-    /// vertically).
+    /// Hide cells outside the range from the first visible cell up to the
+    /// first plus the rounded-up visible counts. Place each visible window
+    /// inside the cell gutters in inner window coordinates. Keep its size
+    /// except on axes that stretch to the right or bottom edge. Without
+    /// stretching, align by the default cell format (left, vertically
+    /// centred).
     fn placement(
         &mut self,
         grid: u32,
@@ -578,8 +569,8 @@ fn default_size(window: &Window, axis: usize) -> Option<f32> {
     }
 }
 
-/// `0x50C7E0`: message `0x11` to the window, then each child detaches, and
-/// the window leaves the window manager.
+/// Send message `0x11`, detach each child, then remove this window from the
+/// window manager.
 pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
     if lock(windows).registered(handle, DETACH_MESSAGE) {
         events(window_event(handle, DETACH_MESSAGE, 0));
@@ -605,8 +596,8 @@ pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), 
     }
 }
 
-/// `0x514030`: unlinks the child, detaches it when the parent is attached
-/// and clears its parent.
+/// Unlink the child, detach it if its parent is attached, then clear its
+/// parent.
 pub(super) fn remove_child(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -629,8 +620,8 @@ pub(super) fn remove_child(
     }
 }
 
-/// Slot `0x74` (`0x5147D0`) on a window with the lock released before the
-/// messages go out.
+/// Change a window flag via slot `0x74`. Release the lock before sending
+/// messages.
 fn change_flag(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -658,9 +649,8 @@ fn mark_dirty(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), grid: u
     }
 }
 
-/// `0x525490` with its effects: the area through slot `0x64`
-/// (`0x513A90`), then window flag 1. `None` when the area or a procedure
-/// it reaches is not modelled.
+/// For a visible cell, apply the area through slot `0x64` before setting
+/// window flag 1. Return `None` for an unknown area or unsupported procedure.
 fn place_cell(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -692,10 +682,9 @@ fn place_cell(
     Some(())
 }
 
-/// `ClearCell` (slot `0x198`, `0x52ABB0`). The cell is unselected first
-/// (`0x529300`). A found cell leaves the table, its window leaves the cell
-/// window (`0x528240` -> `0x514030`) and the layout is marked dirty.
-/// Returns whether a cell was there.
+/// `ClearCell` (slot `0x198`) unselects first. If present, remove the cell
+/// from the table, unlink its window from the inner window and mark the layout
+/// dirty. Return whether the cell existed.
 fn clear_cell(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -719,7 +708,7 @@ fn clear_cell(
     Some(true)
 }
 
-/// `SetCellWindow` (slot `0x1EC`, `0x531390`).
+/// `SetCellWindow` (slot `0x1EC`) replaces or clears a cell's window.
 fn set_cell_window(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -729,7 +718,7 @@ fn set_cell_window(
     window: u32,
     stretch: bool,
 ) -> Option<bool> {
-    // A window that is already in a cell of this grid (`0x5266A0`).
+    // Reject a window already in any cell of this grid.
     let (column, row) = {
         let registry = lock(windows);
         let state = &registry.grid_window(grid)?.grid;
@@ -738,7 +727,7 @@ fn set_cell_window(
         }
         state.resolve_cell(column, row)
     };
-    // Slot `0x108` (`0x523CF0`): a column or row past a positive count.
+    // Slot `0x108` rejects indices outside a positive column or row count.
     let valid = {
         let registry = lock(windows);
         let target = registry.grid_window(grid)?;
@@ -763,7 +752,7 @@ fn set_cell_window(
         let state = registry.grid_mut(grid)?;
         let old = state.cells.get(&(column, row)).copied();
         if old.is_none() {
-            // `0x52EDE0` mode 1 forgets the row's measured height.
+            // Mode 1 invalidates the row's measured height.
             if let Some(track) = state.rows.get_mut(&row) {
                 track.cached = UNSET;
             }
@@ -780,12 +769,12 @@ fn set_cell_window(
         (old.and_then(|cell| cell.window), state.inner)
     };
     let (old, inner) = inner;
-    // `0x528560` drops the old window but keeps the entry.
+    // Remove the old window while keeping the cell entry.
     if let (Some(old), Some(inner)) = (old, inner) {
         remove_child(windows, events, inner, old);
     }
-    // `0x529ED0`: the cell window takes the window (slot `0xDC`,
-    // `0x514FA0`), which attaches it, then `0x525490` places it.
+    // Add the window to the inner window (slot `0xDC`) for attachment, then
+    // place it in the cell.
     let inner = inner?;
     add_child(windows, events, inner, window);
     let placed = place_cell(windows, events, grid, column, row);
@@ -794,9 +783,8 @@ fn set_cell_window(
     Some(true)
 }
 
-/// `ClearAllCells` (`0x5253C0`): every position inside the table's bounds
-/// is cleared, column by column (`0x5252C0`), then the selection is
-/// cleared (`0x527D30`).
+/// `ClearAllCells` clears every position within the table bounds, column by
+/// column, then clears the selection.
 fn clear_all_cells(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1137,8 +1125,8 @@ fn refresh_inner(
     }
     let mut placed = Some(());
     if outermost {
-        // `0x5282E0` walks the cell windows in the order of their objects'
-        // addresses, which OpenHood takes as the order of their handles.
+        // Native layout visits cell windows in object address order. OpenHood
+        // uses handle order.
         let mut cells: Vec<(u32, (i32, i32))> = lock(windows)
             .grid_window(grid)?
             .grid
@@ -1160,9 +1148,8 @@ fn refresh_inner(
     placed.map(|()| true)
 }
 
-/// `0x526600` (slot `0xE4`): by columns (rule 0) a selected cell in the
-/// column, by rows (1) one in the row, by cells (2) the cell itself; any
-/// other rule selects nothing.
+/// Slot `0xE4` matches a selected column (rule 0), row (1) or exact cell (2).
+/// Other rules select nothing.
 fn is_selected(state: &GridState, column: i32, row: i32) -> bool {
     let matches = |&(c, r): &(i32, i32)| match state.selection[0] {
         0 => c == column,
@@ -1173,11 +1160,10 @@ fn is_selected(state: &GridState, column: i32, row: i32) -> bool {
     state.selection[0] <= 2 && state.selected.iter().any(matches)
 }
 
-/// `0x527960` (on) and `0x527900` (off) with `ForwardDrawStates`: the
-/// cell's window (kind 1) gets draw state `(state & 7) | 8` or
-/// `state & !8` through `0x5139B0` (stored when changed, then message
-/// `0x12` with the new and old state), then slot `0x94` (`0x514950`) moves
-/// it again. For a button the move starts by marking it dirty.
+/// With `ForwardDrawStates`, a cell window (kind 1) receives `(state & 7) | 8`
+/// on selection and `state & !8` on deselection. Store changes and send `0x12`
+/// with the new and old states, then reposition via slot `0x94`. Button
+/// placement first marks the button dirty.
 fn forward_state(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1223,7 +1209,7 @@ fn forward_state(
     Some(())
 }
 
-/// `0x5279D0`: every selected cell's window loses draw state 8.
+/// Clear draw state 8 on every selected cell's window.
 fn unforward_selection(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1236,8 +1222,8 @@ fn unforward_selection(
     Some(())
 }
 
-/// `ClearSelection` (slot `0xE8`, `0x527D30`): a non-empty selection
-/// loses its draw states, then the list is emptied.
+/// `ClearSelection` (slot `0xE8`) clears draw states before emptying the
+/// selection list.
 fn clear_selection(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1251,14 +1237,11 @@ fn clear_selection(
     Some(())
 }
 
-/// `0x529300` (slot `0xE0`): selects or unselects a cell. Nothing happens
-/// when the cell already is in that state. Selecting appends the cell
-/// while fewer than the most cells are selected and forwards draw state 8.
-/// Unselecting removes the first entry that matches by the rule (the
-/// column, the row or the cell). TS3W then clears draw state 8 of the
-/// entry after the removed one (`0x527900` gets the next node); after the
-/// last entry it reads the list head's own fields (`+0x31C`, `+0x320`),
-/// which name no cell, so nothing changes.
+/// Slot `0xE0` ignores unchanged selection states. Below the limit, selection
+/// appends a cell and forwards draw state 8. Deselection removes the first
+/// match by column, row or cell, then clears draw state 8 on the *next* entry.
+/// After the last entry, the list head's fields (`+0x31C`, `+0x320`) name no
+/// cell, so no draw state changes.
 fn select_cell(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1296,11 +1279,10 @@ fn select_cell(
     Some(true)
 }
 
-/// `SetSelection` (slot `0xDC`, `0x527BF0`): false when no cell may be
-/// selected or the cell already is the whole selection. Otherwise the
-/// draw states go (`0x5279D0`), the selection is cleared, the cell is
-/// selected and its draw state forwarded once more (`0x527960`); the last
-/// changed cell is remembered (`+0x3FC` = 5, `+0x400`, `+0x404`).
+/// `SetSelection` (slot `0xDC`) returns false if selection is disabled or the
+/// cell already forms the entire selection. Otherwise clear the draw states
+/// and selection, select the cell and forward its state again. The native grid
+/// records the last changed cell (`+0x3FC` = 5, `+0x400`, `+0x404`).
 fn set_selection(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1323,21 +1305,20 @@ fn set_selection(
     Some(true)
 }
 
-/// `0x530720` (rows, slot `0xAC`) and `0x52E4C0` (columns, slot `0xB0`):
-/// moves the first visible row or column by `count`.
+/// Move the first visible row (slot `0xAC`) or column (slot `0xB0`) by
+/// `count`.
 ///
-/// Rows: with `RowCount` -1 or 0 and `DrawPastLastRow` the row only stays
-/// at or above zero. Otherwise it stays below `RowCount` (with
-/// `DrawPastLastRow`) or below the last row plus one, and at or above zero.
-/// Then, while rows from the first one to that limit do not fill the
-/// client height, the first row moves up.
+/// For `RowCount` -1 or 0 with `DrawPastLastRow`, only the lower bound of zero
+/// applies. Otherwise keep the row nonnegative and below `RowCount` with
+/// `DrawPastLastRow`, or at most the last occupied row without it. Move the
+/// first row back until the remaining rows fill the client height or the first
+/// row reaches zero.
 ///
-/// Columns differ: the unlimited case tests window flag `0x8000` (`+0x70`)
-/// instead of `GridFlags`, the limit is `ColumnCount` when `GridFlags` has
-/// `DrawPastLastRow` (`0x10000`), and the filling step never runs
-/// (`cmp ebx, ebx; jle`).
+/// Columns test window flag `0x8000` (`+0x70`) for unlimited scrolling. For
+/// bounded scrolling, `DrawPastLastRow` (`0x10000` in `GridFlags`) selects
+/// `ColumnCount` as the exclusive limit. Columns skip the fill step.
 ///
-/// A changed first cell marks the layout dirty. The answer is true.
+/// A changed first cell marks the layout dirty. Return true.
 fn scroll_cells(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1415,15 +1396,12 @@ fn scroll_cells(
     Some(true)
 }
 
-/// `0x530610` (rows) and `0x52E3B0` (columns). Without smooth scrolling
-/// this is [`scroll_cells`]. With it the offset (`+0x2B4`, `+0x2AC`) goes
-/// down by `count`; while it is above zero the first cell moves back one
-/// and the offset loses a size, and while it is at or below minus the
-/// first cell's size the first cell moves on one and the offset gains a
-/// size. When the first cell does not move the offset becomes 0. Rows use
-/// the size of the row that was first before the move, columns the size
-/// of the new first column. The layout is marked dirty and the answer is
-/// false.
+/// Without smooth scrolling, use [`scroll_cells`]. Otherwise subtract `count`
+/// from the row or column offset (`+0x2B4`, `+0x2AC`). While positive, move
+/// back one cell and subtract a cell size. While at or below minus the first
+/// cell's size, advance one cell and add a cell size. Use the old first row's
+/// height or the new first column's width. If the first cell cannot move,
+/// reset the offset to 0. Mark the layout dirty and return false.
 fn scroll_units(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1504,9 +1482,9 @@ fn scroll_units(
     Some(false)
 }
 
-/// `IsCellVisible` (slot `0x1B8`, `0x523E20`): the cell is at or past the
-/// first visible one and below the first plus the visible count, compared
-/// as `float`.
+/// `IsCellVisible` (slot `0x1B8`) compares each coordinate as `float` against
+/// the first visible index (inclusive) and that index plus the visible count
+/// (exclusive).
 fn is_cell_visible(state: &GridState, column: i32, row: i32) -> bool {
     column >= state.first[0]
         && state.first[0] as f32 + state.visible[0] > column as f32
@@ -1514,8 +1492,8 @@ fn is_cell_visible(state: &GridState, column: i32, row: i32) -> bool {
         && state.first[1] as f32 + state.visible[1] > row as f32
 }
 
-/// `SetFirstVisibleCell` (slot `0x1C8`, `0x525450`): a changed pair is
-/// stored as given and marks the layout dirty. The answer is true.
+/// `SetFirstVisibleCell` (slot `0x1C8`) stores a changed pair as given and
+/// marks layout dirty. Return true.
 fn set_first_visible(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1536,11 +1514,10 @@ fn set_first_visible(
     Some(true)
 }
 
-/// `MakeCellVisible` (slot `0x1BC`, `0x531A20`): a dirty layout runs the
-/// layout pass first. A hidden cell scrolls the rows (slot `0xAC`) by
-/// `row - first` or, past the visible rows, `row - visible - first + 1`;
-/// if it is still hidden the columns (slot `0xB0`) likewise. The answer
-/// is true.
+/// `MakeCellVisible` (slot `0x1BC`) runs any pending layout first. Scroll a
+/// hidden row by `row - first` if above the visible range or
+/// `row - visible - first + 1` if below (slot `0xAC`). If still hidden, do the
+/// same for columns (slot `0xB0`). Return true.
 fn make_cell_visible(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -1574,9 +1551,9 @@ fn make_cell_visible(
     Some(true)
 }
 
-/// The scope of the extra data (`f`): the grid near 0, a column near 1, a
-/// row near 2, otherwise a cell. The getter compares within `2^-16`
-/// (`0x77C440`), the setter exactly (`0x77C542`).
+/// Extra data scope `f` selects the grid at 0, a column at 1, a row at 2 and a
+/// cell otherwise. The getter allows a tolerance of `2^-16`. The setter
+/// requires exact equality.
 fn data_scope(value: f32, exact: bool) -> u8 {
     let near = |target: f32| {
         if exact {
@@ -1596,11 +1573,10 @@ fn data_scope(value: f32, exact: bool) -> u8 {
     }
 }
 
-/// `UIManager_GridGenericImpl` (`0x77C030`) for the operations that only
-/// read or write the grid's fields. A handle without a grid or an operation
-/// out of range returns false, as in TS3W. `None` means the operation or
-/// state is not modelled. Window redraws (slot `0x90`, `0x513C20`) only
-/// mark the window dirty and send nothing.
+/// `UIManager_GridGenericImpl` operations that only access grid fields. A
+/// handle without a grid or an out-of-range operation returns false.
+/// Unsupported operations or state return `None`. Redraws (slot `0x90`) only
+/// mark the window dirty and send no messages.
 pub(super) fn grid_generic_with(
     registry: &mut WindowRegistry,
     handle: u32,
@@ -1622,7 +1598,7 @@ pub(super) fn grid_generic_with(
     let column_valid = columns == 0 || columns == -1 || (0..columns).contains(first);
     let row_valid = rows == 0 || rows == -1 || (0..rows).contains(second);
     match operation {
-        // `0x525080` (slot `0xD8`): the first selected cell.
+        // Slot `0xD8` returns the first selected cell.
         GRID_GET_SELECTION => match window.grid.selected.first() {
             Some(&(column, row)) => {
                 (*first, *second) = (column, row);
@@ -1632,7 +1608,7 @@ pub(super) fn grid_generic_with(
         },
         GRID_IS_CELL_SELECTED => Some(is_selected(&window.grid, *first, *second)),
         GRID_IS_CELL_VISIBLE => Some(is_cell_visible(&window.grid, *first, *second)),
-        // `0x523E90` (slot `0x1CC`): the visible counts, truncated.
+        // Slot `0x1CC` truncates the visible counts.
         GRID_GET_VISIBLE_COUNT => {
             *first = truncate_to_i32(window.grid.visible[0]);
             *second = truncate_to_i32(window.grid.visible[1]);
@@ -1649,7 +1625,7 @@ pub(super) fn grid_generic_with(
             grid_scroll_to(registry.grid_mut(handle)?, axis, *first, count, past);
             Some(true)
         }
-        // `0x528200`: a cell of kind 1 answers its window.
+        // A kind 1 cell returns its window.
         GRID_GET_CELL_WINDOW => match window.grid.cells.get(&(*first, *second)) {
             Some(Cell {
                 window: Some(cell), ..
@@ -1659,15 +1635,15 @@ pub(super) fn grid_generic_with(
             }
             _ => Some(false),
         },
-        // Slot `0x130` (`0x52F4B0`) and slot `0x134` (`0x531980`) for one
-        // column or row; the size goes to `f`.
+        // Slots `0x130` and `0x134` return one column width or row height in
+        // `f`.
         GRID_GET_COLUMN_WIDTH | GRID_GET_ROW_HEIGHT => {
             let axis = usize::from(operation == GRID_GET_ROW_HEIGHT);
             *fourth = registry.track_sum(handle, axis, *first, 1)?;
             Some(true)
         }
-        // `0x52BF50` and `0x52C090`: a negative size becomes 0; each of the
-        // `b` columns or rows from `a` gets it as its set size.
+        // Set `b` column widths or row heights starting at `a`, clamping
+        // negative sizes to 0.
         GRID_SET_COLUMN_WIDTH | GRID_SET_ROW_HEIGHT => {
             let size = if 0.0 > *fourth { 0.0 } else { *fourth };
             let state = registry.grid_mut(handle)?;
@@ -1692,12 +1668,12 @@ pub(super) fn grid_generic_with(
         GRID_GET_EXTRA_DATA => {
             let state = registry.grid_mut(handle)?;
             *third = match data_scope(*fourth, false) {
-                // `0x523F20`.
+                // Grid data lives directly on the grid.
                 0 => state.data,
-                // `0x529FB0` and `0x52A020` insert a zero entry.
+                // Reading an absent column or row inserts a zero entry.
                 1 => *state.column_data.entry(*first).or_insert(0),
                 2 => *state.row_data.entry(*second).or_insert(0),
-                // `0x5283D0`.
+                // Missing cells return zero without creating an entry.
                 _ => state
                     .cells
                     .get(&(*first, *second))
@@ -1710,12 +1686,12 @@ pub(super) fn grid_generic_with(
             let scope = data_scope(*fourth, true);
             let state = registry.grid_mut(handle)?;
             match scope {
-                // `0x523F00`.
+                // Grid data has no coordinate bounds.
                 0 => {
                     state.data = data;
                     Some(true)
                 }
-                // `0x529F60`, `0x529FD0`: only inside the counts.
+                // Column and row writes must fall within their counts.
                 1 if column_valid => {
                     state.column_data.insert(*first, data);
                     Some(true)
@@ -1725,8 +1701,7 @@ pub(super) fn grid_generic_with(
                     Some(true)
                 }
                 1 | 2 => Some(false),
-                // `0x52CF70`: a missing cell is made (kind 0) only for
-                // nonzero data.
+                // Only nonzero data creates a missing cell (kind 0).
                 _ if column_valid && row_valid => {
                     match state.cells.get_mut(&(*first, *second)) {
                         Some(cell) => cell.data = data,
@@ -1747,7 +1722,7 @@ pub(super) fn grid_generic_with(
                 _ => Some(false),
             }
         }
-        // `0x523E70`.
+        // Return the first visible column and row.
         GRID_GET_FIRST_VISIBLE_CELL => {
             [*first, *second] = window.grid.first;
             Some(true)
@@ -1765,9 +1740,9 @@ pub(super) fn grid_generic_with(
             }
             Some(true)
         }
-        // `0x523AD0`: the column (`0x524F50`), then the row (`0x524FE0`).
-        // TS3W returns the low byte of whatever the last call left in
-        // `eax` (a pointer or window flags); the bridge returns true.
+        // Scroll the column first, then the row. The native result is the low
+        // byte of the final call's pointer or window flags. The bridge returns
+        // true.
         GRID_SCROLL_TO_CELL => {
             let state = registry.grid_mut(handle)?;
             grid_scroll_to(
@@ -1786,7 +1761,7 @@ pub(super) fn grid_generic_with(
             );
             Some(true)
         }
-        // `0x530D50`, horizontal for 49 and vertical for 50.
+        // Use horizontal measurements for 49 and vertical for 50.
         GRID_HORIZONTAL_SCROLL_METRICS | GRID_VERTICAL_SCROLL_METRICS => {
             let axis = usize::from(operation == GRID_VERTICAL_SCROLL_METRICS);
             let [visible, range, step] = registry.scroll_metrics(handle, axis, flags)?;
@@ -1800,11 +1775,11 @@ pub(super) fn grid_generic_with(
 }
 
 impl WindowRegistry {
-    /// `0x530D50`. With smooth scrolling: the cell area's width or height
-    /// (slot `0x1C`), the size of the columns or rows up to the last cell
-    /// (`0x526DD0`; an empty table gives `0x80000000`, so no columns) and
-    /// the size of the first visible one. Without it: the visible count,
-    /// the last cell plus one and 1.
+    /// Smooth scrolling reports the cell area width or height (slot `0x1C`),
+    /// the total column or row size through the last cell, and the size of the
+    /// first visible one. An empty table uses `0x80000000` and contributes no
+    /// columns. Without smooth scrolling, report the visible count, last cell
+    /// plus one and 1.
     fn scroll_metrics(&mut self, grid: u32, axis: usize, flags: u32) -> Option<[f32; 3]> {
         let state = &self.grid_window(grid)?.grid;
         let last = if state.cells.is_empty() {
@@ -1845,8 +1820,8 @@ pub(super) fn grid_generic_events(
     match operation {
         GRID_CLEAR_CELL => clear_cell(windows, events, handle, *first, *second),
         GRID_CLEAR_ALL_CELLS => clear_all_cells(windows, events, handle),
-        // `0x77C282`: `c` must be a window handle (prefix `0x30` in TS3W);
-        // `f` other than zero stretches the window both ways.
+        // `c` must be a window handle (native prefix `0x30`). A nonzero `f`
+        // stretches the window both ways.
         GRID_SET_CELL_WINDOW => {
             let window = *third;
             if !lock(windows).windows.contains_key(&window) {
@@ -1863,8 +1838,8 @@ pub(super) fn grid_generic_events(
             )
         }
         GRID_REFRESH => refresh(windows, events, handle),
-        // `0x523B20`: stores the rule and the most cells, then clears the
-        // selection (`0x527D30`).
+        // Store the selection rule and maximum count before clearing the
+        // selection.
         GRID_SET_SELECTION_RULE => {
             lock(windows).grid_mut(handle)?.selection = [*first, *second];
             clear_selection(windows, events, handle)?;
@@ -1875,7 +1850,7 @@ pub(super) fn grid_generic_events(
             clear_selection(windows, events, handle)?;
             Some(true)
         }
-        // `0x77C6F4`: `c` other than 0 selects, 0 unselects.
+        // Select when `c != 0` and unselect when `c == 0`.
         GRID_ADD_TO_SELECTION => select_cell(windows, events, handle, *first, *second, *third != 0),
         GRID_SCROLL_CELL_H => scroll_cells(windows, events, handle, 0, *first),
         GRID_SCROLL_CELL_V => scroll_cells(windows, events, handle, 1, *first),

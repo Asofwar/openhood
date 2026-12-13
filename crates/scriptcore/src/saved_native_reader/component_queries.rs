@@ -292,8 +292,8 @@ pub(crate) fn play_pose(guid: u64, priority: u32, clip: [u8; 16]) {
     }
 }
 
-/// `Animation_EnableDisableForceDiscontinuousOnParenting` (`0x73B090`): a true
-/// argument clears flag `0x20000`, false sets it. Without the component it does nothing.
+/// `Animation_EnableDisableForceDiscontinuousOnParenting` clears flag `0x20000`
+/// for true and sets it for false. It does nothing without the component.
 pub(crate) fn force_discontinuous_on_parenting(guid: u64, enabled: bool) {
     let known = with_components(guid, |components| {
         if let Some(tracks) = components.animation.as_mut() {
@@ -429,8 +429,8 @@ pub(crate) fn lot_location(position: [f32; 3], out: *mut c_void, definition: i32
     locate_on_lot(position, out, definition, false)
 }
 
-/// `World_GetLotLocationAtFloorImpl` (`0x7850F0`): as [`lot_location`], but the
-/// level is the highest one with a floor under the point.
+/// `World_GetLotLocationAtFloorImpl` uses the same lookup as [`lot_location`]
+/// with the highest level that has a floor under the point.
 pub(crate) fn lot_location_at_floor(position: [f32; 3], out: *mut c_void, definition: i32) -> u64 {
     locate_on_lot(position, out, definition, true)
 }
@@ -578,9 +578,8 @@ pub(crate) fn tomb_room(guid: u64) -> i16 {
 /// Location flag (`+0x2C` bit 5) that routing sets when a Sim stands on a roof.
 const ON_ROOF: u32 = 0x20;
 
-/// `World_IsOnRoofImpl` (`0x7850C0`): an object with a Location component and
-/// its roof flag. The loader keeps the saved flags, and only native routing
-/// (`0xC89620` from `0xD04290` and `0xD06120`) changes the bit afterwards.
+/// `World_IsOnRoofImpl` reads the roof flag of the object's Location component.
+/// The loader preserves the saved flags. Only routing changes this bit later.
 pub(crate) fn is_on_roof(guid: u64) -> bool {
     super::with_object(guid, |object| on_roof(object.location)).unwrap_or(false)
 }
@@ -680,10 +679,9 @@ pub(crate) enum LotKindQuery {
     Houseboat,
 }
 
-/// Answers the lot class queries as TS3W does (`0x785500`, `0x785580`,
-/// `0x7880E0`, `0x788880`): a subtype only for a lot of that class (0
-/// residential, 1 commercial), and for an unknown lot 0, except that build and
-/// buy count as enabled there.
+/// A subtype is available only for the matching lot class (0 residential,
+/// 1 commercial). An unknown lot returns 0 except for build and buy access,
+/// which defaults to enabled.
 pub(crate) fn lot_kind(lot: u64, query: LotKindQuery) -> u32 {
     let entry = match query {
         LotKindQuery::ResidentialSubtype => "World_GetResidentialLotSubType",
@@ -738,8 +736,8 @@ fn known_lot_frame(lot: u64) -> Option<Option<(NativeGroupFrame, [u32; 2])>> {
     })
 }
 
-/// Lot-local X/Z to world X/Z as `0xAB2FD0` turns them: sine and cosine of
-/// the heading rounded to `f32`, then `origin + (c·x + s·z, c·z − s·x)`.
+/// Converts lot-local X/Z to world X/Z. Round the sine and cosine of the
+/// heading to `f32`, then apply `origin + (c·x + s·z, c·z − s·x)`.
 #[cfg(native_stubs)]
 fn lot_to_world(frame: NativeGroupFrame, [x, z]: [f32; 2]) -> [f32; 2] {
     let heading = f64::from(frame.heading);
@@ -750,11 +748,10 @@ fn lot_to_world(frame: NativeGroupFrame, [x, z]: [f32; 2]) -> [f32; 2] {
     ]
 }
 
-/// `World_LotGetCornersImpl` (`0x78A7A0`): the lot's four world corners in the
-/// order its local points (0, 0), (0, depth), (width, depth), (width, 0) give
-/// them (`0xAB4680`), each at the terrain height there (`0xC6A250` with lots,
-/// without objects). An unknown lot gives zeros. Returned as `LotCorners`,
-/// four `Vector3`.
+/// `World_LotGetCornersImpl` returns four world points in local corner order
+/// (0, 0), (0, depth), (width, depth), (width, 0). Each height sample includes
+/// lots and excludes objects. The result is a `LotCorners` of four `Vector3`
+/// values, all zero for an unknown lot.
 #[cfg(native_stubs)]
 pub(crate) fn lot_corners(lot: u64) -> [u8; 48] {
     let mut bytes = [0; 48];
@@ -777,9 +774,9 @@ pub(crate) fn lot_corners(lot: u64) -> [u8; 48] {
     bytes
 }
 
-/// `World_LotGetWorldToLotTransformImpl` (`0x786A90`): the inverse of the
-/// lot's rotation about Y by its heading and translation to its origin, as a
-/// row-vector `Matrix44`; an unknown lot gives the identity.
+/// `World_LotGetWorldToLotTransformImpl` returns the inverse of the lot's Y
+/// rotation by its heading followed by translation to its origin. The result
+/// is a row-vector `Matrix44`, or the identity for an unknown lot.
 pub(crate) fn world_to_lot_transform(lot: u64) -> [u8; 64] {
     let mut rows = [
         [1.0, 0.0, 0.0, 0.0],
@@ -809,12 +806,11 @@ pub(crate) fn world_to_lot_transform(lot: u64) -> [u8; 64] {
     bytes
 }
 
-/// `World_GetLotSaveFileName` (`0x789620`): the part after the last backslash
-/// of the lot's `SaveFilePath` (`ObjectGroup+0x60`), as a wide string that
-/// stays owned by the native side. TS3W sets that path when it loads the lot
-/// descriptor (`0xACF6A4`, through `0xC713C0`) to the file of the first mounted
-/// package holding it; for a saved lot that is the save's `.nhd`. An unknown
-/// lot gives null, which the managed side turns into an empty string.
+/// `World_GetLotSaveFileName` returns the part after the last backslash of
+/// `SaveFilePath` (`ObjectGroup+0x60`) as a native-owned wide string. When
+/// loading a lot descriptor the engine records the first mounted package
+/// that contains it. For saved lots this is the save's `.nhd`. An unknown
+/// lot returns null, which the managed side converts to an empty string.
 #[cfg(native_stubs)]
 pub(crate) fn lot_save_file_name(lot: u64) -> *const u16 {
     static NAMES: std::sync::Mutex<BTreeMap<String, Box<[u16]>>> =

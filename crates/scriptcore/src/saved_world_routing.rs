@@ -192,8 +192,8 @@ impl SavedWorldRouting {
             || self.stairs.keys().any(|&(_, stair)| stair == owner)
     }
 
-    /// Footprint event `0x0A` (`0x946F70` -> `0x82D280` -> `0x82B450`):
-    /// a lot manager drops the owner's shapes from every navigation space.
+    /// Footprint event `0x0A` tells the lot manager to remove the owner's
+    /// shapes from every navigation space.
     ///
     /// Owners with portals or a stair are refused: their teardown is not
     /// reconstructed yet.
@@ -267,8 +267,8 @@ impl SavedWorldRouting {
         )
     }
 
-    /// `0x757E10`: adds the owner's portal to the lot unless the owner already
-    /// has one between the same lot-local endpoints, in this direction (`0x82A2B0`).
+    /// `RouteManager_AddPortal` adds a portal unless this owner already has the
+    /// same lot-local endpoints in the same direction.
     pub(super) fn add_portal(&mut self, lot: u64, portal: lot_routing::PortalCost) -> bool {
         add_new_portal(self.portals.entry(lot).or_default(), portal)
     }
@@ -289,7 +289,7 @@ impl SavedWorldRouting {
             .is_some_and(|spaces| spaces.update_lock(owner, created))
     }
 
-    /// `0x62FB60`: sets the portal lock of a lot that has a routing record.
+    /// `RouteManager_SetPortalLockStatus` sets the lock on a lot's routing record.
     pub(super) fn set_portal_lock(&mut self, lot: u64, locked: bool) -> bool {
         self.portal_locks
             .get_mut(&lot)
@@ -448,7 +448,7 @@ impl SavedWorldRouting {
 /// The installed world's description stream, `90624C1B:00000000:1`.
 pub(crate) const WORLD_DESCRIPTION: u32 = 0x9062_4c1b;
 
-/// The world extents as `0xC65E00` reads and `0xC62684` completes them: after
+/// Reads world bounds and derives their far edges. After
 /// a `u16` version (and a skipped `u32` for versions 2–12) come the origin X
 /// and Z (`f32`) and the size in X and Z (`u32`). The far edges add the size
 /// times the terrain's integer sample step to the origin in x87 precision.
@@ -522,9 +522,9 @@ fn same_outlines(saved: &[Vec<[f32; 2]>], rebuilt: &[Vec<[f32; 2]>]) -> bool {
         })
 }
 
-/// `0x631720`: the first portal owned by `index << 16 | 0x1205`
-/// (`0x7CFA30(2, 0x12, index)`, `0x62F760`), its start taken to the world by
-/// the lot matrix with Y 0 (`0x62EB40`) and its level raised to 0 (`0x62F3B0`).
+/// Finds the first portal owned by `index << 16 | 0x1205`, the identifier built
+/// from `(2, 0x12, index)`. Transforms its start with the lot matrix at Y 0
+/// and clamps the starting level to a minimum of 0.
 fn entrance_point(
     index: i32,
     to_world: impl Fn([f32; 3]) -> [f32; 3],

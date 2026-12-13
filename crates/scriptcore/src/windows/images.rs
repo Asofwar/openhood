@@ -1,6 +1,6 @@
-//! Image fields of drawable objects (`UIManager_GetImagePropertyImpl`
-//! `0x77BD90`, `UIManager_SetImagePropertyImpl` `0x77BC40`). See
-//! `docs/scriptcore/UIManager.md`, «Изображения объектов отрисовки».
+//! Drawable image fields for `UIManager_GetImagePropertyImpl` and
+//! `UIManager_SetImagePropertyImpl`. See `docs/scriptcore/UIManager.md`,
+//! «Изображения объектов отрисовки».
 
 use std::collections::BTreeMap;
 
@@ -10,7 +10,7 @@ use super::{
     lock, PropertyValue, WindowRegistry, COMBO_BOX_CLASS, DIALOG_CLASS, TEXT_EDIT_CLASS, WINDOWS,
 };
 
-/// The types the UI image factory (`0x7E88D0`, `0x7E73D0`) reads.
+/// Resource types accepted by the UI image factory.
 use super::FACTORY_IMAGE_TYPES;
 
 pub(super) const MULTI_DRAWABLE: u32 = 0xb03c_197f;
@@ -86,8 +86,7 @@ pub(super) enum ImageSlot {
     /// No image: an empty key, a resource that was not found, or a cleared
     /// element.
     Null,
-    /// The layout's key, read by the image factory (`0x7E8C00` ->
-    /// `0x7E88D0`) when the field is first asked for.
+    /// The image factory resolves the layout key on the first field access.
     Key(Tgi),
     /// A layout value OpenHood cannot read.
     Unknown,
@@ -311,7 +310,7 @@ impl WindowRegistry {
     }
 }
 
-/// What `0x77BD90` finds in one element.
+/// An image lookup yields a handle or a key that still needs loading.
 #[derive(Debug, PartialEq)]
 enum Found {
     Handle(u32),
@@ -337,13 +336,11 @@ fn find_image(
     }
 }
 
-/// `UIManager_GetImagePropertyImpl` (`0x77BD90`): the object's field is
-/// found through its class table (`0x5118B0`, `0x5116B0`). An element below
-/// the field's count that holds an image is registered in the handle table
-/// (slot `0xC8`, prefix `0x30`) and keeps its handle; otherwise the answer
-/// is 0. The layout's image is read by the factory, which answers nothing
-/// for a type it does not read or a resource that is not installed.
-/// `None` when the object, field or resource lookup is not known.
+/// `UIManager_GetImagePropertyImpl` looks up the field in the class table.
+/// Each in-range image keeps its registered handle (slot `0xC8`, prefix
+/// `0x30`). Empty or out-of-range elements return 0, as do missing resources
+/// and types the factory cannot read. An unknown object, field or resource
+/// lookup returns `None`.
 pub(super) fn image_property_with(
     windows: &std::sync::Mutex<WindowRegistry>,
     exists: &dyn Fn(&Tgi) -> Option<bool>,
@@ -389,12 +386,10 @@ pub(super) fn image_property_with(
     Some(image)
 }
 
-/// `UIManager_SetImagePropertyImpl` (`0x77BC40`): the image handle is
-/// looked up (slot `0xCC`; 0 is no image), stored in the element when the
-/// index is below the field's count, and the field's class hook runs
-/// (`0x50E5D0`, class table `+0x1C`). For every drawable class that hook
-/// is `0x51FAE0` -> `0x7EAEA0`, which does nothing. `None` when the object,
-/// field or image handle is not known.
+/// `UIManager_SetImagePropertyImpl` resolves the image handle (slot `0xCC`, 0
+/// clears the image) and stores it for an in-range index. The class hook at
+/// `+0x1C` has no effect for drawable classes. An unknown object, field or
+/// handle returns `None`.
 pub(super) fn set_image_property_with(
     registry: &mut WindowRegistry,
     handle: u32,

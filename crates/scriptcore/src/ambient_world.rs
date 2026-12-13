@@ -12,9 +12,9 @@ static START_TICKS: AtomicI64 = AtomicI64::new(0);
 static ADVANCED_TICKS: AtomicI64 = AtomicI64::new(0);
 static CUSTOM_LIGHT_RIGGING: AtomicBool = AtomicBool::new(false);
 
-/// `World_EnableCustomLightRiggingImpl` (`0x786C70` -> `0x6AFDA0`): the
-/// lighting manager keeps the flag at `+0xDD` and rereads
-/// `CustomLightRigging.ini` (`0x6AFC70`). Only the renderer reads either.
+/// `World_EnableCustomLightRiggingImpl` updates the native lighting manager
+/// flag at `+0xDD` and reloads `CustomLightRigging.ini` for the renderer.
+/// OpenHood stores just the flag.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 pub(crate) fn enable_custom_light_rigging(enabled: bool) {
     CUSTOM_LIGHT_RIGGING.store(enabled, Ordering::Relaxed);

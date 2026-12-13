@@ -144,8 +144,8 @@ impl NativeObjects {
             .get(self.entity_for_handle(self.handle_for_guid(guid)?)?)
     }
 
-    /// `Swarm_SetEffectColorScale` (`0x7771E0` -> `0x776ED0`) sends parameter
-    /// 6 to the effect component; `None` when the object has no such component.
+    /// `Swarm_SetEffectColorScale` sends parameter 6 to the effect component.
+    /// Returns `None` when the object has no such component.
     pub fn set_effect_color_scale(&mut self, guid: u64, scale: [f32; 3]) -> Option<()> {
         self.bump_revision();
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;

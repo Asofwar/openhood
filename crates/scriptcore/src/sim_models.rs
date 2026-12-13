@@ -240,9 +240,8 @@ pub(crate) fn clear(owner: u32) {
     }
 }
 
-/// Scene nodes whose type intersects `mask` (−1 matches any type) and whose
-/// model is still building, as the renderer counts them (`0x6F3DC0`).
-/// OpenHood models only the Sim nodes.
+/// Counts nodes still building whose scene type intersects `mask`.
+/// A mask of −1 selects all types. OpenHood tracks only Sim nodes.
 pub(crate) fn building(mask: u32) -> u32 {
     if mask != u32::MAX && mask & SIM_SCENE_TYPE == 0 {
         return 0;

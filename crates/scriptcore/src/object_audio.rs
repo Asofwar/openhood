@@ -84,8 +84,8 @@ pub(crate) fn sim_shift(
     shift_curve.map(|curve| curve.evaluate(x))
 }
 
-/// TS3W 0x8A4140: each voice takes the next sample of a shuffled order;
-/// a new order never starts with the sample played last.
+/// Each voice draws the next sample from a shuffled order. With more than
+/// one sample, the first draw after a shuffle avoids the last sample played.
 struct Deck {
     order: Vec<usize>,
     cursor: usize,
@@ -511,9 +511,8 @@ fn resolve_descriptor(vfs: &Vfs, descriptor: Tgi, quality: Option<i32>) -> Resul
     resident_source(vfs, descriptor, &tuning)
 }
 
-/// An event's properties with absent ones taken from its parents, as the
-/// native lookup (0x8A8160) falls back to the parent record. `None` when a
-/// parent is a separately supplied property set.
+/// Inherits missing event properties from successive parent records.
+/// Returns `None` when a parent is a separately supplied property set.
 pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuning>> {
     let CatalogRecord::Present(_, mut tuning) = catalog_record(vfs, key)? else {
         anyhow::bail!("missing audio tuning");
@@ -542,9 +541,9 @@ pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuni
     Ok(Some(tuning))
 }
 
-/// 0x8B7BBA..0x8B7C9C: a positional voice needs both distance limits.
-/// Distance filters run from mixer quality 2 (0x8AD188); an invalid curve
-/// keeps the stage open, as a failed curve load does.
+/// Positional voices require both distance limits. Distance filters apply
+/// at mixer quality 2 and above. A missing or invalid response curve leaves
+/// the corresponding filter disabled.
 fn spatial(
     tuning: &audio_tuning::Tuning,
     quality: Option<i32>,
@@ -594,10 +593,8 @@ fn gain_primitives(tuning: &audio_tuning::Tuning) -> Vec<oh_audio::GainPrimitive
         .collect()
 }
 
-/// The group of a sample's audio resources. TS3W keeps the sample group's
-/// top bits, which name an expansion, over the audio group `0x1407EC`
-/// (`0x8B7E71`, `0x8B7E82`): an EP6 sample in group `0x58000000` resolves in
-/// `0x581407EC`.
+/// Combines the expansion bits of the sample group with audio group
+/// `0x1407EC`. An EP6 sample in group `0x58000000` resolves in `0x581407EC`.
 fn sample_group(group: u32) -> u32 {
     (group & 0xF814_07EC) | 0x0014_07EC
 }
@@ -617,7 +614,7 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         if sample.instance == 0 || sample.type_id != u32::MAX {
             return Ok(Source::Unsupported);
         }
-        // 0x8B7E57..0x8B7F4D probes the auxiliary audio resource before the resident SNR.
+        // Check the auxiliary audio resource before loading the resident SNR.
         let key = Tgi {
             type_id: AUDIO_SNR,
             group: sample_group(sample.group),
@@ -881,7 +878,7 @@ impl SwarmSoundInstance {
             return;
         }
         self.next_update = self.elapsed + self.interval;
-        // TS3W 0x912228 compares each coordinate to 2^-16.
+        // Move the voice when any coordinate changes by more than 2^-16.
         if position
             .into_iter()
             .zip(self.position)
@@ -901,16 +898,8 @@ impl SwarmSoundInstance {
     }
 }
 
-/// The flags of a Swarm sound row do not change its voice. TS3W Steam 1.67.2
-/// copies only bits 0 and 1 into the play message (`0x912483`): bit 0 is not
-/// sent, and bit 1 becomes property `0x0347538C`, which no reader in TS3W.exe
-/// or TSLHost.dll looks up. The source position is always sent.
-/// The length of a Swarm voice's attack or release ramp. Without its property
-/// the attack keeps the voice's cleared length 0 (`0x8B08F5`, read at
-/// `0x8ABC99`), and the release ramp is skipped, so the voice stops at once
-/// (`0x8AC531` to `0x8AC5A3`).
-/// Output frames of an object voice's fade-in or fade-out; a negative or
-/// invalid length is no fade.
+/// Converts an object voice's fade duration to output frames.
+/// Negative and nonfinite durations give no fade.
 fn fade_frames(seconds: f32) -> u64 {
     if seconds > 0. && seconds.is_finite() {
         (f64::from(seconds) * f64::from(oh_audio::SAMPLE_RATE)).round() as u64
@@ -919,12 +908,18 @@ fn fade_frames(seconds: f32) -> u64 {
     }
 }
 
+/// A missing Swarm attack starts at length 0. A missing release stops
+/// the voice immediately.
 fn envelope_frames(seconds: Option<f32>) -> Result<u64> {
     let seconds = seconds.unwrap_or(0.);
     anyhow::ensure!(seconds >= 0., "unsupported Swarm sound envelope");
     Ok((f64::from(seconds) * f64::from(oh_audio::SAMPLE_RATE)).round() as u64)
 }
 
+/// Swarm sound flags leave the voice unchanged. In Steam 1.67.2 the play
+/// message considers only bits 0 and 1. Bit 0 is discarded and bit 1 maps
+/// to property `0x0347538C`, which neither TS3W.exe nor TSLHost.dll reads.
+/// The source position is always sent.
 pub(crate) fn prepare_swarm_sound(
     vfs: &Vfs,
     event: u64,
@@ -940,7 +935,7 @@ pub(crate) fn prepare_swarm_sound(
     };
     let tuning = inherited(vfs, key)?.context("unsupported Swarm property set")?;
     let required = tuning.minimum_quality;
-    // The native comparison (0x8B9EA5) only runs after a successful lookup.
+    // Check mixer quality only when the event supplies a minimum.
     if let Some(required) = required {
         if mixer_quality().context("unknown profile audio quality")? < required {
             return Ok(PreparedSwarmSound {

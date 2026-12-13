@@ -89,8 +89,8 @@ pub(crate) fn for_save(slot: &crate::save_slot::IndexedSaveSlot) -> Result<World
     })
 }
 
-/// The `WorldName` of one `.world` package, as `0x5A2110` picks it: the
-/// stored identifier, or the legacy name of the file.
+/// Uses the stored `WorldName` of a `.world` package unless it is absent
+/// or set to -1. In that case the legacy file name determines the identifier.
 fn package_world_name(package: &Package, stem: &str) -> Result<i32> {
     Ok(match stored_identity(package)? {
         Some(identity) if identity.name != -1 => identity.name,
@@ -98,10 +98,9 @@ fn package_world_name(package: &Package, stem: &str) -> Result<i32> {
     })
 }
 
-/// `GameUtils_IsWorldInstalled` (`0xEC1000` -> `0xAAFDA0`): whether an
-/// installed `.world` package has this `WorldName`. The original scans the
-/// world folders once per name and caches the answer either way, so a
-/// scan of every installed world gives the same result.
+/// `GameUtils_IsWorldInstalled` checks for an installed `.world` package
+/// with the requested `WorldName`. The original caches both hits and misses
+/// per name. A single cached set of all installed names answers both cases.
 #[cfg(native_stubs)]
 pub(crate) fn is_installed(name: u32) -> i8 {
     static INSTALLED: std::sync::OnceLock<Option<std::collections::BTreeSet<i32>>> =
