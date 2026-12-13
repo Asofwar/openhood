@@ -13,6 +13,8 @@ use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 use crate::preview::TerrainFog;
 
 mod bloom;
+mod burnt;
+pub use burnt::{BurntFloor, BurntMaterial, BurntVertex};
 mod diffuse_probe;
 mod gamma;
 mod indicator;
@@ -128,6 +130,7 @@ enum TerrainShadow<'r> {
 /// Live effects rendered after the opaque scene and before output correction.
 #[derive(Default)]
 pub struct SceneEffects<'a> {
+    pub burnt: &'a [&'a BurntFloor],
     pub particles: Option<&'a ParticlePass>,
     pub indicators: &'a [IndicatorDraw<'a>],
     pub fallback: Option<&'a GpuCube>,
@@ -597,6 +600,14 @@ impl SceneRenderer {
                     preserve_alpha: bloom.is_some(),
                 },
             );
+            if !effects.burnt.is_empty() {
+                pass.set_pipeline(&self.resources.burnt);
+                pass.set_bind_group(0, &preview.view, &[]);
+                pass.set_bind_group(2, lighting.as_ref(), &[]);
+                for floor in effects.burnt {
+                    floor.draw(&mut pass);
+                }
+            }
             draw_batches(preview, &mut pass, scene, BatchPass::DropShadow);
             let mut sea = scene
                 .surfaces

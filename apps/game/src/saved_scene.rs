@@ -16,6 +16,7 @@ use oh_render::preview::{
     wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
 };
 use oh_scriptcore::{
+    floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{GetLotFocusV1, LotFocusV1, GET_LOT_FOCUS_SYMBOL_V1},
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
@@ -39,6 +40,7 @@ const ASSET_BUDGET: usize = 256 * 1024 * 1024;
 
 mod clocks;
 mod created_models;
+mod floor_marks;
 mod hud;
 mod particles;
 mod photo;
@@ -90,6 +92,7 @@ struct LiveSceneSources {
     created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
+    floor_marks: VisitFloorMarksV1,
     particles: particles::Source,
     pick: pick::Source,
     focus: GetLotFocusV1,
@@ -109,6 +112,9 @@ impl LiveSceneSources {
             library.get::<oh_scriptcore::model_frame::GetParticleJetV1>(b"oh_saved_particle_jet_v1")
         }
         .context("find the live particle jet rate")?;
+        // SAFETY: the loaded symbol visits the lot's borrowed floor tile slice synchronously.
+        let floor_marks = *unsafe { library.get::<VisitFloorMarksV1>(VISIT_FLOOR_MARKS_V1) }
+            .context("find the live floor marks visitor")?;
         // SAFETY: this versioned export takes no pointers and returns a Win32 Boolean.
         let scene_draw =
             *unsafe { library.get::<extern "system" fn() -> i32>(b"oh_scene_draw_begin_v1") }
@@ -155,6 +161,7 @@ impl LiveSceneSources {
             created_models: created_models::load(library)?,
             slot_models: created_models::load_slots(library)?,
             particle_jet,
+            floor_marks,
             particles,
             pick: pick::Source::load(library)?,
             focus,
@@ -945,6 +952,11 @@ impl SavedSceneRenderer {
             });
             (jet.seconds, (jet.enabled != 0).then_some(jet.control))
         };
+        lot.refresh_floor_marks(
+            live.map(|(sources, _)| floor_marks::read(sources.floor_marks, lot_id))
+                .transpose()?
+                .unwrap_or_default(),
+        )?;
         let (target, camera, view) = if let Some(viewport) = &mut viewport {
             viewport.prepare(lot, frame, focus)?
         } else {

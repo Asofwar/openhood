@@ -95,7 +95,7 @@ fn actor_indicator_samples_the_background_and_respects_depth() -> Result<()> {
                 SceneEffects {
                     indicators: indicator.as_slice(),
                     fallback: Some(&cube),
-                    particles: None,
+                    ..Default::default()
                 },
             ),
         )?;

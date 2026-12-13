@@ -465,6 +465,7 @@ pub struct OpenLot {
     assets: AssetServer,
     object_gpu: LotObjectGpu,
     indicators: indicators::Indicators,
+    floor_marks: floor_marks::FloorMarks,
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
@@ -1449,6 +1450,7 @@ fn prepare_open_lot(
         assets,
         object_gpu,
         indicators: indicators::Indicators::default(),
+        floor_marks: floor_marks::FloorMarks::default(),
         individual_object_draws: false,
         probe_yaw: world_heading.unwrap_or_default(),
         houseboat,
@@ -1940,12 +1942,14 @@ fn read_live_paint(
 }
 
 mod created_models;
+mod floor_marks;
 mod indicators;
 mod photo;
 mod picking;
 mod terrain_update;
 pub use super::objects::ClockPose;
 pub use created_models::CreatedModel;
+pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
 pub use photo::PhotoView;
 use picking::Surface;
@@ -2870,6 +2874,19 @@ impl OpenLot {
             Vec::new()
         };
         indicators.retain(|draw| draw.visible(camera));
+        let burnt = self.floor_marks.draws(
+            gpu,
+            preview,
+            renderer,
+            self.assets.vfs(),
+            (
+                &self.interior_lightmaps.rooms,
+                solver
+                    .as_ref()
+                    .map(|s| s as &dyn interior_lightmaps::LightmapSource),
+            ),
+            selected,
+        )?;
         let (prepared, prepared_casters) = self.object_gpu.prepare_with_terrain_shadow(
             gpu,
             preview,
@@ -2972,6 +2989,7 @@ impl OpenLot {
             (
                 options.light,
                 oh_render::preview::SceneEffects {
+                    burnt: &burnt,
                     particles,
                     indicators: &indicators,
                     fallback: fallback.as_deref(),

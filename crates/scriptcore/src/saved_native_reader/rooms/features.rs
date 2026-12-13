@@ -8,10 +8,13 @@ use oh_formats::{lot, types};
 
 use super::{query, resource, Lot, Reader};
 
+mod burns;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use burns::frame;
 const PUDDLE: u8 = 1;
+const BURNT: u8 = 2;
 type Point = [i32; 3];
 
 #[derive(Clone, Copy, Default)]
@@ -24,6 +27,7 @@ pub(crate) struct Grid {
     size: [u32; 2],
     levels: [i32; 2],
     cells: Option<HashMap<Point, Cell>>,
+    burns: burns::Burns,
 }
 
 impl Grid {
@@ -32,6 +36,7 @@ impl Grid {
             size: lot.dimensions,
             levels: lot.levels,
             cells: None,
+            burns: burns::Burns::default(),
         };
         let key = |group| Tgi {
             type_id: types::LOT_GRID,
@@ -67,7 +72,11 @@ impl Grid {
                         None => u16::MAX,
                     };
                     if flags != 0 {
-                        cells.insert([x as i32, z as i32, level], Cell { flags, coverage });
+                        let point = [x as i32, z as i32, level];
+                        if flags & BURNT != 0 {
+                            grid.burns.restore(point);
+                        }
+                        cells.insert(point, Cell { flags, coverage });
                     }
                 }
             }
@@ -82,9 +91,16 @@ impl Grid {
             && (self.levels[0]..=self.levels[1]).contains(&level)
     }
 
+    pub(crate) fn advance_marks(&mut self, seconds: f32) {
+        self.burns.advance(seconds);
+    }
+
     fn set(&mut self, point: Point, flags: u8, enable: bool, mask: u16) {
         if !self.contains(point) {
             return;
+        }
+        if flags & BURNT != 0 && self.has(point, i32::from(BURNT), 0) != enable {
+            self.burns.change(point, enable);
         }
         if enable {
             let cells = self.cells.get_or_insert_with(HashMap::new);

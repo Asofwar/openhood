@@ -60,6 +60,7 @@ pub(super) struct TerrainBloomPipelines {
 
 pub(super) struct Resources {
     pub color: MaterialPipelines,
+    pub burnt: RenderPipeline,
     pub sea: RenderPipeline,
     pub jets: [RenderPipeline; 2],
     pub fullbright: RenderPipeline,
@@ -116,7 +117,9 @@ impl Resources {
                     "\n",
                     include_str!("../sea.wgsl"),
                     "\n",
-                    include_str!("../particle_jet.wgsl")
+                    include_str!("../particle_jet.wgsl"),
+                    "\n",
+                    include_str!("burnt.wgsl")
                 )
                 .into(),
             ),
@@ -268,6 +271,7 @@ impl Resources {
         terrain_depth.meteor_shadow = Some(meteor);
         Self {
             color,
+            burnt: super::burnt::pipeline(device, &shader, &view_layout, &lighting_bindings.layout),
             sea,
             jets,
             fullbright,
