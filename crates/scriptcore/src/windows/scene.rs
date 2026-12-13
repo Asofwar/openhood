@@ -1,0 +1,157 @@
+//! Scene-manager windows own a separate 3D scene. A script must finish
+//! initializing a window before it can attach a model to that scene.
+
+use std::{ffi::c_void, sync::OnceLock};
+
+use super::{lock, WindowRegistry, WINDOWS};
+use crate::saved_native_reader;
+
+type Ready = extern "system" fn(*mut c_void, u64, i32) -> i32;
+static READY: OnceLock<Ready> = OnceLock::new();
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_cas_enable_scene(sink: Option<Ready>) -> i32 {
+    i32::from(sink.is_some_and(|sink| READY.set(sink).is_ok()))
+}
+
+#[derive(Default)]
+pub(super) struct Scene {
+    objects: Vec<u64>,
+    head: Option<[f32; 2]>,
+}
+
+impl WindowRegistry {
+    fn init_cas_scene(&mut self, handle: u32) -> bool {
+        let Some(window) = self.windows.get_mut(&handle).filter(|w| w.scene_manager) else {
+            return false;
+        };
+        window.scene.get_or_insert_with(Box::default);
+        true
+    }
+
+    fn attach_cas_object(&mut self, handle: u32, guid: u64) {
+        if self.windows.get(&handle).is_some_and(|w| w.scene.is_some()) {
+            self.detach_cas_object(guid);
+            if let Some(scene) = self.windows.get_mut(&handle).and_then(|w| w.scene.as_mut()) {
+                scene.objects.push(guid);
+            }
+        }
+    }
+
+    fn detach_cas_object(&mut self, guid: u64) {
+        for scene in self.windows.values_mut().filter_map(|w| w.scene.as_mut()) {
+            scene.objects.retain(|id| *id != guid);
+        }
+    }
+}
+
+pub(crate) fn init(handle: u32, callback: *mut c_void) {
+    let caller = crate::tasks::oh_task_current();
+    let initialize = || lock(&WINDOWS).init_cas_scene(handle);
+    let valid = lock(&WINDOWS)
+        .windows
+        .get(&handle)
+        .is_some_and(|w| w.scene_manager);
+    let ready = if valid && caller != 0 {
+        let Some(ready) = crate::tasks::external(initialize) else {
+            return;
+        };
+        ready
+    } else {
+        valid && initialize()
+    };
+    // Borrow the COM wrapper only during the resumed P/Invoke. The script
+    // may access the window again while handling the boxed result.
+    if !callback.is_null()
+        && !READY
+            .get()
+            .is_some_and(|send| send(callback, caller, i32::from(ready)) == 1)
+    {
+        saved_native_reader::record_unimplemented("CASUtils_InitSceneImpl");
+    }
+}
+
+pub(crate) fn setup_head(handle: u32, x: f32, y: f32) {
+    if let Some(scene) = lock(&WINDOWS)
+        .windows
+        .get_mut(&handle)
+        .and_then(|w| w.scene.as_mut())
+    {
+        scene.head = Some([-x, y]);
+    }
+}
+
+pub(crate) fn loaded(handle: u32) -> i8 {
+    let objects = lock(&WINDOWS)
+        .windows
+        .get(&handle)
+        .and_then(|w| w.scene.as_ref())
+        .map(|s| s.objects.clone());
+    i8::from(!objects.is_some_and(|ids| crate::sim_models::pending_any(&ids)))
+}
+
+pub(crate) fn add(handle: u32, guid: u64) {
+    if saved_native_reader::has_scene_object(guid) {
+        lock(&WINDOWS).attach_cas_object(handle, guid);
+    }
+}
+
+// Removal is a message to the object, even if its previous window no longer exists.
+pub(crate) fn remove(guid: u64) {
+    lock(&WINDOWS).detach_cas_object(guid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::windows::{MAIN_WINDOW, SCENE_MANAGER_CLASS};
+
+    #[test]
+    fn only_scene_managers_initialize_and_existing_contents_survive_repeated_init() {
+        let mut registry = WindowRegistry::new();
+        assert!(!registry.init_cas_scene(0));
+        assert!(!registry.init_cas_scene(MAIN_WINDOW));
+        let handle = registry.create(SCENE_MANAGER_CLASS).unwrap().0;
+        registry.attach_cas_object(handle, 1);
+        assert!(registry.init_cas_scene(handle));
+        assert!(registry.windows[&handle]
+            .scene
+            .as_ref()
+            .unwrap()
+            .objects
+            .is_empty());
+        registry.attach_cas_object(handle, 2);
+        assert!(registry.init_cas_scene(handle));
+        assert_eq!(
+            registry.windows[&handle].scene.as_ref().unwrap().objects,
+            [2]
+        );
+    }
+
+    #[test]
+    fn attachment_moves_between_scenes_and_removal_is_by_full_guid() {
+        let mut registry = WindowRegistry::new();
+        let a = registry.create(SCENE_MANAGER_CLASS).unwrap().0;
+        let b = registry.create(SCENE_MANAGER_CLASS).unwrap().0;
+        for handle in [a, b] {
+            assert!(registry.init_cas_scene(handle));
+        }
+        let id = 0x8010_0000_0000_0001;
+        registry.attach_cas_object(a, 1);
+        registry.attach_cas_object(a, id);
+        registry.attach_cas_object(b, id);
+        registry.attach_cas_object(b, id);
+        registry.attach_cas_object(0, id);
+        assert_eq!(registry.windows[&a].scene.as_ref().unwrap().objects, [1]);
+        assert_eq!(registry.windows[&b].scene.as_ref().unwrap().objects, [id]);
+        registry.detach_cas_object(id);
+        assert!(registry.windows[&b]
+            .scene
+            .as_ref()
+            .unwrap()
+            .objects
+            .is_empty());
+        assert_eq!(registry.windows[&a].scene.as_ref().unwrap().objects, [1]);
+    }
+}

@@ -59,7 +59,30 @@ internal static class CasModelBridgeTests
         {
             Marshal.Release(pointer);
         }
-        Console.WriteLine("Model callback lifetime, cancellation and SimBuilder clear passed.");
+        bool expected = true;
+        Action<ulong, object, int, bool> init = (id, result, type, reset) =>
+        {
+            if (result is bool && (bool)result == expected && type == 4 && !reset)
+                last = id;
+        };
+        pointer = Marshal.GetIUnknownForObject(init);
+        try
+        {
+            for (int value = 1; value >= 0; value--)
+            {
+                last = 0;
+                expected = value != 0;
+                if ((int)Call("DeliverBoolean", pointer, actor, value) != 1 || last != actor)
+                    throw new Exception("Scene callback lost the original task or boxed Boolean.");
+            }
+            if ((int)Call("DeliverBoolean", IntPtr.Zero, actor, 0) != 0)
+                throw new Exception("A missing scene callback must not report delivery.");
+        }
+        finally
+        {
+            Marshal.Release(pointer);
+        }
+        Console.WriteLine("Model callback lifetime, cancellation, builder clear and scene initialization passed.");
         return 0;
     }
 }
