@@ -1,5 +1,62 @@
 use super::*;
 
+#[cfg(native_stubs)]
+#[test]
+fn unordered_world_points_have_no_floor_or_routable_candidate() {
+    use crate::{
+        save_resource_scope,
+        saved_native_reader::{component_queries, terrain_height, OUTSIDE_WORLD_HEIGHT, READERS},
+    };
+    with_rider(false, |package| {
+        let _scope = save_resource_scope::mount_saved_world(
+            std::sync::Arc::new(
+                oh_dbpf::Package::from_bytes(oh_dbpf::PackageWriter::new().finish().unwrap())
+                    .unwrap(),
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        for [x, z] in [[f32::NAN, 5.], [3., f32::NEG_INFINITY], [f32::NAN; 2]] {
+            let mut tile = [0x55_u8; 12];
+            let position = [x, 1., z];
+            assert_eq!(
+                component_queries::lot_location_at_floor(position, tile.as_mut_ptr().cast(), 2),
+                0
+            );
+            assert_eq!(
+                tile,
+                [255, 255, 255, 255, 255, 255, 255, 255, 0, 0x55, 0x55, 0x55]
+            );
+            let y = terrain_height(x, z, true);
+            assert_eq!(y, OUTSIDE_WORLD_HEIGHT);
+            let unsupported = READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .unimplemented
+                .clone();
+            assert!(unsupported.is_empty(), "{unsupported:?}");
+            let request = mounted::Request {
+                object: 7,
+                start: [x, y, z],
+                direction: -1,
+                initial: -1,
+                flags: 0x16,
+                lot: Default::default(),
+                world_only: false,
+                radius: 10_000_000.,
+            };
+            assert_eq!(
+                mounted::find(request, Some(package), |_, _| unreachable!()),
+                Ok(None)
+            );
+        }
+    });
+}
+
 #[test]
 fn slope_retries_are_relative_to_the_last_successful_facing() {
     let mut tried = Vec::new();

@@ -282,13 +282,19 @@ pub(super) fn find(
             return Ok(None);
         };
         let package = package.ok_or(Unsupported)?;
+        let [x, _, z] = request.start;
+        if request.flags & ROUTABLE != 0 && (!x.is_finite() || !z.is_finite()) {
+            // The facing draw precedes the search. No finite offset can reach a
+            // routable cell or a bridge from this horizontal position.
+            draw_facing(false);
+            return Ok(None);
+        }
         let mut search = None;
         if !request.world_only {
             let ground = |x, z| ground_height(reader, package, x, z);
             let world =
                 SavedSearchWorld::for_lot_queries(reader, package, &reader.routes.cache, &ground)
                     .ok_or(Unsupported)?;
-            let [x, _, z] = request.start;
             if let Some(lot) = world.lot_containing(x, z)? {
                 search =
                     lot_mounted::Placement::new(&request, package, reader, subject, &world, lot)?;

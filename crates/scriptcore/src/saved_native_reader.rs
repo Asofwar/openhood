@@ -2669,6 +2669,10 @@ fn terrain_type_at(
 /// been set up yet; there the answer is the plain ground height.
 #[cfg(native_stubs)]
 pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
+    // The ordered map bounds reject an unordered coordinate before any floor or bridge lookup.
+    if !x.is_finite() || !z.is_finite() {
+        return OUTSIDE_WORLD_HEIGHT;
+    }
     let measure = || -> Option<f32> {
         let package = crate::save_resource_scope::active_package().ok()?;
         let readers = READERS.lock().ok()?;
@@ -2871,6 +2875,9 @@ type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
 
 #[cfg(native_stubs)]
 fn saved_point_lot(position: [f32; 3]) -> Option<Option<SavedPointLot>> {
+    if !position[0].is_finite() || !position[2].is_finite() {
+        return Some(None);
+    }
     let Some(package) = crate::save_resource_scope::active_package().ok()? else {
         return Some(None);
     };
