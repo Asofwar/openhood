@@ -2,9 +2,11 @@ use oh_dbpf::Tgi;
 
 use crate::rcol::{self, reader::Reader};
 
+mod comp;
 mod complate;
 mod pattern;
 mod pelt;
+pub use comp::{parse_comp, CompNode};
 pub use complate::{parse_complate, Complate, Pattern, PatternSlot};
 pub use pattern::{parse_pattern_paint, PatternColor, PatternPaint};
 pub use pelt::{MarkingPlacement, PeltPaint};

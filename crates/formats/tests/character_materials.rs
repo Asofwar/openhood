@@ -144,12 +144,104 @@ fn words(bytes: &mut Vec<u8>, values: &[u32]) {
     bytes.extend(values.iter().copied().flat_map(u32::to_le_bytes));
 }
 
+#[test]
+fn comp_keeps_nested_destinations_and_attributes_in_document_order() {
+    let bytes = br#"<?xml version="1.0"?>
+    <complate name="Stone &amp; Wool">
+      <GUID>a&amp;b&#x21;<![CDATA[<c>]]></GUID>
+      <variables>
+        <param type="color" name="Tint" default="0,0,0,1"/>
+        <param type="bool" name="Paint" default="false"/>
+      </variables>
+      <texturePart part="front">
+        <destination textureName="color">
+          <!-- Do not turn text or comments into steps. -->
+          spare text
+          <step type="fill" enabled="($Paint)" color="($Tint)"/>
+          <step type="fill" Mask="one" mask="two"/>
+        </destination>
+        <destination textureName="height"/>
+      </texturePart>
+      <texturePart part="back"/>
+    </complate>"#;
+    let root = material::parse_comp(bytes).unwrap();
+    assert_eq!(root.tag, "complate");
+    assert_eq!(root.attr("name"), Some("Stone & Wool"));
+    assert_eq!(root.attr("Name"), None);
+    assert_eq!(root.children[0].text, "a&b!<c>");
+    let parts: Vec<_> = root.named("texturePart").collect();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].attr("part"), Some("front"));
+    assert_eq!(parts[1].attr("part"), Some("back"));
+    let destinations: Vec<_> = parts[0].named("destination").collect();
+    assert_eq!(destinations.len(), 2);
+    assert_eq!(destinations[0].text.trim(), "spare text");
+    assert!(destinations[1].children.is_empty());
+    let steps: Vec<_> = destinations[0].named("step").collect();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(
+        steps[0].attributes,
+        [
+            ("type".to_owned(), "fill".to_owned()),
+            ("enabled".to_owned(), "($Paint)".to_owned()),
+            ("color".to_owned(), "($Tint)".to_owned()),
+        ]
+    );
+    assert_eq!(steps[1].attr("Mask"), Some("one"));
+    assert_eq!(steps[1].attr("mask"), Some("two"));
+}
+
+#[test]
+fn comp_accepts_a_template_without_variables_and_rejects_malformed_documents() {
+    assert!(material::parse_comp(b"\xef\xbb\xbf<complate><texturePart/></complate>").is_ok());
+    for xml in [
+        "".as_bytes(),
+        b"<complate>",
+        b"<complate><value></complate>",
+        b"<complate/><complate/>",
+        b"text<complate/>",
+        b"<complate/>tail",
+        b"<complate a='1' a='2'/>",
+        b"<complate name='&unknown;'/>",
+        b"<complate>&unknown;</complate>",
+        b"<complate>\xff</complate>",
+        b"<!DOCTYPE h><complate/>",
+    ] {
+        assert!(material::parse_comp(xml).is_err(), "{xml:?}");
+    }
+    let nested = |depth| {
+        format!(
+            "<complate>{}{}</complate>",
+            "<x>".repeat(depth),
+            "</x>".repeat(depth)
+        )
+    };
+    assert!(material::parse_comp(nested(31).as_bytes()).is_ok());
+    assert!(material::parse_comp(nested(32).as_bytes()).is_err());
+}
+
+#[test]
+fn ordered_preset_keeps_repeated_pattern_inputs_even_without_resource_keys() {
+    let xml = br#"<preset><complate name="Textile">
+        <pattern variable="slot" name="blue"/>
+        <pattern variable="slot" name="yellow"/>
+    </complate></preset>"#;
+    let preset = material::parse_comp(xml).unwrap();
+    assert_eq!(preset.tag, "preset");
+    let names: Vec<_> = preset.children[0]
+        .named("pattern")
+        .map(|p| p.attr("name"))
+        .collect();
+    assert_eq!(names, [Some("blue"), Some("yellow")]);
+}
+
 proptest! {
     #[test]
     fn malformed_material_resources_do_not_panic(bytes in prop::collection::vec(any::<u8>(), 0..384)) {
         let _ = material::parse_recipe(&bytes);
         let _ = material::parse_tone(&bytes);
         let _ = material::parse_complate(&bytes);
+        let _ = material::parse_comp(&bytes);
         let pattern = material::Pattern { template: None, values: Default::default() };
         let _ = material::parse_pattern_paint(&bytes, &pattern);
     }
