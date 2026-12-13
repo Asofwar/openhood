@@ -255,10 +255,10 @@ fn inventory_queries_apply_the_room_and_live_table_to_each_manager_in_order() {
         assert!(candidates.uncertain.is_empty());
         candidates.confirmed
     };
-    assert_eq!(answers(-1, LotQuery::Count), [1, 2, 13, 10, 20]);
-    assert_eq!(answers(-1, LotQuery::Collect), [1, 2, 3, 13, 12, 10, 20]);
-    assert_eq!(answers(15, LotQuery::Count), [1]);
-    assert_eq!(answers(15, LotQuery::Collect), [1, 3]);
+    assert_eq!(answers(-1, QueryKind::Count), [1, 2, 13, 10, 20]);
+    assert_eq!(answers(-1, QueryKind::Collect), [1, 2, 3, 13, 12, 10, 20]);
+    assert_eq!(answers(15, QueryKind::Count), [1]);
+    assert_eq!(answers(15, QueryKind::Collect), [1, 3]);
     // No callback is needed when a room has no published candidates.
     let mut token = 0_u8;
     assert_eq!(
@@ -289,7 +289,7 @@ fn counts_check_live_publication_after_the_roster_is_cached() {
         ]),
     );
     let handle = reader.handle();
-    let before = lot_query_candidates(LOTS[0], 15, LotQuery::Count).unwrap();
+    let before = lot_query_candidates(LOTS[0], 15, QueryKind::Count).unwrap();
     assert!(before.confirmed.is_empty() && before.uncertain.is_empty());
     let mut tables = SimulatorTables::after_pending_adds(handle, &[1, 3]).unwrap();
     tables.add_created(2).unwrap();
@@ -298,17 +298,17 @@ fn counts_check_live_publication_after_the_roster_is_cached() {
         let items = lot_query_candidates(LOTS[0], 15, kind).unwrap();
         (items.confirmed, items.uncertain)
     };
-    assert_eq!(result(LotQuery::Count), (vec![1], vec![3]));
-    assert_eq!(result(LotQuery::Collect), (vec![1, 2], vec![3]));
+    assert_eq!(result(QueryKind::Count), (vec![1], vec![3]));
+    assert_eq!(result(QueryKind::Collect), (vec![1, 2], vec![3]));
     crate::simulator_table::with(handle, |tables| {
         tables.destroy(1);
         tables.destroy(3);
     })
     .unwrap();
-    assert_eq!(result(LotQuery::Count), (vec![], vec![]));
-    assert_eq!(result(LotQuery::Collect), (vec![2], vec![]));
+    assert_eq!(result(QueryKind::Count), (vec![], vec![]));
+    assert_eq!(result(QueryKind::Collect), (vec![2], vec![]));
     crate::simulator_table::install(SimulatorTables::after_pending_adds(handle, &[2]).unwrap());
-    assert_eq!(result(LotQuery::Count), (vec![2], vec![]));
+    assert_eq!(result(QueryKind::Count), (vec![2], vec![]));
 }
 
 #[test]

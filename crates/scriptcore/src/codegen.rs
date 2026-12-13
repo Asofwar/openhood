@@ -362,6 +362,11 @@ fn native_forwarder(
                 &[Scalar("u64"), Scalar("i32")],
                 "crate::saved_native_reader::get_task(_arg0, _arg1)",
             ),
+            ("ScriptCore.Queries", "Query_CountObjectsInRange") => (
+                Scalar("u32"),
+                &[Pointer, AbiKind::Aggregate(12), Scalar("f32")],
+                "crate::saved_native_reader::count_in_range(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
+            ),
             ("ScriptCore.Queries", "Query_GetObjectsInRange") => (
                 Pointer,
                 &[Pointer, AbiKind::Aggregate(12), Scalar("f32")],
@@ -2799,23 +2804,23 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 import.row.entry_point.as_str(),
                                 index
                             ),
-                            ("ScriptCore.Queries", "Query_GetObjectsInRange", 1)
-                                | (
-                                    "ScriptCore.CameraController",
-                                    "Camera_SetPositionAndTarget",
-                                    0 | 1
-                                )
-                                | (
-                                    "ScriptCore.CameraController",
-                                    "Camera_EnableObjectFollow",
-                                    1
-                                )
-                                | (
-                                    "ScriptCore.Objects",
-                                    "Objects_SetPosition" | "Objects_SetForward",
-                                    1
-                                )
-                                | ("ScriptCore.Route", "Route_ReplanFromPosition", 1)
+                            (
+                                "ScriptCore.Queries",
+                                "Query_CountObjectsInRange" | "Query_GetObjectsInRange",
+                                1
+                            ) | (
+                                "ScriptCore.CameraController",
+                                "Camera_SetPositionAndTarget",
+                                0 | 1
+                            ) | (
+                                "ScriptCore.CameraController",
+                                "Camera_EnableObjectFollow",
+                                1
+                            ) | (
+                                "ScriptCore.Objects",
+                                "Objects_SetPosition" | "Objects_SetForward",
+                                1
+                            ) | ("ScriptCore.Route", "Route_ReplanFromPosition", 1)
                                 | ("ScriptCore.Route", "Route_IsPointRoutable", 1)
                                 | ("ScriptCore.World", "World_ObjectSetPosition", 1)
                                 | (
@@ -3988,6 +3993,33 @@ mod tests {
             .rust_source
             .contains("NativeAggregate16(crate::resources::dynamic_avoidance_rect(_arg0))"));
         assert!(!generated.rust_source.contains("record_unimplemented"));
+    }
+
+    #[test]
+    fn counts_objects_in_range_with_a_type_vector_and_radius() {
+        let mut declaration = import(
+            0x0600_0001,
+            "Sims3Common.dll",
+            "Query_CountObjectsInRange",
+            "u32",
+        );
+        declaration["assembly"] = json!("ScriptCore");
+        declaration["class"] = json!("ScriptCore.Queries");
+        declaration["arguments"] = json!([
+            {"name": "type", "kind": "ptr"},
+            {"name": "center", "kind": "aggregate:12"},
+            {"name": "radius", "kind": "f32"}
+        ]);
+        let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
+        assert!(generated.rust_source.contains(
+            "crate::saved_native_reader::count_in_range(_arg0, crate::native::read_vector3(_arg1.0), _arg2)"
+        ));
+        assert!(generated
+            .rust_source
+            .contains("crate::native::vector3_argument(_arg1.0)"));
+        assert!(!generated.rust_source.contains("record_unimplemented"));
+        declaration["result"] = json!("ptr");
+        assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }
 
     #[test]

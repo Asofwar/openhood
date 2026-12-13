@@ -5,47 +5,22 @@ use std::collections::HashMap;
 use super::{
     check_cached, excluded_from_lot, global_room_matches, location_root, lot_exclusion,
     query_cache_mode, with_query_cache, LotExclusion, NativeObjectState, QueryCacheMode,
-    QueryCandidates, Reader,
+    QueryCandidates, QueryKind, Reader,
 };
 
-#[derive(Clone, Copy)]
-pub(super) enum LotQuery {
-    Count,
-    Collect,
-}
-
-pub(super) fn lot_query_candidates(lot: u64, room: i32, kind: LotQuery) -> Option<QueryCandidates> {
-    QueryCandidates::from_reader(|reader, candidates| {
-        match query_cache_mode() {
-            QueryCacheMode::Off => lot_candidates_reference(reader, lot, room, candidates),
-            QueryCacheMode::On => lot_candidates_cached(reader, lot, room, candidates),
-            QueryCacheMode::Check => {
-                let mut reference = candidates.clone();
-                lot_candidates_reference(reader, lot, room, &mut reference);
-                lot_candidates_cached(reader, lot, room, candidates);
-                check_cached("lot query", candidates, reference);
-            }
-        }
-        // Publication and removal can change without any placement changing.
-        // Check the live table after the roster walk, outside the spatial cache.
-        let pending = matches!(kind, LotQuery::Collect);
-        let available = crate::simulator_table::with(reader.handle, |tables| {
-            candidates
-                .confirmed
-                .retain(|&id| tables.queryable(id, pending));
-            candidates
-                .uncertain
-                .retain(|&id| tables.queryable(id, pending));
-        });
-        if available.is_none() && !pending {
-            if reader.pending_adds_started {
-                // Publication has begun but has not supplied the table yet.
-                candidates.uncertain.append(&mut candidates.confirmed);
-            } else {
-                // The published table starts empty, even for registered proxies.
-                candidates.confirmed.clear();
-                candidates.uncertain.clear();
-            }
+pub(super) fn lot_query_candidates(
+    lot: u64,
+    room: i32,
+    kind: QueryKind,
+) -> Option<QueryCandidates> {
+    QueryCandidates::from_roster(kind, |reader, candidates| match query_cache_mode() {
+        QueryCacheMode::Off => lot_candidates_reference(reader, lot, room, candidates),
+        QueryCacheMode::On => lot_candidates_cached(reader, lot, room, candidates),
+        QueryCacheMode::Check => {
+            let mut reference = candidates.clone();
+            lot_candidates_reference(reader, lot, room, &mut reference);
+            lot_candidates_cached(reader, lot, room, candidates);
+            check_cached("lot query", candidates, reference);
         }
     })
 }
