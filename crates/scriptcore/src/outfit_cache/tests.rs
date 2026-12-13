@@ -51,6 +51,13 @@ fn fixture(parts: &[Part]) -> Outfit<'_> {
     }
 }
 
+pub(crate) fn parsed(flags: u32, parts: &[Tgi]) -> oh_formats::sim_presets::Outfit {
+    let parts = parts.iter().copied().map(part).collect::<Vec<_>>();
+    let mut value = fixture(&parts);
+    value.age_gender_species = flags;
+    parse_simo(&value.encode().unwrap()).unwrap()
+}
+
 pub(crate) fn store_model_outfit(key: Tgi, casp: Tgi) -> Result<()> {
     let empty = resources::managed_key([0; 16]);
     store(
@@ -63,6 +70,56 @@ pub(crate) fn store_model_outfit(key: Tgi, casp: Tgi) -> Result<()> {
             ..fixture(&[part(casp)])
         },
     )
+}
+
+#[test]
+fn sim_outfit_getters_share_package_and_builder_semantics() -> Result<()> {
+    use crate::resources::outfit::*;
+    let _world = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let source = fixture(&[]);
+    let from_package = Tgi { group: 0, ..KEY };
+    let mut writer = PackageWriter::new();
+    writer.add(from_package, &source.encode()?, true)?;
+    let package = Arc::new(Package::from_bytes(writer.finish()?)?);
+    let _scope = save_resource_scope::mount_saved_world(package, None, None)?;
+    store(KEY, fixture(&[]))?;
+    for key in [KEY, from_package] {
+        let key = resources::managed_key_bytes(Some(key));
+        let h = resources::sim_outfit_load(key);
+        assert_ne!(h, 0);
+        assert_eq!(uncache(key), i8::from(resources::managed_key(key) == KEY));
+        assert_eq!(uniform(h), source.uniform_components);
+        assert_eq!(curls(h), source.num_curls);
+        assert_eq!(curl_radius(h), source.curl_pixel_radius);
+        assert_eq!(resources::managed_key(fur_map(h)), source.fur_map);
+        assert_eq!(resources::managed_key(skin_tone(h)), source.skin_tone);
+        assert_eq!(skin_tone_index(h), source.skin_tone_index);
+        assert_eq!(
+            [normal(h, 0), normal(h, 1)],
+            source.secondary_normal_map_weights
+        );
+        assert_eq!(normal(h, 2), 0.);
+        assert_eq!(std::array::from_fn(|i| morph(h, i)), source.morph_weights);
+        assert_eq!(color(h, 0), [0., 128. / 255., 1.]);
+        assert_eq!(color(h, 1), [1., 0., 0.]);
+        assert_eq!(color(h, 2), [0., 1., 0.]);
+        assert_eq!(blend_count(h), 1);
+        let mut info = [0; 24];
+        let (blend_key, weight) = source.face_blends[0];
+        info[..16].copy_from_slice(&resources::managed_key_bytes(Some(blend_key)));
+        info[16..20].copy_from_slice(&weight.to_le_bytes());
+        assert_eq!(blend(h, 0), info);
+        assert_eq!(blend(h, 1), [0; 24]);
+        resources::sim_outfit_free(h);
+        assert_eq!(blend_count(h), 0);
+        assert_eq!(blend(h, 0), [0; 24]);
+        assert_eq!(uniform(h), u64::MAX);
+        assert_eq!(color(h, 0), [0.; 3]);
+        assert_eq!(fur_map(h), [0; 16]);
+        assert_eq!(curls(h), 0.);
+        assert_eq!(curl_radius(h), 0.);
+    }
+    Ok(())
 }
 
 #[test]

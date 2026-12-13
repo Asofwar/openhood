@@ -9,12 +9,12 @@ use std::panic::catch_unwind;
 use std::path::PathBuf;
 use std::ptr::{self, null_mut};
 use std::str;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::species_definitions::{DynamicAvoidanceDefinitions, RESOURCE_KEY as SPECIES_KEY};
-use oh_formats::{lot, types};
+use oh_formats::{lot, sim_presets, types};
 use types::XML;
 
 use crate::name_guid_lookup::NameGuidLookup;
@@ -348,14 +348,15 @@ fn cas_part_record(key: Tgi, casp: Option<&[u8]>) -> [u8; 72] {
     part
 }
 
-/// Each handle keeps the parsed flags, resolved rig and part keys until its owner frees it.
+pub(crate) mod outfit;
+
+/// Keep each parsed snapshot available even after the key leaves the Sim service.
 static SIM_OUTFITS: Mutex<Vec<LoadedOutfit>> = Mutex::new(Vec::new());
 
 struct LoadedOutfit {
     handle: u32,
-    flags: u32,
     rig: Option<Tgi>,
-    parts: Vec<Option<Tgi>>,
+    data: Arc<sim_presets::Outfit>,
 }
 
 pub(super) fn outfit_rig(flags: u32) -> Option<Tgi> {
@@ -393,18 +394,14 @@ pub(super) fn with_outfit<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Res
 /// world or the mounted packages and returns 0 when none parses.
 pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
     let key = managed_key(resource_key);
-    let outfit = with_outfit(key, |bytes| Ok(oh_formats::sim_presets::parse_simo(bytes)?));
+    let outfit = with_outfit(key, |bytes| Ok(sim_presets::parse_simo(bytes)?));
     outfit.map_or(0, |outfit| {
         let flags = outfit.appearance.age_gender_species();
-        register_sim_outfit(
-            flags,
-            outfit_rig(flags),
-            outfit.parts.iter().map(|part| part.key).collect(),
-        )
+        register_sim_outfit(outfit, outfit_rig(flags))
     })
 }
 
-fn register_sim_outfit(flags: u32, rig: Option<Tgi>, parts: Vec<Option<Tgi>>) -> u32 {
+fn register_sim_outfit(data: sim_presets::Outfit, rig: Option<Tgi>) -> u32 {
     let Ok(mut outfits) = SIM_OUTFITS.lock() else {
         return 0;
     };
@@ -414,9 +411,8 @@ fn register_sim_outfit(flags: u32, rig: Option<Tgi>, parts: Vec<Option<Tgi>>) ->
     }
     outfits.push(LoadedOutfit {
         handle,
-        flags,
         rig,
-        parts,
+        data: Arc::new(data),
     });
     handle
 }
@@ -431,19 +427,23 @@ fn with_sim_outfit<R>(handle: u32, read: impl FnOnce(&LoadedOutfit) -> R) -> Opt
 
 /// The handle can be stale or refer to a different kind of resource.
 pub(crate) fn sim_outfit_age_gender_species(handle: u32) -> u32 {
-    with_sim_outfit(handle, |outfit| outfit.flags).unwrap_or(0)
+    with_sim_outfit(handle, |outfit| outfit.data.appearance.age_gender_species()).unwrap_or(0)
 }
 
 /// `CASUtils_SimOutfitGetNumPartsImpl`.
 pub(crate) fn sim_outfit_part_count(handle: u32) -> u32 {
-    with_sim_outfit(handle, |outfit| outfit.parts.len() as u32).unwrap_or(0)
+    with_sim_outfit(handle, |outfit| outfit.data.parts.len() as u32).unwrap_or(0)
 }
 
 /// `CASUtils_SimOutfitGetPartImpl` returns a zero part for an empty slot or an index
 /// past the end. Otherwise the slot key goes to the catalog.
 pub(crate) fn sim_outfit_part(handle: u32, index: u32) -> [u8; 72] {
     with_sim_outfit(handle, |outfit| {
-        outfit.parts.get(index as usize).copied().flatten()
+        outfit
+            .data
+            .parts
+            .get(index as usize)
+            .and_then(|part| part.key)
     })
     .flatten()
     .map_or([0; 72], cas_part)
@@ -791,8 +791,12 @@ mod tests {
             group: 0x0403_0201,
             instance: 0x0c0b_0a09_0807_0605,
         };
-        let handle = super::register_sim_outfit(0x1120, Some(rig), vec![Some(part), None]);
-        let pet = super::register_sim_outfit(0x6210, None, Vec::new());
+        let snapshot = crate::outfit_cache::tests::parsed;
+        let handle = super::register_sim_outfit(
+            snapshot(0x1120, &[part, super::managed_key([0; 16])]),
+            Some(rig),
+        );
+        let pet = super::register_sim_outfit(snapshot(0x6210, &[]), None);
         assert_eq!(
             super::sim_outfit_rig_key(handle),
             [0xde, 0x13, 0xaf, 0x8e, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
