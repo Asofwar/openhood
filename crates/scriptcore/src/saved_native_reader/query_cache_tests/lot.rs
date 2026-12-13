@@ -28,6 +28,38 @@ fn check(lot: u64, room: i32, expected: &[u64], uncertain: &[u64]) {
 }
 
 #[test]
+fn a_moving_global_sim_keeps_a_known_zero_lot_even_with_a_saved_level() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sim = placed(
+        1,
+        [3., 2., 3.],
+        NativeSpatialComponents {
+            sim: true,
+            ..Default::default()
+        },
+        None,
+    );
+    let world = NativeObjects::from_saved([sim]).unwrap();
+    let mounted = mount(world, HashMap::new());
+    READERS.lock().unwrap().active.as_mut().unwrap().routing =
+        Some(crate::saved_world_routing::routing_fixture(0, false));
+    check(LOTS[0], -1, &[], &[1]);
+    set_object_position(1, [9., 2., 9.]);
+    assert_eq!(object_position(1), [9., 2., 9.]);
+    assert_eq!(object_manager_id(1), GLOBAL);
+    check(LOTS[0], -1, &[], &[]);
+    check(LOTS[1], -1, &[], &[]);
+    assert_eq!(object_location(1), Some((0, 0, -1)));
+    set_object_position(1, [10., 2., 9.]);
+    assert_eq!(object_location(1), Some((0, 0, -1)));
+    let location = with_object(1, |object| object.location.unwrap()).unwrap();
+    assert_eq!([location.x, location.z], [1., 1.]);
+    assert!(mounted.unsupported_calls().unwrap().is_empty());
+}
+
+#[test]
 fn local_members_use_exact_room_and_share_the_root_placement() {
     let _fixture = TEST_WORLD
         .lock()
