@@ -70,6 +70,8 @@ mod catalog_products;
 mod clip_ids;
 #[cfg(any(native_stubs, test))]
 mod clouds;
+#[cfg(native_stubs)]
+mod compound_blend;
 #[cfg(any(native_stubs, test))]
 mod device_config;
 #[cfg(any(native_stubs, test))]

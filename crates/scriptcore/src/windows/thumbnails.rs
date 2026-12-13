@@ -160,7 +160,7 @@ impl Request {
                     0x0580_a2b4 + size
                 }
             }
-            types::CASP | 0x051d_f2dd | 0x93d8_4841 => {
+            types::CASP | types::COMPOUND_BLEND | 0x93d8_4841 => {
                 group = self.index.max(0) as u32;
                 0x626f_60cc + size
             }

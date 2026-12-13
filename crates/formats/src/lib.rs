@@ -26,6 +26,8 @@ pub mod character_materials;
 pub mod clip;
 /// ECMA-335 metadata from managed PE images.
 pub mod clr;
+/// Compound CAS blend presets and their ordered weighted references.
+pub mod compound_blend;
 /// Object footprint areas and slot areas.
 pub mod footprint;
 /// Character geometry, skinning attributes and local material bindings.

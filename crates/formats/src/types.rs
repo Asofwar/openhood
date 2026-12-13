@@ -50,6 +50,7 @@ resource_types! {
     LOT_KEYS = 0x05ED_1226 => "Lot resource keys",
     SBNO = 0x04F5_1033 => "SBNO",
     SIME = 0x04F8_8964 => "SIME",
+    COMPOUND_BLEND = 0x051D_F2DD => "CompoundBlend",
     WALL_FLOOR_COMPOSITOR = 0x0563_919E => "Wall/floor compositor",
     BLEND_INFO = 0x062C_8204 => "BBLN",
     BGEO = 0x067C_AA11 => "BGEO",

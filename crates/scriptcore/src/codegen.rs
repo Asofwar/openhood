@@ -782,6 +782,34 @@ fn native_forwarder(
                 Void, &[Scalar("u32")],
                 "crate::key_search::free(_arg0);",
             ),
+            ("ScriptCore.CASUtils", "CASUtils_CompoundBlendLoadImpl") => (
+                Scalar("u32"), &[AbiKind::Aggregate(16)],
+                "crate::compound_blend::load(_arg0.0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CompoundBlendGetRegionImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::compound_blend::region(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CompoundBlendGetAgeGenderImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::compound_blend::age_gender(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CompoundBlendGetNumBlendsImpl") => (
+                Scalar("u32"), &[Scalar("u32")],
+                "crate::compound_blend::count(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CompoundBlendGetNameImpl") => (
+                Pointer, &[Scalar("u32")],
+                "crate::compound_blend::name(_arg0)",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CompoundBlendGetBlendInfoImpl") => (
+                AbiKind::Aggregate(24), &[Scalar("u32"), Scalar("u32")],
+                "NativeAggregate24(crate::compound_blend::info(_arg0, _arg1))",
+            ),
+            ("ScriptCore.CASUtils", "CASUtils_CompoundBlendFreeImpl") => (
+                Void, &[Scalar("u32")],
+                "crate::compound_blend::free(_arg0);",
+            ),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitLoadImpl") => (
                 Scalar("u32"), &[AbiKind::Aggregate(16)],
                 "crate::resources::sim_outfit_load(_arg0.0)",
@@ -3497,6 +3525,41 @@ mod tests {
         assert!(generated.rust_source.contains(
             "routing_blocker_check_2d([_arg0.0, _arg2.0], [_arg1, _arg3], [_arg4, _arg5], [_arg6, _arg7])"
         ));
+    }
+
+    #[test]
+    fn binds_compound_blend_imports_with_structured_keys_and_results() {
+        for (name, result, args, dispatch) in [
+            ("Load", "u32", &["aggregate:16"][..], "load(_arg0.0)"),
+            ("GetRegion", "u32", &["u32"], "region(_arg0)"),
+            ("GetAgeGender", "u32", &["u32"], "age_gender(_arg0)"),
+            ("GetNumBlends", "u32", &["u32"], "count(_arg0)"),
+            ("GetName", "ptr", &["u32"], "name(_arg0)"),
+            (
+                "GetBlendInfo",
+                "aggregate:24",
+                &["u32", "u32"],
+                "info(_arg0, _arg1)",
+            ),
+            ("Free", "void", &["u32"], "free(_arg0)"),
+        ] {
+            let entry = format!("CASUtils_CompoundBlend{name}Impl");
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", &entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.CASUtils");
+            declaration["arguments"] = args
+                .iter()
+                .enumerate()
+                .map(|(index, kind)| json!({"name": format!("p{index}"), "kind": kind}))
+                .collect();
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(
+                generated
+                    .rust_source
+                    .contains(&format!("crate::compound_blend::{dispatch}")),
+                "{entry}"
+            );
+        }
     }
 
     #[test]

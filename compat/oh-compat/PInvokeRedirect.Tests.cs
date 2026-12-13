@@ -78,6 +78,7 @@ internal static class PInvokeRedirectTests
         marshaler.CleanUpNativeData(pointer);
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
         CheckXmlResult(marshaler);
+        CheckWideStringResult("CASUtils", "CASUtils_CompoundBlendGetNameImpl", 1);
         CheckWideStringResult("UIManager", "UIManager_GetStringPropertyImpl", 2);
         CheckWideStringResult("GameUtils", "GameUtils_WorldFileSearchGetCurrentImpl", 1);
         CheckCameraFollowEvent();
