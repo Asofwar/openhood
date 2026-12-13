@@ -502,6 +502,7 @@ pub struct Instance {
     pub(super) transform: InstanceTransform,
     pub(super) billboard: BillboardInstance,
     has_billboard_frames: u32,
+    jet: [f32; 6],
 }
 
 #[repr(C)]
@@ -539,6 +540,7 @@ impl Instance {
             blend_and_depth: [0., 0.3],
         },
         has_billboard_frames: 0,
+        jet: [0.; 6],
     };
 
     /// Builds a transform around the model's authored origin.
@@ -616,6 +618,25 @@ impl Instance {
     /// Returns whether authored atlas coordinates were assigned to this instance.
     pub fn uses_billboard_frames(&self) -> bool {
         self.has_billboard_frames != 0
+    }
+
+    /// Assign the material clock and optional stretch transition. These
+    /// attributes are uploaded only for batches that contain a jet pass.
+    pub fn with_particle_jet(mut self, seconds: f32, rate: Option<[f32; 4]>) -> Self {
+        self.jet[..4].copy_from_slice(&rate.unwrap_or_default());
+        self.jet[4] = seconds;
+        self.jet[5] = f32::from(u8::from(rate.is_some()));
+        self
+    }
+
+    pub(super) fn jet_data(&self) -> [[f32; 4]; 3] {
+        let [sin, cos] = self.transform.sin_cos;
+        let [source, start, target, end, now, enabled] = self.jet;
+        [
+            self.transform.position_scale,
+            [sin, cos, now, enabled],
+            [source, start, target, end],
+        ]
     }
 
     pub(super) fn transform_radius(&self, radius: f32) -> f32 {

@@ -132,6 +132,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         placement_diffuse: vec![false],
         mirror_parts: Vec::new(),
         fullbright_parts: Box::default(),
+        particle_jets: Vec::new(),
         vertex_colors: Box::default(),
         vertical_billboard: Some(VerticalBillboard {
             frames: atlas.frames,

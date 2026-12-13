@@ -3,7 +3,9 @@ use oh_formats::lot::ModelBounds;
 
 use super::NativeObjects;
 
+mod jet_rate;
 mod visibility;
+pub use jet_rate::JetRate;
 
 pub(super) struct SceneMessage {
     entity: bevy_ecs::entity::Entity,

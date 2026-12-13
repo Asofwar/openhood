@@ -91,6 +91,11 @@ fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
     };
     // Each selected material uses the shared two-vec4 uniform layout.
     lod.mesh.buffer_bytes() as u64
+        + if key.meteor {
+            0
+        } else {
+            PreviewRenderer::particle_jet_bytes(&lod.particle_jets)
+        }
         + vertex_bytes
         + key.clock.map_or(0, |(_, _, joints)| {
             lod.mesh.vertices.len() as u64 * (size_of::<Vertex>() + size_of::<Influence>()) as u64
@@ -403,6 +408,9 @@ impl LotObjectGpu {
                 })
                 .collect();
             let materials = renderer.bind_images(slots);
+            let (assignments, ramps) = assignments
+                .split_at_checked(lod.mesh.parts.len())
+                .ok_or_else(|| anyhow::anyhow!("incomplete model texture bindings"))?;
             let (mut mesh, skin) = if let Some(clock) = clock {
                 if self.skinning.is_none() {
                     self.skinning = Some(SkinningPipeline::new(device)?);
@@ -415,7 +423,7 @@ impl LotObjectGpu {
                     device,
                     renderer,
                     &lod.mesh,
-                    (&materials, &assignments),
+                    (&materials, assignments),
                     &clock.weights()?,
                     clock.palette.len(),
                 )?;
@@ -423,10 +431,13 @@ impl LotObjectGpu {
                 (mesh, Some(buffers))
             } else {
                 (
-                    renderer.upload(device, &lod.mesh, &materials, &assignments)?,
+                    renderer.upload(device, &lod.mesh, &materials, assignments)?,
                     None,
                 )
             };
+            if !key.meteor && !lod.particle_jets.is_empty() {
+                renderer.set_mesh_particle_jets(device, &mut mesh, &lod.particle_jets, ramps)?;
+            }
             let parts =
                 (0..lod.fullbright_parts.len()).map(|index| key.fullbright_part(lod, index));
             if parts

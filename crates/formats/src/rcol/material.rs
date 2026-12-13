@@ -72,6 +72,7 @@ impl IndicatorMaterial {
 pub(super) struct Surface {
     pub(super) shader: Option<u32>,
     pub(super) indicator: Option<IndicatorMaterial>,
+    pub(super) jet: Option<super::JetMaterial>,
     pub(super) bloom_factor: Option<f32>,
     pub(super) diffuse: Option<Tgi>,
     pub(super) vertex_color_scale: Option<[f32; 3]>,
@@ -231,6 +232,9 @@ impl Material {
             shader: (shader != 0).then_some(shader),
             indicator: (shader == INDICATOR_SHADER)
                 .then(|| IndicatorMaterial::read(header.remaining()))
+                .transpose()?,
+            jet: (shader == super::PARTICLE_JET_SHADER)
+                .then(|| super::JetMaterial::read(graph, header.remaining()))
                 .transpose()?,
             ..Surface::default()
         };

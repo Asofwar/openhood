@@ -145,6 +145,23 @@ pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
     }
 }
 
+pub(crate) fn particle_jet(guid: u64) -> crate::model_frame::ParticleJetFrameV1 {
+    let seconds = crate::game_time::shader_seconds();
+    let rate = READERS.lock().ok().and_then(|readers| {
+        readers
+            .active
+            .as_ref()?
+            .world
+            .model_draw_state(guid)?
+            .jet_rate()
+    });
+    crate::model_frame::ParticleJetFrameV1 {
+        seconds,
+        enabled: u32::from(rate.is_some()),
+        control: rate.map_or([0.; 4], |r| r.control()),
+    }
+}
+
 pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
     use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
@@ -424,6 +441,84 @@ mod tests {
         assert_eq!(&effect().unwrap()[1..], &[11.; 6]);
         assert_eq!(reader::object_remove_visual_override(guid, 1), 1);
         assert_eq!(effect(), None);
+        assert!(READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn jet_rate_validates_arity_and_is_removed_by_both_reset_paths() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let guid = reserve(false)?.guid;
+        let jet = || {
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .world
+                .model_draw_state(guid)
+                .unwrap()
+                .jet_rate()
+        };
+        let set = |values| reader::set_visual_override(guid, 9, Some(values));
+        assert_eq!(
+            reader::set_visual_override(0, 9, Some(Some(vec![1., 1.]))),
+            0
+        );
+        assert_eq!(set(Some(vec![1., 1.])), 1);
+        let first = jet().expect("default rate property");
+        assert_eq!(super::particle_jet(guid).enabled, 1);
+        assert_eq!(super::particle_jet(guid).control, first.control());
+        assert_eq!(super::particle_jet(guid ^ (1 << 40)).enabled, 0);
+        assert_eq!(first.control()[0], 1.);
+        assert_eq!(first.control()[2], 1.);
+        for ignored in [
+            None,
+            Some(vec![]),
+            Some(vec![0.]),
+            Some(vec![0.; 3]),
+            Some(vec![0.; 9]),
+        ] {
+            assert_eq!(set(ignored), 1);
+            assert_eq!(jet(), Some(first));
+        }
+        assert_eq!(set(Some(vec![0.; 10])), 0);
+        assert_eq!(jet(), Some(first));
+        assert_eq!(
+            reader::set_visual_override(guid, 0x10009, Some(Some(vec![0., 0.]))),
+            1
+        );
+        assert_eq!(jet().unwrap().control()[2], 51.);
+        assert_eq!(set(Some(vec![0.25, 1.])), 1);
+        assert_eq!(jet().unwrap().control()[0], 51.);
+        assert_eq!(reader::object_remove_visual_override(guid, 0), 1);
+        assert!(jet().is_some());
+        assert_eq!(reader::object_remove_visual_override(guid, 9), 1);
+        assert_eq!(jet(), None);
+        assert_eq!(super::particle_jet(guid).enabled, 0);
+        assert_eq!(set(Some(vec![0.25, 1.])), 1);
+        assert_eq!(jet().unwrap().control()[0], 1.);
+        assert_eq!(reader::set_visual_override(guid, 0, Some(None)), 1);
+        assert_eq!(jet(), None);
         assert!(READERS
             .lock()
             .unwrap()

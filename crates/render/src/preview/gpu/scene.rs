@@ -63,7 +63,13 @@ impl SceneInstances<'_> {
                 } else {
                     1
                 };
-                parts * submissions
+                let jets = batch
+                    .mesh
+                    .particle_jets
+                    .iter()
+                    .filter(|part| part.binding.is_some())
+                    .count();
+                (parts + jets) * submissions
             })
             .sum()
     }
@@ -610,6 +616,15 @@ impl SceneRenderer {
                 for (batch, surface) in sea {
                     surface.draw(&mut pass, batch.mesh, batch.parts);
                 }
+            }
+            if let Some(objects) = &scene.objects {
+                preview.draw_particle_jets(
+                    (device, queue),
+                    &mut pass,
+                    objects,
+                    camera,
+                    (&self.resources.jets, lighting.as_ref()),
+                )?;
             }
             if let Some(particles) = effects.particles.filter(|_| !refract) {
                 particles.draw(&mut pass);

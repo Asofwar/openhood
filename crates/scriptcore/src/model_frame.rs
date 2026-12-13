@@ -52,6 +52,27 @@ pub struct SlotModelV1 {
 pub type SlotModelSinkV1 = extern "system" fn(*mut c_void, *const SlotModelV1);
 pub type VisitSlotModelsV1 = extern "system" fn(u64, Option<SlotModelSinkV1>, *mut c_void) -> i32;
 
+/// Shader clock and optional rate override for one resident ParticleJet owner.
+/// A zero enable flag selects the authored material, even after a previous edit.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ParticleJetFrameV1 {
+    pub seconds: f32,
+    pub enabled: u32,
+    pub control: [f32; 4],
+}
+
+/// Synchronous per-model lookup for authored and newly created placements.
+pub type GetParticleJetV1 = extern "system" fn(u64) -> ParticleJetFrameV1;
+
+/// Snapshot the current override by full GUID without retaining a scene lock.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_particle_jet_v1(guid: u64) -> ParticleJetFrameV1 {
+    crate::saved_native_reader::scene_entry::particle_jet(guid)
+}
+
 /// Snapshot slot attachments separately from the upright lot placement stream.
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
