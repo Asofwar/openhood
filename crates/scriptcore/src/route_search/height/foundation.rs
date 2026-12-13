@@ -170,11 +170,11 @@ impl Deck {
 /// A cell of the deck foundation layer with a mask of its sectors
 /// (`1 << k` for sector `k`), as TS3W keeps it in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FoundationCell {
-    x: i8,
-    z: i8,
-    level: i8,
-    mask: u8,
+pub(crate) struct FoundationCell {
+    pub(crate) x: i8,
+    pub(crate) z: i8,
+    pub(crate) level: i8,
+    pub(crate) mask: u8,
 }
 
 /// Test the sectors touched at the point, asking the foundation catalog
@@ -293,7 +293,7 @@ fn edge_side([x0, z0]: [i8; 2], [x1, z1]: [i8; 2], level: i8) -> FoundationCell 
     }
 }
 
-fn cell_kind(
+pub(crate) fn cell_kind(
     layer: &DeckFoundationLayer<'_>,
     levels: [i32; 2],
     cell: FoundationCell,
