@@ -28,6 +28,7 @@ const CONTROL_ACTIVE_ACTORS: u32 = 1;
 pub(crate) struct Frame {
     pub events: Vec<Event>,
     pub changes: Vec<TrackChange>,
+    pub retired_props: Vec<u64>,
     #[cfg(native_stubs)]
     pub changed: BTreeSet<u64>,
     pub bridge: Option<(u32, u32)>,
@@ -277,6 +278,9 @@ impl SavedDriver {
             return true;
         }
         self.select_entry_actor(actor, definition.flags);
+        if let Some(object) = self.release_role(actor) {
+            out.retired_props.push(object);
+        }
         let mut playback = Playback {
             pending: state,
             returning: state,
@@ -297,6 +301,7 @@ impl SavedDriver {
 
     pub(crate) fn request(&mut self, actor: u32, state: u32, flags: u32, out: &mut Frame) -> i32 {
         if state == RESET {
+            out.retired_props.extend(self.take_props());
             for object in self.bindings.values().copied().filter(|&guid| guid != 0) {
                 out.changes.push(TrackChange::StopAll { object });
             }
@@ -458,14 +463,19 @@ impl SavedDriver {
         });
     }
 
-    /// A pass consumes one pending state per actor. A decision can nominate
-    /// the next state but must not recursively enter it on the same pass.
+    #[cfg(test)]
     pub(crate) fn advance(
         &mut self,
         out: &mut Frame,
         is_live: impl Fn(u64) -> bool,
-        mut random: impl FnMut() -> f64,
+        random: impl FnMut() -> f64,
     ) -> bool {
+        self.advance_in(out, &mut (is_live, random))
+    }
+
+    /// A pass consumes one pending state per actor. A decision can nominate
+    /// the next state but must not recursively enter it on the same pass.
+    pub(crate) fn advance_in(&mut self, out: &mut Frame, scene: &mut dyn props::Scene) -> bool {
         use std::ops::Bound::{Excluded, Unbounded};
         let mut ok = true;
         // Keep every other actor visible to decisions, even if it runs later.
@@ -473,7 +483,7 @@ impl SavedDriver {
         while let Some((&actor, _)) = self.actors.range((start, Unbounded)).find(|(_, p)| p.dirty) {
             start = Excluded(actor);
             let mut playback = self.take_playback(actor);
-            if !self.advance_actor(actor, &mut playback, out, &is_live, &mut random) {
+            if !self.advance_actor(actor, &mut playback, out, scene) {
                 playback.dirty = false;
                 ok = false;
             }
@@ -487,8 +497,7 @@ impl SavedDriver {
         actor: u32,
         p: &mut Playback,
         out: &mut Frame,
-        is_live: &impl Fn(u64) -> bool,
-        random: &mut impl FnMut() -> f64,
+        scene: &mut dyn props::Scene,
     ) -> bool {
         let flags = p.destination.map_or(NORMAL, |r| r.flags);
         let graph = Arc::clone(&self.graph);
@@ -531,7 +540,7 @@ impl SavedDriver {
             self.selected_actor = 0;
         }
         let mut changes = Vec::new();
-        let Some(next) = self.decide(actor, state, &mut changes, is_live, random) else {
+        let Some(next) = self.decide_in(actor, state, &mut changes, scene) else {
             self.emit(&mut out.events, 1, (-7_i32) as u32);
             return false;
         };
@@ -649,7 +658,9 @@ impl SavedDriver {
                     }
                     &[]
                 }
-                Action::Mirror { links, .. } | Action::Animate { links, .. } => links,
+                Action::Mirror { links, .. }
+                | Action::Animate { links, .. }
+                | Action::Prop { links, .. } => links,
                 Action::Select { parameter, cases } => {
                     let value = self
                         .parameters
@@ -686,6 +697,7 @@ impl SavedDriver {
         Some(selected)
     }
 
+    #[cfg(test)]
     fn decide(
         &mut self,
         owner: u32,
@@ -694,13 +706,35 @@ impl SavedDriver {
         is_live: &impl Fn(u64) -> bool,
         random: &mut impl FnMut() -> f64,
     ) -> Option<Option<u32>> {
+        self.decide_in(owner, state, changes, &mut (is_live, random))
+    }
+
+    fn decide_in(
+        &mut self,
+        owner: u32,
+        state: &State,
+        changes: &mut Vec<TrackChange>,
+        scene: &mut dyn props::Scene,
+    ) -> Option<Option<u32>> {
         let mut mirrored = self.mirrored.clone();
         let mut staged = Vec::new();
         let mut next = None;
-        for reference in self.select_actions(state, random)? {
+        let selected = self.select_actions(state, &mut || scene.random())?;
+        let mut props = props::Props::new(scene);
+        for reference in selected {
             match state.nodes.get(&reference)? {
                 Action::Next(target) => next = Some(*target),
                 Action::Select { .. } | Action::Random { .. } => {}
+                Action::Prop {
+                    actor,
+                    parameter,
+                    resource,
+                    ..
+                } => {
+                    if let Some(actor) = actor.filter(|&actor| self.can_control(owner, actor)) {
+                        props.bind(self, owner, actor, *parameter, *resource)?;
+                    }
+                }
                 Action::Mirror { actor, enabled, .. } => {
                     if !self.can_control(owner, *actor) {
                         continue;
@@ -724,10 +758,7 @@ impl SavedDriver {
                     if !self.can_control(owner, actor) {
                         continue;
                     }
-                    let object = *self.bindings.get(&actor)?;
-                    if object == 0 || !is_live(object) {
-                        return None;
-                    }
+                    let object = props.live_binding(self, actor)?;
                     let priority = self.animation_priority(*flags, *priority);
                     let change = if let Some(clip) = clip {
                         let speed = f32::from_bits(*speed);
@@ -763,6 +794,7 @@ impl SavedDriver {
                 }
             }
         }
+        props.commit(self);
         self.mirrored = mirrored;
         changes.extend(staged);
         Some(next)

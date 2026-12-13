@@ -25,6 +25,14 @@ pub(crate) fn configure(object: StagedObject, receivers: Receivers) -> Result<()
         .as_mut()
         .filter(|reader| reader.handle == object.reader)
         .context("the catalog object's world has changed")?;
+    configure_in(reader, object, receivers)
+}
+
+pub(super) fn configure_in(
+    reader: &mut Reader,
+    object: StagedObject,
+    receivers: Receivers,
+) -> Result<()> {
     let dynamic = reader
         .dynamic
         .get_mut(&object.guid)

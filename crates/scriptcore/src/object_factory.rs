@@ -234,37 +234,13 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
         .context("catalog object has no OBJK link")?;
     let object_key = catalog_resource(objk)?.context("missing catalog OBJK")?;
     let script = overrides.script(objd::parse_objk_script_class(&object_key)?)?;
-    let visual = objd::parse_objk(&object_key)?;
-    let slots = objd::objk_has_component(&object_key, SLOT_COMPONENT)?
-        .then(|| catalog_slot_resource(&object_key, visual))
-        .transpose()?;
-    let has_transform = objd::objk_has_component(&object_key, TRANSFORM_COMPONENT)?;
-    let has_model = objd::objk_has_component(&object_key, 0x2954_E734)?;
-    let animation = objd::objk_has_component(&object_key, 0xEE17_C6AD)?;
-    let sacs = objd::objk_has_component(&object_key, 0x3AE9_A8E7)?;
-    let receivers = reader::scene_entry::Receivers {
-        realtime: overrides.realtime,
-        sim_pose: overrides.sim_pose,
-        physics: objd::objk_has_component(&object_key, 0x1A8F_EB14)?,
-        audio: objd::objk_has_component(&object_key, 0x3FC4_0859)?,
-        effect: objd::objk_has_component(&object_key, 0x80D9_1E9E)?,
-        tree: objd::objk_has_component(&object_key, 0xC602_CD31)?,
-        allow_hiding: objd::parse_objk_allows_hiding(&object_key)?.unwrap_or(true),
-    };
-    // The visual state descriptor tests Effect, Model and Script.
-    let has_visual = has_model
-        || receivers.effect
-        || objd::objk_has_component(&object_key, 0x2317_7498)?
-        || objd::objk_has_component(&object_key, 0x50B3_D17C)?;
-    // The Model component takes its key from the OBJK `modelKey`.
-    let appearance = oh_world::native_objects::appearance::Appearance {
-        model_source: visual.filter(|_| has_model),
-        ..oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual)
-    };
-    // The Footprint component reads both resources from OBJK properties.
-    let footprint = objd::objk_has_component(&object_key, 0xC807_312A)?
-        .then(|| objd::parse_objk_footprint_keys(&object_key))
-        .transpose()?;
+    let (model, receivers, mut components) = catalog_parts(
+        &object_key,
+        overrides.realtime,
+        overrides.sim_pose,
+        overrides.rig,
+    )?;
+    let visual = model.visual;
     // Creation data overrides properties only on components that receive it.
     // A failure proxy, for example, can receive the original Sim arguments.
     let sim = if objd::objk_has_component(&object_key, 0x2270_6EFA)? {
@@ -280,43 +256,19 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
         Some(reader::CreatedSim {
             rig: overrides.rig,
             outfit: overrides.outfit,
-            animation,
+            animation: objd::objk_has_component(&object_key, 0xEE17_C6AD)?,
             steering,
-            model: has_model,
-            sacs,
+            model: model.appearance.material.is_some(),
+            sacs: components.sacs,
             physics: receivers.physics,
         })
     } else {
         None
     };
-    let components = if sim.is_some() {
-        // Sim staging resolves the rig against the active outfit.
-        reader::CatalogAnimation::default()
-    } else {
-        let animation_rig = if animation {
-            // A supplied key replaces the model reference. A null key
-            // leaves the Animation component present without a rig.
-            Some(match overrides.rig {
-                Some(key) => (key.type_id == types::RIG).then_some(key),
-                None => catalog_visual_resource(visual, types::RIG)?,
-            })
-        } else {
-            None
-        };
-        reader::CatalogAnimation {
-            sacs,
-            animation_rig,
-        }
-    };
-    let object = reader::stage_catalog_object(
-        key,
-        visual,
-        slots,
-        footprint,
-        has_transform,
-        appearance,
-        components,
-    )?;
+    if sim.is_some() {
+        components = reader::CatalogAnimation::default();
+    }
+    let object = reader::stage_catalog_object(key, model, components)?;
     if let Err(error) = reader::stage_script(object, script.clone()) {
         reader::rollback_object(object);
         return Err(error);
@@ -351,7 +303,75 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     anyhow::bail!("object scope changed while creating {key}")
 }
 
-fn catalog_materials(
+/// Catalog construction and scriptless JAZZ props use the same OBJK components.
+pub(super) fn catalog_parts(
+    object_key: &[u8],
+    realtime: bool,
+    sim_pose: bool,
+    rig: Option<Tgi>,
+) -> Result<(
+    reader::CatalogModel,
+    reader::scene_entry::Receivers,
+    reader::CatalogAnimation,
+)> {
+    let visual = objd::parse_objk(object_key)?;
+    let slots = objd::objk_has_component(object_key, SLOT_COMPONENT)?
+        .then(|| catalog_slot_resource(object_key, visual))
+        .transpose()?;
+    let has_transform = objd::objk_has_component(object_key, TRANSFORM_COMPONENT)?;
+    let has_model = objd::objk_has_component(object_key, 0x2954_E734)?;
+    let animation = objd::objk_has_component(object_key, 0xEE17_C6AD)?;
+    let sacs = objd::objk_has_component(object_key, 0x3AE9_A8E7)?;
+    let receivers = reader::scene_entry::Receivers {
+        realtime,
+        sim_pose,
+        physics: objd::objk_has_component(object_key, 0x1A8F_EB14)?,
+        audio: objd::objk_has_component(object_key, 0x3FC4_0859)?,
+        effect: objd::objk_has_component(object_key, 0x80D9_1E9E)?,
+        tree: objd::objk_has_component(object_key, 0xC602_CD31)?,
+        allow_hiding: objd::parse_objk_allows_hiding(object_key)?.unwrap_or(true),
+    };
+    // The visual state descriptor tests Effect, Model and Script.
+    let has_visual = has_model
+        || receivers.effect
+        || objd::objk_has_component(object_key, 0x2317_7498)?
+        || objd::objk_has_component(object_key, 0x50B3_D17C)?;
+    // The Model component takes its key from the OBJK `modelKey`.
+    let appearance = oh_world::native_objects::appearance::Appearance {
+        model_source: visual.filter(|_| has_model),
+        ..oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual)
+    };
+    // The Footprint component reads both resources from OBJK properties.
+    let footprint = objd::objk_has_component(object_key, 0xC807_312A)?
+        .then(|| objd::parse_objk_footprint_keys(object_key))
+        .transpose()?;
+    let animation_rig = if animation && !objd::objk_has_component(object_key, 0x2270_6EFA)? {
+        // An explicit rig wins. A null key leaves Animation present without
+        // a rig. A Sim resolves its rig separately against the active outfit.
+        Some(match rig {
+            Some(key) => (key.type_id == types::RIG).then_some(key),
+            None => catalog_visual_resource(visual, types::RIG)?,
+        })
+    } else {
+        None
+    };
+    Ok((
+        reader::CatalogModel {
+            visual,
+            slots,
+            footprint,
+            has_transform,
+            appearance,
+        },
+        receivers,
+        reader::CatalogAnimation {
+            sacs,
+            animation_rig,
+        },
+    ))
+}
+
+pub(super) fn catalog_materials(
     visual: Tgi,
 ) -> Result<oh_world::native_objects::appearance::CatalogMaterials> {
     // The player's package mount is immutable for the life of this host.

@@ -10,7 +10,10 @@ use oh_formats::save_native::sacs::{Driver, GraphDefinitions};
 use crate::saved_event_queues::{Event, SavedEventQueue};
 
 mod clip_names;
+mod props;
 mod request;
+#[cfg(native_stubs)]
+pub(super) use props::Scene;
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
 pub(super) use request::{Bridge, Frame};
@@ -69,6 +72,7 @@ pub(crate) struct SavedDriver {
     source: DriverSource,
     graph: Arc<GraphDefinitions>,
     bindings: BTreeMap<u32, u64>,
+    owned_props: BTreeSet<u32>,
     mirrored: BTreeSet<u32>,
     parameters: BTreeMap<u32, u32>,
     text_parameters: BTreeMap<u32, String>,
@@ -106,6 +110,12 @@ impl SavedDriver {
         Ok(Self {
             actors: BTreeMap::new(),
             selected_actor: saved.selected_actor,
+            owned_props: saved
+                .actors
+                .iter()
+                .filter(|actor| actor.object != 0 && actor.version & 1 != 0)
+                .map(|actor| actor.name)
+                .collect(),
             mirrored: saved
                 .actors
                 .iter()
@@ -150,6 +160,7 @@ impl SavedDriver {
             },
             graph,
             bindings: BTreeMap::new(),
+            owned_props: BTreeSet::new(),
             mirrored: BTreeSet::new(),
             parameters: BTreeMap::new(),
             text_parameters: BTreeMap::new(),
@@ -184,6 +195,9 @@ impl SavedDriver {
         // A direct entry resets its own playback. Other actors still need
         // the full decision pass to arbitrate changes to their tracks.
         if self.actors.keys().any(|&other| other != actor) {
+            return None;
+        }
+        if self.owned_props.contains(&actor) {
             return None;
         }
         let (key, first) = match &self.source {
@@ -309,10 +323,12 @@ impl SavedDriver {
     }
 
     /// Records the resolved object associated with a declared actor.
-    pub(crate) fn set_actor(&mut self, name: u32, object: u64) {
+    pub(crate) fn set_actor(&mut self, name: u32, object: u64) -> Option<u64> {
+        let mut retired = None;
         if self.has_actor(name) {
             if self.bindings.get(&name) != Some(&object) {
                 self.actors.remove(&name);
+                retired = self.release_role(name);
             }
             self.bindings.insert(name, object);
             if let DriverSource::Saved(saved) = &mut self.source {
@@ -321,6 +337,7 @@ impl SavedDriver {
                 }
             }
         }
+        retired
     }
 
     /// Reads a numeric parameter and materializes its declared slot as needed.

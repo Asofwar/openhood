@@ -1589,8 +1589,20 @@ use sacs::acquire::acquire_driver_with;
 
 #[cfg(native_stubs)]
 pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
-    let guid = if object_is_valid(guid) != 0 { guid } else { 0 };
-    with_driver(handle, |driver| driver.set_actor(name, guid));
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            let object = reader.world.handle_for_guid(guid).map_or(0, |_| guid);
+            if let Some(driver) = live_driver(
+                &mut reader.runtime_drivers,
+                &reader.object_handles,
+                &mut reader.payloads,
+                handle,
+            ) {
+                let retired = driver.set_actor(name, object);
+                sacs::props::retire(reader, retired);
+            }
+        }
+    }
 }
 fn with_payload<R>(handle: u32, action: impl FnOnce(&mut SavedPayload) -> Option<R>) -> Option<R> {
     let mut readers = READERS.lock().ok()?;
@@ -1606,11 +1618,18 @@ pub(super) fn release_object(handle: u32, expected_tag: u32) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             #[cfg(any(native_stubs, test))]
-            if expected_tag == u32::from(DRIVER_TAG)
-                && reader.runtime_drivers.remove(&handle).is_some()
-            {
-                reader.runtime_driver_hosts.remove(&handle);
-                return;
+            if expected_tag == u32::from(DRIVER_TAG) {
+                if let Some(driver) = reader.runtime_drivers.remove(&handle) {
+                    reader.runtime_driver_hosts.remove(&handle);
+                    #[cfg(native_stubs)]
+                    {
+                        let mut driver = driver;
+                        sacs::props::retire(reader, driver.take_props());
+                    }
+                    #[cfg(not(native_stubs))]
+                    drop(driver);
+                    return;
+                }
             }
             if let Some(slot) = reader.object_handles.remove(&handle) {
                 if slot >= reader.saved_payload_count {
@@ -2011,11 +2030,13 @@ pub(super) fn stage_object(
 ) -> Result<StagedObject> {
     stage_catalog_object(
         catalog,
-        visual,
-        slots,
-        footprint,
-        has_transform,
-        appearance,
+        CatalogModel {
+            visual,
+            slots,
+            footprint,
+            has_transform,
+            appearance,
+        },
         Default::default(),
     )
 }
@@ -2030,23 +2051,48 @@ pub(super) struct CatalogAnimation {
 }
 
 #[cfg(any(native_stubs, test))]
+pub(super) struct CatalogModel {
+    pub(super) visual: Option<Tgi>,
+    pub(super) slots: Option<Option<Tgi>>,
+    pub(super) footprint: Option<[Option<Tgi>; 2]>,
+    pub(super) has_transform: bool,
+    pub(super) appearance: oh_world::native_objects::appearance::Appearance,
+}
+
+#[cfg(any(native_stubs, test))]
 pub(super) fn stage_catalog_object(
     catalog: Tgi,
-    visual: Option<Tgi>,
-    slots: Option<Option<Tgi>>,
-    footprint: Option<[Option<Tgi>; 2]>,
-    has_transform: bool,
-    appearance: oh_world::native_objects::appearance::Appearance,
+    model: CatalogModel,
     animation: CatalogAnimation,
 ) -> Result<StagedObject> {
     let mut readers = READERS
         .lock()
         .map_err(|_| anyhow!("native reader lock was poisoned"))?;
     let reader = readers.active.as_mut().context("no saved native world")?;
+    stage_catalog_object_in(reader, catalog, model, animation)
+}
+
+#[cfg(any(native_stubs, test))]
+fn stage_catalog_object_in(
+    reader: &mut Reader,
+    catalog: Tgi,
+    model: CatalogModel,
+    animation: CatalogAnimation,
+) -> Result<StagedObject> {
+    let CatalogModel {
+        visual,
+        slots,
+        footprint,
+        has_transform,
+        appearance,
+    } = model;
     let guid =
         crate::download_content::object_guid(|id| reader.world.handle_for_guid(id).is_some())
             .context("cannot obtain an unused dynamic object GUID")?;
-    let standalone_effect = catalog.type_id == oh_world::native_objects::effect::EFFECT_OBJECT;
+    let standalone = matches!(
+        catalog.type_id,
+        oh_world::native_objects::effect::EFFECT_OBJECT | oh_formats::types::OBJK
+    );
     let handle = reader.world.insert_dynamic(NativeObjectState {
         guid,
         group: reader.global_object_group,
@@ -2070,7 +2116,7 @@ pub(super) fn stage_catalog_object(
         // The catalog factory moves the new Transform out of the world
         // before the script constructor can read it.
         transform: has_transform.then_some(oh_world::native_objects::NativeTransform {
-            position: if standalone_effect {
+            position: if standalone {
                 [0.; 3]
             } else {
                 DETACHED_POSITION
@@ -2238,6 +2284,11 @@ pub(super) fn disable_script(guid: u64) -> Result<Option<bool>> {
 pub(super) fn destroy_dynamic(guid: u64) -> Option<bool> {
     let mut readers = READERS.lock().ok()?;
     let reader = readers.active.as_mut()?;
+    destroy_dynamic_in(reader, guid)
+}
+
+#[cfg(native_stubs)]
+fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     if !reader.dynamic.contains_key(&guid) {
         return None;
     }
@@ -2324,6 +2375,11 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     let Some(reader) = readers.active.as_mut() else {
         return Ok(None);
     };
+    destroy_saved_in(reader, guid)
+}
+
+#[cfg(native_stubs)]
+fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     if reader.dynamic.contains_key(&guid) {
         return Ok(None);
     }
@@ -2387,6 +2443,13 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
 #[cfg(native_stubs)]
 fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
     let saved = reader.sacs_drivers.remove(&guid).unwrap_or_default();
+    let mut props = Vec::new();
+    for &ordinal in &saved {
+        if let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal as usize)
+        {
+            props.extend(driver.take_props());
+        }
+    }
     let released =
         |ordinal: &usize| i32::try_from(*ordinal).is_ok_and(|index| saved.contains(&index));
     reader
@@ -2396,13 +2459,15 @@ fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
     reader
         .pending_sacs_entries
         .retain(|handle| hosts.get(handle) != Some(&guid));
-    reader.runtime_drivers.retain(|handle, _| {
+    reader.runtime_drivers.retain(|handle, driver| {
         let hosted = hosts.get(handle) == Some(&guid);
         if hosted {
             hosts.remove(handle);
+            props.extend(driver.take_props());
         }
         !hosted
     });
+    sacs::props::retire(reader, props);
 }
 
 #[cfg(any(native_stubs, test))]

@@ -5,6 +5,9 @@ use oh_world::native_objects::{NativeObjectState, NativeObjects};
 
 const HOST: u64 = 0xfedc_ba98_7654_3210;
 
+#[cfg(native_stubs)]
+mod props;
+
 fn key(group: u32) -> Tgi {
     Tgi {
         type_id: GRAPH_TYPE,
@@ -40,11 +43,13 @@ fn catalog_animation_and_sacs_are_independent_before_publication() -> Result<()>
     ] {
         let object = reader::stage_catalog_object(
             catalog,
-            None,
-            None,
-            None,
-            true,
-            Appearance::from_catalog(true, true),
+            reader::CatalogModel {
+                visual: None,
+                slots: None,
+                footprint: None,
+                has_transform: true,
+                appearance: Appearance::from_catalog(true, true),
+            },
             reader::CatalogAnimation {
                 sacs,
                 animation_rig,

@@ -1,0 +1,355 @@
+use super::*;
+use crate::save_resource_scope::{mount_saved_world, SavedWorldMount};
+use crate::saved_native_reader::{self as reader, component_queries, sacs};
+use oh_dbpf::{Package, PackageWriter};
+use oh_formats::{
+    save_native::sacs::{Action, ClipSource, State},
+    types,
+};
+
+const PROP: Tgi = Tgi {
+    type_id: 0x139f_7591,
+    group: 7,
+    instance: 71,
+};
+const CLIP: Tgi = Tgi {
+    type_id: types::CLIP,
+    group: 4,
+    instance: 73,
+};
+
+fn resources() -> Result<SavedWorldMount> {
+    let mut body = vec![7];
+    for component in [
+        0x54cb_7ebbu32,
+        0x6693_c8b3,
+        0x1a8f_eb14,
+        0x2954_e734,
+        0xee17_c6ad,
+        0x3ae9_a8e7,
+        0x2317_7498,
+    ] {
+        body.extend(component.to_le_bytes());
+    }
+    body.push(1);
+    body.extend(11u32.to_le_bytes());
+    body.extend(b"scriptClass");
+    body.push(0);
+    body.extend(12u32.to_le_bytes());
+    body.extend(b"Fixture.Prop");
+    body.push(0);
+    let mut bytes = 7u32.to_le_bytes().to_vec();
+    bytes.extend((4 + body.len() as u32).to_le_bytes());
+    bytes.extend(4u32.to_le_bytes());
+    bytes.extend(body);
+    bytes.extend(0u32.to_le_bytes());
+    let mut writer = PackageWriter::new();
+    writer.add(
+        Tgi {
+            type_id: types::OBJK,
+            ..PROP
+        },
+        &bytes,
+        false,
+    )?;
+    let instance = crate::game_locale::string_key(&"Cup".encode_utf16().collect::<Vec<_>>());
+    writer.add(
+        Tgi {
+            type_id: types::OBJK,
+            group: 0,
+            instance,
+        },
+        &bytes,
+        false,
+    )?;
+    writer.add(
+        CLIP,
+        &component_queries::playback::fixture_clip(5, 0.125),
+        false,
+    )?;
+    mount_saved_world(Package::from_bytes(writer.finish()?)?.into(), None, None)
+}
+
+fn fixture() -> u32 {
+    let mut graph = graph();
+    let definitions = Arc::get_mut(&mut graph).unwrap();
+    definitions.actors.insert(23);
+    let entry = |actor, parameter, resource, play_actor| State {
+        flags: 3,
+        overlay: 6,
+        successors: vec![],
+        roots: vec![1],
+        nodes: [
+            (
+                1,
+                Action::Prop {
+                    actor,
+                    parameter,
+                    resource,
+                    links: vec![2],
+                },
+            ),
+            (
+                2,
+                Action::Animate {
+                    actor: Some(play_actor),
+                    clip: Some(ClipSource::Key(CLIP)),
+                    mask: None,
+                    flags: 0,
+                    priority: 0,
+                    speed: 1f32.to_bits(),
+                    links: vec![],
+                },
+            ),
+        ]
+        .into(),
+    };
+    let unknown = Tgi {
+        type_id: 17,
+        ..PROP
+    };
+    definitions.transitions = [
+        (1, entry(Some(23), None, PROP, 23)),
+        (2, entry(Some(23), Some(1), unknown, 23)),
+        (3, entry(Some(23), None, PROP, 99)),
+        (4, entry(Some(23), None, unknown, 22)),
+        (5, entry(None, None, unknown, 22)),
+        (
+            6,
+            State {
+                flags: 3,
+                overlay: 6,
+                successors: Vec::new(),
+                roots: Vec::new(),
+                nodes: Default::default(),
+            },
+        ),
+    ]
+    .into();
+    definitions.states = definitions.transitions.keys().copied().collect();
+    let handle = acquire_driver_with(HOST, key(2), -2, |_| Ok(Some(graph)));
+    assert_eq!(handle >> 24, u32::from(DRIVER_TAG));
+    reader::set_driver_actor(handle, 22, HOST);
+    let mut readers = READERS.lock().unwrap();
+    let mut host = component_queries::SavedComponents::created_object(true);
+    host.apply_animation_options(true, false);
+    readers
+        .active
+        .as_mut()
+        .unwrap()
+        .components
+        .insert(HOST, host);
+    handle
+}
+
+fn only_prop() -> u64 {
+    let mut readers = READERS.lock().unwrap();
+    let world = readers.active.as_mut().unwrap();
+    world.world.advance_material_blends(0.);
+    assert_eq!(world.dynamic.len(), 1);
+    let (&guid, object) = world.dynamic.iter().next().unwrap();
+    assert!(object.published && object.script.is_none());
+    assert!(world.disabled_scripts.contains(&guid));
+    assert_eq!(object.manager, Some(world.global_object_group));
+    assert!(reader::scene_entry::visible(world, guid));
+    let state = world
+        .world
+        .get(world.world.handle_for_guid(guid).unwrap())
+        .unwrap();
+    assert!(state.sacs && state.audio && state.spatial.model);
+    assert_eq!(state.spatial.physics_visible_for_los, Some(true));
+    assert_eq!(state.transform.unwrap().position, [0.; 3]);
+    let tracks = &world.components[&guid];
+    assert_ne!(
+        tracks.animation_flags().unwrap() & component_queries::RUNS_IN_REALTIME,
+        0
+    );
+    let samples = tracks.samples().unwrap();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].clip_instance, CLIP.instance);
+    guid
+}
+
+#[test]
+fn prop_play_replaces_an_owned_object_and_driver_release_retires_the_last_one() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let _resources = resources()?;
+    let handle = fixture();
+    sacs::enter_sacs_state(handle, 22, 1);
+    assert_eq!(sacs::update_sacs(), 1);
+    let first = only_prop();
+    assert!(!reader::can_get_proxy(first, true));
+    sacs::set_text(handle, 1, Some("cuP".encode_utf16().collect()));
+    sacs::enter_sacs_state(handle, 22, 2);
+    assert_eq!(sacs::update_sacs(), 1);
+    let second = only_prop();
+    assert_ne!(first, second);
+    assert_eq!(reader::object_is_valid(first), 0);
+    release_object(handle, u32::from(DRIVER_TAG));
+    assert_eq!(reader::object_is_valid(second), 0);
+    assert_eq!(reader::object_is_valid(HOST), 1);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn external_bindings_and_null_roles_keep_the_successor_but_never_create_a_prop() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let _resources = resources()?;
+    let handle = fixture();
+    sacs::enter_sacs_state(handle, 22, 1);
+    assert_eq!(sacs::update_sacs(), 1);
+    let first = only_prop();
+    reader::set_driver_actor(handle, 23, HOST + 1);
+    assert_eq!(reader::object_is_valid(first), 0);
+    for state in [4, 5] {
+        sacs::enter_sacs_state(handle, 22, state);
+        assert_eq!(sacs::update_sacs(), 1);
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(reader.dynamic.is_empty());
+        assert_eq!(
+            reader.components[&HOST].samples().unwrap()[0].clip_instance,
+            CLIP.instance
+        );
+    }
+    release_object(handle, u32::from(DRIVER_TAG));
+    assert_eq!(reader::object_is_valid(HOST + 1), 1);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn independent_actor_protection_keeps_the_following_play_and_host_teardown_retires_props(
+) -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let _resources = resources()?;
+    let handle = fixture();
+    sacs::enter_sacs_state(handle, 23, 6);
+    assert_eq!(sacs::update_sacs(), 1);
+    sacs::enter_sacs_state(handle, 22, 4);
+    assert_eq!(sacs::update_sacs(), 1);
+    {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(reader.dynamic.is_empty());
+        assert_eq!(
+            reader.components[&HOST].samples().unwrap()[0].clip_instance,
+            CLIP.instance
+        );
+    }
+    assert_eq!(sacs::request_state(handle, 22, 0x6629_5bc8, 0, 0, 0, 0), 0);
+    sacs::enter_sacs_state(handle, 22, 1);
+    assert_eq!(sacs::update_sacs(), 1);
+    let prop = only_prop();
+    reader::release_sacs_drivers(READERS.lock().unwrap().active.as_mut().unwrap(), HOST);
+    assert_eq!(reader::object_is_valid(prop), 0);
+    assert!(with_driver(handle, |_| ()).is_none());
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn failed_successor_rolls_back_the_new_prop_and_reset_releases_the_original() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let _resources = resources()?;
+    let handle = fixture();
+    sacs::enter_sacs_state(handle, 22, 1);
+    assert_eq!(sacs::update_sacs(), 1);
+    let original = only_prop();
+    for state in [3, 4] {
+        sacs::enter_sacs_state(handle, 22, state);
+        assert_eq!(sacs::update_sacs(), 0);
+        assert_eq!(only_prop(), original);
+    }
+    assert_eq!(sacs::request_state(handle, 22, 0x6629_5bc8, 0, 0, 0, 0), 0);
+    assert_eq!(reader::object_is_valid(original), 0);
+    assert_eq!(
+        world.unsupported_calls()?.get("SACS_RequestStateImpl"),
+        Some(&2)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the installed JAZZ and object packages"]
+fn installed_standalone_prop_nodes_enter_the_scene_and_release_their_models() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let vfs = crate::resources::player_vfs()?;
+    let mut loaded = 0;
+    let mut absent = 0;
+    for entry in vfs.iter_type(GRAPH_TYPE) {
+        let Ok(graph) = parse_graph_definitions(&vfs.read(&entry)?) else {
+            continue;
+        };
+        let graph = Arc::new(graph);
+        for (&id, state) in &graph.transitions {
+            if state.nodes.len() != 1 {
+                continue;
+            }
+            let Some(Action::Prop {
+                actor: Some(actor),
+                parameter: None,
+                resource,
+                ..
+            }) = state.nodes.values().next()
+            else {
+                continue;
+            };
+            let Some(&owner) = graph.actors.iter().find(|&name| name != actor) else {
+                continue;
+            };
+            let key = Tgi {
+                type_id: types::OBJK,
+                ..*resource
+            };
+            if vfs.get(&key).is_none() {
+                absent += 1;
+                continue;
+            }
+            let handle = acquire_driver_with(HOST, entry.tgi(), -2, |_| Ok(Some(graph.clone())));
+            reader::set_driver_actor(handle, owner, HOST);
+            sacs::enter_sacs_state(handle, owner, id);
+            assert_eq!(sacs::update_sacs(), 1, "prop {key}");
+            {
+                let mut readers = READERS.lock().unwrap();
+                let world = readers.active.as_mut().unwrap();
+                world.world.advance_material_blends(0.);
+                assert_eq!(world.dynamic.len(), 1);
+                let (&guid, object) = world.dynamic.iter().next().unwrap();
+                assert!(reader::scene_entry::visible(world, guid));
+                assert!(world.world.saved_model_source(guid).is_some());
+                assert!(object.script.is_none());
+            }
+            release_object(handle, u32::from(DRIVER_TAG));
+            assert!(READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .dynamic
+                .is_empty());
+            loaded += 1;
+        }
+    }
+    eprintln!("Standalone prop states: {loaded} registered, {absent} without an installed OBJK");
+    assert!(loaded > 0);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}

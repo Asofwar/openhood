@@ -352,6 +352,54 @@ fn reads_state_edges_and_actions_without_executing_the_decision_graph() {
         let graph = replace(0x02ee_ebde, b"AcOp", &invalid);
         assert!(graph.transitions.is_empty());
     }
+    let prop_words = [
+        0x100,
+        0x1000_0001,
+        0x1000_0002,
+        7,
+        8,
+        0x139f_7591,
+        9,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0x1000_0005,
+    ];
+    let prop = replace(0x02ee_ebdd, b"Prop", &prop_words);
+    assert_eq!(
+        prop.transitions[&0x60e2_831a].nodes[&0x1000_0005],
+        sacs::Action::Prop {
+            actor: Some(0xf94f_d9b6),
+            parameter: Some(2),
+            resource: oh_dbpf::Tgi {
+                instance: (8 << 32) | 7,
+                type_id: 0x139f_7591,
+                group: 9
+            },
+            links: vec![0x1000_0005],
+        }
+    );
+    let mut empty = prop_words;
+    empty[1..11].fill(0);
+    let empty = replace(0x02ee_ebdd, b"Prop", &empty);
+    assert!(
+        matches!(&empty.transitions[&0x60e2_831a].nodes[&0x1000_0005], sacs::Action::Prop {
+        actor: None, parameter: None, links, ..
+    } if links == &[0x1000_0005])
+    );
+    for (i, bad) in [
+        (0, 0x101),
+        (1, 0x1000_0002),
+        (2, 0x1000_0001),
+        (11, 2),
+        (12, 0x1000_0006),
+    ] {
+        let mut words = prop_words;
+        words[i] = bad;
+        assert!(replace(0x02ee_ebdd, b"Prop", &words).transitions.is_empty());
+    }
     let stop = replace(
         0x0344_d438,
         b"Stop",

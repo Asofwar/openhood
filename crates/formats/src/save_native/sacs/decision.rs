@@ -6,6 +6,7 @@ const STATE_TYPE: u32 = 0x02ee_dafe;
 const PARAMETER_TYPE: u32 = 0x02ee_db46;
 const STOP_TYPE: u32 = 0x0344_d438;
 const NEXT_TYPE: u32 = 0x02ee_ebdc;
+const PROP_TYPE: u32 = 0x02ee_ebdd;
 const ACTOR_OPERATION_TYPE: u32 = 0x02ee_ebde;
 const SELECT_TYPE: u32 = 0x02ee_db92;
 const RANDOM_TYPE: u32 = 0x02ee_db70;
@@ -41,6 +42,17 @@ pub struct State {
 pub enum Action {
     /// Select the actor's next state.
     Next(u32),
+    /// Bind a native prop before running the linked actions.
+    Prop {
+        /// Target role. A null reference only forwards links.
+        actor: Option<u32>,
+        /// Name of the parameter overriding the resource key.
+        parameter: Option<u32>,
+        /// Authored resource, before applying the prop type alias.
+        resource: Tgi,
+        /// Outgoing decision references.
+        links: Vec<u32>,
+    },
     /// Apply the mirror setting before the linked actions run.
     Mirror {
         /// Actor name hash.
@@ -165,6 +177,24 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
         (NEXT_TYPE, b"SNSN", 0x101) => {
             Action::Next(name(graph, data.word()?, STATE_TYPE, b"S_St")?)
         }
+        (PROP_TYPE, b"Prop", 0x100) => {
+            let actor = match data.word()? {
+                0 => None,
+                link => Some(name(graph, link, ACTOR_DEFINITION_TYPE, b"S_AD")?),
+            };
+            let parameter = match data.word()? {
+                0 => None,
+                link => Some(name(graph, link, PARAMETER_TYPE, b"S_PD")?),
+            };
+            let resource = data.itg()?;
+            data.skip(16)?;
+            Action::Prop {
+                actor,
+                parameter,
+                resource,
+                links: references(&mut data)?,
+            }
+        }
         (ACTOR_OPERATION_TYPE, b"AcOp", 0x100) => {
             let actor = name(graph, data.word()?, ACTOR_DEFINITION_TYPE, b"S_AD")?;
             if data.word()? != 1 {
@@ -279,9 +309,9 @@ impl State {
                     .iter()
                     .flat_map(|(_, links)| links)
                     .any(|id| !nodes.contains_key(id)),
-                Action::Mirror { links, .. } | Action::Animate { links, .. } => {
-                    links.iter().any(|id| !nodes.contains_key(id))
-                }
+                Action::Mirror { links, .. }
+                | Action::Animate { links, .. }
+                | Action::Prop { links, .. } => links.iter().any(|id| !nodes.contains_key(id)),
                 _ => false,
             };
             if invalid {
