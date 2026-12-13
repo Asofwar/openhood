@@ -12,6 +12,7 @@ use serde_json::Value;
 pub mod clock_frame;
 pub mod codegen;
 pub mod lot_focus;
+pub mod lot_terrain;
 pub mod model_frame;
 pub mod parallel;
 pub mod particle_frame;

@@ -17,6 +17,7 @@ use oh_render::preview::{
 };
 use oh_scriptcore::{
     lot_focus::{GetLotFocusV1, LotFocusV1, GET_LOT_FOCUS_SYMBOL_V1},
+    lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
     saved_camera::{
         GetSavedCameraV2, GetWallCutawayFocusV1, SavedCameraFrame, SavedCameraView,
@@ -91,6 +92,7 @@ struct LiveSceneSources {
     particles: particles::Source,
     pick: pick::Source,
     focus: GetLotFocusV1,
+    terrain: CopyLotTerrainV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     camera: GetSavedCameraV2,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
@@ -108,6 +110,9 @@ impl LiveSceneSources {
         // SAFETY: the versioned getter writes one LotFocusV1 synchronously.
         let focus = *unsafe { library.get::<GetLotFocusV1>(GET_LOT_FOCUS_SYMBOL_V1) }
             .context("find the active and focused lot getter")?;
+        // SAFETY: the versioned exporter synchronously fills one lot grid.
+        let terrain = *unsafe { library.get::<CopyLotTerrainV1>(COPY_LOT_TERRAIN_SYMBOL_V1) }
+            .context("find the live lot terrain getter")?;
         // SAFETY: ScriptCore exports the versioned clock visitor with this ABI.
         let clocks = *unsafe {
             library.get::<oh_scriptcore::clock_frame::VisitClockFrameV1>(
@@ -146,6 +151,7 @@ impl LiveSceneSources {
             particles,
             pick: pick::Source::load(library)?,
             focus,
+            terrain,
             clocks,
             camera,
             photo_trace,
@@ -880,6 +886,13 @@ impl SavedSceneRenderer {
         lot.set_focus_visibility(focus.map_or(true, |state| {
             state.visible(lot_id, lot.houseboat, focused_houseboat)
         }));
+        if let Some((sources, _)) = live {
+            lot.refresh_terrain(&self.device, |previous, [width, depth], vertices| {
+                // SAFETY: the renderer supplies one float per vertex, including
+                // the far row and column, and keeps the DLL loaded for the call.
+                unsafe { (sources.terrain)(lot_id, previous, width, depth, vertices.as_mut_ptr()) }
+            })?;
+        }
         let frame = match live {
             Some((sources, Some(_))) => sources.applied_camera()?,
             _ => None,

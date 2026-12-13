@@ -46,6 +46,29 @@ pub(crate) struct SearchCache(OnceLock<Option<SavedLots>>);
 
 #[cfg(native_stubs)]
 impl SearchCache {
+    /// Lot cells and portal geometry do not depend on the edited vertex.
+    /// Keep both copies of the elevation grids in sync. An outstanding
+    /// search owns its previous snapshot, so rebuild lazily in that case.
+    pub(crate) fn update_elevations(&mut self, id: u64, heights: &[u8], water: Option<&[u8]>) {
+        let Some(Some(data)) = self.0.get_mut() else {
+            return;
+        };
+        let (Some(lots), Some(grids)) =
+            (Arc::get_mut(&mut data.lots), Arc::get_mut(&mut data.grids))
+        else {
+            self.0.take();
+            return;
+        };
+        if let Some(lot) = lots.iter_mut().find(|lot| lot.id == id) {
+            lot.heights = Some(heights.to_vec());
+            lot.water = Ok(water.map(<[u8]>::to_vec));
+        }
+        if let Some(grid) = grids.iter_mut().find(|grid| grid.id == id) {
+            grid.heights = Some(heights.to_vec());
+            grid.water = water.map(<[u8]>::to_vec);
+        }
+    }
+
     /// Use the standard room definition also used to mount saved objects.
     pub(crate) fn movement_location(
         &self,

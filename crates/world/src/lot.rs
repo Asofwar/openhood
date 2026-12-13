@@ -58,6 +58,22 @@ impl LotScene {
         &self.world
     }
 
+    /// Update the ground lattice without replacing the level or its actors.
+    pub fn set_ground_heights(&mut self, size: [u32; 2], heights: &[f32]) -> Result<()> {
+        let mut lot = self
+            .root
+            .and_then(|root| self.world.get_mut::<Lot>(root))
+            .context("no open lot")?;
+        ensure!(
+            lot.size == size
+                && heights.len() == lot.terrain.heights.len()
+                && heights.iter().all(|v| v.is_finite()),
+            "invalid ground update"
+        );
+        lot.terrain.heights.copy_from_slice(heights);
+        Ok(())
+    }
+
     /// Publishes one character snapshot atomically. A later interpolation of the same tick is allowed.
     pub fn publish_character(&mut self, frame: CharacterFrame) -> Result<()> {
         let lot = self

@@ -438,6 +438,7 @@ pub struct OpenLot {
     wall_cutaway_focus: Option<[f32; 3]>,
     lot_extent: [f32; 2],
     terrain_elevation: Option<TerrainElevation>,
+    terrain_update: terrain_update::TerrainUpdate,
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
     terrain: GpuMesh,
@@ -1385,6 +1386,7 @@ fn prepare_open_lot(
     if installed_settings.is_some() {
         start.projection = LotProjection::Installed(installed_camera);
     }
+    let terrain_update = terrain_update::TerrainUpdate::new(lot.size, lot.cell_size, floor_holes);
     let mut levels = lot.levels;
     levels.sort_by(|a, b| a.elevation.total_cmp(&b.elevation).then(a.id.cmp(&b.id)));
     let expected_missing = if is_demo {
@@ -1408,6 +1410,7 @@ fn prepare_open_lot(
         wall_cutaway_focus: None,
         lot_extent: [width, depth],
         terrain_elevation,
+        terrain_update,
         title,
         levels,
         start,
@@ -1931,6 +1934,7 @@ mod created_models;
 mod indicators;
 mod photo;
 mod picking;
+mod terrain_update;
 pub use super::objects::ClockPose;
 pub use created_models::CreatedModel;
 pub use indicators::SlotModel;

@@ -304,6 +304,29 @@ pub(crate) fn active_package() -> Result<Option<Arc<Package>>> {
     Ok(mounted.as_ref().map(|world| Arc::clone(&world.package)))
 }
 
+/// Publish related grid edits in a single snapshot. Concurrent readers may
+/// finish on their previous snapshot without locking or remapping the file.
+#[cfg(native_stubs)]
+pub(crate) fn replace_grids(
+    previous: &Arc<Package>,
+    edits: impl IntoIterator<Item = (Tgi, Vec<u8>)>,
+) -> Result<()> {
+    let mut mounted = SAVED_WORLD
+        .lock()
+        .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
+    let world = mounted.as_mut().context("no mounted world")?;
+    ensure!(Arc::ptr_eq(previous, &world.package), "stale grid edit");
+    let replacements = edits
+        .into_iter()
+        .map(|(key, bytes)| {
+            let index = *world.entries.get(&key).context("missing edited resource")?;
+            Ok((index, bytes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    world.package = Arc::new(previous.with_replacements(replacements)?);
+    Ok(())
+}
+
 /// Remove only a key from the live travel database. In-flight reads own their data.
 #[cfg(native_stubs)]
 pub(crate) fn delete_photo(key: &Tgi) -> bool {
