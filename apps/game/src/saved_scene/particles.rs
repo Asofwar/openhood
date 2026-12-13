@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     io::{self, Write},
@@ -11,8 +12,9 @@ use oh_render::preview::{
     PreparedTexture, SceneLight,
 };
 use oh_scriptcore::particle_frame::{
-    ParticlePacketV1, ParticlePacketV2, SetParticleViewV1, VisitParticleFrameV1,
-    VisitParticleFrameV2, SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2,
+    ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, SetParticleViewV1, VisitParticleFrameV1,
+    VisitParticleFrameV2, VisitParticleFrameV3, SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2,
+    SYMBOL_V3,
 };
 use oh_ui::lot_data::viewer::OpenLot;
 
@@ -29,19 +31,23 @@ pub(super) struct Source {
 enum Reader {
     V1(VisitParticleFrameV1),
     V2(VisitParticleFrameV2),
+    V3(VisitParticleFrameV3),
 }
 
 impl Source {
     pub(super) fn load(library: &libloading::Library) -> Result<Self> {
         // SAFETY: the ScriptCore DLL defines these versioned function signatures.
         unsafe {
-            let reader = match library.get::<VisitParticleFrameV2>(SYMBOL_V2) {
-                Ok(visitor) => Reader::V2(*visitor),
-                Err(_) => Reader::V1(
+            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV3>(SYMBOL_V3) {
+                Reader::V3(*visitor)
+            } else if let Ok(visitor) = library.get::<VisitParticleFrameV2>(SYMBOL_V2) {
+                Reader::V2(*visitor)
+            } else {
+                Reader::V1(
                     *library
                         .get::<VisitParticleFrameV1>(SYMBOL_V1)
                         .context("find the live particle frame visitor")?,
-                ),
+                )
             };
             let set_view = library
                 .get::<SetParticleViewV1>(SET_VIEW_SYMBOL_V1)
@@ -58,6 +64,7 @@ pub(super) struct SceneParticles {
     telemetry: FrameTelemetry,
     reported_states: BTreeSet<(bool, bool, bool, bool)>,
     traced_lots: BTreeSet<u64>,
+    traced_lights: BTreeSet<(u64, u64, &'static str)>,
 }
 
 #[derive(Default)]
@@ -89,12 +96,20 @@ impl SceneParticles {
         });
         let trace = *TRACE && !self.traced_lots.contains(&lot_id);
         let light = projection::exterior_light(camera, light);
+        let rigs = RefCell::new(BTreeMap::new());
         let projection = Projection {
             camera_axes: ParticleVelocityBasis::camera_axes(camera)?,
             forward: camera.direction().into(),
             local_vector: &|v| lot.world_vector_to_lot(v),
-            light_at: &|position| {
-                light.filter(|_| lot.uses_minspec_exterior_particle_light(position))
+            light_at: &|position, parent| {
+                if parent == 0 {
+                    return light.filter(|_| lot.uses_minspec_exterior_particle_light(position));
+                }
+                // Resolve each rig once per frame, including a pending model or light.
+                rigs.borrow_mut()
+                    .entry(parent)
+                    .or_insert_with(|| projection::attached_light(lot, parent, light))
+                    .0
             },
         };
         let Some(frame) = Frame::read(
@@ -114,6 +129,16 @@ impl SceneParticles {
             unsupported: frame.unsupported,
             unresolved: frame.unresolved_emitters,
         };
+        if *TRACE {
+            for (parent, (_, state)) in rigs.into_inner() {
+                if self.traced_lights.insert((lot_id, parent, state)) {
+                    let _ = writeln!(
+                        io::stdout().lock(),
+                        "PARTICLE_LIGHT lot={lot_id:016X} parent={parent:016X} state={state}"
+                    );
+                }
+            }
+        }
         if !frame.traced.is_empty() && self.traced_lots.insert(lot_id) {
             let mut out = io::stdout().lock();
             for ((owner, texture, supported), count) in &frame.traced {
@@ -185,6 +210,7 @@ impl Frame {
         let count = match reader {
             Reader::V1(read) => read(Some(visit), context),
             Reader::V2(read) => read(Some(visit_v2), context),
+            Reader::V3(read) => read(Some(visit_v3), context),
         };
         if let Some(error) = collector.error {
             return Err(error);
@@ -208,7 +234,7 @@ extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V1 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(packet, None)
+        state.push(packet, None, 0)
     });
 }
 
@@ -216,7 +242,15 @@ extern "C" fn visit_v2(context: *mut c_void, packet: *const ParticlePacketV2) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V2 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(&packet.base, Some(packet))
+        state.push(&packet.base, Some(packet), 0)
+    });
+}
+
+extern "C" fn visit_v3(context: *mut c_void, packet: *const ParticlePacketV3) {
+    receive(context, |state| {
+        // SAFETY: the synchronous visitor borrows this V3 packet for one call.
+        let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
+        state.push(&packet.base.base, Some(&packet.base), packet.attached_to)
     });
 }
 
@@ -235,14 +269,19 @@ fn receive(context: *mut c_void, push: impl FnOnce(&mut Collector<'_>) -> Result
 }
 
 impl Collector<'_> {
-    fn push(&mut self, packet: &ParticlePacketV1, v2: Option<&ParticlePacketV2>) -> Result<()> {
+    fn push(
+        &mut self,
+        packet: &ParticlePacketV1,
+        v2: Option<&ParticlePacketV2>,
+        parent: u64,
+    ) -> Result<()> {
         if packet.lot_id != 0 && self.lot_id != packet.lot_id {
             return Ok(());
         }
         let Some(position) = (self.local_position)(packet.position, packet.lot_id == 0) else {
             return Ok(());
         };
-        let draw = self.projection.project(packet, v2, position)?;
+        let draw = self.projection.project(packet, v2, position, parent)?;
         if self.trace {
             *self
                 .frame
@@ -304,14 +343,14 @@ impl Collector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oh_scriptcore::particle_frame::{ParticleVisitorV1, ParticleVisitorV2};
+    use oh_scriptcore::particle_frame::{ParticleVisitorV1, ParticleVisitorV2, ParticleVisitorV3};
 
     fn projection() -> Projection<'static> {
         Projection {
             camera_axes: [[-1., 0., 0.], [0., 1., 0.]],
             forward: glam::Vec3::NEG_Z,
             local_vector: &|v| v,
-            light_at: &|_| None,
+            light_at: &|_, _| None,
         }
     }
 
@@ -430,6 +469,44 @@ mod tests {
     }
 
     #[test]
+    fn v3_lights_an_entire_attached_group_by_its_parent_even_across_room_boundaries() -> Result<()>
+    {
+        extern "C" fn mixed(visitor: Option<ParticleVisitorV3>, context: *mut c_void) -> isize {
+            let visit = visitor.expect("test visitor");
+            let pixels = [11, 22, 33, 44];
+            let mut packet = ParticlePacketV3 {
+                base: ParticlePacketV2 {
+                    base: sprite(&pixels),
+                    velocity: [0.; 3],
+                    velocity_stretch: 0.,
+                    align_mode: 0,
+                    emitter_axes: [[1., 0., 0.], [0., 1., 0.]],
+                },
+                attached_to: 0x1_0000_0002,
+            };
+            packet.base.base.flags = 0;
+            visit(context, &packet);
+            packet.base.base.position = [8., -1., 7.];
+            visit(context, &packet);
+            packet.attached_to = 2;
+            visit(context, &packet);
+            3
+        }
+        let projection = Projection {
+            light_at: &|_, parent| (parent == 0x1_0000_0002).then_some([0.1, 0.2, 0.3]),
+            ..projection()
+        };
+        let frame = Frame::read(Reader::V3(mixed), 1, true, projection, &|p, _| Some(p))?
+            .context("expected an available V3 frame")?;
+        assert_eq!(frame.unsupported, 1);
+        assert_eq!(frame.sprites.len(), 2);
+        for sprite in frame.sprites {
+            assert_eq!(sprite.light, Some([0.1, 0.2, 0.3]));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn v2_projects_velocity_and_rotates_the_local_frame_without_translation() -> Result<()> {
         let pixels = [255; 4];
         let mut packet = ParticlePacketV2 {
@@ -441,12 +518,12 @@ mod tests {
         };
         let projection = Projection {
             local_vector: &|v| glam::Vec3::new(v.z, v.y, -v.x),
-            light_at: &|p| (p[0] > 0.).then_some([0.2, 0.4, 0.8]),
+            light_at: &|p, _| (p[0] > 0.).then_some([0.2, 0.4, 0.8]),
             ..projection()
         };
         packet.base.flags = 0;
         let project = |packet: &ParticlePacketV2, x| {
-            projection.project(&packet.base, Some(packet), [x, 0., 0.])
+            projection.project(&packet.base, Some(packet), [x, 0., 0.], 0)
         };
         assert!(project(&packet, -1.)?.is_none());
         let lit = project(&packet, 1.)?.context("exterior light")?;

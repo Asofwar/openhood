@@ -193,7 +193,7 @@ pub(crate) fn snapshot<T>(owner: u32, mut select: impl FnMut(u64, &State) -> Opt
 
 /// Borrow the outfit of a loaded Sim without keeping the registry locked
 /// while evaluating the character's bone adjustments and animation.
-#[cfg(all(test, native_stubs))]
+#[cfg(native_stubs)]
 pub(crate) fn built_model(owner: u32, guid: u64) -> Option<Arc<Model>> {
     let models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
     let registry = models.as_ref().filter(|r| r.owner == owner)?;

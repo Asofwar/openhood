@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use oh_dbpf::Tgi;
 
 mod model;
+pub mod pose;
 pub use model::with_model;
 
 /// Key in native type, group and instance order. All zeroes denote no resource.

@@ -436,6 +436,32 @@ impl LotLightingJob {
         room.applied.as_ref()?.ambient
     }
 
+    /// Room number and sunny flag for the sector under a model's centre in
+    /// solver space. A centre on either diagonal belongs to the Z sector,
+    /// including the exact centre, which belongs to the negative Z sector.
+    pub fn object_light_room(&self, level: usize, [x, z]: [f32; 2]) -> Option<(u32, bool)> {
+        let level = self.levels.get(level)?;
+        let [width, depth] = level.input.size;
+        if !(0.0..width as f32).contains(&x) || !(0.0..depth as f32).contains(&z) {
+            return None;
+        }
+        let index = z as usize * width as usize + x as usize;
+        let cell = level.floor.get(index)?.as_ref()?;
+        let [dx, dz] = [x.fract() - 0.5, z.fract() - 0.5];
+        let sector = if dx.abs() > dz.abs() {
+            if dx > 0. {
+                1
+            } else {
+                3
+            }
+        } else if dz > 0. {
+            2
+        } else {
+            0
+        };
+        Some((cell.cell.rooms[sector], cell.sunny[sector]))
+    }
+
     /// Minimum shader light at a model's centre in solver space, once the room
     /// has been applied. The owner id distinguishes a lamp from the objects it lights.
     pub fn object_light(
@@ -853,6 +879,31 @@ mod tests {
             occluders: Vec::new(),
             clusters: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn object_light_uses_the_owners_floor_and_sector_before_the_first_solve() {
+        let mut bottom = level(-1, [5; 4]);
+        bottom.cells[1] = None;
+        let job = LotLightingJob::new(
+            vec![bottom, level(1, [0, 7, 4, 3])],
+            &BTreeSet::from([7]),
+            1,
+            true,
+            0,
+        );
+        let below = job.level_index(-1).unwrap();
+        let above = job.level_index(1).unwrap();
+        assert_eq!(job.object_light_room(below, [0.8, 0.5]), Some((5, false)));
+        assert_eq!(job.object_light_room(below, [1.8, 0.5]), None);
+        assert_eq!(job.object_light_room(above, [0.8, 0.5]), Some((7, true)));
+        assert_eq!(job.object_light_room(above, [0.5, 0.5]), Some((0, true)));
+        assert_eq!(job.object_light_room(above, [0.25, 0.75]), Some((4, false)));
+        assert_eq!(job.object_light_room(above, [0.1, 0.5]), Some((3, false)));
+        assert_eq!(job.object_light_room(above, [-0.1, 0.5]), None);
+        assert_eq!(job.object_light_room(above, [0.5, f32::NAN]), None);
+        assert_eq!(job.object_light_room(above, [0.5, 2.0]), None);
+        assert_eq!(job.object_light_room(2, [0.5, 0.5]), None);
     }
 
     #[test]

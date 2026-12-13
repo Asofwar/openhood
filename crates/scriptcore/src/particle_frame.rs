@@ -52,6 +52,18 @@ pub type ParticleVisitorV2 = extern "C" fn(*mut c_void, *const ParticlePacketV2)
 pub type VisitParticleFrameV2 = extern "C" fn(Option<ParticleVisitorV2>, *mut c_void) -> isize;
 pub const SYMBOL_V2: &[u8] = b"openhood_visit_particle_frame_v2\0";
 
+/// V2 with the scene object that supplies the light rig. Zero for sprites
+/// without a slot attachment. The effect's own ID remains in the V1 prefix.
+#[repr(C)]
+pub struct ParticlePacketV3 {
+    pub base: ParticlePacketV2,
+    pub attached_to: u64,
+}
+
+pub type ParticleVisitorV3 = extern "C" fn(*mut c_void, *const ParticlePacketV3);
+pub type VisitParticleFrameV3 = extern "C" fn(Option<ParticleVisitorV3>, *mut c_void) -> isize;
+pub const SYMBOL_V3: &[u8] = b"openhood_visit_particle_frame_v3\0";
+
 /// Publishes world-space eye XYZ and forward XYZ for the next live Swarm step.
 /// Returns one if the active reader accepted a finite, nonzero direction.
 pub type SetParticleViewV1 = extern "C" fn(f32, f32, f32, f32, f32, f32) -> i32;

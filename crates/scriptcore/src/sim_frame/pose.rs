@@ -1,0 +1,216 @@
+//! Evaluate one snapshot of a Sim's animation controllers in model space.
+//! The CLIP cursor comes from the controller, including paused and held poses.
+
+use std::borrow::Cow;
+
+use anyhow::{ensure, Context, Result};
+use oh_anim::{Clip, Playback, Pose, Skeleton, Transform};
+use oh_dbpf::Tgi;
+use oh_formats::{clip, morphs::BoneDelta, rig, types};
+
+use super::SimSampleV1;
+
+/// Load the skeleton named by Animation, retaining the original joint order.
+pub fn load_skeleton<'a>(
+    key: Tgi,
+    read: impl FnOnce(Tgi) -> Result<Cow<'a, [u8]>>,
+) -> Result<Skeleton> {
+    ensure!(key.type_id == types::RIG, "invalid Sim rig {key}");
+    Skeleton::from_rig(&rig::parse(&read(key)?)?)
+}
+
+/// Evaluate the same layered pose for both the renderer and bone attachments.
+/// `Pose::world` contains model-space transforms, while `Pose::skinning`
+/// applies their inverse bind transforms for the weighted mesh.
+pub fn sample_pose<'a>(
+    skeleton: &Skeleton,
+    samples: &[SimSampleV1],
+    adjustments: &[(BoneDelta, f32)],
+    read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+) -> Result<Pose> {
+    let mut local: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
+    for group in samples.chunk_by(|a, b| a.priority == b.priority) {
+        let mut layer = Layer::new(&local);
+        for sample in group {
+            let key = Tgi {
+                type_id: types::CLIP,
+                group: sample.clip_group,
+                instance: sample.clip_instance,
+            };
+            let bytes = read(key)?;
+            let clip = Clip::from_resource(clip::parse(&bytes)?, skeleton)
+                .with_context(|| format!("bind animation {key}"))?;
+            let mut next = local.clone();
+            clip.sample_onto(skeleton, sample.seconds, Playback::Clamp, &mut next)?;
+            let mask = sample
+                .mask
+                .key()
+                .map(|key| {
+                    ensure!(
+                        key.type_id == types::TRACK_MASK,
+                        "unexpected animation mask {key}"
+                    );
+                    Ok::<_, anyhow::Error>(clip::parse_track_mask(&read(key)?)?)
+                })
+                .transpose()?;
+            layer.add(&next, sample.weight, mask.as_deref())?;
+        }
+        layer.apply(&mut local);
+    }
+    skeleton.apply_bone_morphs(
+        local,
+        adjustments.iter().map(|(delta, weight)| (delta, *weight)),
+    )
+}
+
+/// Mix both sides of a crossfade at a given priority before compositing the
+/// result over lower priorities. A masked-out joint retains its previous pose.
+struct Layer {
+    pose: Vec<Transform>,
+    coverage: Vec<f32>,
+}
+
+impl Layer {
+    fn new(base: &[Transform]) -> Self {
+        Self {
+            pose: base.to_vec(),
+            coverage: vec![0.; base.len()],
+        }
+    }
+
+    fn add(&mut self, pose: &[Transform], weight: f32, mask: Option<&[f32]>) -> Result<()> {
+        ensure!((0. ..=1.).contains(&weight), "invalid animation weight");
+        ensure!(
+            pose.len() == self.pose.len() && mask.map_or(true, |values| values.len() == pose.len()),
+            "animation mask and skeleton have different sizes"
+        );
+        for (index, &next) in pose.iter().enumerate() {
+            let contribution = weight * mask.map_or(1., |values| values[index]);
+            if contribution > 0. {
+                self.coverage[index] += contribution;
+                let alpha = contribution / self.coverage[index];
+                self.pose[index] = blend(self.pose[index], next, alpha);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(self, base: &mut [Transform]) {
+        for ((joint, target), coverage) in base.iter_mut().zip(self.pose).zip(self.coverage) {
+            *joint = blend(*joint, target, coverage.min(1.));
+        }
+    }
+}
+
+fn blend(a: Transform, b: Transform, alpha: f32) -> Transform {
+    if alpha == 0. {
+        return a;
+    }
+    if alpha == 1. {
+        return b;
+    }
+    Transform {
+        translation: a.translation.lerp(b.translation, alpha),
+        rotation: a.rotation.slerp(b.rotation, alpha),
+        scale: a.scale.lerp(b.scale, alpha),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn linear_clip() -> Result<(Skeleton, Vec<u8>)> {
+        let skeleton = Skeleton::from_json(
+            br#"{"version":1,"joints":[
+                {"id":1,"name":"root"},
+                {"id":2,"name":"base","parent":1,"rest":{"translation":[0,1,0]}},
+                {"id":3,"name":"anchor","parent":2,"rest":{"translation":[0,0.5,0]}}
+            ]}"#,
+        )?;
+        // A two-key linear translation on the last joint, from 0 to 4 at one second.
+        let mut body = Vec::from(*b"_pilC3S_");
+        for word in [2u32, 0, 1f32.to_bits(), 2, 1, 0, 56, 76, 48, 54] {
+            body.extend(word.to_le_bytes());
+        }
+        body.extend(b"pose\0\0\0\0");
+        for word in [
+            76u32,
+            3,
+            0,
+            4f32.to_bits(),
+            0x0112_0002,
+            0,
+            0,
+            1,
+            1023 << 10,
+        ] {
+            body.extend(word.to_le_bytes());
+        }
+        let mut bytes = vec![0; 56];
+        bytes[8..12].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes[12..16].copy_from_slice(&44u32.to_le_bytes());
+        bytes.extend(body);
+        Ok((skeleton, bytes))
+    }
+
+    #[test]
+    fn model_and_skinning_matrices_share_clip_time_and_bone_delta() -> Result<()> {
+        let (skeleton, bytes) = linear_clip()?;
+        let adjustments = [(
+            BoneDelta {
+                hash: 3,
+                translation: [0., 0.25, 0.],
+                rotation: [0.; 4],
+                scale: [0.; 3],
+            },
+            0.5,
+        )];
+        let slot = skeleton.slot(3).unwrap();
+        for (seconds, y) in [(0.25, 2.125), (0.75, 4.125)] {
+            let samples = [SimSampleV1 {
+                clip_group: 2,
+                clip_instance: 0x1_0000_0001,
+                seconds,
+                weight: 1.,
+                ..Default::default()
+            }];
+            let pose = sample_pose(&skeleton, &samples, &adjustments, |key| {
+                assert_eq!(
+                    (key.type_id, key.group, key.instance),
+                    (types::CLIP, 2, 0x1_0000_0001)
+                );
+                Ok(Cow::Borrowed(bytes.as_slice()))
+            })?;
+            assert_eq!(pose.world()[slot].w_axis.y, y);
+            assert_eq!(pose.skinning()[slot].w_axis.y, y - 1.5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn crossfade_then_partial_mask_retains_lower_layer() -> Result<()> {
+        let mut local = [Transform::default(); 3];
+        let pose = |x, angle: f32| {
+            let mut joint = Transform::default();
+            joint.translation.x = x;
+            (joint.rotation.y, joint.rotation.w) = (angle * 0.5).sin_cos();
+            [joint; 3]
+        };
+        let mut transition = Layer::new(&local);
+        transition.add(&pose(1., 0.), 0.75, None)?;
+        transition.add(&pose(5., 1.), 0.25, None)?;
+        transition.apply(&mut local);
+        assert!((local[0].translation.x - 2.).abs() < 1e-6);
+        assert!(local[0]
+            .rotation
+            .abs_diff_eq(pose(0., 0.25)[0].rotation, 1e-6));
+        let mut layer = Layer::new(&local);
+        assert!(layer.add(&pose(7., 0.), 1., Some(&[1., 1.])).is_err());
+        assert!(layer.add(&pose(7., 0.), f32::NAN, None).is_err());
+        layer.add(&pose(10., 0.), 1., Some(&[0., 0.25, 1.]))?;
+        layer.apply(&mut local);
+        assert_eq!(local.map(|joint| joint.translation.x), [2., 4., 10.]);
+        Ok(())
+    }
+}

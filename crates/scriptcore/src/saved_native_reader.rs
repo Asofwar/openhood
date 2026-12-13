@@ -3074,6 +3074,7 @@ pub(crate) fn process_sound_completions() {
             reader.world.advance_material_blends(seconds);
             target_lost = camera::update_follow(reader);
             zoom_event = camera::map::advance(reader, seconds);
+            swarm::attachment::refresh(reader);
             let global = reader.global_object_group;
             let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
             let on_lot = |position: [f32; 3]| {

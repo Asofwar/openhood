@@ -14,11 +14,47 @@ pub struct NativeSlotFrame {
     pub matrix: [[f32; 4]; 3],
     /// Nonzero when this slot follows a named animation bone.
     pub bone_hash: u32,
-    /// Current model-space bone frame when the saved animator is at rest.
+    /// Current model-space frame, initially available for a resting animator.
     pub resting_bone_frame: Option<[[f32; 4]; 3]>,
 }
 
 impl NativeObjects {
+    /// Refresh a named attachment from its parent's current model-space pose.
+    /// Leave the frame alone for an unrelated animator and clear it if the
+    /// requested pose cannot be supplied. A held pose does not change the world.
+    pub fn update_effect_bone(
+        &mut self,
+        guid: u64,
+        update: impl FnOnce(u64, u32, &mut Option<Affine>),
+    ) {
+        let Some(child) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.dynamic.get(&h))
+        else {
+            return;
+        };
+        let Some(parent) = self
+            .world
+            .get::<NativeObjectState>(child.entity)
+            .and_then(|object| object.transform?.parent)
+        else {
+            return;
+        };
+        let Some(mut slot) = self.world.get_mut::<NativeSlotFrame>(child.entity) else {
+            return;
+        };
+        if slot.bone_hash == 0 {
+            return;
+        }
+        let mut current = slot.resting_bone_frame;
+        update(parent.guid, slot.bone_hash, &mut current);
+        let current = current.filter(finite_matrix);
+        if slot.resting_bone_frame != current {
+            slot.resting_bone_frame = current;
+            self.bump_revision();
+        }
+    }
+
     /// Stops using the rest pose for slots whose parent has started animation.
     pub fn invalidate_resting_attachment_bones(&mut self, parent: u64) {
         self.bump_revision();
