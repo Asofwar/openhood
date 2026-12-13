@@ -12,6 +12,7 @@ struct LiveClock {
     last_frame: Instant,
     horizon: u64,
     pending_seconds: f32,
+    shader_seconds: f32,
     // None while a callback can reenter the bridge, or after a failed delivery.
     routed_through: Option<u64>,
 }
@@ -41,6 +42,7 @@ impl GameTime {
             last_frame: now,
             horizon,
             pending_seconds: 0.0,
+            shader_seconds: 0.,
             routed_through: Some(horizon),
         });
         true
@@ -62,7 +64,11 @@ impl GameTime {
             .min(MAX_FRAME_SECONDS);
         live.last_frame = now;
         if !self.paused && self.scale > 0.0 {
-            live.pending_seconds += seconds * self.scale;
+            let interval = seconds * self.scale;
+            // The frame shader clock uses the continuous scaled interval.
+            // The scheduler quantizes and limits its own backlog separately.
+            live.shader_seconds = (live.shader_seconds + interval) % 50_000.;
+            live.pending_seconds += interval;
             let due = (live.pending_seconds * TICK_SECONDS.recip()) as u32;
             if due >= MAX_PENDING_TICKS {
                 live.pending_seconds = MAX_PENDING_TICKS as f32 * TICK_SECONDS;
@@ -160,6 +166,11 @@ pub(crate) fn paused() -> i8 {
     i8::from(state().paused)
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn shader_seconds() -> f32 {
+    state().live.as_ref().map_or(0., |time| time.shader_seconds)
+}
+
 /// Anchors the live clock to a published scheduler tick after scene activation.
 #[no_mangle]
 pub extern "system" fn oh_saved_clock_start(horizon: u64) -> i32 {
@@ -183,6 +194,23 @@ mod tests {
     use super::*;
     use oh_scripthost::scheduler::FirstPermit;
     use std::time::Duration;
+
+    #[test]
+    fn shader_time_uses_the_scaled_interval_before_tick_rounding_and_wraps() {
+        let mut time = GameTime::new();
+        let start = Instant::now();
+        assert!(time.start(99, start));
+        time.scale = 2.;
+        assert_eq!(time.next_frame(start + Duration::from_millis(10)), Some(99));
+        assert_eq!(time.live.as_ref().unwrap().shader_seconds, 0.02);
+        time.paused = true;
+        time.next_frame(start + Duration::from_secs(5));
+        assert_eq!(time.live.as_ref().unwrap().shader_seconds, 0.02);
+        time.live.as_mut().unwrap().shader_seconds = 49_999.875;
+        time.paused = false;
+        time.next_frame(start + Duration::from_millis(5125));
+        assert_eq!(time.live.as_ref().unwrap().shader_seconds, 0.125);
+    }
 
     #[test]
     fn a_second_frame_cannot_overwrite_a_pending_interval() {

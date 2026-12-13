@@ -463,6 +463,7 @@ pub struct OpenLot {
     objects: LotObjects,
     assets: AssetServer,
     object_gpu: LotObjectGpu,
+    indicators: indicators::Indicators,
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
@@ -1435,6 +1436,7 @@ fn prepare_open_lot(
         objects,
         assets,
         object_gpu,
+        indicators: indicators::Indicators::default(),
         individual_object_draws: false,
         probe_yaw: world_heading.unwrap_or_default(),
         houseboat,
@@ -1926,10 +1928,12 @@ fn read_live_paint(
 }
 
 mod created_models;
+mod indicators;
 mod photo;
 mod picking;
 pub use super::objects::ClockPose;
 pub use created_models::CreatedModel;
+pub use indicators::SlotModel;
 pub use photo::PhotoView;
 use picking::Surface;
 pub use picking::{SceneHit, SceneHitKind};
@@ -2782,8 +2786,14 @@ impl OpenLot {
                 .chain(loading.then_some(Duration::from_millis(32)))
                 .min()
         });
-        let has_reflection_probe =
-            captured_probe.is_some() || self.object_gpu.has_reflection_probe();
+        let fallback = self.object_gpu.reflection_probe();
+        let has_reflection_probe = captured_probe.is_some() || fallback.is_some();
+        let mut indicators = if live && exterior && has_reflection_probe {
+            self.indicators.draws(selected)
+        } else {
+            Vec::new()
+        };
+        indicators.retain(|draw| draw.visible(camera));
         let (prepared, prepared_casters) = self.object_gpu.prepare_with_terrain_shadow(
             gpu,
             preview,
@@ -2877,13 +2887,20 @@ impl OpenLot {
             objects: Some(instances),
         };
         let probe = exterior_probe.map(|probe| &probe.target);
-        let timing = renderer.draw_with_particles(
+        let timing = renderer.draw_with_effects(
             gpu,
             preview,
             target,
             (camera, self.probe_yaw, probe, terrain_shadow),
             &batches,
-            (options.light, particles),
+            (
+                options.light,
+                oh_render::preview::SceneEffects {
+                    particles,
+                    indicators: &indicators,
+                    fallback: fallback.as_deref(),
+                },
+            ),
         )?;
         self.picking
             .submit(gpu, preview, (camera, target.size, probe), &batches)?;
@@ -2914,7 +2931,7 @@ impl OpenLot {
             over_budget: prepared.stats.omitted_by_budget,
             pending_resources: metrics.pending,
             object_nodes_pending: detail_roots(&self.levels, self.lot_lighting_lowest_level)
-                .any(|id| frame.pending_levels.contains(&id)),
+                .any(|id| frame.pending_levels.contains(&id) || self.indicators.pending(id)),
             next_animation_frame: frame
                 .next_animation_frame()
                 .into_iter()
@@ -2926,6 +2943,10 @@ impl OpenLot {
             issues: self.structure_issues.clone(),
             ..Default::default()
         };
+        if live && exterior {
+            self.indicators
+                .report(&mut status.issues, has_reflection_probe);
+        }
         if !has_reflection_probe {
             status.issues.extend(
                 frame

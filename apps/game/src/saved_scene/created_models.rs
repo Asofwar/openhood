@@ -3,14 +3,51 @@ use std::ffi::c_void;
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
-use oh_scriptcore::model_frame::{CreatedModelV1, VisitModelFrameV1};
-use oh_ui::lot_data::viewer::CreatedModel;
+use oh_scriptcore::model_frame::{
+    CreatedModelV1, SlotModelV1, VisitModelFrameV1, VisitSlotModelsV1,
+};
+use oh_ui::lot_data::viewer::{CreatedModel, SlotModel};
 
 pub(super) fn load(library: &libloading::Library) -> Result<VisitModelFrameV1> {
     // SAFETY: the saved-world library owns this typed export for the whole frame loop.
     let visit = unsafe { library.get::<VisitModelFrameV1>(b"oh_saved_visit_model_frame_v1") }
         .context("find the created model frame visitor")?;
     Ok(*visit)
+}
+
+pub(super) fn load_slots(library: &libloading::Library) -> Result<VisitSlotModelsV1> {
+    // SAFETY: The visitor has the same lifetime as the other frame exports.
+    let visit = unsafe { library.get::<VisitSlotModelsV1>(b"oh_saved_visit_slot_models_v1") }
+        .context("find the actor slot model visitor")?;
+    Ok(*visit)
+}
+
+pub(super) fn read_slots(visit: VisitSlotModelsV1, lot: u64) -> Result<Vec<SlotModel>> {
+    let mut nodes = Vec::<SlotModel>::new();
+    let count = visit(lot, Some(collect_slot), (&mut nodes as *mut Vec<_>).cast());
+    ensure!(
+        usize::try_from(count).ok() == Some(nodes.len()),
+        "actor slot model frame unavailable or incomplete"
+    );
+    Ok(nodes)
+}
+
+extern "system" fn collect_slot(context: *mut c_void, node: *const SlotModelV1) {
+    // SAFETY: read_slots owns the vector. The pointer is valid until this callback returns.
+    let (nodes, node) = unsafe { (&mut *context.cast::<Vec<SlotModel>>(), *node) };
+    nodes.push(SlotModel {
+        actor: node.actor,
+        guid: node.guid,
+        key: Tgi {
+            type_id: node.type_id,
+            group: node.group,
+            instance: node.instance,
+        },
+        world: node.world,
+        level: node.level,
+        argb: node.argb,
+        shader_seconds: node.shader_seconds,
+    });
 }
 
 pub(super) fn read(visit: VisitModelFrameV1, lot: u64) -> Result<Vec<CreatedModel>> {
@@ -45,6 +82,46 @@ extern "system" fn collect(context: *mut c_void, node: *const CreatedModelV1) {
 mod tests {
     use super::*;
     use oh_scriptcore::model_frame::ModelSinkV1;
+
+    #[test]
+    fn slot_model_keeps_its_parent_tint_and_shader_clock() -> Result<()> {
+        use oh_scriptcore::model_frame::SlotModelSinkV1;
+        extern "system" fn visit(
+            lot: u64,
+            sink: Option<SlotModelSinkV1>,
+            context: *mut c_void,
+        ) -> i32 {
+            let node = SlotModelV1 {
+                actor: u64::MAX - 2,
+                guid: u64::MAX - 5,
+                instance: 17,
+                group: 1,
+                type_id: oh_formats::types::VPXY,
+                world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [3., 5., 7.]],
+                level: -1,
+                argb: 0xff12_34ef,
+                shader_seconds: 5.25,
+            };
+            sink.unwrap()(context, &node);
+            if lot == 9 {
+                1
+            } else {
+                -1
+            }
+        }
+        let slots = read_slots(visit, 9)?;
+        assert_eq!(slots.len(), 1);
+        let slot = slots[0];
+        assert_eq!((slot.guid, slot.actor), (u64::MAX - 5, u64::MAX - 2));
+        assert_eq!(slot.world[3], [3., 5., 7.]);
+        assert_eq!(slot.key.instance, 17);
+        assert_eq!(
+            (slot.level, slot.argb, slot.shader_seconds),
+            (-1, 0xff12_34ef, 5.25)
+        );
+        assert!(read_slots(visit, 10).is_err());
+        Ok(())
+    }
 
     #[test]
     fn copies_full_model_identity_pose_and_visibility_and_rejects_a_partial_visitor() -> Result<()>

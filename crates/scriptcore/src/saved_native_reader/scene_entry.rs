@@ -3,7 +3,7 @@
 use anyhow::{anyhow, ensure, Context, Result};
 
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
-use crate::model_frame::CreatedModelV1;
+use crate::model_frame::{CreatedModelV1, SlotModelV1};
 
 pub(crate) struct Receivers {
     pub(crate) audio: bool,
@@ -159,6 +159,50 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV1>> {
         })
         .collect::<Vec<_>>();
     nodes.sort_unstable_by_key(|node| node.guid);
+    Some(nodes)
+}
+
+/// A saved child can have neither a Location nor a lot manager. Visit slot
+/// links of visible actors on this lot instead of scanning all world objects.
+pub(crate) fn slot_models(lot: u64) -> Option<Vec<SlotModelV1>> {
+    let shader_seconds = crate::game_time::shader_seconds();
+    let readers = READERS.lock().ok()?;
+    let mut nodes = Vec::new();
+    let Some(reader) = &readers.active else {
+        return Some(nodes);
+    };
+    let world = &reader.world;
+    let actors = crate::sim_models::snapshot(reader.handle, |id, _| {
+        let at = location(reader, id)?;
+        (at.lot == lot && visible(reader, id)).then_some((id, at.level))
+    });
+    for (actor, level) in actors {
+        for child in world.children(actor) {
+            let guid = child.guid;
+            if !child.spatial.model || child.spatial.sim || !visible(reader, guid) {
+                continue;
+            }
+            let key = match reader.visual_bindings.get(&guid) {
+                Some(super::VisualBinding::RefreshPrimary) => child.catalog,
+                Some(super::VisualBinding::Unresolved) => None,
+                _ => world.saved_model_source(guid),
+            };
+            let (Some(key), Some(pose)) = (key, world.world_pose(guid)) else {
+                continue;
+            };
+            nodes.push(SlotModelV1 {
+                actor,
+                guid,
+                instance: key.instance,
+                type_id: key.type_id,
+                group: key.group,
+                level,
+                argb: world.visual_argb(guid).unwrap_or(u32::MAX),
+                shader_seconds,
+                world: [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+            });
+        }
+    }
     Some(nodes)
 }
 

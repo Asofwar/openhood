@@ -87,6 +87,7 @@ struct LiveSceneSources {
     scene_draw: extern "system" fn() -> i32,
     sims: oh_scriptcore::sim_frame::VisitSimFrameV2,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV1,
+    slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particles: particles::Source,
     pick: pick::Source,
     focus: GetLotFocusV1,
@@ -141,6 +142,7 @@ impl LiveSceneSources {
             scene_draw,
             sims: sims::load(library)?,
             created_models: created_models::load(library)?,
+            slot_models: created_models::load_slots(library)?,
             particles,
             pick: pick::Source::load(library)?,
             focus,
@@ -849,11 +851,10 @@ impl SavedSceneRenderer {
             .lots
             .get_mut(&lot_id)
             .context("requested saved lot is unavailable")?;
-        let created = live
+        let mut created = live
             .map(|(sources, _)| created_models::read(sources.created_models, lot_id))
             .transpose()?
             .unwrap_or_default();
-        lot.set_created_models(&self.device, &created)?;
         let poses = match live {
             Some((sources, Some(seconds))) => clocks::read(sources.clocks, lot_id, seconds)?,
             _ => Vec::new(),
@@ -894,6 +895,13 @@ impl SavedSceneRenderer {
                 .as_deref()
                 .and_then(window::Viewport::selected_actor),
         )?;
+        let mut slots = live
+            .map(|(sources, _)| created_models::read_slots(sources.slot_models, lot_id))
+            .transpose()?
+            .unwrap_or_default();
+        slots.retain(|slot| sims.particle_anchors.contains_key(&slot.actor));
+        lot.set_slot_models(&self.device, &self.preview, &slots, &mut created)?;
+        lot.set_created_models(&self.device, &created)?;
         let (target, camera, view) = if let Some(viewport) = &mut viewport {
             viewport.prepare(lot, pose, focus)?
         } else {

@@ -693,6 +693,12 @@ impl NativeObjects {
             .get(self.entity_for_handle(self.handle_for_guid(owner)?)?)
     }
 
+    /// Current packed modulation color of the object's VisualState.
+    pub fn visual_argb(&self, owner: u64) -> Option<u32> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        Some(self.world.get::<Appearance>(entity)?.visual?.argb)
+    }
+
     /// Re-register an existing model with the default scene at the next frame.
     /// A queued message belongs to this entity only, even if its GUID is reused.
     pub fn queue_model_scene_entry(&mut self, owner: u64) -> bool {
