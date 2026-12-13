@@ -42,16 +42,16 @@ pub(crate) unsafe fn find_good_location(
     start: [f32; 3],
     direction: i32,
     initial: i32,
-    _facings: u32,
+    facings: u32,
     flags: u32,
-    _room: i32,
-    _platform: i32,
+    room: i32,
+    platform: i32,
     check: *mut c_void,
-    _ignored: *mut c_void,
+    ignored: *mut c_void,
     point: *mut c_void,
     angle: *mut c_void,
     world_only: bool,
-    _scale: i32,
+    scale: i32,
     radius: f32,
 ) -> i8 {
     let request = mounted::Request {
@@ -62,6 +62,13 @@ pub(crate) unsafe fn find_good_location(
         flags,
         world_only,
         radius,
+        lot: mounted::LotOptions {
+            facings,
+            room,
+            platform,
+            has_ignored: !ignored.is_null(),
+            scale,
+        },
     };
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let result = mounted::find(request, package.as_deref(), |[x, y, z], facing| {

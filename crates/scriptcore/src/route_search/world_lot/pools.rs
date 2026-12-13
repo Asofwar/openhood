@@ -169,7 +169,7 @@ impl LotView {
                 .covers_sector(tile, base, mask, true))
     }
 
-    pub(super) fn curved_pool(&self, point: LotPoint, above: i32) -> Result<bool, Unsupported> {
+    pub(crate) fn curved_pool(&self, point: LotPoint, above: i32) -> Result<bool, Unsupported> {
         let base = above.wrapping_sub(1);
         let tile = [point.x, point.z].map(|v| i32::from(v.floor() as i32 as i8));
         if self.layer(base).is_none()

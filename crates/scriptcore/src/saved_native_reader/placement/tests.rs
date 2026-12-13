@@ -23,6 +23,7 @@ fn rejected_world_points_do_not_require_the_objects_slope_or_collision_data() {
                 direction: -1,
                 initial: -1,
                 flags: 0x14,
+                lot: Default::default(),
                 world_only: false,
                 radius: 10_000_000.,
             };
@@ -140,6 +141,7 @@ fn mounted_probes(obstacles: bool) -> Vec<[f32; 3]> {
             direction: -1,
             initial: -1,
             flags: 0x594,
+            lot: Default::default(),
             world_only: true,
             radius: 10_000_000.,
         };

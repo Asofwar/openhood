@@ -29,6 +29,7 @@ pub(crate) const AREA_ROUTING: u32 = 0x2;
 struct AreaShape {
     points: Vec<[f32; 2]>,
     level: i8,
+    intersection: u32,
     surface_attributes: u32,
 }
 
@@ -83,6 +84,7 @@ impl FootprintState {
                     .map(|area| AreaShape {
                         points: area.points.clone(),
                         level: area.level_offset,
+                        intersection: area.intersection,
                         surface_attributes: area.surface_attributes,
                     })
                     .collect(),
@@ -222,13 +224,25 @@ impl FootprintState {
         any
     }
 
+    /// An intersection exemption on any active placement area applies
+    /// to the owner's preliminary whole-tile check.
+    #[cfg(native_stubs)]
+    pub(crate) fn allows_tile_overlap(&self) -> bool {
+        const ACTIVE_PLACEMENT: u32 = AREA_ENABLED | 1;
+        self.lists.iter().any(|list| {
+            list.shapes.iter().zip(&list.states).any(|(shape, flags)| {
+                flags & ACTIVE_PLACEMENT == ACTIVE_PLACEMENT && shape.intersection & 4 != 0
+            })
+        })
+    }
+
     /// Both lists are queried with all required bits in their current flags.
     /// The signed floor offset belongs to the area.
     pub(crate) fn placement_outlines(
         &self,
         level_delta: i32,
         mask: u32,
-    ) -> impl Iterator<Item = &[[f32; 2]]> {
+    ) -> impl Iterator<Item = (&[[f32; 2]], u32)> {
         self.lists.iter().flat_map(move |list| {
             list.shapes
                 .iter()
@@ -237,7 +251,7 @@ impl FootprintState {
                     (!shape.points.is_empty()
                         && level_delta == i32::from(shape.level)
                         && flags & mask == mask)
-                        .then_some(shape.points.as_slice())
+                        .then_some((shape.points.as_slice(), shape.intersection))
                 })
         })
     }
@@ -365,11 +379,11 @@ mod tests {
                 .unwrap();
         assert_eq!(
             state.placement_outlines(-1, 5).collect::<Vec<_>>(),
-            [outline.points.as_slice()]
+            [(outline.points.as_slice(), 0)]
         );
         assert_eq!(
             state.placement_outlines(1, 5).collect::<Vec<_>>(),
-            [slot.points.as_slice()]
+            [(slot.points.as_slice(), 0)]
         );
         assert_eq!(state.placement_outlines(0, 5).count(), 0);
         assert_eq!(state.placement_outlines(255, 5).count(), 0);

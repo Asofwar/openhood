@@ -78,7 +78,7 @@ impl LotView {
     }
 
     /// Convert a local position to world X/Z, including points outside the lot.
-    pub(super) fn world_xz(&self, [x, z]: [f32; 2]) -> [f32; 2] {
+    pub(crate) fn world_xz(&self, [x, z]: [f32; 2]) -> [f32; 2] {
         [
             self.origin[0] + (self.sin * z + self.cos * x),
             self.origin[2] + (-self.sin * x + self.cos * z),
@@ -246,7 +246,7 @@ impl LotView {
         ))
     }
 
-    pub(super) fn floor_at(
+    pub(crate) fn floor_at(
         &self,
         point: LotPoint,
         level: i32,
@@ -433,6 +433,31 @@ impl LotView {
             return Ok(false);
         }
         self.deck.is_deck([x, z], level)
+    }
+
+    /// A small centred placement covers all four sectors of a tile.
+    #[cfg(native_stubs)]
+    pub(crate) fn placement_floor(&self, tile: [i32; 2], level: i32) -> Result<bool, Unsupported> {
+        let Some(layer) = self.layer(level) else {
+            return Ok(false);
+        };
+        let mask = lot::floors::FloorMask::parse(self.mask.as_deref().ok_or(Unsupported)?)
+            .map_err(|_| Unsupported)?;
+        if mask.sectors(tile, layer).ok_or(Unsupported)? & 15 != 15 {
+            return Ok(false);
+        }
+        if level == 0 {
+            return Ok(true);
+        }
+        let patterns =
+            lot::floors::FloorPatterns::parse(self.patterns.as_deref().ok_or(Unsupported)?)
+                .map_err(|_| Unsupported)?;
+        for sector in 0..4 {
+            if patterns.pattern(tile, layer, sector).ok_or(Unsupported)? == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The catalog product kind shared by every sector at the foundation level.

@@ -1,0 +1,313 @@
+use super::super::{mounted, Unsupported};
+use crate::{
+    route_search::geometry::tests::Fixture,
+    save_resource_scope::mount_saved_world,
+    saved_native_reader::{SavedNativeReader, READERS, TEST_WORLD},
+    saved_world_routing::routing_fixture,
+};
+use oh_dbpf::{Package, PackageWriter, Tgi};
+use oh_formats::{lot, lot_routing, types};
+use oh_world::native_objects::{
+    NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects, NativeSpatialComponents,
+    NativeTransform,
+};
+use std::sync::Arc;
+
+const LOT: u64 = 73;
+const DEFINITION: Tgi = Tgi {
+    type_id: types::OBJD,
+    group: 0,
+    instance: 101,
+};
+
+fn words(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn package() -> (Arc<Package>, lot_routing::LotPlacement) {
+    let mut writer = PackageWriter::new();
+    let key = |type_id, group| Tgi {
+        type_id,
+        group,
+        instance: LOT,
+    };
+    let mut desc = 69u16.to_le_bytes().to_vec();
+    desc.extend([0; 36]);
+    desc.extend(words(&[0, 5f32.to_bits(), 0, 0, 6, 4, 0, 0]));
+    desc.extend([0; 63]);
+    writer.add(key(types::LDES, 0), &desc, false).unwrap();
+    let mut floor = words(&[1, 7, 5, 1]);
+    floor.extend(words(&[0; 35]));
+    writer
+        .add(lot::floors::height_grid_key(LOT), &floor, false)
+        .unwrap();
+    let mut mask = words(&[1, 6, 4, 1]);
+    mask.extend([15; 24]);
+    mask[16 + 2 * 4] = 0;
+    writer
+        .add(lot::floors::floor_mask_key(LOT), &mask, false)
+        .unwrap();
+    for (kind, room) in [(2, 9i16), (3, 17i16)] {
+        let mut grid = words(&[1, 6, 4, 1]);
+        grid.extend(room.to_le_bytes().repeat(4 * 24));
+        writer
+            .add(lot::rooms::definition_key(LOT, kind), &grid, false)
+            .unwrap();
+    }
+    let wall = words(&[
+        1,
+        0,
+        7,
+        5,
+        0,
+        0,
+        0,
+        2,
+        1,
+        2f32.to_bits(),
+        1f32.to_bits(),
+        0,
+        2,
+        3f32.to_bits(),
+        2f32.to_bits(),
+        0,
+        1,
+        0,
+        1,
+        1,
+        1,
+        0,
+        2,
+        0,
+    ]);
+    writer
+        .add(key(types::LOT_WALL, 0x002e_7b1e), &wall, false)
+        .unwrap();
+    let mut geometry = Fixture::on_floor(0);
+    let obstacle = geometry.shape(3, 6, 8, 1., 0);
+    let traversable = geometry.shape(3, 9, 1, 1., 0);
+    geometry.leaf(0, &[(obstacle, 1 << 18), (traversable, 1 << 29)]);
+    let bytes = geometry.bytes();
+    writer
+        .add(key(types::LOT_LOCATION, 0), &bytes, false)
+        .unwrap();
+    let placement = lot_routing::parse(&bytes).unwrap().placement();
+    // An empty catalog header, no materials or keys, ordinary Sim placement flags.
+    let mut body = vec![0; 66];
+    body.extend(words(&[2, 0, 0x1c, 0, 0]));
+    body.extend([0; 38]);
+    let mut definition = words(&[0x15, 4 + body.len() as u32, 0]);
+    definition.extend(body);
+    let profile = oh_formats::objd::routing(&definition).unwrap();
+    assert_eq!((profile.object_flags, profile.movement_flags), (2, 0x1c));
+    writer.add(DEFINITION, &definition, false).unwrap();
+    (
+        Arc::new(Package::from_bytes(writer.finish().unwrap()).unwrap()),
+        placement,
+    )
+}
+
+fn request() -> mounted::Request {
+    mounted::Request {
+        object: 7,
+        start: [1.5, 5., 1.5],
+        direction: -1,
+        initial: -1,
+        flags: 0x14,
+        lot: mounted::LotOptions {
+            facings: 1,
+            ..Default::default()
+        },
+        world_only: false,
+        radius: 5.,
+    }
+}
+
+fn with_lot(run: impl FnOnce(&Package)) {
+    use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
+    use oh_formats::footprint::{Area, Footprint};
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (package, lot) = package();
+    let _resources = mount_saved_world(package.clone(), None, None).unwrap();
+    let mut routing = routing_fixture(7, false);
+    routing.lots.push(lot);
+    routing.portal_locks.insert(LOT, false);
+    let sim = NativeObjectState {
+        guid: 7,
+        group: 2,
+        group_origin: [0.; 3],
+        group_heading: 0.,
+        destination_frame: Some(NativeGroupFrame::default()),
+        spatial: NativeSpatialComponents {
+            sim: true,
+            model: true,
+            steering: true,
+            ..Default::default()
+        },
+        lighting_dimmer: None,
+        sacs: false,
+        audio: false,
+        catalog: Some(DEFINITION),
+        preset: None,
+        visual: None,
+        slot_resource: None,
+        managed_record: Some(1),
+        transform: Some(NativeTransform {
+            position: [8., 5., 6.],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        }),
+        location: Some(NativeLocation {
+            flags: 0,
+            x: 8.,
+            z: 6.,
+            level: i32::MAX,
+        }),
+    };
+    let furniture = NativeObjectState {
+        guid: 8,
+        group: LOT,
+        spatial: NativeSpatialComponents {
+            footprint: true,
+            ..Default::default()
+        },
+        catalog: None,
+        managed_record: None,
+        location: Some(NativeLocation {
+            flags: 0,
+            x: 1.,
+            z: 0.,
+            level: 0,
+        }),
+        transform: Some(NativeTransform {
+            position: [1., 0., 0.],
+            ..sim.transform.unwrap()
+        }),
+        ..sim.clone()
+    };
+    let _mount = SavedNativeReader::mount(
+        NativeObjects::from_saved([sim, furniture]).unwrap(),
+        [],
+        vec![],
+        2,
+        vec![],
+        Default::default(),
+        Some(routing),
+    )
+    .unwrap();
+    let area = |name, flags, intersection, x| Area {
+        name,
+        priority: 0,
+        flags,
+        intersection,
+        surface_type: 1,
+        extra_mask: None,
+        surface_attributes: 0,
+        level_offset: 0,
+        height: None,
+        bounds: [x, 0.3, x + 0.1, 0.6],
+        points: vec![[x, 0.3], [x + 0.1, 0.3], [x + 0.1, 0.6], [x, 0.6]],
+    };
+    let resource = Footprint {
+        version: 6,
+        areas: vec![
+            area(1, 1, 0, 0.05),
+            area(2, 1, 4, 0.45),
+            area(3, 1, 0, 0.45),
+        ],
+        slots: vec![],
+    };
+    let state = FootprintState::created([None; 2], [Some(&resource), None]).unwrap();
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .footprints
+        .insert(8, ObjectFootprint::Loaded(state));
+    run(&package);
+}
+
+#[test]
+fn skip_route_obstacle_diagonal_wall_and_floor_hole_before_validation() {
+    with_lot(|package| {
+        let mut calls = vec![];
+        let result = mounted::find(request(), Some(package), |point, angle| {
+            assert!(READERS.try_lock().is_ok());
+            calls.push((point, angle));
+            Ok(calls.len() == 2)
+        });
+        assert_eq!(result, Ok(Some(([0.5, 5., 0.5], 0.))));
+        assert_eq!(calls, [([1.5, 5., 0.5], 0.), ([0.5, 5., 0.5], 0.)]);
+    });
+}
+
+#[test]
+fn mismatched_anchor_and_unsupported_queries_have_different_outcomes() {
+    with_lot(|package| {
+        let mut query = request();
+        query.object = 8;
+        assert_eq!(
+            mounted::find(query, Some(package), |_, _| unreachable!()),
+            Err(Unsupported)
+        );
+        let mut query = request();
+        query.flags |= 2;
+        query.lot.room = 13;
+        assert_eq!(
+            mounted::find(query, Some(package), |_, _| unreachable!()),
+            Ok(None)
+        );
+        let mut query = request();
+        query.lot.has_ignored = true;
+        assert_eq!(
+            mounted::find(query, Some(package), |_, _| unreachable!()),
+            Err(Unsupported)
+        );
+    });
+}
+
+#[test]
+fn a_traversable_centre_can_still_block_the_placement_outline() {
+    with_lot(|package| {
+        let search = |flags| {
+            let mut query = request();
+            query.start = [4., 5., 2.];
+            query.radius = 0.;
+            query.flags = flags;
+            mounted::find(query, Some(package), |_, _| Ok(true))
+        };
+        assert_eq!(search(4), Ok(Some(([4.5, 5., 2.5], 0.))));
+        assert_eq!(search(0x14), Ok(None));
+    });
+}
+
+#[test]
+fn one_exempt_area_relaxes_the_tile_test_but_not_the_other_areas_at_the_centre() {
+    use crate::saved_native_reader::footprints::ObjectFootprint;
+    with_lot(|package| {
+        let enable = |name| {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get_mut(&8) else {
+                unreachable!()
+            };
+            assert!(state.enable(name, true));
+        };
+        let first = || {
+            mounted::find(request(), Some(package), |_, _| Ok(true))
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        enable(1);
+        assert_eq!(first(), [0.5, 5., 0.5]);
+        enable(2);
+        assert_eq!(first(), [1.5, 5., 0.5]);
+        enable(3);
+        assert_eq!(first(), [0.5, 5., 0.5]);
+    });
+}

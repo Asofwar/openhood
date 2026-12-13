@@ -12,13 +12,20 @@ type Point = [f32; 2];
 struct Area {
     points: Vec<Point>,
     bounds: [f32; 4],
+    intersection: u32,
+}
+
+#[derive(Default, Clone)]
+struct Projection {
+    tile_exempt: bool,
+    areas: Vec<Area>,
 }
 
 #[derive(Clone)]
 pub(in crate::route_search) struct Placement {
     owner: u64,
     flags: u32,
-    areas: Vec<Area>,
+    projection: Projection,
 }
 
 type Floor = Result<Vec<Placement>, Unsupported>;
@@ -36,10 +43,8 @@ impl LotGrids {
     }
 }
 
-/// The component keeps whole thousandths of a turn. The scale and its
-/// inverse are stored independently, both as single-precision values.
-fn lot_angle([_, axis, _, w]: [f32; 4], heading: f32) -> f32 {
-    let angle = if w.abs() <= 1. {
+fn yaw([_, axis, _, w]: [f32; 4]) -> f32 {
+    if w.abs() <= 1. {
         let angle = 2. * w.acos();
         if 1. - w * w >= 1. / 65536. && axis < 0. {
             -angle
@@ -48,8 +53,13 @@ fn lot_angle([_, axis, _, w]: [f32; 4], heading: f32) -> f32 {
         }
     } else {
         0.
-    };
-    ((angle - heading) * f32::from_bits(0x431f_27aa)).round_ties_even()
+    }
+}
+
+/// The component keeps whole thousandths of a turn. The scale and its
+/// inverse are stored independently, both as single-precision values.
+fn lot_angle(rotation: [f32; 4], heading: f32) -> f32 {
+    ((yaw(rotation) - heading) * f32::from_bits(0x431f_27aa)).round_ties_even()
         * f32::from_bits(0x3bcd_e32f)
 }
 
@@ -95,6 +105,51 @@ fn project(points: &[Point], [x, z]: Point, angle: f32, [u, v]: Point) -> Vec<Po
 }
 
 impl SavedSearchWorld<'_> {
+    /// A placed object stores compact yaw relative to its own lot. When
+    /// moving from a different group the search uses the world pose directly.
+    #[cfg(native_stubs)]
+    pub(crate) fn placement_angle(
+        &self,
+        object: u64,
+        lot: u64,
+        heading: f32,
+    ) -> Result<f32, Unsupported> {
+        let state = self
+            .objects
+            .handle_for_guid(object)
+            .and_then(|handle| self.objects.get(handle))
+            .ok_or(Unsupported)?;
+        let location = state.location.ok_or(Unsupported)?;
+        let group = self
+            .reader
+            .and_then(|r| r.locations.get(&object))
+            .map_or(state.group, |p| p.lot);
+        let Some(transform) = self
+            .objects
+            .saved_world_transform(object)
+            .or_else(|| state.world_transform())
+        else {
+            return Ok(0.);
+        };
+        Ok(if group == lot && location.level != i32::MAX {
+            lot_angle(transform.rotation, heading)
+        } else {
+            yaw(transform.rotation) - heading
+        })
+    }
+
+    /// Read the specified definition at a lot-local corner or centre.
+    #[cfg(native_stubs)]
+    pub(crate) fn placement_room(
+        &self,
+        lot: u64,
+        level: i32,
+        point: Point,
+        kind: u32,
+    ) -> Result<u16, Unsupported> {
+        self.grids(lot)?.region(kind, point, level)
+    }
+
     #[cfg(native_stubs)]
     fn diagonal_pivot(&self, object: u64, flags: u32) -> Result<Point, Unsupported> {
         let Some(catalog) = self.catalog(object)? else {
@@ -134,7 +189,7 @@ impl SavedSearchWorld<'_> {
         level: i32,
         mask: u32,
         registered_only: bool,
-    ) -> Result<Vec<Vec<Point>>, Unsupported> {
+    ) -> Result<Projection, Unsupported> {
         use crate::{footprints, saved_native_reader::footprints::ObjectFootprint};
         let reader = self.reader.ok_or(Unsupported)?;
         let Some(state) = self
@@ -142,14 +197,14 @@ impl SavedSearchWorld<'_> {
             .handle_for_guid(object)
             .and_then(|h| self.objects.get(h))
         else {
-            return Ok(vec![]);
+            return Ok(Projection::default());
         };
         let Some(location) = state.location.filter(|loc| loc.level != i32::MAX) else {
-            return Ok(vec![]);
+            return Ok(Projection::default());
         };
         let delta = level.wrapping_sub(location.level);
         if i8::try_from(delta).is_err() {
-            return Ok(vec![]);
+            return Ok(Projection::default());
         }
         let pending;
         let footprint = match reader.footprints.get(&object) {
@@ -157,7 +212,7 @@ impl SavedSearchWorld<'_> {
                 if registered_only && !saved.registered
                     || !saved.states.iter().flatten().any(|f| f & mask == mask)
                 {
-                    return Ok(vec![]);
+                    return Ok(Projection::default());
                 }
                 pending = footprints::load(saved.clone())
                     .map_err(|_| Unsupported)?
@@ -171,15 +226,15 @@ impl SavedSearchWorld<'_> {
                 &pending
             }
             Some(ObjectFootprint::Loaded(data)) => data,
-            None if !state.spatial.footprint => return Ok(vec![]),
+            None if !state.spatial.footprint => return Ok(Projection::default()),
             None | Some(ObjectFootprint::Unavailable) => return Err(Unsupported),
         };
         if registered_only && !footprint.registered {
-            return Ok(vec![]);
+            return Ok(Projection::default());
         }
         let mut areas = footprint.placement_outlines(delta, mask).peekable();
         if areas.peek().is_none() {
-            return Ok(vec![]);
+            return Ok(Projection::default());
         }
         let angle = if location.flags & 0x80 != 0 {
             footprint.angle.unwrap_or(0.)
@@ -205,9 +260,19 @@ impl SavedSearchWorld<'_> {
         } else {
             [0.; 2]
         };
-        Ok(areas
-            .map(|points| project(points, [location.x, location.z], angle, offset))
-            .collect())
+        Ok(Projection {
+            tile_exempt: !state.spatial.sim && footprint.allows_tile_overlap(),
+            areas: areas
+                .filter_map(|(points, intersection)| {
+                    let points = project(points, [location.x, location.z], angle, offset);
+                    Some(Area {
+                        bounds: bounds(&points)?,
+                        points,
+                        intersection,
+                    })
+                })
+                .collect(),
+        })
     }
 
     pub(in crate::route_search) fn placement_outlines(
@@ -216,11 +281,26 @@ impl SavedSearchWorld<'_> {
         level: i32,
         mask: u32,
     ) -> Result<Vec<Vec<Point>>, Unsupported> {
+        Ok(self
+            .projection(object, level, mask, false)?
+            .areas
+            .into_iter()
+            .map(|area| area.points)
+            .collect())
+    }
+
+    fn projection(
+        &self,
+        object: u64,
+        level: i32,
+        mask: u32,
+        registered_only: bool,
+    ) -> Result<Projection, Unsupported> {
         #[cfg(native_stubs)]
         if self.reader.is_some() {
-            return self.placed_areas(object, level, mask, false);
+            return self.placed_areas(object, level, mask, registered_only);
         }
-        let _ = (level, mask);
+        let _ = (level, mask, registered_only);
         if self
             .objects
             .handle_for_guid(object)
@@ -229,7 +309,7 @@ impl SavedSearchWorld<'_> {
         {
             Err(Unsupported)
         } else {
-            Ok(vec![])
+            Ok(Projection::default())
         }
     }
 
@@ -270,24 +350,12 @@ impl SavedSearchWorld<'_> {
             } else {
                 0
             };
-            #[cfg(native_stubs)]
-            let outlines = self.placed_areas(state.guid, level, 5, true)?;
-            #[cfg(not(native_stubs))]
-            let outlines = self.placement_outlines(state.guid, level, 5)?;
-            let areas: Vec<_> = outlines
-                .into_iter()
-                .filter_map(|points| {
-                    Some(Area {
-                        bounds: bounds(&points)?,
-                        points,
-                    })
-                })
-                .collect();
-            if !areas.is_empty() {
+            let projection = self.projection(state.guid, level, 5, true)?;
+            if !projection.areas.is_empty() {
                 result.push(Placement {
                     owner: state.guid,
                     flags,
-                    areas,
+                    projection,
                 });
             }
         }
@@ -300,7 +368,7 @@ impl SavedSearchWorld<'_> {
         polygon: &[Point],
         level: i32,
     ) -> Result<Vec<u32>, Unsupported> {
-        self.intersections(lot, polygon, level, true, |p| p.flags)
+        self.intersections(lot, polygon, level, true, |p, _| Ok(Some(p.flags)))
     }
 
     /// Portal checks observe every registered placement, irrespective of OBJD.
@@ -310,7 +378,40 @@ impl SavedSearchWorld<'_> {
         polygon: &[Point],
         level: i32,
     ) -> Result<Vec<u64>, Unsupported> {
-        self.intersections(lot, polygon, level, false, |p| p.owner)
+        self.intersections(lot, polygon, level, false, |p, _| Ok(Some(p.owner)))
+    }
+
+    /// The early tile test exempts a whole object. Once the facing is known
+    /// each area is compared separately against the Sim's actual outline.
+    #[cfg(native_stubs)]
+    pub(crate) fn sim_placement_blocked(
+        &self,
+        lot: u64,
+        polygon: &[Point],
+        level: i32,
+        whole_tile: bool,
+    ) -> Result<bool, Unsupported> {
+        let hits = self.intersections(lot, polygon, level, false, |object, area| {
+            if whole_tile {
+                return Ok((!object.projection.tile_exempt).then_some(()));
+            }
+            let mask = area.intersection;
+            if mask & 4 != 0 {
+                return Ok(None);
+            }
+            if mask & 0x300 != 0 {
+                let catalog = self.catalog(object.owner)?.ok_or(Unsupported)?;
+                if mask & 0x100 != 0
+                    && (catalog.object_flags & 0x10_0000 != 0
+                        || catalog.build_categories & 0x4000_010a != 0)
+                    || mask & 0x200 != 0 && catalog.build_categories & 4 != 0
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(()))
+        })?;
+        Ok(!hits.is_empty())
     }
 
     fn intersections<T>(
@@ -319,7 +420,7 @@ impl SavedSearchWorld<'_> {
         polygon: &[Point],
         level: i32,
         categories_only: bool,
-        select: impl Fn(&Placement) -> T,
+        select: impl Fn(&Placement, &Area) -> Result<Option<T>, Unsupported>,
     ) -> Result<Vec<T>, Unsupported> {
         let limits = bounds(polygon).ok_or(Unsupported)?;
         if !self.grids(lot)?.touches_grid(limits, level) {
@@ -331,16 +432,18 @@ impl SavedSearchWorld<'_> {
             .or_insert_with(|| self.collect_placements(lot, level, categories_only))
             .as_ref()
             .map_err(|_| Unsupported)?;
-        Ok(objects
-            .iter()
-            .filter(|object| {
-                object
-                    .areas
-                    .iter()
-                    .any(|a| overlap(polygon, limits, &a.points, a.bounds))
-            })
-            .map(select)
-            .collect())
+        let mut hits = Vec::new();
+        for object in objects {
+            for area in &object.projection.areas {
+                if overlap(polygon, limits, &area.points, area.bounds) {
+                    if let Some(hit) = select(object, area)? {
+                        hits.push(hit);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(hits)
     }
 }
 
@@ -360,17 +463,24 @@ mod tests {
         let area = Area {
             bounds: bounds(&body).unwrap(),
             points: body,
+            intersection: 0,
         };
         let mut placed = vec![
             Placement {
                 owner: 5,
                 flags: 0x10000,
-                areas: vec![area.clone(), area.clone()],
+                projection: Projection {
+                    tile_exempt: false,
+                    areas: vec![area.clone(), area.clone()],
+                },
             },
             Placement {
                 owner: 6,
                 flags: 0x40000,
-                areas: vec![area.clone()],
+                projection: Projection {
+                    tile_exempt: false,
+                    areas: vec![area.clone()],
+                },
             },
         ];
         world
@@ -381,7 +491,10 @@ mod tests {
         placed.push(Placement {
             owner: 7,
             flags: 0,
-            areas: vec![area],
+            projection: Projection {
+                tile_exempt: false,
+                areas: vec![area],
+            },
         });
         world
             .candidate

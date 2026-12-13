@@ -27,7 +27,9 @@ impl Square {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Probe {
+pub(crate) enum Probe<'a> {
+    /// Counterclockwise convex placement outline in lot coordinates.
+    Convex(&'a [[f32; 2]]),
     Rect {
         min: [f32; 2],
         max: [f32; 2],
@@ -43,7 +45,7 @@ pub(crate) enum Probe {
     },
 }
 
-impl Probe {
+impl Probe<'_> {
     pub(crate) fn rect(min: [f32; 2], max: [f32; 2]) -> Self {
         Self::Rect { min, max }
     }
@@ -65,6 +67,25 @@ impl Probe {
         let half = square.side * 0.5;
         let [x, z] = square.min.map(|v| f64::from(v) + f64::from(half));
         match self {
+            Self::Convex(polygon) => {
+                let Some([min_x, min_z, max_x, max_z]) =
+                    crate::route_search::planner::world_grid::bounds(polygon)
+                else {
+                    return false;
+                };
+                if !Self::rect([min_x, min_z], [max_x, max_z]).touches(square) {
+                    return false;
+                }
+                // In addition to the two box axes test the outward normal
+                // of each edge. A shared corner still intersects the box.
+                let half = f64::from(half);
+                super::contours::edges(polygon).all(|([bx, bz], [ax, az])| {
+                    let dx = f64::from(bx - ax);
+                    let dz = f64::from(bz - az);
+                    (x - f64::from(ax)) * dz - (z - f64::from(az)) * dx
+                        <= half * (dx.abs() + dz.abs())
+                })
+            }
             Self::Rect { min, max } => {
                 let [sx, sz] = square.min;
                 max[0] >= sx
@@ -412,6 +433,22 @@ mod tests {
         assert!(!Probe::rect([8.01, 8.], [9., 9.]).touches(tile));
         assert_eq!(Probe::rect([1., 2.], [1., 2.]).mask(tile), 0x30300);
         assert_eq!(Probe::rect([2.1, 4.1], [2.9, 4.9]).mask(tile), 1 << 34);
+    }
+
+    #[test]
+    fn a_convex_placement_does_not_fill_the_corners_of_its_bounding_box() {
+        let polygon = [[2.5, 1.6], [3.4, 2.5], [2.5, 3.4], [1.6, 2.5]];
+        let tile = Square {
+            min: [0.; 2],
+            side: 8.,
+        };
+        let mask = Probe::Convex(&polygon).mask(tile);
+        assert_eq!(mask, (1 << 10) | (7 << 17) | (1 << 26));
+        let larger = [[2.5, 1.1], [3.9, 2.5], [2.5, 3.9], [1.1, 2.5]];
+        assert_eq!(
+            Probe::Convex(&larger).mask(tile),
+            (7 << 9) | (7 << 17) | (7 << 25)
+        );
     }
 
     #[test]

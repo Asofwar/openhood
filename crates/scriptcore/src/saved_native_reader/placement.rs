@@ -5,6 +5,9 @@ use crate::route_plan::Unsupported;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod interop;
+mod lot;
+#[cfg(native_stubs)]
+mod lot_mounted;
 #[cfg(native_stubs)]
 mod mounted;
 #[cfg(native_stubs)]
