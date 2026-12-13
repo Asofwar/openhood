@@ -37,7 +37,27 @@ fn fixture() -> Vec<u8> {
 }
 
 fn read(bytes: Vec<u8>) -> Result<[u32; 3]> {
-    palette(&section(&mut Cursor::new(bytes), Palette::Builder)?)
+    palette(&section(&mut Cursor::new(bytes), Section::ReadOnly)?.bytes)
+}
+
+#[test]
+fn installed_sections_keep_the_preferred_base_and_bound_initialized_data() -> Result<()> {
+    let mut image = fixture();
+    image[116..120].copy_from_slice(&0x1200_0000_u32.to_le_bytes());
+    let data = &mut image[TABLE + 40..];
+    data[..8].copy_from_slice(b".data\0\0\0");
+    data[8..12].copy_from_slice(&4096_u32.to_le_bytes());
+    data[12..16].copy_from_slice(&0x3000_u32.to_le_bytes());
+    data[36..40].copy_from_slice(&0xc000_0040_u32.to_le_bytes());
+    let result = section(&mut Cursor::new(&image), Section::Data)?;
+    assert_eq!(result.address, 0x1200_3000);
+    assert_eq!(result.bytes, image[DATA..]);
+    assert!(section(&mut Cursor::new(&image), Section::ReadOnly).is_err());
+    image[116..120].copy_from_slice(&0xffff_cff0_u32.to_le_bytes());
+    assert!(section(&mut Cursor::new(&image), Section::Data).is_err());
+    image[116..120].copy_from_slice(&0xffff_fff0_u32.to_le_bytes());
+    assert!(section(&mut Cursor::new(&image), Section::Data).is_err());
+    Ok(())
 }
 
 #[test]
@@ -52,7 +72,7 @@ fn legacy_palette_requires_unique_aligned_colors_matching_the_builder() -> Resul
     }
     let lookup = |bytes: &[u8]| {
         legacy_palette(
-            &section(&mut Cursor::new(bytes), Palette::LegacyOutfit)?,
+            &section(&mut Cursor::new(bytes), Section::Text)?.bytes,
             builder,
         )
     };

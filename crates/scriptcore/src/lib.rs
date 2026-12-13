@@ -150,6 +150,8 @@ mod save_slot;
 #[cfg(any(native_stubs, test))]
 mod weather;
 pub use save_slot::SavedLotSelection;
+#[cfg(native_stubs)]
+mod installed_image;
 #[cfg(any(native_stubs, test))]
 mod lot_walls;
 #[cfg(any(native_stubs, test))]
