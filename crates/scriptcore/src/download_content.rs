@@ -1,0 +1,175 @@
+//! The ID stream shared by DownloadContent and the native object service.
+//! See docs/scriptcore/DownloadContent.md.
+
+use crate::random::ScriptRandom;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    LazyLock,
+};
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod host;
+
+#[cfg(native_stubs)]
+pub(crate) fn generate_guid() -> u64 {
+    SOURCE.next().unwrap_or_else(|| {
+        crate::saved_native_reader::record_unimplemented("DownloadContent_GenerateGUIDImpl");
+        0
+    })
+}
+
+pub(super) fn object_guid(occupied: impl Fn(u64) -> bool) -> Option<u64> {
+    SOURCE.object_guid(occupied)
+}
+
+enum Source {
+    #[cfg(native_stubs)]
+    Live,
+    Measured(AtomicU64),
+}
+
+static SOURCE: LazyLock<Source> = LazyLock::new(|| {
+    // Unit tests always inject the synthetic stream, without host queries.
+    #[cfg(native_stubs)]
+    if !cfg!(test) && crate::random::configured_seed().is_none() {
+        return Source::Live;
+    }
+    Source::measured()
+});
+
+impl Source {
+    fn measured() -> Self {
+        // Preserve the dynamic object sequence used by earlier boot profiles.
+        Self::Measured(AtomicU64::new(0xf000_0000_0000_0000))
+    }
+
+    fn next(&self) -> Option<u64> {
+        match self {
+            #[cfg(native_stubs)]
+            Self::Live => host::next(),
+            Self::Measured(last) => last
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(16))
+                .ok()
+                .map(|v| v + 16),
+        }
+    }
+
+    fn object_guid(&self, occupied: impl Fn(u64) -> bool) -> Option<u64> {
+        loop {
+            let id = self.next()?;
+            if !occupied(id) {
+                return Some(id);
+            }
+            #[cfg(native_stubs)]
+            if matches!(self, Self::Live) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+const TICK_MASK: u64 = (1 << 36) - 1;
+const EPOCH_FILETIME: u64 = 127_805_472_000_000_000; // 2006-01-01 00:00 UTC
+
+struct Clock {
+    epoch: u64,
+    start: u64,
+    overhead: u64,
+    ms_per_count: f32,
+}
+
+impl Clock {
+    fn new(file_time: u64, start: u64, overhead: u64, frequency: u64) -> Self {
+        Self {
+            epoch: file_time.wrapping_sub(EPOCH_FILETIME) / 100_000,
+            start,
+            overhead,
+            ms_per_count: (1000. / frequency as f64) as f32,
+        }
+    }
+
+    fn tick(&self, counter: u64) -> u64 {
+        let count = counter
+            .wrapping_sub(self.start)
+            .saturating_sub(self.overhead)
+            .max(1);
+        // Round the stopwatch to milliseconds before dropping its last digit.
+        let elapsed = (count as f64 * f64::from(self.ms_per_count) + f64::from(0.49999_f32)) as u64;
+        self.epoch.wrapping_add(elapsed / 10) & TICK_MASK
+    }
+}
+
+struct Sequence {
+    tick: u64,
+    ordinal: u16,
+    previous: u64,
+}
+
+impl Sequence {
+    fn new(tick: u64) -> Self {
+        Self {
+            tick,
+            ordinal: 0,
+            previous: 0,
+        }
+    }
+
+    /// A repeated result requires another clock sample. The caller owns the
+    /// separate uniqueness check against existing Sim descriptions.
+    fn advance(&mut self, observed: u64, tag: u16) -> Option<u64> {
+        let tick = observed.min(self.tick + 1);
+        if tick == self.tick {
+            // The counter saturates at 256, but only the low byte is stored.
+            self.ordinal = (self.ordinal + 1).min(256);
+        } else {
+            self.tick = tick;
+            self.ordinal = 0;
+        }
+        let id = (u64::from(tag) << 48) | (u64::from(self.ordinal as u8) << 40) | (tick << 4);
+        if id == self.previous {
+            return None;
+        }
+        self.previous = id;
+        Some(id)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LocalQuery {
+    Numbers,
+    Status(u8),
+}
+
+/// Read only the first successful local adapter status. No addresses escape
+/// this function. A missing or empty address uses a separate MT19937 stream.
+fn machine_tag(
+    mut query: impl FnMut(LocalQuery, &mut [u8]) -> bool,
+    seed: impl FnOnce() -> u32,
+) -> u16 {
+    let mut numbers = [0; 256];
+    if query(LocalQuery::Numbers, &mut numbers) {
+        for &number in &numbers[1..][..usize::from(numbers[0])] {
+            let mut status = [0; 600];
+            if !query(LocalQuery::Status(number), &mut status) {
+                continue;
+            }
+            if status[..6] == [0; 6] {
+                break;
+            }
+            let mut crc = u16::MAX;
+            for &byte in &status[..6] {
+                crc ^= u16::from(byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ if crc & 1 != 0 { 0xa001 } else { 0 };
+                }
+            }
+            return !crc;
+        }
+    }
+    let sample = ScriptRandom::seeded(seed()).next_u32();
+    ((u64::from(sample) * u64::from(u16::MAX)) >> 32) as u16
+}
+
+#[cfg(test)]
+mod tests;

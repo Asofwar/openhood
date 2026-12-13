@@ -45,8 +45,6 @@ pub(super) static TEST_WORLD: Mutex<()> = Mutex::new(());
 static READERS: Mutex<Readers> = Mutex::new(Readers {
     last_slot: 0,
     last_object_slot: 0,
-    #[cfg(any(native_stubs, test))]
-    last_dynamic_guid: 0xf000_0000_0000_0000,
     active: None,
 });
 
@@ -119,8 +117,6 @@ pub(super) fn can_post_load(handle: u32) -> bool {
 struct Readers {
     last_slot: u32,
     last_object_slot: u32,
-    #[cfg(any(native_stubs, test))]
-    last_dynamic_guid: u64,
     active: Option<Reader>,
 }
 
@@ -1937,20 +1933,10 @@ pub(super) fn stage_object(
     let mut readers = READERS
         .lock()
         .map_err(|_| anyhow!("native reader lock was poisoned"))?;
-    let Readers {
-        active,
-        last_dynamic_guid,
-        ..
-    } = &mut *readers;
-    let reader = active.as_mut().context("no saved native world")?;
-    let guid = loop {
-        *last_dynamic_guid = last_dynamic_guid
-            .checked_add(16)
-            .context("dynamic GUIDs exhausted")?;
-        if reader.world.handle_for_guid(*last_dynamic_guid).is_none() {
-            break *last_dynamic_guid;
-        }
-    };
+    let reader = readers.active.as_mut().context("no saved native world")?;
+    let guid =
+        crate::download_content::object_guid(|id| reader.world.handle_for_guid(id).is_some())
+            .context("cannot obtain an unused dynamic object GUID")?;
     let standalone_effect = catalog.type_id == oh_world::native_objects::effect::EFFECT_OBJECT;
     let handle = reader.world.insert_dynamic(NativeObjectState {
         guid,
@@ -6836,7 +6822,14 @@ mod tests {
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
         let appearance =
             oh_world::native_objects::appearance::Appearance::from_catalog(false, false);
+        #[cfg(native_stubs)]
+        let description = crate::download_content::generate_guid();
         let first = stage_object(jazz, None, None, false, appearance)?;
+        #[cfg(native_stubs)]
+        {
+            assert_eq!(first.guid, description + 16);
+            assert_eq!(crate::download_content::generate_guid(), first.guid + 16);
+        }
         #[cfg(native_stubs)]
         let script = CreatedScript {
             class_name: "Sample".into(),
