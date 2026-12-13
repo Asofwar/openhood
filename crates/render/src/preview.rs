@@ -8,14 +8,14 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    FullBrightPart, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, IndicatorDraw,
-    Influence, InstanceBatch, InstanceBuffer, InteriorLightmapPart, MirrorMode, OrbitCamera,
-    PartLighting, ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming,
-    PickSample, PickedGeometry, PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches,
-    SceneEffects, SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneTimes,
-    SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer,
-    TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
-    WorldTerrainNormalMaps, WorldTerrainPaint,
+    BurntFloor, BurntMaterial, BurntVertex, FullBrightPart, GpuCube, GpuFarTerrainAtlas, GpuImage,
+    GpuMaterials, GpuMesh, IndicatorDraw, Influence, InstanceBatch, InstanceBuffer,
+    InteriorLightmapPart, MirrorMode, OrbitCamera, PartLighting, ParticlePass, ParticleSprite,
+    ParticleVelocityBasis, PendingSceneTiming, PickSample, PickedGeometry, PreparedTerrainShadow,
+    PreviewRenderer, RenderTarget, SceneBatches, SceneEffects, SceneInstances, SceneLight,
+    ScenePicker, SceneProbe, SceneRenderer, SceneTimes, SeaMaterialSource, SeaProfile, Skinning,
+    SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame, WorldFarTerrainSource,
+    WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum};

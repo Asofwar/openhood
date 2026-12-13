@@ -11,6 +11,7 @@ use serde_json::Value;
 
 pub mod clock_frame;
 pub mod codegen;
+pub mod floor_marks;
 pub mod lot_focus;
 pub mod lot_terrain;
 pub mod model_frame;

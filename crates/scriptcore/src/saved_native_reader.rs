@@ -3118,6 +3118,9 @@ pub(crate) fn process_sound_completions() {
             let now = std::time::Instant::now();
             let seconds = (now - reader.scene_clock).as_secs_f32();
             reader.world.advance_material_blends(seconds);
+            for grid in reader.floor_features.values_mut() {
+                grid.advance_marks(seconds);
+            }
             target_lost = camera::update_follow(reader);
             zoom_event = camera::map::advance(reader, seconds);
             camera::shake::advance(reader, seconds);

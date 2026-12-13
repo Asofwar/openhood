@@ -358,9 +358,9 @@ mod tests {
                     ..Default::default()
                 },
                 SceneEffects {
-                    particles: None,
                     indicators: draws,
                     fallback: Some(&probe),
+                    ..Default::default()
                 },
             ),
         )?;

@@ -171,3 +171,69 @@ fn legacy_masks_cover_the_whole_tile_and_malformed_modern_masks_fail() -> Result
     assert!(!grid.has([0, 1, -1], 1, 2));
     Ok(())
 }
+
+#[test]
+fn burn_draws_only_on_support_and_survives_cleaning_until_the_fade_finishes() -> Result<()> {
+    let world = std::sync::Arc::new(package(69, -1, true)?);
+    let mut grid = Grid::read(&Lot::read(&world, ID)?)?;
+    // The stored burn is on a hole. A new one is on the only supported ground cell.
+    assert!(grid.burns.frame(&world, ID)?.is_empty());
+    let point = [0, 0, 0];
+    grid.set([1, 1, 0], 2, true, u16::MAX);
+    assert!(grid.burns.frame(&world, ID)?.is_empty());
+    grid.set(point, 2, true, u16::MAX);
+    grid.burns.advance(1.);
+    let first = grid.burns.frame(&world, ID)?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].heights, [3.; 4]);
+    assert_eq!(first[0].strength, 63);
+    grid.set(point, 2, true, u16::MAX);
+    grid.burns.advance(3.);
+    assert_eq!(grid.burns.frame(&world, ID)?[0].strength, 255);
+    grid.set(point, 2, false, 0);
+    assert!(!grid.has(point, 2, 0));
+    grid.burns.advance(1.);
+    assert_eq!(grid.burns.frame(&world, ID)?[0].strength, 191);
+    grid.burns.advance(3.);
+    assert!(grid.burns.frame(&world, ID)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn adjacent_marks_share_one_border_and_refresh_with_the_active_height_grid() -> Result<()> {
+    let with_height = |height: f32| -> Result<std::sync::Arc<Package>> {
+        let base = package(69, -1, true)?;
+        let mut writer = PackageWriter::new();
+        for entry in base.entries() {
+            let key = entry.tgi;
+            let mut bytes = base.read(entry)?;
+            if key == lot::floors::floor_mask_key(ID) {
+                bytes.to_mut()[20..].fill(15);
+            } else if key == lot::floors::height_grid_key(ID) {
+                bytes.to_mut()[52..56].copy_from_slice(&height.to_le_bytes());
+            }
+            writer.add(key, &bytes, false)?;
+        }
+        Ok(Package::from_bytes(writer.finish()?)?.into())
+    };
+    let world = with_height(2.)?;
+    let mut grid = Grid::read(&Lot::read(&world, ID)?)?;
+    // Existing flags on a surface without a finish are not restored as marks.
+    assert!(grid.burns.frame(&world, ID)?.is_empty());
+    grid.set([1, 0, 0], 2, false, 0);
+    assert!(grid.burns.frame(&world, ID)?.is_empty());
+    for point in [[0, 0, 0], [0, 1, 0]] {
+        grid.set(point, 2, true, 0);
+    }
+    grid.advance_marks(4.);
+    let frame = grid.burns.frame(&world, ID)?;
+    assert_eq!(frame.len(), 4);
+    assert_eq!(
+        frame.iter().map(|t| t.strength).collect::<Vec<_>>(),
+        [255, 255, 0, 0]
+    );
+    assert_eq!(frame[0].heights, [2., 3., 3., 3.]);
+    let changed = grid.burns.frame(&with_height(2.5)?, ID)?;
+    assert_eq!(changed[0].heights, [2.5, 3., 3., 3.]);
+    Ok(())
+}

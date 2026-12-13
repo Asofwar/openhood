@@ -219,8 +219,7 @@ impl LotView {
         u32::try_from(level.checked_sub(self.lowest)?).ok()
     }
 
-    /// Interpolate the floor height at this point and level in x87 precision.
-    pub(super) fn floor(&self, point: LotPoint, level: i32) -> Result<f64, Unsupported> {
+    pub(crate) fn floor_grid(&self) -> Result<lot::floors::HeightGrid<'_>, Unsupported> {
         let bytes = self.heights.as_deref().ok_or(Unsupported)?;
         let grid = lot::floors::HeightGrid::parse(bytes).map_err(|_| Unsupported)?;
         let [width, depth, levels] = self.grid_dimensions()?;
@@ -233,6 +232,12 @@ impl LotView {
         {
             return Err(Unsupported);
         }
+        Ok(grid)
+    }
+
+    /// Interpolate the floor height at this point and level in x87 precision.
+    pub(super) fn floor(&self, point: LotPoint, level: i32) -> Result<f64, Unsupported> {
+        let grid = self.floor_grid()?;
         let available = level.clamp(self.lowest, self.highest);
         let base = grid
             .height(
@@ -453,7 +458,7 @@ impl LotView {
     /// Ordinary level 0 accepts any set mask sector or an off-grid tile.
     /// On a houseboat, level 0 excludes the outer ring and uses the same
     /// pattern and mask test as the other levels.
-    pub(super) fn floor_present(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+    pub(crate) fn floor_present(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
         // `cvttss2si`, kept as the signed byte of the tile coordinate.
         let tile = [point.x as i32 as i8 as i32, point.z as i32 as i8 as i32];
         let ground = level == 0 && !self.houseboat;

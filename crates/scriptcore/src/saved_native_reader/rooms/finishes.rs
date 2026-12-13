@@ -36,13 +36,10 @@ pub(super) struct Palette {
 }
 
 impl Palette {
-    /// None means the sector is unfinished. Resolve only referenced products.
-    pub(super) fn carpet(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<bool>> {
+    /// Resolve a product, preset and preset ordinal without loading the catalog.
+    pub(super) fn finish(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<(Tgi, Tgi, u16)>> {
         if id == 0 {
             return Ok(None);
-        }
-        if let Some(&value) = self.cache.get(&id) {
-            return Ok(value);
         }
         if self.finishes.is_empty() {
             let palette = resource(
@@ -74,9 +71,18 @@ impl Palette {
         let [product, a, b, preset] =
             indices.map(|n| self.keys.get(&n).copied().context("unknown finish key"));
         let (product, a, b, preset) = (product?, a?, b?, preset?);
-        let value = if matches!(product, EMPTY | HOLE) && [a, b, preset] == [EMPTY; 3] {
-            None
-        } else {
+        Ok(
+            (!matches!(product, EMPTY | HOLE) || [a, b, preset] != [EMPTY; 3])
+                .then_some((product, preset, indices[3])),
+        )
+    }
+
+    /// None means the sector is unfinished. Resolve only referenced products.
+    pub(super) fn carpet(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<bool>> {
+        if let Some(&value) = self.cache.get(&id) {
+            return Ok(value);
+        }
+        let value = if let Some((product, preset, ordinal)) = self.finish(lot, id)? {
             let catalog = if product.type_id == catalog_wall::FINISH_TYPE {
                 let bytes = match resource(lot.package, product)? {
                     Some(data) => Some(data),
@@ -96,12 +102,14 @@ impl Palette {
                     let custom = if preset == EMPTY {
                         None
                     } else {
-                        self.preset_carpet(lot, indices[3])?
+                        self.preset_carpet(lot, ordinal)?
                     };
                     custom.unwrap_or_else(|| catalog.is_some_and(|c| c.material == "cpet"))
                 }
             };
             Some(carpet)
+        } else {
+            None
         };
         self.cache.insert(id, value);
         Ok(value)

@@ -21,9 +21,10 @@ mod terrain_paint;
 mod world_terrain;
 pub use picking::{PickSample, PickedGeometry, ScenePicker};
 pub use scene::{
-    IndicatorDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming,
-    PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneProbe,
-    SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
+    BurntFloor, BurntMaterial, BurntVertex, IndicatorDraw, ParticlePass, ParticleSprite,
+    ParticleVelocityBasis, PendingSceneTiming, PreparedTerrainShadow, SceneBatches, SceneEffects,
+    SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch,
+    TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
