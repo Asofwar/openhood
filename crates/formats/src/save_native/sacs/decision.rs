@@ -78,6 +78,8 @@ pub enum Action {
         priority: u32,
         /// Speed as raw float bits.
         speed: u32,
+        /// Additional decisions to select during the same state entry.
+        links: Vec<u32>,
     },
 }
 
@@ -216,9 +218,6 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
             };
             data.skip(28)?;
             sentinel(&mut data)?;
-            if data.word()? != 0 {
-                return Err(rcol::Error::Invalid("JAZZ playback successors"));
-            }
             Action::Animate {
                 actor,
                 clip,
@@ -226,6 +225,7 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
                 flags,
                 priority,
                 speed,
+                links: references(&mut data)?,
             }
         }
         _ => return Err(rcol::Error::Invalid("JAZZ action")),
@@ -267,7 +267,6 @@ impl State {
         sentinel(&mut data)?;
         let mut seen = BTreeSet::new();
         if !data.remaining().is_empty()
-            || roots.is_empty() != nodes.is_empty()
             || roots
                 .iter()
                 .any(|root| !nodes.contains_key(root) || !seen.insert(root))
@@ -280,7 +279,9 @@ impl State {
                     .iter()
                     .flat_map(|(_, links)| links)
                     .any(|id| !nodes.contains_key(id)),
-                Action::Mirror { links, .. } => links.iter().any(|id| !nodes.contains_key(id)),
+                Action::Mirror { links, .. } | Action::Animate { links, .. } => {
+                    links.iter().any(|id| !nodes.contains_key(id))
+                }
                 _ => false,
             };
             if invalid {
@@ -311,8 +312,9 @@ impl State {
                     clip: Some(ClipSource::Key(clip)),
                     mask: None,
                     flags,
+                    ref links,
                     ..
-                } => Some(PlayNode { actor, clip, flags }),
+                } if links.is_empty() => Some(PlayNode { actor, clip, flags }),
                 _ => None,
             })
             .collect()

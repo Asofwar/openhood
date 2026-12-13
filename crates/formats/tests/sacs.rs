@@ -177,6 +177,15 @@ fn retains_state_declarations_when_emptiness_is_unproven() {
 }
 
 fn play_graph(state_flags: u32, play_words: &[u32], tail: &[u8]) -> Vec<u8> {
+    playback_graph(state_flags, play_words, tail, None)
+}
+
+fn playback_graph(
+    state_flags: u32,
+    play_words: &[u32],
+    tail: &[u8],
+    stop: Option<&[u32]>,
+) -> Vec<u8> {
     const TYPES: [u32; 6] = [
         sacs::GRAPH_TYPE,
         0x02ee_db2f,
@@ -220,18 +229,30 @@ fn play_graph(state_flags: u32, play_words: &[u32], tail: &[u8]) -> Vec<u8> {
     let mut decision = b"S_DG".to_vec();
     put_words(
         &mut decision,
-        &[0x101, 0, 1, 0x1000_0005, 1, 0x1000_0005, 0xdead_beef],
+        &[0x101, 0, 1 + u32::from(stop.is_some()), 0x1000_0005],
     );
+    if stop.is_some() {
+        put_words(&mut decision, &[0x1000_0006]);
+    }
+    put_words(&mut decision, &[1, 0x1000_0005, 0xdead_beef]);
     let mut play = b"Play".to_vec();
     put_words(&mut play, play_words);
     play.extend(tail);
 
+    let mut chunks = vec![root, actor, parameter, state, decision, play];
+    let mut types = TYPES.to_vec();
+    if let Some(words) = stop {
+        let mut node = b"Stop".to_vec();
+        put_words(&mut node, words);
+        node.extend(b"/DGN");
+        chunks.push(node);
+        types.push(0x0344_d438);
+    }
     let mut rcol = Vec::new();
-    put_words(&mut rcol, &[3, 1, 0, 0, 6]);
-    for type_id in TYPES {
+    put_words(&mut rcol, &[3, 1, 0, 0, types.len() as u32]);
+    for type_id in types {
         put_words(&mut rcol, &[0, 0, type_id, 0]);
     }
-    let chunks = [root, actor, parameter, state, decision, play];
     let mut start = rcol.len() as u32 + chunks.len() as u32 * 8;
     for chunk in &chunks {
         put_words(&mut rcol, &[start, chunk.len() as u32]);
@@ -250,6 +271,42 @@ fn play_words(actor: u32, successors: u32) -> Vec<u32> {
     words.extend([0x20e7, 0x1770, 0, 0, 0, 0, 0x3f80_0000, actor]);
     words.extend([0x2710, 0x10, 0, 0, 0, 0, 0, 0xdead_beef, successors]);
     words
+}
+
+#[test]
+fn playback_links_are_local_decisions_and_disable_the_direct_entry_path() {
+    let mut play = play_words(0, 2);
+    let mut stop = vec![0x104];
+    stop.extend_from_slice(&play[22..]);
+    play.extend([0x1000_0006, 0x1000_0005]);
+    stop.extend([0x1000_0005, 0x1000_0006]);
+    let parse = |p: &[u32], s: &[u32]| {
+        sacs::parse_graph_definitions(&playback_graph(3, p, b"/DGN", Some(s))).unwrap()
+    };
+    let graph = parse(&play, &stop);
+    let state = graph.transitions.values().next().unwrap();
+    assert!(graph.play_states.is_empty());
+    assert_eq!(state.roots, [0x1000_0005]);
+    for (id, expected) in [(0x1000_0005, &play), (0x1000_0006, &stop)] {
+        let sacs::Action::Animate { links, clip, .. } = &state.nodes[&id] else {
+            panic!("missing playback decision");
+        };
+        assert_eq!(clip.is_some(), id == 0x1000_0005);
+        assert_eq!(links, &expected[expected.len() - 2..]);
+    }
+    for invalid in [0, 0x1000_0001, 0x1000_0007, u32::MAX] {
+        let mut damaged = stop.clone();
+        *damaged.last_mut().unwrap() = invalid;
+        assert!(parse(&play, &damaged).transitions.is_empty());
+    }
+    let mut truncated = play.clone();
+    truncated.pop();
+    assert!(parse(&truncated, &stop).transitions.is_empty());
+    let mut self_link = play_words(0, 1);
+    self_link.push(0x1000_0005);
+    let graph = sacs::parse_graph_definitions(&play_graph(3, &self_link, b"/DGN")).unwrap();
+    assert_eq!(graph.transitions.len(), 1);
+    assert!(graph.play_states.is_empty());
 }
 
 #[test]

@@ -631,52 +631,35 @@ impl SavedDriver {
         self.emit(&mut out.events, 5, id);
     }
 
-    fn decide(
-        &mut self,
-        owner: u32,
-        state: &State,
-        changes: &mut Vec<TrackChange>,
-        is_live: &impl Fn(u64) -> bool,
-        random: &mut impl FnMut() -> f64,
-    ) -> Option<Option<u32>> {
-        let mut pending = state.roots.iter().rev().copied().collect::<Vec<_>>();
-        let mut seen = BTreeSet::new();
-        let mut mirrored = self.mirrored.clone();
-        let mut next = None;
-        while let Some(reference) = pending.pop() {
-            if !seen.insert(reference) {
-                return None;
-            }
-            match state.nodes.get(&reference)? {
+    /// The prepass records the execution queue. A node stays in the pending
+    /// set until after its links are added, but can be queued again later.
+    fn select_actions(&self, state: &State, random: &mut impl FnMut() -> f64) -> Option<Vec<u32>> {
+        // Bound repeated visits on malformed graphs or a random cycle that
+        // never takes its exit. First visits always fit regardless of size.
+        const MAX_REVISITS: usize = 1 << 16;
+        let limit = state.nodes.len().saturating_add(MAX_REVISITS);
+        let mut selected = state.roots.clone();
+        let mut pending = selected.iter().copied().collect::<BTreeSet<_>>();
+        let mut cursor = 0;
+        while let Some(&reference) = selected.get(cursor) {
+            let links: &[u32] = match state.nodes.get(&reference)? {
                 Action::Next(target) => {
                     if !self.graph.states.contains(target) {
                         return None;
                     }
-                    next = Some(*target);
+                    &[]
                 }
-                Action::Mirror {
-                    actor,
-                    enabled,
-                    links,
-                } => {
-                    if self.can_control(owner, *actor) {
-                        if *enabled {
-                            mirrored.insert(*actor);
-                        } else {
-                            mirrored.remove(actor);
-                        }
-                    }
-                    pending.extend(links.iter().rev().copied());
-                }
+                Action::Mirror { links, .. } | Action::Animate { links, .. } => links,
                 Action::Select { parameter, cases } => {
                     let value = self
                         .parameters
                         .get(parameter)
                         .filter(|&&v| v != 0)
                         .or_else(|| self.graph.parameters.get(parameter))?;
-                    if let Some((_, links)) = cases.iter().find(|(id, _)| id == value) {
-                        pending.extend(links.iter().rev().copied());
-                    }
+                    cases
+                        .iter()
+                        .find(|(id, _)| id == value)
+                        .map_or(&[][..], |(_, links)| links.as_slice())
                 }
                 Action::Random { choices, .. } => {
                     let sum = choices.iter().try_fold(0., |acc, (bits, _)| {
@@ -688,7 +671,45 @@ impl SavedDriver {
                         value -= f64::from(f32::from_bits(*bits));
                         value < 0.
                     })?;
-                    pending.extend(links.iter().rev().copied());
+                    links
+                }
+            };
+            // Native hash buckets depend on process-local pointer values.
+            // Keep file order as the stable tie-break for pending peers.
+            selected.extend(links.iter().copied().filter(|id| pending.insert(*id)));
+            if selected.len() > limit {
+                return None;
+            }
+            pending.remove(&reference);
+            cursor += 1;
+        }
+        Some(selected)
+    }
+
+    fn decide(
+        &mut self,
+        owner: u32,
+        state: &State,
+        changes: &mut Vec<TrackChange>,
+        is_live: &impl Fn(u64) -> bool,
+        random: &mut impl FnMut() -> f64,
+    ) -> Option<Option<u32>> {
+        let mut mirrored = self.mirrored.clone();
+        let mut staged = Vec::new();
+        let mut next = None;
+        for reference in self.select_actions(state, random)? {
+            match state.nodes.get(&reference)? {
+                Action::Next(target) => next = Some(*target),
+                Action::Select { .. } | Action::Random { .. } => {}
+                Action::Mirror { actor, enabled, .. } => {
+                    if !self.can_control(owner, *actor) {
+                        continue;
+                    }
+                    if *enabled {
+                        mirrored.insert(*actor);
+                    } else {
+                        mirrored.remove(actor);
+                    }
                 }
                 Action::Animate {
                     actor,
@@ -697,6 +718,7 @@ impl SavedDriver {
                     flags,
                     priority,
                     speed,
+                    ..
                 } => {
                     let actor = actor.unwrap_or(owner);
                     if !self.can_control(owner, actor) {
@@ -737,11 +759,12 @@ impl SavedDriver {
                     } else {
                         TrackChange::Stop { object, priority }
                     };
-                    changes.push(change);
+                    staged.push(change);
                 }
             }
         }
         self.mirrored = mirrored;
+        changes.extend(staged);
         Some(next)
     }
 }

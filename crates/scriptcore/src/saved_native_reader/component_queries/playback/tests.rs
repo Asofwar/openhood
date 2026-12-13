@@ -351,6 +351,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
                 flags: 5,
                 priority: 11,
                 speed: 2f32.to_bits(),
+                links: vec![],
             },
         )]
         .into(),

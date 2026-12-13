@@ -93,6 +93,7 @@ fn an_active_actor_keeps_its_tracks_without_losing_the_owners_following_actions(
     let mut driver = fixture();
     driver.set_actor(23, 802);
     let stop = |actor| Action::Animate {
+        links: Vec::new(),
         actor: Some(actor),
         clip: None,
         mask: None,
@@ -189,6 +190,7 @@ fn implicit_play_and_stop_follow_each_entering_actor() {
         flags: 0,
         priority: 0,
         speed: 1f32.to_bits(),
+        links: vec![],
     };
     let clip = ClipSource::Key(Tgi {
         type_id: oh_formats::types::CLIP,
@@ -232,6 +234,164 @@ fn implicit_play_and_stop_follow_each_entering_actor() {
         .is_none());
 }
 
+fn playback(instance: Option<u64>, links: &[u32]) -> Action {
+    Action::Animate {
+        actor: None,
+        clip: instance.map(|instance| {
+            ClipSource::Key(Tgi {
+                type_id: oh_formats::types::CLIP,
+                group: 0,
+                instance,
+            })
+        }),
+        mask: None,
+        flags: 4,
+        priority: 71,
+        speed: 1f32.to_bits(),
+        links: links.to_vec(),
+    }
+}
+
+#[test]
+fn play_stop_and_replacement_share_the_entry_but_next_waits_for_the_last_track() {
+    let mut driver = fixture();
+    let mut branch = state(
+        3,
+        &[],
+        vec![
+            playback(Some(11), &[1]),
+            playback(None, &[2]),
+            playback(Some(12), &[3]),
+            Action::Next(3),
+        ],
+    );
+    branch.roots = vec![0];
+    Arc::get_mut(&mut driver.graph)
+        .unwrap()
+        .transitions
+        .insert(2, branch);
+    let mut frame = Frame::default();
+    assert!(driver.enter(22, 2, &mut frame));
+    assert!(driver.advance(&mut frame, |_| true, || 0.));
+    let [TrackChange::Play {
+        object: 801,
+        priority: 71,
+        ticket: first,
+        ..
+    }, TrackChange::Stop {
+        object: 801,
+        priority: 71,
+    }, TrackChange::Play {
+        object: 801,
+        priority: 71,
+        ticket: last,
+        ..
+    }] = frame.changes.as_slice()
+    else {
+        panic!("the selected actions must run together in link order")
+    };
+    let actor = &driver.actors[&22];
+    assert_eq!((actor.current, actor.pending), (2, 3));
+    let track = actor.tracks[&(801, 71)].upgrade().unwrap();
+    assert!(Arc::ptr_eq(&track, last));
+    assert!(!Arc::ptr_eq(&track, first));
+    frame.changes.clear();
+    assert!(driver.advance(&mut frame, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 2);
+    assert!(frame.changes.is_empty());
+    drop(track);
+    assert!(driver.advance(&mut frame, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 3);
+}
+
+#[test]
+fn pending_links_coalesce_but_visited_nodes_can_be_selected_again() {
+    let mut driver = fixture();
+    let mut branch = state(
+        3,
+        &[],
+        vec![
+            playback(None, &[0, 2, 1, 2]),
+            Action::Select {
+                parameter: 10,
+                cases: vec![(17, vec![2, 3])],
+            },
+            playback(None, &[3]),
+            Action::Next(4),
+        ],
+    );
+    branch.roots = vec![0];
+    // A self link and repeated links to pending nodes have no effect.
+    // The selection of node 1 can enqueue node 2 again after its first turn.
+    assert_eq!(
+        driver.select_actions(&branch, &mut || 0.).unwrap(),
+        [0, 2, 1, 3, 2, 3]
+    );
+    driver.set_param(10, 13);
+    assert_eq!(
+        driver.select_actions(&branch, &mut || 0.).unwrap(),
+        [0, 2, 1, 3]
+    );
+}
+
+#[test]
+fn random_exit_can_revisit_playback_without_committing_an_endless_cycle() {
+    let mut driver = fixture();
+    let mut branch = state(
+        3,
+        &[],
+        vec![
+            playback(Some(11), &[1]),
+            Action::Random {
+                flags: 0,
+                choices: vec![(1f32.to_bits(), vec![0]), (1f32.to_bits(), vec![2])],
+            },
+            playback(None, &[]),
+        ],
+    );
+    branch.roots = vec![0];
+    let mut random = [0.2, 0.3, 0.8].into_iter();
+    assert_eq!(
+        driver
+            .select_actions(&branch, &mut || random.next().unwrap())
+            .unwrap(),
+        [0, 1, 0, 1, 0, 1, 2]
+    );
+    let mut changes = Vec::new();
+    assert!(driver
+        .decide(22, &branch, &mut changes, &|_| true, &mut || 0.)
+        .is_none());
+    assert!(changes.is_empty());
+}
+
+#[test]
+fn an_unbound_successor_does_not_publish_an_earlier_play_or_mirror() {
+    let mut driver = fixture();
+    let mut branch = state(
+        3,
+        &[],
+        vec![
+            playback(Some(11), &[1]),
+            Action::Mirror {
+                actor: 22,
+                enabled: true,
+                links: vec![2],
+            },
+            playback(None, &[]),
+        ],
+    );
+    branch.roots = vec![0];
+    if let Action::Animate { actor, .. } = branch.nodes.get_mut(&2).unwrap() {
+        *actor = Some(23);
+    }
+    let mut changes = vec![TrackChange::StopAll { object: 888 }];
+    assert!(driver
+        .decide(22, &branch, &mut changes, &|id| id == 801, &mut || 0.)
+        .is_none());
+    assert_eq!(changes, [TrackChange::StopAll { object: 888 }]);
+    assert!(!driver.mirrored.contains(&22));
+}
+
 #[test]
 fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
     let source = fixture();
@@ -260,6 +420,7 @@ fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
                 flags: 0,
                 priority: 0,
                 speed: 1f32.to_bits(),
+                links: vec![],
             },
         ],
     );
@@ -299,6 +460,7 @@ fn request_priority_is_inherited_unless_the_node_overrides_it() {
         flags,
         priority: 999,
         speed: 1_f32.to_bits(),
+        links: vec![],
     };
     Arc::get_mut(&mut driver.graph)
         .unwrap()
@@ -376,6 +538,48 @@ fn installed_paired_transition_resolves_both_keys() -> Result<()> {
         let bytes = vfs.read(&entry)?;
         assert!(oh_formats::clip::parse(&bytes)?.frame_count > 1);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses local JAZZ package"]
+fn installed_playback_roots_select_their_linked_actions_on_entry() -> Result<()> {
+    use oh_formats::save_native::sacs;
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let mut plays = 0;
+    let mut stops = 0;
+    for entry in package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == sacs::GRAPH_TYPE)
+    {
+        let graph = Arc::new(sacs::parse_graph_definitions(&package.read(entry)?)?);
+        let driver = SavedDriver::new_runtime(entry.tgi, Arc::clone(&graph), -2);
+        for state in graph.transitions.values() {
+            let selected = driver.select_actions(state, &mut || 0.5);
+            if state.roots.is_empty() {
+                assert_eq!(selected, Some(vec![]));
+            }
+            for root in &state.roots {
+                let Action::Animate { clip, links, .. } = &state.nodes[root] else {
+                    continue;
+                };
+                if links.is_empty() {
+                    continue;
+                }
+                let plan = selected.as_ref().context("playback continuation plan")?;
+                assert!(links.iter().all(|link| plan.contains(link)));
+                if clip.is_some() {
+                    plays += 1;
+                } else {
+                    stops += 1;
+                }
+            }
+        }
+    }
+    assert!(plays > 0 && stops > 0);
     Ok(())
 }
 
