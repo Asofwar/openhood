@@ -477,6 +477,58 @@ fn locate_on_lot(position: [f32; 3], out: *mut c_void, definition: i32, at_floor
     }
 }
 
+#[cfg(native_stubs)]
+fn tile_position(id: u64, location: [u8; 12]) -> Result<[f32; 3], crate::route_plan::Unsupported> {
+    use crate::route_plan::Unsupported;
+    use crate::route_search::world::SavedSearchWorld;
+
+    if id == 0 || id == u64::MAX {
+        return Ok([0.; 3]);
+    }
+    let Some(package) = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?
+    else {
+        return Ok([0.; 3]);
+    };
+    let readers = READERS.lock().map_err(|_| Unsupported)?;
+    let Some(reader) = readers.active.as_ref().filter(|r| r.lot_ids.contains(&id)) else {
+        return Ok([0.; 3]);
+    };
+    let routing = reader.routing.as_ref().ok_or(Unsupported)?;
+    let ground = |x, z| super::ground_height(reader, &package, x, z);
+    let world = SavedSearchWorld::for_lot_queries(reader, &package, &reader.routes.cache, &ground)
+        .ok_or(Unsupported)?;
+    let lot = world.lot(id).ok_or(Unsupported)?;
+    let [a, b, c, d, e, f, g, h, level, ..] = location;
+    let tile = [
+        i32::from_le_bytes([a, b, c, d]),
+        i32::from_le_bytes([e, f, g, h]),
+    ];
+    lot.world_tile_center(tile, level as i8, |[x, z]| {
+        routing
+            .heightmap
+            .sample_height(x, z)
+            .unwrap_or(super::OUTSIDE_WORLD_HEIGHT)
+    })
+}
+
+/// `World_GetWorldPositionImpl` always fills the output, including an unknown lot.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) fn world_position(id: u64, location: [u8; 12], out: *mut c_void) {
+    if out.is_null() {
+        return;
+    }
+    let point = tile_position(id, location).unwrap_or_else(|_| {
+        record_unimplemented("World_GetWorldPositionImpl");
+        [0.; 3]
+    });
+    // SAFETY: the managed out Vector3 spans exactly three consecutive floats.
+    unsafe {
+        out.cast::<[u8; 12]>()
+            .write_unaligned(crate::native::write_vector3(point));
+    }
+}
+
 /// `World_GetLotMainEntranceLocationImpl`: writes the entrance point only when
 /// the lot has one.
 #[cfg(native_stubs)]
@@ -1063,6 +1115,17 @@ mod tests {
             localization_hash("dot08_world/occupied/lotname:lot12"),
             0xa3bc_80f0_84ad_ab21
         );
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn world_tile_center_missing_lot_zeros_only_the_output_vector() {
+        for id in [0, u64::MAX] {
+            let mut bytes = [0xaau8; 14];
+            world_position(id, [0xff; 12], bytes[1..].as_mut_ptr().cast());
+            assert_eq!(bytes[1..13], [0; 12]);
+            assert_eq!([bytes[0], bytes[13]], [0xaa; 2]);
+        }
     }
 
     #[test]
