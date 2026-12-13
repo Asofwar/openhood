@@ -101,6 +101,7 @@ pub struct InstalledLot {
 
 pub(super) struct CatalogParts {
     pub lowest_level: i32,
+    pub terrain_openings: Vec<bool>,
     /// Level the lot was shown at when saved, as stored. The lot renderer
     /// starts at this level.
     pub display_level: i32,
@@ -128,6 +129,46 @@ pub fn read_lot(world: &Path, key: Tgi) -> Result<InstalledLot> {
     read_lot_with_ground_context(world, key, None)
 }
 
+/// The stored planes start at the lowest signed floor, including basements.
+fn ground_layer(heights: &lot::HeightGrid<'_>, [lowest, highest]: [i32; 2]) -> Result<u32> {
+    let layer = lowest.unsigned_abs();
+    ensure!(
+        (lowest..=highest).contains(&0) && layer < heights.levels,
+        "lot has no level-zero elevation grid"
+    );
+    Ok(layer)
+}
+
+fn ground_vertices(heights: &lot::HeightGrid<'_>, range: [i32; 2]) -> Result<(u32, Vec<f32>)> {
+    let layer = ground_layer(heights, range)?;
+    let [width, depth] = heights.size;
+    let vertices = (0..depth)
+        .flat_map(|z| (0..width).map(move |x| (x, z)))
+        .map(|(x, z)| {
+            heights
+                .sample(layer, x, z)
+                .context("missing lot ground sample")
+        })
+        .collect::<Result<_>>()?;
+    Ok((layer, vertices))
+}
+
+/// A lower storey alone does not cut the surface. An opening spans the
+/// entire cell only if no sector of the ground plane is present.
+fn ground_openings(flags: &lot::FloorFlags<'_>, layer: u32) -> Result<Vec<bool>> {
+    let [width, depth] = flags.size;
+    (0..depth)
+        .flat_map(|z| (0..width).map(move |x| (x, z)))
+        .map(|(x, z)| {
+            Ok(flags
+                .sample(layer, x, z)
+                .context("missing lot ground cell")?
+                & 15
+                == 0)
+        })
+        .collect()
+}
+
 pub(super) fn read_lot_with_ground_context(
     world: &Path,
     key: Tgi,
@@ -150,11 +191,7 @@ pub(super) fn read_lot_with_ground_context(
         heights.size.map(|side| side - 1) == size,
         "height grid {height_key} disagrees with lot dimensions {size:?}"
     );
-    let [width, depth] = heights.size;
-    let ground = (0..depth)
-        .flat_map(|z| (0..width).map(move |x| (x, z)))
-        .map(|(x, z)| heights.sample(0, x, z).context("missing lot ground sample"))
-        .collect::<Result<_>>()?;
+    let (ground_id, ground) = ground_vertices(&heights, descriptor.level_range)?;
     let mut issues = Vec::new();
     let mut spec = LotSpec {
         version: 1,
@@ -171,7 +208,7 @@ pub(super) fn read_lot_with_ground_context(
             texture: None,
         }],
         levels: vec![LevelSpec {
-            id: 0,
+            id: ground_id,
             elevation: 0.,
         }],
         rooms: Vec::new(),
@@ -192,20 +229,28 @@ pub(super) fn read_lot_with_ground_context(
                 None
             }
         };
-    let mut elevated_floor_heights = BTreeMap::new();
-    match read_elevated_floors(
+    let mut other_floor_heights = BTreeMap::new();
+    let terrain_openings = match read_other_floors(
         &package,
         key,
         &heights,
+        ground_id,
         &mut spec,
-        &mut elevated_floor_heights,
+        &mut other_floor_heights,
     ) {
-        Ok(skipped) if skipped > 0 => issues.push(format!(
-            "Skipped {skipped} elevated floor cells with partial coverage or nonplanar heights"
-        )),
-        Ok(_) => {}
-        Err(error) => issues.push(format!("World lot floor flags: {error:#}")),
-    }
+        Ok((skipped, openings)) => {
+            if skipped > 0 {
+                issues.push(format!(
+                    "Skipped {skipped} floor cells with partial coverage or nonplanar heights"
+                ));
+            }
+            openings
+        }
+        Err(error) => {
+            issues.push(format!("World lot floor flags: {error:#}"));
+            Vec::new()
+        }
+    };
     let mut upper_edges = Vec::new();
     let mut wall_labels = BTreeMap::new();
     let mut wall_heights = BTreeMap::new();
@@ -240,22 +285,23 @@ pub(super) fn read_lot_with_ground_context(
             Status::Failed
         }
     };
-    let mut ground_floors = match finishes::add_ground_floors(&package, key, &heights, &mut spec) {
-        Ok(geometry) => {
-            if geometry.omitted > 0 {
-                issues.push(format!(
-                    "Skipped {} ground floor cells without supported floor geometry",
-                    geometry.omitted
-                ));
+    let mut ground_floors =
+        match finishes::add_ground_floors(&package, key, &heights, ground_id, &mut spec) {
+            Ok(geometry) => {
+                if geometry.omitted > 0 {
+                    issues.push(format!(
+                        "Skipped {} ground floor cells without supported floor geometry",
+                        geometry.omitted
+                    ));
+                }
+                geometry
             }
-            geometry
-        }
-        Err(error) => {
-            issues.push(format!("World lot ground floors: {error:#}"));
-            finishes::GroundFloorGeometry::default()
-        }
-    };
-    ground_floors.elevations.append(&mut elevated_floor_heights);
+            Err(error) => {
+                issues.push(format!("World lot ground floors: {error:#}"));
+                finishes::GroundFloorGeometry::default()
+            }
+        };
+    ground_floors.elevations.append(&mut other_floor_heights);
     let upper_ids: Vec<_> = upper_edges.iter().map(|edge| edge.id).collect();
     let mut stairs = stairs::read(
         &package,
@@ -269,7 +315,8 @@ pub(super) fn read_lot_with_ground_context(
         issues.push(format!("World lot modular stairs: {error:#}"));
         stairs::Stairs::default()
     });
-    let finishes = match finishes::inspect(&package, key, &spec, &upper_ids, &mut stairs) {
+    let finishes = match finishes::inspect(&package, key, &spec, ground_id, &upper_ids, &mut stairs)
+    {
         Ok(bindings) => {
             issues.push(format!(
                 "Lot finish programs identified for {} wall sides and {} floor cells",
@@ -354,6 +401,7 @@ pub(super) fn read_lot_with_ground_context(
         issues,
         catalog: CatalogParts {
             lowest_level: descriptor.level_range[0],
+            terrain_openings,
             display_level: descriptor.display_level,
             instance: key.instance,
             heading: descriptor.heading,
@@ -554,7 +602,7 @@ fn read_walls(
                 elevation: level_elevation,
             });
         }
-        if level == 0 {
+        if from.floor == 0 {
             base_elevation.get_or_insert(bottom_a);
         }
         wall_heights.insert(
@@ -577,7 +625,13 @@ fn read_walls(
         wall_labels.insert(edge.id, edge.labels);
     }
     if let Some(elevation) = base_elevation {
-        spec.levels[0].elevation = elevation;
+        if let Some(ground) = spec
+            .levels
+            .iter_mut()
+            .find(|item| item.id == lowest_level.unsigned_abs())
+        {
+            ground.elevation = elevation;
+        }
     }
     let skipped = graph.edges.len() - spec.walls.len() - upper_edges.len();
     let platform_skipped = platform.map_or(0, |platform| {
@@ -660,13 +714,14 @@ fn grid_point(point: [f32; 2], size: [u32; 2]) -> Option<[u32; 2]> {
         .then(|| point.map(|coord| coord as u32))
 }
 
-fn read_elevated_floors(
+fn read_other_floors(
     package: &Package,
     key: Tgi,
     heights: &lot::HeightGrid<'_>,
+    ground: u32,
     spec: &mut LotSpec,
     floor_heights: &mut BTreeMap<u32, [f32; 4]>,
-) -> Result<usize> {
+) -> Result<(usize, Vec<bool>)> {
     let raw = resource(
         package,
         Tgi {
@@ -687,7 +742,8 @@ fn read_elevated_floors(
         .filter(|patterns| patterns.size == heights.size && patterns.levels == heights.levels);
     let palette = finishes::floor_finish_palette(package, key).ok();
     let mut skipped = 0;
-    for level in 1..flags.levels {
+    let openings = ground_openings(&flags, ground)?;
+    for level in (0..flags.levels).filter(|&level| level != ground) {
         let mut elevation = None;
         for z in 0..flags.size[1] {
             for x in 0..flags.size[0] {
@@ -736,7 +792,7 @@ fn read_elevated_floors(
             });
         }
     }
-    Ok(skipped)
+    Ok((skipped, openings))
 }
 
 fn read_terrain_paint(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result<()> {
@@ -1083,6 +1139,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terrain_uses_signed_zero_and_preserves_openings_above_lower_storeys() -> Result<()> {
+        for lowest in [0_i32, -1, -2] {
+            let count = lowest.unsigned_abs() + 2;
+            let mut heights = Vec::new();
+            let mut flags = Vec::new();
+            for word in [1, 4, 3, count] {
+                heights.extend(word.to_le_bytes());
+            }
+            for word in [1, 3, 2, count] {
+                flags.extend(word.to_le_bytes());
+            }
+            for level in lowest..=1 {
+                for value in 0..12 {
+                    let y = level as f32 * 3. + value as f32 / 16.;
+                    heights.extend(y.to_le_bytes());
+                }
+                flags.extend(if level == 0 {
+                    [0xff, 0x0f, 0xf0, 0xff, 0x0f, 0xf7]
+                } else {
+                    [0xff; 6]
+                });
+            }
+            let heights = lot::parse_height_grid(&heights)?;
+            let (layer, vertices) = ground_vertices(&heights, [lowest, 1])?;
+            assert_eq!(layer, lowest.unsigned_abs());
+            assert_eq!(
+                vertices,
+                [0., 3., 6., 9., 1., 4., 7., 10., 2., 5., 8., 11.].map(|n| n / 16.)
+            );
+            let mask = lot::parse_floor_flags(&flags)?;
+            assert_eq!(
+                ground_openings(&mask, layer)?,
+                [false, true, false, false, false, false]
+            );
+            assert!(ground_vertices(&heights, [1, 2]).is_err());
+            assert!(ground_vertices(&heights, [-2, -1]).is_err());
+            assert!(ground_vertices(&heights, [-6, 0]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn placed_objects_use_their_signed_floor_without_moving_in_world_space() {
         let mut spec = crate::lot_data::demo::courtyard();
         spec.levels = vec![
@@ -1119,13 +1217,7 @@ mod tests {
         assert!(rendered_level(&spec.levels, -1, i32::MAX).is_none());
     }
 
-    #[test]
-    fn alternate_flat_floor_requires_an_authored_uniform_pattern() -> Result<()> {
-        let mut spec = crate::lot_data::demo::courtyard();
-        spec.size = [5, 1];
-        spec.levels.truncate(1);
-        spec.floors.clear();
-
+    fn two_storeys() -> Result<(Package, Tgi, Vec<u8>)> {
         fn words<const N: usize>(values: [u32; N]) -> impl Iterator<Item = u8> {
             values.into_iter().flat_map(u32::to_le_bytes)
         }
@@ -1137,8 +1229,6 @@ mod tests {
                 .chain([0.75; 8])
                 .flat_map(f32::to_le_bytes),
         );
-        let heights = lot::parse_height_grid(&heights)?;
-
         let key: Tgi = "D063545B:00000000:0000000000000001".parse()?;
         let grid_key = |group| Tgi {
             group,
@@ -1167,9 +1257,49 @@ mod tests {
             &palette,
             false,
         )?;
-        let package = Package::from_bytes(builder.finish()?)?;
+        Ok((Package::from_bytes(builder.finish()?)?, key, heights))
+    }
+
+    #[test]
+    fn raised_ground_id_keeps_sloped_and_mixed_floors_distinct_from_basement() -> Result<()> {
+        let (package, key, heights) = two_storeys()?;
+        let heights = lot::parse_height_grid(&heights)?;
+        let (ground, vertices) = ground_vertices(&heights, [-1, 0])?;
+        let mut spec = crate::lot_data::demo::courtyard();
+        spec.size = [5, 1];
+        spec.terrain.heights = vertices;
+        spec.levels = vec![LevelSpec {
+            id: ground,
+            elevation: 3.,
+        }];
+        spec.floors.clear();
         let mut elevations = BTreeMap::new();
-        let skipped = read_elevated_floors(&package, key, &heights, &mut spec, &mut elevations)?;
+        let (skipped, holes) =
+            read_other_floors(&package, key, &heights, ground, &mut spec, &mut elevations)?;
+        assert_eq!(skipped, 0);
+        assert_eq!(holes, [false; 5]);
+        assert_eq!(rendered_level(&spec.levels, -1, -1).unwrap().elevation, 0.);
+        assert!(spec.floors.is_empty());
+        let geometry = finishes::add_ground_floors(&package, key, &heights, ground, &mut spec)?;
+        assert_eq!(geometry.omitted, 1);
+        assert_eq!(spec.floors.len(), 4);
+        assert!(spec.floors.iter().all(|floor| floor.level == 1));
+        assert_eq!(geometry.elevations[&1], [3., 3., 0.75, 0.75]);
+        assert_eq!(geometry.mixed[&3], [true; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn alternate_flat_floor_requires_an_authored_uniform_pattern() -> Result<()> {
+        let mut spec = crate::lot_data::demo::courtyard();
+        spec.size = [5, 1];
+        spec.levels.truncate(1);
+        spec.floors.clear();
+        let (package, key, heights) = two_storeys()?;
+        let heights = lot::parse_height_grid(&heights)?;
+        let mut elevations = BTreeMap::new();
+        let (skipped, _) =
+            read_other_floors(&package, key, &heights, 0, &mut spec, &mut elevations)?;
         assert_eq!(skipped, 3);
         assert_eq!(spec.levels.last().map(|level| level.elevation), Some(3.0));
         assert_eq!(

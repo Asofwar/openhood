@@ -57,6 +57,7 @@ pub(super) fn add_ground_floors(
     package: &Package,
     lot: Tgi,
     heights: &lot::HeightGrid<'_>,
+    level: u32,
     spec: &mut LotSpec,
 ) -> Result<GroundFloorGeometry> {
     let pattern_data = floor_pattern_data(package, lot)?;
@@ -74,21 +75,21 @@ pub(super) fn add_ground_floors(
     let elevation = spec
         .levels
         .iter()
-        .find(|level| level.id == 0)
+        .find(|item| item.id == level)
         .context("missing ground floor level")?
         .elevation;
     let mut geometry = GroundFloorGeometry::default();
     for z in 0..spec.size[1] {
         for x in 0..spec.size[0] {
             let pieces = patterns
-                .sample(0, x, z)
+                .sample(level, x, z)
                 .context("missing floor pattern cell")?;
             if pieces == [0; 4] {
                 continue;
             }
             let corners = [[x, z], [x, z + 1], [x + 1, z + 1], [x + 1, z]];
             let [Some(nw), Some(sw), Some(se), Some(ne)] =
-                corners.map(|[x, z]| heights.sample(0, x, z))
+                corners.map(|[x, z]| heights.sample(level, x, z))
             else {
                 geometry.omitted += 1;
                 continue;
@@ -100,7 +101,7 @@ pub(super) fn add_ground_floors(
             if pieces
                 .iter()
                 .any(|id| *id != 0 && !palette.contains_key(id))
-                || flags.sample(0, x, z) != Some(u8::MAX)
+                || flags.sample(level, x, z) != Some(u8::MAX)
                 || (!mixed && !planar)
             {
                 geometry.omitted += 1;
@@ -120,7 +121,7 @@ pub(super) fn add_ground_floors(
             }
             spec.floors.push(FloorSpec {
                 id,
-                level: 0,
+                level,
                 bounds: GridRect {
                     min: [x, z],
                     max: [x + 1, z + 1],
@@ -150,6 +151,7 @@ pub(super) fn inspect(
     package: &Package,
     lot: Tgi,
     spec: &LotSpec,
+    ground_level: u32,
     upper_edges: &[u32],
     stairs: &mut Stairs,
 ) -> Result<Bindings> {
@@ -243,7 +245,7 @@ pub(super) fn inspect(
             if let Some(ordinal) = floor_program(ids[0]) {
                 floors.insert(floor.id, ordinal);
             }
-        } else if floor.level == 0 {
+        } else if floor.level == ground_level {
             floor_faces.insert(floor.id, ids.map(floor_program));
         }
     }

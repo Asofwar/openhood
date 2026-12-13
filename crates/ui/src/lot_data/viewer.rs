@@ -686,6 +686,7 @@ fn prepare_open_lot(
     let mut wall_geometry = LotDetailStatus::Unknown;
     let mut lot_lighting = None;
     let mut lot_lighting_lowest_level = 0;
+    let mut terrain_openings = Vec::new();
     let mut lot_lighting_display_level = 0;
     let mut on_wall = BTreeSet::new();
     let installed_settings = installed_parts
@@ -732,6 +733,7 @@ fn prepare_open_lot(
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
         structure_issues.extend(parts.stairs.apply(&mut lot, &vfs, &mut object_appearance));
         lot_lighting_lowest_level = parts.lowest_level;
+        terrain_openings = parts.terrain_openings;
         lot_lighting_display_level = parts.display_level;
         if let Some(rooms) = parts.rooms {
             rooms.assign(&mut lot);
@@ -842,7 +844,14 @@ fn prepare_open_lot(
     };
     let mut paint_blends = BTreeMap::new();
     // Ground under coplanar floors would share their depth; the floors replace it.
-    let floor_holes = structures::floor_covered_terrain_cells(&lot, &finishes.floors);
+    let mut floor_holes = structures::floor_covered_terrain_cells(
+        &lot,
+        &finishes.floors,
+        lot_lighting_lowest_level.unsigned_abs(),
+    );
+    for (hole, opening) in floor_holes.iter_mut().zip(terrain_openings) {
+        *hole |= opening;
+    }
     let terrain = prepare_terrain_with_holes(&lot, 16, &floor_holes, |key| {
         if world_color.is_some() {
             let source = installed::paint_mip::read(
@@ -3195,12 +3204,13 @@ mod camera_tests {
         let parts = lot.catalog;
         let finishes =
             installed::apply_surface_finishes(&mut lot.spec, parts.finishes, parts.ground_floors);
-        let holes = structures::floor_covered_terrain_cells(&lot.spec, &finishes.floors);
+        let ground = parts.lowest_level.unsigned_abs();
+        let holes = structures::floor_covered_terrain_cells(&lot.spec, &finishes.floors, ground);
         let ground_cells = lot
             .spec
             .floors
             .iter()
-            .filter(|floor| floor.level == 0)
+            .filter(|floor| floor.level == ground)
             .count();
         let mixed = finishes
             .floors
