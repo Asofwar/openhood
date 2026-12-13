@@ -49,6 +49,24 @@ fn fixture() -> Vec<u8> {
 }
 
 #[test]
+fn ground_material_precedes_the_optional_terrain_level_mask() {
+    for version in [8u32, 9, 10, 11] {
+        let mut bytes = fixture();
+        let words = [93u32, 12, 4];
+        let count = (version.min(10) - 7) as usize;
+        bytes.splice(
+            239..239,
+            words[..count].iter().copied().flat_map(u32::to_le_bytes),
+        );
+        bytes[8..12].copy_from_slice(&version.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(223u32 + 4 * count as u32).to_le_bytes());
+        let lot = lot_routing::parse(&bytes).unwrap().placement();
+        assert_eq!(lot.ground_material(), if version < 9 { 0 } else { 12 });
+        assert_eq!(lot.terrain_footprints_ready(2), version >= 10);
+    }
+}
+
+#[test]
 fn terrain_footprint_mask_counts_from_the_saved_basement() {
     let mut bytes = fixture();
     assert!(!lot_routing::parse(&bytes)

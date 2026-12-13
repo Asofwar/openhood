@@ -137,13 +137,23 @@ fn inside_excludes_absent_and_exterior_and_sign_extends_the_other_ids() {
 
 /// A small product with an empty inline preset list and one reference.
 fn finish(surface: u32) -> Vec<u8> {
+    finish_with_material(surface, "")
+}
+
+pub(super) fn finish_with_material(surface: u32, material: &str) -> Vec<u8> {
     let mut bytes = [13u32, 0, 20, 0, 15]
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect::<Vec<_>>();
     bytes.extend([0; 16 + 2 + 13 + 8 + 1 + 4 + 4 + 1 + 1 + 4 + 1 + 1 + 4]);
     bytes.extend([1u32, 0, 4].into_iter().flat_map(u32::to_le_bytes));
-    bytes.push(0);
+    let name = material
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect::<Vec<_>>();
+    assert!(name.len() < 128);
+    bytes.push(name.len() as u8);
+    bytes.extend(name);
     bytes.extend([surface, 0].into_iter().flat_map(u32::to_le_bytes));
     let offset = bytes.len() as u32 - 8;
     bytes[4..8].copy_from_slice(&offset.to_le_bytes());

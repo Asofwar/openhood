@@ -2203,6 +2203,14 @@ fn native_forwarder(
                 Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), Scalar("u16")],
                 "crate::saved_native_reader::rooms::features::has(_arg0, _arg1.0, _arg2, _arg3)",
             ),
+            ("ScriptCore.World", "World_HasFloorFeaturesWorldPosImpl") => (
+                Scalar("i8"), &[AbiKind::Aggregate(12), Scalar("i32"), Scalar("u16")],
+                "crate::saved_native_reader::puddles::world_feature(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_GetFloorSurfaceTypeImpl") => (
+                Pointer, &[Scalar("u64"), AbiKind::Aggregate(12)],
+                "crate::saved_native_reader::rooms::surface::name(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
             ("ScriptCore.World", "World_GetFloorFeatureMaskImpl") => (
                 Scalar("u16"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32")],
                 "crate::saved_native_reader::rooms::features::mask(_arg0, _arg1.0)",
@@ -3034,6 +3042,8 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 | ("ScriptCore.World", "World_IsInPoolImpl", 0)
                                 | ("ScriptCore.World", "World_GetRoomIdAtPosImpl", 0)
                                 | ("ScriptCore.World", "World_GetRoomIdAtPosOnLotImpl", 1)
+                                | ("ScriptCore.World", "World_GetFloorSurfaceTypeImpl", 1)
+                                | ("ScriptCore.World", "World_HasFloorFeaturesWorldPosImpl", 0)
                                 | ("ScriptCore.World", "World_CanSeeObjectImpl", 0)
                                 | ("ScriptCore.World", "World_GetPondAtPoint", 1)
                                 | ("ScriptCore.World", "World_FindGoodLocation", 1)
@@ -6549,6 +6559,41 @@ mod tests {
             assert!(generated
                 .rust_source
                 .contains(&format!("-> NativeAggregate{size}")));
+        }
+    }
+
+    #[test]
+    fn floor_queries_pass_the_world_vector_and_trace_it() {
+        for (entry, result, kinds, target) in [
+            (
+                "World_GetFloorSurfaceTypeImpl",
+                "ptr",
+                &["u64", "aggregate:12"][..],
+                "rooms::surface::name(_arg0, crate::native::read_vector3(_arg1.0))",
+            ),
+            (
+                "World_HasFloorFeaturesWorldPosImpl",
+                "i8",
+                &["aggregate:12", "i32", "u16"],
+                "puddles::world_feature(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.World");
+            declaration["arguments"] = Value::Array(
+                kinds
+                    .iter()
+                    .map(|kind| json!({"name":"v","kind":kind}))
+                    .collect(),
+            );
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(target), "{entry}");
+            let vector = kinds.iter().position(|&k| k == "aggregate:12").unwrap();
+            assert!(generated
+                .rust_source
+                .contains(&format!("vector3_argument(_arg{vector}.0)")));
+            assert!(generated.aliases.is_empty());
         }
     }
 

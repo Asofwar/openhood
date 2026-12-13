@@ -58,6 +58,7 @@ pub struct LotPlacement {
     id: u64,
     main_entrance: i32,
     base_level: i32,
+    ground_material: u32,
     terrain_levels: u32,
     world_to_local: [f32; 16],
     local_to_world: [f32; 16],
@@ -80,6 +81,11 @@ impl LotPlacement {
     /// The mask is relative to the lowest saved level and is absent before version 10.
     pub fn terrain_footprints_ready(&self, level: i32) -> bool {
         self.terrain_levels & 1u32.wrapping_shl(level.wrapping_sub(self.base_level) as u32) != 0
+    }
+
+    /// Ground material outside the terrain contours. Zero defers to the world.
+    pub fn ground_material(&self) -> u32 {
+        self.ground_material
     }
 
     /// The stored, padded lot bounds in the order min X, min Z, max X, max Z.
@@ -265,13 +271,21 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
     if local_bounds[0] > local_bounds[2] || local_bounds[1] > local_bounds[3] {
         return Err(Error::Placement);
     }
-    // The last of three optional placement words follows the variable area
-    // and edge tables. A bounds-only record has no such trailer.
-    let terrain_levels = match word(bytes, 8) {
+    // The ground material follows the first optional placement word.
+    // Version 10 appends the mask after it. Bounds-only records have neither.
+    let (ground_material, terrain_levels) = match word(bytes, 8) {
         Some(10 | 11) if placement.len() - bounds_offset >= 16 + 12 => {
-            u32::from_le_bytes(*placement.last_chunk().ok_or(Error::Placement)?)
+            let start = placement.len() - 8;
+            (
+                u32::from_le_bytes(field(placement, start).ok_or(Error::Placement)?),
+                u32::from_le_bytes(field(placement, start + 4).ok_or(Error::Placement)?),
+            )
         }
-        _ => 0,
+        Some(9) if placement.len() - bounds_offset >= 16 + 8 => (
+            u32::from_le_bytes(*placement.last_chunk().ok_or(Error::Placement)?),
+            0,
+        ),
+        _ => (0, 0),
     };
 
     // The geometry length includes its own version. The following trailer
@@ -285,6 +299,7 @@ pub fn parse(bytes: &[u8]) -> Result<LotRouting<'_>, Error> {
             id,
             main_entrance,
             base_level,
+            ground_material,
             terrain_levels,
             world_to_local,
             local_to_world,

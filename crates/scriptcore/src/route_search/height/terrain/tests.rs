@@ -12,7 +12,25 @@ fn slope() -> Terrain {
         size: [1, 1],
         max_height: 200,
         blocks: vec![Block::new(chunk)],
+        surface: None,
     }
+}
+
+#[test]
+fn material_grid_rounds_to_even_and_respects_the_world_edge() {
+    let mut terrain = slope();
+    assert_eq!(terrain.surface_at([1., 1.]), Err(Unsupported));
+    let mut bytes = [1_u32, 4, 4, 16, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    bytes.push(0);
+    bytes.extend(1..17);
+    terrain.surface = Some(bytes);
+    assert_eq!(terrain.surface_at([1.5, 2.5]), Ok(11));
+    assert_eq!(terrain.surface_at([0.5, 1.]), Ok(5));
+    assert_eq!(terrain.surface_at([-0.51, 1.]), Ok(0));
+    assert_eq!(terrain.surface_at([3.5, 0.]), Ok(0));
 }
 
 #[test]

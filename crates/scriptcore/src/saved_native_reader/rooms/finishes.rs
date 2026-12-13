@@ -23,9 +23,23 @@ const HOLE: Tgi = Tgi {
     instance: 0xdead,
 };
 
-fn catalog_resource(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
+pub(super) fn catalog_resource(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
     let vfs = crate::resources::player_vfs()?;
     vfs.get(&key).map(|entry| vfs.read(&entry)).transpose()
+}
+
+pub(super) fn catalog(lot: &Lot<'_>, product: Tgi) -> Result<Option<Finish>> {
+    if product.type_id != catalog_wall::FINISH_TYPE {
+        return Ok(None);
+    }
+    let bytes = match resource(lot.package, product)? {
+        Some(data) => Some(data),
+        None => catalog_resource(product)?,
+    };
+    Ok(bytes
+        .as_deref()
+        .map(catalog_wall::parse_finish)
+        .transpose()?)
 }
 
 #[derive(Default)]
@@ -36,11 +50,7 @@ pub(super) struct Palette {
 }
 
 impl Palette {
-    /// Resolve a product, preset and preset ordinal without loading the catalog.
-    pub(super) fn finish(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<(Tgi, Tgi, u16)>> {
-        if id == 0 {
-            return Ok(None);
-        }
+    fn indices(&mut self, lot: &Lot<'_>, id: u16) -> Result<[u16; 4]> {
         if self.finishes.is_empty() {
             let palette = resource(
                 lot.package,
@@ -63,11 +73,30 @@ impl Palette {
             .context("missing construction keys")?;
             self.keys = lot::parse_key_table(&bytes)?.keys;
         }
-        let indices = self
+        Ok(self
             .finishes
             .get(&id)
             .context("unknown floor finish")?
-            .key_ordinals;
+            .key_ordinals)
+    }
+
+    /// The surface query only reads the first key. A hole is a nonzero
+    /// product without a catalog entry, distinct from an unpainted tile.
+    pub(super) fn floor_product(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<Tgi>> {
+        if id == 0 {
+            return Ok(None);
+        }
+        let index = self.indices(lot, id)?[0];
+        let product = *self.keys.get(&index).context("unknown floor product")?;
+        Ok((product != EMPTY).then_some(product))
+    }
+
+    /// Resolve a product, preset and preset ordinal without loading the catalog.
+    pub(super) fn finish(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<(Tgi, Tgi, u16)>> {
+        if id == 0 {
+            return Ok(None);
+        }
+        let indices = self.indices(lot, id)?;
         let [product, a, b, preset] =
             indices.map(|n| self.keys.get(&n).copied().context("unknown finish key"));
         let (product, a, b, preset) = (product?, a?, b?, preset?);
@@ -83,18 +112,7 @@ impl Palette {
             return Ok(value);
         }
         let value = if let Some((product, preset, ordinal)) = self.finish(lot, id)? {
-            let catalog = if product.type_id == catalog_wall::FINISH_TYPE {
-                let bytes = match resource(lot.package, product)? {
-                    Some(data) => Some(data),
-                    None => catalog_resource(product)?,
-                };
-                bytes
-                    .as_deref()
-                    .map(catalog_wall::parse_finish)
-                    .transpose()?
-            } else {
-                None
-            };
+            let catalog = catalog(lot, product)?;
             let explicit = catalog.as_ref().and_then(product_carpet);
             let carpet = match explicit {
                 Some(value) => value,
