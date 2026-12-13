@@ -92,7 +92,7 @@ fn graph_with_decision(
             0x1000_0003,
             0,
             0xdead_beef,
-            0,
+            0x103,
             0,
             0,
             0,
@@ -130,6 +130,7 @@ fn graph_with_decision(
 fn resolves_only_declared_jazz_definitions_through_rcol() {
     let graph = sacs::parse_graph_definitions(&graph_fixture(0x1000_0001)).unwrap();
     assert_eq!(graph.name, 9);
+    assert_eq!(graph.flags, 0x103);
     assert_eq!(graph.actors.into_iter().collect::<Vec<_>>(), [1]);
     assert_eq!(graph.parameters.get(&2), Some(&77));
     assert_eq!(graph.states.into_iter().collect::<Vec<_>>(), [3]);

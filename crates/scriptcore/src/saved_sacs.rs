@@ -41,7 +41,7 @@ enum DriverSource {
         key: Tgi,
         _priority: i32,
         pending: Option<Entry>,
-        active: Option<u32>,
+        active: Option<Entry>,
         /// Clips the active state started, with the objects they play on.
         clips: Vec<(Tgi, u64)>,
     },
@@ -65,6 +65,7 @@ pub(crate) struct ActiveClip {
 /// Owned driver with independent live bindings and shared graph declarations.
 pub(crate) struct SavedDriver {
     actors: BTreeMap<u32, request::Playback>,
+    selected_actor: u32,
     source: DriverSource,
     graph: Arc<GraphDefinitions>,
     bindings: BTreeMap<u32, u64>,
@@ -104,6 +105,7 @@ impl SavedDriver {
         }
         Ok(Self {
             actors: BTreeMap::new(),
+            selected_actor: saved.selected_actor,
             mirrored: saved
                 .actors
                 .iter()
@@ -134,6 +136,7 @@ impl SavedDriver {
     pub(crate) fn new_runtime(key: Tgi, graph: Arc<GraphDefinitions>, priority: i32) -> Self {
         Self {
             actors: BTreeMap::new(),
+            selected_actor: 0,
             source: DriverSource::Runtime {
                 key,
                 _priority: if priority < 0 {
@@ -178,6 +181,11 @@ impl SavedDriver {
         state: u32,
         is_live: impl Fn(u64) -> bool,
     ) -> Option<bool> {
+        // A direct entry resets its own playback. Other actors still need
+        // the full decision pass to arbitrate changes to their tracks.
+        if self.actors.keys().any(|&other| other != actor) {
+            return None;
+        }
         let (key, first) = match &self.source {
             DriverSource::Runtime {
                 key,
@@ -217,6 +225,8 @@ impl SavedDriver {
             return None;
         }
         self.actors.remove(&actor);
+        let flags = self.graph.transitions.get(&state).map_or(0, |s| s.flags);
+        self.select_entry_actor(actor, flags);
         match &mut self.source {
             DriverSource::Runtime { pending, .. } => *pending = Some(entry),
             DriverSource::Saved(saved) => {
@@ -287,7 +297,7 @@ impl SavedDriver {
             .map(|play| (play.clip, self.bindings[&play.actor.unwrap_or(entry.actor)]))
             .collect();
         if let DriverSource::Runtime { active, clips, .. } = &mut self.source {
-            *active = Some(entry.state);
+            *active = Some(entry);
             *clips = started;
         }
         true
@@ -444,6 +454,7 @@ mod tests {
 
     pub(super) fn fixture() -> Result<SavedDriver> {
         let graph = Arc::new(GraphDefinitions {
+            flags: 0,
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -562,6 +573,7 @@ mod tests {
 
     fn facial_idle_graph(empty: bool) -> Arc<GraphDefinitions> {
         Arc::new(GraphDefinitions {
+            flags: 0,
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -599,7 +611,10 @@ mod tests {
         assert!(matches!(
             driver.source,
             DriverSource::Runtime {
-                active: Some(ENTER_STATE),
+                active: Some(Entry {
+                    state: ENTER_STATE,
+                    ..
+                }),
                 pending: None,
                 ..
             }
@@ -624,6 +639,7 @@ mod tests {
             instance: 0x5505_54d6_d614_6e2e,
         };
         let graph = Arc::new(GraphDefinitions {
+            flags: 0,
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -665,7 +681,7 @@ mod tests {
         assert!(driver.apply_initial_enter(is_live));
         assert!(matches!(
             &driver.source,
-            DriverSource::Runtime { active: Some(POSE), clips, .. } if clips == &[(clip, 77)]
+            DriverSource::Runtime { active: Some(Entry { state: POSE, .. }), clips, .. } if clips == &[(clip, 77)]
         ));
         assert_eq!(driver.queue_initial_enter(ACTOR, POSE, is_live), None);
 
@@ -703,6 +719,7 @@ mod tests {
             instance: 9,
         };
         let graph = Arc::new(GraphDefinitions {
+            flags: 0,
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -740,8 +757,10 @@ mod tests {
         assert!(driver.apply_initial_enter(is_live));
         assert!(matches!(
             &driver.source,
-            DriverSource::Runtime { active: Some(1), clips, .. } if clips == &[(clip, 801)]
+            DriverSource::Runtime { active: Some(Entry { state: 1, .. }), clips, .. } if clips == &[(clip, 801)]
         ));
+        // A direct entry activates only the named actor.
+        assert_eq!(driver.request(23, 1, 0, &mut Frame::default()), -1);
 
         // Another restored actor with saved state is not reset by the entry.
         let mut busy = fixture()?;

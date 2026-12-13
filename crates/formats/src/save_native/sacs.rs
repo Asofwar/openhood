@@ -112,6 +112,8 @@ pub struct Layer {
 pub struct GraphDefinitions {
     /// Hash of the state machine name.
     pub name: u32,
+    /// State machine flags, including control of independently active actors.
+    pub flags: u32,
     /// Actor name hashes.
     pub actors: BTreeSet<u32>,
     /// Parameter names and raw default values.
@@ -346,7 +348,7 @@ pub fn parse_graph_definitions(bytes: &[u8]) -> Result<GraphDefinitions, Error> 
     if root.word()? != 0xdead_beef {
         return Err(Error::Graph("S_SM animation directory"));
     }
-    root.skip(4)?;
+    let flags = root.word()?;
     let priority = root.word()?;
     let overlay = root.word()?;
     root.skip_items(4, 4)?;
@@ -355,6 +357,7 @@ pub fn parse_graph_definitions(bytes: &[u8]) -> Result<GraphDefinitions, Error> 
     }
     Ok(GraphDefinitions {
         name,
+        flags,
         actors,
         parameters,
         states,

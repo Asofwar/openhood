@@ -356,6 +356,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
         .into(),
     };
     let graph = GraphDefinitions {
+        flags: 0,
         name: 1,
         actors: [4].into(),
         parameters: [(0x5e51_f1a1, 0), (0xa4b4_7a06, 2)].into(),

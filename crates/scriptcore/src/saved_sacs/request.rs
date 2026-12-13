@@ -22,6 +22,7 @@ const LOOP: u32 = 8;
 const ONE_SHOT: u32 = 16;
 const KEEP_RETURN: u32 = 32;
 const SYNC: u32 = 64;
+const CONTROL_ACTIVE_ACTORS: u32 = 1;
 
 #[derive(Default)]
 pub(crate) struct Frame {
@@ -126,14 +127,17 @@ impl SavedDriver {
                 .unwrap_or_default(),
             DriverSource::Runtime {
                 active, pending, ..
-            } => Playback {
-                current: active.unwrap_or_default(),
-                pending: pending
-                    .filter(|entry| entry.actor == actor)
-                    .map_or(0, |entry| entry.state),
-                returning: active.unwrap_or_default(),
-                ..Playback::default()
-            },
+            } => {
+                let state = |entry: Option<Entry>| {
+                    entry.filter(|e| e.actor == actor).map_or(0, |e| e.state)
+                };
+                Playback {
+                    current: state(*active),
+                    pending: state(*pending),
+                    returning: state(*active),
+                    ..Playback::default()
+                }
+            }
         }
     }
 
@@ -144,9 +148,31 @@ impl SavedDriver {
     }
 
     fn actor_id(&self, actor: u32) -> u32 {
+        if self.selected_actor != 0 {
+            GROUP_ACTOR
+        } else {
+            actor
+        }
+    }
+
+    /// A current state or a requested destination protects the actor's own
+    /// playback. A pending edge alone does not give the actor control.
+    fn can_control(&self, owner: u32, actor: u32) -> bool {
+        if actor == owner
+            || self.graph.flags & CONTROL_ACTIVE_ACTORS != 0
+            || self.selected_actor != 0
+        {
+            return true;
+        }
+        if let Some(playback) = self.actors.get(&actor) {
+            return playback.current == 0 && playback.destination.is_none();
+        }
         match &self.source {
-            DriverSource::Saved(saved) if saved.selected_actor != 0 => GROUP_ACTOR,
-            _ => actor,
+            DriverSource::Saved(saved) => !saved
+                .actors
+                .iter()
+                .any(|a| a.name == actor && (a.states[0] != 0 || a.states[3] != 0)),
+            DriverSource::Runtime { active, .. } => !active.is_some_and(|e| e.actor == actor),
         }
     }
 
@@ -222,6 +248,14 @@ impl SavedDriver {
         }
     }
 
+    pub(super) fn select_entry_actor(&mut self, actor: u32, flags: u32) {
+        if flags & SYNC == 0 {
+            self.selected_actor = 0;
+        } else if self.selected_actor == 0 {
+            self.selected_actor = actor;
+        }
+    }
+
     /// Reset only the entering actor. Other restored actors and graph
     /// parameter overrides retain their live state.
     pub(crate) fn enter(&mut self, actor: u32, state: u32, out: &mut Frame) -> bool {
@@ -242,13 +276,7 @@ impl SavedDriver {
             }
             return true;
         }
-        if let DriverSource::Saved(saved) = &mut self.source {
-            saved.selected_actor = if definition.flags & SYNC != 0 {
-                actor
-            } else {
-                0
-            };
-        }
+        self.select_entry_actor(actor, definition.flags);
         let mut playback = Playback {
             pending: state,
             returning: state,
@@ -281,10 +309,8 @@ impl SavedDriver {
             return 0;
         }
         if actor == 0 {
-            if let DriverSource::Saved(saved) = &self.source {
-                if saved.selected_actor != 0 {
-                    return self.request(saved.selected_actor, state, flags, out);
-                }
+            if self.selected_actor != 0 {
+                return self.request(self.selected_actor, state, flags, out);
             }
             let mut result = 0;
             for actor in self.graph.actors.clone() {
@@ -440,11 +466,14 @@ impl SavedDriver {
         is_live: impl Fn(u64) -> bool,
         mut random: impl FnMut() -> f64,
     ) -> bool {
+        use std::ops::Bound::{Excluded, Unbounded};
         let mut ok = true;
-        for (actor, mut playback) in std::mem::take(&mut self.actors) {
-            if playback.dirty
-                && !self.advance_actor(actor, &mut playback, out, &is_live, &mut random)
-            {
+        // Keep every other actor visible to decisions, even if it runs later.
+        let mut start = Unbounded;
+        while let Some((&actor, _)) = self.actors.range((start, Unbounded)).find(|(_, p)| p.dirty) {
+            start = Excluded(actor);
+            let mut playback = self.take_playback(actor);
+            if !self.advance_actor(actor, &mut playback, out, &is_live, &mut random) {
                 playback.dirty = false;
                 ok = false;
             }
@@ -498,6 +527,9 @@ impl SavedDriver {
             self.emit(&mut out.events, 1, (-7_i32) as u32);
             return false;
         };
+        if state.flags & SYNC == 0 {
+            self.selected_actor = 0;
+        }
         let mut changes = Vec::new();
         let Some(next) = self.decide(actor, state, &mut changes, is_live, random) else {
             self.emit(&mut out.events, 1, (-7_i32) as u32);
@@ -627,10 +659,12 @@ impl SavedDriver {
                     enabled,
                     links,
                 } => {
-                    if *enabled {
-                        mirrored.insert(*actor);
-                    } else {
-                        mirrored.remove(actor);
+                    if self.can_control(owner, *actor) {
+                        if *enabled {
+                            mirrored.insert(*actor);
+                        } else {
+                            mirrored.remove(actor);
+                        }
                     }
                     pending.extend(links.iter().rev().copied());
                 }
@@ -665,6 +699,9 @@ impl SavedDriver {
                     speed,
                 } => {
                     let actor = actor.unwrap_or(owner);
+                    if !self.can_control(owner, actor) {
+                        continue;
+                    }
                     let object = *self.bindings.get(&actor)?;
                     if object == 0 || !is_live(object) {
                         return None;
