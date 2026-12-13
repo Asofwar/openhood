@@ -47,6 +47,9 @@ pub(crate) fn run(
             .tempdir()?
             .keep()
     };
+    // The first boot on a new cache compiles it with visible progress; later
+    // boots find it complete and continue at once.
+    crate::aot::precompile_in_child(save.as_deref());
     let trace_path = directory.join("native.jsonl");
     let mono_profile = capture.mono || capture.saved;
     let seed = capture.seed.or(capture.saved.then_some(1));
@@ -91,11 +94,7 @@ pub(crate) fn run(
     } else {
         command.env_remove("OPENHOOD_BOOT_WORLD");
     }
-    if let Some(save) = &save {
-        command.env("OPENHOOD_BOOT_SAVE", save);
-    } else {
-        command.env_remove("OPENHOOD_BOOT_SAVE");
-    }
+    configure_save(&mut command, save.as_deref());
     if capture.tracy {
         command.env("OPENHOOD_BOOT_PROFILE", "1");
     } else {
@@ -251,6 +250,15 @@ pub(crate) fn run(
     Ok(())
 }
 
+/// Task continuation rewriting depends on the save mode in both child processes.
+pub(crate) fn configure_save(command: &mut Command, save: Option<&Path>) {
+    if let Some(save) = save {
+        command.env("OPENHOOD_BOOT_SAVE", save);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_SAVE");
+    }
+}
+
 fn resolve_save_directory(path: &Path) -> Result<PathBuf> {
     ensure!(
         path.is_absolute()
@@ -404,7 +412,22 @@ fn summarize(
 
 #[cfg(test)]
 mod tests {
-    use super::summarize;
+    use super::{configure_save, summarize, Command, Path};
+
+    #[test]
+    fn child_save_environment_overrides_or_clears_the_inherited_slot() {
+        let slot = Path::new("selected.sims3");
+        for selection in [Some(slot), None] {
+            let mut command = Command::new("openhood");
+            command.env("OPENHOOD_BOOT_SAVE", "old.sims3");
+            configure_save(&mut command, selection);
+            let (_, value) = command
+                .get_envs()
+                .find(|(key, _)| *key == "OPENHOOD_BOOT_SAVE")
+                .unwrap();
+            assert_eq!(value, selection.map(Path::as_os_str));
+        }
+    }
 
     #[test]
     fn handles_only_truncated_timeout_tail_and_keeps_file_order() -> anyhow::Result<()> {

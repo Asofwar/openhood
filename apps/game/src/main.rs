@@ -1,5 +1,6 @@
 //! Native game executable and isolated host for installed game assemblies.
 
+mod aot;
 mod app;
 mod city;
 mod process_memory;
@@ -77,6 +78,10 @@ struct Args {
     script_boot_tracy_tools: Option<PathBuf>,
     #[arg(long, hide = true)]
     script_boot_child: bool,
+    /// Compile the installed managed assemblies into the local AOT cache and exit.
+    /// Uses the same environment as the script boot trace.
+    #[arg(long, conflicts_with_all = ["load", "tuning_install", "city", "render_profile", "script_boot_trace", "script_boot_child"])]
+    precompile: bool,
 }
 
 impl Args {
@@ -114,6 +119,9 @@ fn main() -> Result<()> {
                 seed: args.script_boot_seed,
             },
         );
+    }
+    if args.precompile {
+        return aot::precompile();
     }
     if args.script_boot_child {
         return script_boot::run();
@@ -174,6 +182,22 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precompile_cannot_start_a_profile_or_boot_session() {
+        for other in [
+            "--render-profile",
+            "--script-boot-trace",
+            "--script-boot-child",
+        ] {
+            assert!(Args::try_parse_from(["openhood", "--precompile", other]).is_err());
+        }
+        assert!(
+            Args::try_parse_from(["openhood", "--precompile"])
+                .unwrap()
+                .precompile
+        );
+    }
 
     #[test]
     fn saved_profile_allows_time_for_fifty_game_hours() {

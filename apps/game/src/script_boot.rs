@@ -6,7 +6,9 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use oh_scripthost::{read_legacy_install, ManagedValue, ScriptHost};
+use oh_scripthost::{
+    aot::AotCache, read_legacy_install, LegacyLoadReport, ManagedValue, ScriptHost,
+};
 use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
@@ -31,25 +33,25 @@ struct SavedProfileWindow {
     after_workload: Option<ProcessMemory>,
 }
 
-pub(crate) fn run() -> Result<()> {
-    stage("read host configuration")?;
-    let scratch = configured_path("OPENHOOD_BOOT_SCRATCH")?;
-    let root = configured_path("OPENHOOD_GAME_DIR")?;
-    let library = configured_path("OPENHOOD_NATIVE_LIBRARY")?;
+/// Load the same rewritten images for precompilation and boot. Only boot enters the game.
+pub(crate) fn load_host(
+    scratch: &Path,
+    root: &Path,
+    library: &Path,
+    profile: bool,
+) -> Result<(ScriptHost, LegacyLoadReport, Option<AotCache>)> {
     let cecil = fs::read(configured_path("OPENHOOD_MONO_CECIL")?).context("read Mono.Cecil")?;
     let compatibility =
         fs::read(configured_path("OPENHOOD_MONO_COMPAT")?).context("read oh-compat")?;
     let aliases =
         fs::read(configured_path("OPENHOOD_NATIVE_ALIASES")?).context("read native redirects")?;
+    let cache = crate::aot::cache()?;
 
     stage("mount installation VFS")?;
-    let images = read_legacy_install(&root, Some(&scratch.join("scripts-index")))?;
+    let images = read_legacy_install(root, Some(&scratch.join("scripts-index")))?;
 
     stage("load installed assemblies into Mono")?;
-    let profile_path = std::env::var_os("OPENHOOD_BOOT_MONO_PROFILE")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let mut host = if profile_path.is_some() {
+    let mut host = if profile {
         ScriptHost::new_profiled()?
     } else {
         ScriptHost::new()?
@@ -61,15 +63,44 @@ pub(crate) fn run() -> Result<()> {
         "UTFConnector.dll",
         "OpenHoodTaskBridge",
     ] {
-        host.map_native_library(module, &library)?;
+        host.map_native_library(module, library)?;
     }
-    let load =
-        host.load_legacy_assemblies_with_native_aliases(images, &cecil, &compatibility, aliases)?;
+    let load = match &cache {
+        Some(cache) => host.load_legacy_assemblies_cached(
+            images,
+            &cecil,
+            &compatibility,
+            Some(aliases),
+            cache,
+        )?,
+        None => host.load_legacy_assemblies_with_native_aliases(
+            images,
+            &cecil,
+            &compatibility,
+            aliases,
+        )?,
+    };
     let imports = host.resolve_mapped_native_imports()?;
     println!(
         "Loaded {} application images and resolved {imports} native imports",
         load.application_images
     );
+    Ok((host, load, cache))
+}
+
+pub(crate) fn run() -> Result<()> {
+    stage("read host configuration")?;
+    let scratch = configured_path("OPENHOOD_BOOT_SCRATCH")?;
+    let root = configured_path("OPENHOOD_GAME_DIR")?;
+    let library = configured_path("OPENHOOD_NATIVE_LIBRARY")?;
+    let profile_path = std::env::var_os("OPENHOOD_BOOT_MONO_PROFILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let (mut host, load, cache) = load_host(&scratch, &root, &library, profile_path.is_some())?;
+    if let Some(cache) = cache {
+        crate::aot::report_load(&mut host, &cache, &load.aot)?;
+    }
+    drop(load);
 
     let save = std::env::var_os("OPENHOOD_BOOT_SAVE")
         .filter(|path| !path.is_empty())
@@ -274,7 +305,7 @@ fn stage(name: &str) -> Result<()> {
     output.flush().context("flush boot stage")
 }
 
-fn configured_path(name: &str) -> Result<PathBuf> {
+pub(crate) fn configured_path(name: &str) -> Result<PathBuf> {
     std::env::var_os(name)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
