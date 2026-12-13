@@ -64,8 +64,8 @@ Sound kind 5 v1 rows occupy 24 bytes. In order they contain the
 location update interval, play time and volume. The waterfall
 references v1 sound row 1671 with event instance `7C97319A25C39CDA`.
 Playback resolves that event through the audio system. The row flags do
-not change the voice. When the component starts (`0x9123E0`), TS3W Steam
-1.67.2 copies bits 0 and 1 into the play message (`0x912483`). Bit 0 is
+not change the voice. When the component starts, TS3W Steam
+1.67.2 copies bits 0 and 1 into the play message. Bit 0 is
 not sent on. Bit 1 becomes property `0x0347538C`, which is written in three
 places and read nowhere in TS3W.exe or TSLHost.dll. The message always
 carries the source position. The waterfall row has flags 2, the
@@ -73,16 +73,15 @@ carries the source position. The waterfall row has flags 2, the
 
 The Swarm library uses a half-open component LOD range. TS3W Steam
 1.67.2.024037 selects a component when its stored start is at most the
-current ordinal and its stored end is larger (VA `0x91B545`).
+current ordinal and its stored end is larger.
 The regular world update computes the distance from the view position
-to the effect position (VA `0x91BC22`). It starts the ordinal at 1 and
+to the effect position. It starts the ordinal at 1 and
 increments it while the distance reaches the threshold at that ordinal
-and another distance bound remains (VA `0x91BDE3`). The waterfall's
+and another distance bound remains. The waterfall's
 bounds `[10, 40, 120, 200]` select ordinals 1, 2 and 3 at the thresholds
 40 and 120. The bounds at consecutive indices determine the clamped
 interpolation factor. A component with multiple scale triples selects
-the entries at `ordinal - start` and the following index (VA
-`0x919AD0`).
+the entries at `ordinal - start` and the following index.
 
 A visual whose own LOD bound list is empty uses a list owned by the
 effect manager instead. When TS3W attaches a visual descriptor to an
@@ -142,29 +141,29 @@ does not define, gives no visual. The original treats it the same way. A
 name whose graph contains a feature OpenHood does not reproduce is an
 error. The check follows nested names and stops at cycles.
 
-A metaparticle (TS3W 1.67.2 instance vtable `0x103E150`) is a particle
-system in which each particle owns a running child visual.
+In TS3W 1.67.2, a metaparticle is a particle system in which each
+particle owns a running child visual.
 
-- **Start (`0x8E5050`).** Start resets the cycle clock and emission credit.
+- **Start.** The component resets the cycle clock and emission credit.
   It draws the start delay, or the retrigger interval when there is no
   delay. The first update after a start adds the preroll once. If the
   child visual is missing, start does nothing and the component stays
   inactive.
 - **Emission.** There are three modes:
-  - Continuous (`0x8EAE10`) works in steps of at most 1/15 s. Each step
+  - Continuous works in steps of at most 1/15 s. Each step
     adds the rate curve, sampled at the cycle phase, to a fractional
     credit. The whole births spread evenly over the step, and each new
     particle is advanced by its share of the step.
-  - Burst (`0x8EB190`) starts `ceil(rate * emit scale)` particles each
+  - Burst starts `ceil(rate * emit scale)` particles each
     time the phase crosses a cycle boundary. It skips a burst whose
     particles would already have died.
-  - Maintain (`0x8EAC40`) tops the population up to the rate.
+  - Maintain tops the population up to the rate.
 
   Cycle counts, retrigger gaps, cycle kills and the "hold last cycle"
   flag follow the same boundary logic in both timed modes. When the last
   cycle ends, the component stops softly. Flag bit 31 instead keeps the
   frame time inside the current cycle.
-- **Particle setup (`0x8E9400`).** Setup draws, in order:
+- **Particle setup.** Setup draws, in order:
   1. the lifetime;
   2. the source point (torus, inscribed ellipsoid by rejection, or box);
   3. the direction box and the speed;
@@ -173,24 +172,24 @@ system in which each particle owns a running child visual.
   Setup then applies the radial impulse and moves the point and velocity
   through the component transform. Flag bit 11 scales the size by the
   transform scale. For alignment 0, the heading is taken from the
-  transform with the game's polynomial arctangent (`0x8E4700`). With flag
+  transform with the game's polynomial arctangent. With flag
   bit 20, setup also starts both random walks.
-- **Motion (`0x8E8680`).** Rows without collision, walks, attractor or
+- **Motion.** Rows without collision, walks, attractor or
   heavy drag use one trapezoidal step. Other rows use substeps of at most
   1/15 s: position, walks (re-drawn when their timers run out), global
   force, attractor pull from the strength curve, and drag. The attractor
   kills a particle inside its kill range.
-- **Child visuals (`0x8E7600`, `0x8E5DC0`).** Each child is placed at its
+- **Child visuals.** Each child is placed at its
   particle position. It is scaled by the size curve, the particle
   variation and the size parameter. Alignment 0 turns it about local up
   by the heading. Alignments 2 to 4 point local X, Y or Z along the
   velocity. The alpha curve and the clamped colour curve tint everything
   the child draws.
-- **Death (`0x8EA860`).** When a particle dies, its child is stopped and
+- **Death.** When a particle dies, its child is stopped and
   kept until it finishes. The death visual starts at the particle
   position.
 - **Collision.** Surfaces act only in detailed motion, after each
-  substep's velocity update (`0x8FC411`), and only when the row sets
+  substep's velocity update, and only when the row sets
   flag bit 12. The two building surfaces select a storey on the first
   update. One tests the particle against the floor and ceiling. A nonzero
   first point X sets a ceiling offset above the floor. The other tests
@@ -202,19 +201,19 @@ system in which each particle owns a running child visual.
   bounce and slide to the updated velocity. A lethal contact preserves
   the surface index for the corresponding death visual.
 - **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
-  edges. On the emitter's first update (`0x929630`) the corners go
+  edges. On the emitter's first update the corners go
   through the component placement as particles are born, and the normal
   is the edges' normalized cross product turned by the placement. A
   substep hits the plane when it moves against the normal and a sphere
-  moving from the previous position touches the plane inside the quad
-  (`0x928CB0`). A sphere that already overlaps the plane from the front
+  moving from the previous position touches the plane inside the quad.
+  A sphere that already overlaps the plane from the front
   is pushed back to touching it. The sphere's radius is the surface radius
-  times the owner's world scale and the particle's drawn size
-  (`0x8F3DDA`). The inside test takes the sphere's touching point, drops
-  the normal's largest axis and counts edge crossings. A hit particle
-  stops with its centre where the sphere touches (`0x92B680`). Death
+  times the owner's world scale and the particle's drawn size.
+  The inside test takes the sphere's touching point, drops the normal's
+  largest axis and counts edge crossings. A hit particle
+  stops with its centre where the sphere touches. Death
   probability 1 then kills it, and the surface's death visual starts at
-  that point under the owner's pose (`0x92B510`). TS3W hands the visual
+  that point under the owner's pose. TS3W hands the visual
   to the world, so OpenHood keeps it with the emitter until it finishes
   and ends it only on a hard stop. Otherwise the normal
   part of its velocity is reversed and scaled by the bounce, and the
@@ -233,8 +232,8 @@ system in which each particle owns a running child visual.
   cannot start the surface death visual. The impact can keep drawing
   after the flying child stops.
 
-A sequence (vtable `0x1040810`) starts its elements' visuals one at a
-time. Each start begins at the first element.
+A sequence starts its elements' visuals one at a time. Each start begins
+at the first element.
 
 - **Element windows.** An element with a non-negative time range holds
   for a random time in that range. An element with a negative range holds
@@ -250,22 +249,22 @@ time. Each start begins at the first element.
 
 ## Particle emitters
 
-A kind 1 command runs a particle emitter (TS3W 1.67.2 vtable `0x103EDD0`).
+In TS3W 1.67.2, a kind 1 command runs a particle emitter.
 Particles live in the Swarm basis of the effect after the command's own
 placement, and the owner's pose maps them to the world when they are drawn.
 
-- **Start (`0x8F40C0`).** Script starts pass a zero argument, so an emitter
+- **Start.** Script starts pass a zero argument, so an emitter
   never prerolls. Start clears the cycle phase, the emission credit and the
   wiggle clock. It draws the start delay, or the retrigger gap when no delay
   is authored. With flag bit 19 it also starts the emitter random walk, which
   bends the directional force until its timer runs out and is redrawn.
-- **Emission.** Continuous emission (`0x8FE3B0`) uses steps of at most
+- **Emission.** Continuous emission uses steps of at most
   1/100 s. Each step adds the rate curve at the cycle phase to a fractional
   credit. Flag bits 8, 9 and 10 multiply the rate by the transform scale, its
-  square or its cube. Burst (`0x8FEAB0`) and maintain (`0x8FE010`) work as in
+  square or its cube. Burst and maintain work as in
   metaparticles. Flag bit 27 kills all particles at each cycle boundary, bit 2
   holds the last cycle, and bit 28 clamps the frame to the current cycle.
-- **Particle setup (`0x8FC540`).** Setup draws, in order:
+- **Particle setup.** Setup draws, in order:
   1. the lifetime;
   2. the start frame of an animated atlas;
   3. the source point and the velocity, as for metaparticles;
@@ -273,22 +272,22 @@ placement, and the owner's pose maps them to the world when they are drawn.
   5. the rotation variation;
   6. the per-axis offsets of the model rotation axis.
 
-  With flag bit 31 a path whose first point has time zero replaces steps 3,
-  and a timed last point replaces the lifetime (`0x921F20`). Flag bit 3
+  With flag bit 31 a path whose first point has time zero replaces step 3,
+  and a timed last point replaces the lifetime. Flag bit 3
   moves a stretched sprite half its projected length ahead.
-- **Motion.** Physics type 2 follows the path (`0x9228A0`). The particle
+- **Motion.** Physics type 2 follows the path. The particle
   position is a cubic Hermite curve between the path points around its age,
   with the volume centre and mean direction as the implicit start point.
   Type 1, and type 0 with heavy drag, use substeps of 1/100 s with the
   directional force, the attractor (bits 23 and 24) and drag. Other rows use
   one trapezoidal step.
 - **Placement flag 1.** TS3W Steam 1.67.2 copies the placement flags into
-  each child (`0x91AF45`, `0x91AF5B`, `0x91AF76`). The visual graph reads
+  each child. The visual graph reads
   bits 1 to 4 of the command and bits 1, 2, 5, 6, 9 and 11 of the child.
-  No code there tests bit 0, and the sound component start (`0x9123E0`)
+  No code there tests bit 0, and the sound component start
   reads only its own row. A nested visual or a sound with only this bit set
   therefore plays as one without it, as in `ep6bubblecolumn_main`.
-- **Linked emitters (`0x91AF0E`, `0x8FD250`).** Placement flag 2 chains
+- **Linked emitters.** Placement flag 2 chains
   emitters in command order, and placement flag 4 ends a chain. A particle
   of a linked emitter that lives out its life, or is killed by a cycle,
   continues in the next emitter. It starts again from age zero with a new
@@ -301,7 +300,7 @@ placement, and the owner's pose maps them to the world when they are drawn.
   frame speed. The screw rate turns a particle about the vertical axis
   through the emitter, by its height or, with bit 29, by its horizontal
   distance. Wiggles add sine offsets driven by the emitter clock.
-- **Model particles (flag bit 21, `0x8F7790`).** The draw resource is a
+- **Model particles (flag bit 21).** The draw resource is a
   model instance in group 1. Alignments 2 to 4 point the model along the
   velocity; other alignments keep its own axes. The extra float delays the
   heading change, so the model eases towards a new heading over frames. A
