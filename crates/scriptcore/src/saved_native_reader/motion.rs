@@ -2,8 +2,8 @@
 
 #[cfg(native_stubs)]
 use super::{
-    detach_in_world_group, manager_for_position, record_unimplemented_in, NativeLocation, Reader,
-    SavedPlacedLocation, READERS,
+    manager_for_position, record_unimplemented_in, NativeLocation, Reader, SavedPlacedLocation,
+    READERS,
 };
 
 fn facing([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
@@ -80,7 +80,7 @@ pub(crate) fn set_object_forward(guid: u64, direction: [f32; 3]) {
 }
 
 #[cfg(native_stubs)]
-pub(super) fn saved_position(
+pub(super) fn set_position(
     reader: &mut Reader,
     guid: u64,
     handle: u32,
@@ -96,90 +96,182 @@ pub(super) fn saved_position(
     let current = state.world_transform()?;
     let position = current.translated_position(requested);
     let moved = current.position != position;
-    let sim = state.spatial.sim;
-    let location = state.location;
-    if !moved && sim {
-        reader.world.set_saved_position(guid, requested)?;
-        return Some(());
-    }
+    let changed = current.position != requested;
+    let dynamic = reader.dynamic.contains_key(&guid);
+    let before = reader.world.spatial_transform(guid);
+    let mut updates = Vec::new();
 
-    let global = reader.global_object_group;
-    let destination = manager_for_position(
-        global,
-        &reader.lot_ids,
-        reader.routing.as_ref(),
-        0,
-        position,
-    )?;
-    let resolved = reader.locations.get(&guid);
-    let known_outside = resolved.is_some_and(|p| p.lot == 0);
-    let placed = resolved.filter(|p| p.lot != 0);
-    let on_lot = placed.is_some();
-    let existing = placed.map_or(global, |p| p.lot);
-    // A Sim's Location follows the transform event. It can stand on a lot
-    // while its manager remains the global one.
-    if !sim {
-        if destination != existing {
-            return None;
+    // Resolve the destination and validate the entire attachment chain before
+    // committing a transform. A failed lot read leaves the old pose intact.
+    if let Some(mut location) = state.location.filter(|_| moved || !state.spatial.sim) {
+        let global = reader.global_object_group;
+        let destination = manager_for_position(
+            global,
+            &reader.lot_ids,
+            reader.routing.as_ref(),
+            0,
+            position,
+        )?;
+        let held = super::manager_of_object(reader, guid)?;
+        let follows = state.spatial.sim
+            || (state.spatial.steering && reader.routes.followers.contains_key(&guid));
+        let manager = if follows || held == 0 {
+            held
+        } else {
+            destination
+        };
+        let resolved = reader.locations.get(&guid);
+        let on_lot = resolved.is_some_and(|p| p.lot != 0);
+        let refresh = moved
+            || held != manager
+            || if destination == global {
+                on_lot
+            } else {
+                !resolved.is_some_and(|p| p.lot == destination && p.room.is_some())
+            };
+        if changed {
+            location.flags &= !0x80;
         }
-        // Equal XYZ skip the Transform write, but Location still selects a
-        // manager. An unplaced inventory item already has the off-lot local
-        // coordinates, level and flags. Only its lot ID and membership change.
-        if destination == global
-            && current.position == requested
-            && !state.spatial.steering
-            && location.is_some_and(super::unplaced_location)
-            && !reader
-                .world
-                .children(guid)
-                .any(|child| child.location.is_some())
-            && super::lot_roster::return_to_global(reader, guid)
-        {
-            return Some(());
-        }
-        if destination == global && !detach_in_world_group(reader, guid) {
-            return None;
-        }
-    }
-
-    let update = if moved {
-        match location {
-            Some(location) => Some(location_at(
+        if refresh {
+            let (location, placed) = location_at(location, destination, global, position, on_lot)?;
+            // A location that left a lot must explicitly report the outside
+            // room. An inventory object with no known lot stays unplaced.
+            let placed = placed.or_else(|| {
+                (resolved.is_some() || follows)
+                    .then(|| SavedPlacedLocation::outside(location.level))
+            });
+            updates.push(Placement {
+                guid,
+                handle,
                 location,
-                destination,
-                global,
-                position,
-                on_lot,
-            )?),
-            None => None,
+                placed,
+                group: if held == manager {
+                    state.group
+                } else {
+                    manager
+                },
+                join: held != manager,
+            });
         }
-    } else {
-        None
-    };
-    let before = reader.world.saved_spatial_transform(guid);
-    if !reader.world.set_saved_position(guid, requested)? {
-        return Some(());
+        if !follows && manager != 0 {
+            collect_children(reader, guid, manager, &mut updates)?;
+        }
     }
-    if let Some((location, placed)) = update {
-        reader.world.set_saved_location(guid, location)?;
-        // An off-lot to off-lot move can preserve a finite saved level.
-        // Keep the resolved zero lot, as route movement does, even when the
-        // raw Location alone cannot distinguish it from an unloaded lot.
-        if let Some(placed) = placed.or_else(|| {
-            (sim || known_outside).then(|| SavedPlacedLocation::outside(location.level))
-        }) {
+    if dynamic {
+        reader
+            .world
+            .set_dynamic_position(handle, requested)
+            .then_some(())?;
+    } else {
+        reader.world.set_saved_position(guid, requested)?;
+    }
+    if moved && before != reader.world.spatial_transform(guid) {
+        reindex(reader, guid);
+    }
+    let root_changed = updates.first().is_some_and(|p| p.guid == guid);
+    for update in updates {
+        update.apply(reader);
+    }
+    if moved && !root_changed {
+        pose_changed(reader, guid);
+    }
+    if moved {
+        reader
+            .sounds
+            .place_owner(guid, crate::object_audio::audio_position(position));
+    }
+    Some(())
+}
+
+#[cfg(native_stubs)]
+struct Placement {
+    guid: u64,
+    handle: u32,
+    group: u64,
+    location: NativeLocation,
+    placed: Option<SavedPlacedLocation>,
+    join: bool,
+}
+
+#[cfg(native_stubs)]
+impl Placement {
+    fn apply(self, reader: &mut Reader) {
+        let guid = self.guid;
+        reader
+            .world
+            .set_placement(guid, self.group, self.location)
+            .expect("validated object with Location");
+        if let Some(placed) = self.placed {
             reader.locations.insert(guid, placed);
         } else {
             reader.locations.remove(&guid);
         }
+        if self.join {
+            if let Some(dynamic) = reader.dynamic.get_mut(&guid) {
+                reader.manager_adds += 1;
+                dynamic.manager = Some(self.group);
+                dynamic.manager_order = reader.manager_adds;
+            } else {
+                super::lot_roster::transfer_saved(reader, guid, self.group);
+            }
+            super::index_managed_body(reader, self.handle, guid);
+            reindex(reader, guid);
+        }
+        pose_changed(reader, guid);
     }
-    if reader.world.saved_spatial_transform(guid) != before {
-        reindex(reader, guid);
+}
+
+/// A manager visits attached children with Location in slot insertion order.
+/// Their room is inherited from the root. A child leaving the lot must also
+/// lose its own stored level, which becomes visible after detachment.
+#[cfg(native_stubs)]
+fn collect_children(
+    reader: &Reader,
+    root: u64,
+    manager: u64,
+    updates: &mut Vec<Placement>,
+) -> Option<()> {
+    let children = |id, out: &mut Vec<u64>| {
+        out.extend(
+            reader
+                .world
+                .children(id)
+                .filter(|c| {
+                    c.location.is_some()
+                        && !c.spatial.sim
+                        && !reader.routes.followers.contains_key(&c.guid)
+                })
+                .map(|c| c.guid),
+        );
+    };
+    let joins = |guid| {
+        Some(
+            !reader.unmanaged.contains_key(&guid)
+                && super::manager_of_object(reader, guid)? != manager,
+        )
+    };
+    for guid in super::manager_joiners(root, children, joins)? {
+        let handle = reader.world.handle_for_guid(guid)?;
+        let location = reader.world.get(handle)?.location?;
+        let (location, placed) = if manager == reader.global_object_group {
+            let on_lot = reader.locations.get(&guid).is_some_and(|p| p.lot != 0);
+            let (location, _) = location_at(location, manager, manager, [0.; 3], on_lot)?;
+            (location, Some(SavedPlacedLocation::outside(location.level)))
+        } else {
+            (location, None)
+        };
+        if !location.x.is_finite() || !location.z.is_finite() {
+            return None;
+        }
+        updates.push(Placement {
+            guid,
+            handle,
+            group: manager,
+            location,
+            placed,
+            join: true,
+        });
     }
-    pose_changed(reader, guid);
-    reader
-        .sounds
-        .place_owner(guid, crate::object_audio::audio_position(position));
     Some(())
 }
 
@@ -191,10 +283,9 @@ fn location_at(
     position: [f32; 3],
     on_lot: bool,
 ) -> Option<(NativeLocation, Option<SavedPlacedLocation>)> {
-    location.flags &= !0x80;
     if destination == global {
         if on_lot {
-            location.flags &= !0x3000;
+            location.flags &= !0x3080;
             location.x = 0.;
             location.z = 0.;
             location.level = i32::MAX;
@@ -202,16 +293,14 @@ fn location_at(
         return Some((location, None));
     }
     let package = crate::save_resource_scope::active_package().ok()??;
-    let (local, level, room) =
-        crate::save_handles::object_location_on_lot(&package, destination, position).ok()?;
-    [location.x, location.z] = local;
-    location.level = level;
-    location.flags &= !2;
+    let (location, room) =
+        crate::save_handles::object_location_on_lot(&package, destination, position, location)
+            .ok()?;
     Some((
         location,
         Some(SavedPlacedLocation {
             lot: destination,
-            level,
+            level: location.level,
             room: Some(room),
         }),
     ))
@@ -268,16 +357,10 @@ mod tests {
     }
 
     #[cfg(native_stubs)]
-    #[test]
-    fn saved_motion_updates_location_spatial_order_and_cached_queries() -> anyhow::Result<()> {
+    fn body(guid: u64, position: [f32; 3]) -> super::super::NativeObjectState {
         use super::super::*;
         use oh_world::native_objects::NativeSpatialComponents;
-        let _guard = TEST_WORLD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let old = [3., 2., 3.];
-        let new = [9., 2., 9.];
-        let sim = |guid, position| NativeObjectState {
+        NativeObjectState {
             guid,
             group: 23,
             group_origin: [0.; 3],
@@ -308,8 +391,84 @@ mod tests {
                 z: 0.,
                 level: i32::MAX,
             }),
+        }
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn leaving_a_saved_lot_changes_manager_once_and_invalid_input_preserves_the_move(
+    ) -> anyhow::Result<()> {
+        use super::super::*;
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut object = body(4, [3., 1., 3.]);
+        object.group = 99;
+        object.spatial.sim = false;
+        object.location = Some(NativeLocation {
+            flags: 0x3090,
+            x: 1.,
+            z: 2.,
+            level: 3,
+        });
+        let mounted = SavedNativeReader::mount(
+            NativeObjects::from_saved([object])?,
+            [],
+            Vec::new(),
+            23,
+            Vec::new(),
+            HashMap::from([(
+                4,
+                SavedPlacedLocation {
+                    lot: 99,
+                    level: 3,
+                    room: Some(8),
+                },
+            )]),
+            Some(crate::saved_world_routing::routing_fixture(0, false)),
+        )?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            readers.active.as_mut().unwrap().lot_ids.insert(99);
+        }
+        assert_eq!(object_manager_id(4), 99);
+        set_object_position(4, DETACHED_POSITION);
+        assert_eq!(object_position(4), DETACHED_POSITION);
+        assert_eq!(object_manager_id(4), 23);
+        assert_eq!(object_location(4), Some((0, i32::MAX, -1)));
+        assert_eq!(
+            with_object(4, |s| (s.group, s.location.unwrap().flags)),
+            Some((23, 0x10))
+        );
+        let revisions = || {
+            let readers = READERS.lock().unwrap();
+            let r = readers.active.as_ref().unwrap();
+            (r.manager_adds, r.query_revision, r.world.revision())
         };
-        let world = NativeObjects::from_saved([sim(1, old), sim(2, new)])?;
+        let first = revisions();
+        assert_eq!(first.0, 1);
+        set_object_position(4, DETACHED_POSITION);
+        assert_eq!(first, revisions());
+        assert!(mounted.unsupported_calls()?.is_empty());
+        set_object_position(4, [f32::NAN, 1., 0.]);
+        assert_eq!(first, revisions());
+        assert_eq!(object_position(4), DETACHED_POSITION);
+        assert!(mounted
+            .unsupported_calls()?
+            .contains_key("Objects_SetPosition"));
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn saved_motion_updates_location_spatial_order_and_cached_queries() -> anyhow::Result<()> {
+        use super::super::*;
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = [3., 2., 3.];
+        let new = [9., 2., 9.];
+        let world = NativeObjects::from_saved([body(1, old), body(2, new)])?;
         let mounted = SavedNativeReader::mount(
             world,
             [],

@@ -27,16 +27,16 @@ pub(super) fn lot_query_candidates(
 
 /// Keep a join order even when an item rejoins its saved group. Dropping
 /// the override would put it back at its original position in the list.
-pub(super) fn transfer_inventory(reader: &mut Reader, guid: u64, destination: u64) {
+pub(super) fn transfer_saved(reader: &mut Reader, guid: u64, destination: u64) {
     reader.manager_adds += 1;
     reader
-        .inventory_managers
+        .joined_managers
         .insert(guid, (destination, reader.manager_adds));
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 
 pub(super) fn return_to_global(reader: &mut Reader, guid: u64) -> bool {
-    let Some(&(manager, _)) = reader.inventory_managers.get(&guid) else {
+    let Some(&(manager, _)) = reader.joined_managers.get(&guid) else {
         return false;
     };
     let global = reader.global_object_group;
@@ -47,7 +47,7 @@ pub(super) fn return_to_global(reader: &mut Reader, guid: u64) -> bool {
     {
         return false;
     }
-    transfer_inventory(reader, guid, global);
+    transfer_saved(reader, guid, global);
     true
 }
 
@@ -56,7 +56,7 @@ fn saved_members(reader: &Reader) -> impl Iterator<Item = (u64, &NativeObjectSta
         let guid = object.guid;
         (object.managed_record.is_some()
             && !reader.dynamic.contains_key(&guid)
-            && !reader.inventory_managers.contains_key(&guid)
+            && !reader.joined_managers.contains_key(&guid)
             && !reader.unmanaged.contains_key(&guid))
         .then_some((object.group, object))
     })
@@ -68,7 +68,7 @@ fn additions(reader: &Reader) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
         .iter()
         .filter_map(|(&id, dynamic)| Some((dynamic.manager_order, id, dynamic.manager?)));
     let moved = reader
-        .inventory_managers
+        .joined_managers
         .iter()
         .map(|(&id, &(manager, order))| (order, id, manager));
     created

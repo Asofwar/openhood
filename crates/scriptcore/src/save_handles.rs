@@ -930,24 +930,10 @@ pub(super) fn lot_location_at_floor_on_lot(
     ))
 }
 
-/// What a Location update writes for an object on an ordinary saved lot:
-/// the lot-local X and Z, the level the floor search picks with its floor
-/// test off, and the room of definition 2, which is 0 off the room grid.
-/// Points in a room are refused: the update first asks whether the point
-/// lies in a pool, which OpenHood does not answer.
-pub(super) fn object_location_on_lot(
-    package: &oh_dbpf::Package,
-    lot_id: u64,
-    position: [f32; 3],
-) -> Result<([f32; 2], i32, i16)> {
-    let (local, level, room) = lot_point_level(package, lot_id, position, 2, false)?;
-    let room = room.unwrap_or(0);
-    ensure!(
-        room == 0,
-        "pool test for a point in a room is not supported"
-    );
-    Ok((local, level, room))
-}
+#[cfg(any(native_stubs, test))]
+mod object_placement;
+#[cfg(native_stubs)]
+pub(super) use object_placement::object_location_on_lot;
 
 /// The level search shared by the floor queries: levels from the highest
 /// down, each taken when the point lies above its floor less 0.075 and,

@@ -122,15 +122,19 @@ impl NativeObjects {
         self.saved_spatial_transform(guid)
     }
 
-    /// Apply a Location update without transferring the entity to another manager.
-    pub fn set_saved_location(&mut self, guid: u64, location: NativeLocation) -> Option<()> {
-        let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
-        let entity = *self.by_handle.get(index)?;
+    /// Update a saved or newly created object's physical group and Location.
+    /// The world transform already includes the old group's frame.
+    pub fn set_placement(&mut self, guid: u64, group: u64, location: NativeLocation) -> Option<()> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         if !location.x.is_finite() || !location.z.is_finite() {
             return None;
         }
         let mut state = self.world.get_mut::<NativeObjectState>(entity)?;
-        *state.location.as_mut()? = location;
+        if state.location? == location && state.group == group {
+            return Some(());
+        }
+        state.group = group;
+        state.location = Some(location);
         self.bump_revision();
         Some(())
     }

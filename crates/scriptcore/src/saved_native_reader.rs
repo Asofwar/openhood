@@ -219,8 +219,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     disabled_scripts: HashSet<u64>,
     #[cfg(native_stubs)]
-    // Inventory GUID to the destination manager and the order it joined.
-    inventory_managers: HashMap<u64, (u64, u64)>,
+    // Saved object GUID to its current manager and the order it joined.
+    joined_managers: HashMap<u64, (u64, u64)>,
     /// Objects whose scripts asked the simulator for a reset.
     #[cfg(native_stubs)]
     reset_requests: BTreeSet<u64>,
@@ -690,7 +690,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             disabled_scripts: HashSet::new(),
             #[cfg(native_stubs)]
-            inventory_managers: HashMap::new(),
+            joined_managers: HashMap::new(),
             #[cfg(native_stubs)]
             reset_requests: BTreeSet::new(),
             #[cfg(native_stubs)]
@@ -2438,7 +2438,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.sounds.remove_owner(guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.remove(&guid);
-    reader.inventory_managers.remove(&guid);
+    reader.joined_managers.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.visual_bindings.remove(&guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
@@ -2581,7 +2581,7 @@ pub(crate) fn add_object_to_manager(guid: u64) {
             return;
         }
     } else {
-        lot_roster::transfer_inventory(reader, guid, global);
+        lot_roster::transfer_saved(reader, guid, global);
         index_managed_body(reader, handle, guid);
     }
     // Saved Audio still needs to know if the object left its manager previously.
@@ -3196,7 +3196,7 @@ fn manager_of_object(reader: &Reader, guid: u64) -> Option<u64> {
     if let Some(dynamic) = reader.dynamic.get(&guid) {
         return Some(dynamic.manager.unwrap_or(0));
     }
-    if let Some(&(manager, _)) = reader.inventory_managers.get(&guid) {
+    if let Some(&(manager, _)) = reader.joined_managers.get(&guid) {
         return Some(manager);
     }
     let group = reader.world.get(reader.world.handle_for_guid(guid)?)?.group;
@@ -3232,7 +3232,7 @@ pub(crate) fn move_object_to_manager(guid: u64, destination: u64) {
         })
         && !reader.locations.contains_key(&guid)
     {
-        lot_roster::transfer_inventory(reader, guid, destination);
+        lot_roster::transfer_saved(reader, guid, destination);
         return;
     }
     if destination == reader.global_object_group && lot_roster::return_to_global(reader, guid) {
@@ -4606,7 +4606,7 @@ impl Reader {
         if unplaced_location(location) {
             #[cfg(native_stubs)]
             let lot = self
-                .inventory_managers
+                .joined_managers
                 .get(&guid)
                 .filter(|&&(manager, _)| manager != self.global_object_group)
                 .map_or(0, |&(lot, _)| lot);
@@ -4768,155 +4768,9 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
     let Some(handle) = reader.world.handle_for_guid(guid) else {
         return;
     };
-    if !reader.dynamic.contains_key(&guid) {
-        if motion::saved_position(reader, guid, handle, position).is_none() {
-            record_unimplemented_in(reader, "Objects_SetPosition");
-        }
-        return;
+    if motion::set_position(reader, guid, handle, position).is_none() {
+        record_unimplemented_in(reader, "Objects_SetPosition");
     }
-    let previous = reader.world.world_pose(guid).map(|pose| pose.position);
-    let indexed = reader.world.spatial_transform(guid);
-    if let Some(placed) = move_onto_lot(reader, guid, handle, previous, position) {
-        if !placed {
-            record_unimplemented_in(reader, "Objects_SetPosition");
-        } else if let Some(pose) = reader.world.world_pose(guid) {
-            reader
-                .sounds
-                .place_owner(guid, crate::object_audio::audio_position(pose.position));
-        }
-        return;
-    }
-    let supported = reader.dynamic.get(&guid).is_some_and(|dynamic| {
-        if !dynamic.has_transform || previous.is_none() {
-            return false;
-        }
-        let Some(manager) = dynamic.manager else {
-            return false;
-        };
-        if manager_for_position(
-            reader.global_object_group,
-            &reader.lot_ids,
-            reader.routing.as_ref(),
-            0,
-            position,
-        ) != Some(manager)
-        {
-            return false;
-        }
-        if manager == reader.global_object_group {
-            return !reader.locations.contains_key(&guid)
-                && reader.world.set_dynamic_position(handle, position);
-        }
-        // A repeated position does not invalidate the footprint or change manager membership.
-        // Confirm the current Location from the lot's own surface and room sector.
-        if previous != Some(position) {
-            return false;
-        }
-        let Some((local, placed)) = crate::save_handles::dynamic_floor_location(manager, position)
-        else {
-            return false;
-        };
-        if !reader
-            .world
-            .set_dynamic_location(handle, local, placed.level)
-        {
-            return false;
-        }
-        reader.query_revision = reader.query_revision.wrapping_add(1);
-        reader.locations.insert(guid, placed);
-        true
-    });
-    if supported {
-        if reader.world.spatial_transform(guid) != indexed {
-            motion::reindex(reader, guid);
-        }
-        if let Some(pose) = reader.world.world_pose(guid) {
-            reader
-                .sounds
-                .place_owner(guid, crate::object_audio::audio_position(pose.position));
-        }
-    } else {
-        let count = reader
-            .unimplemented
-            .entry("Objects_SetPosition")
-            .or_default();
-        *count = count.saturating_add(1);
-    }
-}
-
-/// `Objects_SetPosition` for a created object that the global manager holds,
-/// moved onto a lot, as `Lot.EnsureLotObjects` places a lot's mailbox and
-/// trash can. `None` when the call is not that case.
-///
-/// The Transform moves (with its tolerance) and the Location update writes
-/// the lot, the lot-local position, the level and the room. The object then
-/// leaves the global manager for the lot's, at the end of the lot's list;
-/// its physics record moves into the lot's group. A Location update on a
-/// point in a room is refused, as is an object without Transform or
-/// Location. `Some(false)` means OpenHood cannot reproduce the move.
-#[cfg(native_stubs)]
-fn move_onto_lot(
-    reader: &mut Reader,
-    guid: u64,
-    handle: u32,
-    previous: Option<[f32; 3]>,
-    position: [f32; 3],
-) -> Option<bool> {
-    let global = reader.global_object_group;
-    let dynamic = reader.dynamic.get(&guid)?;
-    if dynamic.manager != Some(global) || global == 0 || reader.locations.contains_key(&guid) {
-        return None;
-    }
-    let lot = manager_for_position(
-        global,
-        &reader.lot_ids,
-        reader.routing.as_ref(),
-        0,
-        position,
-    )?;
-    if lot == global {
-        return None;
-    }
-    let ready = dynamic.has_transform
-        && previous.is_some()
-        && reader
-            .world
-            .get(handle)
-            .is_some_and(|object| object.location.is_some());
-    if !ready {
-        return Some(false);
-    }
-    let Ok(Some(package)) = crate::save_resource_scope::active_package() else {
-        return Some(false);
-    };
-    let Ok((local, level, room)) =
-        crate::save_handles::object_location_on_lot(&package, lot, position)
-    else {
-        return Some(false);
-    };
-    let moved = reader.world.set_dynamic_position(handle, position)
-        && reader.world.set_dynamic_location(handle, local, level)
-        && reader.world.place_dynamic(handle, lot, None);
-    if !moved {
-        return Some(false);
-    }
-    reader.manager_adds += 1;
-    let order = reader.manager_adds;
-    if let Some(dynamic) = reader.dynamic.get_mut(&guid) {
-        dynamic.manager = Some(lot);
-        dynamic.manager_order = order;
-    }
-    motion::reindex(reader, guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
-    reader.locations.insert(
-        guid,
-        SavedPlacedLocation {
-            lot,
-            level,
-            room: Some(room),
-        },
-    );
-    Some(true)
 }
 
 /// `Objects_SetRotation`: the Location flag `0x10` is set and the Transform
@@ -4968,107 +4822,29 @@ fn record_unimplemented_in(reader: &mut Reader, entry: &'static str) {
     *count = count.saturating_add(1);
 }
 
-/// Rechecking Location with argument 0 outside the world selects the global
-/// manager (`World+0xB0`). An object already held there stays in place. The
-/// global manager's kind 2 (a lot manager reports 1) gives lot id 0, which
-/// matches the stored Location. Repeat the check for each child with a Location.
-/// A created child without a manager joins the global manager (vt+0x30) and
-/// keeps lot id 0. Returns true when the object and all such children end up
-/// in the global manager.
-#[cfg(native_stubs)]
-fn detach_in_world_group(reader: &mut Reader, guid: u64) -> bool {
-    let global = reader.global_object_group;
-    if global == 0 {
-        return false;
-    }
-    let links: Vec<(u64, u64, bool)> = reader
-        .world
-        .iter()
-        .filter_map(|object| {
-            let parent = object.transform?.parent?.guid;
-            Some((object.guid, parent, object.location.is_some()))
-        })
-        .collect();
-    let membership = |guid| {
-        if reader
-            .dynamic
-            .get(&guid)
-            .is_some_and(|dynamic| dynamic.manager.is_none())
-            && !reader.unmanaged.contains_key(&guid)
-        {
-            return Membership::Unheld;
-        }
-        // Steering publishes an explicit zero lot for the follower and
-        // passengers outside all lots. They still belong to the world group.
-        let held = manager_of_object(reader, guid) == Some(global)
-            && reader.locations.get(&guid).map_or(true, |p| p.lot == 0)
-            && reader
-                .world
-                .handle_for_guid(guid)
-                .and_then(|handle| reader.world.get(handle))
-                .is_some_and(|object| object.group == global);
-        if held {
-            Membership::Held
-        } else {
-            Membership::Other
-        }
-    };
-    let Some(joining) = world_group_joiners(guid, &links, membership) else {
-        return false;
-    };
-    // The children are visited in slot order, which OpenHood does not keep;
-    // with more than one joining child their manager order is unknown.
-    if joining.len() > 1 {
-        return false;
-    }
-    for child in joining {
-        let Some(handle) = reader.world.handle_for_guid(child) else {
-            return false;
-        };
-        if register_created_object(reader, handle, child, global, None).is_none() {
-            return false;
-        }
-    }
-    true
-}
-
-#[cfg_attr(not(native_stubs), allow(dead_code))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Membership {
-    /// The global manager holds it.
-    Held,
-    /// A created object that no manager holds.
-    Unheld,
-    Other,
-}
-
-/// Walks the object's slots recursively through children with a Location.
-/// `links` holds (child, parent, has a Location). Returns children that join
-/// the global manager or `None` if another manager holds the object or any
-/// visited child.
-#[cfg_attr(not(native_stubs), allow(dead_code))]
-fn world_group_joiners(
+/// Walk only located children, in depth-first attachment order. The root's
+/// own transfer (if any) was already prepared by the caller.
+#[cfg(any(native_stubs, test))]
+fn manager_joiners(
     guid: u64,
-    links: &[(u64, u64, bool)],
-    membership: impl Fn(u64) -> Membership,
+    children: impl Fn(u64, &mut Vec<u64>),
+    joins: impl Fn(u64) -> Option<bool>,
 ) -> Option<Vec<u64>> {
-    if membership(guid) != Membership::Held {
-        return None;
-    }
+    let mut stack = Vec::new();
+    children(guid, &mut stack);
+    stack.reverse();
     let mut joining = Vec::new();
-    let mut parents = vec![guid];
-    while let Some(parent) = parents.pop() {
-        for &(child, _, _) in links
-            .iter()
-            .filter(|&&(_, owner, located)| owner == parent && located)
-        {
-            match membership(child) {
-                Membership::Held => {}
-                Membership::Unheld => joining.push(child),
-                Membership::Other => return None,
-            }
-            parents.push(child);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(child) = stack.pop() {
+        if child == guid || !seen.insert(child) {
+            return None;
         }
+        if joins(child)? {
+            joining.push(child);
+        }
+        let start = stack.len();
+        children(child, &mut stack);
+        stack[start..].reverse();
     }
     Some(joining)
 }
@@ -7751,41 +7527,27 @@ mod tests {
     }
 
     #[test]
-    fn a_detached_object_stays_global_and_its_unheld_located_children_join() {
-        // 1 holds 2 (located) and 3 (no Location); 2 holds 4.
-        let links = [(2, 1, true), (3, 1, false), (4, 2, true), (5, 3, true)];
-        let only = |other: u64, kind: Membership| {
-            move |guid: u64| {
-                if guid == other {
-                    kind
-                } else {
-                    Membership::Held
-                }
-            }
+    fn located_children_join_in_attachment_order_and_stop_at_missing_locations() {
+        let children = |parent, out: &mut Vec<u64>| match parent {
+            1 => out.extend([2, 3]),
+            2 => out.push(4),
+            _ => (),
         };
         assert_eq!(
-            world_group_joiners(1, &links, only(5, Membership::Other)),
-            Some(vec![])
+            manager_joiners(1, children, |_| Some(true)),
+            Some(vec![2, 4, 3])
         );
         assert_eq!(
-            world_group_joiners(1, &links, only(4, Membership::Other)),
+            manager_joiners(1, children, |id| Some(id != 2)),
+            Some(vec![4, 3])
+        );
+        assert_eq!(
+            manager_joiners(1, children, |id| (id != 4).then_some(true)),
             None
         );
+        assert_eq!(manager_joiners(5, children, |_| Some(true)), Some(vec![]));
         assert_eq!(
-            world_group_joiners(1, &links, only(1, Membership::Other)),
-            None
-        );
-        assert_eq!(
-            world_group_joiners(6, &links, |_| Membership::Held),
-            Some(vec![])
-        );
-        // A created child no manager holds joins, and its children are walked.
-        assert_eq!(
-            world_group_joiners(1, &links, only(2, Membership::Unheld)),
-            Some(vec![2])
-        );
-        assert_eq!(
-            world_group_joiners(1, &links, only(1, Membership::Unheld)),
+            manager_joiners(1, |_, out| out.push(1), |_| Some(true)),
             None
         );
     }
