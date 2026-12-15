@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 
-use super::{wait_for_child, Stop};
+use super::wait_for_child;
 
 fn tool_command(path: &Path) -> Command {
     let mut command = Command::new(path);
@@ -88,17 +88,22 @@ impl Recorder {
         Ok(())
     }
 
-    pub(super) fn finish(&mut self, profile: &Path) -> Result<()> {
+    pub(super) fn started(&self) -> bool {
+        self.process.is_some()
+    }
+
+    pub(super) fn finish(&mut self, profile: Option<&Path>) -> Result<()> {
         let process = self
             .process
             .as_mut()
             .context("Tracy collector never started")?;
         let stop = wait_for_child(process, Duration::from_secs(120), None)?;
         self.process.take();
-        ensure!(
-            matches!(stop, Stop::Exited(status) if status.success()),
-            "tracy-capture failed, see tracy.log"
-        );
+        ensure!(stop.succeeded(), "tracy-capture failed, see tracy.log");
+        let Some(profile) = profile else {
+            // Keep interrupted data out of the files used by profile-summary.
+            return self.export("partial-cpu.csv", false);
+        };
         let saved: serde_json::Value = serde_json::from_reader(File::open(profile)?)?;
         let frames = saved["frames"].as_u64().context("saved frame count")?;
         ensure!(frames > 0, "empty live profile");
@@ -177,6 +182,7 @@ fn verify(mut csv: impl BufRead, frames: u64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{finish_recording, Stop};
     use super::*;
 
     #[test]
@@ -190,6 +196,27 @@ mod tests {
         assert!(verify(format!("{header}{submit}").as_bytes(), 1).is_err());
         assert!(verify(format!("{header}{window}{submit}{window}").as_bytes(), 1).is_err());
         assert!(verify(b"invalid\n".as_slice(), 1).is_err());
+    }
+
+    #[test]
+    fn timeout_before_capture_does_not_start_an_export() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let recorder = Recorder {
+            ready: directory.path().join("ready"),
+            directory: directory.path().to_owned(),
+            capture: PathBuf::new(),
+            export: PathBuf::new(),
+            port: 0,
+            process: None,
+        };
+        assert!(finish_recording(
+            Some(recorder),
+            Stop::TimedOut,
+            &directory.path().join("absent.json"),
+        )?
+        .is_none());
+        assert_eq!(directory.path().read_dir()?.count(), 0);
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -219,28 +246,38 @@ mod tests {
             host.finish_profile()?;
             return Ok(());
         }
+        let capture = |dir: &Path| -> Result<_> {
+            let mut command = Command::new(env::current_exe()?);
+            let test = "script_boot_report::tracy::tests::captures_a_synthetic_session_in_the_isolated_mono_host";
+            command
+                .args(["--ignored", "--exact", test])
+                .env("OPENHOOD_TEST_TRACY_CHILD", "1")
+                .env("OPENHOOD_BOOT_PROFILE", "1")
+                .env("OPENHOOD_PROFILE_EVENT_CAPACITY", "16384");
+            let mut recorder =
+                Recorder::configure(&path("OPENHOOD_TEST_TRACY_TOOLS")?, dir, dir, &mut command)?;
+            let mut child = command.spawn()?;
+            let stop = wait_for_child(&mut child, Duration::from_secs(45), Some(&mut recorder))?;
+            ensure!(stop.succeeded(), "synthetic Mono host failed");
+            Ok((recorder, stop))
+        };
+
+        // Exercise the timeout path after the producer has been reaped.
+        // There is no completed save window to verify.
+        let interrupted = tempfile::tempdir()?;
+        let dir = interrupted.path();
+        let (recorder, _) = capture(dir)?;
+        finish_recording(Some(recorder), Stop::TimedOut, &dir.join("absent.json"))?;
+        let partial = fs::read_to_string(dir.join("partial-cpu.csv"))?;
+        assert!(partial.contains("oh-scriptcore::saved_lot_submission|"));
+        assert!(!dir.join("cpu.csv").exists());
+        assert!(!dir.join("cpu-timeline.csv").exists());
+
         let directory = tempfile::tempdir()?;
-        let mut command = Command::new(env::current_exe()?);
-        command
-            .args(["--ignored", "--exact", "script_boot_report::tracy::tests::captures_a_synthetic_session_in_the_isolated_mono_host"])
-            .env("OPENHOOD_TEST_TRACY_CHILD", "1")
-            .env("OPENHOOD_BOOT_PROFILE", "1")
-            .env("OPENHOOD_PROFILE_EVENT_CAPACITY", "16384");
-        let mut recorder = Recorder::configure(
-            &path("OPENHOOD_TEST_TRACY_TOOLS")?,
-            directory.path(),
-            directory.path(),
-            &mut command,
-        )?;
-        let mut child = command.spawn()?;
-        let stop = wait_for_child(&mut child, Duration::from_secs(45), Some(&mut recorder))?;
-        ensure!(
-            matches!(stop, Stop::Exited(status) if status.success()),
-            "synthetic Mono host failed"
-        );
+        let (recorder, stop) = capture(directory.path())?;
         let profile = directory.path().join("test.json");
         fs::write(&profile, br#"{"frames":512}"#)?;
-        recorder.finish(&profile)?;
+        finish_recording(Some(recorder), stop, &profile)?;
         let timeline = fs::read_to_string(directory.path().join("cpu-timeline.csv"))?;
         assert_eq!(
             timeline.matches("oh-scriptcore::profile_workload|").count(),
