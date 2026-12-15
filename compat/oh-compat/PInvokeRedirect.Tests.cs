@@ -360,16 +360,24 @@ internal static class PInvokeRedirectTests
             module.Types.Add(definition);
             var native = new ModuleReference("Sims3Common.dll");
             module.ModuleReferences.Add(native);
-            foreach (string name in new[] { "GetDoorRooms", "GetConnectedRooms", "GetInsideRoomsAtLevel" })
+            var flags = new TypeDefinition("Sims3.SimIFace", "FloorFeatureFlags", Mono.Cecil.TypeAttributes.Public);
+            module.Types.Add(flags);
+            foreach (string name in new[] { "GetDoorRooms", "GetConnectedRooms", "GetInsideRoomsAtLevel", "GetTilesWithFloorFeatures" })
             {
+                bool tiles = name == "GetTilesWithFloorFeatures";
                 var method = new MethodDefinition(name, Mono.Cecil.MethodAttributes.Static
-                    | Mono.Cecil.MethodAttributes.PInvokeImpl, new ArrayType(module.TypeSystem.Int32));
+                    | Mono.Cecil.MethodAttributes.PInvokeImpl, new ArrayType(tiles ? module.TypeSystem.UInt64 : module.TypeSystem.Int32));
                 method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "World_" + name + "Impl", native);
                 method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt64));
-                if (name != "GetDoorRooms")
+                if (name != "GetDoorRooms" && !tiles)
                     method.Parameters.Add(new ParameterDefinition(module.TypeSystem.Int32));
                 method.Parameters.Add(new ParameterDefinition(name == "GetConnectedRooms" ? module.TypeSystem.Int32 : definition));
-                method.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.I4 };
+                if (tiles)
+                {
+                    method.Parameters.Add(new ParameterDefinition(flags));
+                    method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt16));
+                }
+                method.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = tiles ? VariantType.UI8 : VariantType.I4 };
                 method.MethodReturnType.HasFieldMarshal = true;
                 world.Methods.Add(method);
             }
@@ -386,7 +394,7 @@ internal static class PInvokeRedirectTests
                 foreach (var method in output.MainModule.GetType("ScriptCore.World").Methods)
                 {
                     var info = method.MethodReturnType.MarshalInfo as CustomMarshalInfo;
-                    Require(info != null && info.Cookie == "room-ids"
+                    Require(info != null && info.Cookie == (method.Name == "GetTilesWithFloorFeatures" ? "floor-tiles" : "room-ids")
                         && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName, method.Name);
                 }
             }
@@ -402,6 +410,13 @@ internal static class PInvokeRedirectTests
         var rooms = (int[])marshaler.MarshalNativeToManaged(buffer);
         Require(rooms.Length == 3 && rooms[0] == -1 && rooms[1] == 0 && rooms[2] == 5,
             "door results preserve direction and signed IDs");
+        var tiles = SlotNamesMarshaler.GetInstance("floor-tiles");
+        Require(tiles.MarshalNativeToManaged(IntPtr.Zero) == null, "no floor features");
+        buffer = Marshal.AllocCoTaskMem(sizeof(int) * 5);
+        Marshal.Copy(new[] { 4, 0x00020001, unchecked((int)0x8123ffff), 0, 0 }, 0, buffer, 5);
+        var packed = (ulong[])tiles.MarshalNativeToManaged(buffer);
+        Require(packed.Length == 2 && packed[0] == 0x8123ffff00020001UL && packed[1] == 0,
+            "packed floor locations preserve both signed fields and a zero tile");
     }
 
     private static void CheckRouteGoalArguments()

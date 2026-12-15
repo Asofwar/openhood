@@ -2,12 +2,14 @@
 
 use std::{ffi::c_void, sync::OnceLock};
 
-use oh_dbpf::Tgi;
+use anyhow::Context;
+use oh_dbpf::{Package, Tgi};
 
 use super::READERS;
 use crate::{
     rain_puddles::{self, Noise, Part, PuddleLot as _},
     route_plan::Unsupported,
+    route_search::world_lot::LotView,
 };
 
 /// The puddle noise map of the installed game, loaded once.
@@ -107,6 +109,61 @@ fn reaches_threshold(sample: f32, wet: f32) -> bool {
     wet * sample * (1. / 255.) >= rain_puddles::THRESHOLD
 }
 
+/// Keep the two lot views on the same resource snapshot throughout a scan.
+pub(super) struct TileRain<'a> {
+    lot: LotView,
+    rain: crate::save_handles::PuddleLot,
+    noise: &'a Noise,
+    wet: f32,
+}
+
+impl TileRain<'static> {
+    pub(super) fn mounted(
+        package: &std::sync::Arc<Package>,
+        id: u64,
+        sea: Option<f32>,
+    ) -> anyhow::Result<Option<Self>> {
+        let wet = wetness();
+        if crate::resources::installed_product_flags() & 0x8000 == 0
+            || !reaches_threshold(255., wet)
+        {
+            return Ok(None);
+        }
+        let Some(rain) = crate::save_handles::puddle_lot(package.clone(), id, sea)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            lot: LotView::read(package, id).context("missing rain lot")?,
+            rain,
+            noise: noise().context("missing rain noise")?,
+            wet,
+        }))
+    }
+}
+
+impl TileRain<'_> {
+    /// Tile enumeration samples the lattice corner at world height zero.
+    /// Reproject it through the named lot, including rounding at rotated
+    /// boundaries. The resulting floor can differ from the enumerated one.
+    pub(super) fn at_corner(&self, tile: [i32; 2]) -> anyhow::Result<bool> {
+        let [x, z] = self.lot.world_xz(tile.map(|v| v as f32));
+        let position = [x, 0., z];
+        if !wet_at(self.noise, position, self.wet)
+            || (self.lot.submerged && self.rain.sea_level().is_some_and(|sea| sea > 0.))
+        {
+            return Ok(false);
+        }
+        let local = self.lot.local(position);
+        let level = self
+            .lot
+            .floor_level(local)
+            .ok()
+            .context("missing rain floor")?;
+        let part = Part::at([local.x, local.z], level);
+        Ok(rain_puddles::admits(&self.rain, self.noise, part))
+    }
+}
+
 fn lot(lot_id: u64) -> Option<crate::save_handles::PuddleLot> {
     let sea_level = {
         let readers = READERS.lock().ok()?;
@@ -158,6 +215,40 @@ pub extern "system" fn oh_world_rain_puddles(lot_id: u64) -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rain_corner_uses_world_zero_to_select_the_floor_and_check_the_sea() -> anyhow::Result<()> {
+        use crate::route_search::world_lot::tests::lot_package;
+        use oh_dbpf::PackageWriter;
+
+        let id = 0x77;
+        let base = lot_package(0., [0, 1]);
+        let mut writer = PackageWriter::new();
+        for entry in base.entries() {
+            writer.add(entry.tgi, &base.read(entry)?, false)?;
+        }
+        let mut water: Vec<_> = [1u32, 3, 3]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        water.extend([0f32; 9].into_iter().flat_map(f32::to_le_bytes));
+        writer.add(oh_formats::lot::floors::terrain_grid_key(id), &water, false)?;
+        let package = std::sync::Arc::new(Package::from_bytes(writer.finish()?)?);
+        let noise = Noise::new(1, vec![255]).unwrap();
+        let mut tiles = TileRain {
+            lot: LotView::read(&package, id).unwrap(),
+            rain: crate::save_handles::puddle_lot(package, id, Some(2.))?.unwrap(),
+            noise: &noise,
+            wet: 1.,
+        };
+        assert!(tiles.at_corner([1, 1])?);
+        tiles.wet = 0.01;
+        assert!(!tiles.at_corner([1, 1])?);
+        tiles.wet = 1.;
+        tiles.lot.submerged = true;
+        assert!(!tiles.at_corner([1, 1])?);
+        Ok(())
+    }
 
     #[test]
     fn point_noise_uses_the_original_world_position_and_inclusive_threshold() {

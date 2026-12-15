@@ -76,6 +76,96 @@ fn mount() -> Result<SavedNativeReader> {
 }
 
 #[test]
+fn feature_tiles_pack_the_first_sector_in_level_x_z_order() -> Result<()> {
+    let world = package(69, -1, true)?;
+    let lot = Lot::read(&world, ID)?;
+    let mut features = Grid::read(&lot)?;
+    let mut bytes = lot.grid(0)?.into_owned();
+    bytes[16..24].copy_from_slice(&[0x23, 0x81, 2, 0, 3, 0, 4, 0]);
+    let rooms = lot::room_grid::parse(&bytes)?;
+    let dry = |_| -> Result<bool> { panic!("ordinary tiles must not sample weather") };
+    assert_eq!(features.tile_words(&rooms, 9, 1, dry)?, [0x10000, 0xffff]);
+    assert!(features.tile_words(&rooms, 1, 2, dry)?.is_empty());
+    features.set([1, 0, -1], 2, true, 0);
+    features.set([0, 1, -1], 2, true, 0);
+    features.set([0, 0, -1], 2, true, 0);
+    assert_eq!(
+        features.tile_words(&rooms, 2, 0, dry)?,
+        [0, 0x8123_ffff, 0x10000, 0xffff, 1, 0xffff, 1, 0]
+    );
+    assert_eq!(features.tile_words(&rooms, 0, 0, dry)?.len(), 16);
+    features.cells = None;
+    assert!(features.tile_words(&rooms, 0, 0, dry)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn feature_tiles_test_weather_only_for_unmatched_outdoor_tiles() -> Result<()> {
+    let world = package(69, -1, true)?;
+    let lot = Lot::read(&world, ID)?;
+    let mut features = Grid::read(&lot)?;
+    let mut bytes = lot.grid(0)?.into_owned();
+    bytes[16] = 9;
+    let rooms = lot::room_grid::parse(&bytes)?;
+    features.set([0, 0, 0], 6, true, 0);
+    let mut probes = Vec::new();
+    let words = features.tile_words(&rooms, 6, 0, |xz| {
+        probes.push(xz);
+        Ok(xz == [0, 0] || xz == [0, 1])
+    })?;
+    assert_eq!(probes, [[0, 1], [1, 0], [1, 1], [0, 1], [1, 0], [1, 1]]);
+    assert_eq!(words, [0x10000, 0xffff, 0, 0, 0x10000, 0]);
+    assert!(tiles(0, 2, 1, u16::MAX).is_null());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_TEST_SAVE_WORLD"]
+fn saved_floor_queries_cover_the_live_cleaning_requests() -> Result<()> {
+    let package =
+        Package::open(std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing save world")?)?;
+    let mut lots = 0;
+    let mut hits = [0; 3];
+    for entry in package
+        .entries()
+        .iter()
+        .filter(|e| e.tgi.type_id == types::LOT_LOCATION)
+    {
+        let lot = Lot::read(&package, entry.tgi.instance)?;
+        let grid = Grid::read(&lot)?;
+        let rooms = lot.grid(2)?;
+        let rooms = lot::room_grid::parse(&rooms)?;
+        for (count, flags) in hits.iter_mut().zip([1, 2, 8]) {
+            let words = grid.tile_words(&rooms, flags, u16::MAX, |_| Ok(false))?;
+            let mut expected: Vec<_> = grid
+                .cells
+                .iter()
+                .flatten()
+                .filter(|(point, _)| grid.has(**point, flags, u16::MAX))
+                .map(|(&[x, z, level], _)| [level, x, z])
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(words.len(), 2 * expected.len());
+            *count += expected.len();
+            for (pair, [level, x, z]) in words.chunks_exact(2).zip(expected) {
+                let layer = (level - lot.levels[0]) as u32;
+                let room = rooms.cell(layer, x as u32, z as u32).unwrap()[0];
+                assert_eq!(
+                    [pair[0] as u16, (pair[0] >> 16) as u16],
+                    [x as u16, z as u16]
+                );
+                assert_eq!((pair[1] as i16) as i32, level);
+                assert_eq!((pair[1] >> 16) as u16, room);
+            }
+        }
+        lots += 1;
+    }
+    eprintln!("Checked {lots} lots, counts by feature {hits:?}");
+    ensure!(lots > 0, "no saved lots");
+    Ok(())
+}
+
+#[test]
 fn impact_changes_the_mounted_room_and_keeps_marks_on_other_levels() -> Result<()> {
     let _guard = TEST_WORLD
         .lock()

@@ -3,15 +3,15 @@ using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Exchanges slot names, object GUIDs, room IDs and binary resources in count-prefixed blocks.</summary>
+    /// <summary>Exchanges slot names, object GUIDs, packed tiles, room IDs and binary resources in count-prefixed blocks.</summary>
     public sealed class SlotNamesMarshaler : ICustomMarshaler
     {
-        private enum Element { Name, RoomId, Child, SlotInput, ObjectInput, Bytes }
+        private enum Element { Name, RoomId, UInt64, SlotInput, ObjectInput, Bytes }
         private static readonly SlotNamesMarshaler input = new SlotNamesMarshaler(Element.SlotInput);
         private static readonly SlotNamesMarshaler objects = new SlotNamesMarshaler(Element.ObjectInput);
         private static readonly SlotNamesMarshaler instance = new SlotNamesMarshaler(Element.Name);
         private static readonly SlotNamesMarshaler roomIds = new SlotNamesMarshaler(Element.RoomId);
-        private static readonly SlotNamesMarshaler children = new SlotNamesMarshaler(Element.Child);
+        private static readonly SlotNamesMarshaler pairs = new SlotNamesMarshaler(Element.UInt64);
         private static readonly SlotNamesMarshaler bytes = new SlotNamesMarshaler(Element.Bytes);
         private readonly Element element;
 
@@ -28,8 +28,8 @@ namespace OpenHood.Compat
                 return objects;
             if (cookie == "slot-input" || cookie == "color-input")
                 return input;
-            if (cookie == "slot-children")
-                return children;
+            if (cookie == "slot-children" || cookie == "floor-tiles")
+                return pairs;
             return cookie == "room-ids" ? roomIds : instance;
         }
 
@@ -58,14 +58,14 @@ namespace OpenHood.Compat
                 }
                 if (count <= 0 || count > int.MaxValue / sizeof(uint) - 1)
                     throw new MarshalDirectiveException("Invalid native array count.");
-                if (element == Element.Child)
+                if (element == Element.UInt64)
                 {
                     if ((count & 1) != 0)
-                        throw new MarshalDirectiveException("Incomplete slot child GUID.");
-                    var guids = new ulong[count / 2];
-                    for (int index = 0; index < guids.Length; index++)
-                        guids[index] = unchecked((ulong)Marshal.ReadInt64(buffer, sizeof(uint) + index * sizeof(ulong)));
-                    return guids;
+                        throw new MarshalDirectiveException("Incomplete 64-bit result.");
+                    var values = new ulong[count / 2];
+                    for (int index = 0; index < values.Length; index++)
+                        values[index] = unchecked((ulong)Marshal.ReadInt64(buffer, sizeof(uint) + index * sizeof(ulong)));
+                    return values;
                 }
                 if (element == Element.RoomId)
                 {

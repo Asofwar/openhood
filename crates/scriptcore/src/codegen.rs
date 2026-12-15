@@ -179,6 +179,7 @@ impl ValidatedImport {
                         "World_GetDoorRoomsImpl"
                             | "World_GetConnectedRoomsImpl"
                             | "World_GetInsideRoomsAtLevelImpl"
+                            | "World_GetTilesWithFloorFeaturesImpl"
                     )
                     | (
                         "ScriptCore.Slots",
@@ -2372,6 +2373,10 @@ fn native_forwarder(
             ("ScriptCore.World", "World_HasFloorFeaturesWorldPosImpl") => (
                 Scalar("i8"), &[AbiKind::Aggregate(12), Scalar("i32"), Scalar("u16")],
                 "crate::saved_native_reader::puddles::world_feature(crate::native::read_vector3(_arg0.0), _arg1, _arg2)",
+            ),
+            ("ScriptCore.World", "World_GetTilesWithFloorFeaturesImpl") => (
+                Pointer, &[Scalar("u64"), Scalar("i32"), Scalar("i32"), Scalar("u16")],
+                "crate::saved_native_reader::rooms::features::tiles(_arg0, _arg1, _arg2, _arg3)",
             ),
             ("ScriptCore.World", "World_GetFloorSurfaceTypeImpl") => (
                 Pointer, &[Scalar("u64"), AbiKind::Aggregate(12)],
@@ -7197,6 +7202,12 @@ mod tests {
                 "features::has",
             ),
             (
+                "GetTilesWithFloorFeatures",
+                "ptr",
+                &["u64", "i32", "i32", "u16"],
+                "features::tiles",
+            ),
+            (
                 "GetTerrainSurfaceType",
                 "i32",
                 &["f32", "f32", "i32"],
@@ -7251,7 +7262,7 @@ mod tests {
                 &generated.rust_source
             };
             assert!(body.contains(&target), "{name}");
-            if method.starts_with("features::") {
+            if method.starts_with("features::") && kinds[1] == "aggregate:12" {
                 assert!(body.contains("crate::native::lot_location_argument(_arg1.0)"));
             }
         }

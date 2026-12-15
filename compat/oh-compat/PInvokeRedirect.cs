@@ -163,7 +163,7 @@ namespace OpenHood.Compat
                         AdjustVideoSettingsReturn(method, import);
                         AdjustColorArrayReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
-                        AdjustRoomIdsReturn(method, import);
+                        AdjustWorldArrayReturn(method, import);
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
@@ -259,7 +259,7 @@ namespace OpenHood.Compat
             result.HasFieldMarshal = true;
         }
 
-        private static void AdjustRoomIdsReturn(MethodDefinition method, PInvokeInfo import)
+        private static void AdjustWorldArrayReturn(MethodDefinition method, PInvokeInfo import)
         {
             var module = method.Module;
             if (module.Assembly.Name.Name != "ScriptCore"
@@ -268,22 +268,29 @@ namespace OpenHood.Compat
                 return;
             bool door = import.EntryPoint == "World_GetDoorRoomsImpl";
             bool connected = import.EntryPoint == "World_GetConnectedRoomsImpl";
-            if (!door && !connected && import.EntryPoint != "World_GetInsideRoomsAtLevelImpl")
+            bool tiles = import.EntryPoint == "World_GetTilesWithFloorFeaturesImpl";
+            if (!door && !connected && !tiles && import.EntryPoint != "World_GetInsideRoomsAtLevelImpl")
                 return;
             var result = method.MethodReturnType;
             var array = result.MarshalInfo as SafeArrayMarshalInfo;
-            if (method.ReturnType.FullName != "System.Int32[]" || method.Parameters.Count != (door ? 2 : 3)
-                || method.Parameters[0].ParameterType.FullName != "System.UInt64"
-                || (!door && method.Parameters[1].ParameterType.FullName != "System.Int32")
-                || method.Parameters[door ? 1 : 2].ParameterType.FullName
-                    != (connected ? "System.Int32" : "Sims3.SimIFace.eRoomDefinition")
-                || array == null || array.ElementType != VariantType.I4)
+            var args = method.Parameters;
+            bool matches = tiles
+                ? method.ReturnType.FullName == "System.UInt64[]" && args.Count == 4
+                    && args[1].ParameterType.FullName == "Sims3.SimIFace.eRoomDefinition"
+                    && args[2].ParameterType.FullName == "Sims3.SimIFace.FloorFeatureFlags"
+                    && args[3].ParameterType.FullName == "System.UInt16"
+                : method.ReturnType.FullName == "System.Int32[]" && args.Count == (door ? 2 : 3)
+                    && (door || args[1].ParameterType.FullName == "System.Int32")
+                    && args[door ? 1 : 2].ParameterType.FullName
+                        == (connected ? "System.Int32" : "Sims3.SimIFace.eRoomDefinition");
+            if (!matches || args[0].ParameterType.FullName != "System.UInt64"
+                || array == null || array.ElementType != (tiles ? VariantType.UI8 : VariantType.I4))
                 throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
             result.MarshalInfo = new CustomMarshalInfo
             {
                 UnmanagedType = string.Empty,
                 ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
-                Cookie = "room-ids"
+                Cookie = tiles ? "floor-tiles" : "room-ids"
             };
             result.HasFieldMarshal = true;
         }

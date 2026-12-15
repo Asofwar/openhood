@@ -35,7 +35,7 @@ use crate::{
 fn query<T: Default>(
     name: &'static str,
     lot: u64,
-    f: impl FnOnce(&mut Reader, &Package) -> Result<T>,
+    f: impl FnOnce(&mut Reader, &std::sync::Arc<Package>) -> Result<T>,
 ) -> T {
     let run = || -> Result<T> {
         let package = crate::save_resource_scope::active_package()?;
@@ -45,7 +45,7 @@ fn query<T: Default>(
         let Some(reader) = readers.active.as_mut().filter(|r| r.lot_ids.contains(&lot)) else {
             return Ok(T::default());
         };
-        f(reader, package.as_deref().context("missing lot resources")?)
+        f(reader, package.as_ref().context("missing lot resources")?)
     };
     run().unwrap_or_else(|_| {
         record_unimplemented(name);
