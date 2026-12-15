@@ -758,7 +758,14 @@ impl SavedDriver {
                     if !self.can_control(owner, actor) {
                         continue;
                     }
-                    let object = props.live_binding(self, actor)?;
+                    let Some(object) = props.live_binding(self, actor) else {
+                        // Play and Stop need a target, but a declared role can
+                        // be vacant. Its links already took part in selection.
+                        if !self.has_actor(actor) {
+                            return None;
+                        }
+                        continue;
+                    };
                     let priority = self.animation_priority(*flags, *priority);
                     let change = if let Some(clip) = clip {
                         let speed = f32::from_bits(*speed);

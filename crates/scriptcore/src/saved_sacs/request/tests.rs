@@ -223,15 +223,16 @@ fn implicit_play_and_stop_follow_each_entering_actor() {
         assert_eq!((*object, *stopped, *explicit), (bound, bound, 801));
         assert_eq!(ticket.mirrored, owner == 23);
     }
-    assert!(driver
-        .decide(
-            23,
-            &actions,
-            &mut Vec::new(),
-            &|object| object != 802,
-            &mut || 0.
-        )
-        .is_none());
+    // A deleted object leaves its role declared. Other roles still run.
+    let mut changes = Vec::new();
+    assert_eq!(
+        driver.decide(23, &actions, &mut changes, &|id| id == 801, &mut || 0.),
+        Some(None)
+    );
+    assert!(matches!(
+        changes.as_slice(),
+        [TrackChange::Stop { object: 801, .. }]
+    ));
 }
 
 fn playback(instance: Option<u64>, links: &[u32]) -> Action {
@@ -365,7 +366,43 @@ fn random_exit_can_revisit_playback_without_committing_an_endless_cycle() {
 }
 
 #[test]
-fn an_unbound_successor_does_not_publish_an_earlier_play_or_mirror() {
+fn an_unassigned_role_preserves_peer_tracks_and_its_own_continuations() {
+    let mut driver = fixture();
+    let mut branch = state(
+        3,
+        &[],
+        vec![
+            playback(Some(11), &[1]),
+            playback(Some(12), &[2]),
+            playback(None, &[3]),
+            Action::Next(4),
+        ],
+    );
+    branch.roots = vec![0];
+    for index in [1, 2] {
+        let Action::Animate { actor, .. } = branch.nodes.get_mut(&index).unwrap() else {
+            unreachable!()
+        };
+        *actor = Some(23);
+    }
+    for binding in [None, Some(0), Some(802)] {
+        if let Some(id) = binding {
+            driver.set_actor(23, id);
+        }
+        let mut changes = Vec::new();
+        assert_eq!(
+            driver.decide(22, &branch, &mut changes, &|id| id == 801, &mut || 0.),
+            Some(Some(4))
+        );
+        assert!(matches!(
+            changes.as_slice(),
+            [TrackChange::Play { object: 801, .. }]
+        ));
+    }
+}
+
+#[test]
+fn an_undeclared_successor_does_not_publish_an_earlier_play_or_mirror() {
     let mut driver = fixture();
     let mut branch = state(
         3,
@@ -382,7 +419,7 @@ fn an_unbound_successor_does_not_publish_an_earlier_play_or_mirror() {
     );
     branch.roots = vec![0];
     if let Action::Animate { actor, .. } = branch.nodes.get_mut(&2).unwrap() {
-        *actor = Some(23);
+        *actor = Some(24);
     }
     let mut changes = vec![TrackChange::StopAll { object: 888 }];
     assert!(driver
