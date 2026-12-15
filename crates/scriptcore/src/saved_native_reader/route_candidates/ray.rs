@@ -310,7 +310,7 @@ impl Reader {
                 let reach = self
                     .tree_bounds
                     .get(&owner)
-                    .copied()
+                    .and_then(|group| group.reach)
                     .unwrap_or(sight::UNSHAPED_REACH);
                 scene.unknown.push((lot, level, pose.position, reach));
             } else if let Some(transform) = object.transform {

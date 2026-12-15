@@ -21,7 +21,7 @@ pub(crate) struct Extents {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::saved_native_reader) struct PlantFrame {
     axis: [f32; 2],
-    origin: [f32; 2],
+    pub(in crate::saved_native_reader) origin: [f32; 2],
 }
 
 impl PlantFrame {

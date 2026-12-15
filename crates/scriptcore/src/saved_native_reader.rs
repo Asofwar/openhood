@@ -254,7 +254,7 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     spatial_shapes: HashMap<u64, SavedSpatialShape>,
     #[cfg(native_stubs)]
-    tree_bounds: HashMap<u64, f32>,
+    tree_bounds: HashMap<u64, plant_bounds::GroupBounds>,
     #[cfg(native_stubs)]
     spatial_guids: Vec<u64>,
     // Only the initial segment has native save ordinals. Later slots belong to scripts.
@@ -329,7 +329,7 @@ pub(crate) mod placement;
 #[cfg(native_stubs)]
 pub(crate) mod placement_pqi;
 #[cfg(any(native_stubs, test))]
-mod plant_bounds;
+pub(crate) mod plant_bounds;
 #[cfg(any(native_stubs, test))]
 mod query_index;
 #[cfg(native_stubs)]
@@ -862,7 +862,7 @@ impl SavedNativeReader {
                 )
             })
             .collect();
-        let tree_bounds = plant_bounds::from_saved(objects);
+        let tree_bounds = plant_bounds::from_saved(objects, &components);
         let mut readers = READERS
             .lock()
             .map_err(|_| anyhow!("native reader lock was poisoned"))?;
@@ -6202,7 +6202,8 @@ impl RangeRecord {
             return measured(centre, Some(bound), 0.0, exact);
         }
         if let Some((centre, exact)) = sight::tree_record(reader, guid) {
-            return measured(centre, reader.tree_bounds.get(&guid).copied(), 0.0, exact);
+            let reach = reader.tree_bounds.get(&guid).and_then(|group| group.reach);
+            return measured(centre, reach, 0.0, exact);
         }
         Self::Unshaped(sight::unshaped_reach(reader, guid))
     }

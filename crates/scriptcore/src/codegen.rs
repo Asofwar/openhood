@@ -1454,6 +1454,10 @@ fn native_forwarder(
                 Scalar("i16"), &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::tomb_room(_arg0)",
             ),
+            ("ScriptCore.World", "World_TreesWithinRadialRangeImpl") => (
+                Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("f32")],
+                "crate::saved_native_reader::plant_bounds::trees_in_radius(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
+            ),
             ("ScriptCore.World", "World_GetLotBeautifulVistaBuf") => (
                 Scalar("f32"), &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::lot_beautiful_vista(_arg0)",
@@ -3231,6 +3235,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 | ("ScriptCore.World", "World_HasFloorFeaturesWorldPosImpl", 0)
                                 | ("ScriptCore.World", "World_CanSeeObjectImpl", 0)
                                 | ("ScriptCore.World", "World_GetPondAtPoint", 1)
+                                | ("ScriptCore.World", "World_TreesWithinRadialRangeImpl", 1)
                                 | ("ScriptCore.World", "World_FindGoodLocation", 1)
                                 | ("ScriptCore.World", "World_HasAnyRoofOrFloorAbovePosImpl", 0)
                                 | ("ScriptCore.World", "World_HasAnySnowAtPoint", 0)
@@ -4234,6 +4239,13 @@ mod tests {
             ),
             (
                 "ScriptCore.World",
+                "World_TreesWithinRadialRangeImpl",
+                "u32",
+                json!([{"name": "owner", "kind": "u64"}, {"name": "centre", "kind": "aggregate:12"}, {"name": "radius", "kind": "f32"}]),
+                "plant_bounds::trees_in_radius(_arg0, crate::native::read_vector3(_arg1.0), _arg2)",
+            ),
+            (
+                "ScriptCore.World",
                 "World_GetLotBeautifulVistaBuf",
                 "f32",
                 json!([{"name": "lot", "kind": "u64"}]),
@@ -4598,6 +4610,11 @@ mod tests {
                 assert!(generated
                     .rust_source
                     .contains("crate::native::vector3_argument(_arg0.0)"));
+            }
+            if entry == "World_TreesWithinRadialRangeImpl" {
+                assert!(generated
+                    .rust_source
+                    .contains("crate::native::vector3_argument(_arg1.0)"));
             }
             assert!(
                 !generated.rust_source.contains("record_initialization_stub"),

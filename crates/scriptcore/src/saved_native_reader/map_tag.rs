@@ -18,7 +18,7 @@ pub(super) type Bounds = [Point; 2];
 
 /// Rebuild the axis-aligned box after a change of frame. Under rotation
 /// different corners supply the minimum and maximum of each axis.
-fn transformed(bounds: Bounds, mut place: impl FnMut(Point) -> Point) -> Bounds {
+pub(super) fn transformed(bounds: Bounds, mut place: impl FnMut(Point) -> Point) -> Bounds {
     let mut result = [[f32::MAX; 3], [f32::MIN; 3]];
     for corner in 0..8 {
         let local = std::array::from_fn(|i| bounds[corner >> i & 1][i]);
