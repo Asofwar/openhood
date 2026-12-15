@@ -2960,12 +2960,22 @@ fn native_forwarder(
             ("ScriptCore.StopWatch", "StopWatch_GetElapsedTimeStopwatch") => (
                 Scalar("u32"),
                 &[Scalar("u32")],
-                "crate::stopwatch::elapsed_seconds(_arg0)",
+                "crate::stopwatch::elapsed(_arg0)",
             ),
             ("ScriptCore.StopWatch", "StopWatch_GetElapsedTimeFloatStopwatch") => (
                 Scalar("f32"),
                 &[Scalar("u32")],
-                "crate::stopwatch::elapsed_seconds_f32(_arg0)",
+                "crate::stopwatch::elapsed_f32(_arg0)",
+            ),
+            ("ScriptCore.StopWatch", "StopWatch_SetElapsedTimeStopwatch") => (
+                Void,
+                &[Scalar("u32"),Scalar("u32")],
+                "crate::stopwatch::set_elapsed(_arg0, _arg1);",
+            ),
+            ("ScriptCore.StopWatch", "StopWatch_SetElapsedTimeFloatStopwatch") => (
+                Void,
+                &[Scalar("u32"),Scalar("f32")],
+                "crate::stopwatch::set_elapsed_f32(_arg0, _arg1);",
             ),
             ("ScriptCore.StopWatch", "StopWatch_IsRunningStopwatch") => (
                 Scalar("i8"),
@@ -4518,6 +4528,20 @@ mod tests {
                 "u32",
                 json!([{"name": "type", "kind": "ptr"}]),
                 "count_global(_arg0)",
+            ),
+            (
+                "ScriptCore.StopWatch",
+                "StopWatch_SetElapsedTimeStopwatch",
+                "void",
+                json!([{"name":"timer","kind":"u32"},{"name":"value","kind":"u32"}]),
+                "set_elapsed(_arg0, _arg1)",
+            ),
+            (
+                "ScriptCore.StopWatch",
+                "StopWatch_SetElapsedTimeFloatStopwatch",
+                "void",
+                json!([{"name":"timer","kind":"u32"},{"name":"value","kind":"f32"}]),
+                "set_elapsed_f32(_arg0, _arg1)",
             ),
             (
                 "ScriptCore.RouteManager",

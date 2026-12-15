@@ -1,87 +1,158 @@
-//! Monotonic timers for the native script stopwatch interface.
+//! Script stopwatches store raw ticks, a running origin and a unit multiplier.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
 
-const REAL_SECONDS_STYLE: i32 = 5;
+#[allow(unsafe_code)]
+mod host;
+
+const TAG: u32 = 0x1000_0000;
+const MAX_INDEX: u32 = 0x00ff_ffff;
+// The integer API rounds below the mathematical midpoint at a tie.
+const ROUND_BIAS: f64 = 0.49999_f32 as f64;
 
 static STOPWATCHES: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
+#[derive(Clone, Copy)]
+struct Clock {
+    frequency: u64,
+    overhead: u64,
+}
+
+impl Clock {
+    fn unit(self, style: i32, ratio: impl FnOnce() -> Option<f32>) -> Option<f32> {
+        let seconds = 1.0 / self.frequency as f64;
+        Some(match style {
+            1 => ratio()?,
+            2 => (seconds * 1e9) as f32,
+            3 => (seconds * 1e6) as f32,
+            4 => (seconds * 1e3) as f32,
+            5 => seconds as f32,
+            6 => (seconds * f64::from(1.0_f32 / 60.0)) as f32,
+            ..=0 | 7 => 1.0,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Registry {
-    last_handle: u32,
+    last_index: u32,
     timers: HashMap<u32, Stopwatch>,
 }
 
 impl Registry {
-    fn create(&mut self, style: i32) -> u32 {
-        // shortcut: real seconds are the only style used in the startup trace.
-        if style != REAL_SECONDS_STYLE {
-            return 0;
+    fn insert(&mut self, timer: Stopwatch) -> u32 {
+        for _ in 0..MAX_INDEX {
+            self.last_index = self.last_index % MAX_INDEX + 1;
+            let handle = TAG | self.last_index;
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.timers.entry(handle) {
+                slot.insert(timer);
+                return handle;
+            }
         }
-        let Some(handle) = self.last_handle.checked_add(1) else {
-            return 0;
-        };
-        self.timers.insert(handle, Stopwatch::default());
-        self.last_handle = handle;
-        handle
-    }
-
-    fn with_timer<T: Default>(
-        &mut self,
-        handle: u32,
-        now: Instant,
-        operation: impl FnOnce(&mut Stopwatch, Instant) -> T,
-    ) -> T {
-        self.timers
-            .get_mut(&handle)
-            .map_or_else(T::default, |timer| operation(timer, now))
+        0
     }
 }
 
-#[derive(Default)]
 struct Stopwatch {
-    accumulated: Duration,
-    started: Option<Instant>,
+    unit: f32,
+    overhead: u64,
+    cycles: bool,
+    accumulated: u64,
+    started: Option<u64>,
 }
 
 impl Stopwatch {
-    fn start(&mut self, now: Instant) {
+    fn new(clock: Clock, style: i32, ratio: impl FnOnce() -> Option<f32>) -> Option<Self> {
+        Some(Self {
+            unit: clock.unit(style, ratio)?,
+            overhead: clock.overhead,
+            cycles: style == 1,
+            accumulated: 0,
+            started: None,
+        })
+    }
+
+    fn now(&self) -> u64 {
+        if self.cycles {
+            host::cycles()
+        } else {
+            host::counter()
+        }
+    }
+
+    fn start(&mut self, now: u64) {
         self.started.get_or_insert(now);
     }
 
-    fn stop(&mut self, now: Instant) {
-        self.accumulated = self.elapsed(now);
+    fn stop(&mut self, now: u64) {
+        self.accumulated = self.ticks(now);
         self.started = None;
     }
 
-    fn restart(&mut self, now: Instant) {
-        *self = Self {
-            started: Some(now),
-            ..Self::default()
-        };
+    fn reset(&mut self) {
+        self.accumulated = 0;
+        self.started = None;
     }
 
-    fn elapsed(&self, now: Instant) -> Duration {
-        let running = self
-            .started
-            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
-        self.accumulated.saturating_add(running)
+    fn restart(&mut self, now: u64) {
+        self.accumulated = 0;
+        self.started = Some(now);
+    }
+
+    fn ticks(&self, now: u64) -> u64 {
+        let running = self.started.map_or(0, |start| {
+            now.wrapping_sub(start).saturating_sub(self.overhead).max(1)
+        });
+        self.accumulated.wrapping_add(running)
+    }
+
+    fn elapsed(&self, now: u64) -> f64 {
+        self.ticks(now) as f64 * f64::from(self.unit)
+    }
+
+    fn integer(&self, now: u64) -> u32 {
+        convert(self.elapsed(now) + ROUND_BIAS) as u32
+    }
+
+    // Writing elapsed time replaces the accumulated part. A running interval
+    // retains its original start even if the value is set repeatedly.
+    fn set(&mut self, value: f64, bias: f64) {
+        self.accumulated = convert(value / f64::from(self.unit) + bias);
     }
 }
 
-fn with_timer<T: Default>(handle: u32, operation: impl FnOnce(&mut Stopwatch, Instant) -> T) -> T {
+// The signed floating-point conversion truncates and returns the integer
+// indefinite value for NaN and overflow. The accumulator is read unsigned.
+fn convert(value: f64) -> u64 {
+    if (i64::MIN as f64..-(i64::MIN as f64)).contains(&value) {
+        value as i64 as u64
+    } else {
+        i64::MIN as u64
+    }
+}
+
+fn with_timer<T: Default>(handle: u32, operation: impl FnOnce(&mut Stopwatch) -> T) -> T {
     let Ok(mut registry) = STOPWATCHES.lock() else {
         return T::default();
     };
-    registry.with_timer(handle, Instant::now(), operation)
+    registry
+        .timers
+        .get_mut(&handle)
+        .map_or_else(T::default, operation)
 }
 
 pub(crate) fn create(style: i32) -> u32 {
+    let Some(timer) = host::CLOCK
+        .as_ref()
+        .and_then(|clock| Stopwatch::new(*clock, style, host::counter_per_cycle))
+    else {
+        return 0;
+    };
     STOPWATCHES
         .lock()
-        .map_or(0, |mut registry| registry.create(style))
+        .map_or(0, |mut registry| registry.insert(timer))
 }
 
 pub(crate) fn destroy(handle: u32) {
@@ -91,90 +162,129 @@ pub(crate) fn destroy(handle: u32) {
 }
 
 pub(crate) fn start(handle: u32) {
-    with_timer(handle, Stopwatch::start);
+    with_timer(handle, |t| t.start(t.now()));
 }
-
 pub(crate) fn stop(handle: u32) {
-    with_timer(handle, Stopwatch::stop);
+    with_timer(handle, |t| t.stop(t.now()));
 }
-
 pub(crate) fn reset(handle: u32) {
-    with_timer(handle, |timer, _| *timer = Stopwatch::default());
+    with_timer(handle, Stopwatch::reset);
 }
-
 pub(crate) fn restart(handle: u32) {
-    with_timer(handle, Stopwatch::restart);
+    with_timer(handle, |t| t.restart(t.now()));
 }
-
-pub(crate) fn elapsed_seconds(handle: u32) -> u32 {
-    with_timer(handle, |timer, now| {
-        timer.elapsed(now).as_secs().try_into().unwrap_or(u32::MAX)
-    })
+pub(crate) fn elapsed(handle: u32) -> u32 {
+    with_timer(handle, |t| t.integer(t.now()))
 }
-
-pub(crate) fn elapsed_seconds_f32(handle: u32) -> f32 {
-    with_timer(handle, |timer, now| timer.elapsed(now).as_secs_f32())
+pub(crate) fn elapsed_f32(handle: u32) -> f32 {
+    with_timer(handle, |t| t.elapsed(t.now()) as f32)
 }
-
+pub(crate) fn set_elapsed(handle: u32, value: u32) {
+    with_timer(handle, |t| t.set(f64::from(value), ROUND_BIAS));
+}
+pub(crate) fn set_elapsed_f32(handle: u32, value: f32) {
+    with_timer(handle, |t| t.set(f64::from(value), 0.0));
+}
 pub(crate) fn is_running(handle: u32) -> i8 {
-    with_timer(handle, |timer, _| i8::from(timer.started.is_some()))
+    with_timer(handle, |t| i8::from(t.started.is_some()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn timer(style: i32) -> Stopwatch {
+        Stopwatch::new(
+            Clock {
+                frequency: 1_000_000,
+                overhead: 2,
+            },
+            style,
+            || Some(0.25),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn styles_select_their_clock_and_units() {
+        for (style, expected) in [
+            (0, 1_000_000.),
+            (1, 250_000.),
+            (2, 1e9),
+            (3, 1e6),
+            (4, 1e3),
+            (5, 1.),
+            (6, 1. / 60.),
+            (7, 1e6),
+            (-1, 1e6),
+        ] {
+            let mut t = timer(style);
+            t.start(100);
+            assert_eq!(t.cycles, style == 1);
+            assert!((t.elapsed(1_000_102) - expected).abs() <= expected * 1e-6);
+        }
+        assert!(Stopwatch::new(
+            Clock {
+                frequency: 1,
+                overhead: 0
+            },
+            8,
+            || unreachable!()
+        )
+        .is_none());
+    }
+
     #[test]
     fn seconds_style_reaches_the_ui_half_second_threshold_between_passes() {
-        let mut registry = Registry::default();
-        let handle = registry.create(5);
-        assert_ne!(handle, 0);
-        let first_pass = Instant::now();
-        let seconds = |registry: &mut Registry, millis| {
-            let now = first_pass + Duration::from_millis(millis);
-            registry.with_timer(handle, now, |timer, at| timer.elapsed(at).as_secs_f32())
-        };
-        assert_eq!(seconds(&mut registry, 0), 0.0);
-        registry.with_timer(handle, first_pass, Stopwatch::start);
-        assert!(seconds(&mut registry, 499) < 0.5);
-        assert_eq!(seconds(&mut registry, 500), 0.5);
-        assert!(seconds(&mut registry, 501) > 0.5);
+        let mut t = timer(5);
+        t.start(100);
+        assert!((t.elapsed(499_102) as f32) < 0.5);
+        assert_eq!(t.elapsed(500_102) as f32, 0.5);
+        assert!(t.elapsed(501_102) as f32 > 0.5);
+        assert_eq!(t.integer(500_102), 0);
+        assert_eq!(t.integer(501_102), 1);
     }
 
     #[test]
-    fn accumulates_only_running_time_and_restarts_from_zero() {
-        let now = Instant::now();
-        let sample = |milliseconds| now + Duration::from_millis(milliseconds);
-        let mut timer = Stopwatch::default();
-        timer.start(now);
-        timer.start(sample(250));
-        timer.stop(sample(750));
-        timer.stop(sample(1000));
-        assert_eq!(timer.elapsed(sample(1500)), Duration::from_millis(750));
-
-        timer.start(sample(2000));
-        assert_eq!(timer.elapsed(sample(2250)), Duration::from_secs(1));
-        timer.restart(sample(2500));
-        assert_eq!(timer.elapsed(sample(3000)), Duration::from_millis(500));
-
-        timer = Stopwatch::default();
-        assert_eq!(timer.elapsed(sample(3500)), Duration::ZERO);
-        assert!(timer.started.is_none());
+    fn running_writes_preserve_the_origin_and_stopped_writes_replace_the_total() {
+        let mut t = timer(1);
+        t.start(20);
+        t.start(25);
+        t.set(3.4, 0.);
+        assert_eq!(t.accumulated, 13);
+        assert_eq!(t.elapsed(26), 4.25);
+        t.stop(26);
+        t.stop(100);
+        assert_eq!(t.elapsed(102), 4.25);
+        t.set(5., ROUND_BIAS);
+        assert_eq!(t.elapsed(103), 5.);
+        t.start(110);
+        t.stop(111);
+        assert_eq!(t.elapsed(140), 5.25);
+        t.restart(150);
+        assert_eq!(t.elapsed(154), 0.5);
+        t.reset();
+        assert_eq!(t.elapsed(160), 0.);
+        assert_eq!(t.started, None);
+        assert_eq!(t.unit, 0.25);
     }
 
     #[test]
-    fn invalid_and_destroyed_handles_use_native_defaults() {
-        let mut registry = Registry::default();
-        assert_eq!(registry.create(0), 0);
-        let handle = registry.create(REAL_SECONDS_STYLE);
-        assert_ne!(handle, 0);
-        let now = Instant::now();
-        registry.with_timer(handle, now, Stopwatch::start);
-        assert!(registry.with_timer(handle, now, |timer, _| timer.started.is_some()));
-
-        registry.timers.remove(&handle);
-        assert!(!registry.with_timer(handle, now, |timer, _| timer.started.is_some()));
-        assert_ne!(registry.create(REAL_SECONDS_STYLE), handle);
-        assert_eq!(registry.with_timer(0, now, |_, _| 1_u32), 0);
+    fn tagged_handles_and_unsigned_conversion_cover_boundary_cases() {
+        let mut reg = Registry::default();
+        let handle = reg.insert(timer(7));
+        assert_eq!(handle >> 24, 0x10);
+        assert!(reg.timers.remove(&handle).is_some());
+        assert!(!reg.timers.contains_key(&handle));
+        assert_ne!(reg.insert(timer(7)), handle);
+        assert_eq!(convert(-1.9), u64::MAX);
+        assert_eq!(convert(f64::NAN), 1 << 63);
+        assert_eq!(convert(f64::INFINITY), 1 << 63);
+        let mut t = timer(0);
+        t.set(f64::from(u32::MAX), ROUND_BIAS);
+        assert_eq!(t.integer(1), u32::MAX);
+        t.start(1);
+        t.stop(4);
+        assert_eq!(t.integer(4), 0);
     }
 }
