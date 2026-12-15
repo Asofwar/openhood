@@ -85,6 +85,8 @@ pub struct Description<'a> {
     /// Residential or commercial subtype, as TS3W keeps it: a lot saved before
     /// version 62 with a residential subtype above 4 is a houseboat of subtype 0.
     pub subtype: Option<u32>,
+    /// The lot's Beautiful Vista value, stored independently of its price.
+    pub beautiful_vista: f32,
     /// Whether build and buy modes are allowed on the lot (true before version 34).
     pub build_buy_enabled: bool,
     pub houseboat: bool,
@@ -140,7 +142,8 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
     } else {
         None
     };
-    reader.skip(12)?;
+    let beautiful_vista = f32::from_bits(reader.word()?);
+    reader.skip(8)?;
     let tail = reader.remaining();
     let mut flags = Reader::new(tail, "LDES lot flags");
     let build_buy_enabled = version < 34 || flags.take(1)?[0] != 0;
@@ -163,6 +166,7 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         display_level,
         class,
         subtype,
+        beautiful_vista,
         build_buy_enabled,
         houseboat,
         text_keys,

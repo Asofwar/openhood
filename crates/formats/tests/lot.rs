@@ -102,7 +102,7 @@ fn restores_ceiling_light_dimmer_and_resource_from_its_saved_placement() {
 
 #[test]
 fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
-    for version in [31u16, 32, 35, 39, 43, 45, 69] {
+    for version in [31u16, 32, 35, 38, 39, 43, 44, 45, 56, 57, 65, 67, 69] {
         let bytes = descriptor(version);
         let lot = lot::parse_description(&bytes).unwrap();
         assert_eq!(lot.version, version);
@@ -112,6 +112,7 @@ fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
         assert_eq!(lot.display_level, 3);
         assert_eq!(lot.class, 1);
         assert_eq!(lot.subtype, (version >= 35).then_some(9));
+        assert_eq!(lot.beautiful_vista, 7.25);
         assert_eq!(lot.build_buy_enabled, version < 34);
         assert_eq!(lot.houseboat, version >= 62);
         assert!(lot.tail.ends_with(&[7, 8]));
@@ -566,7 +567,7 @@ fn descriptor_with(version: u16, class: u32, subtype: u32) -> Vec<u8> {
     if version >= 35 {
         words(&mut bytes, &[subtype]);
     }
-    bytes.extend([0; 12]);
+    words(&mut bytes, &[7.25f32.to_bits(), 0.75f32.to_bits(), 9]);
     if version >= 34 {
         bytes.push(0); // Build and buy disabled.
     }

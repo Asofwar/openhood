@@ -670,6 +670,26 @@ pub(crate) fn localization_hash(key: &str) -> u64 {
         })
 }
 
+/// An unknown lot has no value. Keep it distinct from an unreadable descriptor
+/// of a known lot so each query can report the latter under its own name.
+fn known_lot_value<T>(
+    lot: u64,
+    read: impl FnOnce(&oh_dbpf::Package, u64) -> anyhow::Result<T>,
+) -> Option<Option<T>> {
+    let known = READERS
+        .lock()
+        .ok()?
+        .active
+        .as_ref()
+        .is_some_and(|reader| reader.lot_ids.contains(&lot));
+    known.then(|| {
+        crate::save_resource_scope::active_package()
+            .ok()
+            .flatten()
+            .and_then(|package| read(&package, lot).ok())
+    })
+}
+
 /// Text of a lot, or `None` for an unknown lot.
 pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<String> {
     let entry = match text {
@@ -677,19 +697,7 @@ pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<String> {
         LotText::NameKey => "World_GetLotNameKey",
         LotText::AddressKey => "World_GetLotAddressKey",
     };
-    let known = READERS
-        .lock()
-        .ok()?
-        .active
-        .as_ref()
-        .is_some_and(|reader| reader.lot_ids.contains(&lot));
-    if !known {
-        return None;
-    }
-    let keys = crate::save_resource_scope::active_package()
-        .ok()
-        .flatten()
-        .and_then(|package| crate::save_handles::lot_text_keys(&package, lot).ok());
+    let keys = known_lot_value(lot, crate::save_handles::lot_text_keys)?;
     let Some([name, _, address]) = keys else {
         record_unimplemented(entry);
         return None;
@@ -707,6 +715,18 @@ pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<String> {
             }
         },
     })
+}
+
+/// The native query returns the stored float directly, or zero for an unknown lot.
+pub(crate) fn lot_beautiful_vista(lot: u64) -> f32 {
+    match known_lot_value(lot, crate::save_handles::lot_kind) {
+        Some(Some(kind)) => kind.beautiful_vista,
+        None => 0.0,
+        Some(None) => {
+            record_unimplemented("World_GetLotBeautifulVistaBuf");
+            0.0
+        }
+    }
 }
 
 /// Which descriptor value a lot query returns.
@@ -728,23 +748,9 @@ pub(crate) fn lot_kind(lot: u64, query: LotKindQuery) -> u32 {
         LotKindQuery::BuildBuyEnabled => "World_GetLotBuildBuyEnabledFlag",
         LotKindQuery::Houseboat => "World_IsHouseboatLotImpl",
     };
-    let known = READERS
-        .lock()
-        .ok()
-        .and_then(|readers| {
-            readers
-                .active
-                .as_ref()
-                .map(|reader| reader.lot_ids.contains(&lot))
-        })
-        .unwrap_or(false);
-    if !known {
+    let Some(kind) = known_lot_value(lot, crate::save_handles::lot_kind) else {
         return u32::from(matches!(query, LotKindQuery::BuildBuyEnabled));
-    }
-    let kind = crate::save_resource_scope::active_package()
-        .ok()
-        .flatten()
-        .and_then(|package| crate::save_handles::lot_kind(&package, lot).ok());
+    };
     let Some(kind) = kind else {
         record_unimplemented(entry);
         return 0;
@@ -761,18 +767,7 @@ pub(crate) fn lot_kind(lot: u64, query: LotKindQuery) -> u32 {
 /// The frame of a known lot; `None` for an unknown lot, `Some(None)` when its
 /// descriptor cannot be read.
 fn known_lot_frame(lot: u64) -> Option<Option<(NativeGroupFrame, [u32; 2])>> {
-    let known = READERS
-        .lock()
-        .ok()?
-        .active
-        .as_ref()
-        .is_some_and(|reader| reader.lot_ids.contains(&lot));
-    known.then(|| {
-        crate::save_resource_scope::active_package()
-            .ok()
-            .flatten()
-            .and_then(|package| crate::save_handles::lot_frame(&package, lot).ok())
-    })
+    known_lot_value(lot, crate::save_handles::lot_frame)
 }
 
 /// Converts lot-local X/Z to world X/Z. Round the sine and cosine of the
@@ -932,6 +927,58 @@ mod tests {
             transform: None,
         }))?;
         SavedNativeReader::mount(objects, [], vec![], 13, vec![], Default::default(), None)
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies P01 saved world"]
+    fn mounted_world_returns_the_original_vista_of_each_lot() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use oh_formats::{lot, types};
+
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path =
+            std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
+        let package = Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
+        let _world = crate::save_resource_scope::mount_saved_world(package.clone(), None, None)?;
+        let _mounted = mount([])?;
+        let mut positive = false;
+        for entry in package
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LDES && entry.tgi.group == 0)
+        {
+            let id = entry.tgi.instance;
+            let data = package.read(entry)?;
+            let expected = lot::parse_description(&data)?.beautiful_vista;
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_mut()
+                .unwrap()
+                .lot_ids
+                .insert(id);
+            assert_eq!(lot_beautiful_vista(id), expected);
+            positive |= expected > 0.0;
+        }
+        assert!(positive);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_lots_have_no_vista_text_or_frame_but_allow_build_buy() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = mount([])?;
+        let lot = 0x1_0000_0009;
+        assert_eq!(lot_beautiful_vista(lot), 0.0);
+        assert_eq!(lot_text(lot, LotText::Name), None);
+        assert!(known_lot_frame(lot).is_none());
+        assert_eq!(lot_kind(lot, LotKindQuery::BuildBuyEnabled), 1);
+        Ok(())
     }
 
     #[test]

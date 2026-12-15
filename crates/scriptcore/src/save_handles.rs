@@ -1658,10 +1658,11 @@ pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[
     Ok(lot::parse_description(&bytes)?.text_keys)
 }
 
-/// Class, subtype and mode flags of a saved lot, as TS3W loads them from its descriptor.
+/// Classification, vista and mode flags loaded from a saved lot descriptor.
 pub(super) struct LotKind {
     pub(super) class: u32,
     pub(super) subtype: u32,
+    pub(super) beautiful_vista: f32,
     pub(super) build_buy_enabled: bool,
     pub(super) houseboat: bool,
 }
@@ -1702,6 +1703,7 @@ pub(super) fn lot_kind(package: &oh_dbpf::Package, lot_id: u64) -> Result<LotKin
     Ok(LotKind {
         class: desc.class,
         subtype: desc.subtype.unwrap_or(0),
+        beautiful_vista: desc.beautiful_vista,
         build_buy_enabled: desc.build_buy_enabled,
         houseboat: desc.houseboat,
     })

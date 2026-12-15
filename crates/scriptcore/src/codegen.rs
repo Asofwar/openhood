@@ -1454,6 +1454,10 @@ fn native_forwarder(
                 Scalar("i16"), &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::tomb_room(_arg0)",
             ),
+            ("ScriptCore.World", "World_GetLotBeautifulVistaBuf") => (
+                Scalar("f32"), &[Scalar("u64")],
+                "crate::saved_native_reader::component_queries::lot_beautiful_vista(_arg0)",
+            ),
             ("ScriptCore.World", "World_GetLotName") => (
                 Pointer, &[Scalar("u64")],
                 "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::Name)",
@@ -4227,6 +4231,13 @@ mod tests {
                 "i16",
                 json!([{"name": "id", "kind": "u64"}]),
                 "component_queries::tomb_room(_arg0)",
+            ),
+            (
+                "ScriptCore.World",
+                "World_GetLotBeautifulVistaBuf",
+                "f32",
+                json!([{"name": "lot", "kind": "u64"}]),
+                "component_queries::lot_beautiful_vista(_arg0)",
             ),
             (
                 "ScriptCore.World",
