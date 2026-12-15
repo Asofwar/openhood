@@ -420,6 +420,16 @@ impl LiveWindow {
                     target,
                     result: &mut result,
                     last_minute: None,
+                    clock: std::time::Instant::now(),
+                    samples: std::env::var_os("OPENHOOD_LIVE_INTERVALS")
+                        .map(|p| {
+                            std::fs::OpenOptions::new()
+                                .create_new(true)
+                                .write(true)
+                                .open(p)
+                        })
+                        .transpose()?
+                        .map(std::io::BufWriter::new),
                 }))
             }),
         )
@@ -440,10 +450,13 @@ struct LiveApp<'a> {
     target: Option<i64>,
     result: &'a mut Result<i64>,
     last_minute: Option<u32>,
+    clock: std::time::Instant,
+    samples: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 impl LiveApp<'_> {
     fn frame(&mut self, ui: &mut egui::Ui) -> Result<i64> {
+        let start = self.clock.elapsed().as_micros();
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(egui::vec2(1., 1.)),
             egui::Sense::click_and_drag(),
@@ -480,7 +493,9 @@ impl LiveApp<'_> {
                 follow.selected = selected;
             }
         }
+        let before = self.clock.elapsed().as_micros();
         let ticks = self.driver.advance(speed)?;
+        let after = self.clock.elapsed().as_micros();
         let (seconds, scene_hidden) = {
             let viewport = self.surface.lock()?;
             self.hud.set_portrait_models(&viewport.portrait_models);
@@ -505,9 +520,25 @@ impl LiveApp<'_> {
         if !scene_hidden {
             paint_viewport(ui, rect, id);
         }
+        let prepared = self.clock.elapsed().as_micros();
         self.hud.paint(ui, rect)?;
         if let Some(recording) = &self.recording {
             recording.request(ui.ctx());
+        }
+        let end = self.clock.elapsed().as_micros();
+        if let Some(file) = self.samples.as_mut() {
+            use std::io::Write;
+            let ctx = ui.ctx();
+            let frame = ctx.cumulative_frame_nr();
+            let pass = ctx.current_pass_index();
+            let discard = u8::from(ctx.will_discard());
+            let hidden = u8::from(scene_hidden);
+            let width = rect.width() * ctx.pixels_per_point();
+            let height = rect.height() * ctx.pixels_per_point();
+            writeln!(file, "{frame},{pass},{discard},{hidden},{width},{height},{ticks},{seconds},{speed},{start},{before},{after},{prepared},{end}")?;
+            if frame % 32 == 0 {
+                file.flush()?;
+            }
         }
         Ok(ticks)
     }
@@ -847,6 +878,8 @@ mod tests {
             target: Some(112_500),
             result: &mut result,
             last_minute: None,
+            clock: std::time::Instant::now(),
+            samples: None,
         };
         let mut step = || {
             let mut status = None;
