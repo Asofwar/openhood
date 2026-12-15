@@ -402,6 +402,11 @@ fn native_forwarder(
                 &[Pointer],
                 "crate::saved_native_reader::count_all(_arg0)",
             ),
+            ("ScriptCore.Queries", "Query_CountGlobalObjects") => (
+                Scalar("u32"),
+                &[Pointer],
+                "crate::saved_native_reader::count_global(_arg0)",
+            ),
             ("ScriptCore.Queries", "Query_GetGlobalObjects") => (
                 Pointer,
                 &[Pointer],
@@ -4506,6 +4511,13 @@ mod tests {
                 "u32",
                 json!([{"name": "type", "kind": "ptr"}]),
                 "count_all(_arg0)",
+            ),
+            (
+                "ScriptCore.Queries",
+                "Query_CountGlobalObjects",
+                "u32",
+                json!([{"name": "type", "kind": "ptr"}]),
+                "count_global(_arg0)",
             ),
             (
                 "ScriptCore.RouteManager",

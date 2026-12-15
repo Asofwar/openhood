@@ -5534,21 +5534,42 @@ fn off_lot_root(
     })
 }
 
+#[cfg(native_stubs)]
+fn global_query_candidates(kind: QueryKind) -> Option<QueryCandidates> {
+    QueryCandidates::from_roster(kind, |reader, candidates| {
+        candidates.confirmed = lot_roster::global_members(reader);
+    })
+}
+
 /// Query the current global object manager in its list order.
 #[cfg(native_stubs)]
 pub(crate) fn query_global(type_token: *mut c_void) -> *mut c_void {
     if type_token.is_null() {
         return std::ptr::null_mut();
     }
-    QueryCandidates::from_reader(|reader, candidates| {
-        candidates.confirmed = lot_roster::global_members(reader);
-    })
-    .map_or(std::ptr::null_mut(), |candidates| {
+    global_query_candidates(QueryKind::Collect).map_or(std::ptr::null_mut(), |candidates| {
         candidates.result(
             type_token,
             "Query_GetGlobalObjects",
             QUERY_LOOKUP.get().copied(),
             std::ptr::null_mut(),
+        )
+    })
+}
+
+/// Count published objects in the global manager, using the same type
+/// callback as the other count queries. Pending additions are not counted.
+#[cfg(native_stubs)]
+pub(crate) fn count_global(type_token: *mut c_void) -> u32 {
+    if type_token.is_null() {
+        return 0;
+    }
+    global_query_candidates(QueryKind::Count).map_or(0, |candidates| {
+        candidates.result(
+            type_token,
+            "Query_CountGlobalObjects",
+            QUERY_COUNT_LOOKUP.get().copied(),
+            0,
         )
     })
 }
@@ -7910,6 +7931,20 @@ mod query_cache_tests {
             shape_for_flags(Some(0x1120)),
             Some(SavedSpatialShape::Human)
         );
+    }
+
+    #[test]
+    fn global_count_waits_for_publication_even_with_loaded_objects() {
+        let _fixture = super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (world, _, locations) = world(&mut Lcg(42), 180, 100.);
+        let _mounted = mount(world, locations);
+        let collected = global_query_candidates(QueryKind::Collect).unwrap();
+        assert!(!collected.confirmed.is_empty());
+        let counted = global_query_candidates(QueryKind::Count).unwrap();
+        assert!(counted.confirmed.is_empty() && counted.uncertain.is_empty());
+        assert_eq!(count_global(std::ptr::null_mut()), 0);
     }
 
     #[test]
