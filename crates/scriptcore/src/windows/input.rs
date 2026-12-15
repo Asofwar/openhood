@@ -132,7 +132,7 @@ impl Router<'_> {
             self.focus(MOUSE, None);
             self.capture(MOUSE, None, false);
             let mut r = lock(self.windows);
-            r.cursor.pointer = None;
+            r.cursor.clear_pointer();
             r.pointer_window(0);
             return;
         }

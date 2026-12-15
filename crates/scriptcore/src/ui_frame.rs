@@ -103,6 +103,11 @@ pub struct LivePointerV1 {
 pub type GetLivePointerV1 = unsafe extern "C" fn(*mut LivePointerV1) -> i32;
 pub const LIVE_POINTER_SYMBOL_V1: &[u8] = b"oh_get_live_pointer_v1\0";
 
+/// Take the pending cursor target in physical client pixels. Returns one
+/// when both coordinates have been written, zero if no request is pending.
+pub type TakeCursorPositionV1 = unsafe extern "C" fn(*mut [i32; 2]) -> i32;
+pub const TAKE_CURSOR_POSITION_SYMBOL_V1: &[u8] = b"oh_take_cursor_position_v1\0";
+
 /// Ordered input from an interactive viewport, in fractions of its width and height.
 /// Positions outside the viewport are meaningful while a control holds capture.
 #[repr(C)]

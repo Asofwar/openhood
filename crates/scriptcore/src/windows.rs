@@ -3538,6 +3538,37 @@ pub(crate) unsafe fn cursor_position(out: *mut core::ffi::c_void) {
     }
 }
 
+/// # Safety
+///
+/// A non-null `src` must be readable for two `f32` values.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn set_cursor_position(src: *mut core::ffi::c_void) {
+    if !src.is_null() {
+        // SAFETY: the managed Vector2 is borrowed only for this call.
+        let point = unsafe { src.cast::<[f32; 2]>().read_unaligned() };
+        lock(&WINDOWS).cursor.request_position(point);
+    }
+}
+
+/// Consume a script's requested client position once, without moving the hit target.
+///
+/// # Safety
+///
+/// A non-null `out` must be writable for one pair of client coordinates.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn oh_take_cursor_position_v1(out: *mut [i32; 2]) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(point) = lock(&WINDOWS).cursor.pending_position.take() else {
+        return 0;
+    };
+    // SAFETY: the caller provides space for the coordinate pair.
+    unsafe { out.write_unaligned(point) };
+    1
+}
+
 pub(crate) fn window_from_point(point: [f32; 2]) -> u32 {
     if lock(&WINDOWS).cursor.pointer.is_none() {
         return 0;
@@ -3806,7 +3837,12 @@ mod tests {
     #[allow(unsafe_code)]
     fn the_headless_pointer_rests_outside_every_window() {
         let mut cursor = [1.0_f32, 2.0];
-        unsafe { cursor_position(cursor.as_mut_ptr().cast()) };
+        // SAFETY: cursor has room for both input and output values.
+        unsafe {
+            set_cursor_position(cursor.as_mut_ptr().cast());
+            set_cursor_position(std::ptr::null_mut());
+            cursor_position(cursor.as_mut_ptr().cast());
+        }
         assert_eq!(cursor, HEADLESS_CURSOR);
         assert_eq!(window_from_point(cursor), 0);
         assert_eq!(custom_control_id(0), 0);

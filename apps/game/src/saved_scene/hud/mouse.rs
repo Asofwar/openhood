@@ -36,6 +36,26 @@ fn key(button: PointerButton) -> (i32, i32) {
 }
 
 impl Layer {
+    /// The script runs between input and paint. Consume its request even
+    /// after a focus loss so a later frame cannot replay a stale move.
+    pub(super) fn apply_cursor_request(&self, ui: &egui::Ui, viewport: Rect) {
+        let Some(take) = self.source.take_cursor else {
+            return;
+        };
+        let mut point = [0; 2];
+        // SAFETY: the pinned DLL writes at most one pair of client pixels.
+        if unsafe { take(&mut point) } != 1 || !ui.input(|i| i.focused) {
+            return;
+        }
+        let offset = egui::vec2(point[0] as f32, point[1] as f32) / ui.ctx().pixels_per_point();
+        if (0.0..viewport.width()).contains(&offset.x)
+            && (0.0..viewport.height()).contains(&offset.y)
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorPosition(viewport.min + offset));
+        }
+    }
+
     /// The script owner has published the new display mode and released the
     /// render target. Resize before the first press uses the hit-test tree.
     pub(in crate::saved_scene) fn begin_frame(

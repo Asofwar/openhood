@@ -2597,6 +2597,11 @@ fn native_forwarder(
             &[Pointer],
             "unsafe { crate::windows::cursor_position(_arg0) };",
         ),
+        ("ScriptCore.UIManager", "UIManager_SetCursorPositionImpl") => (
+            Void,
+            &[Pointer],
+            "unsafe { crate::windows::set_cursor_position(_arg0) };",
+        ),
         ("ScriptCore.UIManager", "UIManager_GetCaptureTargetImpl") => (
             Scalar("u32"),
             &[Scalar("u32")],
@@ -6088,6 +6093,12 @@ mod tests {
                 "void",
                 json!([{"name": "p", "kind": "ptr"}]),
                 "unsafe { crate::windows::cursor_position(_arg0) };",
+            ),
+            (
+                "UIManager_SetCursorPositionImpl",
+                "void",
+                json!([{"name": "p", "kind": "ptr"}]),
+                "unsafe { crate::windows::set_cursor_position(_arg0) };",
             ),
             (
                 "UIManager_GetCaptureTargetImpl",

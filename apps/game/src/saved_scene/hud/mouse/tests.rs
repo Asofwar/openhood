@@ -50,6 +50,67 @@ fn press(button: egui::PointerButton, pressed: bool, x: f32) -> egui::Event {
 }
 
 #[test]
+fn cursor_request_targets_only_the_active_client_and_is_consumed_once() -> Result<()> {
+    thread_local! {
+        static TARGET: std::cell::Cell<Option<[i32; 2]>> = const { std::cell::Cell::new(None) };
+    }
+    unsafe extern "C" fn take(out: *mut [i32; 2]) -> i32 {
+        let Some(target) = TARGET.take() else {
+            return 0;
+        };
+        // SAFETY: the HUD supplies a writable coordinate pair.
+        unsafe { out.write(target) };
+        1
+    }
+    let source = || Source {
+        take_cursor: Some(take),
+        ..Source::empty_fixture()
+    };
+    assert!(Layer::for_window(source(), false)
+        .source
+        .take_cursor
+        .is_none());
+    let mut hud = Layer::for_window(source(), true);
+    let rect = Rect::from_min_size(egui::pos2(50., 20.), egui::vec2(200., 100.));
+    let mut render = |focused| -> Result<Vec<egui::Pos2>> {
+        let mut input = egui::RawInput {
+            focused,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.25);
+        let mut result = None;
+        let mut output = egui::Context::default().run_ui(input, |ui| {
+            result = Some(hud.paint(ui, rect));
+        });
+        output.textures_delta.clear();
+        result.unwrap()?;
+        Ok(output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::ViewportCommand::CursorPosition(pos) => Some(*pos),
+                _ => None,
+            })
+            .collect())
+    };
+    TARGET.set(Some([125, 75]));
+    assert_eq!(render(true)?, [egui::pos2(150., 80.)]);
+    assert!(render(true)?.is_empty());
+    TARGET.set(Some([100, 100]));
+    assert!(render(false)?.is_empty());
+    assert!(render(true)?.is_empty());
+    for outside in [[-1, 20], [0, -1], [250, 60], [60, 125]] {
+        TARGET.set(Some(outside));
+        assert!(render(true)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn resize_precedes_hit_testing_in_the_same_pixels_as_the_painted_control() -> Result<()> {
     thread_local! {
         static CLIENT: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };

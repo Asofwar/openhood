@@ -12,9 +12,10 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
 use oh_scriptcore::{
     ui_frame::{
-        QueueUiMouseV1, ResizeUiV1, UiCursorV1, UiWindowV1, VisitUiFontV1, VisitUiFrameV1,
-        VisitUiPointerFrameV1, QUEUE_UI_MOUSE_SYMBOL_V1, RESIZE_UI_SYMBOL_V1, UI_FONT_SYMBOL_V1,
-        UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
+        QueueUiMouseV1, ResizeUiV1, TakeCursorPositionV1, UiCursorV1, UiWindowV1, VisitUiFontV1,
+        VisitUiFrameV1, VisitUiPointerFrameV1, QUEUE_UI_MOUSE_SYMBOL_V1, RESIZE_UI_SYMBOL_V1,
+        TAKE_CURSOR_POSITION_SYMBOL_V1, UI_FONT_SYMBOL_V1, UI_FRAME_SYMBOL_V1,
+        UI_POINTER_FRAME_SYMBOL_V1,
     },
     ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
 };
@@ -39,6 +40,7 @@ pub(super) struct Source {
     font: Option<VisitUiFontV1>,
     pointer: Option<VisitUiPointerFrameV1>,
     queue_mouse: Option<QueueUiMouseV1>,
+    take_cursor: Option<TakeCursorPositionV1>,
     images: VisitUiImageV1,
     bytes: VisitUiImageBytesV1,
     _library: Option<Arc<libloading::Library>>,
@@ -65,6 +67,10 @@ impl Source {
                         .get::<VisitUiPointerFrameV1>(UI_POINTER_FRAME_SYMBOL_V1)
                         .context("find the live UI pointer visitor")?,
                 ),
+                take_cursor: library
+                    .get::<TakeCursorPositionV1>(TAKE_CURSOR_POSITION_SYMBOL_V1)
+                    .ok()
+                    .map(|take| *take),
                 queue_mouse: Some(
                     *library
                         .get::<QueueUiMouseV1>(QUEUE_UI_MOUSE_SYMBOL_V1)
@@ -176,6 +182,7 @@ impl Source {
             font: None,
             pointer: None,
             queue_mouse: None,
+            take_cursor: None,
             images,
             bytes,
             _library: None,
@@ -223,6 +230,7 @@ impl Layer {
         if !interactive {
             source.pointer = None;
             source.queue_mouse = None;
+            source.take_cursor = None;
         }
         Self::new(source)
     }
@@ -242,6 +250,7 @@ impl Layer {
     }
 
     pub(super) fn paint(&mut self, ui: &egui::Ui, viewport: Rect) -> Result<()> {
+        self.apply_cursor_request(ui, viewport);
         let visit = self.source.windows;
         let pointer = self.source.pointer;
         let mut frame = Frame {
