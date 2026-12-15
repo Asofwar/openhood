@@ -24,7 +24,7 @@ namespace OpenHood.Compat
         private static readonly Queue<ulong> pendingIdleRemovals = new Queue<ulong>();
         private static readonly Dictionary<Thread, Removal> removals = new Dictionary<Thread, Removal>();
         private static readonly TickPublisher tickPublisher = PublishSimClockTick;
-        private static FieldInfo simClockTick;
+        private static TickFields tickFields;
         private static Func<float?> sampleCalendar;
         private static Exception firstClockFailure;
         private static long nextManagedId = 1023;
@@ -60,23 +60,41 @@ namespace OpenHood.Compat
             return true;
         }
 
-        internal static void EnableSimClock(Type simClockType)
+        // Simulator.TicksElapsed and the gameplay calendar read distinct statics.
+        // Publish both before the scheduler releases a worker.
+        private sealed class TickFields
         {
-            const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.NonPublic;
-            FieldInfo field = simClockType.GetField("sSimTickCnt", flags);
-            if (field == null || field.FieldType != typeof(long) || field.IsInitOnly || field.IsLiteral)
-                throw new MissingFieldException(simClockType.FullName, "sSimTickCnt");
+            internal readonly FieldInfo Simulator;
+            internal readonly FieldInfo Calendar;
 
+            internal TickFields(Type simClockType, Type simulatorType)
+            {
+                Simulator = Bind(simulatorType);
+                Calendar = Bind(simClockType);
+            }
+
+            private static FieldInfo Bind(Type owner)
+            {
+                const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.NonPublic;
+                FieldInfo field = owner.GetField("sSimTickCnt", flags);
+                if (field == null || field.FieldType != typeof(long) || field.IsInitOnly || field.IsLiteral)
+                    throw new MissingFieldException(owner.FullName, "sSimTickCnt");
+                // A type initializer must not run under the native scheduler lock.
+                RuntimeHelpers.RunClassConstructor(owner.TypeHandle);
+                return field;
+            }
+        }
+
+        internal static void EnableSimClock(Type simClockType, Type simulatorType)
+        {
+            var fields = new TickFields(simClockType, simulatorType);
             var sample = BindCalendar(simClockType);
-
-            // Finish initialization before reflection can run under the native scheduler lock.
-            RuntimeHelpers.RunClassConstructor(simClockType.TypeHandle);
             IntPtr callback = Marshal.GetFunctionPointerForDelegate(tickPublisher);
             lock (dispatchSync)
             {
-                if (simClockTick != null)
+                if (tickFields != null)
                     throw new InvalidOperationException("The managed simulation clock is already bound.");
-                Volatile.Write(ref simClockTick, field);
+                Volatile.Write(ref tickFields, fields);
                 try
                 {
                     RequireSuccess(Native.SetTickPublisher(callback), "bind managed simulation clock");
@@ -84,7 +102,7 @@ namespace OpenHood.Compat
                 }
                 catch
                 {
-                    Volatile.Write(ref simClockTick, null);
+                    Volatile.Write(ref tickFields, null);
                     throw;
                 }
             }
@@ -94,7 +112,10 @@ namespace OpenHood.Compat
         {
             try
             {
-                Volatile.Read(ref simClockTick).SetValue(null, checked((long)tick));
+                TickFields fields = Volatile.Read(ref tickFields);
+                object value = checked((long)tick);
+                fields.Simulator.SetValue(null, value);
+                fields.Calendar.SetValue(null, value);
                 return 1;
             }
             catch (Exception error)
@@ -141,8 +162,10 @@ namespace OpenHood.Compat
 
         internal static void VerifySimClock()
         {
-            FieldInfo field = Volatile.Read(ref simClockTick);
-            if (field == null || (long)field.GetValue(null) != Now())
+            TickFields fields = Volatile.Read(ref tickFields);
+            long now = Now();
+            if (fields == null || (long)fields.Simulator.GetValue(null) != now
+                || (long)fields.Calendar.GetValue(null) != now)
                 throw new InvalidOperationException("The managed simulation clock differs from the scheduler.");
         }
 

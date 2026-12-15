@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using OpenHood.Compat;
 
@@ -16,6 +17,15 @@ namespace Sims3.SimIFace
         int ExecuteType { get; }
         void Simulate();
         void Stop();
+    }
+}
+
+namespace Sims3.Gameplay.Utilities
+{
+    public sealed class SimClockUtils
+    {
+        private static SimClockUtils sSingleton = new SimClockUtils();
+        public static bool Ready { get { return sSingleton != null; } }
     }
 }
 
@@ -65,8 +75,48 @@ internal static class LegacyTaskTests
             throw new InvalidOperationException(message);
     }
 
+    private static class Calendar
+    {
+        private static long sSimTickCnt = -1;
+        public static long CurrentTicks { get { return sSimTickCnt + 17000; } }
+    }
+
+    private static class Simulator
+    {
+        private static long sSimTickCnt = -1;
+        public static long TickCount { get { return sSimTickCnt; } }
+    }
+
+    private static void CheckTickPublication()
+    {
+        long entered = -1;
+        long resumed = -1;
+        ManagedTaskBridge.StartManaged(() =>
+        {
+            entered = Simulator.TickCount;
+            ManagedTaskBridge.Sleep(3);
+            resumed = Simulator.TickCount;
+        });
+        ManagedTaskBridge.AdvanceTo(6);
+        Require(entered == 6 && resumed == -1, "simulator tick not visible to the worker on entry");
+        ManagedTaskBridge.AdvanceTo(8);
+        Require(Simulator.TickCount == 8 && Calendar.CurrentTicks == 17008 && resumed == -1,
+            "idle time did not advance both clocks");
+        ManagedTaskBridge.AdvanceTo(12);
+        Require(resumed == 9 && resumed - entered == 3, "elapsed ticks at the worker wake");
+        Require(Simulator.TickCount == 12 && Calendar.CurrentTicks == 17012,
+            "calendar offset leaked into simulator time");
+        const long late = (1L << 33) + 9;
+        ManagedTaskBridge.AdvanceTo(late);
+        Require(Simulator.TickCount == late && Calendar.CurrentTicks == late + 17000,
+            "clock publication truncated the scheduler tick");
+    }
+
     public static int Main()
     {
+        var bind = typeof(ManagedTaskBridge).GetMethod("EnableSimClock",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        bind.Invoke(null, new object[] { typeof(Calendar), typeof(Simulator) });
         ManagedTaskBridge.EnableLegacyRegistration();
         // A non-simulating interaction target must still have a retrievable proxy.
         const ulong fixedId = 0x123400000007UL;
@@ -190,7 +240,8 @@ internal static class LegacyTaskTests
         ManagedTaskBridge.AdvanceTo(6);
         Require(threaded.Calls == 1 && threaded.Disposals == 1, "remove before a due wake in the same pass");
         Require(timer.Disposals == 1 && retired.Disposals == 1, "a task was disposed twice");
-        Console.WriteLine("Managed task passes and removal passed.");
+        CheckTickPublication();
+        Console.WriteLine("Managed task passes, removal and clock publication passed.");
         return 0;
     }
 }

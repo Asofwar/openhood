@@ -413,7 +413,8 @@ namespace OpenHood.Compat
             Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
             string selectedSave = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE");
             Stage("bind the managed simulation clock to scheduler ticks");
-            ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true));
+            ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true),
+                scriptCore.GetType("ScriptCore.Simulator", true));
             bool startupSent = false;
             int startupTimeout = ManagedTaskBridge.StartupTimeoutMillis();
             for (long tick = 0; tick < StartupTicks; ++tick)
