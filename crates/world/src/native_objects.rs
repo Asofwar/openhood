@@ -17,6 +17,7 @@ mod rigid;
 mod route_pose;
 mod slot_links;
 pub use rigid::{rotate_vector, slot_rotation};
+pub use slot_links::SlotAttachment;
 pub mod vehicle;
 
 /// The failure result of a native object lookup.
@@ -378,10 +379,9 @@ type SavedChildren = HashMap<u32, Vec<(u32, Affine)>>;
 
 struct DynamicObject {
     entity: Entity,
-    pose: Option<NativeWorldPose>,
-    // Preserve the original quaternion. Converting back from a world matrix
-    // can move a box centre across an inclusive sphere boundary.
-    indexed: Option<NativeTransform>,
+    // Retain the rigid transform as well as the affine basis. Reconstructing
+    // a quaternion can shift a box across an inclusive sphere boundary.
+    pose: Option<SavedPose>,
 }
 
 /// Owns saved and dynamically created native ECS entities for one world.
@@ -483,23 +483,15 @@ impl NativeObjects {
         object
             .validate_frames()
             .context("invalid dynamic object placement")?;
-        let indexed = object.world_transform();
-        let pose = indexed
-            .map(affine)
-            .filter(finite_matrix)
-            .map(NativeWorldPose::from_affine);
+        let pose = object
+            .world_transform()
+            .map(SavedPose::root)
+            .filter(|pose| finite_matrix(&pose.matrix));
         let handle = reserve_native_handles(1)?;
         let guid = object.guid;
         let entity = self.world.spawn(object).id();
         self.by_guid.insert(guid, handle);
-        self.dynamic.insert(
-            handle,
-            DynamicObject {
-                entity,
-                pose,
-                indexed,
-            },
-        );
+        self.dynamic.insert(handle, DynamicObject { entity, pose });
         Ok(handle)
     }
 
@@ -560,43 +552,35 @@ impl NativeObjects {
         group: u64,
         transform: Option<NativeTransform>,
     ) -> bool {
-        self.bump_revision();
-        let Some(object) = self.dynamic.get_mut(&handle) else {
+        let Some(entity) = self.dynamic.get(&handle).map(|entry| entry.entity) else {
             return false;
         };
-        let pose = if let Some(transform) = transform {
-            let matrix = affine(transform);
-            if transform.parent.is_some() || !finite_matrix(&matrix) {
+        if let Some(transform) = transform {
+            let Some(state) = self.get(handle) else {
+                return false;
+            };
+            let guid = state.guid;
+            let previous = state.transform.and_then(|pose| pose.parent);
+            if transform.parent.is_some()
+                || self
+                    .replace_subtree(handle, transform, SavedPose::root(transform))
+                    .is_none()
+            {
                 return false;
             }
-            Some(NativeWorldPose::from_affine(matrix))
-        } else {
-            object.pose
-        };
-        let Some(mut state) = self.world.get_mut::<NativeObjectState>(object.entity) else {
+            if let Some(parent) = previous {
+                self.forget_link(handle, guid, parent);
+                self.world
+                    .entity_mut(entity)
+                    .remove::<attachment::NativeSlotFrame>();
+                self.reset_parent_visibility(guid);
+            }
+        }
+        let Some(mut state) = self.world.get_mut::<NativeObjectState>(entity) else {
             return false;
         };
         state.group = group;
-        object.indexed = transform.or_else(|| state.world_transform());
-        let mut detached = None;
-        if let Some(transform) = transform {
-            let previous = state.transform.and_then(|pose| pose.parent);
-            state.group_origin = [0.0; 3];
-            state.group_heading = 0.0;
-            state.destination_frame = Some(NativeGroupFrame::default());
-            state.transform = Some(transform);
-            if let Some(parent) = previous {
-                detached = Some(state.guid);
-                self.links.remove(state.guid, parent);
-                self.world
-                    .entity_mut(object.entity)
-                    .remove::<attachment::NativeSlotFrame>();
-            }
-        }
-        object.pose = pose;
-        if let Some(guid) = detached {
-            self.reset_parent_visibility(guid);
-        }
+        self.bump_revision();
         true
     }
 
@@ -611,11 +595,11 @@ impl NativeObjects {
         };
         let guid = state.guid;
         let parent = state.transform.and_then(|pose| pose.parent);
-        if !self.world.despawn(object.entity) {
+        if self.links.has_children(guid) || !self.world.despawn(object.entity) {
             return false;
         }
         if let Some(parent) = parent {
-            self.links.remove(guid, parent);
+            self.forget_link(handle, guid, parent);
         }
         self.dynamic.remove(&handle);
         self.by_guid.remove(&guid);
@@ -645,7 +629,7 @@ impl NativeObjects {
             return false;
         }
         if let Some(parent) = parent {
-            self.links.remove(guid, parent);
+            self.forget_link(handle, guid, parent);
         }
         self.by_guid.remove(&guid);
         self.world_poses[index] = None;
@@ -1155,33 +1139,37 @@ impl NativeObjects {
 
     /// Moves the detached Transform of an already materialized dynamic object in world space.
     pub fn set_dynamic_position(&mut self, handle: u32, position: [f32; 3]) -> bool {
-        self.bump_revision();
-        let Some(dynamic) = self.dynamic.get_mut(&handle) else {
+        let Some(entity) = self.dynamic.get(&handle).map(|entry| entry.entity) else {
             return false;
         };
-        let Some(mut state) = self.world.get_mut::<NativeObjectState>(dynamic.entity) else {
+        let Some(mut transform) = self
+            .get(handle)
+            .and_then(NativeObjectState::world_transform)
+        else {
             return false;
         };
-        let Some(mut transform) = state.world_transform() else {
-            return false;
-        };
-        if !position.iter().copied().all(f32::is_finite) {
+        if !position.into_iter().all(f32::is_finite) {
             return false;
         }
-        if transform.position != position {
+        let changed = transform.position != position;
+        if motion::translated(transform.position, position) {
+            transform.position = position;
+            if self
+                .replace_subtree(handle, transform, SavedPose::root(transform))
+                .is_none()
+            {
+                return false;
+            }
+        }
+        if changed {
+            let mut state = self
+                .world
+                .get_mut::<NativeObjectState>(entity)
+                .expect("dynamic position");
             if let Some(location) = &mut state.location {
                 location.flags &= !0x80;
             }
-        }
-        // The native detached Transform suppresses translations within 1/65536 per axis.
-        if motion::translated(transform.position, position) {
-            transform.position = position;
-            dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
-            dynamic.indexed = Some(motion::index_pose(dynamic.indexed, transform));
-            state.group_origin = [0.; 3];
-            state.group_heading = 0.;
-            state.destination_frame = Some(NativeGroupFrame::default());
-            state.transform = Some(transform);
+            self.bump_revision();
         }
         true
     }
@@ -1192,23 +1180,19 @@ impl NativeObjects {
     /// sign of `w`) is not a change. The stored quaternion is the one given.
     /// Returns whether the object accepted the call and whether it turned.
     pub fn set_dynamic_rotation(&mut self, handle: u32, rotation: [f32; 4]) -> Option<bool> {
-        self.bump_revision();
-        let dynamic = self.dynamic.get_mut(&handle)?;
-        let mut state = self.world.get_mut::<NativeObjectState>(dynamic.entity)?;
-        let mut transform = state.world_transform()?;
-        if !rotation.iter().copied().all(f32::is_finite) {
+        let dynamic = self.dynamic.get(&handle)?;
+        let mut transform = self
+            .world
+            .get::<NativeObjectState>(dynamic.entity)?
+            .world_transform()?;
+        if !rotation.into_iter().all(f32::is_finite) {
             return None;
         }
         if !motion::turned(transform.rotation, rotation) {
             return Some(false);
         }
         transform.rotation = rotation;
-        dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
-        dynamic.indexed = Some(transform);
-        state.group_origin = [0.; 3];
-        state.group_heading = 0.;
-        state.destination_frame = Some(NativeGroupFrame::default());
-        state.transform = Some(transform);
+        self.replace_subtree(handle, transform, SavedPose::root(transform))?;
         Some(true)
     }
 
@@ -1230,7 +1214,9 @@ impl NativeObjects {
                 if let Some(slot) = self.world.get::<attachment::NativeSlotFrame>(object.entity) {
                     return self.attached_effect_pose(self.get(handle)?.transform?, slot);
                 }
-                object.pose
+                object
+                    .pose
+                    .map(|pose| NativeWorldPose::from_affine(pose.matrix))
             }
         }
     }
@@ -1305,12 +1291,7 @@ fn resolve_world_poses(
             .transform
             .and_then(|local| {
                 let Some(parent) = local.parent else {
-                    let transform = object.world_transform()?;
-                    return Some(SavedPose {
-                        matrix: affine(transform),
-                        transform,
-                        indexed: transform,
-                    });
+                    return object.world_transform().map(SavedPose::root);
                 };
                 // The second saved byte asks for a slot on a rig bone; the
                 // first only registers the child as the slot's holder.

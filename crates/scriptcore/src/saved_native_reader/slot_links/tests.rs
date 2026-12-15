@@ -587,6 +587,74 @@ fn detached_owner_restores_its_own_lot_and_preserves_a_catalog_snow_block() -> a
 }
 
 #[cfg(native_stubs)]
+#[cfg(native_stubs)]
+#[test]
+#[ignore = "requires the installed vehicle catalog, slot table and rig"]
+fn installed_catalog_vehicle_accepts_a_saved_passenger() -> anyhow::Result<()> {
+    use super::super::{add_object_to_managers, stage_catalog_object};
+    use crate::{object_factory, slots::attach_to_slot};
+    use anyhow::Context;
+    use oh_formats::{objd, types};
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved([object(RIDER, None)])?;
+    let mounted =
+        SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    let vehicle = oh_dbpf::Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 0xaa2,
+    };
+    let definition = object_factory::saved_or_catalog(vehicle)?.context("missing definition")?;
+    let link = objd::parse(&definition)?
+        .model_link
+        .context("missing object key")?;
+    let bytes = object_factory::saved_or_catalog(link)?.context("missing catalog key")?;
+    let (model, _, animation) = object_factory::catalog_parts(&bytes, false, false, None)?;
+    let slots = model
+        .slots
+        .flatten()
+        .context("missing implicit slot table")?;
+    let joint = crate::slots::read_slot_resource(slots, |bytes| {
+        let table = oh_formats::lot::parse_slot_table(bytes)?;
+        Ok(table
+            .named_slot(0xa820_f8a7)
+            .context("missing seat")?
+            .bone_hash)
+    })?;
+    let rig = animation
+        .animation_rig
+        .flatten()
+        .context("missing vehicle rig")?;
+    let bytes = object_factory::saved_or_catalog(rig)?.context("missing skeleton")?;
+    let frame = oh_world::native_objects::attachment::resting_bone_frame(
+        &oh_formats::rig::parse(&bytes)?,
+        joint,
+    )
+    .context("missing joint")?;
+    let owner = stage_catalog_object(vehicle, model, animation)?.guid;
+    assert_eq!(
+        add_object_to_managers(owner, 42, [2., 3., 4.], [0., 0., 1.]),
+        1
+    );
+    assert_eq!(attach_to_slot(RIDER, owner, 0xa820_f8a7, 1, 0), 0);
+    assert_eq!(parent_id(RIDER), owner);
+    let point = {
+        let readers = READERS.lock().unwrap();
+        let world = &readers.active.as_ref().unwrap().world;
+        assert_eq!(world.slot_occupant(owner, 0xa820_f8a7), Some(RIDER));
+        let expected = world.world_pose(owner).unwrap().transform_affine(frame);
+        let point = world.world_pose(RIDER).unwrap().position;
+        assert_eq!(point, expected.map(|row| row[3]));
+        point
+    };
+    assert_eq!(detach_from_parent(RIDER), 1);
+    assert_eq!(super::super::object_display_position(RIDER), point);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the installed bicycle slot table"]
 fn installed_bicycle_seat_has_a_resolved_static_pose() -> anyhow::Result<()> {

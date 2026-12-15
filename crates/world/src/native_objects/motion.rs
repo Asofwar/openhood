@@ -40,6 +40,14 @@ pub(super) fn turned(current: [f32; 4], rotation: [f32; 4]) -> bool {
 }
 
 impl SavedPose {
+    pub(super) fn root(transform: NativeTransform) -> Self {
+        Self {
+            matrix: affine(transform),
+            transform,
+            indexed: transform,
+        }
+    }
+
     pub(super) fn child(&self, slot: &Affine, local: NativeTransform) -> Self {
         let transform = self
             .transform
@@ -78,8 +86,7 @@ pub(super) fn index_pose(old: Option<NativeTransform>, next: NativeTransform) ->
 }
 
 impl NativeObjects {
-    // The index reflects the loaded hierarchy. A child can since have left
-    // its slot, so both direct motion and route motion check the live link.
+    // Both regular motion and Steering use the current static attachment edges.
     pub(super) fn attached_poses(
         &self,
         handle: u32,
@@ -110,7 +117,7 @@ impl NativeObjects {
         let handle = self.handle_for_guid(guid)?;
         if let Some(place) = self.dynamic.get(&handle) {
             self.get(handle)?.world_transform()?;
-            return place.indexed;
+            return Some(place.pose?.indexed);
         }
         self.saved_spatial_transform(guid)
     }
@@ -128,8 +135,86 @@ impl NativeObjects {
         Some(())
     }
 
-    /// Write a detached root and update both spatial representations of every
-    /// resolved descendant. A former child can already have left its slot.
+    pub(super) fn pose_for_handle(&self, handle: u32) -> Option<SavedPose> {
+        let index = handle.checked_sub(self.first_handle)? as usize;
+        match self.world_poses.get(index) {
+            Some(pose) => *pose,
+            None => {
+                let object = self.dynamic.get(&handle)?;
+                if self
+                    .world
+                    .get::<super::attachment::NativeSlotFrame>(object.entity)
+                    .is_some()
+                {
+                    return None;
+                }
+                object.pose
+            }
+        }
+    }
+
+    pub(super) fn store_pose(&mut self, handle: u32, pose: SavedPose) {
+        if let Some(saved) = self
+            .world_poses
+            .get_mut((handle - self.first_handle) as usize)
+        {
+            *saved = Some(pose);
+        } else {
+            self.dynamic
+                .get_mut(&handle)
+                .expect("validated dynamic placement")
+                .pose = Some(pose);
+        }
+    }
+
+    // Validate the full subtree before publishing a pose or changing any link.
+    // A child follows its parent visually, keeping its previous physics insertion.
+    pub(super) fn replace_subtree(
+        &mut self,
+        handle: u32,
+        local: NativeTransform,
+        mut pose: SavedPose,
+    ) -> Option<()> {
+        if !pose.valid() {
+            return None;
+        }
+        let entity = self.entity_for_handle(handle)?;
+        let guid = self.get(handle)?.guid;
+        if let Some(old) = self.pose_for_handle(handle) {
+            pose.indexed = if local.parent.is_some() && self.get(handle)?.transform == Some(local) {
+                old.indexed
+            } else {
+                index_pose(Some(old.indexed), pose.transform)
+            };
+        }
+        let mut changes: Vec<_> = self.attached_poses(handle, guid, pose).collect();
+        let mut next = 0;
+        while next < changes.len() {
+            let (child, owner, holder) = changes[next];
+            if !holder.valid() {
+                return None;
+            }
+            if let Some(old) = self.pose_for_handle(child) {
+                changes[next].2.indexed = old.indexed;
+            }
+            changes.extend(self.attached_poses(child, owner, holder));
+            next += 1;
+        }
+
+        let mut state = self.world.get_mut::<NativeObjectState>(entity)?;
+        state.group_origin = [0.; 3];
+        state.group_heading = 0.;
+        state.destination_frame = Some(NativeGroupFrame::default());
+        state.transform = Some(local);
+        self.store_pose(handle, pose);
+        for (handle, _, pose) in changes {
+            self.store_pose(handle, pose);
+        }
+        self.bump_revision();
+        Some(())
+    }
+
+    /// Write a detached root and update the resolved descendants.
     pub(super) fn replace_saved_transform(
         &mut self,
         guid: u64,
@@ -140,41 +225,8 @@ impl NativeObjects {
             return None;
         }
         let handle = self.handle_for_guid(guid)?;
-        let entity = *self.by_handle.get((handle - self.first_handle) as usize)?;
-        let pose = SavedPose {
-            matrix: affine(world),
-            transform: world,
-            indexed: world,
-        };
-        let mut changes = vec![(handle, guid, pose)];
-        let mut next = 0;
-        while next < changes.len() {
-            let (parent_handle, parent, holder) = changes[next];
-            next += 1;
-            if !holder.valid() {
-                return None;
-            }
-            changes.extend(self.attached_poses(parent_handle, parent, holder));
-        }
-
-        let mut state = self.world.get_mut::<NativeObjectState>(entity)?;
-        state.group_origin = [0.; 3];
-        state.group_heading = 0.;
-        state.destination_frame = Some(NativeGroupFrame::default());
-        state.transform = Some(local);
-        for (handle, owner, mut pose) in changes {
-            let index = (handle - self.first_handle) as usize;
-            if let Some(old) = self.world_poses[index] {
-                pose.indexed = if owner == guid {
-                    index_pose(Some(old.indexed), world)
-                } else {
-                    old.indexed
-                };
-            }
-            self.world_poses[index] = Some(pose);
-        }
-        self.bump_revision();
-        Some(())
+        self.by_handle.get((handle - self.first_handle) as usize)?;
+        self.replace_subtree(handle, local, SavedPose::root(world))
     }
 
     /// Set a saved root's world coordinates. The Location flag is cleared on

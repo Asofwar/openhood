@@ -17,6 +17,8 @@ use oh_world::native_objects::{
 
 use crate::{resources, save_resource_scope, saved_native_reader};
 
+pub(super) use saved_native_reader::slot_links::attach_to_slot;
+
 pub(super) enum SlotCategory {
     Routing,
     Containment,
@@ -394,6 +396,92 @@ mod tests {
         }
         bytes.extend_from_slice(&chunk);
         bytes
+    }
+
+    #[test]
+    fn plain_attachment_reports_native_codes_and_updates_script_queries() -> Result<()> {
+        use crate::saved_native_reader::{
+            add_object_to_managers, detach_from_parent, enable_slot, object_display_position,
+            parent_id, stage_object, SavedNativeReader, TEST_WORLD,
+        };
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Tgi {
+            type_id: lot::RSLT_TYPE,
+            group: 0,
+            instance: 10,
+        };
+        let mut writer = PackageWriter::new();
+        writer.add(key, &table(7, 0, [0, 1, 0]), false)?;
+        let fx_key = Tgi {
+            instance: 14,
+            ..key
+        };
+        writer.add(fx_key, &table(8, 42, [0, 0, 1]), false)?;
+        let package = Package::from_bytes(writer.finish()?)?;
+        let _save = save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let stage = |slots| -> Result<u64> {
+            let object = stage_object(
+                Tgi {
+                    type_id: oh_formats::types::OBJK,
+                    ..key
+                },
+                None,
+                slots,
+                None,
+                true,
+                Appearance::from_catalog(false, false),
+            )?;
+            assert_eq!(
+                add_object_to_managers(object.guid, 1, [4., 6., 2.], [0., 0., 1.]),
+                1
+            );
+            Ok(object.guid)
+        };
+        let rider = stage(Some(Some(key)))?;
+        let owner = stage(Some(Some(key)))?;
+        let other = stage(None)?;
+        let empty = stage(Some(None))?;
+        assert_eq!(attach_to_slot(0, 0, 7, 1, 0), 1001);
+        assert_eq!(attach_to_slot(rider, 0, 7, 1, 0), 1002);
+        assert_eq!(attach_to_slot(rider, other, 7, 1, 0), 3);
+        assert_eq!(attach_to_slot(rider, empty, 7, 1, 0), 4);
+        assert_eq!(attach_to_slot(rider, owner, 8, 1, 0), 4);
+        assert_eq!(enable_slot(owner, 7, 0), 1);
+        assert_eq!(attach_to_slot(rider, owner, 7, 1, 0), 4);
+        assert_eq!(enable_slot(owner, 7, 1), 1);
+        assert_eq!(attach_to_slot(rider, owner, 7, 1, 0), 0);
+        assert_eq!(parent_id(rider), owner);
+        assert_eq!(object_display_position(rider), [4., 8.5, 2.]);
+        assert_eq!(attach_to_slot(rider, owner, 7, 0, 0), 1);
+        assert_eq!(attach_to_slot(other, owner, 7, 1, 0), 6);
+        assert_eq!(attach_to_slot(owner, rider, 7, 1, 0), 7);
+        assert_eq!(detach_from_parent(rider), 1);
+        assert_eq!(parent_id(rider), 0);
+        assert_eq!(object_display_position(rider), [4., 8.5, 2.]);
+        assert_eq!(attach_to_slot(other, owner, 7, 1, 1), 0);
+        assert!(saved_native_reader::destroy_dynamic(owner).is_some());
+        assert_eq!(parent_id(other), 0);
+
+        // Both rejections happen before the absent joint would be needed.
+        let fx = stage(Some(Some(fx_key)))?;
+        assert_eq!(attach_to_slot(other, fx, 8, 1, 0), 5);
+        assert_eq!(enable_slot(fx, 8, 0), 1);
+        assert_eq!(attach_to_slot(other, fx, 8, 0, 0), 4);
+        assert!(reader.unsupported_calls()?.is_empty());
+        Ok(())
     }
 
     #[test]

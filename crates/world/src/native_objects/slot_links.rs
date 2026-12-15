@@ -7,6 +7,23 @@ use super::{
     NativeTransform,
 };
 
+/// Result of a resolved named-slot attachment. Rejected changes leave all links intact.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SlotAttachment {
+    /// The child was placed at the new slot origin.
+    Attached,
+    /// Same slot, including any existing local adjustment.
+    Unchanged,
+    /// The named slot is disabled.
+    Disabled,
+    /// Occupancy requires a containment slot.
+    NotContainment,
+    /// The requested holder position is already taken.
+    Occupied,
+    /// Parenting would make the child an ancestor of itself.
+    Cycle,
+}
+
 struct Child {
     guid: u64,
     held_slot: Option<u32>,
@@ -83,6 +100,131 @@ impl NativeObjects {
             .map(|child| child.guid)
     }
 
+    /// Check a known slot before resolving a possibly animated frame.
+    /// `Attached` means a new placement would be accepted.
+    pub fn slot_attachment_status(
+        &self,
+        guid: u64,
+        parent: NativeParent,
+        containment: bool,
+    ) -> Option<SlotAttachment> {
+        use SlotAttachment::*;
+
+        let child = self.handle_for_guid(guid)?;
+        let old = self.get(child)?.transform?.parent;
+        let owner = self.handle_for_guid(parent.guid)?;
+        if !self.has_named_slots(parent.guid, parent.slot_hash) || parent.flags[1] != 0 {
+            return None;
+        }
+        if old.is_some_and(|p| {
+            p.guid == parent.guid && p.slot_hash == parent.slot_hash && p.flags[1] == 0
+        }) {
+            return Some(Unchanged);
+        }
+        if !self.slot_enabled(parent.guid, parent.slot_hash) {
+            return Some(Disabled);
+        }
+        if parent.flags[0] != 0 {
+            if !containment {
+                return Some(NotContainment);
+            }
+            if self.slot_occupant(parent.guid, parent.slot_hash).is_some() {
+                return Some(Occupied);
+            }
+        }
+        let mut ancestor = owner;
+        loop {
+            if ancestor == child {
+                return Some(Cycle);
+            }
+            let Some(next) = self.get(ancestor)?.transform?.parent else {
+                break;
+            };
+            ancestor = self.handle_for_guid(next.guid)?;
+        }
+        Some(Attached)
+    }
+
+    /// Bind a Transform to a resolved slot in the owner's local frame.
+    /// A missing pose cannot be committed, even when the slot is available.
+    pub fn attach_to_slot(
+        &mut self,
+        guid: u64,
+        parent: NativeParent,
+        frame: super::Affine,
+        containment: bool,
+    ) -> Option<SlotAttachment> {
+        use SlotAttachment::*;
+
+        let status = self.slot_attachment_status(guid, parent, containment)?;
+        if status != Attached {
+            return Some(status);
+        }
+        let child = self.handle_for_guid(guid)?;
+        let entity = self.entity_for_handle(child)?;
+        let old = self.get(child)?.transform?.parent;
+        let owner = self.handle_for_guid(parent.guid)?;
+
+        let local = NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(parent),
+        };
+        let pose = self.pose_for_handle(owner)?.child(&frame, local);
+        self.replace_subtree(child, local, pose)?;
+        if let Some(old) = old {
+            self.forget_link(child, guid, old);
+            self.world.entity_mut(entity).remove::<NativeSlotFrame>();
+        }
+        self.saved_children
+            .entry(owner)
+            .or_default()
+            .push((child, frame));
+        self.links.attach(guid, parent);
+        self.reset_parent_visibility(guid);
+        Some(Attached)
+    }
+
+    /// Replace only the slot's local frame after animation sampling.
+    /// This keeps the attachment order, local offset and holder intact.
+    pub fn update_slot_frame(
+        &mut self,
+        guid: u64,
+        parent: NativeParent,
+        frame: super::Affine,
+    ) -> Option<bool> {
+        let child = self.handle_for_guid(guid)?;
+        let local = self.get(child)?.transform?;
+        if local.parent != Some(parent) {
+            return None;
+        }
+        let owner = self.handle_for_guid(parent.guid)?;
+        let children = self.saved_children.get(&owner)?;
+        let index = children.iter().position(|&(id, _)| id == child)?;
+        if children[index].1 == frame {
+            return Some(false);
+        }
+        let pose = self.pose_for_handle(owner)?.child(&frame, local);
+        self.replace_subtree(child, local, pose)?;
+        self.saved_children
+            .get_mut(&owner)
+            .expect("validated attachment")[index]
+            .1 = frame;
+        Some(true)
+    }
+
+    pub(super) fn forget_link(&mut self, child: u32, guid: u64, parent: NativeParent) {
+        self.links.remove(guid, parent);
+        if let Some(owner) = self.handle_for_guid(parent.guid) {
+            if let Some(children) = self.saved_children.get_mut(&owner) {
+                children.retain(|&(handle, _)| handle != child);
+                if children.is_empty() {
+                    self.saved_children.remove(&owner);
+                }
+            }
+        }
+    }
+
     /// Releases the parent link, keeping the current world transform and any descendants.
     /// Returns `Some(false)` for a missing link. An unresolved pose leaves the link intact.
     pub fn detach_from_parent(&mut self, guid: u64) -> Option<bool> {
@@ -115,8 +257,9 @@ impl NativeObjects {
                 parent: None,
                 ..state.transform?
             }
-        } else if let Some(effect) = dynamic {
-            let slot = self.world.get::<NativeSlotFrame>(effect.entity)?;
+        } else if let Some(slot) =
+            dynamic.and_then(|object| self.world.get::<NativeSlotFrame>(object.entity))
+        {
             let frame = if slot.bone_hash == 0 {
                 slot.matrix
             } else {
@@ -126,7 +269,7 @@ impl NativeObjects {
                 .compose_child(NativeTransform::from_slot(&frame))
                 .compose_child(state.transform?)
         } else {
-            self.saved_world_transform(guid)?
+            self.pose_for_handle(handle)?.transform
         };
         if dynamic.is_some() {
             if !self.place_dynamic(handle, state.group, Some(pose)) {
@@ -134,7 +277,7 @@ impl NativeObjects {
             }
         } else {
             self.replace_saved_transform(guid, pose, pose)?;
-            self.links.remove(guid, parent);
+            self.forget_link(handle, guid, parent);
             self.reset_parent_visibility(guid);
         }
         Some(true)

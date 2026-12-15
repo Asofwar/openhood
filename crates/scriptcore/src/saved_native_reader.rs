@@ -181,6 +181,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     look_bindings: std::cell::RefCell<HashMap<u64, look_target::Target>>,
     #[cfg(native_stubs)]
+    slot_joints: BTreeMap<u64, slot_links::Joint>,
+    #[cfg(native_stubs)]
     components: HashMap<u64, component_queries::SavedComponents>,
     /// `Some(refreshed)` per saved group; `None` when the result is unknown.
     #[cfg(native_stubs)]
@@ -654,6 +656,8 @@ impl SavedNativeReader {
             animation_rigs: HashMap::new(),
             #[cfg(native_stubs)]
             look_bindings: Default::default(),
+            #[cfg(native_stubs)]
+            slot_joints: BTreeMap::new(),
             #[cfg(native_stubs)]
             components: HashMap::new(),
             #[cfg(native_stubs)]
@@ -2305,6 +2309,8 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     }
     let handle = reader.world.handle_for_guid(guid)?;
     let remove_proxy = reader.world.effect(guid).is_none();
+    slot_links::release_children(reader, guid).ok()?;
+    reader.slot_joints.remove(&guid);
     let release_pose = reader.particle_scene.release_pose(&reader.world, guid);
     if !reader.world.remove_dynamic(handle) {
         return None;
@@ -2418,6 +2424,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     let remove_proxy = object.managed_record.is_some();
     let sacs = object.sacs;
     slot_links::release_children(reader, guid)?;
+    reader.slot_joints.remove(&guid);
     ensure!(
         reader.world.remove_saved_leaf(handle),
         "saved object has attached children"

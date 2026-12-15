@@ -98,6 +98,8 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
                 }
             }
         }
+        #[cfg(native_stubs)]
+        super::super::slot_links::advance(reader);
     }
     let mut ok = true;
     for (owner, count) in finished {
@@ -370,6 +372,7 @@ impl AnimationTracks {
     }
 
     pub(in crate::saved_native_reader) fn advance(&mut self, seconds: f32) {
+        self.bind_pose = false;
         for (&priority, track) in &mut self.playback.tracks {
             if track.route.is_some() {
                 continue;

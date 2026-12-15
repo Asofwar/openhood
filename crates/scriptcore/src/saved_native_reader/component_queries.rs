@@ -33,6 +33,8 @@ pub(crate) struct AnimationTracks {
     occupied: BTreeSet<u32>,
     samples: Arc<[SimSampleV1]>,
     playback: playback::Playback,
+    // The renderer can reset the current skeleton independently of its controllers.
+    bind_pose: bool,
     /// Live flags initialized when the Animation component is constructed.
     flags: u32,
 }
@@ -43,6 +45,7 @@ impl Default for AnimationTracks {
             occupied: BTreeSet::new(),
             samples: Arc::default(),
             playback: playback::Playback::default(),
+            bind_pose: false,
             flags: 8,
         }
     }
@@ -218,10 +221,21 @@ impl SavedComponents {
         self.animation.as_ref().map(|tracks| tracks.flags)
     }
 
+    #[cfg(native_stubs)]
+    pub(super) fn reset_bind_pose(&mut self) {
+        if let Some(tracks) = self.animation.as_mut() {
+            tracks.bind_pose = true;
+        }
+    }
+
     pub(super) fn samples(&self) -> Option<Arc<[SimSampleV1]>> {
-        self.animation
-            .as_ref()
-            .map(|tracks| Arc::clone(&tracks.samples))
+        self.animation.as_ref().map(|tracks| {
+            if tracks.bind_pose {
+                Arc::default()
+            } else {
+                Arc::clone(&tracks.samples)
+            }
+        })
     }
 
     #[cfg(native_stubs)]
@@ -984,6 +998,23 @@ mod tests {
         assert!(on_roof(at(0x32)));
         assert!(!on_roof(at(0x92)));
         assert!(!on_roof(None));
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_bind_pose_reset_retains_the_controller_for_the_next_update() {
+        let mut actor = SavedComponents::created_object(true);
+        actor
+            .animation_mut()
+            .unwrap()
+            .hold(5, key_from_bytes([1; 16]));
+        let initial = actor.samples().unwrap();
+        assert_eq!(initial.len(), 1);
+        actor.reset_bind_pose();
+        assert!(actor.samples().unwrap().is_empty());
+        assert!(actor.animation_mut().unwrap().has(5));
+        actor.animation_mut().unwrap().advance(0.125);
+        assert_eq!(actor.samples(), Some(initial));
     }
 
     #[test]

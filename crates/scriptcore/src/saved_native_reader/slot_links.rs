@@ -5,6 +5,13 @@ use super::{NativeObjects, READERS};
 use super::{Reader, SavedPlacedLocation};
 
 #[cfg(native_stubs)]
+mod attach;
+#[cfg(native_stubs)]
+pub(crate) use attach::attach_to_slot;
+#[cfg(native_stubs)]
+pub(super) use attach::{advance, Joint};
+
+#[cfg(native_stubs)]
 fn child_words(world: &NativeObjects, owner: u64, name: u32) -> Vec<u32> {
     world
         .slot_children(owner, name)
@@ -113,16 +120,23 @@ pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
 }
 
 fn after_detach(reader: &mut Reader, guid: u64) {
+    let placed = own_location(reader, guid);
+    propagate(reader, guid, placed, false);
+}
+
+fn propagate(reader: &mut Reader, guid: u64, placed: Option<SavedPlacedLocation>, blocked: bool) {
     reader.query_revision = reader.query_revision.wrapping_add(1);
     #[cfg(native_stubs)]
-    reader.particle_scene.forget_attachment(guid);
-    let placed = own_location(reader, guid);
+    {
+        reader.particle_scene.forget_attachment(guid);
+        reader.slot_joints.remove(&guid);
+    }
     #[cfg(native_stubs)]
     let seasons = crate::resources::installed_product_flags() & 0x8000 != 0;
     #[cfg(not(native_stubs))]
     let seasons = false;
-    let mut pending = vec![(guid, true, true)];
-    while let Some((id, location_changed, snow_changed)) = pending.pop() {
+    let mut pending = vec![(guid, true, Some(blocked))];
+    while let Some((id, location_changed, parent_snow)) = pending.pop() {
         let has_location = location_changed
             && reader
                 .world
@@ -138,16 +152,21 @@ fn after_detach(reader: &mut Reader, guid: u64) {
                 reader.locations.remove(&id);
             }
         }
-        // Removing the parent reason can only switch a blocked aggregate to clear.
-        let snow_cleared = snow_changed
-            && reader.world.has_visual_state(id)
-            && reader.world.inherit_parent_snow(id, None, false, seasons) == Some(true);
-        if has_location || snow_cleared {
+        let snow = parent_snow.and_then(|blocked| {
+            if reader.world.has_visual_state(id)
+                && reader.world.inherit_parent_snow(id, None, blocked, seasons) == Some(true)
+            {
+                reader.world.snow_blocked(id)
+            } else {
+                None
+            }
+        });
+        if has_location || snow.is_some() {
             pending.extend(
                 reader
                     .world
                     .children(id)
-                    .map(|child| (child.guid, has_location, snow_cleared)),
+                    .map(|child| (child.guid, has_location, snow)),
             );
         }
     }

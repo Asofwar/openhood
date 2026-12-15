@@ -252,6 +252,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Slots", "Slots_AttachToSlotImpl") => (
+                Scalar("i32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u8"), Scalar("u8")],
+                "crate::slots::attach_to_slot(_arg0, _arg1, _arg2, _arg3, _arg4)",
+            ),
             ("ScriptCore.Slots", "Slots_AttachToSlotWithOffsetImpl") => (
                 Scalar("i32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u8"), Scalar("u8"), Pointer, Pointer, Scalar("f32")],
                 "unsafe { crate::slots::attach_to_slot_with_offset(_arg0, _arg1, _arg2, [_arg3, _arg4], [_arg5, _arg6], _arg7) }",
@@ -3573,6 +3577,15 @@ mod tests {
     #[test]
     fn binds_the_first_sim_component_and_lot_queries() {
         let cases = [
+            (
+                "ScriptCore.Slots",
+                "Slots_AttachToSlotImpl",
+                "i32",
+                json!([{"name": "child", "kind": "u64"}, {"name": "parent", "kind": "u64"},
+                       {"name": "slot", "kind": "u32"}, {"name": "occupy", "kind": "u8"},
+                       {"name": "bind", "kind": "u8"}]),
+                "crate::slots::attach_to_slot(_arg0, _arg1, _arg2, _arg3, _arg4)",
+            ),
             (
                 "ScriptCore.Slots",
                 "Slots_GetContainedObjectImpl",

@@ -1,6 +1,6 @@
 use bevy_ecs::component::Component;
 
-use super::{affine, NativeGroupFrame, NativeObjectState, NativeObjects, NativeWorldPose};
+use super::{NativeGroupFrame, NativeObjectState, NativeObjects, SavedPose};
 use oh_dbpf::Tgi;
 
 pub const EFFECT_OBJECT: u32 = 0x2da1_8f83;
@@ -119,7 +119,7 @@ impl NativeObjects {
         };
         transform.position = position;
         transform.rotation = rotation;
-        dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
+        dynamic.pose = Some(SavedPose::root(transform));
         state.group_origin = [0.; 3];
         state.group_heading = 0.;
         state.destination_frame = Some(NativeGroupFrame::default());

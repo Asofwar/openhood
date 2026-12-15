@@ -315,10 +315,22 @@ pub(super) fn catalog_parts(
     reader::CatalogAnimation,
 )> {
     let visual = objd::parse_objk(object_key)?;
-    let slots = objd::objk_has_component(object_key, SLOT_COMPONENT)?
-        .then(|| catalog_slot_resource(object_key, visual))
-        .transpose()?;
     let has_transform = objd::objk_has_component(object_key, TRANSFORM_COMPONENT)?;
+    // Every Transform implies Slot. A typed slotKey also requests the
+    // component, even when the property explicitly suppresses the table.
+    let slots = match objd::parse_objk_slot_key(object_key)? {
+        Some(key) => {
+            ensure!(
+                key.map_or(true, |key| key.type_id == oh_formats::lot::RSLT_TYPE),
+                "invalid catalog slot key {key:?}"
+            );
+            Some(key)
+        }
+        None if has_transform || objd::objk_has_component(object_key, SLOT_COMPONENT)? => {
+            Some(catalog_visual_resource(visual, oh_formats::lot::RSLT_TYPE)?)
+        }
+        None => None,
+    };
     let has_model = objd::objk_has_component(object_key, 0x2954_E734)?;
     let animation = objd::objk_has_component(object_key, 0xEE17_C6AD)?;
     let sacs = objd::objk_has_component(object_key, 0x3AE9_A8E7)?;
@@ -463,19 +475,6 @@ pub(super) fn catalog_resource(key: Tgi) -> Result<Option<std::borrow::Cow<'stat
     }
 }
 
-fn catalog_slot_resource(object: &[u8], visual: Option<Tgi>) -> Result<Option<Tgi>> {
-    use oh_formats::lot::RSLT_TYPE;
-
-    if let Some(key) = objd::parse_objk_slot_key(object)? {
-        ensure!(
-            key.map_or(true, |key| key.type_id == RSLT_TYPE),
-            "invalid catalog slot key {key:?}"
-        );
-        return Ok(key);
-    }
-    catalog_visual_resource(visual, RSLT_TYPE)
-}
-
 fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<Tgi>> {
     let Some(visual) = visual.filter(|key| key.type_id == types::VPXY) else {
         return Ok(None);
@@ -501,6 +500,33 @@ mod tests {
         bytes.extend(value.instance.to_le_bytes());
         bytes.extend(value.group.to_le_bytes());
         bytes.extend(value.type_id.to_le_bytes());
+    }
+
+    #[test]
+    fn slot_component_follows_transform_or_an_explicit_slot_key() -> Result<()> {
+        for (component, property, expected) in [
+            (TRANSFORM_COMPONENT, false, Some(None)),
+            (SLOT_COMPONENT, false, Some(None)),
+            (0, true, Some(None)),
+            (0, false, None),
+        ] {
+            let mut data = 7_u32.to_le_bytes().to_vec();
+            data.resize(12, 0);
+            data.push(u8::from(component != 0));
+            if component != 0 {
+                data.extend(component.to_le_bytes());
+            }
+            data.push(u8::from(property));
+            if property {
+                data.extend(7_u32.to_le_bytes());
+                data.extend(b"slotKey\x01");
+                data.extend(u32::MAX.to_le_bytes());
+            }
+            let offset = data.len() as u32 - 8;
+            data[4..8].copy_from_slice(&offset.to_le_bytes());
+            assert_eq!(catalog_parts(&data, false, false, None)?.0.slots, expected);
+        }
+        Ok(())
     }
 
     #[test]

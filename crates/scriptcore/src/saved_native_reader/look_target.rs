@@ -170,7 +170,12 @@ fn resource(key: Tgi) -> Result<std::borrow::Cow<'static, [u8]>> {
 }
 
 /// Non-Sim model joints use the active object tracks or a local clock rotation.
-fn object_joint(reader: &Reader, target: u64, key: Tgi, bone: u32) -> Result<Option<Frame>> {
+pub(super) fn object_joint(
+    reader: &Reader,
+    target: u64,
+    key: Tgi,
+    bone: u32,
+) -> Result<Option<Frame>> {
     ensure!(
         key.type_id == oh_formats::types::RIG,
         "invalid LookAt skeleton"
@@ -210,6 +215,16 @@ fn object_joint(reader: &Reader, target: u64, key: Tgi, bone: u32) -> Result<Opt
     Ok(Some([x, y, z]))
 }
 
+/// None outside means no pose has been built. None inside means a missing joint.
+pub(super) fn sim_joint(reader: &Reader, target: u64, bone: u32) -> Result<Option<Option<Frame>>> {
+    with_pose(reader, target, |skeleton, pose| {
+        Ok(skeleton.slot(bone).map(|index| {
+            let [x, y, z, _] = pose.world()[index].transpose().to_cols_array_2d();
+            [x, y, z]
+        }))
+    })
+}
+
 /// The animator tracks a joint origin, independent of the task's slot offset.
 /// Without a model the caller retains the previous world point.
 pub(super) fn current(
@@ -232,13 +247,7 @@ pub(super) fn current(
     let bone = named_slot(reader, target, slot)?.map_or(0, |row| row.bone_hash);
     if let Some(&(rig, _)) = reader.animation_rigs.get(&target).filter(|_| bone != 0) {
         let joint = if object.spatial.sim {
-            let Some(frame) = with_pose(reader, target, |skeleton, pose| {
-                Ok(skeleton.slot(bone).map(|index| {
-                    let [x, y, z, _] = pose.world()[index].transpose().to_cols_array_2d();
-                    [x, y, z]
-                }))
-            })?
-            else {
+            let Some(frame) = sim_joint(reader, target, bone)? else {
                 return Ok(None);
             };
             frame
@@ -343,6 +352,10 @@ mod tests {
     }
 
     fn table() -> Vec<u8> {
+        table_with_flags(0x0080_0000)
+    }
+
+    fn table_with_flags(flags: u32) -> Vec<u8> {
         let mut chunk = b"RSLT".to_vec();
         chunk.extend(
             [4u32, 1, 1, 0, 1, 0, 9, 2]
@@ -352,11 +365,7 @@ mod tests {
         let matrix = [0f32, 0., -1., 4., 0., 1., 0., 2., 1., 0., 0., 1.];
         chunk.extend(matrix.into_iter().flat_map(f32::to_le_bytes));
         chunk.extend(0u32.to_le_bytes());
-        chunk.extend(
-            [10u32, 3, 0x0080_0000]
-                .into_iter()
-                .flat_map(u32::to_le_bytes),
-        );
+        chunk.extend([10u32, 3, flags].into_iter().flat_map(u32::to_le_bytes));
         chunk.extend(matrix.into_iter().flat_map(f32::to_le_bytes));
         chunk.extend(0u32.to_le_bytes());
         chunk.extend([11u32, 0].into_iter().flat_map(u32::to_le_bytes));
@@ -393,6 +402,86 @@ mod tests {
         }
         data.extend(0u32.to_le_bytes());
         data
+    }
+
+    #[test]
+    fn attached_child_tracks_the_animated_seat_until_detach() -> Result<()> {
+        use crate::saved_native_reader::component_queries::{
+            playback::ROUTE_PRIORITY, SavedComponents,
+        };
+        use crate::sim_frame::{pose::tests::linear_clip, SimSampleV1};
+        use oh_formats::types;
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rig_key = Tgi {
+            type_id: types::RIG,
+            ..SLOTS
+        };
+        let clip_key = Tgi {
+            type_id: types::CLIP,
+            ..SLOTS
+        };
+        let mut package = PackageWriter::new();
+        package.add(SLOTS, &table_with_flags(0), false)?;
+        package.add(rig_key, &rig(), false)?;
+        package.add(clip_key, &linear_clip()?.1, false)?;
+        let _resources = crate::save_resource_scope::mount_saved_world(
+            Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
+        let mut target = owner();
+        target.spatial.model = true;
+        let world = NativeObjects::from_saved([
+            target,
+            NativeObjectState {
+                guid: 12,
+                ..owner()
+            },
+        ])?;
+        let mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.animation_rigs.insert(11, (rig_key, false));
+            reader
+                .components
+                .insert(11, SavedComponents::created_object(true));
+        }
+        assert_eq!(crate::slots::attach_to_slot(12, 11, 10, 1, 0), 0);
+        let point = || crate::saved_native_reader::object_display_position(12);
+        assert_eq!(point(), [9., 5.5, 30.]);
+        for (seconds, y) in [(0.25, 6.), (0.75, 8.)] {
+            let sample = SimSampleV1 {
+                clip_instance: clip_key.instance,
+                seconds,
+                weight: 1.,
+                priority: ROUTE_PRIORITY,
+                ..Default::default()
+            };
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_mut()
+                .unwrap()
+                .components
+                .get_mut(&11)
+                .unwrap()
+                .animation_mut()
+                .unwrap()
+                .route_samples(1, &[sample]);
+            assert!(crate::saved_native_reader::component_queries::playback::advance(0.1, 0.1));
+            assert_eq!(point(), [10., y, 30.]);
+        }
+        assert_eq!(crate::saved_native_reader::detach_from_parent(12), 1);
+        crate::saved_native_reader::component_queries::stop_all_animation(11);
+        assert!(crate::saved_native_reader::component_queries::playback::advance(0.1, 0.1));
+        assert_eq!(point(), [10., 8., 30.]);
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
     }
 
     #[test]
