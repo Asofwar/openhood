@@ -185,40 +185,49 @@ mod tests {
         assert_eq!(level_owner([-0.8, 0., 0.], -1), 0x00ff_0000_fffe_1705);
     }
 
+    impl SavedWorldRouting {
+        /// A placement on lot 5 whose owner 17 obstructs shoreline link 42.
+        pub(crate) fn shoreline_fixture() -> Result<Self> {
+            use crate::route_search::planner::{
+                world_blockers::tests::placement_data, world_grid::Shore,
+            };
+
+            let data = placement_data(0x80);
+            let lot = oh_formats::lot_routing::parse(&data)?;
+            let mut routing = super::super::walk::tests::fixture(0, false);
+            routing.lots.push(lot.placement());
+            routing.shape_spaces.insert(5, LotShapeSpaces::read(&lot)?);
+            routing.blockers = WorldBlockers::new([0., 0., 64., 64.]).unwrap();
+            routing.world_shapes.insert(
+                17,
+                OwnerShapes {
+                    lot: 5,
+                    dimensions: [2, 2],
+                    owner_kind: ShapeOwner::Object,
+                    indices: vec![1],
+                },
+            );
+            let count = 17 * 16;
+            routing.grid.width = 17;
+            routing.grid.height = 16;
+            routing.grid.cells = vec![[1, 0]; count];
+            routing.grid.layers = std::array::from_fn(|_| vec![1; count]);
+            routing.grid.classes = std::array::from_fn(|_| vec![0; count]);
+            let cell = routing.grid.cell([30., 40.5]);
+            routing.grid.shores.push(Shore {
+                key: 42,
+                region: 1,
+                shallow: cell,
+                deep: u32::MAX,
+            });
+            Ok(routing)
+        }
+    }
+
     #[test]
     fn restoring_and_removing_an_object_updates_its_shoreline_link() -> Result<()> {
-        use crate::route_search::planner::{
-            world_blockers::tests::placement_data, world_grid::Shore,
-        };
-
-        let data = placement_data(0x80);
-        let lot = oh_formats::lot_routing::parse(&data)?;
-        let mut routing = super::super::walk::tests::fixture(0, false);
-        routing.lots.push(lot.placement());
-        routing.shape_spaces.insert(5, LotShapeSpaces::read(&lot)?);
-        routing.blockers = WorldBlockers::new([0., 0., 64., 64.]).unwrap();
-        routing.world_shapes.insert(
-            17,
-            OwnerShapes {
-                lot: 5,
-                dimensions: [2, 2],
-                owner_kind: ShapeOwner::Object,
-                indices: vec![1],
-            },
-        );
-        let count = 17 * 16;
-        routing.grid.width = 17;
-        routing.grid.height = 16;
-        routing.grid.cells = vec![[1, 0]; count];
-        routing.grid.layers = std::array::from_fn(|_| vec![1; count]);
-        routing.grid.classes = std::array::from_fn(|_| vec![0; count]);
+        let mut routing = SavedWorldRouting::shoreline_fixture()?;
         let cell = routing.grid.cell([30., 40.5]);
-        routing.grid.shores.push(Shore {
-            key: 42,
-            region: 1,
-            shallow: cell,
-            deep: u32::MAX,
-        });
         let link = |world: &SavedWorldRouting| world.grid.link(42, 1, false, false, false);
         assert_eq!(link(&routing), cell);
         routing.restore_saved_shapes(17);

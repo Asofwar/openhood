@@ -3445,16 +3445,18 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     if reader.world.handle_for_guid(guid).is_none() || reader.unmanaged.contains_key(&guid) {
         return;
     }
-    // The lot manager's removal method (vtable slot `+0x3C`) posts event
-    // `0x0A` before `0x0C`. Footprint removes its shapes on the first event.
+    // Both global and lot managers send the footprint exit (0x0A) before
+    // scene exit (0x0C). A global object can still own shapes on a lot.
     let manager = manager_of_object(reader, guid);
     if let Some(routing) = reader
         .routing
         .as_mut()
         .filter(|routing| routing.has_owner(guid))
     {
-        let on_lot = manager.is_some_and(|manager| reader.lot_ids.contains(&manager));
-        if !on_lot || !routing.remove_owner_shapes(guid) {
+        let sends_exit = manager.is_some_and(|id| {
+            id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
+        });
+        if !sends_exit || !routing.remove_owner_shapes(guid) {
             let count = reader
                 .unimplemented
                 .entry("World_RemoveObjectFromObjectManagerImpl")
