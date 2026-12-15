@@ -885,6 +885,7 @@ impl Emitter {
             visit(
                 source,
                 ParticleDrawable {
+                    override_set: Some(e.override_set),
                     sort_center,
                     position,
                     rgba,

@@ -12,6 +12,24 @@ pub(super) struct Bitmap {
     pixels: Vec<u8>,
 }
 
+/// Particle overrides use the HUD's packed image formats and preserve alpha.
+pub(in crate::saved_scene) fn particle_image(
+    type_id: u32,
+    bytes: &[u8],
+) -> Result<Option<oh_render::preview::PreparedTexture>> {
+    use oh_render::preview::{PixelLayout, PreparedTexture};
+    let Some(image) = Bitmap::decode(type_id, bytes, 16384)? else {
+        return Ok(None);
+    };
+    let size = image.size.map(|n| n as u32);
+    Ok(Some(PreparedTexture {
+        data: image.pixels,
+        size,
+        row_pitch: size[0] * 4,
+        layout: PixelLayout::Rgba8,
+    }))
+}
+
 impl Bitmap {
     pub(super) fn rgba([width, height]: [u32; 2], pixels: Vec<u8>) -> Result<Self> {
         ensure!(

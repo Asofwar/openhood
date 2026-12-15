@@ -11,6 +11,7 @@ use super::{lock, ImageObject, WindowRegistry, WINDOWS};
 use crate::household_thumbnails::FIRST_IMAGE;
 use crate::parallel::{TickJobs, Ticket, WorkerPool};
 use crate::saved_native_reader::component_queries::{thumbnail_template, ThumbnailTemplate};
+use crate::ui_image_frame::{UiImageV1, PRIVATE_THUMBNAIL};
 use crate::{resources, save_resource_scope};
 
 const SIZES: Tgi = Tgi {
@@ -214,6 +215,32 @@ pub(super) struct Thumbnail {
 }
 
 impl Thumbnail {
+    pub(super) fn describe(&self, layer: &mut UiImageV1) {
+        let request = &self.request;
+        let primary = &self.variants[0];
+        if !primary.cache {
+            layer.flags |= PRIVATE_THUMBNAIL;
+        }
+        layer.thumbnail_state = match primary.state {
+            State::Pending => 1,
+            State::Packed(_) => 2,
+            State::NeedsRender => 3,
+            State::Failed => 4,
+        };
+        layer.world = self.owner;
+        layer.source = request.source.into();
+        layer.template = request.template;
+        layer.pose = request.index;
+        layer.camera = request.camera;
+        layer.technique = request.technique;
+        layer.age_gender = request.age_gender;
+        layer.geometry = request.geometry;
+        layer.material = request.material;
+        layer.live_update = u32::from(request.live_update);
+        layer.extent = primary.extent;
+        layer.texture = primary.texture;
+    }
+
     fn new(owner: u32, request: Request, sizes: &Sizes, replacement: Option<u64>) -> Option<Self> {
         if request.size > 3 {
             return None;
@@ -439,7 +466,7 @@ pub(crate) fn thumbnail_image(
     do_not_cache: bool,
     additional_sizes: u32,
 ) -> Option<u32> {
-    let mut request = Request {
+    let Some(thumbnail) = prepare(Request {
         source: resources::managed_key(key),
         template,
         index,
@@ -453,10 +480,25 @@ pub(crate) fn thumbnail_image(
         placeholder,
         do_not_cache,
         additional_sizes,
-    };
-    let (owner, template) = thumbnail_template(template)?;
-    if !request.resolve(template) {
+    })?
+    else {
         return Some(0);
+    };
+    let mut queue = queue();
+    let mut registry = lock(&WINDOWS);
+    let handle = registry.register_thumbnail(thumbnail)?;
+    if let ImageObject::Thumbnail(image) = &registry.images.get(&handle)?.source {
+        queue.submit(handle, image, load);
+    }
+    Some(handle)
+}
+
+/// Shares template resolution, catalog replacements and outfit flags with
+/// ordinary UI requests. A missing subject is an ordinary null result.
+fn prepare(mut request: Request) -> Option<Option<Thumbnail>> {
+    let (owner, template) = thumbnail_template(request.template)?;
+    if !request.resolve(template) {
+        return Some(None);
     }
     if request.template != 0 && request.source.type_id == types::SIMO {
         if let Some(flags) = with_bytes(request.source, outfit_flags).ok()? {
@@ -472,14 +514,57 @@ pub(crate) fn thumbnail_image(
     } else {
         None
     };
-    let thumbnail = Thumbnail::new(owner, request, Sizes::installed()?, replacement)?;
-    let mut queue = queue();
-    let mut registry = lock(&WINDOWS);
-    let handle = registry.register_thumbnail(thumbnail)?;
-    if let ImageObject::Thumbnail(image) = &registry.images.get(&handle)?.source {
-        queue.submit(handle, image, load);
-    }
-    Some(handle)
+    Some(Some(Thumbnail::new(
+        owner,
+        request,
+        Sizes::installed()?,
+        replacement,
+    )?))
+}
+
+/// An effect owns its image directly. No managed window or UI queue ticket
+/// is created for a particle emitter.
+#[cfg(native_stubs)]
+pub(crate) fn effect_thumbnail(
+    key: [u8; 16],
+    template: u64,
+    index: i32,
+    size: i32,
+    geometry: u32,
+    material: u32,
+) -> Option<Option<crate::saved_native_reader::swarm::textures::Image>> {
+    let Some(mut thumb) = prepare(Request {
+        source: resources::managed_key(key),
+        template,
+        index,
+        size: size.try_into().ok()?,
+        age_gender: 0,
+        live_update: false,
+        camera: 0,
+        technique: 0,
+        geometry,
+        material,
+        placeholder: 0,
+        do_not_cache: false,
+        additional_sizes: 0,
+    })?
+    else {
+        return Some(None);
+    };
+    let primary = thumb.variants.first_mut()?;
+    let bytes = load(thumb.owner, primary.key).ok()?;
+    primary.state = bytes
+        .as_ref()
+        .map_or(State::NeedsRender, |data| State::Packed(Arc::clone(data)));
+    let mut layer = UiImageV1 {
+        key: primary.key.into(),
+        ..Default::default()
+    };
+    thumb.describe(&mut layer);
+    Some(Some(crate::saved_native_reader::swarm::textures::Image {
+        layer,
+        bytes,
+    }))
 }
 
 #[cfg(test)]

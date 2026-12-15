@@ -18,6 +18,7 @@ mod meta;
 mod ribbon;
 mod sequence;
 mod surface;
+pub(crate) mod textures;
 mod trace;
 
 use oh_world::native_objects::{
@@ -280,6 +281,7 @@ pub(super) struct Scene {
     traced: std::sync::OnceLock<()>,
     view: Option<graph::View>,
     instances: BTreeMap<u64, Instance>,
+    textures: BTreeMap<u64, textures::Overrides>,
     failed_starts: HashMap<u64, String>,
     sources: Sources,
     buildings: HashMap<u64, Option<Arc<surface::Building>>>,
@@ -407,6 +409,9 @@ impl Scene {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     instance.runtime.start(mixer, pose, &mut random)?;
                 }
+                if let Some(params) = self.textures.get_mut(&guid) {
+                    params.start();
+                }
                 self.failed_starts.remove(&guid);
             }
             EffectCommand::Stop { transition } => {
@@ -464,6 +469,7 @@ impl Scene {
             instance.runtime.stop(true, mixer);
         }
         self.failed_starts.remove(&guid);
+        self.textures.remove(&guid);
     }
 
     pub(super) fn advance(
@@ -505,7 +511,11 @@ impl Scene {
                     instance.frame_error = error;
                 }
             }
-            instance.detached.is_none() || instance.runtime.is_live()
+            let keep = instance.detached.is_none() || instance.runtime.is_live();
+            if !keep {
+                self.textures.remove(&guid);
+            }
+            keep
         });
     }
 }
@@ -558,9 +568,40 @@ pub extern "C" fn openhood_visit_particle_frame_v5(
     model: Option<crate::particle_frame::TimedModelVisitorV1>,
     context: *mut std::ffi::c_void,
 ) -> isize {
-    let (Some(sprite), Some(model)) = (sprite, model) else {
-        return -1;
-    };
+    let Some(sprite) = sprite else { return -1 };
+    visit_combined(|packet, _| sprite(context, packet), model, context)
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v6(
+    sprite: Option<crate::particle_frame::ParticleVisitorV5>,
+    model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(sprite) = sprite else { return -1 };
+    visit_combined(
+        |packet, image| {
+            let descriptor = image.map(textures::Image::packet);
+            sprite(
+                context,
+                packet,
+                descriptor
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+            );
+        },
+        model,
+        context,
+    )
+}
+
+fn visit_combined(
+    sprite: impl Fn(&crate::particle_frame::ParticlePacketV4, Option<&textures::Image>),
+    model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(model) = model else { return -1 };
     let seconds = crate::game_time::shader_seconds();
     let Some((sprites, models, incomplete)) = particle_frame() else {
         return -1;
@@ -568,8 +609,8 @@ pub extern "C" fn openhood_visit_particle_frame_v5(
     for packet in &models {
         model(context, packet, seconds);
     }
-    for (packet, _, _) in &sprites {
-        sprite(context, packet);
+    for (packet, _, _, image) in &sprites {
+        sprite(packet, image.as_deref());
     }
     if incomplete {
         -2
@@ -606,7 +647,7 @@ fn visit_particle_frame(
         return -1;
     };
     let mut count = 0;
-    for (packet, _keep_textures_alive, _) in &sprites {
+    for (packet, ..) in &sprites {
         if include_ribbons || packet.ribbon == 0 {
             visit(packet);
             count += 1;
@@ -639,6 +680,7 @@ type SpritePackets = Vec<(
     crate::particle_frame::ParticlePacketV4,
     Arc<oh_assets::swarm::LoadedParticleEffect>,
     DrawOrder,
+    Option<Arc<textures::Image>>,
 )>;
 
 /// A stable copy of the current frame's sprites and model particles, and
@@ -690,6 +732,11 @@ fn particle_frame() -> Option<(
                         .filter(|g| reader.lot_ids.contains(g))
                 })
                 .unwrap_or_default();
+            let overrides = reader
+                .particle_scene
+                .textures
+                .get(&guid)
+                .filter(|_| instance.runtime.accepts_parameters());
             let mut drawables = Vec::new();
             instance.runtime.visit([1.; 4], &mut |source, particle| {
                 drawables.push((source, particle))
@@ -765,6 +812,7 @@ fn particle_frame() -> Option<(
                         particle.sort_center,
                         reader.particle_scene.view?.eye,
                     ),
+                    overrides.and_then(|state| state.lookup(particle.override_set?)),
                 ));
             }
         }
@@ -779,7 +827,7 @@ fn particle_frame() -> Option<(
     if let Some(groups) = groups {
         trace::report(groups);
     }
-    snapshot.sort_by_key(|(_, _, order)| *order);
+    snapshot.sort_by_key(|(_, _, order, _)| *order);
     Some((snapshot, models, incomplete))
 }
 
@@ -921,7 +969,7 @@ mod tests {
             let (packets, _, incomplete) = particle_frame().context("frame")?;
             ensure!(!incomplete);
             ensure!(packets.windows(2).all(|pair| pair[0].2 <= pair[1].2));
-            layers.extend(packets.iter().map(|(p, _, _)| p.base.base.base.layer));
+            layers.extend(packets.iter().map(|(p, ..)| p.base.base.base.layer));
         }
         bail!("unowned burst did not expire")
     }
@@ -1015,9 +1063,61 @@ mod tests {
             visit_v3(context, &packet.base);
         }
         ensure!(openhood_visit_particle_frame_v4(Some(visit_v4), ctx) == count && ok);
+        let set = {
+            let (frame, _, _) = particle_frame().context("missing test frame")?;
+            let (sprite, source, ..) = frame.first().context("missing test sprite")?;
+            let primary = sprite.base.base.base.primary;
+            source
+                .effect
+                .emitters
+                .iter()
+                .find(|e| e.draw.primary == primary)
+                .context("missing test emitter")?
+                .override_set
+        };
+        // Supply a synthetic reference. No install-specific texture hash or
+        // package bytes are needed to test forwarding and ownership.
+        ensure!(textures::set(guid, &[(718, i32::from(set), 39)]) == 1);
+        #[allow(unsafe_code)]
+        extern "C" fn sprite_v6(
+            context: *mut std::ffi::c_void,
+            packet: *const crate::particle_frame::ParticlePacketV4,
+            image: *const crate::particle_frame::ParticleImageV1,
+        ) {
+            // SAFETY: the snapshot borrows both descriptors synchronously.
+            let (packet, image, ok) =
+                unsafe { (&*packet, image.as_ref(), &mut *context.cast::<bool>()) };
+            *ok &= has_started(packet.base.base.base.owner) == 1
+                && image.is_some_and(|i| {
+                    i.image.key.instance == 718
+                        && i.image.key.group == 39
+                        && i.bytes.is_null()
+                        && i.len == 0
+                });
+        }
+        extern "C" fn no_models(
+            _: *mut std::ffi::c_void,
+            _: *const crate::particle_frame::ParticleModelPacketV1,
+            _: f32,
+        ) {
+        }
+        ensure!(
+            openhood_visit_particle_frame_v6(Some(sprite_v6), Some(no_models), ctx) == count && ok
+        );
+        ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == count && ok);
         ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);
         ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == 0);
         ensure!(super::super::destroy_dynamic(guid) == Some(false));
+        ensure!(textures::set(guid, &[(711, i32::from(set), 4)]) == 0);
+        ensure!(!READERS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reader lock"))?
+            .active
+            .as_ref()
+            .context("active reader")?
+            .particle_scene
+            .textures
+            .contains_key(&guid));
         ensure!(
             transition(
                 guid,

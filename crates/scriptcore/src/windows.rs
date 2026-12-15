@@ -34,6 +34,8 @@ use images::{
 };
 pub(crate) use resolution::{physical_area_into, update_resolution};
 pub(crate) use text::text_auto_size;
+#[cfg(native_stubs)]
+pub(crate) use thumbnails::effect_thumbnail;
 pub(crate) use thumbnails::{
     cancel_household_invalidations, invalidate_household_images, process_thumbnails,
     thumbnail_image,

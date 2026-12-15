@@ -324,7 +324,7 @@ fn installed_pet_slots_follow_three_trails_and_a_memory_on_the_same_actor() -> R
         }
         let (packets, _, incomplete) = particle_frame().context("missing frame")?;
         ensure!(!incomplete);
-        for (packet, _, _) in packets {
+        for (packet, ..) in packets {
             ensure!(packet.base.attached_to == PARENT);
             let owner = packet.base.base.base.owner;
             if packet.ribbon == 0 {

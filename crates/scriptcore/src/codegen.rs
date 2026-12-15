@@ -2109,6 +2109,18 @@ fn native_forwarder(
             ("ScriptCore.VisualEffect", "Swarm_SetAutoDestroy") => (
                 Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::swarm::set_auto_destroy(_arg0, _arg1 as u8 != 0);",
             ),
+            ("ScriptCore.VisualEffect", "Swarm_SetEffectTextureOverride") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("i32"), Scalar("u32")],
+                "crate::saved_native_reader::swarm::textures::set(_arg0, &[(_arg1, _arg2, _arg3)])",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_SetEffectDoubleTextureOverride") => (
+                Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("i32"), Scalar("u32"), Scalar("u64"), Scalar("i32"), Scalar("u32")],
+                "crate::saved_native_reader::swarm::textures::set(_arg0, &[(_arg1, _arg2, _arg3), (_arg4, _arg5, _arg6)])",
+            ),
+            ("ScriptCore.VisualEffect", "Swarm_SetEffectThumbnailTextureOverride") => (
+                Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(16), Scalar("u64"), Scalar("i32"), Scalar("i32"), Scalar("u32"), Scalar("u32"), Scalar("i32")],
+                "crate::saved_native_reader::swarm::textures::thumbnail(_arg0, _arg1.0, _arg2, _arg3, _arg4, (_arg5, _arg6), _arg7)",
+            ),
             ("ScriptCore.VisualEffect", "Swarm_SetEffectColorScale") => (
                 Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)],
                 "crate::saved_native_reader::swarm::set_color_scale(_arg0, crate::native::read_vector3(_arg1.0))",

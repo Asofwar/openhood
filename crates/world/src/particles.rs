@@ -16,6 +16,8 @@ pub struct RibbonQuad {
 
 /// One resolved particle instance and its original draw descriptor.
 pub struct ParticleDrawable<'a> {
+    /// Parameter set on the emitter. Trails carry no override selector.
+    pub override_set: Option<u8>,
     /// The emitter's world-space bounds centre, shared by every sprite in its draw.
     pub sort_center: [f32; 3],
     pub position: [f32; 3],

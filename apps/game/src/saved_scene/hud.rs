@@ -31,6 +31,7 @@ mod portraits;
 mod tests;
 mod text;
 
+pub(super) use bitmap::particle_image;
 use bitmap::Bitmap;
 use geometry::{tint, Plane};
 

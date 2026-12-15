@@ -227,30 +227,10 @@ impl WindowRegistry {
         if let Some(ImageObject::Thumbnail(image)) =
             self.images.get(&field.handle).map(|v| &v.source)
         {
-            let request = &image.request;
-            let primary = &image.variants[0];
-            if !primary.cache {
-                layer.flags |= PRIVATE_THUMBNAIL;
-            }
-            layer.thumbnail_state = match primary.state {
-                State::Pending => 1,
-                State::Packed(_) => 2,
-                State::NeedsRender => 3,
-                State::Failed => 4,
-            };
-            layer.world = image.owner;
-            layer.source = request.source.into();
-            layer.placeholder = self.registered_key(request.placeholder).unwrap_or_default();
-            layer.template = request.template;
-            layer.pose = request.index;
-            layer.camera = request.camera;
-            layer.technique = request.technique;
-            layer.age_gender = request.age_gender;
-            layer.geometry = request.geometry;
-            layer.material = request.material;
-            layer.live_update = u32::from(request.live_update);
-            layer.extent = primary.extent;
-            layer.texture = primary.texture;
+            image.describe(&mut layer);
+            layer.placeholder = self
+                .registered_key(image.request.placeholder)
+                .unwrap_or_default();
         }
         layer
     }

@@ -256,6 +256,7 @@ impl Trail {
                     visit(
                         source,
                         ParticleDrawable {
+                            override_set: None,
                             sort_center,
                             position: std::array::from_fn(|axis| {
                                 (start[axis] + current[axis]) * 0.5

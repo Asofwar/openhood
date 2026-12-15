@@ -119,3 +119,20 @@ pub type TimedModelVisitorV1 = extern "C" fn(*mut c_void, *const ParticleModelPa
 pub type VisitParticleFrameV5 =
     extern "C" fn(Option<ParticleVisitorV4>, Option<TimedModelVisitorV1>, *mut c_void) -> isize;
 pub const SYMBOL_V5: &[u8] = b"openhood_visit_particle_frame_v5\0";
+
+/// Borrowed replacement for one sprite. No pointer survives the visitor call.
+/// State 0 names an installed texture, 2 carries encoded image bytes, and 3
+/// requests rendering the named subject in the receiving scene.
+#[repr(C)]
+pub struct ParticleImageV1 {
+    pub image: crate::ui_image_frame::UiImageV1,
+    pub bytes: *const u8,
+    pub len: usize,
+}
+
+/// V6 leaves the source material intact. A null image uses its original pixels.
+pub type ParticleVisitorV5 =
+    extern "C" fn(*mut c_void, *const ParticlePacketV4, *const ParticleImageV1);
+pub type VisitParticleFrameV6 =
+    extern "C" fn(Option<ParticleVisitorV5>, Option<TimedModelVisitorV1>, *mut c_void) -> isize;
+pub const SYMBOL_V6: &[u8] = b"openhood_visit_particle_frame_v6\0";
