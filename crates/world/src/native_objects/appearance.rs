@@ -3,9 +3,11 @@ use oh_formats::lot::ModelBounds;
 
 use super::NativeObjects;
 
+mod color;
 mod jet_rate;
 mod scratch;
 mod visibility;
+pub use color::{ColorMessage, ColorMessage as OpacityMessage, ModelColor};
 pub use jet_rate::JetRate;
 pub use scratch::SCRATCH_FIXUP;
 
@@ -26,18 +28,7 @@ enum SceneAction {
     Material(u32),
     Geometry(u32),
     Opacity(OpacityMessage),
-}
-
-/// VisualState posts opacity message `048A2325` to the scene with
-/// the fade duration, the force flag, the start colour (the RGB with the
-/// alpha of the third argument, which `World_ObjectSetOpacity` passes as 0)
-/// and the target colour.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OpacityMessage {
-    pub duration: f32,
-    pub force: bool,
-    pub start_argb: u32,
-    pub target_argb: u32,
+    Tint(ColorMessage),
 }
 
 /// Render-facing material weight after scene updates, indexed by the full saved GUID.
@@ -59,9 +50,10 @@ pub struct ModelDrawState {
     /// Whether the stored tan fixup uses the female (kind 10) coloration.
     pub tan_fixup_female: bool,
     pub blend_weight: Option<f32>,
-    /// The last opacity message delivered to the scene model. How the scene
-    /// interpolates it is not reproduced yet.
+    /// The last opacity message delivered to the scene model.
     pub opacity: Option<OpacityMessage>,
+    /// Current scene color, which can trail the packed VisualState target.
+    pub color: ModelColor,
     pub revision: u64,
     /// Per-group shader inputs selected from the model's MTST.
     pub bound_materials: Vec<oh_formats::rcol::MaterialVariant>,
@@ -249,16 +241,21 @@ impl Appearance {
             }
             Command::Opacity { target, duration } => {
                 if let Some(visual) = self.visual.as_mut() {
-                    // The VisualState opacity quantizer rounds ties to even at its f32
-                    // exponent. Keep the three existing color channels.
-                    let packed = (target * 0.99609375 + 49152.)
-                        .to_bits()
-                        .wrapping_sub(0x47400000) as i32;
-                    let argb = (visual.argb & 0x00ff_ffff) | ((packed.clamp(0, 255) as u32) << 24);
+                    let argb =
+                        (visual.argb & 0x00ff_ffff) | (u32::from(color::channel(target)) << 24);
                     if visual.argb != argb {
                         visual.argb = argb;
                         dirty.opacity = Some(duration);
                     }
+                }
+            }
+            Command::ColorTint {
+                rgb,
+                duration,
+                explicit,
+            } => {
+                if let Some(visual) = self.visual.as_mut() {
+                    dirty.tint = color::set_tint(&mut visual.argb, rgb, duration, explicit);
                 }
             }
         }
@@ -277,6 +274,11 @@ pub enum Command {
         target: f32,
         duration: f32,
     },
+    ColorTint {
+        rgb: [f32; 3],
+        duration: f32,
+        explicit: bool,
+    },
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -284,6 +286,7 @@ pub struct Changes {
     pub material: bool,
     pub geometry: bool,
     pub opacity: Option<f32>,
+    pub tint: Option<ColorMessage>,
     pub blend: Option<(f32, f32, bool)>,
 }
 
@@ -603,6 +606,10 @@ impl NativeObjects {
                 self.world.entity_mut(entity).insert(ModelDrawState {
                     in_default_scene: !self.dynamic.contains_key(&handle),
                     hidden: appearance.scene_hidden(),
+                    color: appearance
+                        .visual
+                        .map(|v| ModelColor::new(v.argb))
+                        .unwrap_or_default(),
                     ..Default::default()
                 });
             }
@@ -623,6 +630,12 @@ impl NativeObjects {
         };
         let changes = state.apply(command);
         let material = state.material;
+        if let Some(tint) = changes.tint {
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Tint(tint),
+            });
+        }
         if let (Some(visual), Some(duration)) = (state.visual, changes.opacity) {
             let rgb = visual.argb & 0x00ff_ffff;
             self.material_messages.push_back(SceneMessage {
@@ -798,12 +811,17 @@ impl NativeObjects {
                 reset,
             } = message.action
             else {
+                if let SceneAction::Opacity(color) | SceneAction::Tint(color) = message.action {
+                    self.deliver_color(
+                        message.entity,
+                        color,
+                        matches!(message.action, SceneAction::Opacity(_)),
+                    );
+                    continue;
+                }
                 if matches!(
                     message.action,
-                    SceneAction::Register(_)
-                        | SceneAction::Visibility(_)
-                        | SceneAction::Opacity(_)
-                        | SceneAction::Scratch(_)
+                    SceneAction::Register(_) | SceneAction::Visibility(_) | SceneAction::Scratch(_)
                 ) {
                     if let SceneAction::Visibility(shown) = message.action {
                         if let Some(mut effect) =
@@ -817,7 +835,6 @@ impl NativeObjects {
                     }
                     if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(message.entity) {
                         match message.action {
-                            SceneAction::Opacity(opacity) => draw.opacity = Some(opacity),
                             SceneAction::Register(active) => draw.in_default_scene = active,
                             SceneAction::Scratch(enabled) => draw.set_scratch(enabled),
                             SceneAction::Visibility(shown) => draw.hidden = !shown,
@@ -865,6 +882,7 @@ impl NativeObjects {
                     | SceneAction::Scratch(_)
                     | SceneAction::Visibility(_)
                     | SceneAction::Opacity(_)
+                    | SceneAction::Tint(_)
                     | SceneAction::Register(_) => {
                         unreachable!()
                     }
@@ -886,6 +904,7 @@ impl NativeObjects {
                     .insert(MaterialBlend::new(target, duration, reset, current));
             }
         }
+        self.advance_colors(seconds);
         let mut completed = Vec::new();
         for (entity, mut blend, mut draw) in self
             .world

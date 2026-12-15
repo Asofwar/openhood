@@ -2425,6 +2425,16 @@ fn native_forwarder(
                 Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32")],
                 "crate::saved_native_reader::update_appearance(_arg0, Some(oh_world::native_objects::appearance::Command::Opacity{target:_arg1,duration:_arg2}), \"World_ObjectSetOpacity\");",
             ),
+            ("ScriptCore.World", "World_ObjectSetColorTint") => (
+                Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
+                "crate::saved_native_reader::update_appearance(_arg0, Some(oh_world::native_objects::appearance::Command::ColorTint{rgb:[_arg1,_arg2,_arg3],duration:_arg4,explicit:false}), \"World_ObjectSetColorTint\");",
+            ),
+            // In 1.67.2 the explicit transition packs the first RGB triplet
+            // twice and reads the fourth float as the duration.
+            ("ScriptCore.World", "World_ObjectSetColorTintTransition") => (
+                Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32")],
+                "crate::saved_native_reader::update_appearance(_arg0, Some(oh_world::native_objects::appearance::Command::ColorTint{rgb:[_arg1,_arg2,_arg3],duration:_arg4,explicit:true}), \"World_ObjectSetColorTintTransition\");",
+            ),
             ("ScriptCore.World", "World_ObjectEnableFootprint") => (
                 Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Scalar("i8")],
                 "crate::saved_native_reader::footprints::enable_import(_arg0, _arg1, _arg2 != 0)",
@@ -6853,6 +6863,30 @@ mod tests {
         real["result"] = json!("i32");
         let error = generate_stubs(&json!([real]).to_string()).err().unwrap();
         assert!(error.to_string().contains("unsupported signature"));
+    }
+
+    #[test]
+    fn object_color_tint_signatures_bind_the_visual_state() {
+        for (name, floats, explicit) in [
+            ("World_ObjectSetColorTint", 4, false),
+            ("World_ObjectSetColorTintTransition", 7, true),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", name, "void");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.World");
+            let mut args = vec![json!({"name":"owner","kind":"u64"})];
+            args.extend((0..floats).map(|i| json!({"name":format!("p{i}"),"kind":"f32"})));
+            declaration["arguments"] = json!(args);
+            let source = generate_stubs(&json!([declaration.clone()]).to_string())
+                .unwrap()
+                .rust_source;
+            assert!(source.contains("update_appearance(_arg0"));
+            assert!(source.contains(&format!(
+                "Command::ColorTint{{rgb:[_arg1,_arg2,_arg3],duration:_arg4,explicit:{explicit}}}"
+            )));
+            declaration["arguments"][floats]["kind"] = json!("u32");
+            assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+        }
     }
 
     #[test]

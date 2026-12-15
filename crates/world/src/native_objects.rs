@@ -1614,6 +1614,111 @@ mod tests {
     }
 
     #[test]
+    fn color_tint_preserves_alpha_and_queues_only_changed_packed_colors() -> Result<()> {
+        use appearance::{Appearance, ColorMessage, Command};
+        let mut world = NativeObjects::from_saved([object(1, None), object(2, Some(1))])?;
+        world.restore_appearance(1, Appearance::from_saved(Some(0), Some((0, 0x8000_ff00))));
+        world.restore_appearance(2, Appearance::from_catalog(false, false));
+        let tint = |rgb| Command::ColorTint {
+            rgb,
+            duration: 0.,
+            explicit: false,
+        };
+        for owner in [1, 2, 3] {
+            let change = world.update_appearance(owner, tint([0., 1., 0.]));
+            assert_eq!(change, Default::default());
+        }
+        assert!(world.material_messages.is_empty());
+        let change = world.update_appearance(1, tint([1.1, 0.5, -0.1]));
+        assert_eq!(
+            change.tint,
+            Some(ColorMessage {
+                start_argb: 0x8000_0000,
+                target_argb: 0x80ff_8000,
+                duration: 0.,
+                force: false
+            })
+        );
+        assert_eq!(world.visual_argb(1), Some(0x80ff_8000));
+        assert_eq!(world.scene_argb(1), Some(0x8000_ff00));
+        world.advance_material_blends(0.);
+        assert_eq!(world.scene_argb(1), Some(0x80ff_8000));
+        assert_eq!(world.model_draw_state(1).unwrap().revision, 1);
+        assert_eq!(world.scene_argb(2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn color_tint_retargets_from_the_current_scene_color_and_keeps_opacity() -> Result<()> {
+        use appearance::{Appearance, Command};
+        let mut world = NativeObjects::from_saved([object(1, None)])?;
+        world.restore_appearance(1, Appearance::from_saved(Some(0), Some((0, 0xff00_0000))));
+        let tint = |rgb, duration, explicit| Command::ColorTint {
+            rgb,
+            duration,
+            explicit,
+        };
+        world.update_appearance(1, tint([1., 0., 0.], 2., false));
+        world.update_appearance(
+            1,
+            Command::Opacity {
+                target: 0.,
+                duration: 4.,
+            },
+        );
+        world.advance_material_blends(1.);
+        assert_eq!(world.scene_argb(1), Some(0xbf80_0000));
+        world.update_appearance(1, tint([0., 0., 1.], 1., false));
+        world.advance_material_blends(0.5);
+        assert_eq!(world.scene_argb(1), Some(0x9f40_0080));
+        world.advance_material_blends(0.5);
+        assert_eq!(world.scene_argb(1), Some(0x8000_00ff));
+        world.advance_material_blends(2.);
+        assert_eq!(world.scene_argb(1), Some(0x0000_00ff));
+        let changed = world
+            .update_appearance(1, tint([0., 1., 0.], 1., true))
+            .tint
+            .unwrap();
+        assert!(changed.force);
+        assert_eq!(changed.start_argb, changed.target_argb);
+        world.advance_material_blends(0.);
+        assert_eq!(world.scene_argb(1), Some(0x0000_ff00));
+        world.advance_material_blends(2.);
+        assert_eq!(world.scene_argb(1), Some(0x0000_ff00));
+        Ok(())
+    }
+
+    #[test]
+    fn color_tint_obeys_scene_thresholds_and_expires_with_the_model() -> Result<()> {
+        use appearance::{Appearance, Command};
+        let mut world = NativeObjects::from_saved([object(1, None)])?;
+        let appearance = Appearance::from_saved(Some(0), Some((0, 0xff00_0000)));
+        world.restore_appearance(1, appearance);
+        let tint = |rgb, duration| Command::ColorTint {
+            rgb,
+            duration,
+            explicit: false,
+        };
+        world.update_appearance(1, tint([1., 0., 0.], 0.01));
+        world.advance_material_blends(0.);
+        assert_eq!(world.scene_argb(1), Some(0xff00_0000));
+        world.advance_material_blends(0.00998);
+        assert_eq!(world.scene_argb(1), Some(0xffff_0000));
+        world.update_appearance(1, tint([1., 1., 253. / 255.], 0.009));
+        world.advance_material_blends(0.);
+        assert_eq!(world.visual_argb(1), Some(0xffff_fffd));
+        assert_eq!(world.scene_argb(1), Some(u32::MAX));
+        world.update_appearance(1, tint([0., 1., 0.], 0.));
+        assert!(world.remove_saved_leaf(world.handle_for_guid(1).unwrap()));
+        world.insert_dynamic(object(1, None))?;
+        world.restore_appearance(1, appearance);
+        world.advance_material_blends(1.);
+        assert_eq!(world.scene_argb(1), Some(0xff00_0000));
+        assert_eq!(world.model_draw_state(1).unwrap().revision, 0);
+        Ok(())
+    }
+
+    #[test]
     fn scratch_object_rebuilds_only_the_requested_model_even_on_repeat() -> Result<()> {
         use appearance::{Appearance, FROSTED_GLASS, SCRATCH_FIXUP};
         let mut world = NativeObjects::from_saved([object(1, None), object(2, Some(1))])?;

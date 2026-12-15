@@ -288,7 +288,7 @@ pub(crate) fn slot_models(lot: u64) -> Option<Vec<SlotModelV1>> {
                 type_id: key.type_id,
                 group: key.group,
                 level,
-                argb: world.visual_argb(guid).unwrap_or(u32::MAX),
+                argb: world.scene_argb(guid).unwrap_or(u32::MAX),
                 shader_seconds,
                 world: [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
             });
