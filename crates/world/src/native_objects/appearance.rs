@@ -244,11 +244,19 @@ impl Appearance {
                     }
                 }
             }
-            Command::Opacity { target, duration } => {
+            Command::Opacity { target, duration }
+            | Command::OpacityTransition {
+                target, duration, ..
+            } => {
                 if let Some(visual) = self.visual.as_mut() {
                     let argb =
                         (visual.argb & 0x00ff_ffff) | (u32::from(color::channel(target)) << 24);
-                    if visual.argb != argb {
+                    let start = match command {
+                        Command::OpacityTransition { start, .. } => Some(color::channel(start)),
+                        _ => None,
+                    };
+                    if start.is_some() || visual.argb != argb {
+                        dirty.opacity_start = start;
                         visual.argb = argb;
                         dirty.opacity = Some(duration);
                     }
@@ -279,6 +287,11 @@ pub enum Command {
         target: f32,
         duration: f32,
     },
+    OpacityTransition {
+        start: f32,
+        duration: f32,
+        target: f32,
+    },
     ColorTint {
         rgb: [f32; 3],
         duration: f32,
@@ -291,6 +304,8 @@ pub struct Changes {
     pub material: bool,
     pub geometry: bool,
     pub opacity: Option<f32>,
+    /// Packed explicit starting alpha, including zero for a forced fade-in.
+    pub opacity_start: Option<u8>,
     pub tint: Option<ColorMessage>,
     pub blend: Option<(f32, f32, bool)>,
 }
@@ -677,8 +692,8 @@ impl NativeObjects {
                 entity,
                 action: SceneAction::Opacity(OpacityMessage {
                     duration,
-                    force: false,
-                    start_argb: rgb,
+                    force: changes.opacity_start.is_some(),
+                    start_argb: rgb | (u32::from(changes.opacity_start.unwrap_or_default()) << 24),
                     target_argb: visual.argb,
                 }),
             });

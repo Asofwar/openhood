@@ -1660,6 +1660,40 @@ mod tests {
     }
 
     #[test]
+    fn explicit_opacity_restarts_even_if_the_packed_target_matches() -> Result<()> {
+        use appearance::{Appearance, Command, OpacityMessage};
+        let mut world = NativeObjects::from_saved([object(1, None)])?;
+        world.restore_appearance(1, Appearance::from_saved(Some(0), Some((0, 0xff12_3456))));
+        let fade = |duration| Command::OpacityTransition {
+            start: 0.,
+            duration,
+            target: 1.,
+        };
+        assert_eq!(world.update_appearance(1, fade(2.)).opacity_start, Some(0));
+        assert_eq!(world.visual_argb(1), Some(0xff12_3456));
+        world.advance_material_blends(0.);
+        assert_eq!(
+            world.model_draw_state(1).unwrap().opacity,
+            Some(OpacityMessage {
+                duration: 2.,
+                force: true,
+                start_argb: 0x0012_3456,
+                target_argb: 0xff12_3456,
+            })
+        );
+        assert_eq!(world.scene_argb(1), Some(0x0012_3456));
+        world.advance_material_blends(1.);
+        assert_eq!(world.scene_argb(1), Some(0x8012_3456));
+        world.update_appearance(1, fade(2.));
+        world.advance_material_blends(0.);
+        assert_eq!(world.scene_argb(1), Some(0x0012_3456));
+        world.update_appearance(1, fade(0.));
+        world.advance_material_blends(0.);
+        assert_eq!(world.scene_argb(1), Some(0xff12_3456));
+        Ok(())
+    }
+
+    #[test]
     fn color_tint_retargets_from_the_current_scene_color_and_keeps_opacity() -> Result<()> {
         use appearance::{Appearance, Command};
         let mut world = NativeObjects::from_saved([object(1, None)])?;
