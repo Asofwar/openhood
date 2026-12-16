@@ -120,6 +120,7 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
 
                 AdjustSimulatorSleep(module);
+                AdjustStringReturns(module, "ScriptCore.Simulator", 1, "Simulator_GetSimulationObjectNameImpl");
                 AdjustYieldAnalysis(module);
                 AdjustStringReturns(module, "ScriptCore.CommandSystem", 1,
                     "Command_GetCommandListImpl", "Command_GetCommandHelpImpl");

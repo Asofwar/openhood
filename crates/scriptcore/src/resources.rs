@@ -23,6 +23,7 @@ use oh_vfs::{GameInstall, Vfs};
 
 mod cas_catalog;
 mod cas_defaults;
+pub(crate) mod name_map;
 pub(crate) mod part_data;
 mod preset_xml;
 pub(crate) mod skin;
