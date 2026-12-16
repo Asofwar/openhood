@@ -1,7 +1,7 @@
 //! Frame drawables are untextured meshes in the control's local coordinates.
 use super::{
     drawable,
-    geometry::{rect, tint, Plane},
+    geometry::{edge_point, rect, tint, Plane},
 };
 use eframe::egui::{
     epaint::{Vertex, WHITE_UV},
@@ -105,7 +105,11 @@ impl Border<'_> {
                 let d = (p[axis] - limit) * sign;
                 if (d < 0.) != (distance < 0.) {
                     let ratio = distance / (distance - d);
-                    next.push((prev.lerp(p, ratio), t + (blend - t) * ratio));
+                    // The clipping edge gives this coordinate exactly. Only
+                    // the other coordinate and bevel shade need interpolation.
+                    let mut intersection = edge_point(prev, p, ratio);
+                    intersection[axis] = limit;
+                    next.push((intersection, t + (blend - t) * ratio));
                 }
                 if d >= 0. {
                     next.push((p, blend));
@@ -207,7 +211,41 @@ pub(super) fn draw(plane: &Plane, layer: &UiImageV1, shade: u32) -> Option<Mesh>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::pos2;
+    use eframe::egui::{self, pos2};
+
+    #[test]
+    fn local_border_clipping_precedes_the_viewport_and_painter_scissors() {
+        let plane = Plane::new(
+            rect([30., 10., 94., 58.]),
+            [32., 24.],
+            [[0., 0.], [32., 0.], [32., 24.], [0., 24.]],
+            [32., 24.],
+            [-2., 1., 30., 30.],
+            [4., 0., 28., 24.],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plane.clip, rect([30., 12., 90., 58.]));
+        let layer = UiImageV1 {
+            index: 6,
+            color: u32::MAX,
+            scale_area: [2.; 4],
+            ..Default::default()
+        };
+        let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            let painter = ui.painter().with_clip_rect(rect([44., 0., 120., 56.]));
+            let mesh = draw(&plane, &layer, u32::MAX).unwrap();
+            assert_eq!(mesh.calc_bounds(), rect([38., 10., 86., 58.]));
+            painter.with_clip_rect(plane.clip).add(mesh);
+        });
+        output.textures_delta.clear();
+        let shape = output
+            .shapes
+            .iter()
+            .find(|item| matches!(&item.shape, egui::Shape::Mesh(_)))
+            .unwrap();
+        assert_eq!(shape.clip_rect, rect([44., 12., 90., 56.]));
+    }
 
     #[test]
     fn hidden_skips_paint_and_every_visible_style_respects_local_clipping() {
