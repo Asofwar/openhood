@@ -12,6 +12,8 @@ use std::time::Duration;
 const ERROR: i32 = -1;
 const TICK_ERROR: u64 = u64::MAX;
 
+pub(crate) mod requests;
+
 static TASKS: OnceLock<NativeTasks> = OnceLock::new();
 type LegacyRegistration = extern "system" fn(*mut c_void, u64) -> i32;
 static LEGACY_REGISTRATION: OnceLock<LegacyRegistration> = OnceLock::new();

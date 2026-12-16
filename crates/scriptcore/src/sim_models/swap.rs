@@ -27,6 +27,23 @@ pub(super) struct Replacement {
     callback: Option<Callback>,
 }
 
+/// A completed delayed request may still own its old scene model until
+/// the script accepts it. This does not keep the request queue busy.
+pub(crate) fn service_pending() -> bool {
+    let models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    models.as_ref().is_some_and(|registry| {
+        registry
+            .nodes
+            .values()
+            .any(|node| matches!(node, State::Building))
+            || registry
+                .delayed
+                .values()
+                .chain(registry.activating.values())
+                .any(|next| next.result.get().is_none())
+    })
+}
+
 impl Replacement {
     fn publish(&mut self, owner: u32, guid: u64, node: &mut State) -> bool {
         let Some(result) = self.result.get() else {

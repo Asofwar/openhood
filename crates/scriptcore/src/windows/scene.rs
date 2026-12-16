@@ -93,13 +93,22 @@ pub(crate) fn init(handle: u32, callback: *mut c_void) {
     deliver_result(callback, caller, ready, "CASUtils_InitSceneImpl");
 }
 
+/// A null variant wakes a yielding call without assigning a Boolean result.
+pub(crate) fn deliver_void(callback: *mut c_void, caller: u64, entry: &'static str) {
+    send_result(callback, caller, -1, entry);
+}
+
 pub(crate) fn deliver_result(callback: *mut c_void, caller: u64, ready: bool, entry: &'static str) {
+    send_result(callback, caller, i32::from(ready), entry);
+}
+
+fn send_result(callback: *mut c_void, caller: u64, value: i32, entry: &'static str) {
     // Borrow the COM wrapper only during the resumed P/Invoke. The script
     // may access the window again while handling the boxed result.
     if !callback.is_null()
         && !READY
             .get()
-            .is_some_and(|send| send(callback, caller, i32::from(ready)) == 1)
+            .is_some_and(|send| send(callback, caller, value) == 1)
     {
         saved_native_reader::record_unimplemented(entry);
     }

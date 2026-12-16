@@ -136,7 +136,16 @@ impl Request {
         })
     }
 
+    pub(super) fn textures_ready(&mut self, server: &AssetServer) -> bool {
+        self.poll_inputs(server);
+        self.pending.is_empty()
+    }
+
     pub(super) fn complete(&mut self, server: &AssetServer) -> bool {
+        self.textures_ready(server) && !self.geometry.is_pending()
+    }
+
+    fn poll_inputs(&mut self, server: &AssetServer) {
         // Poll one frontier. Never block the script task or resubmit a
         // missing resource indefinitely. The geometry has its own loader.
         for key in std::mem::take(&mut self.pending) {
@@ -155,7 +164,6 @@ impl Request {
                 }
             }
         }
-        self.pending.is_empty() && !self.geometry.is_pending()
     }
 }
 
@@ -175,6 +183,18 @@ impl Builder {
 impl Cache {
     pub(super) fn server(&self) -> Arc<AssetServer> {
         self.server.clone()
+    }
+
+    pub(super) fn pending(&mut self, textures_only: bool) -> bool {
+        let mut pending = false;
+        for entry in self.entries.values_mut() {
+            pending |= if textures_only {
+                !entry.textures_ready(&self.server)
+            } else {
+                !entry.complete(&self.server)
+            };
+        }
+        pending
     }
 
     fn poll(&mut self, key: Tgi) -> bool {

@@ -104,7 +104,16 @@ pub(crate) fn reset_location() {
     }
 }
 
+pub(crate) fn household_lot() -> u64 {
+    PREPARED_SAVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map_or(0, |world| world.household_lot)
+}
+
 struct PreparedSave {
+    household_lot: u64,
     managed: ManagedSaveLease,
     reader: SavedNativeReader,
     objn_substitutions: Option<u32>,
@@ -351,6 +360,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         if let Some(managed) = managed {
             let handle = reader.handle();
             *PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedSave {
+                household_lot: household.lot_id,
                 managed,
                 reader,
                 objn_substitutions: objn_substitutions.filter(|_| verification.is_ok()),

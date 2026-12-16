@@ -319,6 +319,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.GameUtils", "GameUtils_WaitForSimService") => (Void, &[Pointer], "crate::tasks::requests::service(_arg0,false);"),
+            ("ScriptCore.GameUtils", "GameUtils_WaitForTextureCompositor") => (Void, &[Pointer], "crate::tasks::requests::service(_arg0,true);"),
+            ("ScriptCore.GameUtils", "GameUtils_StartupYield") => (Void, &[Pointer], "crate::tasks::requests::startup(_arg0);"),
+            ("ScriptCore.GameUtils", "GameUtils_WaitForFrameEvaluation") => (Void, &[Pointer], "crate::tasks::requests::frame(_arg0);"),
+            ("ScriptCore.GameUtils", "GameUtils_WaitForSceneReadiness") => (Void, &[Scalar("u32"), Pointer], "crate::tasks::requests::scene(_arg0,_arg1);"),
+            ("ScriptCore.World", "World_WaitForDetailedLots") => (Void, &[Pointer, Scalar("u64"), Scalar("u32")], "crate::tasks::requests::detail(_arg0,_arg1,_arg2);"),
+            ("ScriptCore.CASUtils", "CASUtils_SimServiceEnableTimeSlicing") => (Void, &[Scalar("i8")], "crate::sim_builder::model::time_slicing(_arg0!=0);"),
             ("ScriptCore.GameUtils", "GameUtils_GetNativePath") => (Pointer, &[AbiKind::WideString], "crate::resources::game_paths::native_path(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
             ("ScriptCore.GameUtils", "GameUtils_GetModFilesCount") => (Scalar("u32"), &[], "crate::resources::game_paths::mod_count()"),
             ("ScriptCore.GameUtils", "GameUtils_GetModFilesName") => (Pointer, &[Scalar("u32")], "crate::resources::game_paths::mod_name(_arg0)"),

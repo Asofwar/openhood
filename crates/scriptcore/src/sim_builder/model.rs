@@ -318,6 +318,40 @@ fn step(b: &mut Builder) -> bool {
     b.dirty != 0
 }
 
+static TIME_SLICING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn time_slicing(value: bool) {
+    TIME_SLICING.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Poll submitted work only. A dirty builder without a request must not
+/// trigger a build, and a completed job must not wait for script acceptance.
+pub(crate) fn service_pending(textures_only: bool) -> bool {
+    let mut builders = super::BUILDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pending = false;
+    for builder in builders.values_mut() {
+        if let Some(cache) = builder.part_cache.as_mut() {
+            pending |= cache.pending(textures_only);
+        }
+        if let Some(work) = builder.model.work.as_mut() {
+            if let Some(job) = work.waiting.as_mut() {
+                if textures_only {
+                    for request in &mut job.dependencies {
+                        pending |= !request.textures_ready(&job.server);
+                    }
+                } else {
+                    pending |= job.loading();
+                }
+            } else {
+                pending = true;
+            }
+        }
+    }
+    pending
+}
+
 fn advance(handle: u32, lod: Option<u8>) -> Result<bool> {
     let Some((server, previous, pending, dirty)) = with(handle, |b| {
         Some((
@@ -336,16 +370,22 @@ fn advance(handle: u32, lod: Option<u8>) -> Result<bool> {
         };
         begin(handle, lod.unwrap_or(previous), server)?;
     }
-    // Build runs a bounded burst. Process reports whether the script
-    // should call it again, and advances only one stage per invocation.
-    for _ in 0..if lod.is_some() { 100 } else { 1 } {
+    // The service's default slice is five milliseconds. Process advances
+    // one stage. With slicing off Build can wait for all submitted inputs.
+    let started = std::time::Instant::now();
+    loop {
         if !with(handle, step) {
             publish_attached(handle);
             return Ok(false);
         }
+        if lod.is_none()
+            || (TIME_SLICING.load(std::sync::atomic::Ordering::Relaxed)
+                && started.elapsed() >= std::time::Duration::from_millis(5))
+        {
+            return Ok(true);
+        }
         std::thread::yield_now();
     }
-    Ok(true)
 }
 
 fn invoke(handle: u32, lod: Option<u8>, callback: *mut c_void, entry: &'static str) {

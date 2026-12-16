@@ -53,12 +53,15 @@ namespace OpenHood.Compat
             {
                 const int boolean = 4;
                 var target = (Delegate)Marshal.GetObjectForIUnknown(callback);
-                target.DynamicInvoke(task, success != 0, boolean, false);
+                if (success < 0)
+                    target.DynamicInvoke(task, null, 0, false);
+                else
+                    target.DynamicInvoke(task, success != 0, boolean, false);
                 return 1;
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Cannot deliver Boolean CAS result. " + error);
+                Console.Error.WriteLine("Cannot deliver script task result. " + error);
                 return 0;
             }
         }
