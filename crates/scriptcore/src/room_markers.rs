@@ -37,6 +37,20 @@ impl LotMarkers {
 }
 
 impl RoomMarkers {
+    #[cfg(native_stubs)]
+    pub(crate) fn clear_building(&mut self, id: u64, owners: &BTreeSet<u64>) {
+        self.unresolved
+            .retain(|&(_, owner)| !owners.contains(&owner));
+        self.lots.retain(|&(_, lot), markers| {
+            if lot == id {
+                return false;
+            }
+            markers.seeds.retain(|owner, _| !owners.contains(owner));
+            markers.refresh();
+            !markers.seeds.is_empty()
+        });
+    }
+
     /// Adds or moves a seed. The result is the changed, sorted list of marked rooms.
     pub(crate) fn set(
         &mut self,

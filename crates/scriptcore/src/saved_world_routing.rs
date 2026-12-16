@@ -68,6 +68,27 @@ pub(crate) struct SavedWorldRouting {
 /// Closed polygons in lot XZ coordinates.
 type Outline = Vec<Vec<[f32; 2]>>;
 
+/// Validate a replacement before the package and live object roster change.
+#[cfg(native_stubs)]
+pub(crate) struct ClearedLot {
+    placement: lot_routing::LotPlacement,
+    portals: Vec<lot_routing::PortalCost>,
+    spaces: LotShapeSpaces,
+}
+
+#[cfg(native_stubs)]
+impl ClearedLot {
+    pub(crate) fn read(id: u64, bytes: &[u8]) -> Result<Self> {
+        let lot = lot_routing::parse(bytes)?;
+        ensure!(lot.placement().id() == id, "cleared lot id mismatch");
+        Ok(Self {
+            placement: lot.placement(),
+            portals: lot.portal_costs()?,
+            spaces: LotShapeSpaces::read(&lot)?,
+        })
+    }
+}
+
 /// Largest per-axis distance at which a saved outline vertex matches a rebuilt one.
 ///
 /// Saved outline vertices differ from the transformed FTPT vertices by up to
@@ -75,6 +96,32 @@ type Outline = Vec<Vec<[f32; 2]>>;
 pub(crate) const OUTLINE_TOLERANCE: f32 = 0.02;
 
 impl SavedWorldRouting {
+    #[cfg(native_stubs)]
+    pub(crate) fn clear_building(
+        &mut self,
+        id: u64,
+        owners: &std::collections::BTreeSet<u64>,
+        replacement: Option<ClearedLot>,
+    ) {
+        self.stairs
+            .retain(|&(lot, owner), _| lot != id && !owners.contains(&owner));
+        for portals in self.portals.values_mut() {
+            portals.retain(|p| !owners.contains(&p.owner));
+        }
+        self.outlines.retain(|&(lot, _), _| lot != id);
+        for &owner in owners {
+            self.remove_owner_shapes(owner);
+        }
+        if let Some(next) = replacement {
+            self.shape_spaces.insert(id, next.spaces);
+            self.portals.insert(id, next.portals);
+            self.portal_locks.insert(id, false);
+            if let Some(placement) = self.lots.iter_mut().find(|lot| lot.id() == id) {
+                *placement = next.placement;
+            }
+        }
+    }
+
     pub(crate) fn removed_owners(&self) -> &HashSet<u64> {
         &self.removed_owners
     }

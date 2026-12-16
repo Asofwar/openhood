@@ -755,6 +755,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_BulldozeLotImpl") => (Void, &[Scalar("u64"), Scalar("i8"), Scalar("i8")], "crate::saved_native_reader::rooms::demolition::bulldoze(_arg0, _arg1 != 0, _arg2 != 0)"),
+            ("ScriptCore.World", "World_LotIsEmptyImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::rooms::demolition::empty(_arg0))"),
             ("ScriptCore.World", "World_DoorLockStateChangedImpl") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::rooms::changes::door_lock(_arg0, _arg1 as u8 != 0)"),
             ("ScriptCore.World", "World_LotSetForceDoorVisibilityCheckImpl") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::rooms::changes::force_doors(_arg0, _arg1 != 0)"),
             ("ScriptCore.World", "World_SetFloorCutoutStateForObjectImpl") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::rooms::changes::floor(_arg0, _arg1 as u8 != 0)"),

@@ -42,7 +42,7 @@ pub(super) fn key(id: u64, type_id: u32, group: u32) -> Tgi {
     }
 }
 
-fn graph(package: &Package, id: u64, group: u32) -> Result<Option<Walls>> {
+pub(super) fn graph(package: &Package, id: u64, group: u32) -> Result<Option<Walls>> {
     resource(package, key(id, types::LOT_WALL, group))?
         .as_deref()
         .map(lot::parse_walls)
@@ -115,7 +115,7 @@ pub(crate) fn diagonal(id: u64, bytes: [u8; 12]) -> bool {
 
 // The room manager's fourth graph is not the fourth contiguous slot used by
 // the two-point test. The latter can also address the full physical graph.
-const GRAPHS: [u32; 6] = [
+pub(super) const GRAPHS: [u32; 6] = [
     0x002e_7b1a,
     0x002e_7b1d,
     0x002e_7b1c,

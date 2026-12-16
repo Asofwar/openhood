@@ -27,6 +27,15 @@ pub(super) struct Surface {
 }
 
 impl Surface {
+    pub(super) fn restored(reader: &Reader, id: u64, bytes: &[u8], size: [u32; 2]) -> Result<Self> {
+        let mut surface = Self::read(&HeightGrid::parse(bytes)?, 0, size)?;
+        surface.revision = reader
+            .terrain_edits
+            .get(&id)
+            .map_or(1, |previous| previous.revision + 1);
+        Ok(surface)
+    }
+
     fn read(grid: &HeightGrid<'_>, layer: u32, size: [u32; 2]) -> Result<Self> {
         let [width, depth] = size;
         let vertices = (0..=depth)

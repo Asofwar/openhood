@@ -2,6 +2,7 @@
 
 pub(crate) mod build;
 pub(crate) mod changes;
+pub(crate) mod demolition;
 pub(crate) mod entrance;
 pub(crate) mod features;
 mod finishes;

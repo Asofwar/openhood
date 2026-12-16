@@ -90,6 +90,15 @@ pub(super) struct AddedPortal {
 
 impl PortalEdits {
     #[cfg(native_stubs)]
+    pub(crate) fn clear_building(&mut self, lot: u64) {
+        // Handles are indices. Moving later rows here could revive an old handle.
+        for added in self.added.iter_mut().filter(|added| added.lot == lot) {
+            added.handle_live = false;
+        }
+        self.lots.remove(&lot);
+    }
+
+    #[cfg(native_stubs)]
     pub(crate) fn entrance(&self, lot: u64) -> Entrance {
         self.lots.get(&lot).map(|v| v.entrance).unwrap_or_default()
     }
