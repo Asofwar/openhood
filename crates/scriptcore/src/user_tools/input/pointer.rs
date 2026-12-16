@@ -160,8 +160,17 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
     };
     match (event, action.choice.id) {
         (0, 11) => action.design(),
-        (2, 4 | 19 | 20) => action.preview(),
-        (1, 4 | 19 | 20) => action.hand(drop),
+        (2, 4 | 19 | 20 | 28) => action.preview(),
+        (1, 4 | 19 | 20 | 28) => action.hand(drop),
+        (1, 29) => {
+            if let Some(hit) = action.hit.filter(|h| h.kind == kind::TERRAIN) {
+                if tool_edit::parcel(action.choice.keys, hit.point, action.turn).is_some()
+                    && same(&action.choice, |_| ()).is_some()
+                {
+                    super::set(28, [EMPTY; 3], None, 0);
+                }
+            }
+        }
         (1, 12 | 50) => {
             if let Some(item) = action.hit.and_then(Hit::object) {
                 tool_edit::delete(item.id, false);
@@ -169,7 +178,7 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
                 tool_edit::build(gesture);
             }
         }
-        (1, 0 | 3 | 8 | 25 | 26 | 30 | 31) => {
+        (1, 0 | 3 | 6 | 8 | 25 | 26 | 27 | 30 | 31) => {
             if let Some(gesture) = action.gesture() {
                 tool_edit::build(gesture);
             }
@@ -185,6 +194,7 @@ fn held(choice: &Arc<Choice>) -> Option<u64> {
     match choice.id {
         4 => Some(hand::hand_object()).filter(|&id| id != 0),
         19 | 20 => same(choice, |tool| tool.created).flatten(),
+        28 => same(choice, |tool| tool.created.or(tool.selected_world)).flatten(),
         _ => None,
     }
 }
@@ -193,6 +203,9 @@ fn release(choice: &Arc<Choice>, id: u64) {
     let active = same(choice, |tool| {
         if tool.created == Some(id) {
             tool.created = None;
+        }
+        if tool.selected_world == Some(id) {
+            tool.selected_world = None;
         }
         tool.turn = 0;
         tool.inventory = 0;
@@ -212,12 +225,25 @@ pub(super) fn delete_held(choice: &Arc<Choice>) {
         release(choice, id);
         events::world(35, id, 1);
         crate::object_factory::destroy(id);
-    } else if tool_edit::delete(id, true) {
-        release(choice, id);
+    } else {
+        let removed = if choice.id == 28 {
+            tool_edit::delete_world(id)
+        } else {
+            tool_edit::delete(id, true)
+        };
+        if removed {
+            release(choice, id);
+        }
     }
 }
 
 pub(super) fn turn(choice: &Arc<Choice>, direction: i32) {
+    if choice.id == 29 {
+        same(choice, |tool| {
+            tool.turn = (tool.turn + direction).rem_euclid(8)
+        });
+        return;
+    }
     if matches!(choice.id, 16 | 31) {
         same(choice, |tool| {
             tool.turn = (tool.turn + direction * 2).rem_euclid(8)
@@ -269,10 +295,15 @@ impl Action {
         if self.choice.id == 4 && !hand::hand_visible() {
             return;
         }
-        let valid = self
-            .hit
-            .and_then(|h| tool_edit::local(tool_edit::lot()?, h.point))
-            .is_some();
+        let valid = self.hit.is_some_and(|h| {
+            if self.choice.id == 28 {
+                tool_edit::world_target(h.point).is_some()
+            } else {
+                tool_edit::lot()
+                    .and_then(|lot| tool_edit::local(lot, h.point))
+                    .is_some()
+            }
+        });
         let wall = self.hit.is_some_and(|h| h.kind == kind::WALL);
         let Some(previous) = same(&self.choice, |tool| {
             tool.capture.validity.replace((id, valid, wall))
@@ -293,6 +324,12 @@ impl Action {
             let Some(object) = self.hit.and_then(Hit::object) else {
                 return;
             };
+            if self.choice.id == 28 {
+                if tool_edit::world_subject(object).is_some() {
+                    same(&self.choice, |tool| tool.selected_world = Some(object.id));
+                }
+                return;
+            }
             if self.choice.id != 4 {
                 return;
             }
@@ -319,7 +356,7 @@ impl Action {
         }
         let created = self.created == Some(id);
         if let Some(hit) = self.hit {
-            if tool_edit::place(id, hit.point, created, self.turn) {
+            if tool_edit::place(id, hit.point, created, self.turn, self.choice.id == 28) {
                 release(&self.choice, id);
                 if self.inventory != 0 {
                     events::world(67, id, u64::MAX);

@@ -71,7 +71,7 @@ impl Choice {
         if self.id == 19 {
             return lists::fireplace_object(key);
         }
-        (matches!(self.id, 4 | 20) && key != EMPTY).then_some(key)
+        (matches!(self.id, 4 | 20 | 28) && key != EMPTY).then_some(key)
     }
 }
 
@@ -116,6 +116,7 @@ pub(super) struct Tool {
     mode: u32,
     capture: Capture,
     created: Option<u64>,
+    selected_world: Option<u64>,
     turn: i32,
     inventory: i32,
     delete_key: bool,
@@ -133,6 +134,7 @@ impl Tool {
             mode: 0,
             capture: Capture::default(),
             created: None,
+            selected_world: None,
             turn: 0,
             inventory: 0,
             delete_key: true,
@@ -193,6 +195,9 @@ pub(super) fn replace(old: u64, new: u64) {
     with_current(|tool| {
         if tool.created == Some(old) {
             tool.created = Some(new);
+        }
+        if tool.selected_world == Some(old) {
+            tool.selected_world = Some(new);
         }
         for hit in [&mut tool.capture.origin, &mut tool.capture.last]
             .into_iter()
@@ -270,6 +275,9 @@ fn select(choice: Choice) -> bool {
             }
             return false;
         }
+    }
+    if matches!(choice.id, 7 | 21) {
+        tool_edit::roof_selection(choice.id, choice.keys[0]);
     }
     same(&choice, |_| ()).is_some()
 }
@@ -361,7 +369,7 @@ fn activate_default(id: u32) {
     if current_id() == Some(id) {
         return;
     }
-    if tool_edit::lot().is_none() {
+    if !matches!(id, 28 | 29) && tool_edit::lot().is_none() {
         super::close(true);
         return;
     }

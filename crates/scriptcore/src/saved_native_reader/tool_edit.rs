@@ -13,13 +13,15 @@ use std::{ffi::c_void, ptr};
 mod blueprint;
 mod gesture;
 mod history;
+mod parcel;
 mod scene;
 mod structure;
 pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
-pub(crate) use gesture::{build, finish_area, Gesture};
+pub(crate) use gesture::{build, finish_area, roof_selection, Gesture};
 pub(crate) use history::terrain;
 pub(super) use history::History;
 pub(crate) use history::{change_history, flush, replace, report, submit_finish};
+pub(crate) use parcel::parcel;
 pub(crate) use structure::submit_roof;
 
 pub(crate) fn play_mode() -> Option<user_tools::PlayMode> {
@@ -188,6 +190,54 @@ pub(crate) fn delete_blueprints() {
     }
 }
 
+pub(crate) fn world_target(target: [f32; 3]) -> Option<u64> {
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    let routing = reader.routing.as_ref()?;
+    let [min_x, min_z, max_x, max_z] = routing.extents?;
+    let [x, _, z] = target;
+    if !(min_x..=max_x).contains(&x)
+        || !(min_z..=max_z).contains(&z)
+        || routing
+            .roads
+            .as_ref()
+            .is_some_and(|roads| roads.on_road([x, z]))
+    {
+        return None;
+    }
+    let manager = manager_for_position(
+        reader.global_object_group,
+        &reader.lot_ids,
+        Some(routing),
+        0,
+        target,
+    )?;
+    (manager == reader.global_object_group).then_some(manager)
+}
+
+pub(crate) fn world_subject(item: Subject) -> Option<u64> {
+    if item.sim
+        || item.occupied
+        || !item
+            .key
+            .and_then(catalog_products::object_entry)
+            .is_some_and(|p| p.visible_in_world_builder)
+    {
+        return None;
+    }
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    item.owner
+        .filter(|&m| m != 0 && m == reader.global_object_group)
+}
+
+pub(crate) fn delete_world(id: u64) -> bool {
+    let Some(manager) = subject(id).and_then(world_subject) else {
+        return false;
+    };
+    history::delete(manager, vec![id], false, true)
+}
+
 pub(crate) fn delete(id: u64, held: bool) -> bool {
     let Some(s) = subject(id) else {
         return false;
@@ -201,17 +251,20 @@ pub(crate) fn delete(id: u64, held: bool) -> bool {
     history::delete(lot, vec![id], false, true)
 }
 
-pub(crate) fn place(id: u64, target: [f32; 3], created: bool, turn: i32) -> bool {
-    let Some(lot) = lot() else {
+pub(crate) fn place(id: u64, target: [f32; 3], created: bool, turn: i32, world: bool) -> bool {
+    let Some(lot) = (if world { world_target(target) } else { lot() }) else {
         return false;
     };
     let Some(s) = subject(id) else {
         return false;
     };
-    if s.sim || local(lot, target).is_none() {
+    if s.sim || (!world && local(lot, target).is_none()) {
         return false;
     }
-    if s.script && !events::world(26, id, 0) {
+    if world && !created && world_subject(s).is_none() {
+        return false;
+    }
+    if !world && s.script && !events::world(26, id, 0) {
         return false;
     }
     let angle = turn as f32 * std::f32::consts::FRAC_PI_4;

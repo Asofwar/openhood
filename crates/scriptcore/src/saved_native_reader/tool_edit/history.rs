@@ -191,7 +191,7 @@ impl Command {
             } => {
                 let restore = redo == *creation;
                 // Validate the complete group before moving the first member.
-                if !reader.lot_ids.contains(lot)
+                if (reader.global_object_group != *lot && !reader.lot_ids.contains(lot))
                     || objects.iter().any(|s| {
                         reader.world.handle_for_guid(s.id).is_none()
                             || s.suspended.is_some() != restore
@@ -209,17 +209,23 @@ impl Command {
                     // recovers their exact order even for adjacent members.
                     for item in objects.iter_mut().rev() {
                         item.enter(reader, effects);
-                        effects.events.push((18, item.id, *lot));
-                        effects.events.push((35, item.id, edit));
+                        if *lot != reader.global_object_group {
+                            effects.events.push((18, item.id, *lot));
+                            effects.events.push((35, item.id, edit));
+                        }
                     }
                 } else {
                     for item in objects {
                         item.leave(reader);
-                        effects.events.push((19, item.id, *lot));
-                        effects.events.push((35, item.id, edit));
+                        if *lot != reader.global_object_group {
+                            effects.events.push((19, item.id, *lot));
+                            effects.events.push((35, item.id, edit));
+                        }
                     }
                 }
-                effects.dirty.push(*lot);
+                if *lot != reader.global_object_group {
+                    effects.dirty.push(*lot);
+                }
                 true
             }
             Self::Move { lot, id, from, to } => {
@@ -228,8 +234,10 @@ impl Command {
                 {
                     return false;
                 }
-                effects.dirty.push(*lot);
-                effects.events.push((35, *id, edit));
+                if *lot != reader.global_object_group {
+                    effects.dirty.push(*lot);
+                    effects.events.push((35, *id, edit));
+                }
                 true
             }
             Self::Finish(change) => change.apply(reader, redo),
@@ -569,13 +577,18 @@ pub(super) fn delete(lot: u64, ids: Vec<u64>, blueprint: bool, record: bool) -> 
         }
         for object in &mut objects {
             object.leave(reader);
+            if lot == reader.global_object_group {
+                continue;
+            }
             effects.events.push((19, object.id, lot));
             if !blueprint {
                 effects.events.push((35, object.id, 2));
                 effects.events.push((40, object.id, 0));
             }
         }
-        effects.dirty.push(lot);
+        if lot != reader.global_object_group {
+            effects.dirty.push(lot);
+        }
         let command = Command::Objects {
             lot,
             objects,
@@ -602,16 +615,21 @@ pub(super) fn placed(lot: u64, id: u64, from: NativeTransform, to: NativeTransfo
                     lot,
                     objects: vec![Member::new(id)],
                     creation: true,
-                    blueprint: reader.play_mode == user_tools::PlayMode::Blueprint,
+                    blueprint: lot != reader.global_object_group
+                        && reader.play_mode == user_tools::PlayMode::Blueprint,
                 }
             } else {
                 Command::Move { lot, id, from, to }
             };
             reader.tool_history.push(command, effects);
-            effects.dirty.push(lot);
+            if lot != reader.global_object_group {
+                effects.dirty.push(lot);
+            }
         }
-        effects.events.push((18, id, lot));
-        effects.events.push((35, id, 0));
+        if lot != reader.global_object_group {
+            effects.events.push((18, id, lot));
+            effects.events.push((35, id, 0));
+        }
         true
     });
 }
