@@ -2,6 +2,7 @@
 //! No endpoint, credentials or account data are kept on disk by this module.
 pub(crate) mod badges;
 pub(crate) mod friends;
+pub(crate) mod passport;
 pub(crate) mod wall;
 use crate::online::{self, events};
 use serde::Deserialize;
@@ -128,6 +129,7 @@ struct Snapshot {
     server_time: [u32; 5],
     invite_minutes: Option<i64>,
     gifting: wall::gifts::Counters,
+    passport: Option<passport::Manager>,
     listings: badges::Listings,
     search: Vec<friends::ResultRow>,
     search_count: Option<u32>,

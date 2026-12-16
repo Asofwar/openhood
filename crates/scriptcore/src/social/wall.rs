@@ -29,6 +29,9 @@ struct Entry {
     hidden: bool,
     broadcast: Option<bool>,
     system_gift: bool,
+    passport_slot: Option<i32>,
+    passport_id: Option<i32>,
+    invite_status: Option<i32>,
     gift: Option<gifts::Gift>,
     comment_count: Option<u32>,
     comments: Vec<Entry>,
@@ -102,6 +105,42 @@ impl Wall {
             if matches!(item.kind, 2 | 4) && minutes(item.time).is_some_and(|t| now - t >= limit) {
                 item.hidden = true;
             }
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) struct Invitation {
+    pub(super) author: i64,
+    pub(super) kind: u32,
+    pub(super) slot: i32,
+    pub(super) passport: i32,
+    pub(super) status: i32,
+    pub(super) hidden: bool,
+    pub(super) expired: bool,
+}
+impl Snapshot {
+    pub(super) fn invitation(&self, id: i64) -> Option<Invitation> {
+        let e = Target::Post(id).get(self.own()?)?;
+        let elapsed = minutes(self.server_time)
+            .zip(minutes(e.time))
+            .map_or(0, |(now, t)| now - t);
+        Some(Invitation {
+            author: e.author,
+            kind: e.kind,
+            slot: e.passport_slot.unwrap_or(6),
+            passport: e.passport_id.unwrap_or(-1),
+            status: e.invite_status.unwrap_or(16),
+            hidden: e.hidden,
+            expired: self.invite_minutes.is_some_and(|limit| elapsed >= limit),
+        })
+    }
+    pub(super) fn hide_invitation(&mut self, id: i64) {
+        if let Some(e) = self
+            .own_id
+            .and_then(|owner| self.profiles.get_mut(&owner))
+            .and_then(|p| Target::Post(id).get_mut(p))
+        {
+            e.hidden = true;
         }
     }
 }

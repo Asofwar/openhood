@@ -175,6 +175,18 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetPassportInviteeName"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetPassportMessageText"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetPassportSimName"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
                         "SocialFeaturesHost_GetGiftPostGiftHALId"
                     )
                     | (
@@ -536,6 +548,35 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_AcceptHostMySimInvite") => (Void, &[Scalar("i64")], "crate::social::passport::accept(_arg0);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_CancelPassport") => (Void, &[Scalar("i32")], "crate::social::passport::cancel(_arg0);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_CompletePassportHosting") => (Void, &[Scalar("i32")], "crate::social::passport::complete(_arg0);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_CreateSendMeYourSimInvite") => (Void, &[Scalar("i64"), Scalar("i32"), AbiKind::WideString, AbiKind::WideString, AbiKind::WideString], "crate::social::passport::invite(_arg0,_arg1,[unsafe { crate::native::read_string(_arg2, usize::MAX) },unsafe { crate::native::read_string(_arg3, usize::MAX) },unsafe { crate::native::read_string(_arg4, usize::MAX) }]);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_DebugClearAllPassportState") => (Void, &[], "crate::social::passport::clear();"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportGiftedItem") => (Scalar("i32"), &[Scalar("i32")], "crate::social::passport::gift(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportId") => (Scalar("i32"), &[Scalar("i32")], "crate::social::passport::id(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportIdFromPost") => (Scalar("i32"), &[Scalar("i64")], "crate::social::passport::post_id(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportInviteeName") => (Pointer, &[Scalar("i32")], "crate::social::passport::name(_arg0,true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportMessageSenderId") => (Scalar("i64"), &[Scalar("i32")], "crate::social::passport::sender(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportMessageText") => (Pointer, &[Scalar("i32")], "crate::social::passport::body(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportMessageType") => (Scalar("i32"), &[Scalar("i32")], "crate::social::passport::message(_arg0,true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportMessageValue") => (Scalar("i32"), &[Scalar("i32")], "crate::social::passport::message(_arg0,false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportSimImage") => (AbiKind::Aggregate(16), &[Scalar("i32")], "NativeAggregate16(crate::social::passport::image(_arg0))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportSimLevel") => (Scalar("i32"), &[Scalar("i32")], "crate::social::passport::level(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportSimName") => (Pointer, &[Scalar("i32")], "crate::social::passport::name(_arg0,false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportSimResourceKey") => (AbiKind::Aggregate(16), &[], "NativeAggregate16(crate::social::passport::resource())"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportStatus") => (Scalar("i32"), &[Scalar("i32")], "crate::social::passport::status(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_HandlePassportUploadError") => (Void, &[Scalar("i32")], "crate::social::passport::failed(_arg0);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_IsPassportPostValid") => (Scalar("i8"), &[Scalar("i64")], "crate::social::passport::valid(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_IsPassportUploadOrDownloadActive") => (Scalar("i8"), &[], "crate::social::passport::active()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_RejectPassportInvite") => (Void, &[Scalar("i64")], "crate::social::passport::reject(_arg0);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_ReplyToPassportMessage") => (Scalar("i32"), &[Scalar("i32"), AbiKind::WideString], "crate::social::passport::reply(_arg0,unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_ResetPassportSlot") => (Void, &[Scalar("i32")], "crate::social::passport::reset(_arg0);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SendPassportMessage") => (Scalar("i32"), &[Scalar("i32"), Scalar("i32"), Scalar("i32")], "crate::social::passport::send_value(_arg0,_arg1,_arg2)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportCareerId") => (Scalar("i64"), &[Scalar("i32")], "crate::social::passport::number(_arg0,crate::social::passport::Number::Career)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportGuid") => (Scalar("i64"), &[Scalar("i32")], "crate::social::passport::number(_arg0,crate::social::passport::Number::Guid)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportSimOwner") => (Scalar("i64"), &[Scalar("i32")], "crate::social::passport::number(_arg0,crate::social::passport::Number::Owner)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPassportHost") => (Scalar("i64"), &[Scalar("i32")], "crate::social::passport::number(_arg0,crate::social::passport::Number::Host)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftTimeLimitElapseTimeMinutes") => (Scalar("i32"), &[], "crate::social::wall::gifts::elapsed()"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumGiftsSentInTimeLimit")
             | ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetTotalNumberGiftsSent") => (Scalar("i32"), &[], "crate::social::wall::gifts::sent()"),
@@ -3833,8 +3874,7 @@ fn native_forwarder(
                 Scalar("u32"), &[], "crate::native::SERVICES.recording_status()",
             ),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetAvailableTravelSlot") => {
-                // Zero denotes an available host slot, not an offline session.
-                (Scalar("i32"), &[], "6")
+                (Scalar("i32"), &[], "crate::social::passport::available()")
             }
             ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings") => {
                 // The compat marshaler interprets this value as a token, never an address.
@@ -8041,7 +8081,9 @@ mod tests {
         declaration["class"] = json!("ScriptCore.SocialFeatures");
         declaration["arguments"] = json!([]);
         let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
-        assert!(generated.rust_source.contains("\n    6\n}"));
+        assert!(generated
+            .rust_source
+            .contains("crate::social::passport::available()"));
     }
 
     #[test]
