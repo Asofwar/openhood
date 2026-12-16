@@ -141,6 +141,7 @@ impl Router<'_> {
         };
         let inside = input.position.iter().all(|n| (0.0..1.0).contains(n));
         let hit = inside.then(|| self.hit(point)).flatten();
+        let hit = lock(self.windows).modal_target(hit);
         {
             let mut r = lock(self.windows);
             let handle = hit.unwrap_or(0);
@@ -242,7 +243,7 @@ impl WindowRegistry {
     fn hud_press(&self, position: [f32; 2]) -> bool {
         let target = self.input.slots[MOUSE].capture.or_else(|| {
             let [_, _, w, h] = hud::display_area(self)?;
-            hud::window_at(self, [position[0] * w, position[1] * h])
+            self.modal_target(hud::window_at(self, [position[0] * w, position[1] * h]))
         });
         target
             .filter(|&handle| handle != MAIN_WINDOW)

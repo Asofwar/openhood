@@ -10,6 +10,7 @@ mod image_frame;
 mod images;
 pub(crate) mod input;
 mod layout_strings;
+pub(crate) mod management;
 pub(crate) mod map_tags;
 pub(crate) mod pick;
 mod resolution;
@@ -690,6 +691,8 @@ struct WindowRegistry {
     grid_layout_depth: u8,
     cursor: cursor::Manager,
     input: input::Input,
+    /// Active modal last. This is a routing stack, not window ownership.
+    modals: Vec<u32>,
     /// Each registration holds the window until replacement or removal.
     cursors: BTreeMap<u32, (u32, [i32; 2])>,
     /// The trigger manager stores the next id (`+0x3C8`, starting at 1) and
@@ -725,6 +728,7 @@ impl WindowRegistry {
             grid_layout_depth: 0,
             cursor: cursor::Manager::default(),
             input: input::Input::default(),
+            modals: Vec::new(),
             cursors: BTreeMap::new(),
             next_hook: 1,
             hooks: BTreeMap::new(),
@@ -1152,6 +1156,7 @@ impl WindowRegistry {
                 continue;
             }
             if let Some(mut window) = self.windows.remove(&handle) {
+                self.modals.retain(|&h| h != handle);
                 self.ticks.remove(&window);
                 self.release_anchor(handle);
                 self.release_window_effects(handle, &window);

@@ -624,7 +624,7 @@ pub(super) fn remove_child(
 
 /// Change a window flag via slot `0x74`. Release the lock before sending
 /// messages.
-fn change_flag(
+pub(super) fn change_flag(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     handle: u32,

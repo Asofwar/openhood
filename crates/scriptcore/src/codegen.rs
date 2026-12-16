@@ -675,6 +675,16 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UIManager", "UIManager_AddToTopWindowImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::windows::management::top_window(_arg0, _arg1, true);"),
+            ("ScriptCore.UIManager", "UIManager_RemoveFromTopWindowImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::windows::management::top_window(_arg0, _arg1, false);"),
+            ("ScriptCore.UIManager", "UIManager_RemoveChildImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::windows::management::remove_child(_arg0, _arg1);"),
+            ("ScriptCore.UIManager", "UIManager_DestroyAllChildrenImpl") => (Void, &[Scalar("u32")], "crate::windows::management::destroy_children(_arg0);"),
+            ("ScriptCore.UIManager", "UIManager_InitUserToolHelperImpl") => (Void, &[], "crate::windows::management::init_user_tool_helper();"),
+            ("ScriptCore.UIManager", "UIManager_BeginModalImpl") => (Scalar("i8"), &[Scalar("u32")], "i8::from(crate::windows::management::set_modal(_arg0, true))"),
+            ("ScriptCore.UIManager", "UIManager_EndModalImpl") => (Scalar("i8"), &[Scalar("u32")], "i8::from(crate::windows::management::set_modal(_arg0, false))"),
+            ("ScriptCore.UIManager", "UIManager_IsModalImpl") => (Scalar("i8"), &[Scalar("u32")], "i8::from(crate::windows::management::is_modal(_arg0))"),
+            ("ScriptCore.UIManager", "UIManager_IsCustomProxyControlImpl") => (Scalar("i8"), &[Scalar("u32")], "i8::from(crate::windows::management::is_custom_proxy(_arg0))"),
+            ("ScriptCore.UIManager", "UIManager_GetModalWindowImpl") => (Scalar("u32"), &[], "crate::windows::management::modal_window()"),
             ("ScriptCore.DebugDraw", "DebugDraw_DrawCircle") => (Void, &[AbiKind::Aggregate(12), Scalar("f32"), Scalar("u32")], "let _ = crate::debug_frame::circle(crate::native::read_vector3(_arg0.0), _arg1, _arg2, None);"),
             ("ScriptCore.DebugDraw", "DebugDraw_DrawCircleTimed") => (Scalar("u64"), &[AbiKind::Aggregate(12), Scalar("f32"), Scalar("u32"), Scalar("f32")], "crate::debug_frame::circle(crate::native::read_vector3(_arg0.0), _arg1, _arg2, Some(_arg3))"),
             ("ScriptCore.DebugDraw", "DebugDraw_DrawLine") => (Void, &[AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("u32")], "let _ = crate::debug_frame::line(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0), _arg2, None);"),
