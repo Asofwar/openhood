@@ -2,7 +2,7 @@
 //! user's design record. A preset id is not its current list index.
 use super::{objd, record_unimplemented, resolve, Tgi};
 use crate::resources::user_presets::{self, Preset};
-use std::{ffi::c_void, ptr};
+use std::{ffi::c_void, ptr, sync::Arc};
 
 const USER_ID: u32 = 0x0080_0000;
 
@@ -10,7 +10,7 @@ pub(super) struct List<'a> {
     embedded: &'a [u32],
     finish: Option<&'a objd::FinishProduct>,
     object_ids: bool,
-    user: &'a [Preset],
+    user: Arc<[Preset]>,
 }
 
 impl<'a> List<'a> {
@@ -269,7 +269,7 @@ mod tests {
             object_ids: true,
             finish: None,
             embedded: &[12, USER_ID | 3],
-            user: &user,
+            user: Arc::from(user),
         };
         assert_eq!(
             rows.ids().collect::<Vec<_>>(),
@@ -282,7 +282,7 @@ mod tests {
             object_ids: true,
             finish: None,
             embedded: &[],
-            user: &user,
+            user: rows.user.clone(),
         };
         assert_eq!(select_index(&no_default, 0), None);
         assert_eq!(rows.query(17, 0), 5);

@@ -34,7 +34,7 @@ pub(super) fn removed(folder: &str, name: &OsStr) -> bool {
     local(folder, name, true).is_some_and(|p| p.is_file())
 }
 
-pub(super) fn file(folder: &str, name: &OsStr) -> Option<PathBuf> {
+pub(crate) fn file(folder: &str, name: &OsStr) -> Option<PathBuf> {
     if !valid(name) || removed(folder, name) {
         return None;
     }
@@ -85,7 +85,7 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-pub(super) fn write(folder: &str, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write(folder: &str, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
     let _guard = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
     let path = local(folder, name, false).ok_or(io::ErrorKind::InvalidInput)?;
     let marker = local(folder, name, true).ok_or(io::ErrorKind::InvalidInput)?;
@@ -108,7 +108,7 @@ pub(super) fn hide(folder: &str, name: &OsStr) -> io::Result<()> {
     )
 }
 
-pub(super) fn remove(folder: &str, name: &OsStr) -> bool {
+pub(crate) fn remove(folder: &str, name: &OsStr) -> bool {
     let _guard = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(path) = file(folder, name) else {
         return false;

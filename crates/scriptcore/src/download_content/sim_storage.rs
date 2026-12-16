@@ -217,6 +217,9 @@ pub(super) fn resource(key: &Tgi) -> Option<Vec<u8>> {
     if let Some(value) = save_resource_scope::with_resource(key, |data| Ok(data.to_vec())).ok()? {
         return Some(value);
     }
+    if resources::user_presets::removed_color(*key) {
+        return None;
+    }
     let vfs = resources::player_vfs().ok()?;
     Some(vfs.read(&vfs.get(key)?).ok()?.into_owned())
 }

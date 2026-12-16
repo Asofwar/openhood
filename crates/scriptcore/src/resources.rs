@@ -466,6 +466,10 @@ fn with_installed_cas_resource<R>(key: Tgi, read: impl FnOnce(&[u8]) -> Result<R
     if let Some(data) = crate::download_content::source::saved_resource(key) {
         return read(&data);
     }
+    ensure!(
+        !user_presets::removed_color(key),
+        "removed color resource {key}"
+    );
     let vfs = player_vfs()?;
     let entry = vfs
         .get(&key)
@@ -632,7 +636,7 @@ pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
 }
 
 fn resource_packages(type_id: u32) -> Option<&'static Vfs> {
-    if matches!(type_id, types::CASP | types::SIMO) {
+    if matches!(type_id, types::CASP | types::SIMO) || user_presets::color_type(type_id) {
         return player_vfs().ok();
     }
     XML_RESOURCES.get().map(|resources| &resources.vfs)
@@ -644,7 +648,9 @@ pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
         return true;
     }
     (key.type_id != XML && save_resource_scope::contains(key))
-        || resource_packages(key.type_id).is_some_and(|packages| packages.get(key).is_some())
+        || user_presets::has_color(*key)
+        || (!user_presets::removed_color(*key)
+            && resource_packages(key.type_id).is_some_and(|packages| packages.get(key).is_some()))
 }
 
 pub(crate) fn read_saved_lot(lot_key: Tgi) -> Result<()> {
@@ -758,6 +764,10 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
         .flat_map(|vfs| vfs.iter_type(type_id))
         .map(|row| row.tgi())
         .collect();
+    if user_presets::color_type(type_id) {
+        keys.retain(|&k| !user_presets::removed_color(k));
+        keys.extend(user_presets::color_keys(type_id));
+    }
     if type_id != XML {
         keys.extend(save_resource_scope::keys_of_type(type_id));
     }

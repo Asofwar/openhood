@@ -1,4 +1,4 @@
-//! Read-only CAS part presets. The public list is indexed from zero, but
+//! CAS part presets. The public list is indexed from zero, but
 //! ownership queries resolve a persistent preset identifier.
 
 use std::{ffi::c_void, ptr::null_mut};
@@ -54,7 +54,7 @@ fn with_presets<R>(bytes: [u8; 16], read: impl FnOnce(Presets<'_>) -> R) -> Opti
     let part = casp::parse(&bytes).ok()?;
     Some(read(Presets {
         embedded: &part.presets,
-        user: user_presets::for_part(key),
+        user: &user_presets::for_part(key),
     }))
 }
 
@@ -82,6 +82,23 @@ pub(crate) fn id(key: [u8; 16], index: u32) -> u32 {
 
 pub(crate) fn is_user(key: [u8; 16], id: u32) -> bool {
     with_presets(key, |rows| rows.is_user(id)).unwrap_or_default()
+}
+
+pub(crate) fn add(key: [u8; 16], preset: Option<Vec<u16>>) -> u32 {
+    let Some(xml) = preset else { return 0 };
+    with_presets(key, |rows| {
+        let built_in = u32::try_from(rows.embedded.len()).ok()?;
+        let (_, index) = user_presets::append(managed_key(key), xml, 0, 0)?;
+        built_in.checked_add(index)
+    })
+    .flatten()
+    .unwrap_or(u32::MAX)
+}
+
+pub(crate) fn remove(key: [u8; 16], id: u32) {
+    if is_user(key, id) {
+        user_presets::remove(managed_key(key), id);
+    }
 }
 
 pub(crate) fn text(key: [u8; 16], index: u32) -> *mut c_void {

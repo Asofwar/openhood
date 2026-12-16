@@ -17,7 +17,7 @@ pub(crate) mod challenges;
 #[cfg(native_stubs)]
 mod directory;
 #[cfg(native_stubs)]
-mod disk;
+pub(crate) mod disk;
 #[cfg(native_stubs)]
 pub(crate) mod export_bin;
 #[cfg(native_stubs)]

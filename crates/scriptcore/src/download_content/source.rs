@@ -16,14 +16,14 @@ pub(crate) fn enabled() -> i8 {
     i8::from(*ENABLED)
 }
 
-pub(super) fn overlay() -> Option<PathBuf> {
+pub(crate) fn overlay() -> Option<PathBuf> {
     Some(
         PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SCRATCH").filter(|s| !s.is_empty())?)
             .join("content"),
     )
 }
 
-pub(super) fn directories(name: &str) -> impl Iterator<Item = PathBuf> + '_ {
+pub(crate) fn directories(name: &str) -> impl Iterator<Item = PathBuf> + '_ {
     [overlay(), launcher::profile()]
         .into_iter()
         .flatten()
@@ -133,6 +133,9 @@ pub(crate) fn saved_resource(key: Tgi) -> Option<Vec<u8>> {
     if let Some(bytes) = super::install::resource(key) {
         return Some(bytes);
     }
+    if let Some(bytes) = resources::user_presets::color(key) {
+        return Some(bytes);
+    }
     let path = SAVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -196,7 +199,7 @@ pub(crate) fn source(bytes: [u8; 16]) -> u32 {
     if super::install::contains(&key) {
         return 2;
     }
-    let mut local = save_resource_scope::contains(&key);
+    let mut local = save_resource_scope::contains(&key) || resources::user_presets::has_color(key);
     if let Ok(vfs) = resources::player_vfs() {
         if let Some(winner) = vfs.get(&key) {
             if let Some((_, label)) = vfs.source(&winner) {
@@ -208,7 +211,7 @@ pub(crate) fn source(bytes: [u8; 16]) -> u32 {
                 if label == "DCCache" || vfs.has_source(&key, |s| s == "DCCache").unwrap_or(false) {
                     return 2;
                 }
-                local = true;
+                local |= !resources::user_presets::removed_color(key);
             }
         }
     }
