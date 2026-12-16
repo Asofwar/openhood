@@ -111,11 +111,27 @@ impl Material {
     }
 
     fn transfer(&self) -> world::Channels {
-        let entries: BTreeMap<_, _> = self
+        let mut entries: BTreeMap<_, _> = self
             .programs
             .entries()
             .map(|p| (p.key, p.bytes.to_vec()))
             .collect();
+        // Locally edited fabrics are already separate Model resources.
+        // Persist other dependencies supplied by the VFS as inline programs,
+        // so this channel remains usable after an inventory transfer.
+        for program in self.programs.channels.values() {
+            let Some(recipe) = self.programs.resolved(program) else {
+                continue;
+            };
+            if recipe.embedded.iter().any(|entry| {
+                !entry.recipe.embedded.is_empty()
+                    || entry.key.is_some_and(|key| !entries.contains_key(&key))
+            }) {
+                if let Ok(bytes) = oh_formats::character_materials::encode_recipe(&recipe) {
+                    entries.insert(program.key, bytes);
+                }
+            }
+        }
         let channels = [DIFFUSE, SPECULAR].map(|hash| {
             let key = self.programs.channels.get(&hash)?.key;
             entries.contains_key(&key).then_some(key)

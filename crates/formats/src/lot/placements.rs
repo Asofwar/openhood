@@ -4,7 +4,7 @@ use oh_dbpf::Tgi;
 
 use super::{finite_float, read_inline_preset, table, CompositorPreset, Error, KeyTable, Reader};
 use crate::{
-    character_materials::{read_step, EmbeddedRecipe, Recipe, Step},
+    character_materials::{parse_recipe, read_step, EmbeddedRecipe, Recipe, Step},
     speedtree, types,
 };
 
@@ -198,6 +198,28 @@ pub struct Placement<'a> {
 }
 
 impl Placement<'_> {
+    /// The model's first auxiliary key names the diffuse output. Portable
+    /// programs can draw an image directly and need no multiplier pass.
+    /// Older compact programs may have no bound output and use the pass
+    /// signature below instead.
+    pub fn model_diffuse_recipe(
+        &self,
+        keys: &KeyTable<'_>,
+        rules: &BTreeMap<u32, Step>,
+    ) -> Result<Option<(Tgi, Recipe)>, Error> {
+        if let Some(key) = self.model_keys.and_then(|row| keys.keys.get(&row[1])) {
+            if let Some(&(_, raw)) = self.texture_recipes.iter().find(|(k, _)| k == key) {
+                if key.type_id == types::TXTC {
+                    if let Ok(mut recipe) = parse_recipe(raw) {
+                        self.attach_fabrics(&mut recipe, rules)?;
+                        return Ok(Some((*key, recipe)));
+                    }
+                }
+            }
+        }
+        self.diffuse_recipe(rules)
+    }
+
     /// Resolves the compact diffuse recipe and the fabrics referenced by its draw steps.
     /// The diffuse program is identified by the image pass that modulates the color atlas.
     pub fn diffuse_recipe(
@@ -209,40 +231,49 @@ impl Placement<'_> {
             if key.type_id != types::TXTC {
                 continue;
             }
-            let mut recipe = compact_recipe(raw, rules)?;
+            let mut recipe = compact_recipe(raw, rules).or_else(|_| parse_recipe(raw))?;
             if !recipe.steps.iter().any(is_diffuse_multiplier) {
                 continue;
             }
             if result.is_some() {
                 return Err(Error::Invalid("multiple object diffuse recipes"));
             }
-            let mut seen = BTreeSet::new();
-            for step in &recipe.steps {
-                if step.id != Some(0x0342_10a5) {
-                    continue;
-                }
-                let fabric_key = step
-                    .references
-                    .iter()
-                    .find(|reference| reference.property == 0xdcff_6d7b)
-                    .and_then(|reference| reference.key)
-                    .filter(|key| key.type_id == types::TXTF)
-                    .ok_or(Error::Invalid("object diffuse fabric reference"))?;
-                if seen.insert(fabric_key) {
-                    let (_, bytes) = self
-                        .texture_recipes
-                        .iter()
-                        .find(|(key, _)| *key == fabric_key)
-                        .ok_or(Error::Invalid("missing inline object fabric"))?;
-                    recipe.embedded.push(EmbeddedRecipe {
-                        key: Some(fabric_key),
-                        recipe: compact_recipe(bytes, rules)?,
-                    });
-                }
-            }
+            self.attach_fabrics(&mut recipe, rules)?;
             result = Some((key, recipe));
         }
         Ok(result)
+    }
+
+    fn attach_fabrics(
+        &self,
+        recipe: &mut Recipe,
+        rules: &BTreeMap<u32, Step>,
+    ) -> Result<(), Error> {
+        let mut seen: BTreeSet<_> = recipe.embedded.iter().filter_map(|v| v.key).collect();
+        for step in &recipe.steps {
+            if step.id != Some(0x0342_10a5) {
+                continue;
+            }
+            let fabric_key = step
+                .references
+                .iter()
+                .find(|reference| reference.property == 0xdcff_6d7b)
+                .and_then(|reference| reference.key)
+                .filter(|key| key.type_id == types::TXTF)
+                .ok_or(Error::Invalid("object diffuse fabric reference"))?;
+            if seen.insert(fabric_key) {
+                let (_, bytes) = self
+                    .texture_recipes
+                    .iter()
+                    .find(|(key, _)| *key == fabric_key)
+                    .ok_or(Error::Invalid("missing inline object fabric"))?;
+                recipe.embedded.push(EmbeddedRecipe {
+                    key: Some(fabric_key),
+                    recipe: compact_recipe(bytes, rules).or_else(|_| parse_recipe(bytes))?,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1365,6 +1396,31 @@ mod tests {
         assert_eq!(recipe.embedded[0].recipe.steps[0].id, Some(0x9cd1_269d));
         placement.texture_recipes.remove(1);
         assert!(placement.diffuse_recipe(&rules).is_err());
+        // A newly saved model may use complete property streams instead of
+        // compact rule IDs. Its assigned diffuse channel wins even when it
+        // has no multiplier or the first TXTC is the specular channel.
+        let portable =
+            crate::character_materials::encode_recipe(&compact_recipe(&second, &rules).unwrap())
+                .unwrap();
+        let fabric_data =
+            crate::character_materials::encode_recipe(&compact_recipe(&nested, &rules).unwrap())
+                .unwrap();
+        let mut keys = keys;
+        keys.keys.insert(9, diffuse);
+        placement.model_keys = Some([1, 9, 2]);
+        placement.texture_recipes = vec![
+            (specular, &first),
+            (diffuse, &portable),
+            (fabric, &fabric_data),
+        ];
+        let (bound, program) = placement
+            .model_diffuse_recipe(&keys, &rules)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound, diffuse);
+        assert_eq!(program.steps[0].id, Some(0x0342_10a5));
+        assert_eq!(program.embedded[0].key, Some(fabric));
+        assert_eq!(program.embedded[0].recipe.steps[0].id, Some(0x9cd1_269d));
         for len in 0..first.len() {
             assert!(compact_recipe(&first[..len], &rules).is_err());
         }

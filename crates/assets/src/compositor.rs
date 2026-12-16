@@ -481,6 +481,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multiplier_precedes_template_dimensions_and_mask() {
+        use oh_formats::character_materials::{PropertyReference, StepParameter};
+        let texture = |instance| Tgi {
+            type_id: 0x00b2_d882,
+            group: 0,
+            instance,
+        };
+        let image = |size| Raster {
+            size,
+            data: vec![0; (size[0] * size[1] * 4) as usize],
+        };
+        let images = BTreeMap::from([(texture(1), image([8, 4])), (texture(2), image([4, 2]))]);
+        let property = |property, value: u32| StepParameter {
+            property,
+            encoding: 3,
+            value: value.to_le_bytes().to_vec(),
+        };
+        let source = |id, key, parameters| Step {
+            id: Some(id),
+            parameters,
+            references: vec![PropertyReference {
+                property: IMAGE_KEY,
+                key: Some(key),
+            }],
+        };
+        let mut recipe = Recipe {
+            version: 8,
+            part_type: 4,
+            pattern_size: 0,
+            steps: vec![source(CHANNEL_SELECT, texture(2), vec![])],
+            embedded: vec![],
+        };
+        assert_eq!(atlas_size(&recipe, &images, None).unwrap(), [4, 2]);
+        assert_eq!(atlas_size(&recipe, &images, Some([6, 3])).unwrap(), [6, 3]);
+        recipe.steps.push(source(
+            DRAW_IMAGE,
+            texture(1),
+            vec![property(SOURCE_BLEND, 8), property(DESTINATION_BLEND, 2)],
+        ));
+        assert_eq!(atlas_size(&recipe, &images, Some([6, 3])).unwrap(), [8, 4]);
+        recipe.steps.clear();
+        assert!(atlas_size(&recipe, &images, None).is_err());
+    }
+
+    #[test]
     fn partial_destination_clips_the_draw_and_uses_local_uv() {
         let mut target = Raster {
             size: [4, 1],

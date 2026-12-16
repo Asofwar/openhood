@@ -981,7 +981,7 @@ fn read_objects(
             }
         }
         if let Ok(rules) = &rules {
-            if let Ok(Some((key, recipe))) = placement.diffuse_recipe(rules) {
+            if let Ok(Some((key, recipe))) = placement.model_diffuse_recipe(&keys, rules) {
                 recipes.recipes.entry(key).or_insert(recipe);
                 recipes.diffuse.insert(index, key);
             }

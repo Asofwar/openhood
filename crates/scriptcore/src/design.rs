@@ -144,11 +144,13 @@ impl Editor {
         }
         let dirty = std::mem::take(&mut self.dirty);
         let all = dirty.contains(&u32::MAX);
+        let finish = self.export || self.end.as_ref().is_some_and(|(save, _)| *save);
         let current = self.current();
         for (&id, program) in &self.programs.channels {
-            if !(all || dirty.contains(&id)) {
+            if !(all || dirty.contains(&id) || (finish && !self.built.contains_key(&id))) {
                 continue;
             }
+            self.built.remove(&id);
             if let Some(output) = self.programs.render(program) {
                 if current != 0 && id == DIFFUSE {
                     materials::show(current, output.clone());
@@ -290,10 +292,18 @@ pub(crate) fn set_program(id: u32, data: &[u8], fabric: bool) {
         if state.programs.reserve(id).is_none() {
             return;
         }
-        state.programs.pattern(id, data);
+        if !state.programs.pattern(id, data) {
+            return;
+        }
+        // A pattern may be a dependency of several channels. Retain the
+        // visible preview until the new frame is complete, but never attach
+        // an older frame to an export or a newly committed recipe.
+        state.built.clear();
     } else {
+        state.built.remove(&id);
         state.programs.channel(id, data);
     }
+    state.exports.clear();
     state.processing = true;
 }
 

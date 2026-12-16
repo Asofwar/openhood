@@ -17,6 +17,7 @@ pub(super) struct Directory {
     rules: Vec<u8>,
     ids: BTreeMap<u16, Vec<u8>>,
     preset_ids: BTreeSet<u16>,
+    counted_empty: bool,
     rule_ids: BTreeMap<Vec<u8>, u32>,
     used: BTreeSet<u32>,
 }
@@ -34,11 +35,27 @@ impl Directory {
             let payload = bytes
                 .get(offset + 2..end)
                 .context("short compositor program")?;
-            ids.insert(entry.external_ordinal, payload.to_owned());
+            ensure!(
+                ids.insert(entry.external_ordinal, payload.to_owned())
+                    .is_none(),
+                "duplicate construction program ordinal"
+            );
             offset = end;
         }
         let marker = word(bytes, 4)? as usize;
-        let preset_ids = originals.iter().map(|p| p.external_ordinal).collect();
+        let preset_ids: BTreeSet<_> = originals.iter().map(|p| p.external_ordinal).collect();
+        ensure!(
+            preset_ids.len() == originals.len(),
+            "duplicate construction preset ordinal"
+        );
+        let counted_empty = originals
+            .iter()
+            .any(|p| p.flags == 2 && p.material.is_empty())
+            && originals
+                .iter()
+                .map(|p| 15 + p.material.len() + 2 * p.references.len())
+                .sum::<usize>()
+                == marker - offset - 4;
         let by_key: BTreeMap<_, _> = keys.keys.iter().map(|(&i, &key)| (key, i)).collect();
         let mut rule_ids = BTreeMap::new();
         for (&id, rule) in &rules {
@@ -54,6 +71,7 @@ impl Directory {
             rules: bytes[marker + 12..].to_vec(),
             ids,
             preset_ids,
+            counted_empty,
             rule_ids,
             used: rules.keys().copied().collect(),
         })
@@ -138,6 +156,9 @@ impl Directory {
                 for value in [2u32, 2, 0] {
                     self.presets.extend(value.to_le_bytes());
                 }
+                if self.counted_empty {
+                    self.presets.push(0);
+                }
             } else {
                 let flags = materials::material_subsort(material.key).unwrap_or(material.subsort);
                 let (body, refs) = materials::inline_xml(&material.xml, flags)?;
@@ -163,5 +184,107 @@ impl Directory {
         out.extend(count(self.used.len())?);
         out.extend(self.rules);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_formats::{
+        character_materials::{PropertyReference, Step},
+        types,
+    };
+
+    fn empty_directory() -> Vec<u8> {
+        [5u32, 16, 0, 0, 2, 4, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn reused_pattern_id_does_not_recolor_an_earlier_surface() {
+        let table = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut keys = Keys::read(&table).unwrap();
+        let mut directory = Directory::read(&empty_directory(), &table).unwrap();
+        let pattern = Tgi {
+            type_id: types::TXTF,
+            instance: 5,
+            ..EMPTY
+        };
+        let image = |instance| Tgi {
+            type_id: types::DDS,
+            instance,
+            ..EMPTY
+        };
+        let recipe = |source| Recipe {
+            version: 8,
+            pattern_size: 4,
+            part_type: 4,
+            embedded: vec![],
+            steps: vec![Step {
+                id: Some(0xa152_00b1),
+                parameters: vec![],
+                references: vec![PropertyReference {
+                    property: 0xf6cc_8471,
+                    key: Some(source),
+                }],
+            }],
+        };
+
+        let first = directory
+            .program(&mut keys, pattern, &recipe(image(6)))
+            .unwrap();
+        let second = directory
+            .program(&mut keys, pattern, &recipe(image(7)))
+            .unwrap();
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+        assert_eq!(
+            first,
+            directory
+                .program(&mut keys, pattern, &recipe(image(6)))
+                .unwrap()
+        );
+
+        let data = directory.finish().unwrap();
+        let table = keys.finish().unwrap();
+        let parsed = lot::parse_key_table(&table).unwrap();
+        let rules = lot::parse_compositor_rules(&data, &parsed).unwrap();
+        let programs = lot::parse_compositor(&data).unwrap().entries;
+        assert_eq!(programs.len(), 2);
+        for (index, (key, ordinal)) in [first, second].into_iter().enumerate() {
+            let program = &programs[index];
+            assert_eq!(program.external_ordinal, ordinal);
+            assert_eq!(parsed.keys[&ordinal], key);
+            let rule = &rules[&program.rules[0]];
+            assert_eq!(rule.references[0].key, Some(image(6 + index as u64)));
+        }
+        // Loading and writing the same directory again preserves raw bytes.
+        assert_eq!(
+            Directory::read(&data, &table).unwrap().finish().unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn empty_preset_layout_is_preserved_across_loads() {
+        let keys = [3, 0, 0, 0, 0, 0, 0];
+        for counted in [false, true] {
+            let mut data = empty_directory();
+            let mut item = 1u16.to_le_bytes().to_vec();
+            for value in [2u32, 2, 0] {
+                item.extend(value.to_le_bytes());
+            }
+            if counted {
+                item.push(0);
+            }
+            data[4..8].copy_from_slice(&((16 + item.len()) as u32).to_le_bytes());
+            data[12..16].copy_from_slice(&1u32.to_le_bytes());
+            data.splice(16..16, item);
+            let directory = Directory::read(&data, &keys).unwrap();
+            assert_eq!(directory.counted_empty, counted);
+            assert_eq!(directory.finish().unwrap(), data);
+        }
     }
 }

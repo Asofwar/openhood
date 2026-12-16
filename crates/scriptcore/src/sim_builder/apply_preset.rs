@@ -29,8 +29,9 @@ pub(crate) fn design_programs(
     xml: &[u16],
     mut allocate: impl FnMut() -> Option<Tgi>,
 ) -> Option<Vec<(u32, Option<Tgi>, Recipe)>> {
+    let vfs = resources::player_vfs().ok()?;
     let template = Template::read(xml, &|key| {
-        let bytes = resources::read_installed_resource(key).ok()?;
+        let bytes = vfs.read(&vfs.get(&key)?).ok()?;
         parse_comp(&bytes).ok()
     })?;
     let keys: BTreeMap<_, _> = template
