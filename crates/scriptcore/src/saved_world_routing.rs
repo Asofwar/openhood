@@ -30,6 +30,8 @@ use shape_spaces::LotShapeSpaces;
 pub(crate) use walk::tests::fixture as routing_fixture;
 
 pub(crate) struct SavedWorldRouting {
+    /// Lots whose ground or registered shapes changed since the last world build.
+    pub(crate) dirty_lots: std::collections::BTreeSet<u64>,
     /// Prepared once the saved package provides object footprints and slots.
     pub(crate) grid: crate::route_search::planner::world_grid::WorldGrid,
     pub(crate) graph: world_routing::Graph,
@@ -448,6 +450,7 @@ impl SavedWorldRouting {
             "saved lots are missing routing locations"
         );
         Ok(Self {
+            dirty_lots: Default::default(),
             grid: Default::default(),
             stairs: stairs::read(saved),
             rails: rails::Rails::load(saved, installed, &terrain),

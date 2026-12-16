@@ -82,9 +82,25 @@ impl PortalEdits {
         lot: u64,
         current: super::planner::connectivity::LotConnectivity,
     ) {
-        let edits = self.lots.entry(lot).or_default();
-        edits.rebuilt = Some(Box::new(current));
+        self.publish(lot, current);
         self.editing = None;
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn pending(&self) -> impl Iterator<Item = u64> + '_ {
+        self.lots
+            .iter()
+            .filter_map(|(&id, edits)| edits.rebuilt.is_none().then_some(id))
+    }
+
+    /// Publishing a world rebuild does not end a Build/Buy session.
+    #[cfg(native_stubs)]
+    pub(crate) fn publish(
+        &mut self,
+        lot: u64,
+        current: super::planner::connectivity::LotConnectivity,
+    ) {
+        self.lots.entry(lot).or_default().rebuilt = Some(Box::new(current));
     }
 
     pub(crate) fn add(

@@ -677,6 +677,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ArePointsConnectedByLand") => (Scalar("i8"), &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::terrain::connected(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0)))"),
+            ("ScriptCore.World", "World_BuildRoutingDataImpl") => (Void, &[], "crate::saved_native_reader::terrain::build()"),
             ("ScriptCore.CASUtils", "CASUtils_FrameAllImpl") => (Void, &[Scalar("u32"), Pointer], "crate::windows::scene::frame(_arg0, crate::sim_frame::UI_FRAME_ALL, [[0.; 3]; 2]);"),
             ("ScriptCore.CASUtils", "CASUtils_FrameBoundImpl") => (Void, &[Scalar("u32"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Pointer], "crate::windows::scene::frame(_arg0, crate::sim_frame::UI_FRAME_BOUND, [crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0)]);"),
             ("ScriptCore.CASUtils", "CASUtils_FrameHeadImpl") => (Void, &[Scalar("u32"), Pointer], "crate::windows::scene::frame(_arg0, crate::sim_frame::UI_FRAME_HEAD, [[0.; 3]; 2]);"),

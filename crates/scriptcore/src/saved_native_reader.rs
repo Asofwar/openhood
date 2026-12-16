@@ -433,6 +433,8 @@ pub(crate) mod special_lot;
 #[cfg(native_stubs)]
 pub(crate) mod swarm;
 #[cfg(native_stubs)]
+pub(crate) mod terrain;
+#[cfg(native_stubs)]
 pub(crate) mod wall_placement;
 
 /// Resolved position, with lot zero for a known point outside all lots.
@@ -1029,10 +1031,7 @@ pub(crate) fn mark_routing_room(lot: u64, room: i32) {
 
 #[cfg(native_stubs)]
 pub(crate) fn finish_editor_routing() {
-    use crate::route_plan::Unsupported;
-    use crate::route_search::{
-        planner::connectivity::refresh_area, world::RouteFilter, SearchWorld,
-    };
+    use crate::route_search::{world::RouteFilter, SearchWorld};
     let Ok(mut readers) = READERS.lock() else {
         return;
     };
@@ -1044,18 +1043,7 @@ pub(crate) fn finish_editor_routing() {
     };
     let result = routes::obstruction::query_world(reader, RouteFilter::default(), |world| {
         world.world_failure()?;
-        let view = world.lot_portals(id, None).ok_or(Unsupported)?;
-        let mut lot = view.lot.connectivity.clone();
-        if !view.rebuild(&mut lot)? {
-            return Err(Unsupported);
-        }
-        for index in 0..lot.areas.len() {
-            let area = u16::try_from(index).map_err(|_| Unsupported)?;
-            if !refresh_area(&view, &mut lot, area)? {
-                return Err(Unsupported);
-            }
-        }
-        Ok(lot)
+        terrain::prepare_lot(world, id, false)
     });
     match result {
         Ok(lot) => reader.portal_edits.complete(id, lot),

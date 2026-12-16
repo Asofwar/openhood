@@ -148,6 +148,9 @@ impl SavedWorldRouting {
     }
 
     pub(super) fn invalidate_world_owner(&mut self, owner: u64) {
+        if let Some(source) = self.world_shapes.get(&owner) {
+            self.dirty_lots.insert(source.lot);
+        }
         if self.world_shapes.contains_key(&owner) || self.blockers.exterior_info(owner).is_some() {
             for bounds in self.blockers.released_bounds(owner) {
                 self.grid.clear_bounds(bounds);
@@ -165,6 +168,7 @@ impl SavedWorldRouting {
         let Some(source) = self.world_shapes.get(&owner) else {
             return true;
         };
+        self.dirty_lots.insert(source.lot);
         let Some(&placement) = self.lots.iter().find(|lot| lot.id() == source.lot) else {
             return false;
         };

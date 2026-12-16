@@ -164,6 +164,10 @@ fn edit(
     let edits = std::iter::once((ground_key, ground.clone()))
         .chain(water.as_ref().map(|w| (water_key, w.clone())));
     save_resource_scope::replace_grids(package, edits)?;
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    if let Some(routing) = &mut reader.routing {
+        routing.dirty_lots.insert(id);
+    }
     reader
         .routes
         .cache

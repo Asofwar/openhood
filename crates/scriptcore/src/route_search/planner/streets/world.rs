@@ -310,7 +310,7 @@ pub(crate) fn waypoints(
     )
 }
 
-fn nearest_component(
+pub(crate) fn nearest_component(
     world: &SavedSearchWorld<'_>,
     from: Point,
     to: Point,
