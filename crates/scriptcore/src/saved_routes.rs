@@ -16,6 +16,30 @@ pub(crate) mod progress;
 #[cfg(native_stubs)]
 pub(crate) mod selection;
 
+#[cfg(any(native_stubs, test))]
+fn remove_first(items: &mut Vec<u64>, id: u64) {
+    if let Some(index) = items.iter().position(|&item| item == id) {
+        items.remove(index);
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn ignored_objects(handle: u32, end_turn: bool) -> *mut core::ffi::c_void {
+    let Some(words) =
+        crate::saved_native_reader::with_route(handle, |route| route.ignored_words(end_turn))
+    else {
+        return core::ptr::null_mut();
+    };
+    crate::slots::allocate_words(&words).unwrap_or_else(|_| {
+        crate::saved_native_reader::record_unimplemented(if end_turn {
+            "Route_GetObjectsToIgnoreForRouteEndTurn"
+        } else {
+            "Route_GetObjectsToIgnoreForRoute"
+        });
+        core::ptr::null_mut()
+    })
+}
+
 /// A route registered by the loader or created by scripts. Its destination
 /// retains the same goal after the native save reader drops its reference.
 pub(crate) struct SavedRoute {
@@ -112,6 +136,53 @@ impl SavedRoute {
         if !ignored.contains(&owner) {
             ignored.push(owner);
         }
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn add_end_turn_ignore(&mut self, owner: u64) {
+        let list = &mut self.route.filter.trailing_list;
+        if !list.contains(&owner) {
+            list.push(owner);
+        }
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn clear_end_turn_ignore(&mut self) {
+        self.route.filter.trailing_list.clear();
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn remove_ignored_object(&mut self, owner: u64, end_turn: bool) {
+        let filter = &mut self.route.filter;
+        let items = if end_turn {
+            &mut filter.trailing_list
+        } else {
+            &mut filter.leading_lists[1]
+        };
+        remove_first(items, owner);
+    }
+
+    #[cfg(any(native_stubs, test))]
+    fn ignored_words(&self, end_turn: bool) -> Vec<u32> {
+        let filter = &self.route.filter;
+        let list = if end_turn {
+            &filter.trailing_list
+        } else {
+            &filter.leading_lists[1]
+        };
+        list.iter()
+            .flat_map(|&id| [id as u32, (id >> 32) as u32])
+            .collect()
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn allow_portal(&mut self, portal: u64) {
+        remove_first(&mut self.forbidden_portals, portal);
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn set_preferred_portal(&mut self, portal: u64) {
+        self.route.filter.trailing_object = portal;
     }
 
     #[cfg(any(native_stubs, test))]
@@ -435,6 +506,33 @@ pub(crate) mod tests {
         }
         assert_eq!(route.route.filter.leading_lists, [vec![9], vec![7, 3]]);
         assert_eq!(route.route.filter.trailing_list, [23]);
+    }
+
+    #[test]
+    fn removing_one_ignored_owner_preserves_order_duplicates_and_other_lists() {
+        let mut route = fixture(None);
+        route.route.filter.leading_lists[1] = vec![5, 4, 5, 2];
+        route.remove_ignored_object(5, false);
+        route.remove_ignored_object(999, false);
+        assert_eq!(route.ignored_words(false), [4, 0, 5, 0, 2, 0]);
+        for id in [23, 0, 0xdead_beef_1234_5678, 0] {
+            route.add_end_turn_ignore(id);
+        }
+        assert_eq!(
+            route.ignored_words(true),
+            [23, 0, 0, 0, 0x1234_5678, 0xdead_beef]
+        );
+        route.remove_ignored_object(23, true);
+        assert_eq!(route.ignored_words(true), [0, 0, 0x1234_5678, 0xdead_beef]);
+        route.clear_end_turn_ignore();
+        assert!(route.ignored_words(true).is_empty());
+        assert_eq!(route.route.filter.leading_lists[1], [4, 5, 2]);
+        route.forbid_portal(23);
+        route.forbid_portal(0);
+        route.set_preferred_portal(23);
+        route.allow_portal(23);
+        assert_eq!(route.forbidden_portals, [0]);
+        assert_eq!(route.route.filter.trailing_object, 23);
     }
 
     #[test]

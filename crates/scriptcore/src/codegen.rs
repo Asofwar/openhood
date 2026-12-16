@@ -175,6 +175,11 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | ("ScriptCore.CASUtils", "CASUtils_GetColorInfoBytesImpl")
                     | (
+                        "ScriptCore.Route",
+                        "Route_GetObjectsToIgnoreForRoute"
+                            | "Route_GetObjectsToIgnoreForRouteEndTurn"
+                    )
+                    | (
                         "ScriptCore.StreamHost",
                         "StreamHost_CreateFromBuffer"
                             | "StreamHost_ToArray"
@@ -267,6 +272,14 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Route", "Route_AddObjectToIgnoreForRouteEndTurn") => (Void, &[Scalar("u32"), Scalar("u64")], "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.add_end_turn_ignore(_arg1));"),
+            ("ScriptCore.Route", "Route_ClearObjectToIgnoreForRouteEndTurn") => (Void, &[Scalar("u32")], "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.clear_end_turn_ignore());"),
+            ("ScriptCore.Route", "Route_RemoveObjectToIgnoreForRoute") => (Void, &[Scalar("u32"), Scalar("u64")], "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.remove_ignored_object(_arg1, false));"),
+            ("ScriptCore.Route", "Route_RemoveObjectToIgnoreForRouteEndTurn") => (Void, &[Scalar("u32"), Scalar("u64")], "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.remove_ignored_object(_arg1, true));"),
+            ("ScriptCore.Route", "Route_RemoveObjectFromForbiddenPortalList") => (Void, &[Scalar("u32"), Scalar("u64")], "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.allow_portal(_arg1));"),
+            ("ScriptCore.Route", "Route_SetPreferredPortal") => (Void, &[Scalar("u32"), Scalar("u64")], "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.set_preferred_portal(_arg1));"),
+            ("ScriptCore.Route", "Route_GetObjectsToIgnoreForRoute") => (Pointer, &[Scalar("u32")], "crate::saved_routes::ignored_objects(_arg0, false)"),
+            ("ScriptCore.Route", "Route_GetObjectsToIgnoreForRouteEndTurn") => (Pointer, &[Scalar("u32")], "crate::saved_routes::ignored_objects(_arg0, true)"),
             ("ScriptCore.RouteEvent", "RouteEvent_CreateRouteEvent") => (Scalar("u32"), &[], "crate::saved_native_reader::route_events::create()"),
             ("ScriptCore.RouteEvent", "RouteEvent_DestroyRouteEvent") => (Void, &[Scalar("u32")], "crate::saved_native_reader::route_events::destroy(_arg0);"),
             ("ScriptCore.RouteEvent", "RouteEvent_GetRouteEventType") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::route_events::lookup(_arg0).map(|e| u32::from(e.kind)).unwrap_or_default()"),
@@ -7612,6 +7625,33 @@ mod tests {
         assert!(alias.contains(
             "crate::hair_color::extract(unsafe { crate::native::read_string(_arg0, usize::MAX) })"
         ));
+    }
+
+    #[test]
+    fn ignored_route_objects_require_an_array_alias_in_both_forms() {
+        for entry in [
+            "Route_GetObjectsToIgnoreForRoute",
+            "Route_GetObjectsToIgnoreForRouteEndTurn",
+        ] {
+            let mut declaration = import(0x0600_0800, "Sims3Common.dll", entry, "ptr");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.Route");
+            declaration["arguments"] = json!([{ "name": "handle", "kind": "u32" }]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert_eq!(generated.aliases.len(), 1);
+            let (direct, alias) = generated
+                .rust_source
+                .split_once(&format!(
+                    "#[export_name = {:?}]",
+                    generated.aliases[0].symbol
+                ))
+                .unwrap();
+            assert!(!direct.contains("saved_routes::ignored_objects("));
+            assert!(alias.contains(&format!(
+                "saved_routes::ignored_objects(_arg0, {})",
+                entry.ends_with("EndTurn")
+            )));
+        }
     }
 
     #[test]
