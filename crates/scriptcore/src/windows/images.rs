@@ -149,7 +149,7 @@ impl DrawableObject {
             images: BTreeMap::new(),
             children: Vec::new(),
             glow: None,
-            style: super::image_frame::DrawStyle::default(),
+            style: super::image_frame::DrawStyle::for_class(class),
             frame: (class == super::frame_border::CLASS).then(Box::default),
         }
     }

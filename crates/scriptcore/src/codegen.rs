@@ -4236,7 +4236,7 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_GetRectFloatPropertyImpl") => (
             Void,
             &[Scalar("u32"), Scalar("u32"), Pointer],
-            "match crate::windows::rect_float_property(_arg0, _arg1) { Some(rect) => unsafe { crate::windows::write_rect(_arg2, rect) }, None => crate::saved_native_reader::record_initialization_stub(\"UIManager_GetRectFloatPropertyImpl\") }",
+            "if !_arg2.is_null() { match crate::windows::rect_float_property(_arg0, _arg1) { Some(Some(rect)) => unsafe { crate::windows::write_rect(_arg2, rect) }, Some(None) => {}, None => crate::saved_native_reader::record_initialization_stub(\"UIManager_GetRectFloatPropertyImpl\") } }",
         ),
         ("ScriptCore.UIManager", "UIManager_RegisterEventImpl") => (
             Void,

@@ -283,7 +283,25 @@ fn grid_dimensions_notify_attached_windows_after_storing_the_float() {
         *sent.borrow(),
         [window_event(grid, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
     );
-    assert!(!set_float_with(&windows, &|_| {}, grid, 0x1234, 1.0));
+    // An unrelated key is a native no-op. An actual rectangle descriptor
+    // exists but cannot be initialized by this four-byte input.
+    assert!(set_float_with(
+        &windows,
+        &|_| panic!("missing field notified"),
+        grid,
+        0x1234,
+        1.0
+    ));
+    assert!(!lock(&windows).windows[&grid]
+        .properties
+        .contains_key(&0x1234));
+    assert!(!set_float_with(
+        &windows,
+        &|_| {},
+        grid,
+        GRID_CLIP_GUTTER_PROPERTY,
+        1.0
+    ));
 }
 
 #[test]

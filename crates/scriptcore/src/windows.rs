@@ -8,6 +8,7 @@ pub(crate) mod custom_music;
 pub(crate) mod cycling;
 pub(crate) mod debug_layout;
 mod effects;
+mod float_fields;
 pub(crate) mod frame_border;
 pub(crate) mod grid;
 mod hud;
@@ -1926,6 +1927,20 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                     value: PropertyValue::Rect([left, top, right, bottom]),
                 }),
                 Some(Frame::Borders {
+                    node: Some(node),
+                    property,
+                    sides,
+                }) => {
+                    if let Some(value) = float_fields::partial_border(&graph, node, property, sides)
+                    {
+                        graph.steps.push(LayoutStep::Field {
+                            node,
+                            property,
+                            value,
+                        });
+                    }
+                }
+                Some(Frame::Borders {
                     node: None,
                     property,
                     sides,
@@ -1937,8 +1952,11 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                                     sides.map(|v| v.filter(|n| n.is_finite()).unwrap_or(1.));
                             }
                         } else {
-                            drawable.style.area =
-                                sides.map(|n| n.filter(|v| v.is_finite()).unwrap_or_default());
+                            for (slot, side) in drawable.style.area.iter_mut().zip(sides) {
+                                if let Some(value) = side.filter(|n| n.is_finite()) {
+                                    *slot = value;
+                                }
+                            }
                         }
                     }
                 }
@@ -2970,31 +2988,17 @@ pub(crate) fn float_property(handle: u32, property: u32) -> Option<f32> {
 }
 
 fn float_property_with(registry: &WindowRegistry, handle: u32, property: u32) -> Option<f32> {
-    let Some(window) = registry.windows.get(&handle) else {
-        return match registry.effects.read(handle, property) {
-            Some(PropertyValue::Float(value)) => Some(value),
-            Some(_) => None,
-            None if registry.drawables.contains_key(&handle) => None,
-            None => Some(0.0),
-        };
-    };
-    match window.properties.get(&property) {
-        Some(PropertyValue::Float(value)) => Some(*value),
-        None if window.class == GRID_CLASS => match property {
-            grid::GRID_DEFAULT_COLUMN_WIDTH_PROPERTY => Some(100.0),
-            grid::GRID_DEFAULT_ROW_HEIGHT_PROPERTY => Some(20.0),
-            _ => None,
-        },
-        _ => None,
-    }
+    float_fields::scalar(registry, handle, property)
 }
 
 /// `UIManager_GetRectFloatPropertyImpl` reads a layout rectangle or `Borders`.
 /// `Area` returns the requested area (`+0x50`). Procedures such as
 /// `SimpleLayout` receive only the actual area (`+0x40`) in message `0xF` and
 /// adjust that copy.
-pub(crate) fn rect_float_property(handle: u32, property: u32) -> Option<[f32; 4]> {
-    lock(&WINDOWS).rect_field(handle, property)
+/// A known miss leaves the caller's rectangle untouched. Outer None means
+/// the class, width or source data is unsupported.
+pub(crate) fn rect_float_property(handle: u32, property: u32) -> Option<Option<[f32; 4]>> {
+    float_fields::rectangle(&lock(&WINDOWS), handle, property)
 }
 
 /// # Safety

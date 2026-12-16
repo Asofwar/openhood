@@ -351,30 +351,13 @@ fn set_float_with(
     property: u32,
     value: f32,
 ) -> bool {
-    let mut registry = lock(windows);
-    let value = PropertyValue::Float(value);
-    if !registry.windows.contains_key(&handle) {
-        return registry
-            .effects
-            .write(handle, property, value)
-            .unwrap_or_else(|| !registry.drawables.contains_key(&handle));
-    }
-    let Some(window) = registry.windows.get_mut(&handle) else {
-        return false;
-    };
-    if family(window) != Family::Grid
-        || !matches!(
-            property,
-            grid::GRID_DEFAULT_COLUMN_WIDTH_PROPERTY | grid::GRID_DEFAULT_ROW_HEIGHT_PROPERTY
-        )
-    {
-        return false;
-    }
-    window.properties.insert(property, value);
-    let mut sent = Vec::new();
-    field_changed(window, handle, Owner::DirtyLayout, &mut sent);
-    deliver(windows, registry, events, handle, sent);
-    true
+    float_fields::set(
+        windows,
+        events,
+        handle,
+        property,
+        PropertyValue::Float(value),
+    )
 }
 
 pub(crate) fn set_float_property(handle: u32, property: u32, value: f32) -> bool {
@@ -385,26 +368,18 @@ impl WindowRegistry {
     /// Outer None means an unmodelled class. An absent native field leaves
     /// the caller's vector untouched.
     fn vector2_float(&self, handle: u32, property: u32) -> Option<Option<[f32; 2]>> {
-        if let Some(window) = self.windows.get(&handle) {
-            return match window.properties.get(&property) {
-                Some(PropertyValue::Point(point)) => Some(Some(*point)),
-                _ => None,
-            };
-        }
-        match self.effects.read(handle, property) {
-            Some(PropertyValue::Point(point)) => Some(Some(point)),
-            Some(_) => None,
-            None if self.drawables.contains_key(&handle) => None,
-            None => Some(None),
-        }
+        float_fields::point(self, handle, property)
     }
 
+    #[cfg(test)]
     fn set_vector2_float(&mut self, handle: u32, property: u32, point: [f32; 2]) -> bool {
-        self.effects
-            .write(handle, property, PropertyValue::Point(point))
-            .unwrap_or_else(|| {
-                !self.windows.contains_key(&handle) && !self.drawables.contains_key(&handle)
-            })
+        float_fields::store(
+            self,
+            handle,
+            property,
+            PropertyValue::Point(point),
+            &mut Vec::new(),
+        )
     }
 }
 
@@ -418,7 +393,13 @@ pub(crate) unsafe fn set_vector2_float_from(
     input: *const core::ffi::c_void,
 ) -> bool {
     input.is_null()
-        || lock(&WINDOWS).set_vector2_float(handle, property, unsafe { read_point(input) })
+        || float_fields::set(
+            &WINDOWS,
+            &send_to_script,
+            handle,
+            property,
+            PropertyValue::Point(unsafe { read_point(input) }),
+        )
 }
 
 /// # Safety
@@ -430,10 +411,13 @@ pub(crate) unsafe fn vector2_float_into(
     property: u32,
     output: *mut core::ffi::c_void,
 ) -> bool {
+    if output.is_null() {
+        return true;
+    }
     let Some(result) = lock(&WINDOWS).vector2_float(handle, property) else {
         return false;
     };
-    if let (Some(value), false) = (result, output.is_null()) {
+    if let Some(value) = result {
         unsafe { output.cast::<[f32; 2]>().write_unaligned(value) };
     }
     true

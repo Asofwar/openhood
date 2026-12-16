@@ -37,6 +37,7 @@ pub(super) struct DrawStyle {
     scale: [f32; 2],
     scale_type: u32,
     pub(super) area: [f32; 4],
+    bevel_width: f32,
     tiling: u32,
     pub(super) colors: [u32; 8],
     glow_type: u32,
@@ -52,6 +53,7 @@ impl Default for DrawStyle {
             scale: [1.; 2],
             scale_type: 1,
             area: [0.; 4],
+            bevel_width: 6.,
             tiling: 0,
             colors: [u32::MAX; 8],
             glow_type: 0,
@@ -72,6 +74,7 @@ impl DrawStyle {
         match (class, property) {
             (STANDARD, 0xef3c_000a) => self.scale_type = number(value)?,
             (STANDARD, 0xef3c_000b) => self.scale = point()?,
+            (STANDARD, 0x0f3c_000e) => self.bevel_width = scalar(text)?,
             (STANDARD, 0x0f3c_0010) => self.glow_type = number(value)?,
             (STANDARD, 0x0f3c_0012) => self.glow_scale = point()?,
             (STANDARD, 0x0f3c_0013) => self.glow_color = number(value)?,
@@ -586,6 +589,8 @@ pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option
         Ok(())
     })
 }
+
+mod float_fields;
 
 #[cfg(test)]
 mod tests;
