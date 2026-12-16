@@ -1,6 +1,7 @@
 use oh_dbpf::Tgi;
 
 use crate::{rcol, types};
+pub mod build;
 
 /// A malformed object catalog record or model link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -41,6 +42,7 @@ pub struct Object {
     pub product_set: u32,
     pub visible_in_world_builder: bool,
     pub levels: u32,
+    pub build: Option<build::BuildFields>,
     pub finish: Option<FinishProduct>,
     pub show_in_catalog: bool,
     /// Instance of the catalog thumbnail override, if the record specifies one.

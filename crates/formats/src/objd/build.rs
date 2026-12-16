@@ -1,0 +1,183 @@
+//! Catalog records for the build tools. Each class has its own header
+//! version and separate version thresholds for the key table and presets.
+use super::{common_product, design_xml, key_section, lookup, Error, Object, PresetXml, Reader};
+use crate::{catalog_foundation, catalog_wall, types};
+
+pub const FENCE: u32 = 0x0418_fe2a;
+pub const CURVE: u32 = 0x0a36_f07a;
+pub const SCULPT: u32 = 0x04b3_0669;
+pub const WATER: u32 = 0x060b_390c;
+pub const FIREPLACE: u32 = 0x04f3_cc01;
+pub const PAINT: u32 = catalog_wall::TERRAIN_BRUSH_TYPE;
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct BuildFields {
+    pub kind: u32,
+    pub subcategory: u32,
+    pub half_wall: bool,
+    pub diagonal: bool,
+    pub foundation_id: u32,
+}
+
+pub fn preset_section(kind: u32) -> Option<u32> {
+    Some(match kind {
+        types::OBJD => 1,
+        catalog_wall::FINISH_TYPE => 2,
+        FENCE => 4,
+        types::STAIR_STYLE => 5,
+        types::RAILING_STYLE => 6,
+        catalog_foundation::TYPE => 7,
+        _ => return None,
+    })
+}
+
+pub fn product(kind: u32, data: &[u8]) -> Result<Object, Error> {
+    read(kind, data, None)
+}
+pub fn presets_xml(kind: u32, data: &[u8]) -> Result<Vec<PresetXml>, Error> {
+    let mut designs = Vec::new();
+    read(kind, data, Some(&mut designs))?;
+    Ok(designs)
+}
+
+fn read(kind: u32, data: &[u8], mut designs: Option<&mut Vec<PresetXml>>) -> Result<Object, Error> {
+    let mut src = Reader(data);
+    let version = src.word()?;
+    let table_from = match kind {
+        catalog_wall::TYPE
+        | catalog_foundation::TYPE
+        | types::STAIR_STYLE
+        | types::RAILING_STYLE
+        | types::ROOF_STYLE
+        | FIREPLACE => 2,
+        types::ROOF_PATTERN => 3,
+        FENCE => 5,
+        CURVE => 1,
+        WATER | SCULPT | PAINT => u32::MAX,
+        _ => return Err(Error::Invalid("build product type")),
+    };
+    let (mut body, keys) = if version >= table_from {
+        key_section(src, false)?
+    } else {
+        (src, Vec::new())
+    };
+    let mut fields = BuildFields::default();
+    let has_presets = match kind {
+        catalog_foundation::TYPE if version >= 4 => {
+            fields.kind = body.word()?;
+            (7..=9).contains(&fields.kind)
+        }
+        FENCE => version >= 7,
+        types::STAIR_STYLE | types::RAILING_STYLE => version >= 3,
+        catalog_wall::TYPE | PAINT | WATER | SCULPT => {
+            body.skip(4)?;
+            false
+        }
+        _ => false,
+    };
+    let mut ids = Vec::new();
+    if has_presets {
+        for _ in 0..body.count()? {
+            body.skip(1)?;
+            let len = body.count()?;
+            let payload = body.take(len)?;
+            let id = body.word()?;
+            ids.push(id);
+            if let Some(rows) = &mut designs {
+                rows.push((id, design_xml(payload).ok()));
+            }
+        }
+    }
+    let mut object = common_product(&mut body, String::new())?;
+    object.preset_ids = ids;
+    match kind {
+        catalog_foundation::TYPE => {
+            if version < 4 {
+                fields.kind = body.word()?;
+            }
+            body.skip(match version {
+                0 | 1 => 64,
+                2 => 16,
+                _ => 20,
+            })?;
+            body.skip(8)?;
+            fields.subcategory = body.word()?;
+        }
+        FENCE => {
+            body.skip(if version < 5 { 48 } else { 12 })?;
+            body.skip(4 + usize::from(version >= 6) + usize::from(version >= 9))?;
+            let extra = if version >= 10 {
+                body.skip(1 + 16)?;
+                body.byte()? != 0
+            } else {
+                version == 8
+            };
+            if extra {
+                body.skip(1)?;
+                fields.half_wall = lookup(&keys, body.count()?)?.is_some();
+            }
+        }
+        types::ROOF_STYLE => {
+            fields.kind = body.word()?;
+            body.skip(if version < 2 { 36 } else { 12 })?;
+            fields.diagonal = body.word()? & 2 != 0;
+        }
+        PAINT if version >= 4 => {
+            body.skip(41 + 16 + 4)?;
+            fields.subcategory = body.word()?;
+        }
+        CURVE => {
+            body.skip(4 + 3 * 4)?;
+            fields.foundation_id =
+                lookup(&keys, body.count()?)?.map_or(0, |key| key.instance as u32);
+        }
+        _ => {}
+    }
+    object.build = Some(fields);
+    Ok(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefix() -> Vec<u8> {
+        let mut body = 15u32.to_le_bytes().to_vec();
+        body.extend([0; 16 + 2 + 12 + 1 + 29]);
+        body
+    }
+    fn keyed(body: Vec<u8>, version: u32) -> Vec<u8> {
+        let mut record = version.to_le_bytes().to_vec();
+        record.extend((body.len() as u32 + 4).to_le_bytes());
+        record.extend(4u32.to_le_bytes());
+        record.extend(body);
+        record.extend(0u32.to_le_bytes());
+        record
+    }
+    #[test]
+    fn deck_kind_precedes_designs_and_subcategory_follows_geometry() {
+        let mut body = Vec::new();
+        body.extend(7u32.to_le_bytes());
+        body.extend(1u32.to_le_bytes());
+        body.push(1);
+        body.extend(0u32.to_le_bytes());
+        body.extend(32u32.to_le_bytes());
+        body.extend(prefix());
+        body.extend([0; 28]);
+        body.extend(3u32.to_le_bytes());
+        let product = product(catalog_foundation::TYPE, &keyed(body, 4)).unwrap();
+        assert_eq!(product.preset_ids, [32]);
+        assert_eq!(product.build.unwrap().subcategory, 3);
+    }
+    #[test]
+    fn roof_orientation_depends_only_on_the_second_flag() {
+        let mut body = prefix();
+        body.extend([18u32, 0, 0, 0, 6].into_iter().flat_map(u32::to_le_bytes));
+        let roof = product(types::ROOF_STYLE, &keyed(body, 2))
+            .unwrap()
+            .build
+            .unwrap();
+        assert!(roof.diagonal);
+        assert_eq!(roof.kind, 18);
+    }
+}

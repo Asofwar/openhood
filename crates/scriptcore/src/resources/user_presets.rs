@@ -8,8 +8,6 @@ use oh_vfs::{ResourceRef, Vfs};
 
 const USER_PRESETS: u32 = 0x0591_b1af;
 const CAS_SECTION: u32 = 3;
-const OBJECT_SECTION: u32 = 1;
-const FINISH_SECTION: u32 = 2;
 
 pub(crate) struct Preset {
     pub(crate) id: u32,
@@ -20,9 +18,7 @@ pub(crate) struct Preset {
 
 struct Entry {
     resource: ResourceRef,
-    variants: OnceLock<Vec<Preset>>,
-    objects: OnceLock<Vec<Preset>>,
-    finishes: OnceLock<Vec<Preset>>,
+    sections: [OnceLock<Vec<Preset>>; 8],
 }
 
 struct Catalog<'a> {
@@ -39,9 +35,7 @@ impl<'a> Catalog<'a> {
                     resource.tgi(),
                     Entry {
                         resource,
-                        variants: OnceLock::new(),
-                        objects: OnceLock::new(),
-                        finishes: OnceLock::new(),
+                        sections: std::array::from_fn(|_| OnceLock::new()),
                     },
                 )
             })
@@ -68,10 +62,8 @@ impl<'a> Catalog<'a> {
         }) else {
             return &[];
         };
-        let cache = match section {
-            CAS_SECTION => &entry.variants,
-            FINISH_SECTION => &entry.finishes,
-            _ => &entry.objects,
+        let Some(cache) = entry.sections.get(section as usize) else {
+            return &[];
         };
         cache.get_or_init(|| {
             self.vfs
@@ -93,12 +85,11 @@ pub(super) fn for_part(key: Tgi) -> &'static [Preset] {
     installed().map_or(&[], |catalog| catalog.for_part(key))
 }
 
-pub(crate) fn for_finish(key: Tgi) -> &'static [Preset] {
-    installed().map_or(&[], |catalog| catalog.for_section(key, FINISH_SECTION))
-}
-
-pub(crate) fn for_object(key: Tgi) -> &'static [Preset] {
-    installed().map_or(&[], |catalog| catalog.for_section(key, OBJECT_SECTION))
+pub(crate) fn for_product(key: Tgi) -> &'static [Preset] {
+    let Some(section) = oh_formats::objd::build::preset_section(key.type_id) else {
+        return &[];
+    };
+    installed().map_or(&[], |catalog| catalog.for_section(key, section))
 }
 
 fn word(bytes: &mut &[u8]) -> Option<u32> {
@@ -206,9 +197,7 @@ mod tests {
         assert_eq!(presets[0].xml, [0xd834, 0]);
         assert_eq!(presets[0].subsort, u32::MAX);
         assert_eq!(presets[0].content_type, 1);
-        assert!(decode_section(&current(), OBJECT_SECTION)
-            .unwrap()
-            .is_empty());
+        assert!(decode_section(&current(), 1).unwrap().is_empty());
         assert_eq!(presets[1].id, 0x1234_abcd);
         assert_eq!(presets[1].xml, [0x03bb]);
     }

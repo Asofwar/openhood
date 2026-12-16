@@ -295,6 +295,148 @@ pub(crate) fn category(handle: u32, category: u32) -> u32 {
         .unwrap_or(0)
 }
 
+fn family(category: u32) -> Option<u32> {
+    use oh_formats::{catalog_foundation, catalog_wall, objd::build};
+    Some(match category {
+        0 => catalog_wall::TYPE,
+        3 => catalog_foundation::TYPE,
+        6 => types::ROOF_STYLE,
+        7 => types::ROOF_PATTERN,
+        8 | 26 => build::FENCE,
+        15 => build::SCULPT,
+        16 => types::STAIR_STYLE,
+        17 => types::RAILING_STYLE,
+        18 => build::PAINT,
+        19 => build::FIREPLACE,
+        23 => build::WATER,
+        31 | 32 => build::CURVE,
+        _ => return None,
+    })
+}
+
+fn structural(category: u32) -> Option<&'static [Product]> {
+    static STORE: [OnceLock<Vec<Product>>; 32] = [const { OnceLock::new() }; 32];
+    let ty = family(category)?;
+    let vfs = resources::catalog_index()?;
+    let slot = match category {
+        26 => 8,
+        32 => 31,
+        n => n,
+    };
+    Some(STORE[slot as usize].get_or_init(|| {
+        let mut items: Vec<_> = vfs
+            .iter_type(ty)
+            .filter_map(|r| {
+                let product = objd::build::product(ty, &vfs.read(&r).ok()?).ok()?;
+                Some(Product::new(r.tgi(), product))
+            })
+            .collect();
+        items.sort_by_key(|row| key_order(row.key));
+        items
+    }))
+}
+
+pub(super) fn lookup(category: u32, key: Tgi) -> Option<Product> {
+    let index = structural(category)?;
+    let result = index
+        .iter()
+        .find(|p| p.key == key)
+        .or_else(|| match category {
+            0 | 7 | 16..=19 => index.first(),
+            _ => None,
+        })?;
+    let fields = result.object.build?;
+    if matches!(category, 8 | 26) && fields.half_wall != (category == 26) {
+        return None;
+    }
+    Some(result.clone())
+}
+
+fn within(category: u32, all_fences: bool, product: &Product) -> bool {
+    let Some(fields) = product.object.build else {
+        return false;
+    };
+    match category {
+        8 if all_fences => true,
+        8 | 26 => fields.half_wall == (category == 26),
+        31 | 32 => {
+            fields.foundation_id != u32::MAX
+                && structural(3)
+                    .and_then(|rows| {
+                        rows.iter()
+                            .find(|p| p.key.instance as u32 == fields.foundation_id)
+                    })
+                    .and_then(|p| p.object.build)
+                    .is_some_and(|deck| deck.kind == if category == 31 { 3 } else { 6 })
+        }
+        _ => true,
+    }
+}
+
+pub(crate) fn list(category: u32, set: Option<u32>) -> *mut c_void {
+    if set == Some(0) || (set.is_some() && category > 20 && category != 23) {
+        return ptr::null_mut();
+    }
+    let rows = match category {
+        1 | 2 => surfaces(),
+        4 | 20 => objects(),
+        _ => structural(category),
+    };
+    let Some(rows) = rows else {
+        return ptr::null_mut();
+    };
+    let chosen = rows
+        .iter()
+        .filter(|p| {
+            if set.is_some_and(|v| p.object.product_set != v) {
+                return false;
+            }
+            match category {
+                1 | 2 => p
+                    .object
+                    .finish
+                    .as_ref()
+                    .is_some_and(|f| f.kind == 3 - category),
+                4 | 20 => (p.object.build_categories & 16 != 0) == (category == 20),
+                _ => within(category, set.is_some(), p),
+            }
+        })
+        .collect();
+    deliver(
+        chosen,
+        None,
+        category != 23,
+        if set.is_some() {
+            "UserToolUtils_GetProductSetImpl"
+        } else {
+            "UserToolUtils_GetProductListImpl"
+        },
+    )
+}
+
+pub(crate) fn special(category: u32, mask: u32, detail: i32) -> *mut c_void {
+    let Some(rows) = structural(category) else {
+        return ptr::null_mut();
+    };
+    let chosen = rows
+        .iter()
+        .filter(|p| {
+            p.object.build.is_some_and(|v| match category {
+                3 => v.kind == mask && (detail == -1 || v.subcategory == detail as u32),
+                6 => i32::from(v.diagonal) == detail,
+                18 => v.subcategory == mask,
+                _ => false,
+            })
+        })
+        .collect();
+    let name = match category {
+        3 => "UserToolUtils_GetDeckProductListByTypeImpl",
+        6 => "UserToolUtils_GetRoofProductListImpl",
+        _ => "UserToolUtils_GetTerrainProductListByCategoryImpl",
+    };
+    deliver(chosen, None, true, name)
+}
+
 pub(crate) fn filtered(filters: Filters) -> *mut c_void {
     let Some(entries) = objects() else {
         return ptr::null_mut();

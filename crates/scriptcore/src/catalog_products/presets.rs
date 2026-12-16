@@ -9,6 +9,7 @@ const USER_ID: u32 = 0x0080_0000;
 pub(super) struct List<'a> {
     embedded: &'a [u32],
     finish: Option<&'a objd::FinishProduct>,
+    object_ids: bool,
     user: &'a [Preset],
 }
 
@@ -17,11 +18,8 @@ impl<'a> List<'a> {
         Self {
             embedded: &object.preset_ids,
             finish: object.finish.as_ref(),
-            user: if object.finish.is_some() {
-                user_presets::for_finish(key)
-            } else {
-                user_presets::for_object(key)
-            },
+            user: user_presets::for_product(key),
+            object_ids: key.type_id == oh_formats::types::OBJD,
         }
     }
 
@@ -33,7 +31,7 @@ impl<'a> List<'a> {
     }
 
     pub(super) fn index(&self, id: u32) -> Option<usize> {
-        if self.finish.is_some() && id & USER_ID != 0 {
+        if !self.object_ids && id & USER_ID != 0 {
             return self
                 .user
                 .iter()
@@ -66,7 +64,7 @@ impl<'a> List<'a> {
                 .get(i)
                 .copied()
                 .or_else(|| user().map(|p| p.id))
-                .unwrap_or(if self.finish.is_some() { 0 } else { u32::MAX }),
+                .unwrap_or(if !self.object_ids { 0 } else { u32::MAX }),
             21 => user().map_or(0, |p| p.content_type),
             22 => self.finish.map_or(0, |f| {
                 f.presets
@@ -155,6 +153,8 @@ fn match_xml(product: &super::Product, input: &[u16], nearest: bool) -> anyhow::
         let data = crate::resources::read_installed_resource(product.key)?;
         if product.object.finish.is_some() {
             objd::finish_presets_xml(&data)?
+        } else if product.object.build.is_some() {
+            objd::build::presets_xml(product.key.type_id, &data)?
         } else {
             objd::object_presets_xml(&data)?
         }
@@ -266,6 +266,7 @@ mod tests {
         };
         let user = [item(1), item(USER_ID | 3), item(USER_ID | 4)];
         let rows = List {
+            object_ids: true,
             finish: None,
             embedded: &[12, USER_ID | 3],
             user: &user,
@@ -278,6 +279,7 @@ mod tests {
         assert_eq!(select_index(&rows, 0x09ff_ffff), Some(0));
         assert_eq!(select_index(&rows, 0x0980_0004), Some(4));
         let no_default = List {
+            object_ids: true,
             finish: None,
             embedded: &[],
             user: &user,

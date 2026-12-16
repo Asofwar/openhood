@@ -202,10 +202,6 @@ fn resolve(key: Tgi) -> Result<Option<Product>> {
 }
 
 pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32 {
-    if !matches!(category, 1 | 2 | OBJECT_PRODUCT | 20 | 25) {
-        record_unimplemented(GET);
-        return 0;
-    }
     let key = Tgi {
         type_id,
         group,
@@ -215,7 +211,8 @@ pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32
         1 => Ok(lists::surface_key(2, key)),
         2 => Ok(lists::surface_key(1, key)),
         25 => Ok(lists::surface_key(4, key)),
-        _ => resolve(key),
+        OBJECT_PRODUCT | 20 => resolve(key),
+        _ => Ok(lists::lookup(category, key)),
     };
     match result {
         Ok(None) => 0,
@@ -278,7 +275,7 @@ pub(crate) unsafe fn generic(
         4 => {
             products.live.remove(&handle);
         }
-        10..=14 | INSTANCE_NAME | 31 | 34 | 36 if object.finish.is_some() => {}
+        10..=14 | INSTANCE_NAME | 31 | 34 | 36 if key.type_id != types::OBJD => {}
         15 | 16 if object.finish.is_some() && !word.is_null() => {
             if let Some(finish) = &object.finish {
                 unsafe {
@@ -290,7 +287,7 @@ pub(crate) unsafe fn generic(
                 };
             }
         }
-        29 if object.finish.is_some() && !word.is_null() => unsafe {
+        29 if key.type_id != types::OBJD && !word.is_null() => unsafe {
             word.cast::<u32>().write_unaligned(1)
         },
         1 | 2 | INSTANCE_NAME => {
@@ -302,16 +299,24 @@ pub(crate) unsafe fn generic(
         }
         PRICE if !value.is_null() => {
             drop(products);
-            let price = charged_price(
-                object.price,
-                if object.finish.is_some() {
-                    1
-                } else {
-                    flags.build_categories
-                },
-                object.function_categories,
-                crate::user_tools::price_scales(),
-            );
+            let scales = crate::user_tools::price_scales();
+            let price = if matches!(
+                key.type_id,
+                objd::build::WATER | objd::build::SCULPT | objd::build::PAINT
+            ) {
+                scales.map_or(object.price, |s| object.price * s.build)
+            } else {
+                charged_price(
+                    object.price,
+                    if key.type_id == types::OBJD {
+                        flags.build_categories
+                    } else {
+                        1
+                    },
+                    object.function_categories,
+                    scales,
+                )
+            };
             unsafe { value.cast::<f32>().write_unaligned(price) };
         }
         6 if !value.is_null() => unsafe {
@@ -340,6 +345,14 @@ pub(crate) unsafe fn generic(
         }
         // Pattern-only getters leave output arguments intact on objects.
         15 | 16 => {}
+        25 | 27 if !word.is_null() => {
+            let bits = match (key.type_id, operation, object.build) {
+                (objd::build::PAINT, 25, Some(f)) => f.subcategory,
+                (types::ROOF_STYLE, 27, Some(f)) => u32::from((18..=29).contains(&f.kind)),
+                _ => 0,
+            };
+            unsafe { word.cast::<u32>().write_unaligned(bits) };
+        }
         _ if !word.is_null() => match product_word(operation, &object) {
             Some(bits) => unsafe { word.cast::<u32>().write_unaligned(bits) },
             None => record_unimplemented(GENERIC),
@@ -358,7 +371,7 @@ fn product_word(operation: u32, object: &objd::Object) -> Option<u32> {
         10 => object.room_categories,
         11 => object.function_categories,
         12 => object.build_categories,
-        25 | 27 => 0,
+
         28 => object.product_set,
         29 => object.levels,
         30 => u32::from(object.visible_in_world_builder),
