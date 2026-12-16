@@ -108,6 +108,8 @@ pub(crate) struct SavedWorldObject {
     /// Saved Footprint component state; `None` without the component or with an unknown key ordinal.
     #[cfg(native_stubs)]
     pub(crate) footprint: Option<crate::footprints::SavedFootprint>,
+    #[cfg(native_stubs)]
+    pub(crate) script_class: Option<std::sync::Arc<str>>,
     pub(crate) script: Option<SavedScriptLink>,
 }
 
@@ -438,6 +440,8 @@ fn join_placement(
         visual_state: placement.visual_state,
         #[cfg(native_stubs)]
         visual_state_flags: placement.visual_state_flags,
+        #[cfg(native_stubs)]
+        script_class: placement.script.map(|s| s.class_name.into()),
         #[cfg(native_stubs)]
         footprint: placement.footprint.and_then(|footprint| {
             let key = |ordinal| resolve_key(keys, ordinal).ok();

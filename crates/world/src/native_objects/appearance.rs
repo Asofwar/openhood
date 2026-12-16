@@ -660,6 +660,29 @@ impl NativeObjects {
         Some(changed)
     }
 
+    /// Copy model resources independently of transient visibility, scene
+    /// membership, shader switches, fades and inherited parent state.
+    pub fn copy_model_components(&mut self, source: u64, target: u64) {
+        let Some(entity) = self
+            .handle_for_guid(source)
+            .and_then(|id| self.entity_for_handle(id))
+        else {
+            return;
+        };
+        if let Some(original) = self.world.get::<Appearance>(entity).copied() {
+            let mut fresh =
+                Appearance::from_catalog(original.material.is_some(), original.visual.is_some());
+            fresh.material = original.material;
+            fresh.model_source = original.model_source;
+            fresh.saved_model_bounds = original.saved_model_bounds;
+            fresh.bounds_source = original.bounds_source;
+            self.restore_appearance(target, fresh);
+        }
+        if let Some(materials) = self.catalog_bindings(source).cloned() {
+            self.bind_catalog_materials(target, materials);
+        }
+    }
+
     pub fn restore_appearance(&mut self, owner: u64, appearance: Appearance) {
         self.bump_revision();
         let Some(handle) = self.handle_for_guid(owner) else {

@@ -46,6 +46,8 @@ struct AreaList {
 /// Both lists of a footprint component after its resources were read.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FootprintState {
+    /// Cloning rebuilds authored masks from the keys, even after a live edit.
+    pub(crate) resources: [Option<Tgi>; 2],
     pub(crate) registered: bool,
     pub(crate) angle: Option<f32>,
     lists: [AreaList; 2],
@@ -95,6 +97,7 @@ impl FootprintState {
         }
         Some(Self {
             registered: saved.registered,
+            resources: saved.resources,
             primary_present: placement.is_some(),
             angle: saved.angle,
             lists,

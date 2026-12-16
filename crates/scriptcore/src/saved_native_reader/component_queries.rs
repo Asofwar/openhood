@@ -81,6 +81,7 @@ impl AnimationTracks {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SavedComponents {
     pub(super) elevation: f32,
+    pub(super) script_class: Option<Arc<str>>,
     pub(super) tree: Option<Box<super::route_candidates::Tree>>,
     /// Present when the placement has an Animation component.
     animation: Option<AnimationTracks>,
@@ -91,6 +92,24 @@ pub(crate) struct SavedComponents {
 }
 
 impl SavedComponents {
+    // Component constructors run first. The copy only imports the rig's
+    // two creation options, the active Sim outfit and static resources.
+    pub(super) fn copy_for_clone(&self) -> Self {
+        let mut fresh = Self {
+            elevation: self.elevation,
+            tree: self.tree.clone(),
+            sim_outfit: self.sim_outfit,
+            ..Self::created_object(self.animation.is_some())
+        };
+        if let Some(flags) = self.animation_flags() {
+            fresh.apply_animation_options(
+                flags & RUNS_IN_REALTIME != 0,
+                flags & SIM_POSE_PROCESSING != 0,
+            );
+        }
+        fresh
+    }
+
     pub(super) fn created_object(animation: bool) -> Self {
         Self {
             animation: animation.then(AnimationTracks::default),
@@ -135,6 +154,7 @@ impl SavedComponents {
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
             delayed_outfit: object.delayed_outfit,
             elevation: object.elevation,
+            script_class: object.script_class.clone(),
             tree: object
                 .plants
                 .as_ref()
@@ -1266,6 +1286,28 @@ mod tests {
         object.set_scuba(true);
         object.clear_route_body();
         assert_eq!(object.animation_flags(), Some(8 | (1 << 17) | (1 << 19)));
+    }
+
+    #[test]
+    fn clone_does_not_inherit_tracks_or_deferred_swaps() {
+        let outfit = key_from_bytes([8; 16]);
+        let mut source = SavedComponents::created_sim(outfit, true);
+        source.apply_animation_options(true, true);
+        source.set_look_ats_hidden(true);
+        source
+            .animation_mut()
+            .unwrap()
+            .hold(17, key_from_bytes([9; 16]));
+        source.delayed_outfit = Some(key_from_bytes([7; 16]));
+        let copy = source.copy_for_clone();
+        assert_eq!(copy.sim_outfit, Some(Some(outfit)));
+        assert_eq!(copy.delayed_outfit, None);
+        assert_eq!(
+            copy.animation_flags(),
+            Some(8 | RUNS_IN_REALTIME | SIM_POSE_PROCESSING)
+        );
+        assert!(!copy.has_pose());
+        assert!(source.has_pose());
     }
 
     #[test]

@@ -330,6 +330,8 @@ pub(crate) mod map_tag;
 mod motion;
 #[cfg(native_stubs)]
 pub(crate) use motion::{set_object_forward, set_object_rotation, set_object_transform};
+#[cfg(native_stubs)]
+pub(crate) mod object_clone;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod outside_lot;
 #[cfg(native_stubs)]

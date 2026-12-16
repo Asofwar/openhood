@@ -77,6 +77,10 @@ impl State {
 struct Registry {
     owner: u32,
     nodes: BTreeMap<u64, State>,
+    /// Outstanding copies by destination. Only the initial worker result
+    /// flows to a copy. Swaps and cancellation stay local to each node.
+    #[cfg(native_stubs)]
+    copies: BTreeMap<u64, u64>,
     #[cfg(native_stubs)]
     delayed: BTreeMap<u64, swap::Replacement>,
     #[cfg(native_stubs)]
@@ -155,6 +159,8 @@ fn register(owner: u32, nodes: impl IntoIterator<Item = (u64, State)>) -> mpsc::
     let nodes = nodes.into_iter().collect();
     let (created, requests) = mpsc::channel();
     *MODELS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Registry {
+        #[cfg(native_stubs)]
+        copies: BTreeMap::new(),
         owner,
         nodes,
         #[cfg(native_stubs)]
@@ -192,19 +198,52 @@ pub(crate) fn add(owner: u32, sim: SavedSim) -> Result<()> {
     Ok(())
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn copy_node(owner: u32, source: u64, target: u64) -> Result<()> {
+    let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let registry = models
+        .as_mut()
+        .filter(|r| r.owner == owner)
+        .context("model world changed")?;
+    ensure!(
+        !registry.nodes.contains_key(&target),
+        "duplicate clone model"
+    );
+    let state = registry
+        .nodes
+        .get(&source)
+        .context("missing Sim model")?
+        .clone();
+    if matches!(state, State::Building) {
+        let worker = registry.copies.get(&source).copied().unwrap_or(source);
+        registry.copies.insert(target, worker);
+    }
+    registry.nodes.insert(target, state);
+    Ok(())
+}
+
 fn finish(owner: u32, guid: u64, state: State) {
     let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(node) = models
-        .as_mut()
-        .filter(|registry| registry.owner == owner)
-        .and_then(|registry| registry.nodes.get_mut(&guid))
-    {
-        // A direct scene assignment can supersede the initial worker
-        // before its queued load completes.
-        if matches!(node, State::Building) {
-            *node = state;
+    let Some(registry) = models.as_mut().filter(|r| r.owner == owner) else {
+        return;
+    };
+    let nodes = &mut registry.nodes;
+    let mut assign = |id: u64| {
+        if let Some(node) = nodes.get_mut(&id) {
+            if matches!(node, State::Building) {
+                *node = state.clone();
+            }
         }
-    }
+    };
+    assign(guid);
+    #[cfg(native_stubs)]
+    registry.copies.retain(|&target, worker| {
+        if *worker != guid {
+            return true;
+        }
+        assign(target);
+        false
+    });
 }
 
 /// Captures only selected nodes, in full GUID order. The caller already owns
@@ -294,6 +333,8 @@ pub(crate) fn forget(guid: u64) {
         .as_mut()
     {
         registry.nodes.remove(&guid);
+        #[cfg(native_stubs)]
+        registry.copies.remove(&guid);
         #[cfg(native_stubs)]
         {
             registry.delayed.remove(&guid);
@@ -539,6 +580,25 @@ pub(crate) mod tests {
             group: 0,
             instance,
         }
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn pending_copies_share_an_initial_result_after_the_original_is_released() -> Result<()> {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _requests = begin(58, [1]);
+        copy_node(58, 1, 2)?;
+        copy_node(58, 2, 3)?;
+        assert!(copy_node(59, 1, 4).is_err());
+        forget(1);
+        forget(2);
+        finish(58, 1, State::Failed);
+        assert_eq!(
+            snapshot(58, |id, s| Some((id, s.frame_status()))),
+            [(3, crate::sim_frame::FAILED)]
+        );
+        clear(58);
+        Ok(())
     }
 
     #[cfg(native_stubs)]

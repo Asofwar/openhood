@@ -330,6 +330,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Objects", "Objects_Clone") => (Scalar("u64"), &[Scalar("u64")], "crate::saved_native_reader::object_clone::clone_object(_arg0)"),
             ("ScriptCore.Simulator", "Simulator_CreateObjectImpl") => (Scalar("u64"), &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Pointer], "unsafe { crate::object_factory::create_from_buffer(_arg0,_arg1,_arg2,_arg3) }"),
             ("ScriptCore.DataFactory", "DataFactory_GetPrototypeResourceImpl") => (Pointer, &[Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::data_factory::prototype(_arg0,_arg1,_arg2)"),
             ("ScriptCore.DataFactory", "DataFactory_GetDataClassResourceImpl") => (Pointer, &[Pointer], "crate::data_factory::data_class(_arg0)"),

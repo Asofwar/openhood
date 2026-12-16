@@ -169,7 +169,13 @@ pub(crate) fn destroy(guid: u64) {
     }
 }
 
-fn remove_managed_proxy(guid: u64, entry: &'static str) {
+pub(crate) fn create_clone_proxy(guid: u64, script: &reader::CreatedScript) -> bool {
+    CALLBACKS.get().is_some_and(|callbacks| {
+        (callbacks.create)(guid, script.class_name.as_ptr(), script.class_name.len()) == 1
+    })
+}
+
+pub(crate) fn remove_managed_proxy(guid: u64, entry: &'static str) {
     if !CALLBACKS
         .get()
         .is_some_and(|callbacks| (callbacks.remove)(guid) == 1)
