@@ -78,7 +78,7 @@ impl Segments {
         index: usize,
         simple: bool,
     ) -> Result<Vec<[u32; 2]>, Unsupported> {
-        if !path.interest_segments.is_empty() {
+        if !path.interests.is_empty() {
             return Err(Unsupported);
         }
         let segment = path.nodes.get(index).ok_or(Unsupported)?.segment;

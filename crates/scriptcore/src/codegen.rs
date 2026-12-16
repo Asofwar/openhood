@@ -272,6 +272,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Route", "Route_GetNumInterestPoints") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::with_route(_arg0, |r| r.interest_count()).unwrap_or(0)"),
+            ("ScriptCore.Route", "Route_GetInterestPointAtIndex") => (AbiKind::Aggregate(64), &[Scalar("u32"), Scalar("u32")], "NativeAggregate64(crate::saved_native_reader::with_route(_arg0, |r| r.interest_point(_arg1)).unwrap_or([0; 64]))"),
             ("ScriptCore.Route", "Route_SetPathData") => (Void, &[Scalar("u32"), Pointer], "unsafe { crate::native::set_route_path_data(_arg0, _arg1) };"),
             ("ScriptCore.Route", "Route_SetPathEndOrientation") => (Void, &[Scalar("u32"), Scalar("u32"), AbiKind::Aggregate(64)], "crate::saved_native_reader::set_path_end_orientation(_arg0, _arg1, _arg2.0);"),
             ("ScriptCore.Route", "Route_Clone") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::create_routes::copy(_arg0, true)"),

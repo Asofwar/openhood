@@ -1,5 +1,8 @@
 use super::*;
-use crate::{route_search::planner::path::PathNode, saved_routes::tests::fixture};
+use crate::{
+    route_search::planner::path::{InterestPoint, PathNode},
+    saved_routes::tests::fixture,
+};
 use std::sync::Arc;
 
 fn route() -> SavedRoute {
@@ -37,6 +40,52 @@ fn route() -> SavedRoute {
     second.rotation = [0., 1., 0., 0.];
     route.plan.subpaths = Arc::from([path, second, RoutingPath::default()]);
     route
+}
+
+#[test]
+fn interest_queries_select_the_current_leg_and_pack_without_vector_padding() {
+    let mut route = route();
+    let point = InterestPoint {
+        kind: 12,
+        location: [1., 2., 3.],
+        source: [4., 5., 6.],
+        direction: [7., 8., 9.],
+        object: 0x8765_4321_1234_5678,
+        data: [10, 11],
+        segment: u32::MAX,
+        distance: 7.75,
+    };
+    Arc::make_mut(&mut route.plan.subpaths)[1].interests = vec![InterestPoint::on(5), point];
+    assert_eq!(route.interest_count(), 0);
+    assert_eq!(route.interest_point(0), [0; 64]);
+    route.set_loop_start(0);
+    route.plan.following = Some(1);
+    assert_eq!(route.interest_count(), 2);
+    let record = route.interest_point(1);
+    let expected = [
+        12u32,
+        1f32.to_bits(),
+        2f32.to_bits(),
+        3f32.to_bits(),
+        4f32.to_bits(),
+        5f32.to_bits(),
+        6f32.to_bits(),
+        7f32.to_bits(),
+        8f32.to_bits(),
+        9f32.to_bits(),
+        0x1234_5678,
+        0x8765_4321,
+        10,
+        11,
+        u32::MAX,
+        7.75f32.to_bits(),
+    ];
+    for (out, word) in record.chunks_exact(4).zip(expected) {
+        assert_eq!(out, word.to_le_bytes());
+    }
+    assert_eq!(route.interest_point(2), [0; 64]);
+    route.plan.following = None;
+    assert_eq!(route.interest_count(), 0);
 }
 
 #[test]
@@ -143,7 +192,7 @@ fn split_before_route_end_skips_shorter_tail_paths_without_moving_the_cursor() {
 fn group_before_end_counts_back_from_the_last_node_and_only_splits_on_request() {
     let mut route = route();
     let path = &mut Arc::make_mut(&mut route.plan.subpaths)[0];
-    path.interest_segments = vec![0, 1];
+    path.interests = vec![InterestPoint::on(0), InterestPoint::on(1)];
     for node in &mut path.nodes {
         node.flags = 0x3c;
     }
@@ -155,7 +204,7 @@ fn group_before_end_counts_back_from_the_last_node_and_only_splits_on_request() 
     assert_eq!(route.segment_before(None, 2., true), 1);
     assert_eq!(route.num_segments(), 3);
     let path = &route.plan.subpaths[0];
-    assert_eq!(path.interest_segments, [0, 2]);
+    assert_eq!(path.interests, [0, 2].map(InterestPoint::on));
     assert_eq!(path.length, original[0].length);
     assert_eq!(
         path.nodes
