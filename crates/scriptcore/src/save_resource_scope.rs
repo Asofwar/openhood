@@ -16,8 +16,6 @@ enum Resource {
 }
 
 struct SavedWorld {
-    #[cfg(native_stubs)]
-    next_inventory: u64,
     package: Arc<Package>,
     entries: HashMap<Tgi, usize>,
     #[cfg(native_stubs)]
@@ -108,8 +106,6 @@ pub(crate) fn mount_saved_world(
             .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
         ensure!(mounted.is_none(), "a saved world is already mounted");
         *mounted = Some(SavedWorld {
-            #[cfg(native_stubs)]
-            next_inventory: 1,
             package,
             entries,
             #[cfg(native_stubs)]
@@ -460,64 +456,6 @@ pub(crate) fn replace_grids(
         .collect::<Result<Vec<_>>>()?;
     world.package = Arc::new(previous.with_replacements(replacements)?);
     Ok(())
-}
-
-/// Select an unused inventory instance inside the same mount that supplied
-/// the dependencies. Publishing the directory last keeps readers atomic.
-#[cfg(native_stubs)]
-pub(crate) fn store_inventory(
-    owner: &Arc<Package>,
-    ty: u32,
-    bytes: Vec<u8>,
-    dependencies: std::collections::BTreeMap<Tgi, Vec<u8>>,
-) -> Option<u64> {
-    let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
-    let world = mounted
-        .as_mut()
-        .filter(|w| Arc::ptr_eq(&w.package, owner))?;
-    let mut key = Tgi {
-        type_id: ty,
-        group: 0,
-        instance: world.next_inventory,
-    };
-    while world.entries.contains_key(&key)
-        || world.imported.contains_key(&key)
-        || dependencies.contains_key(&key)
-    {
-        key.instance = key.instance.wrapping_add(1).max(1);
-        if key.instance == world.next_inventory {
-            return None;
-        }
-    }
-    world.next_inventory = key.instance.wrapping_add(1).max(1);
-    for (dependency, data) in dependencies {
-        if !world.entries.contains_key(&dependency) {
-            world
-                .imported
-                .entry(dependency)
-                .or_insert_with(|| Resource::Bytes(data.into()));
-        }
-    }
-    world.imported.insert(key, Resource::Bytes(bytes.into()));
-    Some(key.instance)
-}
-
-/// Drop a stored entry and its local references together. Installation,
-/// travel resources and retained Sim service handles are separate owners.
-#[cfg(native_stubs)]
-pub(crate) fn delete_content(owner: &Arc<Package>, resource: Tgi, local: &[Tgi]) -> bool {
-    let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(world) = mounted.as_mut().filter(|w| w.package.shares_backing(owner)) else {
-        return false;
-    };
-    if !world.entries.contains_key(&resource) && !world.imported.contains_key(&resource) {
-        return false;
-    }
-    for key in local.iter().chain(std::iter::once(&resource)) {
-        world.entries.remove(key);
-        world.imported.remove(key);
-    }
-    true
 }
 
 /// Remove only a key from the live travel database. In-flight reads own their data.

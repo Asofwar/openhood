@@ -1,7 +1,7 @@
-//! A world inventory has its own DBPF entry. Only local table members
+//! A transfer inventory has its own DBPF entry. Only local table members
 //! belong to it. Global catalog references survive deletion unchanged.
 
-use super::source::Reader;
+use super::{bins, source::Reader};
 use crate::save_resource_scope as scope;
 use oh_dbpf::Tgi;
 
@@ -28,16 +28,15 @@ fn dependencies(data: &[u8]) -> Option<Vec<Tgi>> {
 }
 
 pub(crate) fn delete(instance: u64) -> i8 {
-    let Some(owner) = scope::active_package().ok().flatten() else {
+    let resource = key(instance);
+    let mut bin = bins::scratch();
+    let Some(data) = bin.records.remove(&resource) else {
         return 0;
     };
-    let resource = key(instance);
-    let local = scope::with_resource(&resource, |data| Ok(dependencies(data)))
-        .ok()
-        .flatten()
-        .flatten()
-        .unwrap_or_default();
-    i8::from(scope::delete_content(&owner, resource, &local))
+    for key in dependencies(&data).unwrap_or_default() {
+        bin.records.remove(&key);
+    }
+    1
 }
 
 use super::{objects, sim_storage, streams::Transfer};
@@ -105,9 +104,6 @@ pub(crate) unsafe fn store(keys: *const c_void, ids: *const c_void, script: *con
     let Some(mut transfer) = (unsafe { Transfer::input(keys, ids, script) }) else {
         return 0;
     };
-    let Some(owner) = scope::active_package().ok().flatten() else {
-        return 0;
-    };
     let Some((tree, mut local, mut dependencies)) = objects::capture(&mut transfer) else {
         return 0;
     };
@@ -118,7 +114,13 @@ pub(crate) unsafe fn store(keys: *const c_void, ids: *const c_void, script: *con
     let _guard = sim_storage::EDIT
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    scope::store_inventory(&owner, INVENTORY, bytes, dependencies).unwrap_or(0)
+    let mut bin = bins::scratch();
+    let Some(key) = bin.inventory_key(INVENTORY, |k| dependencies.contains_key(k)) else {
+        return 0;
+    };
+    bin.add(dependencies);
+    bin.records.insert(key, bytes.into());
+    key.instance
 }
 
 /// # Safety
@@ -135,15 +137,15 @@ pub(crate) unsafe fn import(
     let Some(owner) = scope::active_package().ok().flatten() else {
         return 0;
     };
-    let Some(data) = scope::with_resource(&key(id), |bytes| Ok(bytes.to_vec()))
-        .ok()
-        .flatten()
-    else {
+    let Some(data) = bins::scratch().records.get(&key(id)).cloned() else {
         return 0;
     };
     let Some(mut record) = decode(&data) else {
         return 0;
     };
+    if bins::acquire(&owner, &record.local).is_none() {
+        return 0;
+    }
     let Some(created) =
         objects::restore(&owner, record.objects, &mut record.transfer, &record.local)
     else {
