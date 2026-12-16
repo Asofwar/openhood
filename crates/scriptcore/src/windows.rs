@@ -2683,38 +2683,28 @@ fn drawable_property_with(
     property: u32,
     index: u32,
 ) -> Option<u32> {
-    if handle == MAIN_WINDOW {
-        return None;
-    }
-    let field = if property == images::DRAWABLES {
-        if registry.drawables.get(&handle)?.class != images::MULTI_DRAWABLE {
-            return None;
+    let field = if registry.drawables.contains_key(&handle) {
+        let object = registry.drawable_object(handle)?;
+        if property != images::DRAWABLES || object.class != images::MULTI_DRAWABLE {
+            return images::known_drawable(object.class).then_some(0);
         }
         images::DrawableField::Child(index as usize)
     } else {
-        let window = registry.windows.get(&handle)?;
+        // The main window has the ordinary Window class. A released ID or
+        // another kind of handle cannot supply a drawable property.
+        let Some(window) = registry.windows.get(&handle) else {
+            return Some(0);
+        };
         if property != DRAWABLE_PROPERTY
             && !images::auxiliary_owners(property).contains(&window.class)
         {
-            return None;
+            return images::known_window(window.class).then_some(0);
         }
         if index != 0 {
             return Some(0);
         }
         if !window.properties.contains_key(&property) {
-            // Only these constructors have been verified to leave the field empty.
-            return matches!(
-                window.class,
-                WINDOW_CLASS
-                    | BUTTON_CLASS
-                    | SCROLLBAR_CLASS
-                    | TEXT_EDIT_CLASS
-                    | DIALOG_CLASS
-                    | COMBO_BOX_CLASS
-                    | 0x03aa_4138
-                    | 0x03aa_4148
-            )
-            .then_some(0);
+            return images::known_window(window.class).then_some(0);
         }
         images::DrawableField::Window(property)
     };
@@ -2815,7 +2805,7 @@ const READER_IMAGE_TYPES: [u32; 27] = [
 ];
 /// The UI image factory accepts DDS, PNG, JPEG and TGA.
 const FACTORY_IMAGE_TYPES: [u32; 4] = [0x00b2_d882, 0x2f7d_0004, 0x2f7d_0002, 0x2f7d_0006];
-/// The UI image loader builds this type without a resource.
+/// The UI image loader reads this type from the local featured image cache.
 const BUILT_IMAGE_TYPE: u32 = 0x0cc0_ec90;
 
 /// A new image or hit mask gets a handle from the window manager's table
@@ -2827,7 +2817,7 @@ fn image_handle(instance: u64, group: u32, type_id: u32, hit_mask: bool) -> Opti
         group,
         instance,
     };
-    if !crate::resources::image_resource_exists(&key)? {
+    if !images::readable(&key)? {
         return Some(0);
     }
     lock(&WINDOWS).register_image(ImageObject::from_key(key, hit_mask))
@@ -2839,26 +2829,18 @@ fn image_handle(instance: u64, group: u32, type_id: u32, hit_mask: bool) -> Opti
 /// during script execution. A missing resource returns 0 and an unknown result
 /// returns `None`.
 pub(crate) fn load_ui_image(instance: u64, group: u32, type_id: u32) -> Option<u32> {
-    if READER_IMAGE_TYPES.contains(&(type_id & !3)) || FACTORY_IMAGE_TYPES.contains(&type_id) {
+    if READER_IMAGE_TYPES.contains(&(type_id & !3))
+        || FACTORY_IMAGE_TYPES.contains(&type_id)
+        || type_id == BUILT_IMAGE_TYPE
+    {
         return image_handle(instance, group, type_id, false);
-    }
-    if type_id == BUILT_IMAGE_TYPE {
-        let key = Tgi {
-            type_id,
-            group,
-            instance,
-        };
-        if crate::download_content::featured::thumbnail_path(key).is_none() {
-            return Some(0);
-        }
-        return lock(&WINDOWS).register_image(ImageObject::from_key(key, false));
     }
     Some(0)
 }
 
-/// `UIManager_LoadUIHitMaskImpl` uses the hit mask factory for types
-/// `0x2F7D0000` through `0x2F7D0031`. A missing resource returns 0 and an
-/// unknown result returns `None`.
+/// `UIManager_LoadUIHitMaskImpl` uses the hit mask factory for both
+/// the UI image range and the wildcard type. The latter is accepted by the
+/// factory and still uses the original full key in the resource lookup.
 pub(crate) fn load_ui_hit_mask(instance: u64, group: u32, type_id: u32) -> Option<u32> {
     if hit_mask_type(type_id)? {
         return image_handle(instance, group, type_id, true);
@@ -2867,7 +2849,7 @@ pub(crate) fn load_ui_hit_mask(instance: u64, group: u32, type_id: u32) -> Optio
 }
 
 fn hit_mask_type(type_id: u32) -> Option<bool> {
-    (type_id != u32::MAX).then_some((0x2f7d_0000..0x2f7d_0032).contains(&type_id))
+    Some(type_id == u32::MAX || (0x2f7d_0000..0x2f7d_0032).contains(&type_id))
 }
 
 /// # Safety
@@ -4160,7 +4142,7 @@ mod tests {
         );
         assert_eq!(
             drawable_property_with(&mut registry, plain, 0x0f3a_c75f, 0),
-            None
+            Some(0)
         );
         assert_eq!(registry.allocate(), Some(first + 1));
         // The drawable answers its layout class, which `ImageDrawable`'s
@@ -4749,10 +4731,14 @@ mod tests {
 
     #[test]
     fn only_image_types_with_a_reader_load_images() {
+        assert_eq!(load_ui_image(0, 0, 0), Some(0));
+        assert_eq!(load_ui_hit_mask(0, 0, 0), Some(0));
         assert_eq!(load_ui_image(1, 0, 0x1234_5678), Some(0));
         assert_eq!(load_ui_image(1, 0, BUILT_IMAGE_TYPE), Some(0));
         assert_eq!(load_ui_hit_mask(1, 0, 0x2f7d_0032), Some(0));
-        assert_eq!(load_ui_hit_mask(1, 0, u32::MAX), None);
+        assert_eq!(hit_mask_type(0x2f7d_0000), Some(true));
+        assert_eq!(hit_mask_type(0x2f7d_0031), Some(true));
+        assert_eq!(hit_mask_type(u32::MAX), Some(true));
         // Without the game lookup the resource cannot be checked.
         if crate::resources::installed_resource_exists(&oh_dbpf::Tgi {
             type_id: 0x2f7d_0004,
@@ -4764,6 +4750,7 @@ mod tests {
             assert_eq!(load_ui_image(1, 0, 0x2f7d_0004), None);
             assert_eq!(load_ui_image(1, 0, 0x0580_a2b5), None);
             assert_eq!(load_ui_hit_mask(1, 0, 0x2f7d_0000), None);
+            assert_eq!(load_ui_hit_mask(1, 0, u32::MAX), None);
         }
     }
 

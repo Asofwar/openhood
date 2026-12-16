@@ -14,6 +14,8 @@ use crate::saved_native_reader::component_queries::{thumbnail_template, Thumbnai
 use crate::ui_image_frame::{UiImageV1, PRIVATE_THUMBNAIL};
 use crate::{resources, save_resource_scope};
 
+mod ui;
+
 const SIZES: Tgi = Tgi {
     type_id: 0x1f88_6ead,
     group: 0,
@@ -306,7 +308,6 @@ impl Request {
                 0x0233_c64c => 0x7461_adb0 + size,
                 _ => return None,
             },
-            types::MODL if key.group == 0x02c3_bdf7 => 0x7aed_2fc0 + size,
             0x0276_a838 | 0x02bd_69a0 => 0x56fe_4680 + size,
             0x436f_ee4c => 0xd84e_7fc4 + size,
             0x9a6b_ff0c | 0xf6a0_b710 | CUSTOM => key.type_id + size,
@@ -373,13 +374,24 @@ impl Thumbnail {
     }
 
     fn new(owner: u32, request: Request, sizes: &Sizes, replacement: Option<u64>) -> Option<Self> {
+        Self::with_keys(owner, request, sizes, |request, size| {
+            request.key(size, replacement)
+        })
+    }
+
+    fn with_keys(
+        owner: u32,
+        request: Request,
+        sizes: &Sizes,
+        resolve: impl Fn(&Request, u32) -> Option<Tgi>,
+    ) -> Option<Self> {
         if request.size > 3 {
             return None;
         }
         let mut variants = Vec::new();
         let extra = (0..4).filter(|size| request.additional_sizes & (1 << size) != 0);
         for size in std::iter::once(request.size).chain(extra) {
-            let key = request.key(size, replacement)?;
+            let key = resolve(&request, size)?;
             let extent = sizes.extent(key, size as usize);
             variants.push(Variant {
                 key,
@@ -584,8 +596,8 @@ impl WindowRegistry {
         let placeholder = image.request.placeholder;
         if placeholder != 0 {
             if matches!(
-                self.images.get(&placeholder)?.source,
-                ImageObject::HitMask(_)
+                self.images.get(&placeholder).map(|image| &image.source),
+                None | Some(ImageObject::HitMask(_))
             ) {
                 image.request.placeholder = 0;
             } else {
@@ -645,12 +657,17 @@ pub(crate) fn thumbnail_image(
     do_not_cache: bool,
     additional_sizes: u32,
 ) -> Option<u32> {
-    let Some(thumbnail) = prepare(Request {
+    // The primary size indexes a four-element table. Reject invalid enum
+    // values before converting them to an index or consulting the archives.
+    if !(0..=3).contains(&size) || !crate::thumbnail_manager::is_active() {
+        return Some(0);
+    }
+    let Some(thumbnail) = ui::prepare(Request {
         source: resources::managed_key(key),
         template,
         index,
         age_gender,
-        size: u32::try_from(size).ok()?,
+        size: size as u32,
         live_update,
         camera,
         technique,
@@ -690,9 +707,9 @@ pub(crate) fn thumbnail_image(
     Some(handle)
 }
 
-/// Shares template resolution, catalog replacements and outfit flags with
-/// ordinary UI requests. A missing subject is an ordinary null result.
-fn prepare(mut request: Request) -> Option<Option<Thumbnail>> {
+/// A missing template object is a completed lookup with a null result.
+/// A missing reader for a registered component remains an unresolved request.
+fn subject(mut request: Request) -> Option<Option<(u32, Request)>> {
     let (owner, template) = thumbnail_template(request.template)?;
     if !request.resolve(template) {
         return Some(None);
@@ -702,6 +719,13 @@ fn prepare(mut request: Request) -> Option<Option<Thumbnail>> {
             request.age_gender = flags;
         }
     }
+    Some(Some((owner, request)))
+}
+
+fn prepare(request: Request) -> Option<Option<Thumbnail>> {
+    let Some((owner, request)) = subject(request)? else {
+        return Some(None);
+    };
     let replacement = if request.source.type_id == types::OBJD {
         let mut catalog = request.source;
         catalog.group &= 0xff00_0000;
