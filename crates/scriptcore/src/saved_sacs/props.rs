@@ -80,6 +80,7 @@ impl<'a> Props<'a> {
             if let Some(old) = driver.release_role(actor) {
                 self.scene.retire_prop(old);
             }
+            driver.remember_walker(actor);
             driver.bindings.insert(actor, guid);
             driver.owned_props.insert(actor);
         }

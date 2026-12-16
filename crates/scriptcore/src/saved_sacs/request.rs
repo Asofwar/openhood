@@ -77,6 +77,7 @@ pub(super) struct Playback {
     destination: Option<Request>,
     returning: u32,
     queue: VecDeque<Request>,
+    control: u32,
     playing: bool,
     tracks: BTreeMap<(u64, u32), std::sync::Weak<ActiveClip>>,
     callbacks: Vec<(u32, Bridge)>,
@@ -101,6 +102,7 @@ impl Playback {
                 .iter()
                 .map(|&(state, flags)| Request { state, flags })
                 .collect(),
+            control: actor.control,
             playing: matches!(actor.control, 1..=3 | 7),
             callbacks: actor
                 .operations
@@ -197,13 +199,83 @@ impl SavedDriver {
         }
     }
 
+    /// Keep walker creation order, independent of hash order. A wildcard
+    /// pause returns on the first refusal, without rolling earlier roles back.
+    pub(super) fn remember_walker(&mut self, actor: u32) {
+        if !self.walkers.contains(&actor) {
+            self.walkers.push(actor);
+        }
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn can_pause(&self, actor: u32) -> bool {
+        actor == 0 || self.walkers.contains(&actor)
+    }
+
+    #[cfg(any(native_stubs, test))]
+    fn change_pause(&mut self, name: u32, pause: bool) -> bool {
+        let mut p = self.take_playback(name);
+        let accepted = !pause || p.control != 4;
+        if pause && accepted {
+            p.control = 6;
+            // Release the graph's link to the executing node. This is not
+            // an Animation.Stop: the controller still owns its current pose.
+            p.last_played = 0;
+            p.tracks.clear();
+            p.playing = false;
+        } else if !pause && p.control == 6 {
+            p.control = 0;
+            // A saved suspended actor can already be between two graph edges.
+            p.dirty |= (p.pending != 0 && self.pending_entry() != Some(name)
+                || p.destination.is_some())
+                && !p.destination.is_some_and(|r| r.flags & WAIT_BRIDGE != 0);
+        }
+        self.actors.insert(name, p);
+        accepted
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn set_paused(&mut self, name: u32, pause: bool) -> bool {
+        if name != 0 {
+            if !self.has_actor(name) {
+                return false;
+            }
+            self.remember_walker(name);
+            return self.change_pause(name, pause);
+        }
+        for index in 0..self.walkers.len() {
+            if !self.change_pause(self.walkers[index], pause) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn suspended(&self) -> bool {
+        self.actors.values().any(|p| p.control == 6)
+    }
+
+    pub(crate) fn pending_entry(&self) -> Option<u32> {
+        match &self.source {
+            DriverSource::Runtime { pending, .. } => pending.map(|entry| entry.actor),
+            DriverSource::Saved(_) => None,
+        }
+    }
+
+    pub(crate) fn entry_suspended(&self) -> bool {
+        self.pending_entry()
+            .and_then(|actor| self.actors.get(&actor))
+            .is_some_and(|p| p.control == 6)
+    }
+
     pub(crate) fn needs_update(&self) -> bool {
-        self.actors.values().any(|p| p.dirty)
+        self.actors.values().any(|p| p.dirty && p.control != 6)
     }
 
     pub(crate) fn ready(&self) -> bool {
         self.actors.values().any(|p| {
             p.dirty
+                && p.control != 6
                 && (!p.playing
                     || p.destination
                         .is_some_and(|r| r.flags & (INTERRUPT | NO_WAIT) != 0))
@@ -250,6 +322,7 @@ impl SavedDriver {
     }
 
     pub(super) fn select_entry_actor(&mut self, actor: u32, flags: u32) {
+        self.remember_walker(actor);
         if flags & SYNC == 0 {
             self.selected_actor = 0;
         } else if self.selected_actor == 0 {
@@ -340,6 +413,7 @@ impl SavedDriver {
             return -5;
         }
         let mut playback = self.take_playback(actor);
+        self.remember_walker(actor);
         let result = self.enqueue(actor, &mut playback, state, flags, out);
         self.actors.insert(actor, playback);
         result
@@ -480,7 +554,11 @@ impl SavedDriver {
         let mut ok = true;
         // Keep every other actor visible to decisions, even if it runs later.
         let mut start = Unbounded;
-        while let Some((&actor, _)) = self.actors.range((start, Unbounded)).find(|(_, p)| p.dirty) {
+        while let Some((&actor, _)) = self
+            .actors
+            .range((start, Unbounded))
+            .find(|(_, p)| p.dirty && p.control != 6)
+        {
             start = Excluded(actor);
             let mut playback = self.take_playback(actor);
             if !self.advance_actor(actor, &mut playback, out, scene) {

@@ -32,6 +32,29 @@ pub(crate) fn set_text(handle: u32, name: u32, value: Option<Vec<u16>>) {
     }
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn can_pause(handle: u32, actor: u32) -> i8 {
+    i8::from(super::with_driver(handle, |d| d.can_pause(actor)).unwrap_or(false))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn pause(handle: u32, actor: u32, pause: bool) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let Some(d) = driver(reader, handle) else {
+        return 0;
+    };
+    let accepted = d.set_paused(actor, pause);
+    if !pause && (d.needs_update() || d.pending_entry().is_some() && !d.entry_suspended()) {
+        schedule(reader, handle);
+    }
+    i8::from(accepted)
+}
+
 pub(super) fn random_stream() -> NativeRandom {
     #[cfg(native_stubs)]
     let seed = crate::random::configured_seed().unwrap_or_else(crate::random::clock_seed);
@@ -276,6 +299,9 @@ fn run_driver(
     let world = &reader.world;
     let live = |guid| world.handle_for_guid(guid).is_some();
     if !driver.needs_update() {
+        if driver.entry_suspended() || driver.pending_entry().is_none() && driver.suspended() {
+            return true;
+        }
         if driver.apply_initial_enter(live) {
             return true;
         }

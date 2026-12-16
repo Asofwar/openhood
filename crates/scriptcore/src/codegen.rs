@@ -662,6 +662,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.SACS", "SACS_CanPauseImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::sacs::can_pause(_arg0, _arg1)"),
+            ("ScriptCore.SACS", "SACS_PauseImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::sacs::pause(_arg0, _arg1, true)"),
+            ("ScriptCore.SACS", "SACS_ContinueImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "{ crate::saved_native_reader::sacs::pause(_arg0, _arg1, false); }"),
             ("ScriptCore.RouteManager", "RouteManager_GetPositionAndOrientationForRailPathImpl") => (Void, &[Scalar("u64"), Scalar("i32"), Scalar("i32"), Pointer, Pointer], "unsafe { crate::native::write_rail_pose(_arg0,_arg1,_arg2,_arg3,_arg4) }"),
             ("ScriptCore.RouteManager", "RouteManager_AddPoolPortals") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::refresh_slot_portals(_arg0,0)"),
             ("ScriptCore.RouteManager", "RouteManager_AddPlatformPortals") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::refresh_slot_portals(_arg0,4)"),

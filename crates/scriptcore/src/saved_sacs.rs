@@ -68,6 +68,7 @@ pub(crate) struct ActiveClip {
 /// Owned driver with independent live bindings and shared graph declarations.
 pub(crate) struct SavedDriver {
     actors: BTreeMap<u32, request::Playback>,
+    walkers: Vec<u32>,
     selected_actor: u32,
     source: DriverSource,
     graph: Arc<GraphDefinitions>,
@@ -109,6 +110,7 @@ impl SavedDriver {
         }
         Ok(Self {
             actors: BTreeMap::new(),
+            walkers: saved.actors.iter().map(|a| a.name).collect(),
             selected_actor: saved.selected_actor,
             owned_props: saved
                 .actors
@@ -146,6 +148,7 @@ impl SavedDriver {
     pub(crate) fn new_runtime(key: Tgi, graph: Arc<GraphDefinitions>, priority: i32) -> Self {
         Self {
             actors: BTreeMap::new(),
+            walkers: Vec::new(),
             selected_actor: 0,
             source: DriverSource::Runtime {
                 key,
@@ -312,6 +315,7 @@ impl SavedDriver {
             .collect();
         if let DriverSource::Runtime { active, clips, .. } = &mut self.source {
             *active = Some(entry);
+            self.actors.remove(&entry.actor);
             *clips = started;
         }
         true
@@ -330,6 +334,7 @@ impl SavedDriver {
                 self.actors.remove(&name);
                 retired = self.release_role(name);
             }
+            self.remember_walker(name);
             self.bindings.insert(name, object);
             if let DriverSource::Saved(saved) = &mut self.source {
                 if let Some(actor) = saved.actors.iter_mut().find(|actor| actor.name == name) {

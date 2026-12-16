@@ -1,6 +1,44 @@
 use super::*;
 use crate::saved_event_queues::{create, release, retain};
 
+#[test]
+fn pausing_a_role_only_materializes_it_on_the_mutating_path() {
+    let mut d = fixture();
+    assert!(d.can_pause(0));
+    assert!(!d.can_pause(23));
+    assert!(!d.set_paused(777, true));
+    assert!(d.set_paused(23, true));
+    assert!(d.can_pause(23));
+    assert!(d.set_paused(0, false));
+    assert!(!d.suspended());
+    assert!(d.set_paused(22, true));
+    assert_eq!(d.request(22, 3, NORMAL, &mut Frame::default()), 0);
+    assert!(!d.needs_update());
+    assert!(d.set_paused(22, false));
+    assert!(d.needs_update());
+    assert!(d.ready());
+}
+
+#[test]
+fn wildcard_pause_stops_at_the_first_blocked_walker_in_creation_order() {
+    let mut d = fixture();
+    d.set_actor(23, 123);
+    d.actors.insert(
+        23,
+        Playback {
+            control: 4,
+            ..Playback::default()
+        },
+    );
+    assert!(d.can_pause(23));
+    assert!(!d.set_paused(0, true));
+    assert_eq!(d.actors[&22].control, 6);
+    assert_eq!(d.actors[&23].control, 4);
+    assert!(d.set_paused(0, false));
+    assert_eq!(d.actors[&22].control, 0);
+    assert_eq!(d.actors[&23].control, 4);
+}
+
 fn state(flags: u32, successors: &[u32], nodes: Vec<Action>) -> State {
     State {
         flags,
