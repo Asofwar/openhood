@@ -458,6 +458,24 @@ pub(crate) fn replace_grids(
     Ok(())
 }
 
+/// Drop a stored entry and its local references together. Installation,
+/// travel resources and retained Sim service handles are separate owners.
+#[cfg(native_stubs)]
+pub(crate) fn delete_content(owner: &Arc<Package>, resource: Tgi, local: &[Tgi]) -> bool {
+    let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(world) = mounted.as_mut().filter(|w| w.package.shares_backing(owner)) else {
+        return false;
+    };
+    if !world.entries.contains_key(&resource) && !world.imported.contains_key(&resource) {
+        return false;
+    }
+    for key in local.iter().chain(std::iter::once(&resource)) {
+        world.entries.remove(key);
+        world.imported.remove(key);
+    }
+    true
+}
+
 /// Remove only a key from the live travel database. In-flight reads own their data.
 #[cfg(native_stubs)]
 pub(crate) fn delete_photo(key: &Tgi) -> bool {

@@ -13,6 +13,9 @@ mod disk;
 pub(crate) mod export_bin;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
+pub(crate) mod inventory;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
 pub(crate) mod launcher;
 mod package_info;
 #[cfg(native_stubs)]
