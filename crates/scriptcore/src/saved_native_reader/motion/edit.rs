@@ -6,6 +6,7 @@ use oh_world::native_objects::{rotate_vector, slot_rotation, NativeTransform};
 
 enum Edit {
     Matrix(NativeTransform),
+    Level(NativeTransform),
     Rotation([f32; 4]),
     Position([f32; 3]),
 }
@@ -72,10 +73,10 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     let relative = |pose| parent.map_or(pose, |frame| frame.compose_child(pose));
     let mut local = old;
     let changed = match edit {
-        Edit::Matrix(pose) => {
+        Edit::Matrix(pose) | Edit::Level(pose) => {
             local = relative(pose);
             local.parent = old.parent;
-            if let Some(at) = &mut location {
+            if let (Edit::Matrix(_), Some(at)) = (edit, &mut location) {
                 at.flags &= !0x80
             }
             matrix_changes(old, local)
@@ -138,6 +139,32 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     Some(())
 }
 
+fn levelled(pose: NativeTransform) -> Option<NativeTransform> {
+    let up = rotate_vector(pose.rotation, [0., 1., 0.]);
+    let [mut x, _, mut z] = rotate_vector(pose.rotation, [0., 0., 1.]);
+    if up[1] < 0. {
+        x = -x;
+        z = -z;
+    }
+    let normalized = |x: f32, z: f32| {
+        let r = crate::estimates::inverse_sqrt(z * z + x * x, 2);
+        [x * r, 0., z * r]
+    };
+    let forward = normalized(x, z);
+    let right = normalized(forward[2], -forward[0]);
+    let rotation = slot_rotation(right, [0., 1., 0.], forward);
+    rotation
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(NativeTransform { rotation, ..pose })
+}
+
+pub(in crate::saved_native_reader) fn level_pose(reader: &mut Reader, guid: u64) -> Option<()> {
+    let (old, reference) = reader.world.edit_frame(guid)?;
+    let current = reference.map_or(old, |frame| frame.compose_child(old));
+    apply(reader, guid, Edit::Level(levelled(current)?))
+}
+
 pub(crate) fn set_object_transform(guid: u64, bytes: [u8; 64]) {
     let Ok(mut readers) = READERS.lock() else {
         return;
@@ -180,6 +207,19 @@ pub(super) fn position(reader: &mut Reader, guid: u64, point: [f32; 3]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inverted_basis_levels_with_reversed_facing_and_unchanged_position() {
+        let pose = NativeTransform {
+            position: [7., 2., 9.],
+            rotation: [1., 0., 0., 0.],
+            parent: None,
+        };
+        let result = levelled(pose).unwrap();
+        assert_eq!(result.position, pose.position);
+        assert!((result.rotation[3] - 1.).abs() < 1.0e-5);
+        assert_eq!(rotate_vector(result.rotation, [0., 0., 1.]), [0., 0., 1.]);
+    }
+
     #[test]
     fn matrix_tolerance_tests_each_component_and_keeps_the_quaternion_sign() {
         let a = NativeTransform {

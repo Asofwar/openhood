@@ -253,6 +253,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ObjectResetBindPose") => (Void, &[Scalar("u64")], "crate::saved_native_reader::component_queries::reset_bind_pose(_arg0, false);"),
+            ("ScriptCore.World", "World_ObjectResetBindPoseWithRotation") => (Void, &[Scalar("u64")], "crate::saved_native_reader::component_queries::reset_bind_pose(_arg0, true);"),
+            ("ScriptCore.Animation", "Animation_EnableDisableLargeAnimalEvalNode") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::component_queries::large_animal_node(_arg0, _arg1 != 0);"),
             ("ScriptCore.World", "World_ObjectGetPlacementMode") => (Scalar("u32"), &[Scalar("u64")], "crate::saved_native_reader::wall_placement::mode(_arg0)"),
             ("ScriptCore.World", "World_ObjectSetPlacementMode") => (Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::wall_placement::set_mode(_arg0, _arg1);"),
             ("ScriptCore.World", "World_ObjectGetElevationOffset") => (Scalar("f32"), &[Scalar("u64")], "crate::saved_native_reader::wall_placement::elevation(_arg0)"),

@@ -95,24 +95,37 @@ impl Joint {
 }
 
 pub(in crate::saved_native_reader) fn advance(reader: &mut Reader) {
+    refresh(reader, None)
+}
+
+pub(in crate::saved_native_reader) fn refresh_owner(reader: &mut Reader, owner: u64) {
+    refresh(reader, Some(owner))
+}
+
+fn refresh(reader: &mut Reader, owner: Option<u64>) {
     if reader.slot_joints.is_empty() {
         return;
     }
     let mut joints = std::mem::take(&mut reader.slot_joints);
-    joints.retain(|&child, binding| match binding.update(reader, child) {
-        Ok(active) => active,
-        Err(error) => {
-            let entry = if binding.parent.flags[1] != 0 {
-                "Slots_AttachToBoneWithOffsetImpl"
-            } else {
-                "Slots_AttachToSlotImpl"
-            };
-            record_unimplemented_in(reader, entry);
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot update slot of {child:016X}: {error:#}"
-            );
-            true
+    joints.retain(|&child, binding| {
+        if owner.is_some_and(|id| id != binding.parent.guid) {
+            return true;
+        }
+        match binding.update(reader, child) {
+            Ok(active) => active,
+            Err(error) => {
+                let entry = if binding.parent.flags[1] != 0 {
+                    "Slots_AttachToBoneWithOffsetImpl"
+                } else {
+                    "Slots_AttachToSlotImpl"
+                };
+                record_unimplemented_in(reader, entry);
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Cannot update slot of {child:016X}: {error:#}"
+                );
+                true
+            }
         }
     });
     reader.slot_joints = joints;

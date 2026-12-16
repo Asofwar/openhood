@@ -9,6 +9,8 @@ use super::{
 #[cfg(native_stubs)]
 mod edit;
 #[cfg(native_stubs)]
+pub(super) use edit::level_pose;
+#[cfg(native_stubs)]
 pub(crate) use edit::set_object_transform;
 
 fn facing([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {

@@ -22,6 +22,7 @@ pub(super) const PIE_MENU_POSE: u32 = 1 << 12;
 pub(super) const LOOK_ATS_HIDDEN: u32 = 1 << 13;
 pub(super) const RUNS_IN_REALTIME: u32 = 1 << 31;
 const DISCONTINUOUS_PARENTING_OFF: u32 = 1 << 17;
+const LARGE_ANIMAL_OFF: u32 = 1 << 18;
 const SCUBA: u32 = 1 << 19;
 const SCUBA_ROUTE: u32 = 1 << 20;
 const SCUBA_NON_SIMPLE_BODY: u32 = 1 << 21;
@@ -343,6 +344,52 @@ pub(crate) fn force_discontinuous_on_parenting(guid: u64, enabled: bool) {
     });
     if matches!(known, Known::Unmodelled) {
         record_unimplemented("Animation_EnableDisableForceDiscontinuousOnParenting");
+    }
+}
+
+/// Disabling this evaluator sets the negative bit in Animation, independently
+/// of the adjacent parenting and diving options.
+pub(crate) fn large_animal_node(guid: u64, enabled: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if let Some(anim) = reader
+        .components
+        .get_mut(&guid)
+        .and_then(SavedComponents::animation_mut)
+    {
+        anim.set_flag(LARGE_ANIMAL_OFF, !enabled);
+    }
+}
+
+/// Reset the skeleton without cancelling a controller or its pending
+/// completion. The variant with rotation also levels the Transform, even
+/// when the object has no Animation component.
+pub(crate) fn reset_bind_pose(guid: u64, level: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return;
+    };
+    if level
+        && reader
+            .world
+            .get(handle)
+            .is_some_and(|o| o.transform.is_some())
+        && super::motion::level_pose(reader, guid).is_none()
+    {
+        super::record_unimplemented_in(reader, "World_ObjectResetBindPoseWithRotation");
+    }
+    if let Some(c) = reader.components.get_mut(&guid) {
+        c.reset_bind_pose();
+        super::slot_links::refresh_owner(reader, guid);
     }
 }
 
@@ -1050,6 +1097,41 @@ mod tests {
     }
 
     #[cfg(native_stubs)]
+    #[test]
+    fn reset_entries_leave_the_controller_and_other_flags_intact() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mounted = mount([11, 12])?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let state = &mut readers.active.as_mut().unwrap().components;
+            state.insert(11, SavedComponents::created_object(true));
+            state.insert(12, SavedComponents::created_object(false));
+        }
+        play_pose(11, 7, [1; 16]);
+        large_animal_node(11, false);
+        large_animal_node(12, false);
+        reset_bind_pose(11, true);
+        reset_bind_pose(12, false);
+        assert_eq!(has_animation(11, 7), 1);
+        let inspect = || {
+            let readers = READERS.lock().unwrap();
+            let state = &readers.active.as_ref().unwrap().components;
+            assert_eq!(state[&12].animation_flags(), None);
+            (
+                state[&11].animation_flags(),
+                state[&11].samples().unwrap().len(),
+            )
+        };
+        assert_eq!(inspect(), (Some(8 | LARGE_ANIMAL_OFF), 0));
+        large_animal_node(11, true);
+        reset_bind_pose(99, true);
+        assert_eq!(inspect(), (Some(8), 0));
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn a_bind_pose_reset_retains_the_controller_for_the_next_update() {
         let mut actor = SavedComponents::created_object(true);
