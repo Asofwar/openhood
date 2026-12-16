@@ -348,6 +348,8 @@ pub(crate) unsafe fn object_ids(buffer: *const core::ffi::c_void) -> Option<Opti
     unsafe { counted_array(buffer) }
 }
 
+pub(crate) mod route_arrays;
+
 /// The spec count comes from whole groups of four words. Extra GUIDs and
 /// an incomplete tail do not produce new actors. Reject a short GUID array
 /// before mutating a route instead of indexing past the managed allocation.
@@ -360,18 +362,7 @@ pub(crate) unsafe fn route_members(
 ) -> Option<Vec<oh_world::native_objects::vehicle::RouteMember>> {
     let words = unsafe { counted_array::<u32>(packed) }?.unwrap_or_default();
     let ids = unsafe { object_ids(guids) }?.unwrap_or_default();
-    let chunks = words.chunks_exact(4);
-    (chunks.len() <= ids.len()).then(|| {
-        chunks
-            .zip(ids)
-            .map(
-                |(words, guid)| oh_world::native_objects::vehicle::RouteMember {
-                    guid,
-                    spec: [words[0], words[1], words[2], words[3]],
-                },
-            )
-            .collect()
-    })
+    route_arrays::companions(&words, &ids)
 }
 
 /// The matching managed marshaler allocates one i32 count followed by that many T values.

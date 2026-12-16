@@ -285,6 +285,24 @@ fn query(reader: &Reader, actor: u64, handle: u32) -> Result<Vec<u64>, Unsupport
 }
 
 pub(crate) fn find_route_obstacles(guid: u64, handle: u32) -> *mut c_void {
+    export_obstacles(guid, handle, |ids| {
+        let words: Vec<_> = ids
+            .iter()
+            .flat_map(|&id| [id as u32, (id >> 32) as u32])
+            .collect();
+        crate::slots::allocate_words(&words)
+    })
+}
+
+pub(crate) fn native_route_obstacles(guid: u64, handle: u32) -> *mut c_void {
+    export_obstacles(guid, handle, crate::native::safearray::allocate)
+}
+
+fn export_obstacles(
+    guid: u64,
+    handle: u32,
+    allocate: impl FnOnce(&[u64]) -> anyhow::Result<*mut c_void>,
+) -> *mut c_void {
     let hits = {
         let Ok(readers) = READERS.lock() else {
             return ptr::null_mut();
@@ -298,11 +316,7 @@ pub(crate) fn find_route_obstacles(guid: u64, handle: u32) -> *mut c_void {
         record_unimplemented(ENTRY);
         return ptr::null_mut();
     };
-    let words: Vec<_> = hits
-        .into_iter()
-        .flat_map(|id| [id as u32, (id >> 32) as u32])
-        .collect();
-    crate::slots::allocate_words(&words).unwrap_or_else(|_| {
+    allocate(&hits).unwrap_or_else(|_| {
         record_unimplemented(ENTRY);
         ptr::null_mut()
     })

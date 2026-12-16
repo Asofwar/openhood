@@ -27,12 +27,26 @@ fn remove_first(items: &mut Vec<u64>, id: u64) {
 
 #[cfg(native_stubs)]
 pub(crate) fn ignored_objects(handle: u32, end_turn: bool) -> *mut core::ffi::c_void {
+    export_ignored(handle, end_turn, crate::slots::allocate_words)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn native_ignored_objects(handle: u32, end_turn: bool) -> *mut core::ffi::c_void {
+    export_ignored(handle, end_turn, crate::native::safearray::allocate_pairs)
+}
+
+#[cfg(native_stubs)]
+fn export_ignored(
+    handle: u32,
+    end_turn: bool,
+    allocate: impl FnOnce(&[u32]) -> anyhow::Result<*mut core::ffi::c_void>,
+) -> *mut core::ffi::c_void {
     let Some(words) =
         crate::saved_native_reader::with_route(handle, |route| route.ignored_words(end_turn))
     else {
         return core::ptr::null_mut();
     };
-    crate::slots::allocate_words(&words).unwrap_or_else(|_| {
+    allocate(&words).unwrap_or_else(|_| {
         crate::saved_native_reader::record_unimplemented(if end_turn {
             "Route_GetObjectsToIgnoreForRouteEndTurn"
         } else {

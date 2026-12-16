@@ -80,26 +80,8 @@ fn surface(hash: u32) -> Option<PortraitSurface> {
 }
 
 fn parse(data: &[u8]) -> Option<Programs> {
-    if data.get(..4)? != b"SPKG"
-        || word(data, 4)? != 2
-        || data.get(8..12)? != b"SHDB"
-        || data.get(16..20)? != b"LINK"
-    {
-        return None;
-    }
-    let end = 16usize.checked_add(word(data, 12)? as usize)?;
-    let db = data.get(end..)?.strip_prefix(b"SMDB")?;
-    let mut links = data.get(24..end)?;
-    let count = word(data, 20)? as usize;
-    if count > links.len() / 15 {
-        return None;
-    }
-    let mut shaders = Vec::with_capacity(count);
-    for _ in 0..count {
-        let length = word(links, 3)? as usize;
-        shaders.push(links.get(7..)?.get(..length)?);
-        links = links.get(7 + length..)?;
-    }
+    let (shaders, db) = oh_formats::shader_constants::links(data)?;
+    let db = db.strip_prefix(b"SMDB")?;
     let start = marker(db, b"SBLK").next()?;
     let settings = &db[..start];
     let mut wanted = BTreeMap::new();

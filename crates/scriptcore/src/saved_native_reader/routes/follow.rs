@@ -17,7 +17,7 @@ mod advance;
 mod companions;
 pub(crate) mod lists;
 mod motion;
-pub(crate) use motion::obstacles::find_route_obstacles;
+pub(crate) use motion::obstacles::{find_route_obstacles, native_route_obstacles};
 mod placement;
 pub(in crate::saved_native_reader) mod stairs;
 

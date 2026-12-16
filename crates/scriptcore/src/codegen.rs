@@ -9248,7 +9248,7 @@ mod tests {
     }
 
     #[test]
-    fn lock_key_arrays_are_read_only_through_counted_aliases() {
+    fn lock_key_arrays_use_matching_readers_for_original_and_alias() {
         for (class, entry, kinds) in [
             ("ScriptCore.Route", "Route_SetLockKeys", &["u32", "ptr"][..]),
             (
@@ -9276,7 +9276,10 @@ mod tests {
                     generated.aliases[0].symbol
                 ))
                 .unwrap();
+            assert!(bare.contains("crate::native::safearray::read::<u64>"));
+            assert!(bare.contains("crate::route_lock_bridge::set_keys"));
             assert!(!bare.contains("crate::native::object_ids"));
+            assert!(alias.contains("crate::native::object_ids"));
             assert!(alias.contains("crate::route_lock_bridge::set_keys"));
         }
     }
@@ -9300,11 +9303,84 @@ mod tests {
                     generated.aliases[0].symbol
                 ))
                 .unwrap();
+            assert!(direct.contains(&format!(
+                "saved_routes::native_ignored_objects(_arg0, {})",
+                entry.ends_with("EndTurn")
+            )));
             assert!(!direct.contains("saved_routes::ignored_objects("));
             assert!(alias.contains(&format!(
                 "saved_routes::ignored_objects(_arg0, {})",
                 entry.ends_with("EndTurn")
             )));
+        }
+    }
+
+    #[test]
+    fn route_vectors_preserve_both_windows_and_mono_contracts() {
+        for (class, entry, result, args, native, managed) in [
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_PlaceGroupSocialImpl",
+                "i8",
+                &["ptr", "ptr", "ptr", "ptr", "f32"][..],
+                "footprints::group::native_arrays(",
+                "footprints::group::arrays(",
+            ),
+            (
+                "ScriptCore.Route",
+                "Route_InsertCustomPathAtIndex",
+                "i8",
+                &["u32", "u32", "ptr", "i8", "i8", "u32"],
+                "route_arrays::points(_arg2)",
+                "native::float_array(_arg2)",
+            ),
+            (
+                "ScriptCore.Route",
+                "Route_BeginFollowingRouteAnimationSpecMult",
+                "i8",
+                &["u32", "aggregate:16", "ptr", "ptr", "i8", "u32"],
+                "route_arrays::members(_arg2, _arg3)",
+                "native::route_members(_arg2, _arg3)",
+            ),
+            (
+                "ScriptCore.Route",
+                "Route_UpdateRouteAnimationSpecMult",
+                "void",
+                &["u32", "u64", "aggregate:16", "ptr", "ptr"],
+                "route_arrays::members(_arg3, _arg4)",
+                "native::route_members(_arg3, _arg4)",
+            ),
+            (
+                "ScriptCore.Route",
+                "Route_FindObstaclesForSimAlongRoute",
+                "ptr",
+                &["u64", "u32"],
+                "saved_native_reader::native_route_obstacles(",
+                "saved_native_reader::find_route_obstacles(",
+            ),
+        ] {
+            let mut decl = import(0x0600_0001, "Sims3Common.dll", entry, result);
+            decl["assembly"] = json!("ScriptCore");
+            decl["class"] = json!(class);
+            decl["arguments"] = Value::Array(
+                args.iter()
+                    .enumerate()
+                    .map(|(i, kind)| json!({"name":format!("a{i}"),"kind":kind}))
+                    .collect(),
+            );
+            let generated = generate_stubs(&json!([decl]).to_string()).unwrap();
+            assert_eq!(generated.aliases.len(), 1);
+            let (original, alias) = generated
+                .rust_source
+                .split_once(&format!(
+                    "#[export_name = {:?}]",
+                    generated.aliases[0].symbol
+                ))
+                .unwrap();
+            assert!(original.contains(native), "{entry}");
+            assert!(!original.contains(managed), "{entry}");
+            assert!(alias.contains(managed), "{entry}");
+            assert!(!alias.contains(native), "{entry}");
         }
     }
 
