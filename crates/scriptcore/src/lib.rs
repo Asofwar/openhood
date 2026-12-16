@@ -182,6 +182,9 @@ mod enum_values;
 mod installed_image;
 #[cfg(any(native_stubs, test))]
 mod lot_walls;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod online;
 #[cfg(any(native_stubs, test))]
 mod roof_surface;
 #[cfg(any(native_stubs, test))]

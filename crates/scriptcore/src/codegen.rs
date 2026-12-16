@@ -173,6 +173,31 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetUserID")
+                    | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_GetPersonaName"
+                    )
+                    | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_GetBlazeServerURL"
+                    )
+                    | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_GetCrossroadsServerURL"
+                    )
+                    | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_GetSims3ServiceUnreachableTitle"
+                    )
+                    | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_GetSims3ServiceUnreachableMsg"
+                    )
+                    | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_GetCookieValueByKey"
+                    )
                     | ("ScriptCore.CommandSystem", "Command_RegisterCommandImpl")
                     | ("ScriptCore.CommandSystem", "Command_GetCommandListImpl")
                     | ("ScriptCore.CommandSystem", "Command_GetCommandHelpImpl")
@@ -334,6 +359,26 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetSharingInfoStatus") => (Scalar("u32"), &[], "crate::online::info()"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetSharingServiceStatus") => (Scalar("u32"), &[Scalar("u32")], "crate::online::sharing_status(_arg0)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_IsSharingServiceEnabled") => (Scalar("i8"), &[Scalar("u32")], "crate::online::enabled(_arg0,false)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_IsRegisteredWithSharingService") => (Scalar("i8"), &[Scalar("u32")], "crate::online::enabled(_arg0,true)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_UnregisteredFromSharingService") => (Void, &[Scalar("u32")], "crate::online::unregister(_arg0);"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetAvailableEntitlements") => (Scalar("u32"), &[Scalar("u32")], "crate::online::count(crate::online::Count::Entitlements)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetNumberOfMemoriesShared") => (Scalar("u32"), &[], "crate::online::count(crate::online::Count::Shared)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetNumberOfCustomMemoriesShared") => (Scalar("u32"), &[], "crate::online::count(crate::online::Count::Custom)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_IsLoggedIn") => (Scalar("i8"), &[], "crate::online::logged_in()"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_RequestStatusUpdate") => (Void, &[], "crate::online::refresh();"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetUserID") => (Pointer, &[], "crate::online::text(crate::online::Field::User)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetPersonaName") => (Pointer, &[], "crate::online::text(crate::online::Field::Persona)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetBlazeServerURL") => (Pointer, &[], "crate::online::text(crate::online::Field::Blaze)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetCrossroadsServerURL") => (Pointer, &[], "crate::online::text(crate::online::Field::Crossroads)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetSims3ServiceUnreachableTitle") => (Pointer, &[], "crate::online::text(crate::online::Field::Title)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetSims3ServiceUnreachableMsg") => (Pointer, &[], "crate::online::text(crate::online::Field::Message)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_IsConnectedToInternet") => (Scalar("i8"), &[], "crate::online::connected()"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_CheckConnectionURL") => (Scalar("i8"), &[AbiKind::WideString], "crate::online::check_url(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetCookieValueByKey") => (Pointer, &[Scalar("i32")], "crate::online::cookie(_arg0)"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_SetCookieValueByKey") => (Void, &[Scalar("i32"), AbiKind::WideString], "crate::online::store_cookie(_arg0,unsafe { crate::native::read_string(_arg1, usize::MAX) });"),
             ("ScriptCore.CommandSystem", "Command_RegisterCommandImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString, Pointer, Scalar("i32")], "crate::commands::register(unsafe { crate::native::read_string(_arg0, usize::MAX) },unsafe { crate::native::read_string(_arg1, usize::MAX) },_arg2,_arg3)"),
             ("ScriptCore.CommandSystem", "Command_UnregisterCommandImpl") => (Void, &[AbiKind::WideString], "crate::commands::unregister(unsafe { crate::native::read_string(_arg0, usize::MAX) });"),
             ("ScriptCore.CommandSystem", "Command_ExecuteCommandStringImpl") => (Scalar("i8"), &[AbiKind::WideString], "crate::commands::execute(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
@@ -3427,11 +3472,8 @@ fn native_forwarder(
                 &[Scalar("u32")],
                 "crate::stopwatch::is_running(_arg0)",
             ),
-            (
-                "ScriptCore.OnlineFeatures",
-                "OnlineFeaturesHost_IsSims3ServiceUnreachable"
-                | "OnlineFeaturesHost_IsStatusUpdateComplete",
-            ) => (Scalar("i8"), &[], "1"),
+            ("ScriptCore.OnlineFeatures","OnlineFeaturesHost_IsSims3ServiceUnreachable")=>(Scalar("i8"),&[],"crate::online::unreachable()"),
+            ("ScriptCore.OnlineFeatures","OnlineFeaturesHost_IsStatusUpdateComplete")=>(Scalar("i8"),&[],"crate::online::complete()"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_Login") => (
                 Scalar("u32"),
                 &[AbiKind::WideString, AbiKind::WideString, Pointer],
@@ -3728,6 +3770,10 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                         )
                     {
                         return format!("crate::native::vector3_argument(_arg{index}.0)");
+                    }
+                    if matches!(import.row.class.as_str(),"ScriptCore.OnlineFeatures"|"ScriptCore.SocialFeatures"|"ScriptCore.Juice")
+                        && matches!(kind,AbiKind::WideString|AbiKind::AnsiString|AbiKind::BString){
+                        return "serde_json::Value::from(\"[REDACTED]\")".to_owned();
                     }
                     kind.trace_expression(index, &argument.name)
                 })
@@ -7597,7 +7643,14 @@ mod tests {
             declaration["class"] = json!("ScriptCore.OnlineFeatures");
             declaration["arguments"] = json!([]);
             let generated = generate_stubs(&json!([declaration.clone()]).to_string()).unwrap();
-            assert!(generated.rust_source.contains("\n    1\n}"));
+            let target = if name.ends_with("Complete") {
+                "complete"
+            } else {
+                "unreachable"
+            };
+            assert!(generated
+                .rust_source
+                .contains(&format!("crate::online::{target}()")));
 
             declaration["module"] = json!("UTFConnector.dll");
             let silent = generate_stubs(&json!([declaration]).to_string()).unwrap();

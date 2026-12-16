@@ -128,6 +128,14 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustStringReturns(module, "ScriptCore.OnlineFeatures", 1,
+                    "OnlineFeaturesHost_GetUserID",
+                    "OnlineFeaturesHost_GetPersonaName",
+                    "OnlineFeaturesHost_GetBlazeServerURL",
+                    "OnlineFeaturesHost_GetCrossroadsServerURL",
+                    "OnlineFeaturesHost_GetSims3ServiceUnreachableTitle",
+                    "OnlineFeaturesHost_GetSims3ServiceUnreachableMsg",
+                    "OnlineFeaturesHost_GetCookieValueByKey");
                 AdjustStringReturns(module, "ScriptCore.DataFactory", 1, "DataFactory_GetDataClassNameImpl",
                     "DataFactory_GetDataClassAssemblyNameImpl", "DataFactory_GetXMLStringFromPrototypeResourceImpl");
                 // The installed declaration supplies the managed UInt32 element type
