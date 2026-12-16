@@ -811,6 +811,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.GameUtils", "GameUtils_RegisterCheats") => (Void, &[], "crate::commands::cheats::register(true);"),
+            ("ScriptCore.GameUtils", "GameUtils_UnregisterCheats") => (Void, &[], "crate::commands::cheats::register(false);"),
             ("ScriptCore.UIManager", "UIManager_GetCASThumbnailImageImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16), Scalar("i32"), Scalar("u32"), Scalar("u32"), Scalar("i32"), Scalar("i32")], "crate::windows::image_services::cas_thumbnail(_arg0.0,_arg1,_arg2,_arg3,_arg4,_arg5!=0)"),
             ("ScriptCore.GameUtils", "GameUtils_FreezeLotLODs") => (Void, &[Scalar("i32")], "crate::saved_lot_detail::freeze(_arg0 as u8 != 0);"),
             ("ScriptCore.GameUtils", "GameUtils_SetDebugOption") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "crate::game_settings::set(unsafe { crate::wide_path(_arg0) },unsafe { crate::wide_path(_arg1) })"),

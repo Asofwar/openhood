@@ -290,6 +290,8 @@ impl Sound {
 
 /// Session-wide object sound IDs and the owner records that refer to them.
 pub struct ObjectSounds {
+    /// Suppresses only this mixer's output. Sources and completions keep time.
+    output_muted: bool,
     free: VecDeque<u32>,
     next_effect: u32,
     completions: VecDeque<u32>,
@@ -323,6 +325,7 @@ fn panners(mode: OutputMode) -> [Option<Pan2D1>; 7] {
 impl Default for ObjectSounds {
     fn default() -> Self {
         Self {
+            output_muted: false,
             free: (1..=MIXER_HANDLES).collect(),
             next_effect: MIXER_HANDLES + 1,
             completions: VecDeque::new(),
@@ -1610,6 +1613,12 @@ impl ObjectSounds {
         self.mode
     }
 
+    /// Mute all commands, including music and existing tails, without changing
+    /// group gains, per-object mute state or playback positions.
+    pub fn set_output_muted(&mut self, muted: bool) {
+        self.output_muted = muted;
+    }
+
     /// Mix into a 48 kHz stereo buffer. In a multichannel layout the mix is
     /// folded down as the PC output stage does (see [`fold_to_stereo`]).
     pub fn render(&mut self, output: &mut [[f32; 2]]) {
@@ -1619,6 +1628,9 @@ impl ObjectSounds {
         for out in output {
             frame.fill(0.);
             self.mix_frame(&mut frame);
+            if self.output_muted {
+                continue;
+            }
             let [l, r] = fold_to_stereo(mode, &frame);
             out[0] += l;
             out[1] += r;
@@ -1631,6 +1643,15 @@ impl ObjectSounds {
     pub fn render_interleaved(&mut self, output: &mut [f32]) {
         let channels = self.mode.channels();
         self.update_gains();
+        if self.output_muted {
+            let mut discard = std::mem::take(&mut self.frame);
+            for _ in output.chunks_exact(channels) {
+                discard.fill(0.);
+                self.mix_frame(&mut discard);
+            }
+            self.frame = discard;
+            return;
+        }
         for frame in output.chunks_exact_mut(channels) {
             self.mix_frame(frame);
         }

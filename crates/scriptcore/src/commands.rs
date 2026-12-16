@@ -1,5 +1,6 @@
 //! Commands registered by scripts. Only the simulator thread invokes
 //! delegates, after releasing the command registry lock.
+pub(crate) mod cheats;
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -22,7 +23,8 @@ pub extern "system" fn oh_command_set_dispatch(callback: Option<Dispatch>) -> i3
 #[derive(Default)]
 struct Registry {
     definitions: BTreeMap<u32, Definition>,
-    pending: VecDeque<(u32, Vec<u8>)>,
+    native: BTreeMap<u32, (Definition, cheats::Kind)>,
+    pending: VecDeque<(u32, Option<cheats::Kind>, Vec<u8>)>,
 }
 
 struct Definition {
@@ -59,18 +61,25 @@ fn id(name: &[u16]) -> u32 {
 
 impl Registry {
     fn find(&self, name: &[u16]) -> Option<&Definition> {
-        self.definitions.get(&id(name)).filter(|d| {
-            d.name
-                .iter()
-                .copied()
-                .map(fold)
-                .eq(name.iter().copied().map(fold))
-        })
+        let key = id(name);
+        self.definitions
+            .get(&key)
+            .or_else(|| self.native.get(&key).map(|(definition, _)| definition))
+            .filter(|d| {
+                d.name
+                    .iter()
+                    .copied()
+                    .map(fold)
+                    .eq(name.iter().copied().map(fold))
+            })
     }
     fn list(&self) -> Vec<u16> {
         let mut rows: Vec<_> = self
             .definitions
             .values()
+            .chain(self.native.iter().filter_map(|(key, (definition, _))| {
+                (!self.definitions.contains_key(key)).then_some(definition)
+            }))
             .filter(|d| !d.hidden)
             .map(|d| {
                 let mut row = d.name.clone();
@@ -232,25 +241,38 @@ pub(crate) fn execute(line: Option<Vec<u16>>) -> i8 {
         return 0;
     };
     let key = id(&text[first.clone()]);
-    if key == u32::MAX || registry().find(&text[first]).is_none() {
-        return 0;
-    }
+    let native = {
+        let table = registry();
+        if key == u32::MAX || table.find(&text[first]).is_none() {
+            return 0;
+        }
+        table
+            .native
+            .get(&key)
+            .filter(|_| !table.definitions.contains_key(&key))
+            .map(|(_, kind)| *kind)
+    };
     text.push(0);
     let mut args = Vec::new();
     while let Some(range) = word(&text[..len], &mut cursor) {
         encode(&text, range, &mut args);
     }
-    registry().pending.push_back((key, args));
+    registry().pending.push_back((key, native, args));
     1
 }
 
 pub(crate) fn advance() {
-    let Some(dispatch) = DISPATCH.get() else {
-        return;
-    };
     let pending = std::mem::take(&mut registry().pending);
-    for (id, mut args) in pending {
-        if dispatch(3, id, args.as_mut_ptr().cast(), args.len()) < 0 {
+    for (id, native, mut args) in pending {
+        if let Some(kind) = native {
+            let active = registry().native.contains_key(&id);
+            if active {
+                kind.invoke(&args);
+            }
+        } else if DISPATCH
+            .get()
+            .is_none_or(|dispatch| dispatch(3, id, args.as_mut_ptr().cast(), args.len()) < 0)
+        {
             crate::saved_native_reader::record_unimplemented("Command_ExecuteCommandStringImpl");
         }
     }

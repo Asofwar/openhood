@@ -675,6 +675,8 @@ impl SavedNativeReader {
                 let mut sounds = oh_audio::ObjectSounds::default();
                 sounds.set_output_mode(crate::object_audio::output_mode());
                 crate::object_audio::apply_volume_options(&mut sounds);
+                #[cfg(native_stubs)]
+                sounds.set_output_muted(crate::commands::cheats::output_muted());
                 sounds
             },
             #[cfg(native_stubs)]
@@ -4204,6 +4206,11 @@ pub(crate) fn stop_sound(handle: u32) -> i8 {
 #[cfg(native_stubs)]
 pub(crate) fn mute_all_object_sounds(owner: u64, mute: bool) {
     with_sounds(|sounds| sounds.mute_owner(owner, mute));
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn mute_sound_output(mute: bool) {
+    with_sounds(|sounds| sounds.set_output_muted(mute));
 }
 
 #[cfg(native_stubs)]
