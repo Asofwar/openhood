@@ -311,19 +311,71 @@ pub fn parse_blend(data: &[u8]) -> Result<Blend, Error> {
     })
 }
 
-/// Reads the ordered FACE indices from a version 3 FBLN control.
-pub fn parse_unit(data: &[u8]) -> Result<Vec<Option<Tgi>>, Error> {
+/// One slider references either one or two ordered facial blend resources.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlendUnit {
+    pub localization: u64,
+    pub keys: Vec<Tgi>,
+    pub bidirectional: bool,
+    pub region: u32,
+    pub category: u32,
+    pub sort_index: i32,
+}
+
+/// Versions one and two place the localization key after the key indices.
+pub fn parse_blend_unit(data: &[u8]) -> Result<BlendUnit, Error> {
     let mut header = Reader::new(data, "FBLN");
-    version(&mut header, "FBLN", 3)?;
-    let (mut body, keys) = keyed(header, "FBLN", 0)?;
-    body.skip(8)?; // Name hash.
-    let mut references = Vec::new();
-    for _ in 0..body.count()? {
-        references.push(lookup(&keys, body.word()?)?);
+    let version = header.word()?;
+    if !(1..=3).contains(&version) {
+        return Err(Error::Version {
+            kind: "FBLN",
+            version,
+        });
     }
-    body.skip(13)?; // Bidirectional byte and metadata words.
+    let (mut body, table) = keyed(header, "FBLN", 0)?;
+    let mut localization = if version == 3 {
+        u64::from_le_bytes(body.array()?)
+    } else {
+        0
+    };
+    let count = body.count()?;
+    if !(1..=2).contains(&count) {
+        return Err(Error::Invalid("blend unit key count"));
+    }
+    let mut keys = Vec::with_capacity(count);
+    for _ in 0..count {
+        let index = body.word()? as usize;
+        keys.push(
+            *table
+                .get(index)
+                .ok_or(Error::Invalid("blend unit key index"))?,
+        );
+    }
+    if version < 3 {
+        localization = u64::from_le_bytes(body.array()?);
+    }
+    let [direction] = body.array::<1>()?;
+    let region = body.word()?;
+    let category = body.word()?;
+    let sort_index = if version >= 2 { body.word()? as i32 } else { 0 };
     end(&body)?;
-    Ok(references)
+    Ok(BlendUnit {
+        localization,
+        keys,
+        bidirectional: direction != 0,
+        region,
+        category,
+        sort_index,
+    })
+}
+
+/// Ordered keys for consumers that only need the references.
+pub fn parse_unit(data: &[u8]) -> Result<Vec<Option<Tgi>>, Error> {
+    Ok(parse_blend_unit(data)?
+        .keys
+        .into_iter()
+        .map(|key| (key.type_id != 0).then_some(key))
+        .collect())
 }
 
 fn keyed<'a>(

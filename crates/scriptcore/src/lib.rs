@@ -64,6 +64,8 @@ mod ambient_probes;
 #[cfg(any(native_stubs, test))]
 mod ambient_world;
 #[cfg(native_stubs)]
+mod blend_unit;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod boot_events;
 #[cfg(native_stubs)]

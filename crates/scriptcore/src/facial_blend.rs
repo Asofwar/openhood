@@ -55,9 +55,11 @@ fn lookup(handle: u32) -> Option<Arc<Blend>> {
 }
 
 pub(crate) fn free(handle: u32) {
-    if handles().remove(&handle).is_some() {
-        resource_handle::release(handle);
-    }
+    crate::blend_unit::free(handle);
+}
+
+pub(crate) fn remove(handle: u32) -> bool {
+    handles().remove(&handle).is_some()
 }
 
 pub(crate) fn name(handle: u32) -> *mut c_void {

@@ -285,6 +285,15 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_BlendUnitLoadImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16)], "crate::blend_unit::load(_arg0.0)"),
+            ("ScriptCore.CASUtils", "CASUtils_BlendUnitFreeImpl") => (Void, &[Scalar("u32")], "crate::blend_unit::free(_arg0);"),
+            ("ScriptCore.CASUtils", "CASUtils_BlendUnitGetLocalizationKeyImpl") => (Scalar("u64"), &[Scalar("u32")], "crate::blend_unit::get(_arg0, |u| u.localization)"),
+            ("ScriptCore.CASUtils", "CASUtils_BlendUnitIsBidirectionalImpl") => (Scalar("i8"), &[Scalar("u32")], "crate::blend_unit::get(_arg0, |u| i8::from(u.bidirectional))"),
+            ("ScriptCore.CASUtils", "CASUtils_BlendUnitGetNumBlendKeysImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::blend_unit::get(_arg0, |u| u.keys.len() as u32)"),
+            ("ScriptCore.CASUtils", "CASUtils_BlendUnitGetRegionImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::blend_unit::get(_arg0, |u| u.region)"),
+            ("ScriptCore.CASUtils", "CASUtils_BlendUnitGetCategoryImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::blend_unit::get(_arg0, |u| u.category)"),
+            ("ScriptCore.CASUtils", "CASUtils_BlendUnitGetSortIndexImpl") => (Scalar("i32"), &[Scalar("u32")], "crate::blend_unit::get(_arg0, |u| u.sort_index)"),
+            ("ScriptCore.CASUtils", "CASUtils_BlendUnitGetBlendKeyAtIndexImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), Scalar("u32")], "NativeAggregate16(crate::blend_unit::key(_arg0, _arg1))"),
             // The array form accepts the GUID buffer but does not filter by it.
             ("ScriptCore.World", "World_FindPlacesOnRoad") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer, Scalar("u32"), Scalar("u32"), Scalar("f32"), Pointer, Pointer], "unsafe { crate::saved_native_reader::road_places::arrays(_arg0, _arg2, _arg3, _arg4, _arg5, _arg6, _arg7) }"),
             ("ScriptCore.World", "World_GetAllPondIds") => (Scalar("i8"), &[Scalar("u64"), Pointer], "unsafe { crate::saved_native_reader::ponds::publish_array(_arg0, _arg1, crate::saved_native_reader::ponds::oh_world_pond_ids) }"),

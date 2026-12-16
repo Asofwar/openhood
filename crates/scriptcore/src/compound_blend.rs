@@ -49,9 +49,11 @@ pub(crate) fn load(key: [u8; 16]) -> u32 {
 }
 
 pub(crate) fn free(handle: u32) {
-    if lock().remove(&handle).is_some() {
-        resource_handle::release(handle);
-    }
+    crate::blend_unit::free(handle);
+}
+
+pub(crate) fn remove(handle: u32) -> bool {
+    lock().remove(&handle).is_some()
 }
 
 pub(crate) fn region(handle: u32) -> u32 {
