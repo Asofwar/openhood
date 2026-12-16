@@ -190,12 +190,22 @@ pub struct ToneMaps {
     pub keys: [Option<Tgi>; 7],
 }
 
+/// One shader record in file order. Multiple records can share the same
+/// applicability flags even if they are separated by another group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToneColor {
+    pub applicability: u32,
+    pub shader: [u32; 3],
+    pub genetic: bool,
+}
+
 /// Skin tone references without shader interpretation.
 #[derive(Debug)]
 pub struct Tone {
     pub version: u32,
     pub ramp: Option<Tgi>,
     pub subsurface_ramp: Option<Tgi>,
+    pub colors: Vec<ToneColor>,
     pub maps: Vec<ToneMaps>,
     pub dominant: bool,
 }
@@ -233,51 +243,76 @@ impl Tone {
     }
 }
 
-/// Reads the ramp and texture reference slots of PC skin tone versions 4 and 6.
+/// Read PC skin tones. Version 2 uses inline instance/group/type keys.
+/// The later formats index a trailing type/group/instance directory.
 pub fn parse_tone(data: &[u8]) -> Result<Tone, Error> {
     if data == [0] {
         return Err(Error::Placeholder);
     }
     let mut header = Reader::new(data, "TONE header");
     let version = header.word()?;
-    let slots = match version {
-        4 => 5,
-        6 => 7,
-        _ => {
-            return Err(Error::Version {
-                kind: "TONE",
-                version,
+    if !(2..=6).contains(&version) {
+        return Err(Error::Version {
+            kind: "TONE",
+            version,
+        });
+    }
+    let slots = usize::try_from(version + 1).expect("TONE version").max(4);
+    let (mut body, keys) = if version == 2 {
+        (header, Vec::new())
+    } else {
+        let offset = header.count()?;
+        let size = header.count()?;
+        let size_before_table = offset
+            .checked_sub(4)
+            .ok_or(Error::Invalid("TONE table offset"))?;
+        let body = Reader::new(header.take(size_before_table)?, "TONE body");
+        if header.remaining().len() != size {
+            return Err(Error::Invalid("TONE table size"));
+        }
+        let count = header.count()?;
+        let keys = table(header, count, |reader| {
+            Ok(Tgi {
+                type_id: reader.word()?,
+                group: reader.word()?,
+                instance: u64::from_le_bytes(reader.array()?),
             })
+        })?;
+        (body, keys)
+    };
+    let shaders = body.count()?;
+    if shaders > body.remaining().len() / 17 {
+        return Err(Error::Invalid("TONE color count"));
+    }
+    let mut colors = Vec::with_capacity(shaders);
+    for _ in 0..shaders {
+        colors.push(ToneColor {
+            applicability: body.word()?,
+            shader: [body.word()?, body.word()?, body.word()?],
+            genetic: byte(&mut body)? != 0,
+        });
+    }
+    let texture_key = |r: &mut Reader<'_>| -> Result<Option<Tgi>, Error> {
+        if version == 2 {
+            let key = Tgi {
+                instance: u64::from_le_bytes(r.array()?),
+                group: r.word()?,
+                type_id: r.word()?,
+            };
+            Ok((key.type_id != 0).then_some(key))
+        } else {
+            lookup(&keys, r.word()?, u32::MAX)
         }
     };
-    let offset = header.count()?;
-    let size = header.count()?;
-    let size_before_table = offset
-        .checked_sub(4)
-        .ok_or(Error::Invalid("TONE table offset"))?;
-    let mut body = Reader::new(header.take(size_before_table)?, "TONE body");
-    if header.remaining().len() != size {
-        return Err(Error::Invalid("TONE table size"));
-    }
-    let count = header.count()?;
-    let keys = table(header, count, |reader| {
-        Ok(Tgi {
-            type_id: reader.word()?,
-            group: reader.word()?,
-            instance: u64::from_le_bytes(reader.array()?),
-        })
-    })?;
-    let shaders = body.count()?;
-    body.skip_items(shaders, 17)?;
-    let ramp = lookup(&keys, body.word()?, u32::MAX)?;
-    let subsurface_ramp = lookup(&keys, body.word()?, u32::MAX)?;
+    let ramp = texture_key(&mut body)?;
+    let subsurface_ramp = texture_key(&mut body)?;
     let mut maps = Vec::new();
     for _ in 0..body.count()? {
         let applicability = body.word()?;
         let region = body.word()?;
         let mut textures = [None; 7];
         for texture in &mut textures[..slots] {
-            *texture = lookup(&keys, body.word()?, u32::MAX)?;
+            *texture = texture_key(&mut body)?;
         }
         maps.push(ToneMaps {
             applicability,
@@ -293,6 +328,7 @@ pub fn parse_tone(data: &[u8]) -> Result<Tone, Error> {
         version,
         ramp,
         subsurface_ramp,
+        colors,
         maps,
         dominant,
     })

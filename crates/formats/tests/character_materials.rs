@@ -61,6 +61,51 @@ fn tone_preserves_ramp_and_texture_slots() {
 }
 
 #[test]
+fn tone_colors_cover_inline_and_table_versions() {
+    for version in 2u32..=6 {
+        let mut body = Vec::new();
+        words(&mut body, &[2, 0x1120, 7, 8, 9]);
+        body.push(0);
+        words(&mut body, &[0x1120, 10, 11, 12]);
+        body.push(3);
+        let key = |data: &mut Vec<u8>| {
+            if version == 2 {
+                data.extend(IMAGE.instance.to_le_bytes());
+                words(data, &[IMAGE.group, IMAGE.type_id]);
+            } else {
+                words(data, &[0]);
+            }
+        };
+        key(&mut body);
+        key(&mut body);
+        words(&mut body, &[1, 0x1120, 4]);
+        let count = (version as usize + 1).max(4);
+        for _ in 0..count {
+            key(&mut body);
+        }
+        body.push(1);
+        let mut bytes = version.to_le_bytes().to_vec();
+        if version >= 3 {
+            words(&mut bytes, &[body.len() as u32 + 4, 20]);
+        }
+        bytes.extend(body);
+        if version >= 3 {
+            words(&mut bytes, &[1, IMAGE.type_id, IMAGE.group]);
+            bytes.extend(IMAGE.instance.to_le_bytes());
+        }
+        let tone = material::parse_tone(&bytes).unwrap();
+        assert!(tone.dominant);
+        assert_eq!(tone.ramp, Some(IMAGE));
+        assert_eq!(tone.colors[0].shader, [7, 8, 9]);
+        assert!(!tone.colors[0].genetic);
+        assert_eq!(tone.colors[1].applicability, 0x1120);
+        assert!(tone.colors[1].genetic);
+        assert_eq!(tone.maps[0].keys.iter().flatten().count(), count);
+        assert!(material::parse_tone(&bytes[..bytes.len() - 1]).is_err());
+    }
+}
+
+#[test]
 fn skin_region_selects_species_and_most_specific_age_gender_mask() {
     use material::{SkinRegion, Tone, ToneMaps};
 
@@ -73,6 +118,7 @@ fn skin_region_selects_species_and_most_specific_age_gender_mask() {
         version: 6,
         ramp: None,
         subsurface_ramp: None,
+        colors: Vec::new(),
         maps: vec![
             entry(SkinRegion::Body, 0x13078),
             entry(SkinRegion::Body, 0x11020),

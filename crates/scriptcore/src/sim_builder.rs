@@ -130,6 +130,11 @@ pub(crate) fn set_skin_tone(handle: u32, key: [u8; 16]) {
     });
 }
 
+pub(crate) fn skin_ramp(handle: u32) -> [u8; 16] {
+    let key = with(handle, |builder| builder.skin_tone);
+    crate::resources::skin::ramp(key)
+}
+
 pub(crate) fn set_skin_tone_index(handle: u32, index: f32) {
     with(handle, |b| {
         b.skin_tone_index = index;

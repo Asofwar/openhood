@@ -285,6 +285,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_GetNumSkinColorsImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16), Scalar("u32")], "crate::resources::skin::count(_arg0.0, _arg1)"),
+            ("ScriptCore.CASUtils", "CASUtils_GetSkinColorGeneticImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16), Scalar("u32"), Scalar("u32")], "i8::from(crate::resources::skin::genetic(_arg0.0, _arg1, _arg2))"),
+            ("ScriptCore.CASUtils", "CASUtils_GetSkinColorDominantImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16)], "i8::from(crate::resources::skin::dominant(_arg0.0))"),
+            ("ScriptCore.CASUtils", "CASUtils_GetSkinToneRampKeyImpl") => (AbiKind::Aggregate(16), &[AbiKind::Aggregate(16)], "NativeAggregate16(crate::resources::skin::ramp(_arg0.0))"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetSkinToneRampKeyImpl") => (AbiKind::Aggregate(16), &[Scalar("u32")], "NativeAggregate16(crate::sim_builder::skin_ramp(_arg0))"),
             ("ScriptCore.CASUtils", "CASUtils_GetDefaultThumbnailCASPartKeyImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), Scalar("u32"), Scalar("u32")], "NativeAggregate16(crate::resources::thumbnail_cas_part(_arg0, _arg1, _arg2))"),
             ("ScriptCore.CASUtils", "CASUtils_PartDataGetNameImpl") => (Pointer, &[AbiKind::Aggregate(16)], "crate::resources::part_data::name(_arg0.0)"),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitSetPartPresetImpl") => (Void, &[Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString], "crate::resources::outfit::set_preset(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) });"),
