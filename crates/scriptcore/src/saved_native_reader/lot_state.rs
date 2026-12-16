@@ -119,6 +119,39 @@ pub(super) fn kind<T>(
     with_kind(id, entry, |kind, _, _| get(kind))
 }
 
+pub(crate) fn native_members(id: u64) -> Option<Vec<u64>> {
+    let readers = READERS.lock().ok()?;
+    let reader = readers
+        .active
+        .as_ref()
+        .filter(|r| r.lot_ids.contains(&id))?;
+    Some(
+        super::lot_roster::contents(reader, id)
+            .into_iter()
+            .filter(|guid| {
+                !reader.dynamic.get(guid).is_some_and(|d| d.script.is_some())
+                    && !reader
+                        .components
+                        .get(guid)
+                        .is_some_and(|c| c.script_class.is_some())
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn export_kind(id: u64) -> Option<(u32, u32, f32, f32, bool, bool)> {
+    kind(id, "DownloadContent_StoreLotContentsImpl", |k| {
+        (
+            k.class,
+            k.subtype,
+            k.beautiful_vista,
+            k.additional_property_value,
+            k.build_buy_enabled,
+            k.houseboat,
+        )
+    })?
+}
+
 pub(crate) fn additional(id: u64) -> f32 {
     kind(id, "World_GetLotAdditionalPropertyValue", |k| {
         k.additional_property_value

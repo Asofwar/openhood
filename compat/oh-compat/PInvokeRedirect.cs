@@ -128,6 +128,12 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_StoreLotContentsImpl", 5, 1,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_StoreLotContentsImpl", 5, 2,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_StoreLotContentsImpl", 5, 3,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
                 AdjustStringReturns(module, "ScriptCore.DownloadContent", 1,
                     "DownloadContent_ExportLotContentsToExportBinImpl");
                 AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_StoreHouseholdContentsImpl", 4, 1,

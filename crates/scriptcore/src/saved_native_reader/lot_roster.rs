@@ -76,6 +76,20 @@ fn additions(reader: &Reader) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
         .filter(|&(_, id, _)| !reader.unmanaged.contains_key(&id))
 }
 
+/// All members, including native decorations with no managed proxy.
+pub(super) fn contents(reader: &Reader, id: u64) -> Vec<u64> {
+    let saved = reader.world.iter().filter_map(|object| {
+        (object.group == id
+            && !reader.dynamic.contains_key(&object.guid)
+            && !reader.joined_managers.contains_key(&object.guid)
+            && !reader.unmanaged.contains_key(&object.guid))
+        .then_some(object.guid)
+    });
+    let added = additions(reader)
+        .filter_map(|(order, guid, manager)| (manager == id).then_some((order, guid)));
+    super::manager_list(saved, added)
+}
+
 pub(super) fn global_members(reader: &Reader) -> Vec<u64> {
     let global = reader.global_object_group;
     let saved = saved_members(reader)
