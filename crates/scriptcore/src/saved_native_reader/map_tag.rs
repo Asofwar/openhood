@@ -160,6 +160,41 @@ pub(super) fn local_bounds(
     Ok(model)
 }
 
+/// Return the Model component's local corners. The object query needs
+/// neither a Transform nor the map tag's extra headroom above a Sim.
+pub(crate) fn object_box(guid: u64) -> [u8; 24] {
+    let Ok(mut readers) = READERS.lock() else {
+        return [0; 24];
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return [0; 24];
+    };
+    let world = &reader.world;
+    let Some(object) = world
+        .handle_for_guid(guid)
+        .and_then(|h| world.get(h))
+        .filter(|o| o.spatial.model)
+    else {
+        return [0; 24];
+    };
+    let corners = match local_bounds(reader, object) {
+        Ok(bounds) => bounds,
+        Err(error) => {
+            eprintln!("Local bounds of {guid:#018x}: {error:#}");
+            record_unimplemented_in(reader, "Objects_GetBoundingBox");
+            return [0; 24];
+        }
+    };
+    let mut output = [0; 24];
+    for (bytes, value) in output
+        .chunks_exact_mut(4)
+        .zip(corners.into_iter().flatten())
+    {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    output
+}
+
 /// Fill both corners in world coordinates only when the target has bounds.
 ///
 /// # Safety

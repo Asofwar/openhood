@@ -244,6 +244,40 @@ fn a_catalog_refresh_uses_its_new_key_and_preserves_the_box_when_the_proxy_is_mi
 }
 
 #[test]
+fn the_object_box_is_local_and_does_not_require_a_transform() -> Result<()> {
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+    let corners = [-1., 0., -2., 3., 4., 1.];
+    let _resources = mount_proxy(corners)?;
+    let mut sim = object(SIM);
+    sim.visual = Some(PROXY);
+    sim.transform.as_mut().unwrap().rotation = [1., 0., 0., 0.];
+    let mut unplaced = object(3);
+    unplaced.visual = Some(PROXY);
+    unplaced.transform = None;
+    let mut absent = object(LOT);
+    absent.spatial.model = false;
+    let reader = mount(vec![sim, unplaced, absent])?;
+    let packed = corners
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(object_box(SIM).as_slice(), packed.as_slice());
+    assert_eq!(object_box(3).as_slice(), packed.as_slice());
+    assert_eq!(object_box(LOT), [0; 24]);
+    assert_eq!(object_box(u64::MAX), [0; 24]);
+    let stored = [[-2., 0., -1.], [1., 2., 3.]];
+    restore_sim(0, None, stored);
+    let packed = stored
+        .into_iter()
+        .flatten()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(object_box(SIM).as_slice(), packed.as_slice());
+    assert!(can_post_load(reader.handle()));
+    Ok(())
+}
+
+#[test]
 fn a_saved_proxy_rotates_about_the_model_origin_before_the_sim_offset() -> anyhow::Result<()> {
     let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
     let _resources = mount_proxy([-1., 0., -2., 3., 4., 1.])?;
