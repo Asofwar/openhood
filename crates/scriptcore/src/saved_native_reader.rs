@@ -3947,6 +3947,20 @@ pub(crate) fn mute_all_object_sounds(owner: u64, mute: bool) {
     with_sounds(|sounds| sounds.mute_owner(owner, mute));
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn apply_device_profile() {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            advance_sound_clock(reader);
+            reader
+                .sounds
+                .set_output_mode(crate::object_audio::output_mode());
+            crate::object_audio::apply_volume_options(&mut reader.sounds);
+            reader.camera_visibility.reload_profile();
+        }
+    }
+}
+
 /// Run a change on the active mixer with its clock brought up to date.
 #[cfg(native_stubs)]
 fn with_sounds(change: impl FnOnce(&mut oh_audio::ObjectSounds)) {

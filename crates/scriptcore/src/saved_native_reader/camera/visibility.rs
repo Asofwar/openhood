@@ -25,10 +25,10 @@ struct Projection {
 impl Projection {
     fn load() -> Option<Self> {
         let root = PathBuf::from(env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty())?);
-        let options = fs::read(root.join("Options.ini")).ok()?;
+        let options = crate::device_config::read_profile()?;
         let defaults = fs::read(root.join("DeviceConfig.log")).unwrap_or_default();
         Self::parse(
-            &String::from_utf8_lossy(&options),
+            &options,
             &String::from_utf8_lossy(&defaults),
             crate::device_config::rules()?,
         )
@@ -110,6 +110,9 @@ pub(crate) fn distant_clip_planes() -> Option<[f32; 2]> {
 }
 
 impl Visibility {
+    pub(in crate::saved_native_reader) fn reload_profile(&mut self) {
+        self.projection = Projection::load();
+    }
     pub(in crate::saved_native_reader) fn load() -> Self {
         Self {
             projection: Projection::load(),

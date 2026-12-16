@@ -160,11 +160,10 @@ fn decimal(text: &str) -> i32 {
 }
 
 #[cfg(native_stubs)]
-fn read_profile() -> Option<String> {
-    let dir = std::env::var_os("OPENHOOD_USER_DIR")?;
-    let bytes = std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
+pub(crate) mod profile;
+
+#[cfg(native_stubs)]
+pub(crate) use profile::read as read_profile;
 
 #[cfg(native_stubs)]
 pub(crate) fn get_property(name: Option<std::ffi::OsString>, fallback: i32) -> i32 {

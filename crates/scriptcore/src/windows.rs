@@ -3700,9 +3700,9 @@ pub(crate) fn init_scene_window() {
 }
 
 fn display_mode() -> Option<(i32, i32)> {
-    std::env::var_os("OPENHOOD_USER_DIR")
-        .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok())
-        .and_then(|bytes| display_size(&String::from_utf8_lossy(&bytes)))
+    crate::device_config::read_profile()
+        .as_deref()
+        .and_then(display_size)
 }
 
 /// Both main and scene windows span the display mode from the origin.

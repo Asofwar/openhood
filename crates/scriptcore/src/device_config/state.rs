@@ -154,6 +154,23 @@ impl State {
         );
     }
 
+    pub(super) fn profile_values(&self) -> BTreeMap<String, String> {
+        let mut out: BTreeMap<String, String> = self
+            .current
+            .iter()
+            .map(|(name, n)| (name.to_ascii_lowercase(), (*n as i32).to_string()))
+            .collect();
+        for ((group, name), value) in &self.values {
+            if group == "options" {
+                out.insert(name.clone(), value.clone());
+            }
+        }
+        if let Some(id) = video::fingerprint() {
+            out.insert("lastdevice".into(), id);
+        }
+        out
+    }
+
     fn lookup(&self, section: &str, name: &str) -> Option<&str> {
         self.values
             .get(&(section.to_ascii_lowercase(), name.to_ascii_lowercase()))

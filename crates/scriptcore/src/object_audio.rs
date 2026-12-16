@@ -441,9 +441,17 @@ fn slider_gain(level: Option<i32>, mute: Option<i32>) -> f32 {
 /// A unique integer entry of the `[Options]` section of `Options.ini`
 /// within `valid`.
 fn profile_option(name: &[u8], valid: std::ops::RangeInclusive<i32>) -> Option<i32> {
+    #[cfg(native_stubs)]
+    let applied = crate::device_config::read_profile()?;
+    #[cfg(native_stubs)]
+    let data = applied.as_bytes();
+    #[cfg(not(native_stubs))]
     let profile = std::env::var_os("OPENHOOD_USER_DIR")?;
-    let data = std::fs::read(std::path::Path::new(&profile).join("Options.ini")).ok()?;
-    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    #[cfg(not(native_stubs))]
+    let bytes = std::fs::read(std::path::Path::new(&profile).join("Options.ini")).ok()?;
+    #[cfg(not(native_stubs))]
+    let data = bytes.as_slice();
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let mut in_options = false;
     let mut quality = None;
     for line in data.split(|b| *b == b'\n') {

@@ -319,6 +319,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DeviceConfig", "DeviceConfig_ApplyOptions") => (Void, &[], "crate::device_config::profile::commit(true)"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_SaveOptions") => (Void, &[], "crate::device_config::profile::commit(false)"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_GetErrorCode") => (Scalar("u32"), &[], "crate::device_config::state::error()"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_GetErrorLine") => (Scalar("i32"), &[], "crate::device_config::state::line()"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_GetVideoCardLevel") => (Scalar("i32"), &[], "crate::device_config::state::card_level()"),
