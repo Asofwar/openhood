@@ -8,6 +8,29 @@ use super::{
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::native_objects::effect::Effect;
 
+/// A thumbnail owns an unpublished native reservation. Dropping it also
+/// releases any Sim model and rig attached while the script prepared it.
+pub(crate) struct Preview(StagedObject);
+
+impl Preview {
+    pub(crate) fn new(source: u64) -> Option<Self> {
+        let mut readers = READERS.lock().ok()?;
+        let reader = readers.active.as_mut()?;
+        let (object, _, _) = reserve(reader, source, 0).ok()?;
+        Some(Self(object))
+    }
+
+    pub(crate) fn guid(&self) -> u64 {
+        self.0.guid
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        super::rollback_object(self.0);
+    }
+}
+
 pub(crate) fn clone_object(source: u64) -> u64 {
     match copy(source) {
         Ok(Some(id)) => id,
@@ -72,18 +95,20 @@ fn reserve(
         .and_then(|d| d.script.as_ref())
         .map(|s| s.class_name.clone())
         .or_else(|| components.and_then(|v| v.script_class.clone()));
+    let detached = manager == 0;
     ensure!(
-        state.managed_record.is_none() || class.is_some(),
+        detached || state.managed_record.is_none() || class.is_some(),
         "unresolved Script class"
     );
     let script = class
-        .filter(|s| !s.is_empty())
+        .filter(|s| !detached && !s.is_empty())
         .map(|class_name| CreatedScript {
             class_name,
             allow_catalog_class_update: true,
         });
     let components = components.map(|c| c.copy_for_clone()).unwrap_or_default();
     let keys = match reader.footprints.get(&source) {
+        _ if detached => None,
         Some(ObjectFootprint::Saved(saved)) => Some(saved.resources),
         Some(ObjectFootprint::Created(keys, _)) => Some(*keys),
         Some(ObjectFootprint::Loaded(loaded)) => Some(loaded.resources),
@@ -106,10 +131,19 @@ fn reserve(
     state.guid = guid;
     state.managed_record = None;
     state.group = manager;
-    // Transform copies its local orientation and position. Parent links and
-    // occupied slot lists belong to the old graph.
+    // A scene clone starts at the origin, outside the source lot's frame.
+    if detached {
+        state.group_origin = [0.; 3];
+        state.group_heading = 0.;
+        state.destination_frame = None;
+        state.location = None;
+    }
     if let Some(pose) = state.transform.as_mut() {
         pose.parent = None;
+        if detached {
+            pose.position = [0.; 3];
+            pose.rotation = [0., 0., 0., 1.];
+        }
     }
     let has_transform = state.transform.is_some();
     let handle = reader.world.insert_dynamic(state)?;
@@ -134,7 +168,7 @@ fn reserve(
             .footprints
             .insert(guid, ObjectFootprint::Created(keys, true));
     }
-    if let Some(old) = reader.locations.get(&source) {
+    if let Some(old) = reader.locations.get(&source).filter(|_| !detached) {
         reader.locations.insert(
             guid,
             SavedPlacedLocation {

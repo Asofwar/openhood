@@ -340,7 +340,7 @@ namespace OpenHood.Compat
                     {
                         AdjustVideoSettingsReturn(method, import);
                         AdjustColorArrayReturn(method, import);
-                        AdjustTattooDimensionsReturn(method, import);
+                        AdjustFloatArrayReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustProductArrayReturn(method, import);
                         if (method.DeclaringType.FullName == "ScriptCore.DownloadContent" && IsEngineImportModule(import.Module.Name))
@@ -562,18 +562,22 @@ namespace OpenHood.Compat
             }
         }
 
-        private static void AdjustTattooDimensionsReturn(MethodDefinition method, PInvokeInfo import)
+        private static void AdjustFloatArrayReturn(MethodDefinition method, PInvokeInfo import)
         {
+            bool preview = method.DeclaringType.FullName == "ScriptCore.ThumbnailManager"
+                && import.EntryPoint == "ThumbnailManager_LookupBBPreviewBound";
+            bool tattoo = method.DeclaringType.FullName == "ScriptCore.CASUtils"
+                && import.EntryPoint == "CASUtils_ExtractTattooDimensions";
             if (method.Module.Assembly.Name.Name != "ScriptCore"
-                || method.DeclaringType.FullName != "ScriptCore.CASUtils"
-                || import.EntryPoint != "CASUtils_ExtractTattooDimensions"
+                || (!preview && !tattoo)
                 || !IsEngineImportModule(import.Module.Name))
                 return;
             var result = method.MethodReturnType;
             var array = result.MarshalInfo as SafeArrayMarshalInfo;
-            if (method.ReturnType.FullName != "System.Single[]" || method.Parameters.Count != 2
-                || method.Parameters[0].ParameterType.FullName != "System.String"
-                || method.Parameters[1].ParameterType.FullName != "System.Boolean"
+            if (method.ReturnType.FullName != "System.Single[]"
+                || method.Parameters.Count != (preview ? 1 : 2)
+                || method.Parameters[0].ParameterType.FullName != (preview ? "System.UInt64" : "System.String")
+                || (tattoo && method.Parameters[1].ParameterType.FullName != "System.Boolean")
                 || array == null || array.ElementType != VariantType.R4)
                 throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
             result.MarshalInfo = new CustomMarshalInfo

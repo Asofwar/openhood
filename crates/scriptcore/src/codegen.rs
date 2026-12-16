@@ -174,6 +174,10 @@ impl ValidatedImport {
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
+                        "ScriptCore.ThumbnailManager",
+                        "ThumbnailManager_LookupBBPreviewBound"
+                    )
+                    | (
                         "ScriptCore.UserToolUtils",
                         "UserToolUtils_GetCollectionListImpl"
                     )
@@ -705,6 +709,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_CloneObject") => (Scalar("u64"), &[Scalar("u64")], "crate::thumbnail_manager::preparation::clone_object(_arg0)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_SetSceneObject") => (Scalar("u64"), &[Scalar("u64")], "crate::thumbnail_manager::preparation::set_object(_arg0)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_LookupBBPreviewBound") => (Pointer, &[Scalar("u64")], "crate::thumbnail_manager::preview::bound(_arg0)"),
             ("ScriptCore.World", "World_LoadHeightMapRelatedDataImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::rooms::build::height_data(true, _arg0 as u8 != 0)"),
             ("ScriptCore.World", "World_LotGetEntraceTargetPointImpl") => (AbiKind::Aggregate(12), &[Scalar("u64")], "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::rooms::entrance::point(_arg0)))"),
             ("ScriptCore.World", "World_LotIsEntranceFromTargetPointImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::rooms::entrance::uses_point(_arg0))"),

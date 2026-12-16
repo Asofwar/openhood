@@ -1,5 +1,6 @@
 //! ScriptCore prepares one thumbnail scene at a time. The delegate can
 //! complete immediately, or return after scheduling a simulator task.
+use crate::saved_native_reader::object_clone::Preview;
 use crate::{sim_builder, sim_models::Model};
 use oh_dbpf::Tgi;
 use std::{
@@ -9,6 +10,9 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct Scene {
+    pub object: Option<u64>,
+    pub object_model: Option<Tgi>,
+    pub(crate) copies: Vec<Preview>,
     pub poses: Vec<Tgi>,
     pub rigs: Vec<Tgi>,
     pub models: Vec<Arc<Model>>,
@@ -68,8 +72,7 @@ pub(crate) fn reset() {
     let old = {
         let mut state = lock();
         state.serial = state.serial.wrapping_add(1);
-        state.active.take();
-        std::mem::take(&mut state.batches)
+        (state.active.take(), std::mem::take(&mut state.batches))
     };
     drop(old);
 }
@@ -89,6 +92,49 @@ pub(crate) fn edit(operation: impl FnOnce(&mut Scene)) -> u64 {
     }
     // The managed wrappers declare a wide result but discard it. These
     // native methods only append to the scene and have no return payload.
+    0
+}
+
+/// Do not hold the preparation lock while reserving a clone in the world.
+pub(crate) fn clone_object(source: u64) -> u64 {
+    let serial = {
+        let state = lock();
+        if state.active.is_none() {
+            return 0;
+        }
+        state.serial
+    };
+    let Some(copy) = Preview::new(source) else {
+        return 0;
+    };
+    let mut state = lock();
+    if serial != state.serial {
+        return 0;
+    }
+    let Some(scene) = state.active.as_mut() else {
+        return 0;
+    };
+    let guid = copy.guid();
+    scene.copies.push(copy);
+    guid
+}
+
+pub(crate) fn set_object(guid: u64) -> u64 {
+    let serial = {
+        let state = lock();
+        if state.active.is_none() {
+            return 0;
+        }
+        state.serial
+    };
+    let model = super::preview::scene_model(guid);
+    let mut state = lock();
+    if serial == state.serial {
+        if let Some(scene) = state.active.as_mut() {
+            scene.object = (guid != 0).then_some(guid);
+            scene.object_model = model;
+        }
+    }
     0
 }
 

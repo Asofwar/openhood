@@ -59,6 +59,8 @@ pub struct Object {
     pub second_subcategories: u64,
     pub build_categories: u32,
     pub model_link: Option<Tgi>,
+    /// Alternate OBJD used to select a diagonal product's model.
+    pub diagonal_product: Option<Tgi>,
     /// Building surface affected when the object leaves or reaches a spatial configuration.
     pub cutout: Option<Cutout>,
     /// Name hash of the ambient emitter type the object registers with the
@@ -540,7 +542,11 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    body.skip(5)?; // Script flag and diagonal model index.
+    body.skip(1)?; // Script flag.
+    let diagonal_product = keys
+        .get(body.count()?)
+        .copied()
+        .filter(|key| key.type_id == types::OBJD && key.instance != 0);
     let ambience = body.word()?;
     let room_categories = body.word()?;
     let function_categories = body.word()?;
@@ -568,6 +574,7 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
         first_subcategories,
         build_categories,
         model_link,
+        diagonal_product,
         cutout: if cutouts > 0 {
             Some(Cutout::Wall)
         } else if object_flags & (1 << 25) != 0 {

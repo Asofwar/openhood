@@ -5378,6 +5378,11 @@ pub(crate) fn object_resource_key(guid: u64) -> [u8; 16] {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn thumbnail_source(guid: u64) -> Option<(Option<Tgi>, Option<Tgi>)> {
+    with_object(guid, |object| (object.catalog, object.visual))
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {
     if !can_get_proxy(guid, pre_init != 0) {
         // Standalone tasks have no world record. Both regular and pre-init

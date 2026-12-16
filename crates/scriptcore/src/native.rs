@@ -419,6 +419,10 @@ pub(crate) unsafe fn model_name_hash(pointer: *const u16) -> u32 {
     let Some(units) = (unsafe { read_string(pointer, usize::MAX) }) else {
         return 0;
     };
+    model_hash(units)
+}
+
+pub(crate) fn model_hash(units: impl IntoIterator<Item = u16>) -> u32 {
     let hash = units.into_iter().fold(0x811c9dc5u32, |h, unit| {
         let lower = u8::try_from(unit).map_or(unit, |byte| u16::from(byte.to_ascii_lowercase()));
         h.wrapping_mul(0x01000193) ^ u32::from(lower)
