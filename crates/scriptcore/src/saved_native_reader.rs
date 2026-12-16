@@ -414,6 +414,8 @@ pub(crate) mod route_candidates;
 pub(crate) mod scene_entry;
 #[cfg(any(native_stubs, test))]
 mod shape_rays;
+#[cfg(native_stubs)]
+pub(crate) mod shore_places;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod slot_links;
 #[cfg(native_stubs)]

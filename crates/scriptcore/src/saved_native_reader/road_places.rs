@@ -99,6 +99,19 @@ pub(crate) unsafe fn arrays(
     if !enough {
         return 0;
     }
+    unsafe { write_arrays(ENTRY, &places, positions, rotations) }
+}
+
+#[allow(unsafe_code)]
+pub(super) unsafe fn write_arrays(
+    entry: &'static str,
+    places: &[RoadPlace],
+    positions: *mut c_void,
+    rotations: *mut c_void,
+) -> i8 {
+    if positions.is_null() || rotations.is_null() || positions == rotations {
+        return 0;
+    }
     let xyz: Vec<_> = places
         .iter()
         .flat_map(|p| p.position.map(f32::to_bits))
@@ -108,7 +121,7 @@ pub(crate) unsafe fn arrays(
         .flat_map(|p| p.rotation.map(f32::to_bits))
         .collect();
     let Ok((a, b)) = crate::slots::allocate_word_pair(&xyz, &xyzw) else {
-        record_unimplemented(ENTRY);
+        record_unimplemented(entry);
         return 0;
     };
     unsafe {

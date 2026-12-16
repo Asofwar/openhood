@@ -826,6 +826,25 @@ namespace OpenHood.Compat
             if (module.Assembly.Name.Name != "ScriptCore" || method.DeclaringType.FullName != "ScriptCore.World"
                 || !IsEngineImportModule(import.Module.Name))
                 return;
+            if (import.EntryPoint == "World_FindPlacesToDisembarkOnShoreline")
+            {
+                var parameters = method.Parameters;
+                if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.Boolean
+                    || parameters.Count != 5 || parameters[0].ParameterType.MetadataType != MetadataType.UInt64
+                    || parameters[1].ParameterType.FullName != "Sims3.SimIFace.Vector3&"
+                    || parameters[2].ParameterType.MetadataType != MetadataType.UInt32)
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                var arrays = parameters.Skip(3).ToArray();
+                foreach (var result in arrays)
+                {
+                    var shape = result.MarshalInfo as SafeArrayMarshalInfo;
+                    if (result.ParameterType.FullName != "System.Single[]&"
+                        || shape == null || shape.ElementType != VariantType.R4)
+                        throw new InvalidOperationException("Unexpected result for " + method.FullName + ".");
+                }
+                AdoptArrayOutputs(method, arrays, "AdoptRoadValues");
+                return;
+            }
             if (import.EntryPoint == "World_FindPlacesOnRoad")
             {
                 var parameters = method.Parameters;
