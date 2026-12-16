@@ -1,5 +1,6 @@
 //! Drawable sampling and image resources exported to the HUD.
 mod controls;
+mod uint32;
 
 use anyhow::Result;
 use controls::Control;

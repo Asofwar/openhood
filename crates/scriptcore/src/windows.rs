@@ -28,6 +28,7 @@ mod text;
 mod thumbnails;
 mod tick;
 mod triggers;
+mod uint32;
 pub(crate) mod world_metadata;
 
 pub(crate) use cursor::{
@@ -619,8 +620,8 @@ impl Window {
     }
 
     fn new(class: u32) -> Self {
-        // Buttons, grids and scroll bars start dirty with window flag 8.
-        // `Dialog` also starts dirty (`+0x254`) and sets flag 4.
+        // Controls that need an initial layout start with window flag 8.
+        // Dialogs and derived classes also set flag 4.
         let dirty = matches!(
             class,
             BUTTON_CLASS
@@ -629,6 +630,9 @@ impl Window {
                 | SCROLLBAR_CLASS
                 | DIALOG_CLASS
                 | 0x03aa_4148
+                | uint32::MESSAGE_DIALOG
+                | uint32::SLIDER
+                | uint32::SPINNER
                 | COMBO_BOX_CLASS
         );
         let properties = if class == SCROLLBAR_CLASS {
@@ -648,7 +652,7 @@ impl Window {
             instance: 0,
             flags: NEW_WINDOW_FLAGS
                 | if dirty { BUTTON_STATE_FLAG } else { 0 }
-                | if matches!(class, DIALOG_CLASS | 0x03aa_4148) {
+                | if matches!(class, DIALOG_CLASS | 0x03aa_4148 | uint32::MESSAGE_DIALOG) {
                     4
                 } else {
                     0
@@ -1764,9 +1768,7 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                     }
                     Some(Frame::FieldValues {
                         property, values, ..
-                    }) if tag.name().as_ref() == b"value"
-                        && !matches!(*property, hud::BUTTON_COLORS | combo::COLORS) =>
-                    {
+                    }) if tag.name().as_ref() == b"value" && !uint32::palette(*property) => {
                         match layout_strings::value(tag, lookup)? {
                             None if open => Frame::ProcedureValue(String::new()),
                             value => {
@@ -1852,8 +1854,12 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                 }) => graph.steps.push(LayoutStep::Field {
                     node,
                     property,
-                    value: if matches!(property, hud::BUTTON_COLORS | combo::COLORS) {
-                        let mut colors = [0; 8];
+                    value: if uint32::palette(property) {
+                        let mut colors = if property == uint32::EDIT_COLORS {
+                            uint32::DEFAULT_EDIT_COLORS
+                        } else {
+                            [0; 8]
+                        };
                         for (color, value) in colors.iter_mut().zip(values) {
                             *color = number(value.trim().as_bytes())
                                 .context("invalid control colour")?;
@@ -2059,7 +2065,7 @@ fn window_property(
     if open && (property == DRAWABLE_PROPERTY || !images::auxiliary_owners(property).is_empty()) {
         return Ok(Frame::DrawableField { node, property });
     }
-    if matches!(property, hud::BUTTON_COLORS | combo::COLORS) && open {
+    if uint32::palette(property) && open {
         return Ok(Frame::FieldValues {
             node,
             property,
@@ -2208,7 +2214,17 @@ fn build_layout(
                 property,
                 value,
             } => {
-                if let Some(window) = lock(windows).windows.get_mut(&handles[*node]) {
+                let handle = handles[*node];
+                let mut registry = lock(windows);
+                if let Some(window) = registry.windows.get_mut(&handle) {
+                    if *property == uint32::SELECTION && family(window) == Family::Combo {
+                        if let Some(index) = value.word() {
+                            // During layout construction the combo is still detached.
+                            drop(registry);
+                            combo::select(windows, &|_| 0, handle, index);
+                            continue;
+                        }
+                    }
                     custom::read_field(window, *property, value);
                     if matches!(*property, DRAW_STATE_PROPERTY | BUTTON_STATE_PROPERTY) {
                         if let Some(state) = window
@@ -2930,56 +2946,20 @@ pub(crate) fn deregister_all_events(handle: u32) {
     lock(&WINDOWS).deregister_all_events(handle);
 }
 
-/// `UIManager_GetUInt32PropertyImpl` reads a field's first four bytes through
-/// the class property table. OpenHood knows every window's flags and id, plus
-/// 32-bit integer fields supplied by the layout. Other fields return `None`,
-/// including remaining main window fields.
+/// A missing native field returns zero. Keep a failed read of a known
+/// field distinct so the caller can report it.
 pub(crate) fn uint32_property(handle: u32, property: u32) -> Option<u32> {
-    if handle == MAIN_WINDOW {
-        return None;
+    if let Some(result) = custom::get_word(&WINDOWS, handle, property) {
+        return result;
     }
-    uint32_field(&lock(&WINDOWS), handle, property)
+    let registry = lock(&WINDOWS);
+    uint32_field(&registry, handle, property)
+        .or_else(|| uint32::absent(&registry, handle, property).then_some(0))
 }
 
 fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option<u32> {
-    if property == frame_border::OUTLINE {
-        return Some(registry.frame_border(handle)?.outline);
-    }
-    if registry.effects.class_id(handle).is_some() {
-        return match registry.effects.read(handle, property) {
-            Some(field) => field.word(),
-            None => Some(0),
-        };
-    }
-    let window = registry.windows.get(&handle)?;
-    match property {
-        FLAGS_PROPERTY => Some(window.flags),
-        ID_PROPERTY => Some(window.id),
-        combo::ALIGNMENT | combo::FLAGS if window.class == COMBO_BOX_CLASS => {
-            Some(window.word_or(property, 1))
-        }
-        combo::VISIBLE_COUNT if window.class == COMBO_BOX_CLASS => {
-            Some(window.word_or(property, u32::MAX))
-        }
-        CURSOR_PROPERTY if !window.properties.contains_key(&property) => Some(0),
-        DRAW_STATE_PROPERTY => window.state_word(),
-        BUTTON_STATE_PROPERTY if family(window) == Family::Button => window.state_word(),
-        SHADE_COLOR_PROPERTY if !window.properties.contains_key(&property) => Some(u32::MAX),
-        // All three custom proxy classes store `CustomControlID` as a plain
-        // unsigned field.
-        CUSTOM_CONTROL_ID_PROPERTY if CUSTOM_PROXY_CLASSES.contains(&window.class) => {
-            Some(window.custom)
-        }
-        CUSTOM_CONTROL_FLAGS_PROPERTY
-            if window.factory || CUSTOM_PROXY_CLASSES.contains(&window.class) =>
-        {
-            window
-                .properties
-                .get(&property)
-                .map_or(Some(1), PropertyValue::word)
-        }
-        _ => window.properties.get(&property)?.word(),
-    }
+    uint32::read(registry, handle, property)
+        .or_else(|| float_fields::read_word(registry, handle, property))
 }
 
 /// Float fields read from layout objects, grid defaults and effect descriptors.
@@ -3229,14 +3209,23 @@ pub(crate) unsafe fn set_rect_float_from(
     }
 }
 
-/// `UIManager_SetUInt32PropertyImpl` returns false for unsupported windows or
-/// properties.
+/// Only a proven miss is a no-op. Unsupported property handling is reported
+/// by the import, including non-scalar destinations of a scalar write.
 pub(crate) fn set_uint32_property(handle: u32, property: u32, value: u32) -> bool {
-    let result = set_uint32_with(&WINDOWS, &send_to_script, handle, property, value);
-    if result && property == FLAGS_PROPERTY && value & 1 == 0 {
+    if !uint32::set(
+        &WINDOWS,
+        &send_to_script,
+        &script_reply,
+        handle,
+        property,
+        value,
+    ) {
+        return uint32::absent(&lock(&WINDOWS), handle, property);
+    }
+    if property == FLAGS_PROPERTY && value & 1 == 0 {
         input::close_hidden_combo();
     }
-    result
+    true
 }
 
 fn set_uint32_with(
@@ -3246,85 +3235,17 @@ fn set_uint32_with(
     property: u32,
     value: u32,
 ) -> bool {
-    if handle == MAIN_WINDOW {
-        return false;
-    }
-    let mut registry = lock(windows);
-    if property == frame_border::OUTLINE {
-        let Some(frame) = registry
-            .drawable_object(handle)
-            .and_then(|d| d.frame.as_mut())
-        else {
-            return false;
-        };
-        frame.outline = value;
-        return true;
-    }
-    let Some(window) = registry.windows.get_mut(&handle) else {
-        return registry
-            .effects
-            .write(handle, property, PropertyValue::Unsigned(value))
-            .unwrap_or(false);
-    };
-    let mut sent = Vec::new();
-    match property {
-        // Apply each changed flag separately, lowest bit first.
-        FLAGS_PROPERTY => {
-            let mut changed = window.flags ^ value;
-            while changed != 0 {
-                let bit = changed & changed.wrapping_neg();
-                changed &= !bit;
-                set_flag(window, handle, bit, value & bit != 0, &mut sent);
-            }
-        }
-        // Both setters only store the field and request a redraw.
-        SHADE_COLOR_PROPERTY | CURSOR_PROPERTY => {
-            window
-                .properties
-                .insert(property, PropertyValue::Unsigned(value));
-        }
-        // Only buttons (interface `0x8ED27E7A`) expose this state field. Other
-        // classes have no generic entry for it.
-        BUTTON_STATE_PROPERTY => {
-            if family(window) != Family::Button {
-                return false;
-            }
-            let Some(old) = window.state_word() else {
-                return false;
-            };
-            // Store the changed state and send message 0x12 (new, old) to this
-            // window.
-            if old != value {
-                window.store_state(value);
-                sent.push(UiEvent {
-                    second: old as i32,
-                    ..window_event(handle, STATE_MESSAGE, value as i32)
-                });
-                // The first change sets window flag 8 (`+0x254`).
-                first_change_flag(window, handle, &mut sent);
-            }
-        }
-        _ => {
-            // Write in the field's declared type, then call its owner's change
-            // hook. Refresh sends 0xE (-1) to an attached window.
-            let Some((owner, kind)) = plain_field(window, property) else {
-                return false;
-            };
-            let stored = match kind {
-                FieldKind::Word => PropertyValue::Unsigned(value),
-                FieldKind::Signed => PropertyValue::Signed(value as i32),
-            };
-            window.properties.insert(property, stored);
-            if property == DRAW_STATE_PROPERTY {
-                window.store_state(value);
-            }
-            if !field_changed(window, handle, owner, &mut sent) {
-                return false;
-            }
-        }
-    }
-    deliver(windows, registry, events, handle, sent);
-    true
+    uint32::set(
+        windows,
+        events,
+        &|event| {
+            events(event);
+            0
+        },
+        handle,
+        property,
+        value,
+    )
 }
 
 /// Moving an attached window sends message 0xF and lays out children again. A
@@ -5162,7 +5083,11 @@ mod tests {
         assert!(!set(button, 0xeec1_c004, 5));
         // Grid fields belong to grids only.
         assert!(!set(button, 0xeec2_b000, 1));
-        assert!(!set(MAIN_WINDOW, FLAGS_PROPERTY, 1));
+        assert!(set(MAIN_WINDOW, FLAGS_PROPERTY, 1));
+        assert_eq!(
+            uint32_field(&lock(&windows), MAIN_WINDOW, FLAGS_PROPERTY),
+            Some(1)
+        );
 
         // The anchored window's area is left to its window procedures.
         let registry = lock(&windows);
