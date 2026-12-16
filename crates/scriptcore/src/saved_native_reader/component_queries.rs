@@ -705,12 +705,16 @@ pub(crate) enum LotText {
     /// The localized name, or its key when the locale has no string for it.
     Name,
     NameKey,
+    Description,
+    DescriptionKey,
+    Address,
     AddressKey,
 }
 
 /// 64-bit FNV-1 over the lowercase UTF-16 units of a localization key.
-pub(crate) fn localization_hash(key: &str) -> u64 {
-    key.encode_utf16()
+pub(super) fn localization_hash(key: &[u16]) -> u64 {
+    key.iter()
+        .copied()
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, unit| {
             let lower = char::from_u32(u32::from(unit))
                 .filter(char::is_ascii_uppercase)
@@ -740,30 +744,33 @@ fn known_lot_value<T>(
 }
 
 /// Text of a lot, or `None` for an unknown lot.
-pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<String> {
-    let entry = match text {
-        LotText::Name => "World_GetLotName",
-        LotText::NameKey => "World_GetLotNameKey",
-        LotText::AddressKey => "World_GetLotAddressKey",
+pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<Vec<u16>> {
+    let (index, translate, entry) = match text {
+        LotText::Name => (0, true, "World_GetLotName"),
+        LotText::NameKey => (0, false, "World_GetLotNameKey"),
+        LotText::Description => (1, true, "World_GetLotDescription"),
+        LotText::DescriptionKey => (1, false, "World_GetLotDescriptionKey"),
+        LotText::Address => (2, true, "World_GetLotAddress"),
+        LotText::AddressKey => (2, false, "World_GetLotAddressKey"),
     };
-    let keys = known_lot_value(lot, crate::save_handles::lot_text_keys)?;
-    let Some([name, _, address]) = keys else {
-        record_unimplemented(entry);
-        return None;
+    let (hash, units) = if let Some(value) = super::lot_state::text(lot, index) {
+        value
+    } else {
+        let Some(keys) = known_lot_value(lot, crate::save_handles::lot_text_keys)? else {
+            record_unimplemented(entry);
+            return None;
+        };
+        let (hash, value) = &keys[index];
+        (*hash, value.encode_utf16().collect())
     };
-    Some(match text {
-        LotText::NameKey => name,
-        LotText::AddressKey => address,
-        LotText::Name if name.is_empty() => name,
-        LotText::Name => match localized(localization_hash(&name)) {
-            Some(Some(localized)) => localized,
-            Some(None) => name,
-            None => {
-                record_unimplemented(entry);
-                name
-            }
-        },
-    })
+    if translate && !units.is_empty() {
+        match localized(hash) {
+            Some(Some(value)) => return Some(value.encode_utf16().collect()),
+            Some(None) => {}
+            None => record_unimplemented(entry),
+        }
+    }
+    Some(units)
 }
 
 /// The native query returns the stored float directly, or zero for an unknown lot.
@@ -943,10 +950,9 @@ fn localized(key: u64) -> Option<Option<String>> {
 
 /// Returns a lot text as a Mono-owned wide string, or null.
 pub(crate) fn lot_text_string(lot: u64, text: LotText) -> *mut c_void {
-    let Some(value) = lot_text(lot, text) else {
+    let Some(units) = lot_text(lot, text) else {
         return std::ptr::null_mut();
     };
-    let units = value.encode_utf16().collect::<Vec<_>>();
     crate::resources::task_string(&units, 0u16).map_or(std::ptr::null_mut(), |value| value.cast())
 }
 
@@ -1026,6 +1032,9 @@ mod tests {
         let lot = 0x1_0000_0009;
         assert_eq!(lot_beautiful_vista(lot), 0.0);
         assert_eq!(lot_text(lot, LotText::Name), None);
+        assert_eq!(lot_text(lot, LotText::DescriptionKey), None);
+        super::super::lot_state::set_name(lot, true, Some(vec![3]));
+        assert_eq!(lot_text(lot, LotText::Description), None);
         assert!(known_lot_frame(lot).is_none());
         assert_eq!(lot_kind(lot, LotKindQuery::BuildBuyEnabled), 1);
         assert_eq!(lot_kind(lot, LotKindQuery::Class), 0);
@@ -1298,13 +1307,48 @@ mod tests {
     }
 
     #[test]
+    fn changed_names_and_descriptions_preserve_utf16_and_empty_values() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = mount([])?;
+        let id = 0x1_0000_0102;
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .lot_ids
+            .insert(id);
+        let write = super::super::lot_state::set_name;
+        write(id, false, Some(vec![0x41, 0xd800]));
+        write(id, true, Some(vec![0x42]));
+        assert_eq!(lot_text(id, LotText::NameKey), Some(vec![0x41, 0xd800]));
+        assert_eq!(lot_text(id, LotText::DescriptionKey), Some(vec![0x42]));
+        write(id, true, None);
+        assert_eq!(lot_text(id, LotText::Description), Some(Vec::new()));
+        write(id, false, Some(Vec::new()));
+        assert_eq!(lot_text(id, LotText::Name), Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
     fn hashes_localization_keys_case_insensitively() {
         assert_eq!(
-            localization_hash("DOT08_World/Occupied/LotName:Lot12"),
+            localization_hash(
+                &"DOT08_World/Occupied/LotName:Lot12"
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+            ),
             0xa3bc_80f0_84ad_ab21
         );
         assert_eq!(
-            localization_hash("dot08_world/occupied/lotname:lot12"),
+            localization_hash(
+                &"dot08_world/occupied/lotname:lot12"
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+            ),
             0xa3bc_80f0_84ad_ab21
         );
     }

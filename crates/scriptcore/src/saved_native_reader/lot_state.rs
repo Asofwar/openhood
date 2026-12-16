@@ -6,6 +6,7 @@ use crate::save_handles::LotKind;
 pub(super) struct Lot {
     dark: bool,
     kind: Option<LotKind>,
+    text: [Option<(u64, Vec<u16>)>; 2],
     // Separate invalidation for ordinary structures, ordinary contents
     // and the two matching sets of apartment totals.
     worth_dirty: [bool; 4],
@@ -30,6 +31,24 @@ fn read<T: Default>(id: u64, f: impl FnOnce(&Lot) -> T) -> T {
             reader.lot_state.get(&id).map(f)
         })
         .unwrap_or_default()
+}
+
+/// Empty names survive as explicit overrides even if the saved descriptor
+/// held a localized key. Keep UTF-16 data intact across script calls.
+pub(crate) fn set_name(id: u64, description: bool, value: Option<Vec<u16>>) {
+    let units = value.unwrap_or_default();
+    let hash = if units.is_empty() {
+        0
+    } else {
+        super::component_queries::localization_hash(&units)
+    };
+    change(id, |lot| {
+        lot.text[usize::from(description)] = Some((hash, units))
+    });
+}
+
+pub(super) fn text(id: u64, index: usize) -> Option<(u64, Vec<u16>)> {
+    read(id, |lot| lot.text.get(index).cloned().flatten())
 }
 
 pub(crate) fn set_dark(id: u64, enabled: bool) {

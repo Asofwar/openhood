@@ -300,6 +300,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_GetLotAddress") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::Address)"),
+            ("ScriptCore.World", "World_GetLotDescription") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::Description)"),
+            ("ScriptCore.World", "World_GetLotDescriptionKey") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::DescriptionKey)"),
+            ("ScriptCore.World", "World_SetLotName") => (Void, &[Scalar("u64"), AbiKind::WideString], "crate::saved_native_reader::lot_state::set_name(_arg0, false, unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
+            ("ScriptCore.World", "World_SetLotDescription") => (Void, &[Scalar("u64"), AbiKind::WideString], "crate::saved_native_reader::lot_state::set_name(_arg0, true, unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
             ("ScriptCore.World", "World_GetLotType") => (Scalar("i32"), &[Scalar("u64")], "crate::saved_native_reader::component_queries::lot_kind(_arg0, crate::saved_native_reader::component_queries::LotKindQuery::Class) as i32"),
             ("ScriptCore.World", "World_SetLotType") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::lot_state::set_class(_arg0, _arg1 as u32)"),
             ("ScriptCore.World", "World_SetResidentialLotSubType") => (Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::lot_state::set_subtype(_arg0, 0, _arg1)"),

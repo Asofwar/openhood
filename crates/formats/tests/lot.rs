@@ -117,6 +117,7 @@ fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
         assert_eq!(lot.houseboat, version >= 62);
         assert!(lot.tail.ends_with(&[7, 8]));
         assert_eq!(lot.text_keys, ["N", "", "A"]);
+        assert_eq!(lot.text_ids, [11, 22, 0x1_0000_0003]);
         for end in 0..bytes.len() - 2 {
             assert!(lot::parse_description(&bytes[..end]).is_err());
         }
@@ -547,7 +548,11 @@ fn descriptor(version: u16) -> Vec<u8> {
 
 fn descriptor_with(version: u16, class: u32, subtype: u32) -> Vec<u8> {
     let mut bytes = version.to_le_bytes().to_vec();
-    bytes.extend([0; 24]);
+    bytes.extend(
+        [11u64, 22, 0x1_0000_0003]
+            .into_iter()
+            .flat_map(u64::to_le_bytes),
+    );
     words(&mut bytes, &[2]);
     bytes.extend([b'O', 0, b'H', 0]);
     if version >= 32 {

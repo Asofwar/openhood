@@ -715,6 +715,9 @@ namespace OpenHood.Compat
             AdjustStringReturns(module, "ScriptCore.UIManager", 2,
                 "UIManager_GetStringPropertyImpl", "UIManager_ComboBoxGetValueImpl");
             AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName");
+            AdjustStringReturns(module, "ScriptCore.World", 1,
+                "World_GetLotName", "World_GetLotNameKey", "World_GetLotDescription",
+                "World_GetLotDescriptionKey", "World_GetLotAddress", "World_GetLotAddressKey");
             AdjustStringReturns(module, "ScriptCore.World", 2, "World_GetFloorSurfaceTypeImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 1, "CASUtils_FacialBlendGetNameImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 5, "CASUtils_SimBuilderGetBoneDeltaImpl");

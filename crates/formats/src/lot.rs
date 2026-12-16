@@ -90,6 +90,8 @@ pub struct Description<'a> {
     /// Whether build and buy modes are allowed on the lot (true before version 34).
     pub build_buy_enabled: bool,
     pub houseboat: bool,
+    /// Stored STBL identifiers for name, description and address.
+    pub text_ids: [u64; 3],
     /// Localization keys of the lot name, description and street address, in that order.
     pub text_keys: [String; 3],
     /// Version-specific bytes after the common valuation fields.
@@ -109,7 +111,11 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
             version: u32::from(version),
         });
     }
-    reader.skip(24)?; // Three localization identifiers.
+    let text_ids = [
+        u64::from_le_bytes(reader.array()?),
+        u64::from_le_bytes(reader.array()?),
+        u64::from_le_bytes(reader.array()?),
+    ];
     skip_utf16(&mut reader)?;
     if version >= 32 {
         reader.skip(8)?;
@@ -169,6 +175,7 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         beautiful_vista,
         build_buy_enabled,
         houseboat,
+        text_ids,
         text_keys,
         tail,
     })

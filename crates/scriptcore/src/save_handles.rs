@@ -1632,7 +1632,7 @@ impl crate::rain_puddles::PuddleLot for PuddleLot {
 }
 
 /// Name, description and address keys from a saved lot's descriptor.
-pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[String; 3]> {
+pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[(u64, String); 3]> {
     let bytes = read_lot_resource(
         package,
         Tgi {
@@ -1641,7 +1641,10 @@ pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[
             instance: lot_id,
         },
     )?;
-    Ok(lot::parse_description(&bytes)?.text_keys)
+    let descriptor = lot::parse_description(&bytes)?;
+    let [name, description, address] = descriptor.text_keys;
+    let [n, d, a] = descriptor.text_ids;
+    Ok([(n, name), (d, description), (a, address)])
 }
 
 /// Classification, vista and mode flags loaded from a saved lot descriptor.
