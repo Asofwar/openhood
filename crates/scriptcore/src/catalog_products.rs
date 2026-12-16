@@ -131,6 +131,24 @@ fn index_object_links(vfs: &Vfs) -> BTreeMap<Tgi, Product> {
     products
 }
 
+/// The index is synchronous. Individual product bodies remain lazy.
+pub(crate) fn loaded() -> bool {
+    resources::catalog_index().is_some_and(|index| index.iter_type(types::OBJD).next().is_some())
+}
+
+fn refund(available: bool) -> f32 {
+    if available {
+        0.8
+    } else {
+        1.
+    }
+}
+
+/// A catalog can be present before its first product is available.
+pub(crate) fn refund_rate() -> f32 {
+    refund(resources::catalog_index().is_some())
+}
+
 pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32 {
     if category != OBJECT_PRODUCT {
         record_unimplemented(GET);
@@ -285,6 +303,12 @@ fn instance_name(key: Tgi) -> Option<*mut c_void> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refund_depends_on_the_catalog_and_not_on_open_handles() {
+        assert_eq!(refund(false), 1.);
+        assert_eq!(refund(true), 0.8);
+    }
 
     #[test]
     fn object_queries_select_one_bit_or_the_whole_wall_mask() {

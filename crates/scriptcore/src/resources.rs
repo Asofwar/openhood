@@ -94,6 +94,12 @@ fn configure(parser: Option<XmlParser>) -> Result<()> {
         .map_err(|_| anyhow!("XML lookup already enabled"))
 }
 
+/// Publish the product index at the same point as the resource view used
+/// by GetProduct. A failed or incomplete mount never exposes this view.
+pub(super) fn catalog_index() -> Option<&'static Vfs> {
+    XML_RESOURCES.get().map(|resources| &resources.vfs)
+}
+
 fn installed_name_guids() -> Option<&'static NameGuidLookup> {
     let resources = XML_RESOURCES.get()?;
     Some(resources.name_guids.get_or_init(|| {
