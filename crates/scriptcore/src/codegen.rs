@@ -175,6 +175,10 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.DownloadContent",
+                        "DownloadContent_ImportSimDescriptionImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
                         "DownloadContent_GetImportedSimResourceKeys"
                     )
                     | (
@@ -581,6 +585,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_ImportSimDescriptionImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16), Pointer, Pointer, Pointer], "unsafe { crate::download_content::sim_storage::description(_arg0.0,_arg1,_arg2,_arg3) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_GetImportedSimResourceKeys") => (Scalar("i32"), &[Pointer, Scalar("i32")], "unsafe { crate::download_content::sim_storage::imported(_arg0,_arg1) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_DeleteCustomSim") => (Scalar("i8"), &[AbiKind::Aggregate(16)], "crate::download_content::sim_storage::delete(_arg0.0)"),
             ("ScriptCore.DownloadContent", "DownloadContent_DeleteExportBinPackageImpl") => (Scalar("i32"), &[AbiKind::WideString], "crate::download_content::export_bin::delete(unsafe { crate::wide_path(_arg0) })"),

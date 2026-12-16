@@ -267,6 +267,8 @@ namespace OpenHood.Compat
                         {
                             if (import.EntryPoint == "DownloadContent_GetImportedSimResourceKeys")
                                 AdjustContentOutputs(method, 2, 0);
+                            else if (import.EntryPoint == "DownloadContent_ImportSimDescriptionImpl")
+                                AdjustContentOutputs(method, 4, 1, 2, 3);
                         }
                         bool simulationKeys = method.DeclaringType.FullName == "ScriptCore.Simulator"
                             && import.EntryPoint == "Simulator_GetAllSimulationObjectKeysImpl";
