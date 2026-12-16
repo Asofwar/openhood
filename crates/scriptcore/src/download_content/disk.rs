@@ -30,7 +30,7 @@ fn local(folder: &str, name: &OsStr, deleted: bool) -> Option<PathBuf> {
     Some(base.join(folder).join(name))
 }
 
-pub(super) fn removed(folder: &str, name: &OsStr) -> bool {
+pub(crate) fn removed(folder: &str, name: &OsStr) -> bool {
     local(folder, name, true).is_some_and(|p| p.is_file())
 }
 

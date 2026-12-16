@@ -16,6 +16,7 @@ pub(crate) mod model;
 pub(crate) mod part_cache;
 pub(crate) mod parts;
 pub(crate) mod picking;
+pub(crate) mod user_outfits;
 
 pub(crate) use hair::legacy_outfit_colors;
 

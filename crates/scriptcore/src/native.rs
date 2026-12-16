@@ -94,6 +94,13 @@ pub(super) fn record_native_call(
     }
 }
 
+pub(crate) fn tracing(class: &str, function: &str) -> bool {
+    TRACE
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|writer| writer.matches(class, function))
+}
+
 pub(super) fn vector3_argument(bytes: [u8; 12]) -> Value {
     serde_json::json!(read_vector3(bytes))
 }
@@ -421,6 +428,8 @@ pub(crate) unsafe fn model_name_hash(pointer: *const u16) -> u32 {
     };
     model_hash(units)
 }
+
+pub(crate) use model_hash as group_name_hash;
 
 pub(crate) fn model_hash(units: impl IntoIterator<Item = u16>) -> u32 {
     let hash = units.into_iter().fold(0x811c9dc5u32, |h, unit| {

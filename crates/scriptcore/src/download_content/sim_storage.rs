@@ -207,8 +207,8 @@ pub(super) fn collect_resources(
     entries
 }
 
-pub(super) fn resource(key: &Tgi) -> Option<Vec<u8>> {
-    if key.type_id == oh_formats::types::SIMO {
+pub(crate) fn resource(key: &Tgi) -> Option<Vec<u8>> {
+    if crate::sim_builder::user_outfits::is_outfit(key.type_id) {
         return resources::with_outfit(*key, |bytes| Ok(bytes.to_vec())).ok();
     }
     if let Some(data) = source::saved_resource(*key) {

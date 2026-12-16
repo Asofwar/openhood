@@ -9,6 +9,46 @@ use oh_formats::sim_presets::Appearance;
 use super::{managed_key, managed_key_bytes, task_string, with_sim_outfit};
 use crate::compound_blend::EXCLUDED_INSTANCE;
 
+fn visit_materials(handle: u32, mut visit: impl FnMut(usize, usize, usize, Tgi)) {
+    let Some(outfit) = with_sim_outfit(handle, |loaded| loaded.data.clone()) else {
+        return;
+    };
+    for (slot, part) in outfit.parts.iter().enumerate() {
+        for (atlas, pair) in part.material_pairs.iter().take(5).enumerate() {
+            for (channel, key) in pair.iter().enumerate() {
+                if let Some(key) = key.filter(|k| k.type_id != 0) {
+                    visit(slot, atlas, channel, key);
+                }
+            }
+        }
+    }
+}
+
+/// The retail dump visits both compositors without writing an outfit or
+/// mutating its materials. Include diagnostics only for traced calls.
+pub(crate) fn dump(handle: u32) {
+    let trace = crate::native::tracing("ScriptCore.CASUtils", "CASUtils_SimOutfitDumpImpl");
+    visit_materials(handle, |slot, atlas, channel, key| {
+        let recipe = crate::sim_builder::parts::recipe(key).or_else(|| {
+            let bytes = crate::download_content::sim_storage::resource(&key)?;
+            oh_formats::character_materials::parse_recipe(&bytes)
+                .ok()
+                .map(Arc::new)
+        });
+        let Some(recipe) = recipe else {
+            return;
+        };
+        for step in &recipe.steps {
+            if trace {
+                eprintln!(
+                    "SIMO {handle:08x} part {slot} atlas {atlas} channel {channel} {key} step {:?} ({} values, {} links)",
+                    step.id, step.parameters.len(), step.references.len()
+                );
+            }
+        }
+    });
+}
+
 /// A matching CASP can occur more than once. Only the first exact key is queried.
 pub(crate) fn preset_units(handle: u32, key: Tgi) -> Option<Vec<u16>> {
     // Preserve the snapshot across concurrent Free without holding the table

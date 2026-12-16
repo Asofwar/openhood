@@ -19,6 +19,7 @@ use types::XML;
 
 use crate::name_guid_lookup::NameGuidLookup;
 use crate::save_resource_scope;
+use crate::sim_builder::user_outfits;
 use oh_vfs::{GameInstall, Vfs};
 
 mod cas_catalog;
@@ -444,9 +445,18 @@ fn with_outfit_source<R>(
     key: Tgi,
     read: impl Fn(&[u8], save_resource_scope::OutfitOrigin) -> Result<R>,
 ) -> Result<R> {
-    ensure!(key.type_id == types::SIMO, "outfit key {key} is not a SIMO");
+    ensure!(
+        user_outfits::is_outfit(key.type_id),
+        "invalid outfit key {key}"
+    );
     if let Some(value) = save_resource_scope::with_outfit_origin(&key, &read)? {
         return Ok(value);
+    }
+    if let Some(data) = user_outfits::data(key) {
+        return read(
+            &data,
+            save_resource_scope::OutfitOrigin::Cached(Arc::downgrade(&data)),
+        );
     }
     with_installed_cas_resource(key, |bytes| {
         read(bytes, save_resource_scope::OutfitOrigin::Installed)
@@ -640,7 +650,10 @@ pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
 }
 
 fn resource_packages(type_id: u32) -> Option<&'static Vfs> {
-    if matches!(type_id, types::CASP | types::SIMO) || user_presets::color_type(type_id) {
+    if type_id == types::CASP
+        || user_outfits::is_outfit(type_id)
+        || user_presets::color_type(type_id)
+    {
         return player_vfs().ok();
     }
     XML_RESOURCES.get().map(|resources| &resources.vfs)
@@ -652,6 +665,7 @@ pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
         return true;
     }
     (key.type_id != XML && save_resource_scope::contains(key))
+        || user_outfits::contains(key)
         || user_presets::has_color(*key)
         || (!user_presets::removed_color(*key)
             && resource_packages(key.type_id).is_some_and(|packages| packages.get(key).is_some()))
@@ -768,6 +782,9 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
         .flat_map(|vfs| vfs.iter_type(type_id))
         .map(|row| row.tgi())
         .collect();
+    if user_outfits::is_outfit(type_id) {
+        keys.extend(user_outfits::keys(type_id));
+    }
     if user_presets::color_type(type_id) {
         keys.retain(|&k| !user_presets::removed_color(k));
         keys.extend(user_presets::color_keys(type_id));
@@ -824,6 +841,7 @@ pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
     };
     let saved = type_id != XML && save_resource_scope::contains(&key);
     u32::from(saved)
+        + u32::from(user_outfits::contains(&key))
         + resource_packages(type_id)
             .map_or(0, |vfs| counted_resource(vfs, type_id, group, instance))
 }
@@ -851,6 +869,12 @@ fn indexed_bytes(index: u32, key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
                 );
                 Ok(Cow::Owned(data.to_vec()))
             });
+        }
+        index -= 1;
+    }
+    if user_outfits::contains(&key) {
+        if index == 0 {
+            return Ok(user_outfits::data(key).map(|bytes| Cow::Owned(bytes.to_vec())));
         }
         index -= 1;
     }

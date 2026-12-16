@@ -11,7 +11,9 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use oh_assets::{character_assembly, game_character, AssetServer};
 use oh_dbpf::Tgi;
-use oh_formats::{sim_presets, types};
+use oh_formats::sim_presets;
+#[cfg(any(not(native_stubs), test))]
+use oh_formats::types;
 
 #[cfg(native_stubs)]
 pub(crate) mod shape;
@@ -389,9 +391,21 @@ fn request(server: &AssetServer, sim: &SavedSim) -> Result<Pending> {
     let key = sim
         .outfit
         .context("the Sim component holds a null outfit key")?;
-    ensure!(key.type_id == types::SIMO, "outfit key {key} is not a SIMO");
+    #[cfg(native_stubs)]
+    let valid_type = crate::sim_builder::user_outfits::is_outfit(key.type_id);
+    #[cfg(not(native_stubs))]
+    let valid_type = key.type_id == types::SIMO;
+    ensure!(valid_type, "invalid outfit key {key}");
+    #[cfg(native_stubs)]
+    let user = sim
+        .bytes
+        .is_none()
+        .then(|| crate::sim_builder::user_outfits::data(key))
+        .flatten();
+    #[cfg(not(native_stubs))]
+    let user: Option<Arc<[u8]>> = None;
     let installed;
-    let bytes = if let Some(bytes) = sim.bytes.as_deref() {
+    let bytes = if let Some(bytes) = sim.bytes.as_deref().or(user.as_deref()) {
         bytes
     } else {
         let vfs = server.vfs();

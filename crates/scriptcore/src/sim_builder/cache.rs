@@ -29,7 +29,7 @@ pub(crate) fn save(
     }
 }
 
-fn catalog_category(key: Tgi) -> Option<u32> {
+pub(super) fn catalog_category(key: Tgi) -> Option<u32> {
     let part = resources::cas_part(key);
     (part[..4] != [0; 4]).then(|| u32::from_le_bytes(part[20..24].try_into().expect("body type")))
 }
@@ -83,6 +83,17 @@ impl Snapshot {
         })
     }
 
+    pub(super) fn select_parts(&mut self, category: impl Fn(Tgi) -> Option<u32>) {
+        let mask = self.surface.uniform_components;
+        self.parts.retain_mut(|part| {
+            let Some(index) = category(part.key) else {
+                return false;
+            };
+            part.category = index;
+            (mask.checked_shr(index).unwrap_or(0) & 1) != 0
+        });
+    }
+
     pub(super) fn outfit(&self) -> Outfit<'_> {
         Outfit {
             parts: &self.parts,
@@ -114,13 +125,7 @@ fn publish(
         return Ok(None);
     };
     let mut snapshot = snapshot?;
-    snapshot.parts.retain_mut(|part| {
-        let Some(index) = category(part.key) else {
-            return false;
-        };
-        part.category = index;
-        (uniform_components.checked_shr(index).unwrap_or(0) & 1) != 0
-    });
+    snapshot.select_parts(category);
     let Some(key) = choose_key(
         name,
         sim_save,

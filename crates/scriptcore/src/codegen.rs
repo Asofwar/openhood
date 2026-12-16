@@ -717,6 +717,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSaveUserOutfitImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), Scalar("u64")], "NativeAggregate16(crate::sim_builder::user_outfits::save(_arg0, _arg1))"),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitFreeUserOutfitImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16)], "i8::from(crate::sim_builder::user_outfits::free(_arg0.0))"),
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitDumpImpl") => (Void, &[Scalar("u32")], "crate::resources::outfit::dump(_arg0);"),
             ("ScriptCore.CASUtils", "CASUtils_ResetTextureImpl") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::component_queries::texture::reset(_arg0, _arg1 != 0);"),
             ("ScriptCore.World", "World_CaptureSceneForMemoryOrPicture") => (Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i8"), Pointer], "crate::scene_picture::request([_arg0, _arg1, _arg2, _arg3, _arg4, _arg5], _arg6 != 0, _arg7)"),
             ("ScriptCore.VideoRecorder", "VideoRecorder_SetSettings") => (Void, &[Pointer], "unsafe { crate::recording::set_settings(_arg0) }"),

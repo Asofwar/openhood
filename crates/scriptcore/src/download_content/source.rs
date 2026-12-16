@@ -199,7 +199,9 @@ pub(crate) fn source(bytes: [u8; 16]) -> u32 {
     if super::install::contains(&key) {
         return 2;
     }
-    let mut local = save_resource_scope::contains(&key) || resources::user_presets::has_color(key);
+    let mut local = save_resource_scope::contains(&key)
+        || crate::sim_builder::user_outfits::contains(&key)
+        || resources::user_presets::has_color(key);
     if let Ok(vfs) = resources::player_vfs() {
         if let Some(winner) = vfs.get(&key) {
             if let Some((_, label)) = vfs.source(&winner) {
