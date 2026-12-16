@@ -40,6 +40,30 @@ fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+fn catalog_definition(version: u32, placement: &[u32]) -> Vec<u8> {
+    let mut body = words(&[0]); // No material presets.
+    if version >= 0x16 {
+        body.push(0); // Empty instance name.
+    }
+    // The common product has its own version, independent of the OBJD version.
+    body.extend(words(&[12, 0, 0, 0, 0])); // Version and two 64-bit string keys.
+    body.extend([0; 2]); // Empty internal name and description.
+    body.extend(words(&[0; 3])); // Price and two product fields.
+    body.push(0); // Catalog status.
+    body.extend(0u64.to_le_bytes()); // Thumbnail.
+    body.push(0);
+    body.extend(words(&[0; 2])); // Environment score and fire type.
+    body.extend([0; 2]); // Stealable and repossessable.
+    body.extend(words(&[0; 2])); // Sort priority and model link.
+    assert_eq!(placement.len(), if version >= 0x1a { 6 } else { 5 });
+    body.extend(words(placement));
+    body.extend([0; 2]); // No wall cutouts or script.
+    body.extend(words(&[0; 9])); // Diagonal link, ambience, categories and masks.
+    let mut definition = words(&[version, 4 + body.len() as u32, 0]);
+    definition.extend(body);
+    definition
+}
+
 fn package(
     [x, y, z, heading]: [f32; 4],
     houseboat: bool,
@@ -156,12 +180,7 @@ fn package(
         .add(key(types::LOT_LOCATION, 0), &bytes, false)
         .unwrap();
     let placement = lot_routing::parse(&bytes).unwrap().placement();
-    // An empty catalog header, no materials or keys, ordinary Sim placement flags.
-    let mut body = vec![0; 66];
-    body.extend(words(&[2, 0, 0x1c, 0, 0]));
-    body.extend([0; 38]);
-    let mut definition = words(&[0x15, 4 + body.len() as u32, 0]);
-    definition.extend(body);
+    let definition = catalog_definition(0x15, &[2, 0, 0x1c, 0, 0]);
     let profile = oh_formats::objd::routing(&definition).unwrap();
     assert_eq!((profile.object_flags, profile.movement_flags), (2, 0x1c));
     writer.add(DEFINITION, &definition, false).unwrap();
@@ -183,20 +202,19 @@ fn package(
     ]);
     table.extend(effect);
     writer.add(SLOTS, &table, false).unwrap();
-    let mut body = vec![0; 66];
-    body.extend(words(&[0; 5]));
-    body.extend([0; 38]);
-    let mut definition = words(&[0x15, 4 + body.len() as u32, 0]);
-    definition.extend(body);
+    let definition = catalog_definition(0x15, &[0; 5]);
     writer.add(FREE_MODEL, &definition, false).unwrap();
     for (key, wall) in [(MOVABLE_MODEL, 0), (WALL_MODEL, 2)] {
-        // The extended catalog header includes the instance name and a
-        // second flags word before the wall and movement fields.
-        let mut body = vec![0; 67];
-        body.extend(words(&[0x3_0000, 0x2000, wall, 0x10, 0, 0]));
-        body.extend([0; 38]);
-        let mut definition = words(&[0x1a, 4 + body.len() as u32, 0]);
-        definition.extend(body);
+        let definition = catalog_definition(0x1a, &[0x3_0000, 0x2000, wall, 0x10, 0, 0]);
+        let profile = oh_formats::objd::routing(&definition).unwrap();
+        assert_eq!(
+            (profile.object_flags, profile.secondary_flags),
+            (0x3_0000, 0x2000)
+        );
+        assert_eq!(
+            (profile.wall_placement, profile.movement_flags),
+            (wall, 0x10)
+        );
         writer.add(key, &definition, false).unwrap();
     }
     (
