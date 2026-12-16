@@ -120,7 +120,29 @@ pub(super) fn sim_keys() -> Vec<Tgi> {
         .unwrap_or_default()
 }
 
-pub(super) fn read_sim(key: &Tgi) -> Option<Vec<u8>> {
+/// The travelling description owns the copied portraits. Missing input
+/// sizes are skipped. The target image is deliberately in group zero.
+pub(crate) fn copy_portraits(cache: u64, images: Vec<(Tgi, Vec<u8>)>) {
+    let Some(files) = active() else { return };
+    let mut owner = files.write().unwrap_or_else(PoisonError::into_inner);
+    if !active().is_some_and(|other| Arc::ptr_eq(&files, &other)) {
+        return;
+    }
+    let path = OsStr::new(TRAVEL);
+    let key = Tgi {
+        type_id: SIME,
+        group: 1,
+        instance: cache,
+    };
+    if owner.get(path).is_some_and(|db| db.contains(&key)) {
+        let db = owner.update(path);
+        for (id, bytes) in images {
+            db.put(id, bytes)
+        }
+    }
+}
+
+pub(crate) fn read_sim(key: &Tgi) -> Option<Vec<u8>> {
     let files = active()?;
     let files = files.read().unwrap_or_else(PoisonError::into_inner);
     files.get(OsStr::new(TRAVEL))?.read(key)

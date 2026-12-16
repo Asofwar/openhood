@@ -4,11 +4,19 @@
 use std::sync::Mutex;
 
 #[cfg(native_stubs)]
+pub(crate) mod database;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod portraits;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod preparation;
+
+/// Retail 1.67.2 initializes the debug flag to false. The setter consumes
+/// its argument without a write and the face report operation always fails.
+/// This switch is independent of the normal portrait and SavedSims paths.
+#[cfg(native_stubs)]
+pub(crate) const RETAIL_FACE_EXPORT: bool = false;
 
 static CALLBACKS: Mutex<Option<[usize; 2]>> = Mutex::new(None);
 

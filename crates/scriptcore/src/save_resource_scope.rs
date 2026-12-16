@@ -125,7 +125,7 @@ pub(crate) fn mount_saved_world(
 
 /// Update only the in-memory index. Held images and the package stay intact.
 #[cfg(native_stubs)]
-pub(crate) fn invalidate_household_images(package: &Arc<Package>, keys: &[Tgi]) {
+pub(crate) fn invalidate_images(package: &Arc<Package>, keys: &[Tgi], expire: bool) {
     let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(world) = mounted
         .as_mut()
@@ -134,21 +134,22 @@ pub(crate) fn invalidate_household_images(package: &Arc<Package>, keys: &[Tgi]) 
         return;
     };
     for &key in keys {
-        if crate::household_thumbnails::is_image(key) && world.household_thumbnails.invalidate(key)
-        {
+        if expire {
+            world.household_thumbnails.expire(key);
+        } else if world.household_thumbnails.invalidate(key) {
             world.entries.remove(&key);
+            world.imported.remove(&key);
         }
     }
 }
 
 #[cfg(native_stubs)]
 pub(crate) fn household_image_evicted(key: Tgi) -> bool {
-    crate::household_thumbnails::is_image(key)
-        && SAVED_WORLD
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|world| world.household_thumbnails.evicted(&key))
+    SAVED_WORLD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|world| world.household_thumbnails.evicted(&key))
 }
 
 #[cfg(native_stubs)]

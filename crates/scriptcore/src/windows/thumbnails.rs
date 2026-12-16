@@ -127,10 +127,53 @@ pub(crate) fn portrait_target(
     technique: i32,
     template: u64,
 ) -> Option<(Tgi, [u32; 2])> {
+    let key = make_key(source, index, size, camera, technique, template, None)?;
+    Some((key, Sizes::installed()?.extent(key, size as usize)))
+}
+
+pub(crate) fn database_key(
+    source: Tgi,
+    index: i32,
+    size: i32,
+    camera: i32,
+    technique: i32,
+) -> Option<Tgi> {
+    let replacement = if source.type_id == types::OBJD {
+        let catalog = Tgi {
+            group: source.group & 0xff00_0000,
+            ..source
+        };
+        with_bytes(catalog, |bytes| Ok(objd::thumbnail_instance(bytes)?))
+            .ok()
+            .flatten()
+            .flatten()
+    } else {
+        None
+    };
+    make_key(
+        source,
+        index,
+        size.try_into().ok()?,
+        camera,
+        technique,
+        0,
+        replacement,
+    )
+}
+
+fn make_key(
+    source: Tgi,
+    index: i32,
+    size: u32,
+    camera: i32,
+    technique: i32,
+    template: u64,
+    replacement: Option<u64>,
+) -> Option<Tgi> {
     if size > 3 {
         return None;
     }
-    let key = Request {
+    Request {
         source,
         template,
         index,
@@ -145,8 +188,16 @@ pub(crate) fn portrait_target(
         do_not_cache: false,
         additional_sizes: 0,
     }
-    .key(size, None)?;
-    Some((key, Sizes::installed()?.extent(key, size as usize)))
+    .key(size, replacement)
+}
+
+pub(crate) fn image_exists(key: Tgi) -> bool {
+    matches!(key.type_id & !3, 0x0cc0_ec90 | 0xdc0_fb990)
+        || with_bytes(key, |_| Ok(())).is_ok_and(|v| v.is_some())
+}
+
+pub(crate) fn packed_image(key: Tgi) -> Option<Vec<u8>> {
+    with_bytes(key, |data| Ok(data.to_vec())).ok().flatten()
 }
 
 impl Request {
@@ -300,11 +351,16 @@ impl Thumbnail {
 /// Read from the mounted world first (including its retained Sim outfits),
 /// then from the same installation archive view used by the UI.
 pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
+    if save_resource_scope::household_image_evicted(key) {
+        return Ok(None);
+    }
     if let Some(value) = save_resource_scope::with_resource(&key, &read)? {
         return Ok(Some(value));
     }
-    if save_resource_scope::household_image_evicted(key) {
-        return Ok(None);
+    if key.type_id & !3 == 0x5437_2470 {
+        if let Some(data) = crate::download_content::travel::read_sim(&key) {
+            return read(&data).map(Some);
+        }
     }
     #[cfg(native_stubs)]
     if matches!(key.type_id, types::SIMO | 0x0580_a2cc..=0x0580_a2cf) {
@@ -384,6 +440,16 @@ impl Queue {
     }
 
     fn invalidate(&mut self, owner: u32, package: Arc<oh_dbpf::Package>, keys: Vec<Tgi>) {
+        self.invalidate_variants(owner, package, keys, false);
+    }
+
+    fn invalidate_variants(
+        &mut self,
+        owner: u32,
+        package: Arc<oh_dbpf::Package>,
+        keys: Vec<Tgi>,
+        expire: bool,
+    ) {
         for &key in &keys {
             self.shared.remove(&(owner, key));
         }
@@ -391,7 +457,7 @@ impl Queue {
         // this command must not reuse the result of a read submitted before it.
         let ticket = self.jobs.submit(self.tick, 1, move || {
             if thumbnail_template(0).is_some_and(|(current, _)| current == owner) {
-                save_resource_scope::invalidate_household_images(&package, &keys);
+                save_resource_scope::invalidate_images(&package, &keys, expire);
             }
             Completion::Invalidated
         });
@@ -433,10 +499,21 @@ fn queue() -> std::sync::MutexGuard<'static, Queue> {
 }
 
 pub(crate) fn invalidate_household_images(keys: Vec<Tgi>) {
+    invalidate_images(keys, false);
+}
+
+pub(crate) fn invalidate_images(keys: Vec<Tgi>, expire: bool) {
+    if keys.is_empty() {
+        return;
+    }
     if let (Some((owner, _)), Ok(Some(package))) =
         (thumbnail_template(0), save_resource_scope::active_package())
     {
-        queue().invalidate(owner, package, keys);
+        if expire {
+            queue().invalidate_variants(owner, package, keys, true)
+        } else {
+            queue().invalidate(owner, package, keys)
+        }
     }
 }
 

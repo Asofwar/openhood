@@ -39,7 +39,9 @@ pub(crate) use thumbnails::{
     thumbnail_image,
 };
 #[cfg(native_stubs)]
-pub(crate) use thumbnails::{effect_thumbnail, portrait_target};
+pub(crate) use thumbnails::{
+    database_key, effect_thumbnail, image_exists, invalidate_images, packed_image, portrait_target,
+};
 
 use grid::{
     grid_generic_events, GridState, GRID_CELL_GUTTER_PROPERTY, GRID_CLIP_GUTTER_PROPERTY,

@@ -12,7 +12,7 @@ pub(crate) const VALIDATION: Tgi = Tgi {
 };
 
 pub(crate) fn is_image(key: Tgi) -> bool {
-    key.group == 0 && key.type_id & !3 == FIRST_IMAGE
+    matches!(key.type_id & !3, FIRST_IMAGE | 0x0580_a2cc | 0xd84e_7fc4)
 }
 
 /// The description uses household_id. Each target already has an explicit
@@ -81,6 +81,10 @@ impl Index {
     pub(crate) fn invalidate(&mut self, key: Tgi) -> bool {
         self.evicted.insert(key);
         !self.valid.remove(&key)
+    }
+
+    pub(crate) fn expire(&mut self, key: Tgi) {
+        self.evicted.insert(key);
     }
 
     pub(crate) fn evicted(&self, key: &Tgi) -> bool {
