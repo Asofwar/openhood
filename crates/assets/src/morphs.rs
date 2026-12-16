@@ -76,6 +76,24 @@ pub(crate) fn outfit_bone_morphs(
     vfs: &Vfs,
     outfit: &oh_formats::sim_presets::Outfit,
 ) -> BoneMorphs {
+    read_bone_morphs(vfs, outfit, None)
+}
+
+/// Resolve the first matching pose variant using the builder's normalized
+/// age, sex and species flags and the current body controls.
+pub fn builder_bone_morphs(
+    vfs: &Vfs,
+    outfit: &oh_formats::sim_presets::Outfit,
+    flags: u32,
+) -> BoneMorphs {
+    read_bone_morphs(vfs, outfit, Some(flags))
+}
+
+fn read_bone_morphs(
+    vfs: &Vfs,
+    outfit: &oh_formats::sim_presets::Outfit,
+    builder: Option<u32>,
+) -> BoneMorphs {
     let appearance = &outfit.appearance;
     let species = match appearance.species {
         Some(0x10000) => 0x100,
@@ -97,12 +115,22 @@ pub(crate) fn outfit_bone_morphs(
                 continue;
             }
         };
+        let mut selected = None;
+        let amount = builder.map_or(control.weight, |_| {
+            builder_weight(key.instance, control.weight, appearance)
+        });
         for reference in blend.regions.into_iter().flat_map(|region| region.bones) {
-            let weight = control.weight * reference.amount;
-            let Some(target) = reference
-                .target
-                .filter(|_| weight != 0. && applicable(applicability, reference.applicability))
-            else {
+            let weight = amount * reference.amount;
+            let Some(target) = reference.target.filter(|_| {
+                weight != 0.
+                    && builder.map_or_else(
+                        || applicable(applicability, reference.applicability),
+                        |flags| {
+                            let mask = reference.applicability;
+                            builder_matches(flags, mask) && *selected.get_or_insert(mask) == mask
+                        },
+                    )
+            }) else {
                 continue;
             };
             let keys = match target.type_id {
@@ -140,6 +168,48 @@ pub(crate) fn outfit_bone_morphs(
         }
     }
     result
+}
+
+fn builder_matches(mut flags: u32, mut mask: u32) -> bool {
+    if flags & 0xcf00 == 0x700 {
+        flags -= 0x400;
+    }
+    if flags & 0xcf00 != 0x100 && flags & 0x7f == 0x40 {
+        flags -= 0x20;
+    }
+    if flags & 0xcf00 == 0x500 && flags & 0x7f == 4 {
+        flags -= 0x100;
+    }
+    if mask & 0xcf00 == 0 {
+        mask |= 0x100;
+    }
+    (mask & flags & 0x307f) == (flags & 0x307f) && (mask ^ flags) & 0xcf00 == 0
+}
+
+fn builder_weight(
+    instance: u64,
+    mut weight: f32,
+    appearance: &oh_formats::sim_presets::Appearance,
+) -> f32 {
+    let [a, b, c] = appearance.body_weights.unwrap_or_default();
+    match instance {
+        0x35d3_4e5f_520d_0297 if weight > 0. => {
+            for value in [a, appearance.morph_d.unwrap_or_default()] {
+                if value > 0.2 {
+                    weight *= 1. - (value - 0.2) * 0.75;
+                }
+            }
+        }
+        0x36d2_6200_0f21_0403 => {
+            for value in [b, c] {
+                if value > 0.5 {
+                    weight *= 1. - (value - 0.5);
+                }
+            }
+        }
+        _ => {}
+    }
+    weight
 }
 
 /// Resolves the named controls and evaluates each mesh afresh from neutral vertices.

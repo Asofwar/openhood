@@ -47,6 +47,7 @@ struct Waiting {
     server: Arc<AssetServer>,
     frame_handle: u32,
     character: game_character::GameCharacter,
+    pose: Option<Arc<super::bones::Pose>>,
     outfit_bytes: Vec<u8>,
     dependencies: Vec<Request>,
     geometry: CharacterRequest,
@@ -75,6 +76,15 @@ impl Pipeline {
         }
         self.active = model;
     }
+}
+
+pub(super) fn pose(b: &Builder) -> Option<Arc<super::bones::Pose>> {
+    b.model
+        .work
+        .as_ref()
+        .and_then(|job| job.waiting.as_ref())
+        .and_then(|waiting| waiting.pose.clone())
+        .or_else(|| b.model.active.as_ref()?.pose.clone())
 }
 
 /// The builder owns the handle. A scene assignment pins the result
@@ -141,6 +151,7 @@ impl Waiting {
             instance: (u64::from(handle) << 32) | u64::from(frame_handle),
         };
         let character = game_character::from_outfit(server.vfs(), key, outfit)?;
+        let pose = super::bones::build(server.vfs(), &character).map(Arc::new);
         let dependencies = character
             .spec
             .parts
@@ -152,6 +163,7 @@ impl Waiting {
             server,
             frame_handle,
             character,
+            pose,
             outfit_bytes,
             dependencies,
             geometry,
@@ -171,9 +183,10 @@ impl Waiting {
         scene.bounds?;
         Some(Arc::new(Model {
             frame_handle: self.frame_handle,
-            outfit_bytes: self.outfit_bytes,
-            character: self.character,
-            scene,
+            outfit_bytes: self.outfit_bytes.into(),
+            character: Arc::new(self.character),
+            pose: self.pose,
+            scene: Arc::new(scene),
         }))
     }
 }

@@ -216,6 +216,7 @@ impl ValidatedImport {
                             | "Slots_GetChildrenImpl"
                     )
                     | ("ScriptCore.CASUtils", "CASUtils_ExtractHairColorImpl")
+                    | ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetBoneDeltaImpl")
                     | (
                         "ScriptCore.CASUtils",
                         "CASUtils_SimBuilderSetPartCompositorImpl"
@@ -299,6 +300,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetNumBonesImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::sim_builder::bones::count(_arg0)"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetBoneDeltaImpl") => (Pointer, &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::sim_builder::bones::query(_arg0, _arg1, _arg2, _arg3, _arg4) }"),
             ("ScriptCore.CASUtils", "CASUtils_SetModelInGameObjectImpl") => (Void, &[Scalar("u32"), Scalar("u64")], "crate::saved_native_reader::component_queries::outfit::set_model(_arg0, _arg1, None);"),
             ("ScriptCore.CASUtils", "CASUtils_SetModelInGameObjectDelayedImpl") => (Void, &[Scalar("u32"), Scalar("u64"), Pointer], "crate::saved_native_reader::component_queries::outfit::set_model(_arg0, _arg1, Some(_arg2));"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderBuildModelImpl") => (Void, &[Scalar("u32"), Scalar("i32"), Pointer], "crate::sim_builder::model::build(_arg0, _arg1, _arg2);"),

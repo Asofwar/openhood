@@ -80,12 +80,14 @@ fn publish<'a>(
         };
         if let State::Built(model) = &node.state {
             if status == READY && need(node) {
-                with_model(
+                let vfs = vfs()?;
+                super::model::with_adjustments(
                     &model.character,
                     &model.outfit_bytes,
                     &model.scene,
-                    node.rig,
-                    vfs()?,
+                    model.rig(node.rig),
+                    vfs,
+                    model.adjustments(vfs),
                     |data| {
                         actor.model = data;
                         send(actor, node)

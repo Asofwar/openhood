@@ -9,6 +9,7 @@ use crate::resource_handle;
 
 pub(crate) mod apply_preset;
 pub(crate) mod blends;
+pub(crate) mod bones;
 pub(crate) mod cache;
 mod hair;
 pub(crate) mod model;

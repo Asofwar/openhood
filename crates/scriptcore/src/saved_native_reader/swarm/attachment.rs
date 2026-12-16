@@ -49,9 +49,7 @@ impl Binding {
     ) -> Result<Self> {
         let skeleton = pose::load_skeleton(rig, read)?;
         let adjustments = model
-            .character
-            .bone_morphs(crate::resources::player_vfs()?)
-            .adjustments
+            .adjustments(crate::resources::player_vfs()?)
             .into_iter()
             .map(|item| (item.delta, item.weight))
             .collect();

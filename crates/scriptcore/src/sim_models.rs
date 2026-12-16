@@ -19,13 +19,37 @@ pub(crate) mod swap;
 pub(crate) const SIM_SCENE_TYPE: u32 = oh_world::lot_detail::SIM;
 
 /// The selected GEOM assets outlive the request and the worker pool.
+#[derive(Clone)]
 pub(crate) struct Model {
     /// Frame cache identity of this immutable geometry, including across outfit changes.
     #[cfg(native_stubs)]
     pub(crate) frame_handle: u32,
-    pub(crate) outfit_bytes: Vec<u8>,
-    pub(crate) character: game_character::GameCharacter,
-    pub(crate) scene: character_assembly::CharacterScene,
+    pub(crate) outfit_bytes: Arc<[u8]>,
+    pub(crate) character: Arc<game_character::GameCharacter>,
+    pub(crate) scene: Arc<character_assembly::CharacterScene>,
+    #[cfg(native_stubs)]
+    pub(crate) pose: Option<Arc<crate::sim_builder::bones::Pose>>,
+}
+
+impl Model {
+    pub(crate) fn rig(&self, fallback: Option<Tgi>) -> Option<Tgi> {
+        #[cfg(native_stubs)]
+        if let Some(pose) = &self.pose {
+            return Some(pose.rig);
+        }
+        fallback
+    }
+
+    pub(crate) fn adjustments(
+        &self,
+        vfs: &oh_vfs::Vfs,
+    ) -> Vec<oh_assets::morphs::WeightedBoneDelta> {
+        #[cfg(native_stubs)]
+        if let Some(pose) = &self.pose {
+            return pose.adjustments();
+        }
+        self.character.bone_morphs(vfs).adjustments
+    }
 }
 
 /// Outcome of a node's model, as the model node's validation sees it.
@@ -366,9 +390,11 @@ fn drain(mut pending: Vec<Pending>, summary: &mut Summary, mut deliver: impl FnM
                 State::Built(Arc::new(Model {
                     #[cfg(native_stubs)]
                     frame_handle: swap::next_frame_handle(),
-                    outfit_bytes: queued.outfit_bytes,
-                    character: queued.character,
-                    scene,
+                    outfit_bytes: queued.outfit_bytes.into(),
+                    character: Arc::new(queued.character),
+                    scene: Arc::new(scene),
+                    #[cfg(native_stubs)]
+                    pose: None,
                 }))
             } else {
                 report(queued.guid, "no part has a drawable mesh");
