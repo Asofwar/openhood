@@ -4011,7 +4011,7 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_GetChildByIndexImpl") => (
             Scalar("u32"),
             &[Scalar("u32"), Scalar("u32")],
-            "match crate::windows::child_by_index(_arg0, _arg1) { Some(child) => child, None => { crate::saved_native_reader::record_initialization_stub(\"UIManager_GetChildByIndexImpl\"); 0 } }",
+            "crate::windows::child_by_index(_arg0, _arg1)",
         ),
         ("ScriptCore.UIManager", "UIManager_MoveDrawOrderImpl") => (
             Void,
@@ -4226,7 +4226,7 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_AddChildImpl") => (
             Void,
             &[Scalar("u32"), Scalar("u32")],
-            "if !crate::windows::add_child_window(_arg0, _arg1) { crate::saved_native_reader::record_initialization_stub(\"UIManager_AddChildImpl\"); }",
+            "crate::windows::add_child_window(_arg0, _arg1);",
         ),
         ("ScriptCore.UIManager", "UIManager_GetFloatPropertyImpl") => (
             Scalar("f32"),

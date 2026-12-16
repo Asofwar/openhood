@@ -5,7 +5,7 @@ use super::*;
 impl Window {
     /// Physical bounds in parent coordinates, before screen transforms. A
     /// newly constructed window starts with a zero rectangle until placed.
-    fn physical_area(&self) -> Option<[f32; 4]> {
+    pub(super) fn physical_area(&self) -> Option<[f32; 4]> {
         self.actual
             .or_else(|| (!self.attached && self.instance == 0).then_some([0.; 4]))
     }
@@ -28,6 +28,9 @@ impl Window {
 /// A non-null output must be writable for four floats.
 #[allow(unsafe_code)]
 pub(crate) unsafe fn physical_area_into(handle: u32, out: *mut core::ffi::c_void) -> bool {
+    if out.is_null() {
+        return true;
+    }
     let area = {
         let registry = lock(&WINDOWS);
         let Some(window) = registry.windows.get(&handle) else {
@@ -127,6 +130,35 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    #[test]
+    #[allow(unsafe_code)]
+    fn invalid_handles_and_null_buffers_do_not_touch_the_callers_geometry() {
+        let mut region = [1_f32, 2., 3., 4.];
+        let mut local = [5_f32, 6.];
+        let out = region.as_mut_ptr().cast();
+        let point = local.as_mut_ptr().cast();
+        // SAFETY: each non-null pointer refers to a live array of the expected size.
+        unsafe {
+            assert!(physical_area_into(u32::MAX, out));
+            assert!(physical_area_into(MAIN_WINDOW, std::ptr::null_mut()));
+            assert!(window_screen_transform_into(u32::MAX, out, point, true));
+            assert!(window_screen_transform_into(
+                MAIN_WINDOW,
+                std::ptr::null(),
+                point,
+                false
+            ));
+            assert!(window_screen_transform_into(
+                MAIN_WINDOW,
+                out,
+                std::ptr::null_mut(),
+                true
+            ));
+        }
+        assert_eq!(region, [1., 2., 3., 4.]);
+        assert_eq!(local, [5., 6.]);
+    }
+
     fn hierarchy() -> Mutex<WindowRegistry> {
         let mut registry = WindowRegistry::new();
         registry.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some(display_area((1024, 768)));
@@ -141,14 +173,10 @@ mod tests {
         let windows = hierarchy();
         let (top, control) = {
             let mut registry = lock(&windows);
-            assert!(add_trigger_hook_with(
-                &mut registry,
-                MAIN_WINDOW,
-                "test_action",
-                0,
-                &|_| Some(true)
-            )
-            .is_some());
+            assert!(
+                triggers::register(&mut registry, MAIN_WINDOW, 0, 0, false, Some(Vec::new()))
+                    .is_some()
+            );
             let top = registry
                 .child(MAIN_WINDOW, UI_HIERARCHY[0].1, false)
                 .unwrap();
@@ -186,6 +214,26 @@ mod tests {
             registry.screen_to_window(control, [275., -21.]),
             Some((true, [7., 9.]))
         );
+    }
+
+    #[test]
+    fn new_windows_transform_from_the_zero_physical_rectangle_until_placed() {
+        let mut r = WindowRegistry::new();
+        let (parent, _) = r.create(WINDOW_CLASS).unwrap();
+        let (child, _) = r.create(WINDOW_CLASS).unwrap();
+        r.insert_child(parent, child).unwrap();
+        assert_eq!(r.window_to_screen(child, [2., 3.]), Some([2., 3.]));
+        assert_eq!(r.screen_to_window(child, [2., 3.]), Some((true, [2., 3.])));
+        r.windows.get_mut(&parent).unwrap().actual = Some([12., -5., 18., 6.]);
+        assert_eq!(r.window_to_screen(child, [2., 3.]), Some([14., -2.]));
+        assert_eq!(
+            r.screen_to_window(child, [14., -2.]),
+            Some((true, [2., 3.]))
+        );
+        r.windows.get_mut(&parent).unwrap().actual = None;
+        r.attach_instance(parent).unwrap();
+        assert_eq!(r.window_to_screen(child, [2., 3.]), None);
+        assert_eq!(r.screen_to_window(child, [2., 3.]), None);
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub(crate) mod map_tags;
 pub(crate) mod pick;
 mod resolution;
 pub(crate) mod scene;
+mod scroll_window;
 pub(crate) mod services;
 mod text;
 mod thumbnails;
@@ -200,6 +201,7 @@ static SCRIPT_EVENTS: OnceLock<ScriptEventSink> = OnceLock::new();
 pub(crate) fn advance_ui_frame() {
     input::process();
     tick::process();
+    uint32::scroll::advance();
     grid::cell_text::refresh_dirty(&WINDOWS, &send_to_script);
     effects::advance_ui_frame();
 }
@@ -305,6 +307,7 @@ struct Window {
     loaded_state: bool,
     /// The scroll bar's clamped target (`+0x258`), initially 0.
     scroll_target: i32,
+    scroll_motion: Option<uint32::scroll::Motion>,
     /// The draw state (`+0x78`) of a window without the button's state
     /// property: 0 from the window constructor.
     draw_state: u32,
@@ -676,6 +679,7 @@ impl Window {
             native: false,
             loaded_state: dirty,
             scroll_target: 0,
+            scroll_motion: None,
             draw_state: 0,
             grid: GridState::default(),
             combo: (class == COMBO_BOX_CLASS).then(Box::default),
@@ -1374,7 +1378,9 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
     if lock(windows).registered(handle, ATTACH_MESSAGE) {
         events(window_event(handle, ATTACH_MESSAGE, 0));
     }
-    if lock(windows).registered(handle, ATTACHED_FOLLOW_UP_MESSAGE) {
+    if !scroll_window::refresh(windows, events, handle)
+        && lock(windows).registered(handle, ATTACHED_FOLLOW_UP_MESSAGE)
+    {
         events(window_event(handle, ATTACHED_FOLLOW_UP_MESSAGE, -1));
     }
 }
@@ -2326,16 +2332,15 @@ pub(crate) fn is_window_attached(handle: u32) -> bool {
         .is_some_and(|window| window.attached)
 }
 
-/// `UIManager_GetChildByIndexImpl` returns `None` for the main window because
-/// its child order also depends on native windows absent from the headless
-/// host.
-pub(crate) fn child_by_index(handle: u32, index: u32) -> Option<u32> {
-    if handle == MAIN_WINDOW {
-        return None;
-    }
-    let mut registry = lock(&WINDOWS);
+/// The main window uses the same live list as a layout window, including
+/// native layers, the scene and any tool windows currently attached.
+pub(crate) fn child_by_index(handle: u32, index: u32) -> u32 {
+    child_by_index_with(&mut lock(&WINDOWS), handle, index)
+}
+
+fn child_by_index_with(registry: &mut WindowRegistry, handle: u32, index: u32) -> u32 {
     let child = registry.child_at(handle, index);
-    Some(registry.retain_result(child))
+    registry.retain_result(child)
 }
 
 /// `UIManager_MoveDrawOrderImpl` leaves unparented windows in place.
@@ -2379,9 +2384,12 @@ pub(crate) unsafe fn window_screen_transform_into(
     output: *mut core::ffi::c_void,
     to_screen: bool,
 ) -> bool {
+    if input.is_null() || output.is_null() {
+        return true;
+    }
     let point = unsafe { read_point(input) };
     let (known, result) = window_screen_transform(handle, point, to_screen);
-    if let (Some(result), false) = (result, output.is_null()) {
+    if let Some(result) = result {
         unsafe { output.cast::<[f32; 2]>().write_unaligned(result) };
     }
     known
@@ -2410,19 +2418,13 @@ fn setup_scrollbars_with(
     handle: u32,
     modes: [u32; 2],
 ) -> bool {
-    if handle == MAIN_WINDOW {
-        return false;
-    }
     let mut registry = lock(windows);
     let Some(window) = registry.windows.get(&handle) else {
-        return false;
+        return true;
     };
-    if window.layouts.contains(&LayoutProc::Other) {
-        return false;
-    }
     for child in window.children.clone() {
         if let Some(child) = registry.windows.get_mut(&child) {
-            if child.class == SCROLLBAR_CLASS {
+            if family(child) == Family::Scrollbar {
                 // Orientation 1 measures the bar horizontally.
                 let across = scrollbar_field(child, SCROLLBAR_ORIENTATION) == 1;
                 child.id = SCROLLBAR_IDS[usize::from(!across)];
@@ -2477,8 +2479,8 @@ fn area_union(first: [f32; 4], second: [f32; 4]) -> [f32; 4] {
 
 /// Scroll bar slot `0x28` clamps to `TopBoundValue - VisibleRange`, then
 /// `MinValue`. Store a changed value and, without animation, the target
-/// (`+0x25C`), then call slot `0x9C`. Animation sends `0x8EF0C8DD`, which
-/// OpenHood leaves unsupported (`None`).
+/// (`+0x25C`), then call slot `0x9C`. A notifying change carries both
+/// endpoints so that a ScrollWindow can move its content by the difference.
 fn bar_set_value(
     window: &mut Window,
     handle: u32,
@@ -2486,18 +2488,36 @@ fn bar_set_value(
     animate: bool,
     sent: &mut Vec<UiEvent>,
 ) -> Option<()> {
+    if family(window) != Family::Scrollbar {
+        return None;
+    }
     let top = scrollbar_field(window, SCROLLBAR_TOP)
         .wrapping_sub(scrollbar_field(window, SCROLLBAR_VISIBLE));
     let value = value.min(top).max(scrollbar_field(window, SCROLLBAR_MIN));
-    if value == scrollbar_field(window, SCROLLBAR_VALUE) {
+    let old = scrollbar_field(window, SCROLLBAR_VALUE);
+    if value == old {
         return Some(());
     }
+    window
+        .properties
+        .insert(SCROLLBAR_VALUE, PropertyValue::Signed(value));
     if animate {
-        return None;
+        let command = window.word_or(0xeec1_b002, 0);
+        let id = if command == 0 { window.id } else { command };
+        if window.attached {
+            sent.push(UiEvent {
+                destination: window.parent.unwrap_or(0),
+                second: old,
+                third: value,
+                ..window_event(handle, scroll_window::CHANGED, id as i32)
+            });
+        }
+    } else {
+        window.scroll_motion = None;
+        window
+            .properties
+            .insert(SCROLLBAR_TARGET, PropertyValue::Signed(value));
     }
-    let properties = &mut window.properties;
-    properties.insert(SCROLLBAR_VALUE, PropertyValue::Signed(value));
-    properties.insert(SCROLLBAR_TARGET, PropertyValue::Signed(value));
     first_change_flag(window, handle, sent);
     Some(())
 }
@@ -2505,8 +2525,8 @@ fn bar_set_value(
 /// Scroll bar slots `0x30` (`MinValue`), `0x38` (`TopBoundValue`) and `0x40`
 /// (`VisibleRange`) store changes and reapply the value through slot `0x28`.
 /// `TopBoundValue` first adjusts the target and sets the value to it only when
-/// `ScrollbarFlags & 3` is 0. Otherwise a changed target requires unsupported
-/// timed scrolling. `VisibleRange` also determines the internal page step
+/// `ScrollbarFlags & 3` is 0. The frame clock handles an animated target.
+/// `VisibleRange` also determines the internal page step
 /// `+0x278`. Slot `0x9C` follows each change.
 fn bar_set_field(
     window: &mut Window,
@@ -2525,7 +2545,7 @@ fn bar_set_field(
     let again = if property == SCROLLBAR_TOP {
         let target = scrollbar_field(window, SCROLLBAR_TARGET);
         let immediate = scrollbar_field(window, SCROLLBAR_FLAGS) & 3 == 0;
-        if !scroll_to(window, target) && !immediate {
+        if !scroll_to(window, target) {
             return None;
         }
         immediate.then(|| scrollbar_field(window, SCROLLBAR_TARGET))
@@ -2540,8 +2560,8 @@ fn bar_set_field(
 }
 
 /// `ScrollWindow` uses the first direct child with the scroll bar interface
-/// for each id, `0x8EF24284` across and `0x8EF24283` down. Native layout
-/// creates missing bars, which OpenHood does not model. Content spans the
+/// for each id, `0x8EF24284` across and `0x8EF24283` down. Layout creates
+/// missing bars even for disabled axes. Content spans the
 /// window's size from the origin and the other children's requested areas
 /// (slot `0x34`, `+0x50`).
 ///
@@ -2557,20 +2577,12 @@ fn lay_out_scroll_bars(
     handle: u32,
     modes: [u32; 2],
 ) -> bool {
-    let measured = {
+    let Some(bars) = scroll_window::ensure_pair(windows, events, handle) else {
+        return false;
+    };
+    let (size, content) = {
         let registry = lock(windows);
         let Some(window) = registry.windows.get(&handle) else {
-            return false;
-        };
-        let bar = |id| {
-            window
-                .children
-                .iter()
-                .copied()
-                .find(|child| registry.windows.get(child).is_some_and(|c| c.id == id))
-                .filter(|child| registry.windows[child].class == SCROLLBAR_CLASS)
-        };
-        let (Some(across), Some(down)) = (bar(SCROLLBAR_IDS[0]), bar(SCROLLBAR_IDS[1])) else {
             return false;
         };
         let Some(area) = registry.requested(handle) else {
@@ -2591,9 +2603,8 @@ fn lay_out_scroll_bars(
             };
             content = area_union(content, area);
         }
-        ([across, down], size, content)
+        (size, content)
     };
-    let (bars, size, content) = measured;
     for axis in 0..2 {
         let mut registry = lock(windows);
         let Some(bar) = registry.windows.get_mut(&bars[axis]) else {
@@ -2634,7 +2645,7 @@ fn lay_out_scroll_bars(
             }
         }
         set_flag(bar, bars[axis], 1, show, &mut sent);
-        deliver(registry, events, bars[axis], sent);
+        deliver(windows, registry, events, bars[axis], sent);
     }
     let shown = {
         let registry = lock(windows);
@@ -2660,20 +2671,6 @@ fn lay_out_scroll_bars(
         }
     }
     true
-}
-
-/// Message 0xE (flags `8`) asks `ScrollWindow` to lay out its bars. OpenHood
-/// records this path as unsupported.
-fn scroll_layout_unmodelled(registry: &WindowRegistry, sent: &[UiEvent]) -> bool {
-    sent.iter().any(|event| {
-        event.kind == ATTACHED_FOLLOW_UP_MESSAGE
-            && registry.windows.get(&event.window).is_some_and(|window| {
-                window
-                    .layouts
-                    .iter()
-                    .any(|layout| matches!(layout, LayoutProc::Scroll(_)))
-            })
-    })
 }
 
 /// The window's single drawable at `+0x204`.
@@ -3143,8 +3140,8 @@ fn scrollbar_field(window: &Window, property: u32) -> i32 {
 
 /// Optionally snap the target to the arrow step, clamp to
 /// `TopBoundValue - VisibleRange` and then `MinValue`, and store at `+0x258`
-/// and `+0x25C`. Return false when a target different from `Value` requires
-/// unsupported timed scrolling (`+0x260`, `+0x298`).
+/// and `+0x25C`. An animated target advances on the UI frame clock.
+/// Reject a zero snap step before dividing.
 fn scroll_to(window: &mut Window, target: i32) -> bool {
     let mut value = target;
     if scrollbar_field(window, SCROLLBAR_FLAGS) as u32 & SCROLLBAR_SNAP != 0 {
@@ -3164,7 +3161,8 @@ fn scroll_to(window: &mut Window, target: i32) -> bool {
     window
         .properties
         .insert(SCROLLBAR_TARGET, PropertyValue::Signed(value));
-    value == scrollbar_field(window, SCROLLBAR_VALUE)
+    uint32::scroll::target(window, value);
+    true
 }
 
 /// The first change to a button or grid sets window flag 8.
@@ -3178,14 +3176,16 @@ fn first_change_flag(window: &mut Window, handle: u32, sent: &mut Vec<UiEvent>) 
 /// Sends the collected messages that the window's script registered, after
 /// the lock is dropped.
 fn deliver(
+    windows: &Mutex<WindowRegistry>,
     mut registry: std::sync::MutexGuard<'_, WindowRegistry>,
     events: &dyn Fn(UiEvent),
     handle: u32,
     sent: Vec<UiEvent>,
 ) {
-    if scroll_layout_unmodelled(&registry, &sent) {
-        crate::saved_native_reader::record_initialization_stub("UIManager_SetupScrollbarsImpl");
-    }
+    let refresh = sent
+        .iter()
+        .any(|event| event.kind == ATTACHED_FOLLOW_UP_MESSAGE)
+        && scroll_window::modes(&registry, handle).is_some();
     if sent.iter().any(|event| {
         event.kind == ATTACHED_FOLLOW_UP_MESSAGE
             && event.argument == 1
@@ -3197,11 +3197,22 @@ fn deliver(
     let sent: Vec<_> = sent
         .into_iter()
         .chain(registry.effect_notifications())
-        .filter(|event| registry.registered(event.window, event.kind))
+        .filter(|event| {
+            event.kind == scroll_window::CHANGED
+                || ((!refresh || event.kind != ATTACHED_FOLLOW_UP_MESSAGE)
+                    && registry.registered(event.window, event.kind))
+        })
         .collect();
     drop(registry);
+    if refresh {
+        scroll_window::refresh(windows, events, handle);
+    }
     for event in sent {
-        events(event);
+        if event.kind == scroll_window::CHANGED {
+            scroll_window::dispatch(windows, events, event);
+        } else {
+            events(event);
+        }
     }
 }
 
@@ -3320,7 +3331,7 @@ fn set_uint32_with(
             }
         }
     }
-    deliver(registry, events, handle, sent);
+    deliver(windows, registry, events, handle, sent);
     true
 }
 
@@ -3426,7 +3437,7 @@ fn set_grid_rect(
         .insert(property, PropertyValue::Rect(rect));
     let mut sent = Vec::new();
     field_changed(window, handle, Owner::DirtyLayout, &mut sent);
-    deliver(registry, events, handle, sent);
+    deliver(windows, registry, events, handle, sent);
     true
 }
 
@@ -3462,7 +3473,7 @@ fn store_area(
     if button {
         first_change_flag(window, handle, &mut sent);
     }
-    deliver(registry, events, handle, sent);
+    deliver(windows, registry, events, handle, sent);
     move_window(windows, events, handle);
     true
 }
@@ -3541,7 +3552,7 @@ fn set_string_with(
         }
         _ => return false,
     }
-    deliver(registry, events, handle, sent);
+    deliver(windows, registry, events, handle, sent);
     true
 }
 
@@ -3905,22 +3916,8 @@ pub(crate) fn parent_window(handle: u32) -> u32 {
     registry.retain_result(parent)
 }
 
-/// `UIManager_AddChildImpl` uses the same parent operation as layout loading.
-/// It leaves any existing parent link intact. OpenHood returns false for that
-/// unsupported case.
-pub(crate) fn add_child_window(parent: u32, child: u32) -> bool {
-    {
-        let registry = lock(&WINDOWS);
-        let (Some(_), Some(window)) = (registry.windows.get(&parent), registry.windows.get(&child))
-        else {
-            return true;
-        };
-        if window.parent.is_some() {
-            return false;
-        }
-    }
-    add_child(&WINDOWS, &send_to_script, parent, child);
-    true
+pub(crate) fn add_child_window(parent: u32, child: u32) {
+    management::link_with(&WINDOWS, &send_to_script, parent, child);
 }
 
 /// `UIManager_GetWindowByExportIDImpl` returns the window exported by the
@@ -4202,17 +4199,10 @@ mod tests {
         let window = &registry.windows[&list];
         assert!(window.procedures);
         assert_eq!(window.layouts, vec![LayoutProc::Scroll([1, 2])]);
-        // Message 0xE to the window would start the layout.
-        assert!(scroll_layout_unmodelled(
-            &registry,
-            &[window_event(list, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
-        ));
-        assert!(!scroll_layout_unmodelled(
-            &registry,
-            &[window_event(down, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
-        ));
+        assert_eq!(scroll_window::modes(&registry, list), Some([1, 2]));
+        assert_eq!(scroll_window::modes(&registry, down), None);
         drop(registry);
-        assert!(!setup_scrollbars_with(&windows, &events, 0xdead, [1, 2]));
+        assert!(setup_scrollbars_with(&windows, &events, 0xdead, [1, 2]));
     }
 
     #[test]
@@ -4810,8 +4800,16 @@ mod tests {
         windows.move_draw_order(m, false).unwrap();
         assert_eq!(order(&windows), [l, m, b, a]);
         assert!(windows.move_draw_order(parent, true).is_none());
-        assert_eq!(child_by_index(main_window(), 0), None);
-        assert_eq!(child_by_index(u32::MAX, 0), Some(0));
+        assert_eq!(child_by_index_with(&mut windows, MAIN_WINDOW, 0), 0);
+        let layer = windows.add_native(0, 1, false).unwrap();
+        let front = windows.add_native(0, 2, true).unwrap();
+        assert_eq!(child_by_index_with(&mut windows, MAIN_WINDOW, 0), front);
+        assert_eq!(child_by_index_with(&mut windows, MAIN_WINDOW, 1), layer);
+        assert_eq!(child_by_index_with(&mut windows, MAIN_WINDOW, 2), 0);
+        assert_eq!(child_by_index_with(&mut windows, MAIN_WINDOW, u32::MAX), 0);
+        assert_eq!(windows.windows[&front].script_refs, 1);
+        assert_eq!(windows.windows[&layer].script_refs, 1);
+        assert_eq!(child_by_index(u32::MAX, 0), 0);
     }
 
     #[test]
@@ -5318,8 +5316,10 @@ mod tests {
         assert!(set(SCROLLBAR_TARGET, 28));
         assert_eq!(field(SCROLLBAR_TARGET), 30);
         // A target away from Value starts the timed scroll.
-        assert!(!set(SCROLLBAR_TARGET, 10));
+        assert!(set(SCROLLBAR_TARGET, 10));
         assert_eq!(field(SCROLLBAR_TARGET), 10);
+        assert_eq!(field(SCROLLBAR_VALUE), 30);
+        assert!(lock(&windows).windows[&bar].scroll_motion.is_some());
         // A step of 0 would divide by zero in TS3W.
         assert!(set(SCROLLBAR_TARGET, 30));
         assert!(set(SCROLLBAR_ARROW, 0));

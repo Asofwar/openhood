@@ -143,7 +143,7 @@ impl WindowRegistry {
         let mut current = Some(handle);
         while let Some(handle) = current {
             let window = self.windows.get(&handle)?;
-            let [left, top, right, bottom] = window.actual?;
+            let [left, top, right, bottom] = window.physical_area()?;
             point[0] -= (right - left) * 0.5;
             point[1] -= (bottom - top) * 0.5;
             point = self.transform(handle, window).point(point);
@@ -170,7 +170,7 @@ impl WindowRegistry {
         // point. Per-window subtractions would round it once per ancestor.
         let mut inverse = Transform::identity();
         for (handle, window) in path.into_iter().rev() {
-            let [left, top, right, bottom] = window.actual?;
+            let [left, top, right, bottom] = window.physical_area()?;
             inverse.offset[0] -= (right + left) * 0.5;
             inverse.offset[1] -= (bottom + top) * 0.5;
             if window.procedures || self.anchors.contains_key(&handle) {

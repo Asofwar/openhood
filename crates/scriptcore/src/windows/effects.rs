@@ -347,7 +347,7 @@ fn set_float_with(
     window.properties.insert(property, value);
     let mut sent = Vec::new();
     field_changed(window, handle, Owner::DirtyLayout, &mut sent);
-    deliver(registry, events, handle, sent);
+    deliver(windows, registry, events, handle, sent);
     true
 }
 

@@ -60,6 +60,70 @@ pub(crate) fn remove_child(parent: u32, child: u32) {
     remove_child_with(&WINDOWS, &send_to_script, parent, child);
 }
 
+pub(super) fn accepts_child(r: &WindowRegistry, parent: u32, child: u32) -> bool {
+    if child == MAIN_WINDOW || !r.windows.contains_key(&child) {
+        return false;
+    }
+    let mut cursor = Some(parent);
+    // Apart from a cycle through this child, refuse a pre-existing broken
+    // ancestor chain. Walking a cyclic parent list must always terminate.
+    for _ in 0..r.windows.len() {
+        let Some(h) = cursor else { return true };
+        if h == child {
+            return false;
+        }
+        let Some(window) = r.windows.get(&h) else {
+            return false;
+        };
+        cursor = window.parent;
+    }
+    cursor.is_none()
+}
+
+/// AddChild is void. Missing windows, a root as child, and cycles cannot
+/// form a link. A child has one parent and appears in its list exactly once.
+pub(super) fn link_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    parent: u32,
+    child: u32,
+) {
+    let previous = {
+        let mut r = lock(windows);
+        if !accepts_child(&r, parent, child) {
+            return;
+        }
+        let previous = r.windows[&child].parent;
+        if previous == Some(parent) {
+            // Relink at the normal insertion position without a second
+            // attachment or another reference from the same parent.
+            if let Some(w) = r.windows.get_mut(&parent) {
+                w.children.retain(|&h| h != child);
+            }
+            let _ = r.insert_child(parent, child);
+            return;
+        }
+        if let Some(old) = previous {
+            if !linked(&r, old, child) {
+                return;
+            }
+            r.unlink_grid_child(old, child);
+        }
+        previous
+    };
+    if let Some(old) = previous {
+        // Transfer the parent reference directly. During the detach event a
+        // script can remove the destination or otherwise change the tree.
+        grid::remove_child(windows, events, old, child);
+        let mut r = lock(windows);
+        if !accepts_child(&r, parent, child) || r.windows[&child].parent.is_some() {
+            r.release_windows(vec![child]);
+            return;
+        }
+    }
+    add_child(windows, events, parent, child);
+}
+
 /// The detach message may reenter RemoveChild. The list is unlinked before
 /// the message, while the child's parent is still visible during delivery.
 fn linked(r: &WindowRegistry, parent: u32, child: u32) -> bool {
@@ -207,6 +271,43 @@ fn modal_with(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn adding_a_child_preserves_a_single_link_and_rejects_cycles() {
+        let mut r = WindowRegistry::new();
+        let first = r.add_native(0, 11, false).unwrap();
+        let second = r.add_native(0, 12, false).unwrap();
+        let child = r.add_native(11, 13, false).unwrap();
+        r.windows.get_mut(&child).unwrap().events.insert(0x11);
+        let windows = Mutex::new(r);
+        let detached = RefCell::new(Vec::new());
+        let events = |e: UiEvent| {
+            if e.kind == 0x11 {
+                detached
+                    .borrow_mut()
+                    .push(lock(&windows).windows[&e.window].parent);
+            }
+        };
+        for (parent, target) in [
+            (0, child),
+            (first, 0),
+            (child, child),
+            (child, MAIN_WINDOW),
+            (child, first),
+            (first, child),
+        ] {
+            link_with(&windows, &events, parent, target);
+        }
+        assert_eq!(lock(&windows).windows[&first].children, [child]);
+        assert!(detached.borrow().is_empty());
+        link_with(&windows, &events, second, child);
+        let r = lock(&windows);
+        assert_eq!(*detached.borrow(), [Some(first)]);
+        assert!(r.windows[&first].children.is_empty());
+        assert_eq!(r.windows[&second].children, [child]);
+        assert_eq!(r.windows[&child].parent, Some(second));
+        assert!(r.windows[&child].attached);
+    }
 
     #[test]
     fn modal_stack_restores_the_previous_window_and_routes_outside_clicks() {

@@ -406,7 +406,7 @@ fn collect_windows(
                     output.push(item);
                 }
                 if window.class == GRID_CLASS && !window.factory {
-                    grid_text::append(registry, handle, layer, ancestors, screen, output);
+                    grid_text::append(registry, handle, layer, ancestors, screen, pointer, output);
                 }
             }
         },

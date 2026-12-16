@@ -6,6 +6,7 @@ mod button;
 mod combo_box;
 mod focus;
 mod hit;
+mod scroll;
 #[cfg(test)]
 mod tests;
 mod trigger_dispatch;
@@ -45,6 +46,7 @@ pub(super) struct Input {
     slots: [Slot; 10],
     queue: Vec<Packet>,
     trigger_capture: Option<u32>,
+    scroll_press: Option<scroll::Press>,
     popup: Option<Box<combo_box::Popup>>,
 }
 
@@ -71,6 +73,7 @@ impl Input {
     }
 
     pub(super) fn forget(&mut self, handle: u32) {
+        self.cancel_scroll(handle);
         if self.trigger_capture == Some(handle) {
             self.trigger_capture = None;
         }
@@ -110,6 +113,17 @@ pub(super) fn command(
 ) {
     let router = Router { windows, callback };
     loop {
+        if event.kind == scroll_window::CHANGED
+            && scroll_window::command(
+                windows,
+                &|event| {
+                    callback(event);
+                },
+                event,
+            )
+        {
+            return;
+        }
         if router.handled(event) {
             return;
         }
@@ -229,6 +243,7 @@ impl Router<'_> {
             }
             if self.trigger_pointer(window, event)
                 || self.handled(event)
+                || self.scroll_control(event)
                 || self.button(window, input.kind)
                 || self.combo_control(event)
             {
@@ -294,6 +309,7 @@ pub(super) fn process() {
     for input in queue {
         router.dispatch(input);
     }
+    router.held_arrow(std::time::Instant::now());
 }
 
 /// Called after the children detach but while the parent link still exists.

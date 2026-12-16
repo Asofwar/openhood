@@ -174,6 +174,7 @@ impl Router<'_> {
         if let Some(h) = old {
             if context == MOUSE {
                 let mut r = lock(self.windows);
+                r.input.cancel_scroll(h);
                 if r.input.trigger_capture == Some(h) {
                     r.input.trigger_capture = None;
                     r.triggers.cancel(true);
