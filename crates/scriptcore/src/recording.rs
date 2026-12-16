@@ -10,7 +10,7 @@ mod session;
 mod source;
 
 #[cfg(native_stubs)]
-pub(crate) use session::{dispatch_status, key, pause, start, status, stop};
+pub(crate) use session::{dispatch_status, key, pause, quick_clip, start, status, stop};
 
 #[cfg(native_stubs)]
 use std::ffi::OsString;
@@ -280,6 +280,29 @@ fn capture(paths: Vec<PathBuf>, sample: Option<movie::Sample>, frame: Option<Arc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(native_stubs)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn original_string_result_owns_a_bstr_after_the_mono_buffer_is_consumed() {
+        use crate::native::variant::{destroy, payload, take_wide};
+        let expected: Vec<_> = r"C:\output\кадр.jpg".encode_utf16().collect();
+        let path = crate::resources::game_paths::native_path(Some(expected.clone()));
+        // SAFETY: the temporary LPWStr transfers to take_wide. The BSTR
+        // remains owned by its enclosing VARIANT until destroy below.
+        unsafe {
+            let result = take_wide(path);
+            let bstr = payload(result, 8).cast::<u16>();
+            assert!(!bstr.is_null());
+            assert_eq!(
+                bstr.cast::<u32>().sub(1).read_unaligned() as usize,
+                expected.len() * 2
+            );
+            assert_eq!(std::slice::from_raw_parts(bstr, expected.len()), expected);
+            destroy(result);
+            assert!(take_wide(std::ptr::null_mut()).is_null());
+        }
+    }
 
     #[cfg(native_stubs)]
     #[test]

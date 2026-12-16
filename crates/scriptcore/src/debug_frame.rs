@@ -56,61 +56,60 @@ mod commands {
     }
 
     struct Command {
-        id: u64,
         shape: Shape,
-        start: Instant,
-        seconds: f32,
-    }
-
-    impl Command {
-        fn active(&self, now: Instant) -> bool {
-            self.id != 0 && now.saturating_duration_since(self.start).as_secs_f32() < self.seconds
-        }
+        timer: Option<(u64, f32)>,
     }
 
     #[derive(Default)]
     struct Overlay {
         active: bool,
         serial: u64,
+        last: Option<Instant>,
         commands: Vec<Command>,
     }
 
     impl Overlay {
-        fn submit(&mut self, shape: Shape, duration: Option<f32>, now: Instant) -> u64 {
+        fn submit(&mut self, shape: Shape, duration: Option<f32>) -> u64 {
             if !self.active || duration.is_some_and(|value| !value.is_finite()) {
                 return 0;
             }
-            let id = if duration.is_some() {
-                self.serial = self.serial.wrapping_add(1).max(1);
-                self.serial
-            } else {
-                0
-            };
-            self.commands.push(Command {
-                id,
-                shape,
-                start: now,
-                seconds: duration.unwrap_or_default(),
+            let timer = duration.map(|duration| {
+                // The first timed command is numbered zero. Untimed shapes
+                // have no identifier even though their managed return is void.
+                let id = self.serial;
+                self.serial = self.serial.wrapping_add(1);
+                (id, duration)
             });
-            id
+            self.commands.push(Command { shape, timer });
+            timer.map_or(0, |(id, _)| id)
         }
 
-        fn remove(&mut self, id: u64, now: Instant) -> bool {
-            let Some(i) = self.commands.iter().position(|c| id != 0 && c.id == id) else {
+        fn remove(&mut self, id: u64) -> bool {
+            let Some(i) = self
+                .commands
+                .iter()
+                .position(|c| c.timer.is_some_and(|(key, _)| key == id))
+            else {
                 return false;
             };
-            let cmd = self.commands.remove(i);
-            cmd.seconds <= 0.0 || cmd.active(now)
+            self.commands.remove(i);
+            true
         }
 
         fn frame(&mut self, now: Instant) -> Vec<Shape> {
             let mut shapes = Vec::with_capacity(self.commands.len());
-            self.commands.retain(|cmd| {
-                let keep = cmd.active(now);
-                if keep || cmd.seconds <= 0.0 {
-                    shapes.push(cmd.shape);
+            let delta = self.last.replace(now).map_or(0., |previous| {
+                now.saturating_duration_since(previous).as_secs_f32()
+            });
+            self.commands.retain_mut(|cmd| {
+                if let Some((_, remaining)) = &mut cmd.timer {
+                    *remaining -= delta;
+                    if *remaining < 0.0 {
+                        return false;
+                    }
                 }
-                keep
+                shapes.push(cmd.shape);
+                cmd.timer.is_some()
             });
             shapes
         }
@@ -129,6 +128,7 @@ mod commands {
     pub(crate) fn set_active(active: bool) {
         let mut overlay = overlay();
         overlay.commands.clear();
+        overlay.last = None;
         overlay.active = active;
     }
 
@@ -137,11 +137,7 @@ mod commands {
         if !start.into_iter().chain(end).all(f32::is_finite) {
             return 0;
         }
-        overlay().submit(
-            Shape::Line(DebugLineV1 { start, end, color }),
-            duration,
-            Instant::now(),
-        )
+        overlay().submit(Shape::Line(DebugLineV1 { start, end, color }), duration)
     }
 
     #[cfg(native_stubs)]
@@ -149,16 +145,12 @@ mod commands {
         if !center.into_iter().all(f32::is_finite) || !radius.is_finite() {
             return 0;
         }
-        overlay().submit(
-            Shape::Circle(center, radius, color),
-            duration,
-            Instant::now(),
-        )
+        overlay().submit(Shape::Circle(center, radius, color), duration)
     }
 
     #[cfg(native_stubs)]
     pub(crate) fn remove(id: u64) -> i8 {
-        i8::from(overlay().remove(id, Instant::now()))
+        i8::from(overlay().remove(id))
     }
 
     #[cfg(native_stubs)]
@@ -185,21 +177,24 @@ mod commands {
                 end: [2.; 3],
                 color: 42,
             });
-            assert_eq!(queue.submit(shape, Some(1.), now), 0);
+            assert_eq!(queue.submit(shape, Some(1.)), 0);
             queue.active = true;
+            queue.submit(shape, None);
+            assert_eq!(queue.submit(shape, Some(1.)), 0);
+            assert!(queue.remove(0));
             queue.serial = u64::from(u32::MAX);
-            queue.submit(shape, None, now);
-            let id = queue.submit(shape, Some(2.), now);
-            let next = queue.submit(shape, Some(3.), now);
-            assert_eq!(id, 1 << 32);
+            let id = queue.submit(shape, Some(2.));
+            let next = queue.submit(shape, Some(3.));
+            assert_eq!(next, 1 << 32);
             assert_ne!(next, id);
-            assert!(!queue.remove(0, now));
+            assert!(!queue.remove(0));
             assert_eq!(queue.frame(now).len(), 3);
             assert_eq!(queue.frame(now).len(), 2);
-            assert!(queue.remove(next, now));
-            assert!(!queue.remove(next, now));
-            assert!(queue.frame(now + Duration::from_secs(2)).is_empty());
-            assert!(!queue.remove(id, now));
+            assert!(queue.remove(next));
+            assert!(!queue.remove(next));
+            assert_eq!(queue.frame(now + Duration::from_secs(2)).len(), 1);
+            assert!(queue.frame(now + Duration::from_millis(2001)).is_empty());
+            assert!(!queue.remove(id));
         }
 
         #[test]

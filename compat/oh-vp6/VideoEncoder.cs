@@ -27,6 +27,18 @@ namespace OpenHood.Video
         private static extern IntPtr ICOpen(int type, int handler, int mode);
 
         [DllImport("msvfw32.dll", ExactSpelling = true)]
+        private static extern IntPtr ICOpenFunction(int type, int handler, int mode, IntPtr driverProc);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr LoadLibraryExW(string name, IntPtr file, uint flags);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Ansi)]
+        private static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern bool FreeLibrary(IntPtr module);
+
+        [DllImport("msvfw32.dll", ExactSpelling = true)]
         private static extern int ICClose(IntPtr handle);
 
         [DllImport("msvfw32.dll", ExactSpelling = true)]
@@ -89,23 +101,28 @@ namespace OpenHood.Video
                     input[8] = height;
                     input[12] = 1 | (24 << 16);
                     input[20] = checked(width * height * 3);
-                    foreach (string name in new[] { "VP60", "VP61", "VP62" })
+                    if (TryDriver(input, rate, bytesPerSecond, IntPtr.Zero))
+                        return 0;
+                    // Some Windows installations expose the system VFW driver
+                    // without a FourCC registration. VFW accepts DriverProc
+                    // directly. Search only the process's system directory.
+                    const uint SearchSystem32 = 0x800;
+                    var module = LoadLibraryExW("vp6vfw.dll", IntPtr.Zero, SearchSystem32);
+                    if (module != IntPtr.Zero)
                     {
-                        var codec = ICOpen(FourCC("vidc"), FourCC(name), CompressMode);
-                        if (codec == IntPtr.Zero)
-                            continue;
                         try
                         {
-                            if (Open(codec, input, rate, bytesPerSecond))
+                            var proc = GetProcAddress(module, "DriverProc");
+                            if (proc != IntPtr.Zero && TryDriver(input, rate, bytesPerSecond, proc))
                                 return 0;
                         }
                         finally
                         {
-                            ICClose(codec);
+                            FreeLibrary(module);
                         }
                     }
                 }
-                Console.Error.WriteLine("No compatible registered x86 VFW VP6 compressor.");
+                Console.Error.WriteLine("No compatible x86 VFW VP6 compressor.");
                 return 3;
             }
             catch (Exception error)
@@ -113,6 +130,28 @@ namespace OpenHood.Video
                 Console.Error.WriteLine("VP6 compression failed. " + error.Message);
                 return 4;
             }
+        }
+
+        private static bool TryDriver(Header input, int rate, int bytesPerSecond, IntPtr proc)
+        {
+            foreach (string name in new[] { "VP60", "VP61", "VP62" })
+            {
+                var codec = proc == IntPtr.Zero
+                    ? ICOpen(FourCC("vidc"), FourCC(name), CompressMode)
+                    : ICOpenFunction(FourCC("vidc"), FourCC(name), CompressMode, proc);
+                if (codec == IntPtr.Zero)
+                    continue;
+                try
+                {
+                    if (Open(codec, input, rate, bytesPerSecond))
+                        return true;
+                }
+                finally
+                {
+                    ICClose(codec);
+                }
+            }
+            return false;
         }
 
         private static bool Open(IntPtr codec, Header input, int rate, int bytesPerSecond)

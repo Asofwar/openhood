@@ -167,6 +167,38 @@ pub(crate) fn pause() {
     recorder().begin(true);
 }
 
+/// The console command starts a named file recording in one transition.
+pub(crate) fn quick_clip(
+    quality: u32,
+    size: u32,
+    flv: bool,
+    with_ui: bool,
+    seconds: u32,
+    audio: bool,
+    virtual_time: bool,
+) {
+    let mut state = recorder();
+    if !state.session.active {
+        return;
+    }
+    state.close(Status::Stopped);
+    if state.session.status == Status::Error {
+        return;
+    }
+    state.names[0] = Some("QuickClip".into());
+    state.settings = Some(super::profile::Settings::from_words([
+        quality,
+        size,
+        u32::from(flv),
+        u32::from(with_ui),
+        seconds,
+        u32::from(audio),
+        u32::from(virtual_time),
+        0,
+    ]));
+    state.begin(false);
+}
+
 pub(crate) fn stop() {
     let mut state = recorder();
     let in_flight = state
