@@ -177,6 +177,7 @@ impl ValidatedImport {
                     | (
                         "ScriptCore.UserToolUtils",
                         "UserToolUtils_GetObjectProductPresetIdListImpl"
+                            | "UserToolUtils_GetObjectProductListFilteredImpl"
                     )
                     | (
                         "ScriptCore.Route",
@@ -304,6 +305,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetObjectProductListFilteredImpl") => (Pointer, &[Scalar("u32"), Scalar("u32"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::catalog_products::lists::filtered(crate::catalog_products::lists::Filters { buy:_arg0,build:_arg1,functions:[_arg2,_arg3],room_types:_arg4,excluded_types:_arg5,rooms:_arg6,excluded_rooms:_arg7 })"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetPresetIdFromProductAndStringImpl") => (Scalar("u32"), &[Scalar("u32"), AbiKind::WideString, Scalar("i8")], "crate::catalog_products::presets::find(_arg0,unsafe {crate::native::read_string(_arg1,usize::MAX)},_arg2!=0)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetPresetStringImpl") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32")], "crate::catalog_products::presets::get_string(_arg0, _arg1, _arg2)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetObjectProductPresetIdListImpl") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32")], "crate::catalog_products::presets::ids(_arg0, _arg1, _arg2)"),

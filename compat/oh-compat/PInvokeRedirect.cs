@@ -394,15 +394,24 @@ namespace OpenHood.Compat
                 || method.DeclaringType.FullName != "ScriptCore.UserToolUtils"
                 || !IsEngineImportModule(import.Module.Name))
                 return;
-            bool presetIds = import.EntryPoint == "UserToolUtils_GetObjectProductPresetIdListImpl";
-            if (!presetIds)
-                return;
+            const string u = "System.UInt32";
+            const string wide = "System.UInt64";
+            string[] expected;
+            switch (import.EntryPoint)
+            {
+                case "UserToolUtils_GetObjectProductPresetIdListImpl":
+                    expected = new[] { u, wide, u };
+                    break;
+                case "UserToolUtils_GetObjectProductListFilteredImpl":
+                    expected = new[] { u, u, wide, wide, wide, wide, u, u };
+                    break;
+                default:
+                    return;
+            }
             var result = method.MethodReturnType;
             var variant = result.MarshalInfo as CustomMarshalInfo;
-            if (method.ReturnType.FullName != "System.UInt32[]" || method.Parameters.Count != 3
-                || method.Parameters[0].ParameterType.FullName != "System.UInt32"
-                || method.Parameters[1].ParameterType.FullName != "System.UInt64"
-                || method.Parameters[2].ParameterType.FullName != "System.UInt32"
+            if (method.ReturnType.FullName != "System.UInt32[]"
+                || !method.Parameters.Select(p => p.ParameterType.FullName).SequenceEqual(expected)
                 || variant == null || variant.ManagedType == null
                 || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
                 throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");

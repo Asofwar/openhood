@@ -14,6 +14,7 @@ use oh_vfs::Vfs;
 
 use crate::{resources, saved_native_reader::record_unimplemented};
 
+pub(crate) mod lists;
 pub(crate) mod presets;
 
 const GET: &str = "UserToolUtils_GetProductImpl";
@@ -134,15 +135,6 @@ fn find_product<T>(
 }
 
 fn index_object_links(vfs: &Vfs) -> BTreeMap<Tgi, Product> {
-    fn catalog_order(key: Tgi) -> (u32, u32, u32, u32) {
-        (
-            key.instance as u32,
-            (key.instance >> 32) as u32,
-            key.group,
-            key.type_id,
-        )
-    }
-
     let mut products: BTreeMap<Tgi, Product> = BTreeMap::new();
     for resource in vfs.iter_type(types::OBJD) {
         let Ok(bytes) = vfs.read(&resource) else {
@@ -165,7 +157,7 @@ fn index_object_links(vfs: &Vfs) -> BTreeMap<Tgi, Product> {
         products
             .entry(key)
             .and_modify(|current| {
-                if catalog_order(current.key) < catalog_order(product.key) {
+                if lists::key_order(current.key) < lists::key_order(product.key) {
                     *current = product.clone();
                 }
             })
