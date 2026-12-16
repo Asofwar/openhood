@@ -271,6 +271,10 @@ namespace OpenHood.Compat
                 AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_SimBuilderSetPartCompositorImpl", 7, 5,
                     "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
                 AdjustFloatArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectTattooDimensions", 2, 1);
+                AdjustArrayParameter(module, "ScriptCore.Animation", "Animation_StartRandomClipController", 7, 4,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustFloatArrayParameter(module, "ScriptCore.Animation", "Animation_StartRandomClipController", 7, 5);
+                AdjustFloatArrayParameter(module, "ScriptCore.Animation", "Animation_StartRandomClipController", 7, 6);
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
                 for (int i = 1; i <= 4; ++i)

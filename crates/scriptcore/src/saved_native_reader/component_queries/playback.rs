@@ -13,6 +13,7 @@ use super::{
 };
 
 pub(crate) mod procedural;
+pub(crate) mod random;
 
 type Register = extern "system" fn(*mut c_void) -> i32;
 type Finished = extern "system" fn(u64) -> i32;
@@ -189,6 +190,7 @@ impl Actor {
 struct Track {
     // A route controller already sampled this priority for the current tick.
     route: Option<u64>,
+    random: Option<Box<random::Sequence>>,
     current: Option<Actor>,
     next: Option<Actor>,
     // The SACS actor holds only a weak reference. Finishing or replacing
@@ -406,6 +408,15 @@ impl AnimationTracks {
         for (&priority, track) in &mut self.playback.tracks {
             if track.route.is_some() {
                 continue;
+            }
+            if let Some(sequence) = track.random.as_mut() {
+                sequence.advance(seconds);
+                sequence.publish(&mut self.samples, priority);
+                if !sequence.drained() {
+                    continue;
+                }
+                track.random = None;
+                self.occupied.remove(&priority);
             }
             // A track tests remaining time before forwarding the interval to
             // its actor. The last evaluation survives as the held pose.

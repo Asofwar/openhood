@@ -173,6 +173,10 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | (
+                        "ScriptCore.Animation",
+                        "Animation_StartRandomClipController"
+                    )
                     | ("ScriptCore.World", "World_GetObjectsImpl")
                     | ("ScriptCore.World", "World_RegisterCallbackDelegateImpl")
                     | (
@@ -654,6 +658,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Animation", "Animation_StartRandomClipController") => (Scalar("u32"), &[Scalar("u64"), Scalar("u32"), Scalar("f32"), AbiKind::Aggregate(16), Pointer, Pointer, Pointer], "crate::saved_native_reader::component_queries::playback::random::start(_arg0,_arg1,_arg2,_arg3.0,unsafe { crate::native::object_ids(_arg4) },unsafe { crate::native::float_array(_arg5) },unsafe { crate::native::float_array(_arg6) })"),
+            ("ScriptCore.Animation", "Animation_StopRandomClipController") => (Void, &[Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::component_queries::playback::random::stop(_arg0,_arg1,_arg2);"),
             ("ScriptCore.Animation", "Animation_PlayProcedurallyMotionAccumulatedAnimation") => (Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(16), AbiKind::Aggregate(12), AbiKind::Aggregate(12)], "crate::saved_native_reader::component_queries::playback::procedural::play(_arg0,_arg1,_arg2.0,_arg3.0,_arg4.0);"),
             ("ScriptCore.Animation", "Animation_MeasureControllerDistanceTravelled") => (AbiKind::Aggregate(12), &[Scalar("u64"), AbiKind::Aggregate(16)], "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::component_queries::measure_displacement(_arg0,_arg1.0)))"),
             ("ScriptCore.Animation", "Animation_CreateTransformController") => (Void, &[Scalar("u64")], "crate::saved_native_reader::component_queries::transform::create(_arg0);"),
