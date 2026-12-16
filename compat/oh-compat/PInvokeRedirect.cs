@@ -120,6 +120,7 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
 
                 AdjustSimulatorSleep(module);
+                AdjustYieldAnalysis(module);
                 AdjustArrayParameter(module, "ScriptCore.Simulator", "Simulator_CreateObjectImpl", 4, 3,
                     "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
                 AdjustGameUtilsStringReturns(module);
@@ -727,6 +728,32 @@ namespace OpenHood.Compat
 
         // The original interpreter can interrupt a suspended call before its
         // caller continues. On Mono this boundary is the return from P/Invoke.
+        private static void AdjustYieldAnalysis(ModuleDefinition module)
+        {
+            var simulator = module.Assembly.Name.Name == "ScriptCore" ? module.GetType("ScriptCore.Simulator") : null;
+            if (simulator == null)
+                return;
+            string[] names = { "Task", "Method", "Call" };
+            foreach (var method in simulator.Methods)
+            {
+                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+                if (import == null || import.EntryPoint != "Simulator_EnableYieldAnalysis"
+                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                    continue;
+                if (method.Parameters.Count != names.Length)
+                    throw new InvalidOperationException("Unexpected yield analysis signature.");
+                for (int i = 0; i < names.Length; ++i)
+                {
+                    var arg = method.Parameters[i];
+                    if (arg.ParameterType.FullName != "Sims3.SimIFace.YieldAnalysis" + names[i] + "Handler"
+                        || arg.MarshalInfo == null || arg.MarshalInfo.NativeType != NativeType.IntF)
+                        throw new InvalidOperationException("Unexpected yield analysis delegate.");
+                    arg.MarshalInfo = OpaqueMarshalInfo(module);
+                    arg.HasFieldMarshal = true;
+                }
+            }
+        }
+
         private static void AdjustSimulatorSleep(ModuleDefinition module)
         {
             var simulator = module.Assembly.Name.Name == "ScriptCore" ? module.GetType("ScriptCore.Simulator") : null;

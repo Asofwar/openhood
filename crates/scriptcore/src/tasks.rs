@@ -26,6 +26,55 @@ type ClearReflection = extern "system" fn();
 static OBSERVERS: OnceLock<(HeapSize, ClearReflection)> = OnceLock::new();
 static YIELDING_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+type YieldDispatch = extern "system" fn(u64, *mut c_void, *mut c_void, *mut c_void) -> i32;
+static YIELD_DISPATCH: OnceLock<YieldDispatch> = OnceLock::new();
+static OBSERVE_YIELDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "system" fn oh_task_set_yield_dispatch(callback: Option<YieldDispatch>) -> i32 {
+    match callback {
+        Some(callback) if YIELD_DISPATCH.set(callback).is_ok() => 1,
+        _ => ERROR,
+    }
+}
+
+pub(crate) fn configure_analysis(task: *mut c_void, method: *mut c_void, call: *mut c_void) {
+    use std::sync::atomic::Ordering;
+    OBSERVE_YIELDS.store(false, Ordering::Release);
+    if let Some(dispatch) = YIELD_DISPATCH.get() {
+        if dispatch(0, task, method, call) == 1 {
+            OBSERVE_YIELDS.store(!call.is_null(), Ordering::Release);
+            return;
+        }
+    } else if call.is_null() {
+        return;
+    }
+    crate::saved_native_reader::record_unimplemented("Simulator_EnableYieldAnalysis");
+}
+
+pub(crate) fn stop_analysis() {
+    let nil = std::ptr::null_mut();
+    configure_analysis(nil, nil, nil);
+}
+
+/// Report the script operation once, before any polling passes release
+/// the permit. Neither the worker borrow nor a scheduler lock spans Mono.
+fn analyze_yield() {
+    if !OBSERVE_YIELDS.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let id = oh_task_current();
+    if id == 0 {
+        return;
+    }
+    if let Some(dispatch) = YIELD_DISPATCH.get() {
+        let nil = std::ptr::null_mut();
+        if dispatch(id, nil, nil, nil) != 1 {
+            crate::saved_native_reader::record_unimplemented("Simulator_EnableYieldAnalysis");
+        }
+    }
+}
+
 /// Both thunks remain rooted until the host unloads.
 #[no_mangle]
 pub extern "system" fn oh_task_set_managed_observers(
@@ -496,6 +545,7 @@ fn wait_saved_frame(lot_id: u64, render: impl FnOnce() -> u64) -> i8 {
     if lot_id == 0 || !crate::saved_frames::has_frame_producer() {
         return 0;
     }
+    analyze_yield();
     match external(render) {
         Some(0) => -2,
         Some(_) => 1,
@@ -521,6 +571,7 @@ pub extern "system" fn oh_task_wait_detailed_lots(lot_id: u64, flags: u32) -> i8
     crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_detailed_lots", || {
         vec![lot_id.into(), flags.into()]
     });
+    analyze_yield();
     let mut after = 0;
     loop {
         // TS3W registers a monitor and suspends before the manager is queried.
@@ -554,6 +605,7 @@ const SCENE_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// in either case. A Sim node finishes building once its model is assembled.
 #[no_mangle]
 pub extern "system" fn oh_task_wait_scene_readiness(mask: u32) -> i8 {
+    analyze_yield();
     use std::io::Write;
     crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_scene_readiness", || {
         vec![mask.into()]
@@ -588,6 +640,7 @@ pub(crate) fn legacy_sleep(delay: u32) -> i8 {
     if YIELDING_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return 1;
     }
+    analyze_yield();
     match delay {
         0 => oh_task_yield_pass(),
         PARKED_SLEEP.. => suspend(RunningTask::wait),

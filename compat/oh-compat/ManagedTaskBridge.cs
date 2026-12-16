@@ -56,6 +56,95 @@ namespace OpenHood.Compat
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void ClearReflection();
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int YieldDispatch(ulong task, IntPtr filter, IntPtr method, IntPtr call);
+
+        private static readonly YieldDispatch dispatchYield = ObserveYield;
+        private static volatile YieldAnalysis analysis;
+        [ThreadStatic] private static bool analyzing;
+
+        private sealed class YieldAnalysis
+        {
+            internal Delegate Filter, Method, Call;
+            private readonly Dictionary<ulong, bool> tasks = new Dictionary<ulong, bool>();
+            private readonly Dictionary<RuntimeMethodHandle, int> methods = new Dictionary<RuntimeMethodHandle, int>();
+
+            internal void Observe(ulong id)
+            {
+                if (Call == null)
+                    return;
+                bool include = true;
+                if (Filter != null && !tasks.TryGetValue(id, out include))
+                {
+                    include = (bool)Filter.DynamicInvoke(id);
+                    tasks[id] = include;
+                }
+                if (Method != null)
+                {
+                    // The saved task lists frames from the outermost managed
+                    // entry towards the yield. Exclude scheduler infrastructure.
+                    var stack = new StackTrace(false);
+                    bool accepted = false;
+                    for (int index = stack.FrameCount - 1; index >= 0; --index)
+                    {
+                        var item = stack.GetFrame(index).GetMethod();
+                        if (item == null || item.DeclaringType == null)
+                            continue;
+                        var assembly = item.DeclaringType.Assembly;
+                        if (assembly == typeof(ManagedTaskBridge).Assembly || assembly == typeof(object).Assembly)
+                            continue;
+                        RuntimeMethodHandle key = item.MethodHandle;
+                        int mode;
+                        if (!methods.TryGetValue(key, out mode))
+                        {
+                            mode = Convert.ToInt32(Method.DynamicInvoke(key), CultureInfo.InvariantCulture);
+                            methods[key] = mode;
+                        }
+                        if (mode == 0 || mode == 1)
+                        {
+                            accepted = mode == 1;
+                            break;
+                        }
+                    }
+                    include &= accepted;
+                }
+                if (include && ReferenceEquals(this, analysis))
+                    Call.DynamicInvoke(id);
+            }
+        }
+
+        // Registration runs before the marshaler releases the argument
+        // handles. Keep the delegates themselves until the next disable.
+        private static int ObserveYield(ulong id, IntPtr task, IntPtr method, IntPtr call)
+        {
+            try
+            {
+                if (id == 0)
+                {
+                    var input = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+                    analysis = call == IntPtr.Zero ? null : new YieldAnalysis {
+                        Filter = (Delegate)input.MarshalNativeToManaged(task),
+                        Method = (Delegate)input.MarshalNativeToManaged(method),
+                        Call = (Delegate)input.MarshalNativeToManaged(call)
+                    };
+                    return 1;
+                }
+                var active = analysis;
+                if (active != null && !analyzing)
+                {
+                    analyzing = true;
+                    try { active.Observe(id); }
+                    finally { analyzing = false; }
+                }
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Yield observer failed: " + error);
+                return 0;
+            }
+        }
+
         /// <summary>Registers the managed callback used to accept locally loaded task proxies.</summary>
         public static bool EnableLegacyRegistration()
         {
@@ -67,6 +156,8 @@ namespace OpenHood.Compat
                 "bind legacy lookup");
             RequireSuccess(Native.SetManagedObservers(Marshal.GetFunctionPointerForDelegate(heapSize),
                 Marshal.GetFunctionPointerForDelegate(clearReflection)), "bind managed runtime observations");
+            RequireSuccess(Native.SetYieldDispatch(Marshal.GetFunctionPointerForDelegate(dispatchYield)),
+                "bind yield observer");
             return true;
         }
 
@@ -885,6 +976,9 @@ namespace OpenHood.Compat
         private static class Native
         {
             private const string Module = "OpenHoodTaskBridge";
+
+            [DllImport(Module, EntryPoint = "oh_task_set_yield_dispatch", ExactSpelling = true)]
+            internal static extern int SetYieldDispatch(IntPtr callback);
 
             [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
             internal static extern int Register(ulong id);

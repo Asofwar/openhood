@@ -8,6 +8,7 @@ use crate::{
 use std::ffi::c_void;
 
 pub(crate) fn startup(callback: *mut c_void) {
+    super::analyze_yield();
     let caller = oh_task_current();
     if oh_task_yield_pass() == 1 {
         deliver_void(callback, caller, "GameUtils_StartupYield");
@@ -28,6 +29,7 @@ fn wait_service(mut yield_pass: impl FnMut() -> bool, mut pending: impl FnMut() 
 }
 
 pub(crate) fn service(callback: *mut c_void, textures: bool) {
+    super::analyze_yield();
     let caller = oh_task_current();
     let complete = wait_service(
         || oh_task_yield_pass() == 1,
