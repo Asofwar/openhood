@@ -154,7 +154,7 @@ impl Meta {
             }
             out.push_str("</lotThumbs>");
         }
-        Ok(Self {
+        Some(Self {
             title,
             description,
             tags: out,

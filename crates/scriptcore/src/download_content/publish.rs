@@ -186,7 +186,7 @@ fn output_archive(
 fn library(name: OsString, lot: bool, meta: Meta) -> Option<()> {
     let pkg = export_bin::package(&name)?;
     let ty = if lot {
-        lot_bin::HEADER
+        oh_formats::types::LDES
     } else {
         household::HOUSEHOLD
     };

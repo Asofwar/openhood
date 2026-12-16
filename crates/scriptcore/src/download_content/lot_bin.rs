@@ -15,8 +15,9 @@ use super::{
     relocate::{self, Source},
     sim_storage,
 };
-pub(super) use block::{key, Block, HEADER, KEYS, OBJECTS, SCRIPT};
+use block::{key, Block, KEYS, OBJECTS, SCRIPT};
 use oh_dbpf::{PackageWriter, Tgi};
+use oh_formats::types::LDES as HEADER;
 pub(crate) use place::place;
 pub(super) use place::restore;
 use std::{

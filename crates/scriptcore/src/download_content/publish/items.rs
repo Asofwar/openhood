@@ -254,7 +254,7 @@ pub(in crate::download_content) fn invite_data(
         meta.title = name.clone();
     }
     let Some(bytes) =
-        sim(data, 0, -1, true).and_then(|entries| super::encode("sim", entries, &meta))
+        sim(data, 0, -1, true).and_then(|entries| super::encode("sim", entries, &meta, None))
     else {
         return 0;
     };

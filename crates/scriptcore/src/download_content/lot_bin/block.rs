@@ -2,10 +2,9 @@
 //! The object stream has a short version and two distinct key tables.
 //! The script resource has only one offset, followed by script bytes.
 
-use super::{sim_storage::key_table, source::Reader};
+use crate::download_content::{sim_storage::key_table, source::Reader};
 use oh_dbpf::Tgi;
 
-pub(super) const HEADER: u32 = 0xd063_545b;
 pub(super) const OBJECTS: u32 = 0x34e5_247c;
 pub(super) const SCRIPT: u32 = 0x94ec_4b54;
 pub(super) const KEYS: u32 = 0x05ed_1226;
