@@ -214,8 +214,10 @@ pub(crate) fn register(enabled: bool) {
         return;
     }
     if hook.is_none() {
-        *hook = crate::windows::add_trigger_hook(crate::windows::main_window(), "cheat", 0)
-            .filter(|&v| v != 0);
+        // The global cheat map is active immediately, below ordinary UI bindings.
+        *hook =
+            crate::windows::add_trigger_hook(crate::windows::main_window(), "cheat", 0, -1, false)
+                .filter(|&v| v != 0);
     }
     if !registry().native.is_empty() {
         return;

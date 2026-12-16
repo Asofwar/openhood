@@ -407,7 +407,6 @@ impl Transition {
         true
     }
 
-    #[cfg(test)]
     pub(super) fn active(&self) -> bool {
         self.curve.is_some()
     }

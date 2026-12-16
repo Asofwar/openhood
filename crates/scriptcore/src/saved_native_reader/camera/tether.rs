@@ -12,7 +12,6 @@ pub(super) enum Tether {
 fn dimensions(id: u64, entry: &'static str) -> Option<[f32; 2]> {
     super::super::lot_state::kind(id, entry, |lot| lot.dimensions)
         .flatten()
-        .flatten()
         .map(|d| d.map(|n| n as f32))
 }
 

@@ -140,9 +140,10 @@ impl Pose {
             ));
         }
         for bone in &mut self.bones {
+            let hash = bone.hash;
             let slots = inputs
                 .iter()
-                .filter_map(|(weight, map)| Some((*weight, *map.get(&bone.hash)?)));
+                .filter_map(|(weight, map)| Some((*weight, *map.get(&hash)?)));
             bone.apply_slot(slots);
         }
         Some(())
