@@ -302,8 +302,8 @@ fn read_saved_objects(id: u32) -> Result<()> {
                     ));
                 }
                 return Err(error);
-                SAVES.lock().unwrap_or_else(PoisonError::into_inner).current = Some(name);
             }
+            SAVES.lock().unwrap_or_else(PoisonError::into_inner).current = Some(name);
             let _ = writeln!(
                 io::stdout().lock(),
                 "BOOT_STAGE\tPrepared saved world retained for deferred save completion and scene readiness"
