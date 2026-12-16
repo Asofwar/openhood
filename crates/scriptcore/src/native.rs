@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::{TraceFilter, TraceWriter};
 
 pub(crate) mod safearray;
+pub(crate) mod variant;
 
 static TRACE: OnceLock<Option<TraceWriter<File>>> = OnceLock::new();
 static TRACE_ERROR: OnceLock<()> = OnceLock::new();
