@@ -96,16 +96,19 @@ fn instantiate(
 
 /// A portal is shared by the lot list and up to two area tables. Preserve
 /// this identity even when the serialized table and lot list differ in order.
-fn update_costs(lot: &mut LotConnectivity, costs: &BTreeMap<u64, f32>) {
-    if costs.is_empty() {
+fn update_properties(lot: &mut LotConnectivity, edits: &LotEdits) {
+    if edits.costs.is_empty() && edits.permissions.is_empty() {
         return;
     }
     let mut replacements = BTreeMap::new();
     let mut update = |reference: &mut Arc<PortalObject>| {
-        if let Some(&cost) = costs.get(&reference.owner) {
+        let cost = edits.costs.get(&reference.owner);
+        let permissions = edits.permissions.get(&reference.owner);
+        if cost.is_some() || permissions.is_some() {
             let replacement = replacements.entry(reference.id).or_insert_with(|| {
                 Arc::new(PortalObject {
-                    cost,
+                    cost: cost.copied().unwrap_or(reference.cost),
+                    permissions: permissions.copied().unwrap_or(reference.permissions),
                     ..(**reference).clone()
                 })
             });
@@ -160,7 +163,7 @@ fn replay(
     changes: &LotEdits,
     locate: impl Fn(NodePoint) -> Result<u16, Unsupported>,
 ) -> Result<bool, Unsupported> {
-    update_costs(lot, &changes.costs);
+    update_properties(lot, changes);
     for &change in &changes.changes {
         match change {
             Change::Remove(owner) => remove(lot, owner),
@@ -215,6 +218,27 @@ mod tests {
         lot.areas[5].internal = vec![second];
         lot.areas[7].portals = vec![Some(third)];
         lot
+    }
+
+    #[test]
+    fn masks_are_shared_by_lot_and_area_views_without_changing_other_owners() {
+        let mut current = lot();
+        let mut edits = PortalEdits::default();
+        edits.set_cost(9, 88, 9.);
+        edits.set_permissions(9, 88, 0x100);
+        let other = current.portal_list[2].permissions;
+        assert_eq!(
+            replay(&mut current, &edits, &edits.lots[&9], |_| panic!()),
+            Ok(false)
+        );
+        assert_eq!(current.portal_list[0].permissions, 0x100);
+        assert_eq!(current.portal_list[0].cost, 9.);
+        assert_eq!(current.areas[5].internal[0].permissions, 0x100);
+        assert_eq!(current.portal_list[2].permissions, other);
+        assert!(Arc::ptr_eq(
+            &current.portal_list[0],
+            current.areas[4].portals[0].as_ref().unwrap()
+        ));
     }
 
     #[test]

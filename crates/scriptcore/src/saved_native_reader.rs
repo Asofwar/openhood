@@ -4430,6 +4430,32 @@ pub(crate) fn set_portal_lock_status(lot: u64, locked: i8) -> i8 {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn set_portal_permissions(guid: u64, flags: u32) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return 0;
+    };
+    let lot = object.group;
+    let Some(routing) = reader.routing.as_ref() else {
+        return 0;
+    };
+    if routing.portals_for_owner(lot, guid).next().is_none() {
+        return 0;
+    }
+    reader.portal_edits.set_permissions(lot, guid, flags);
+    1
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn set_portal_cost(guid: u64, cost: f32) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;

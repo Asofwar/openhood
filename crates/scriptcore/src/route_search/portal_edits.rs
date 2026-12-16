@@ -21,6 +21,7 @@ pub(super) struct LotEdits {
     pub(super) changes: Vec<Change>,
     /// Only the last cost assigned to each saved owner matters.
     pub(super) costs: BTreeMap<u64, f32>,
+    pub(super) permissions: BTreeMap<u64, u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +74,25 @@ impl PortalEdits {
     pub(crate) fn remove(&mut self, lot: u64, owner: u64) {
         let data = self.lots.entry(lot).or_default();
         data.costs.remove(&owner);
+        data.permissions.remove(&owner);
         data.changes.push(Change::Remove(owner));
+    }
+
+    pub(crate) fn set_permissions(&mut self, lot: u64, owner: u64, flags: u32) {
+        let data = self.lots.entry(lot).or_default();
+        let mask = u64::from(flags);
+        data.permissions.insert(owner, mask);
+        // The edit applies to the portals now on the lot. Keep previously
+        // removed handles and any later additions independent of this write.
+        for change in data.changes.iter().rev() {
+            match *change {
+                Change::Remove(id) if id == owner => break,
+                Change::Add(index) if self.added[index].portal.owner == owner => {
+                    self.added[index].permissions = mask;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn set_cost(&mut self, lot: u64, owner: u64, cost: f32) {
@@ -150,6 +169,29 @@ mod tests {
         assert_eq!(item.permissions, 0x1000_0001);
         assert_eq!(item.variants, [(points, 7)]);
         assert_eq!(item.portal, portal);
+    }
+
+    #[test]
+    fn permission_edits_clear_high_bits_and_do_not_follow_reused_owners() {
+        let mut edits = PortalEdits::default();
+        let portal = PortalCost {
+            owner: 87,
+            ..Default::default()
+        };
+        let old = edits.add(4, portal, 0, 0, u64::MAX);
+        edits.destroy_handle(old);
+        edits.add(5, portal, 0, 0, 55);
+        edits.set_permissions(4, 87, 0x8000_0001);
+        edits.add(4, portal, 0, 0, 2);
+        assert_eq!(edits.added[0].permissions, 0x8000_0001);
+        assert_eq!(edits.added[1].permissions, 55);
+        assert_eq!(edits.added[2].permissions, 2);
+        edits.remove(4, 87);
+        assert!(edits.lots[&4].permissions.is_empty());
+        edits.add(4, portal, 0, 0, 33);
+        edits.set_permissions(4, 87, 0);
+        assert_eq!(edits.added[2].permissions, 2);
+        assert_eq!(edits.added[3].permissions, 0);
     }
 
     #[test]

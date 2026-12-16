@@ -280,6 +280,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteManager", "RouteManager_SetPortalAgeGenderFlags") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::set_portal_permissions(_arg0, _arg1)"),
             ("ScriptCore.RouteManager", "RouteManager_IsStairObject") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::is_stair_object(_arg0))"),
             ("ScriptCore.Route", "Route_GetObstructionAtWorldOrLotPoint") => (Scalar("u64"), &[Scalar("u32"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::obstruction_at_world_or_lot_point(_arg0, [_arg1, _arg2, _arg3])"),
             ("ScriptCore.Route", "Route_SetLockKeys") => (Void, &[Scalar("u32"), Pointer], "crate::route_lock_bridge::set_keys(unsafe { crate::native::object_ids(_arg1) }, \"Route_SetLockKeys\", |keys| crate::saved_native_reader::set_route_lock_keys(_arg0, keys));"),
