@@ -89,12 +89,33 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], Error> {
 
 /// Reads the case-preserving base file name, including its extension, from
 /// the saved world's load header. The suffix is unrelated to file selection.
-pub fn parse_world_file_name(mut bytes: &[u8]) -> Result<String, Error> {
+pub fn parse_world_file_name(bytes: &[u8]) -> Result<String, Error> {
+    Ok(world_header_fields(bytes)?.0)
+}
+
+/// The game identity follows the optional one-byte flag added in v3.
+/// Saves prior to v4 have no embedded identity.
+pub fn parse_game_guid(bytes: &[u8]) -> Result<Option<u64>, Error> {
+    let (_, version, little, mut rest) = world_header_fields(bytes)?;
+    if version < 4 {
+        return Ok(None);
+    }
+    take::<1>(&mut rest)?;
+    let id = take::<8>(&mut rest)?;
+    Ok(Some(if little {
+        u64::from_le_bytes(id)
+    } else {
+        u64::from_be_bytes(id)
+    }))
+}
+
+fn world_header_fields(mut bytes: &[u8]) -> Result<(String, u32, bool, &[u8]), Error> {
     let [order @ (0 | 1), b'S', b'3', 0] = take(&mut bytes)? else {
         return Err(Error::WorldHeader);
     };
     let little = order == 1;
-    if word(&mut bytes, little)? > 1 {
+    let version = word(&mut bytes, little)?;
+    if version > 1 {
         take::<1>(&mut bytes)?;
         for _ in 0..2 {
             let length = word(&mut bytes, little)? as usize;
@@ -106,7 +127,7 @@ pub fn parse_world_file_name(mut bytes: &[u8]) -> Result<String, Error> {
     if name.is_empty() || path.contains('\0') {
         return Err(Error::WorldHeader);
     }
-    Ok(name.to_owned())
+    Ok((name.to_owned(), version, little, bytes))
 }
 
 fn word(bytes: &mut &[u8], little: bool) -> Result<u32, Error> {
@@ -227,6 +248,27 @@ mod tests {
             }
         }));
         bytes
+    }
+
+    #[test]
+    fn guid_follows_the_flag_and_obeys_the_header_byte_order() {
+        let id = 0x0102_0304_0a0b_0c0du64;
+        for little in [true, false] {
+            let mut bytes = world_header(4, little, "x.world");
+            bytes.push(0);
+            assert_eq!(parse_game_guid(&bytes), Err(Error::Truncated));
+            bytes.extend(if little {
+                id.to_le_bytes()
+            } else {
+                id.to_be_bytes()
+            });
+            bytes.extend([9; 3]);
+            assert_eq!(parse_game_guid(&bytes), Ok(Some(id)));
+            assert_eq!(
+                parse_game_guid(&world_header(3, little, "x.world")),
+                Ok(None)
+            );
+        }
     }
 
     #[test]

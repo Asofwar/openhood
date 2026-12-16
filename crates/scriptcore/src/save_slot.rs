@@ -184,6 +184,14 @@ impl IndexedSaveSlot {
         Arc::clone(&self.worlds[self.active_world].package)
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn game_guid(&self) -> Result<Option<u64>> {
+        match self.active_world_resource(save_metadata::WORLD_FILE_KEY, "saved world header")? {
+            Some(bytes) => Ok(save_metadata::parse_game_guid(&bytes)?),
+            None => Ok(None),
+        }
+    }
+
     #[cfg(any(native_stubs, test))]
     pub(crate) fn active_world_objects(&self) -> Result<Cow<'_, [u8]>> {
         self.active_world_resource(SAVE_OBJECTS_KEY, "saved script object graph")?

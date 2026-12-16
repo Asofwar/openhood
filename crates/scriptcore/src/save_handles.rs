@@ -38,11 +38,71 @@ type Name = std::sync::Arc<std::ffi::OsString>;
 struct SaveHandles {
     names: crate::host_handles::Table<Name>,
     current: Option<Name>,
+    guid: u64,
+    generation: u64,
 }
 static SAVES: Mutex<SaveHandles> = Mutex::new(SaveHandles {
     names: crate::host_handles::Table::new(),
     current: None,
+    guid: 0,
+    generation: 0,
 });
+
+/// A script may query the selected name during deserialization, release its
+/// own handle, or explicitly reset the location. Roll back a failed load only
+/// while it is still the owner of the current selection.
+struct Selection {
+    previous: Option<Name>,
+    previous_guid: u64,
+    generation: u64,
+    prepared: bool,
+}
+
+impl Selection {
+    fn enter(name: Name, guid: Option<u64>) -> Self {
+        let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+        saves.generation = saves.generation.wrapping_add(1);
+        let previous_guid = saves.guid;
+        if let Some(value) = guid {
+            saves.guid = value;
+        }
+        Self {
+            previous: saves.current.replace(name),
+            previous_guid,
+            generation: saves.generation,
+            prepared: false,
+        }
+    }
+}
+impl Drop for Selection {
+    fn drop(&mut self) {
+        if !self.prepared {
+            let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+            if saves.generation == self.generation {
+                saves.current = self.previous.take();
+                saves.guid = self.previous_guid;
+            }
+        }
+    }
+}
+
+pub(crate) fn game_guid() -> u64 {
+    SAVES.lock().unwrap_or_else(PoisonError::into_inner).guid
+}
+
+pub(crate) fn reset_location() {
+    let guid = crate::download_content::generate_guid();
+    {
+        let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+        saves.current = None;
+        saves.guid = guid;
+        saves.generation = saves.generation.wrapping_add(1);
+    }
+    if let Err(e) = crate::save_changes::reset_current(guid) {
+        crate::saved_native_reader::record_unimplemented("LoadSaveManager_ResetSaveLocation_Impl");
+        eprintln!("Cannot reset current save location: {e:#}");
+    }
+}
 
 struct PreparedSave {
     managed: ManagedSaveLease,
@@ -269,6 +329,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
     }
     {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
+        let mut selection = Selection::enter(name, slot.game_guid()?);
         // Neither the slot registry nor a world lock is held across managed reentry.
         let status = save_stream_bridge::read_objects(
             &stream,
@@ -303,7 +364,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
                 }
                 return Err(error);
             }
-            SAVES.lock().unwrap_or_else(PoisonError::into_inner).current = Some(name);
+            selection.prepared = true;
             let _ = writeln!(
                 io::stdout().lock(),
                 "BOOT_STAGE\tPrepared saved world retained for deferred save completion and scene readiness"

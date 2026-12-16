@@ -300,6 +300,33 @@ pub(crate) fn ep1(name: Option<OsString>, repair: bool) -> i8 {
     })
 }
 
+/// Only the private current-game directory is replaced. Keep a previous
+/// nonempty folder as a recovery copy, and restore it if creation fails.
+pub(crate) fn reset_current(guid: u64) -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Slots::load()?.root;
+    fs::create_dir_all(&root)?;
+    let current = root.join("CurrentGame.sims3");
+    let previous = root.join(format!("old-{guid:016x}"));
+    let mut moved = false;
+    if let Some(is_dir) = kind(&current)? {
+        ensure!(is_dir, "unexpected current game file");
+        if fs::read_dir(&current)?.next().is_none() {
+            return Ok(());
+        }
+        ensure!(kind(&previous)?.is_none(), "backup already exists");
+        fs::rename(&current, &previous)?;
+        moved = true;
+    }
+    if let Err(error) = fs::create_dir(current.as_path()) {
+        if moved {
+            fs::rename(&previous, &current)?;
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn merge(names: &mut Vec<OsString>) {
     if let Ok(slots) = Slots::load() {
         slots.merge(names);
