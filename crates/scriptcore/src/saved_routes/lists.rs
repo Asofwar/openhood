@@ -7,6 +7,7 @@ use crate::{
 use std::sync::Arc;
 
 mod geometry;
+mod intersections;
 
 enum EndPolicy {
     FromRoute(Option<RouteEnd>),

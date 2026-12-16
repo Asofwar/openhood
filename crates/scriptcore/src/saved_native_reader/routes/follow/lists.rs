@@ -72,6 +72,41 @@ fn splice(
     Ok(())
 }
 
+pub(crate) fn subdivide(handle: u32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(&slot) = reader.object_handles.get(&handle) else {
+        return;
+    };
+    let Some(route) = at(reader, slot) else {
+        return;
+    };
+    let guid = route.follower();
+    let previous = Arc::clone(&route.plan_state().subpaths);
+    let Some(split) = route.subdivide_crossings() else {
+        return;
+    };
+    let paths = Arc::clone(&route.plan_state().subpaths);
+    if let Some(actor) = reader
+        .routes
+        .followers
+        .get_mut(&guid)
+        .filter(|a| a.slot == slot && Arc::ptr_eq(&a.paths, &previous))
+    {
+        if let Some(&tail) = split.indices.get(actor.index) {
+            actor.index = tail;
+            actor.paths = paths;
+        }
+    }
+    if !split.tails.shared_paths.is_empty() {
+        share_edits(reader, &split.tails, &previous);
+    }
+}
+
 pub(crate) fn insert(handle: u32, index: u32, other: u32) {
     let Ok(mut readers) = READERS.lock() else {
         return;

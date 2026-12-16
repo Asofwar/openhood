@@ -275,6 +275,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Route", "Route_SelfIntersectionTest") => (Scalar("i32"), &[Scalar("u32")], "crate::saved_native_reader::with_route(_arg0, |route| route.self_intersects()).unwrap_or_default() as i32"),
+            ("ScriptCore.Route", "Route_SubdividePathsWithSelfIntersections") => (Void, &[Scalar("u32")], "crate::saved_native_reader::route_lists::subdivide(_arg0);"),
             ("ScriptCore.Route", "Route_Split") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::edit_route_segment(_arg0, crate::saved_routes::paths::Edit::Split(_arg1))"),
             ("ScriptCore.Route", "Route_AppendSegment") => (Scalar("u32"), &[Scalar("u32"), AbiKind::Aggregate(12)], "crate::saved_native_reader::edit_route_segment(_arg0, crate::saved_routes::paths::Edit::Append(crate::native::read_vector3(_arg1.0)))"),
             ("ScriptCore.Route", "Route_Merge") => (Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::edit_route_segment(_arg0, crate::saved_routes::paths::Edit::Merge(_arg1, _arg2));"),

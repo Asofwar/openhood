@@ -25,6 +25,48 @@ fn route(hashes: &[u32]) -> SavedRoute {
 }
 
 #[test]
+fn crossing_is_horizontal_and_only_walk_paths_are_cut() {
+    let mut r = route(&[1]);
+    let shape = [0., 0., 0., 2., 0., 2., 0., 7., 2., 2., 7., 0.];
+    r.insert_paths(1, Incoming::custom(&shape, 7, false, true).unwrap(), None)
+        .unwrap();
+    assert!(r.self_intersects());
+    assert!(r.subdivide_crossings().is_none());
+    let walk = &mut Arc::make_mut(&mut r.plan.subpaths)[1];
+    walk.hash = 0xc660_0b67;
+    walk.fields = [0x22, 0x33];
+    r.plan.loop_start = Some(1);
+    r.plan.following = Some(1);
+    let split = r.subdivide_crossings().unwrap();
+    assert_eq!(split.indices, [0, 2]);
+    assert_eq!(r.plan.loop_start, Some(2));
+    assert_eq!(r.plan.current_index(), Some(0));
+    assert_eq!(r.plan.subpaths[1].fields, [0x22, 0x33]);
+    assert_eq!(r.plan.subpaths[1].nodes.len(), 1);
+    assert_eq!(r.plan.subpaths[2].nodes.len(), 3);
+    assert_eq!(r.plan.subpaths[2].start_point(), Some([2., 0., 2.]));
+    assert_eq!(r.plan.subpaths[2].nodes[0].start_distance, 0.);
+    assert!(!r.self_intersects());
+}
+
+#[test]
+fn crossing_needs_non_adjacent_edges_with_sufficient_determinant() {
+    let mut r = route(&[]);
+    for (shape, expected) in [
+        ([0., 0., 1., 0., 0., 1., 0., 0.], true),
+        ([0., 0., 1., 0., 1., 0., 0., 0.], false),
+        ([0., 0., 1., 0., 0.5, -0.001, 0.5, 0.001], false),
+    ] {
+        let values: Vec<_> = shape
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], 0., p[1]])
+            .collect();
+        r.plan.subpaths = Incoming::custom(&values, 0, false, false).unwrap().paths;
+        assert_eq!(r.self_intersects(), expected);
+    }
+}
+
+#[test]
 fn insertion_moves_the_loop_and_current_path_with_their_progress() {
     let mut dst = route(&[1, 4]);
     let mut src = route(&[2, 3]);
