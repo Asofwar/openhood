@@ -1,9 +1,15 @@
 //! Per-lot changes made after loading. State dies with its saved world.
 use super::READERS;
+use crate::save_handles::LotKind;
 
 #[derive(Default)]
 pub(super) struct Lot {
     dark: bool,
+    kind: Option<LotKind>,
+    // Separate invalidation for ordinary structures, ordinary contents
+    // and the two matching sets of apartment totals.
+    worth_dirty: [bool; 4],
+    build_revision: u64,
 }
 
 fn change(id: u64, f: impl FnOnce(&mut Lot)) {
@@ -35,4 +41,131 @@ pub(crate) fn set_dark(id: u64, enabled: bool) {
 #[no_mangle]
 pub extern "system" fn oh_dark_lot_v1(id: u64) -> i8 {
     i8::from(read(id, |lot| lot.dark))
+}
+
+/// The package lock must not be taken while holding the reader. Retain
+/// the world identity across the slow path and keep concurrently made edits.
+fn with_kind<T>(
+    id: u64,
+    entry: &'static str,
+    apply: impl FnOnce(&mut LotKind, &mut [bool; 4], &mut u64) -> T,
+) -> Option<Option<T>> {
+    let owner = {
+        let mut readers = READERS.lock().ok()?;
+        let reader = readers
+            .active
+            .as_mut()
+            .filter(|r| r.lot_ids.contains(&id))?;
+        let lot = reader.lot_state.entry(id).or_default();
+        if let Some(kind) = lot.kind.as_mut() {
+            return Some(Some(apply(
+                kind,
+                &mut lot.worth_dirty,
+                &mut lot.build_revision,
+            )));
+        }
+        reader.handle
+    };
+    let loaded = crate::save_resource_scope::active_package()
+        .ok()
+        .flatten()
+        .and_then(|p| crate::save_handles::lot_kind(&p, id).ok());
+    let mut readers = READERS.lock().ok()?;
+    let reader = readers
+        .active
+        .as_mut()
+        .filter(|r| r.handle == owner && r.lot_ids.contains(&id))?;
+    let lot = reader.lot_state.entry(id).or_default();
+    if lot.kind.is_none() {
+        lot.kind = loaded
+    }
+    let Some(kind) = lot.kind.as_mut() else {
+        *reader.unimplemented.entry(entry).or_default() += 1;
+        return Some(None);
+    };
+    Some(Some(apply(
+        kind,
+        &mut lot.worth_dirty,
+        &mut lot.build_revision,
+    )))
+}
+
+pub(super) fn kind(
+    id: u64,
+    entry: &'static str,
+    get: impl FnOnce(&LotKind) -> u32,
+) -> Option<Option<u32>> {
+    with_kind(id, entry, |kind, _, _| get(kind))
+}
+
+fn classify(kind: &mut LotKind, class: u32) {
+    if kind.class != class {
+        kind.class = class;
+        kind.subtype = 0;
+    }
+}
+
+fn subtype(kind: &mut LotKind, class: u32, value: u32) {
+    if kind.class == class {
+        kind.subtype = value;
+    }
+}
+
+pub(crate) fn set_class(id: u64, class: u32) {
+    let _ = with_kind(id, "World_SetLotType", |kind, _, _| classify(kind, class));
+}
+
+pub(crate) fn set_subtype(id: u64, class: u32, value: u32) {
+    let entry = if class == 0 {
+        "World_SetResidentialLotSubType"
+    } else {
+        "World_SetCommercialLotSubType"
+    };
+    let _ = with_kind(id, entry, |kind, _, _| subtype(kind, class, value));
+}
+
+pub(crate) fn set_build_buy(id: u64, enabled: bool) {
+    let _ = with_kind(
+        id,
+        "World_SetLotBuildBuyEnabledFlag",
+        |kind, dirty, revision| {
+            if kind.build_buy_enabled != enabled {
+                kind.build_buy_enabled = enabled;
+                dirty.fill(true);
+                *revision = revision.wrapping_add(1);
+            }
+        },
+    );
+}
+
+pub(crate) fn mark_worth_dirty(id: u64) {
+    change(id, |lot| lot.worth_dirty.fill(true));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_changes_clear_only_the_current_subtype() {
+        let mut lot = LotKind {
+            class: 0,
+            subtype: 4,
+            beautiful_vista: 3.0,
+            build_buy_enabled: false,
+            houseboat: true,
+        };
+        classify(&mut lot, 0);
+        subtype(&mut lot, 1, 10);
+        assert_eq!(lot.subtype, 4);
+        classify(&mut lot, 1);
+        assert_eq!(lot.subtype, 0);
+        subtype(&mut lot, 1, 12);
+        subtype(&mut lot, 0, 9);
+        assert_eq!(lot.subtype, 12);
+        classify(&mut lot, u32::MAX);
+        assert_eq!(lot.subtype, 0);
+        assert!(lot.houseboat);
+        assert!(!lot.build_buy_enabled);
+    }
 }

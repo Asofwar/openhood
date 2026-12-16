@@ -781,6 +781,7 @@ pub(crate) fn lot_beautiful_vista(lot: u64) -> f32 {
 /// Which descriptor value a lot query returns.
 #[derive(Clone, Copy)]
 pub(crate) enum LotKindQuery {
+    Class,
     ResidentialSubtype,
     CommercialSubtype,
     BuildBuyEnabled,
@@ -792,25 +793,25 @@ pub(crate) enum LotKindQuery {
 /// which defaults to enabled.
 pub(crate) fn lot_kind(lot: u64, query: LotKindQuery) -> u32 {
     let entry = match query {
+        LotKindQuery::Class => "World_GetLotType",
         LotKindQuery::ResidentialSubtype => "World_GetResidentialLotSubType",
         LotKindQuery::CommercialSubtype => "World_GetCommercialLotSubType",
         LotKindQuery::BuildBuyEnabled => "World_GetLotBuildBuyEnabledFlag",
         LotKindQuery::Houseboat => "World_IsHouseboatLotImpl",
     };
-    let Some(kind) = known_lot_value(lot, crate::save_handles::lot_kind) else {
-        return u32::from(matches!(query, LotKindQuery::BuildBuyEnabled));
-    };
-    let Some(kind) = kind else {
-        record_unimplemented(entry);
-        return 0;
-    };
-    match query {
+    super::lot_state::kind(lot, entry, |kind| match query {
+        LotKindQuery::Class => kind.class,
         LotKindQuery::ResidentialSubtype if kind.class == 0 => kind.subtype,
         LotKindQuery::CommercialSubtype if kind.class == 1 => kind.subtype,
         LotKindQuery::ResidentialSubtype | LotKindQuery::CommercialSubtype => 0,
         LotKindQuery::BuildBuyEnabled => u32::from(kind.build_buy_enabled),
         LotKindQuery::Houseboat => u32::from(kind.houseboat),
-    }
+    })
+    .unwrap_or(Some(u32::from(matches!(
+        query,
+        LotKindQuery::BuildBuyEnabled
+    ))))
+    .unwrap_or_default()
 }
 
 /// The frame of a known lot; `None` for an unknown lot, `Some(None)` when its
@@ -1027,6 +1028,9 @@ mod tests {
         assert_eq!(lot_text(lot, LotText::Name), None);
         assert!(known_lot_frame(lot).is_none());
         assert_eq!(lot_kind(lot, LotKindQuery::BuildBuyEnabled), 1);
+        assert_eq!(lot_kind(lot, LotKindQuery::Class), 0);
+        super::super::lot_state::set_class(lot, 1);
+        assert_eq!(lot_kind(lot, LotKindQuery::Class), 0);
         Ok(())
     }
 
