@@ -42,6 +42,8 @@ pub(crate) struct WorldGrid {
     pub(crate) classes: [Vec<u8>; CLASS_MASKS.len() + 1],
     pub(crate) marks: BTreeMap<(u64, u64), Vec<usize>>,
     pub(crate) shores: Vec<Shore>,
+    #[cfg(native_stubs)]
+    pub(crate) lot_shores: Option<BTreeMap<u64, Vec<(u32, u32)>>>,
     pub(crate) blocked: blocked::BlockedCells,
 }
 

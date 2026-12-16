@@ -662,6 +662,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_SetUnchartedLot") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::lot_state::set_uncharted(_arg0, _arg1)"),
+            ("ScriptCore.World", "World_GetNearestSwimmingPoint") => (Scalar("i8"), &[AbiKind::Aggregate(12), Pointer, Pointer], "unsafe { crate::native::nearest_swim(_arg0.0, _arg1, _arg2) }"),
             ("ScriptCore.SACS", "SACS_SetRigImpl") => (Scalar("i32"), &[AbiKind::Aggregate(8), AbiKind::Aggregate(16)], "crate::saved_native_reader::slot_links::set_rig(u64::from_le_bytes(_arg0.0), crate::resources::managed_key(_arg1.0))"),
             ("ScriptCore.SACS", "SACS_GetActiveClipCountImpl") => (Scalar("i32"), &[Scalar("u64"), Pointer], "crate::saved_native_reader::sacs::clips::count(_arg0,_arg1)"),
             ("ScriptCore.SACS", "SACS_GetActiveClipInfoImpl") => (Pointer, &[Pointer, Scalar("u32"), Pointer], "unsafe { crate::saved_native_reader::sacs::clips::info(_arg0,_arg1,_arg2) }"),

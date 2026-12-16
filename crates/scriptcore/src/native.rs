@@ -589,6 +589,24 @@ pub(super) unsafe fn place_destination_point(
     0
 }
 
+pub(super) unsafe fn nearest_swim(
+    start: [u8; 12],
+    land: *mut core::ffi::c_void,
+    water: *mut core::ffi::c_void,
+) -> i8 {
+    let Some([p, q]) = crate::saved_native_reader::lot_queries::nearest_swim(read_vector3(start))
+    else {
+        return 0;
+    };
+    for (out, point) in [(land, p), (water, q)] {
+        if !out.is_null() {
+            // SAFETY: each out argument is storage for a managed Vector3.
+            unsafe { out.cast::<[f32; 3]>().write_unaligned(point) }
+        }
+    }
+    1
+}
+
 /// The two output vectors remain untouched when the world has no matching rail.
 /// Non-null pointers are writable, possibly unaligned Vector3 buffers.
 pub(super) unsafe fn write_rail_pose(

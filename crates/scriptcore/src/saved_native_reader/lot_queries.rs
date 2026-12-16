@@ -45,6 +45,24 @@ fn lot_query<T: Default>(
     })
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn nearest_swim(start: [f32; 3]) -> Option<[[f32; 3]; 2]> {
+    let read = || {
+        let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
+        let readers = super::READERS.lock().map_err(|_| Unsupported)?;
+        let Some(reader) = readers.active.as_ref() else {
+            return Ok(None);
+        };
+        with_world(reader, package.as_deref(), |world| {
+            world.nearest_swim(start, &reader.discovery)
+        })
+    };
+    read().unwrap_or_else(|_| {
+        super::record_unimplemented("World_GetNearestSwimmingPoint");
+        None
+    })
+}
+
 fn interior_point(world: &SavedSearchWorld<'_>, lot: &LotView) -> Result<[f32; 3], Unsupported> {
     let [a, b, c, d] = lot.corners();
     // Average the stored corners in reverse boundary order before sampling

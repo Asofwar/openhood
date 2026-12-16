@@ -25,6 +25,8 @@ pub(crate) mod point;
 pub(crate) mod portal_edits;
 pub(crate) mod radial;
 pub(crate) mod scoring;
+#[cfg(native_stubs)]
+pub(crate) mod swim;
 pub(crate) mod world;
 pub(crate) mod world_callbacks;
 pub(crate) mod world_candidate;

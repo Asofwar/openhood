@@ -55,6 +55,16 @@ pub(super) fn text(id: u64, index: usize) -> Option<(u64, Vec<u16>)> {
     read(id, |lot| lot.text.get(index).cloned().flatten())
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn set_uncharted(id: u64, radius: f32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(r) = readers.active.as_mut().filter(|r| r.lot_ids.contains(&id)) {
+        r.discovery.set(id, radius);
+    }
+}
+
 pub(crate) fn set_dark(id: u64, enabled: bool) {
     change(id, |lot| lot.dark = enabled);
 }

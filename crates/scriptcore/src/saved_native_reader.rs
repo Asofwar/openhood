@@ -255,6 +255,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     lot_state: HashMap<u64, lot_state::Lot>,
     #[cfg(native_stubs)]
+    discovery: crate::route_search::swim::Discovery,
+    #[cfg(native_stubs)]
     map_tag_lots: HashMap<u64, map_tag::Bounds>,
     /// Grows whenever saved Locations or spatial shapes change; with the
     /// world revision it keys [`Reader::query_cache`].
@@ -752,6 +754,8 @@ impl SavedNativeReader {
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
             lot_state: HashMap::new(),
+            #[cfg(native_stubs)]
+            discovery: Default::default(),
             #[cfg(native_stubs)]
             map_tag_lots: HashMap::new(),
             query_revision: 0,
