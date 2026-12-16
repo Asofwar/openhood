@@ -77,7 +77,7 @@ impl LotScene {
 
     /// Despawn materialized structures and saved furniture only. Character
     /// frames and the underlying lot survive a bulldoze operation.
-    pub fn clear_building(&mut self) {
+    pub fn clear_building(&mut self) -> LevelSpec {
         use bevy_ecs::query::{Or, With};
         type Structure = Or<(
             With<WallSpec>,
@@ -94,6 +94,23 @@ impl LotScene {
         for entity in entities {
             self.world.despawn(entity);
         }
+        let ground = LevelSpec {
+            id: 0,
+            elevation: 0.,
+        };
+        if let Some(mut lot) = self.root.and_then(|root| self.world.get_mut::<Lot>(root)) {
+            lot.terrain.layers.clear();
+            lot.levels.clear();
+            lot.levels.push(ground);
+        }
+        for mut actor in self
+            .world
+            .query::<&mut CharacterFrame>()
+            .iter_mut(&mut self.world)
+        {
+            actor.level = ground.id;
+        }
+        ground
     }
 
     /// Update the ground lattice without replacing the level or its actors.

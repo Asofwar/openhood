@@ -201,6 +201,12 @@ impl GpuMesh {
         };
         self.triangles = buffer("Restored ground triangles", &mesh.triangles);
         self.lines = buffer("Restored ground lines", &mesh.lines);
+        // The base texture already carries world ground. Keep live world
+        // sampling when available, but drop every authored local layer.
+        self.terrain_paint = self.terrain_paint.take().and_then(|mut paint| {
+            paint.binding = paint.world_only()?.binding;
+            Some(paint)
+        });
         self.draws.clone_from(&mesh.parts);
         self.vertex_count = mesh.vertices.len();
         self.update_terrain_vertices(device, mesh)

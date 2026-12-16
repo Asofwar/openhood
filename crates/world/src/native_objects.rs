@@ -1249,18 +1249,20 @@ impl NativeObjects {
         let Some(entity) = self.entity_for_handle(handle) else {
             return;
         };
-        let Some(mut object) = self.world.get_mut::<NativeObjectState>(entity) else {
-            return;
-        };
-        let Some(location) = object.location.as_mut() else {
-            return;
-        };
-        const DISABLED: u32 = 1 << 11;
-        let old = location.flags;
-        location.flags = (old & !DISABLED) | if enabled { 0 } else { DISABLED };
-        if location.flags != old {
-            self.bump_revision();
+        {
+            let Some(mut object) = self.world.get_mut::<NativeObjectState>(entity) else {
+                return;
+            };
+            let Some(location) = object.location.as_mut() else {
+                return;
+            };
+            const DISABLED: u32 = 1 << 11;
+            if (location.flags & DISABLED == 0) == enabled {
+                return;
+            }
+            location.flags ^= DISABLED;
         }
+        self.bump_revision();
     }
 
     /// Sets bits in the Location flags of a dynamic object that has a Location.

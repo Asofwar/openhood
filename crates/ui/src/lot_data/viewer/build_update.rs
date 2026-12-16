@@ -96,7 +96,13 @@ impl OpenLot {
             let lot = self.scene.snapshot().context("missing lot scene")?;
             let ground = self.terrain_update.clear_holes(&lot.terrain.heights)?;
             self.terrain.restore_ground_cells(device, &ground)?;
-            self.scene.clear_building();
+            let level = self.scene.clear_building();
+            self.levels.clear();
+            self.levels.push(level);
+            self.visible_levels.clear();
+            self.lot_lighting_lowest_level = 0;
+            self.lot_lighting_display_level = 0;
+            self.interior_lightmaps.invalidate();
             self.objects.clear_saved_placements();
             if let Some(probe) = &mut self.exterior_probe {
                 probe.objects.clear_saved_placements();
