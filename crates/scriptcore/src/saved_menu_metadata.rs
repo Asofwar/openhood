@@ -6,9 +6,7 @@ use std::ptr::null_mut;
 
 use anyhow::{ensure, Context, Result};
 
-use crate::{
-    resources::task_string, save_handles::configured_slot_matches, save_slot::IndexedSaveSlot,
-};
+use crate::{resources::task_string, save_changes::resolve, save_slot::IndexedSaveSlot};
 
 /// Returns the save metadata string allocated for the original LPWStr marshaller.
 ///
@@ -25,10 +23,7 @@ pub(crate) unsafe fn get(
             unsafe { output.write(0) };
         }
     }
-    if !configured_slot_matches(slot) {
-        return null_mut();
-    }
-    let Some(path) = std::env::var_os("OPENHOOD_BOOT_SAVE") else {
+    let Some(path) = resolve(slot) else {
         return null_mut();
     };
     match metadata_string(Path::new(&path)) {
@@ -41,11 +36,9 @@ pub(crate) unsafe fn get(
 }
 
 pub(crate) fn is_valid_slot(slot: &std::ffi::OsStr) -> i8 {
-    i8::from(
-        configured_slot_matches(slot)
-            && IndexedSaveSlot::open(Path::new(slot))
-                .is_ok_and(|save| save.household_metadata().is_ok()),
-    )
+    i8::from(resolve(slot).is_some_and(|path| {
+        IndexedSaveSlot::open(&path).is_ok_and(|save| save.household_metadata().is_ok())
+    }))
 }
 
 fn metadata_string(path: &Path) -> Result<*mut u16> {

@@ -1,0 +1,368 @@
+//! Mutations of the save namespace are published as one index update.
+//! Original game files are read-only. A slot copy has its own directory
+//! in scratch. Rename and deletion only change the visible name map.
+use anyhow::{ensure, Context, Result};
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Write},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct Entry {
+    name: String,
+    revision: Option<u64>,
+}
+
+struct Slots {
+    installed: Option<PathBuf>,
+    root: PathBuf,
+    entries: BTreeMap<String, Entry>,
+}
+
+fn component(name: &str) -> bool {
+    crate::game_strings::valid(&name.encode_utf16().collect::<Vec<_>>())
+        && !name.contains(['\0', '\n', '\r'])
+        && !name.ends_with(['.', ' '])
+}
+
+fn kind(path: &Path) -> Result<Option<bool>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.file_attributes() & 0x400 == 0 && (meta.is_file() || meta.is_dir()),
+                "unsafe save entry"
+            );
+            Ok(Some(meta.is_dir()))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn duplicate(source: &Path, target: &Path, depth: usize) -> Result<()> {
+    ensure!(depth < 128, "excessive slot nesting");
+    match kind(source)?.context("missing source")? {
+        false => {
+            let mut from = fs::File::open(source)?;
+            let mut to = fs::File::create_new(target)?;
+            io::copy(&mut from, &mut to)?;
+            to.sync_all()?;
+        }
+        true => {
+            fs::create_dir(target)?;
+            for result in fs::read_dir(source)? {
+                let item = result?;
+                duplicate(&item.path(), &target.join(item.file_name()), depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Slots {
+    fn load() -> Result<Self> {
+        let dir = |key| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let scratch = dir("OPENHOOD_BOOT_SCRATCH").context("missing scratch for save changes")?;
+        Self::open(
+            dir("OPENHOOD_USER_DIR").map(|d| d.join("Saves")),
+            scratch.join("saved-slots"),
+        )
+    }
+
+    fn open(installed: Option<PathBuf>, root: PathBuf) -> Result<Self> {
+        let entries = if kind(&root)?.is_some() {
+            let index = root.join("slots.json");
+            match kind(&index)? {
+                Some(false) => serde_json::from_slice(&fs::read(index)?)?,
+                None => BTreeMap::new(),
+                Some(true) => anyhow::bail!("invalid slot index"),
+            }
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self {
+            installed,
+            root,
+            entries,
+        })
+    }
+
+    fn lookup(&self, name: &str) -> Result<Option<PathBuf>> {
+        ensure!(component(name), "invalid slot name");
+        let path = if let Some(entry) = self.entries.get(&name.to_lowercase()) {
+            let Some(rev) = entry.revision else {
+                return Ok(None);
+            };
+            let dir = self.root.join(format!("version-{rev}"));
+            ensure!(kind(&dir)? == Some(true), "missing saved revision");
+            dir.join("data")
+        } else if let Some(installed) = &self.installed {
+            installed.join(name)
+        } else {
+            return Ok(None);
+        };
+        Ok(kind(&path)?.map(|_| path))
+    }
+
+    fn publish(&self) -> Result<()> {
+        fs::create_dir_all(&self.root)?;
+        let pending = self.root.join(format!("slots-{}.tmp", std::process::id()));
+        let mut out = fs::File::create_new(&pending)?;
+        let result = (|| -> Result<()> {
+            serde_json::to_writer(&mut out, &self.entries)?;
+            out.flush()?;
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&pending, self.root.join("slots.json"))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(pending);
+        }
+        result
+    }
+
+    fn snapshot(&self, name: &str) -> Result<u64> {
+        let source = self.lookup(name)?.context("slot not found")?;
+        fs::create_dir_all(&self.root)?;
+        ensure!(
+            !self
+                .root
+                .canonicalize()?
+                .starts_with(source.canonicalize()?),
+            "scratch inside source"
+        );
+        let mut revision = self
+            .entries
+            .values()
+            .filter_map(|e| e.revision)
+            .max()
+            .unwrap_or_default();
+        loop {
+            revision = revision.checked_add(1).context("slot revision exhausted")?;
+            let dir = self.root.join(format!("version-{revision}"));
+            match fs::create_dir(&dir) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            }
+            let data = dir.join("data");
+            if let Err(e) = duplicate(&source, &data, 0) {
+                let _ = fs::remove_dir_all(dir);
+                return Err(e);
+            }
+            return Ok(revision);
+        }
+    }
+
+    fn map(&mut self, name: &str, revision: Option<u64>) {
+        self.entries.insert(
+            name.to_lowercase(),
+            Entry {
+                name: name.to_owned(),
+                revision,
+            },
+        );
+    }
+
+    fn change(&mut self, from: &str, to: Option<&str>, copy: bool) -> Result<()> {
+        ensure!(self.lookup(from)?.is_some(), "missing save");
+        if let Some(name) = to {
+            ensure!(component(name), "invalid new name");
+            let same = from.to_lowercase() == name.to_lowercase();
+            ensure!(!copy || !same, "self copy");
+            ensure!(same || self.lookup(name)?.is_none(), "destination exists");
+            let rev = if copy {
+                self.snapshot(from)?
+            } else {
+                self.revision(from)?
+            };
+            if !copy {
+                self.map(from, None);
+            }
+            self.map(name, Some(rev));
+        } else {
+            self.map(from, None);
+        }
+        self.publish()
+    }
+
+    fn revision(&self, name: &str) -> Result<u64> {
+        match self
+            .entries
+            .get(&name.to_lowercase())
+            .and_then(|e| e.revision)
+        {
+            Some(rev) => Ok(rev),
+            None => self.snapshot(name),
+        }
+    }
+
+    fn broken(&self, name: &str) -> Result<bool> {
+        let Some(slot) = self.lookup(name)? else {
+            return Ok(false);
+        };
+        if !slot.is_dir()
+            || kind(&slot.join("meta.data"))? == Some(false)
+            || kind(&slot.join("1a5tf1l3.dat"))? == Some(false)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .lookup(&format!("{name}.legacy"))?
+            .is_some_and(|p| p.is_file()))
+    }
+
+    fn restore(&mut self, name: &str) -> Result<()> {
+        ensure!(self.broken(name)?, "not a recoverable EP1 conversion");
+        let mut i = 1u32;
+        let backup = loop {
+            let candidate = format!("{name}.bad{i}");
+            if self.lookup(&candidate)?.is_none() {
+                break candidate;
+            }
+            i = i.checked_add(1).context("backup serial overflow")?;
+        };
+        let legacy = format!("{name}.legacy");
+        let bad = self.revision(name)?;
+        let good = self.revision(&legacy)?;
+        self.map(&backup, Some(bad));
+        self.map(name, Some(good));
+        self.map(&legacy, None);
+        self.publish()
+    }
+
+    fn merge(&self, names: &mut Vec<OsString>) {
+        names.retain(|n| {
+            !self
+                .entries
+                .contains_key(&n.to_string_lossy().to_lowercase())
+        });
+        for entry in self.entries.values() {
+            if entry.revision.is_some()
+                && component(&entry.name)
+                && Path::new(&entry.name)
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("sims3"))
+            {
+                names.push(entry.name.clone().into());
+            }
+        }
+    }
+}
+
+fn run(operation: impl FnOnce(&mut Slots) -> Result<bool>) -> i8 {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    i8::from(
+        Slots::load()
+            .and_then(|mut s| operation(&mut s))
+            .unwrap_or(false),
+    )
+}
+
+pub(crate) fn change(from: Option<OsString>, to: Option<OsString>, copy: bool) -> i8 {
+    let (Some(from), Some(to)) = (
+        from.as_deref().and_then(OsStr::to_str),
+        to.as_deref().and_then(OsStr::to_str),
+    ) else {
+        return 0;
+    };
+    run(|s| s.change(from, Some(to), copy).map(|()| true))
+}
+
+pub(crate) fn delete(name: Option<OsString>) -> i8 {
+    let Some(name) = name.as_deref().and_then(OsStr::to_str) else {
+        return 0;
+    };
+    run(|s| s.change(name, None, false).map(|()| true))
+}
+
+pub(crate) fn ep1(name: Option<OsString>, repair: bool) -> i8 {
+    let Some(name) = name.as_deref().and_then(OsStr::to_str) else {
+        return 0;
+    };
+    run(|s| {
+        if repair {
+            s.restore(name).map(|()| true)
+        } else {
+            s.broken(name)
+        }
+    })
+}
+
+pub(crate) fn merge(names: &mut Vec<OsString>) {
+    if let Ok(slots) = Slots::load() {
+        slots.merge(names);
+    }
+}
+
+pub(crate) fn resolve(name: &OsStr) -> Option<PathBuf> {
+    if crate::save_handles::configured_slot_matches(name) {
+        return Some(name.into());
+    }
+    let name = name.to_str()?;
+    if !component(name) || !Path::new(name).extension()?.eq_ignore_ascii_case("sims3") {
+        return None;
+    }
+    let slots = Slots::load().ok()?;
+    slots.lookup(name).ok()?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn copying_and_renaming_preserve_the_real_slot_and_hide_deleted_names() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let real = tmp.path().join("Saves");
+        let source = real.join("One.sims3");
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("world.nhd"), b"old")?;
+        let root = tmp.path().join("scratch");
+        let mut slots = Slots::open(Some(real.clone()), root.clone())?;
+        slots.change("One.sims3", Some("Two.sims3"), true)?;
+        fs::write(source.join("world.nhd"), b"new")?;
+        slots.change("Two.sims3", Some("Three.sims3"), false)?;
+        slots.change("One.sims3", None, false)?;
+        assert!(slots
+            .change("Three.sims3", Some("../escape"), true)
+            .is_err());
+        let slots = Slots::open(Some(real), root)?;
+        let mut names = vec!["One.sims3".into()];
+        slots.merge(&mut names);
+        assert_eq!(names, vec![OsString::from("Three.sims3")]);
+        assert_eq!(
+            fs::read(slots.lookup("three.sims3")?.unwrap().join("world.nhd"))?,
+            b"old"
+        );
+        assert_eq!(fs::read(source.join("world.nhd"))?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_repair_uses_the_first_free_bad_suffix() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("A.sims3");
+        fs::create_dir(&source)?;
+        fs::write(tmp.path().join("A.sims3.legacy"), b"legacy")?;
+        fs::write(tmp.path().join("A.sims3.bad1"), b"existing")?;
+        let mut slots = Slots::open(Some(tmp.path().into()), tmp.path().join("scratch"))?;
+        assert!(slots.broken("A.sims3")?);
+        slots.restore("A.sims3")?;
+        assert!(!slots.broken("A.sims3")?);
+        assert!(slots.lookup("A.sims3.bad2")?.unwrap().is_dir());
+        assert_eq!(fs::read(slots.lookup("A.sims3")?.unwrap())?, b"legacy");
+        assert!(source.is_dir());
+        Ok(())
+    }
+}

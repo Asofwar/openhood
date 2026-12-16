@@ -144,7 +144,12 @@ pub(crate) fn create(mode: u32) -> u32 {
     let root = path("OPENHOOD_GAME_DIR");
     let user = path("OPENHOOD_USER_DIR");
     match scan(mode, root.as_deref(), user.as_deref()) {
-        Ok(search) => searches().insert(search),
+        Ok(mut search) => {
+            if search.saves {
+                crate::save_changes::merge(&mut search.names);
+            }
+            searches().insert(search)
+        }
         Err(error) => {
             crate::saved_native_reader::record_unimplemented("GameUtils_CreateWorldFileSearchImpl");
             eprintln!("Cannot enumerate world files: {error:#}");

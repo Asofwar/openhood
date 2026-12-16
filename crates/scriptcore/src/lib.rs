@@ -151,6 +151,8 @@ mod route_lock_bridge;
 #[cfg(any(native_stubs, test))]
 mod routing_obstacles;
 #[cfg(native_stubs)]
+mod save_changes;
+#[cfg(native_stubs)]
 mod save_handles;
 #[cfg(any(native_stubs, test))]
 mod save_resource_scope;

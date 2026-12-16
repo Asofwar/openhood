@@ -43,7 +43,7 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
     // finished stale world while this request is still resolving.
     store(None);
     #[cfg(native_stubs)]
-    let selected_save = crate::save_handles::configured_slot_matches(name);
+    let selected_save = crate::save_changes::resolve(name).is_some();
     #[cfg(not(native_stubs))]
     let selected_save = false;
     if selected_save {

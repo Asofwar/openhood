@@ -319,6 +319,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.GameUtils", "GameUtils_DeleteSaveFileImpl") => (Scalar("i8"), &[AbiKind::WideString], "crate::save_changes::delete(unsafe { crate::wide_path(_arg0) })"),
+            ("ScriptCore.GameUtils", "GameUtils_RenameSaveFileImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "crate::save_changes::change(unsafe { crate::wide_path(_arg0) },unsafe { crate::wide_path(_arg1) },false)"),
+            ("ScriptCore.GameUtils", "GameUtils_CopySaveFileImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "crate::save_changes::change(unsafe { crate::wide_path(_arg0) },unsafe { crate::wide_path(_arg1) },true)"),
+            ("ScriptCore.GameUtils", "GameUtils_IsSaveGameCorruptedByEP1") => (Scalar("i8"), &[AbiKind::WideString], "crate::save_changes::ep1(unsafe { crate::wide_path(_arg0) },false)"),
+            ("ScriptCore.GameUtils", "GameUtils_FixSaveGameCorruptedByEP1") => (Scalar("i8"), &[AbiKind::WideString], "crate::save_changes::ep1(unsafe { crate::wide_path(_arg0) },true)"),
             ("ScriptCore.GameUtils", "GameUtils_GetGenericString") => (Pointer, &[Scalar("u32")], "crate::game_strings::get(_arg0)"),
             ("ScriptCore.GameUtils", "GameUtils_SetGenericString") => (Scalar("i8"), &[Scalar("u32"), AbiKind::WideString], "crate::game_strings::set(_arg0,unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
             ("ScriptCore.GameUtils", "GameUtils_HasValidFilenameChars") => (Scalar("i8"), &[AbiKind::WideString], "crate::game_strings::filename(unsafe { crate::native::read_string(_arg0, usize::MAX) },false)"),

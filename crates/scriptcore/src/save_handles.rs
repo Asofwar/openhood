@@ -111,10 +111,7 @@ pub(super) fn unload_prepared_world(handle: u32) -> bool {
 }
 
 pub(crate) fn create(id: Option<&std::ffi::OsStr>) -> u32 {
-    if !id.is_some_and(configured_slot_matches) {
-        return 0;
-    }
-    let Some(path) = std::env::var_os("OPENHOOD_BOOT_SAVE") else {
+    let Some(path) = id.and_then(crate::save_changes::resolve) else {
         return 0;
     };
     let Ok(mut saves) = SAVES.lock() else {
