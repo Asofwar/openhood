@@ -270,6 +270,18 @@ pub(crate) fn render_cas(
     draw(source, &sample, body, extent)
 }
 
+/// Render an exported material on the selected CAS part without modifying
+/// its installed preset, the active Sim or the ordinary thumbnail cache.
+pub(crate) fn render_cas_design(source: Tgi, xml: &[u16], extent: [u32; 2]) -> Option<Vec<u8>> {
+    if source.type_id != types::CASP || xml.is_empty() || extent.contains(&0) {
+        return None;
+    }
+    let (mut sample, body) = dressed(source, 0, 0, 0)?;
+    let selected = sample.xml.last_mut()?;
+    selected.xml_utf16le = xml.iter().copied().flat_map(u16::to_le_bytes).collect();
+    draw(source, &sample, body, extent)
+}
+
 /// A shared ticket may have multiple surviving consumers. Rendering and
 /// package publication must occur outside both the queue and registry locks.
 pub(in crate::windows) fn complete_cas(targets: &[(u32, usize)]) -> Option<thumbnails::State> {

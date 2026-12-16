@@ -1,7 +1,9 @@
 //! Images supplied by a world package or a scene capture, and pixel reads.
 mod cas;
 pub(super) use cas::complete_cas;
-pub(crate) use cas::{build_cas_sample, cas_thumbnail, render_cas, render_sample};
+pub(crate) use cas::{
+    build_cas_sample, cas_thumbnail, render_cas, render_cas_design, render_sample,
+};
 use std::{
     ffi::c_void,
     io::Cursor,
