@@ -7,6 +7,11 @@ use crate::{
 };
 use std::ffi::c_void;
 
+pub(crate) fn report_pass() -> bool {
+    super::analyze_yield();
+    oh_task_yield_pass() == 1
+}
+
 pub(crate) fn startup(callback: *mut c_void) {
     super::analyze_yield();
     let caller = oh_task_current();

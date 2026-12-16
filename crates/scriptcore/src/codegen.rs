@@ -331,6 +331,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.GameUtils", "GameUtils_DumpMemoryReport") => (Void, &[Scalar("u32"), Pointer], "crate::profile::request_report(_arg0,_arg1,true);"),
+            ("ScriptCore.GameUtils", "GameUtils_DumpProfilerReport") => (Void, &[Scalar("u32"), Pointer], "crate::profile::request_report(_arg0,_arg1,false);"),
+            ("ScriptCore.GameUtils", "GameUtils_DumpResourceCacheSummary") => (Void, &[], "crate::profile::cache_summary();"),
             ("ScriptCore.Simulator", "Simulator_DoCPPProfile") => (Scalar("i32"), &[Scalar("u32"), Scalar("u32")], "crate::profile::control(_arg0,_arg1)"),
             ("ScriptCore.ProfilerUtils", "ProfilerUtils_BeginLoadEventImpl") => (Void, &[AbiKind::WideString], "crate::profile::begin_load(unsafe { crate::native::read_string(_arg0, usize::MAX) });"),
             ("ScriptCore.ProfilerUtils", "ProfilerUtils_EndLoadEventImpl") => (Void, &[], "crate::profile::end_load();"),

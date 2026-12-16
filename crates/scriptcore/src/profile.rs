@@ -182,6 +182,55 @@ pub(crate) fn end_load() {
     });
 }
 
+fn emit(name: &str, value: serde_json::Value) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "SCRIPT_REPORT\t{name}\t{value}");
+    crate::record_native_call("OpenHoodTaskBridge", name, || vec![value]);
+}
+
+pub(crate) fn cache_summary() {
+    match crate::resources::player_vfs() {
+        Ok(vfs) => emit(
+            "resource_cache",
+            serde_json::json!({
+                "indexed_keys":vfs.len(),"overridden":vfs.overrides(),
+                "from_index":vfs.cache_hit(),"packages":vfs.package_counts().values().sum::<usize>(),
+                "sources":vfs.package_counts().len()
+            }),
+        ),
+        Err(_) => {
+            crate::saved_native_reader::record_unimplemented("GameUtils_DumpResourceCacheSummary")
+        }
+    }
+}
+
+/// The retail message receiver resumes the task with an empty variant.
+/// Keep diagnostic output in the host log without opening an external reporter.
+pub(crate) fn request_report(flags: u32, callback: *mut std::ffi::c_void, memory: bool) {
+    let caller = crate::tasks::oh_task_current();
+    if caller != 0 && !crate::tasks::requests::report_pass() {
+        return;
+    }
+    let entry = if memory {
+        let heap = crate::runtime_stats::live_bytes();
+        emit(
+            "memory",
+            serde_json::json!({"flags":flags,"scriptcore_bytes":heap,"managed_bytes_low":crate::tasks::managed_bytes()}),
+        );
+        "GameUtils_DumpMemoryReport"
+    } else {
+        let slots = *TIMERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        emit(
+            "profiler",
+            serde_json::json!({"flags":flags,"elapsed_ticks":slots.map(|slot|slot.elapsed),"connected":oh_profile_connected()!=0}),
+        );
+        "GameUtils_DumpProfilerReport"
+    };
+    crate::windows::scene::deliver_void(callback, caller, entry);
+}
+
 #[cfg(test)]
 mod timer_tests {
     use super::Timer;

@@ -89,6 +89,10 @@ pub(crate) fn set_mode(mode: u32) {
     }
 }
 
+pub(crate) fn live_bytes() -> usize {
+    HEAP.0.load(Relaxed)
+}
+
 pub(crate) fn usage() -> f32 {
     HEAP.usage(MODE.load(Relaxed))
 }
