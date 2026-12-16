@@ -11,12 +11,16 @@ const INDEX_MASK: u32 = 0x00ff_ffff;
 
 #[derive(Default)]
 pub(crate) struct PortalEdits {
+    /// Only the lot selected when an editing session starts defers connectivity.
+    editing: Option<u64>,
     pub(super) added: Vec<AddedPortal>,
     pub(super) lots: BTreeMap<u64, LotEdits>,
 }
 
 #[derive(Default)]
 pub(super) struct LotEdits {
+    pub(super) dirty_areas: std::collections::BTreeSet<u16>,
+    pub(super) rebuilt: Option<Box<super::planner::connectivity::LotConnectivity>>,
     /// Kept in order because removal swaps in the last portal.
     pub(super) changes: Vec<Change>,
     /// Only the last cost assigned to each saved owner matters.
@@ -41,6 +45,47 @@ pub(super) struct AddedPortal {
 }
 
 impl PortalEdits {
+    pub(crate) fn mode(&mut self, editing: bool, active: u64) {
+        if editing {
+            self.editing.get_or_insert(active);
+        } else {
+            self.editing = None;
+        }
+    }
+
+    pub(crate) fn mark_room(&mut self, lot: u64, room: i32) {
+        if lot == 0 || self.editing != Some(lot) {
+            return;
+        }
+        let room = room as i16;
+        if room < 0 {
+            return;
+        }
+        let edits = self.lots.entry(lot).or_default();
+        edits.rebuilt = None;
+        if room == 0 {
+            edits.dirty_areas.extend(0..16);
+        } else {
+            edits.dirty_areas.insert(room as u16 + 16);
+        }
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn editing(&self) -> Option<u64> {
+        self.editing.filter(|&lot| lot != 0)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn complete(
+        &mut self,
+        lot: u64,
+        current: super::planner::connectivity::LotConnectivity,
+    ) {
+        let edits = self.lots.entry(lot).or_default();
+        edits.rebuilt = Some(Box::new(current));
+        self.editing = None;
+    }
+
     pub(crate) fn add(
         &mut self,
         lot: u64,
@@ -49,6 +94,7 @@ impl PortalEdits {
         flags: i32,
         permissions: u64,
     ) -> u32 {
+        self.lots.entry(lot).or_default().rebuilt = None;
         let index = self.added.len();
         let edge = portal.owner as u16 == 0x1205;
         self.added.push(AddedPortal {
@@ -73,6 +119,7 @@ impl PortalEdits {
 
     pub(crate) fn remove(&mut self, lot: u64, owner: u64) {
         let data = self.lots.entry(lot).or_default();
+        data.rebuilt = None;
         data.costs.remove(&owner);
         data.permissions.remove(&owner);
         data.changes.push(Change::Remove(owner));
@@ -80,6 +127,7 @@ impl PortalEdits {
 
     pub(crate) fn set_permissions(&mut self, lot: u64, owner: u64, flags: u32) {
         let data = self.lots.entry(lot).or_default();
+        data.rebuilt = None;
         let mask = u64::from(flags);
         data.permissions.insert(owner, mask);
         // The edit applies to the portals now on the lot. Keep previously
@@ -96,6 +144,7 @@ impl PortalEdits {
     }
 
     pub(crate) fn set_cost(&mut self, lot: u64, owner: u64, cost: f32) {
+        self.lots.entry(lot).or_default().rebuilt = None;
         self.lots.entry(lot).or_default().costs.insert(owner, cost);
         for added in &mut self.added {
             if added.lot == lot && added.portal.owner == owner {
@@ -132,6 +181,8 @@ impl PortalEdits {
             return false;
         };
         added.variants.push((points, availability));
+        let lot = added.lot;
+        self.lots.entry(lot).or_default().rebuilt = None;
         true
     }
 }
@@ -139,6 +190,31 @@ impl PortalEdits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_are_deferred_only_for_the_editor_lot() {
+        let mut edits = PortalEdits::default();
+        edits.mark_room(17, 0);
+        assert!(edits.lots.is_empty());
+        edits.mode(true, 17);
+        edits.mark_room(9, 2);
+        edits.mark_room(17, -1);
+        assert!(edits.lots.is_empty());
+        edits.mark_room(17, 0);
+        edits.mark_room(17, 0x1_0005);
+        edits.mark_room(17, 5);
+        assert_eq!(
+            edits.lots[&17]
+                .dirty_areas
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            (0u16..16).chain([21]).collect::<Vec<_>>()
+        );
+        edits.mode(false, 17);
+        edits.mark_room(17, 6);
+        assert_eq!(edits.lots[&17].dirty_areas.len(), 17);
+    }
 
     #[test]
     fn destroying_a_handle_keeps_its_live_portal_and_variants() {

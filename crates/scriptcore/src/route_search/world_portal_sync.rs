@@ -33,6 +33,12 @@ impl super::world::SavedSearchWorld<'_> {
             let lot = &mut current.connectivity;
             lot.lock_callbacks = enabled;
             if let Some(changes) = changes {
+                if let Some(snapshot) = &changes.rebuilt {
+                    lot.clone_from(snapshot.as_ref());
+                    lot.lock_callbacks = enabled;
+                    current.main_entrance = lot.main_entrance;
+                    continue;
+                }
                 if replay(lot, edits, changes, |node| {
                     self.grids(*id)?.portal_area(node)
                 })? {
@@ -164,6 +170,12 @@ fn replay(
     locate: impl Fn(NodePoint) -> Result<u16, Unsupported>,
 ) -> Result<bool, Unsupported> {
     update_properties(lot, changes);
+    for &area in &changes.dirty_areas {
+        if let Some(record) = lot.areas.get_mut(usize::from(area)) {
+            record.connected = false;
+            lot.tunnels_built = false;
+        }
+    }
     for &change in &changes.changes {
         match change {
             Change::Remove(owner) => remove(lot, owner),

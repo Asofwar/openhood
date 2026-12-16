@@ -988,8 +988,63 @@ pub(super) fn set_play_mode(mode: crate::user_tools::PlayMode) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
+    // The routing listener also runs when another subsystem does not
+    // accept the view transition. Build, Buy and Blueprint share one batch.
+    reader
+        .portal_edits
+        .mode(mode.editor(), crate::display_levels::active().unwrap_or(0));
     if !reader.play_mode.select(mode, has_view) {
         record_unimplemented_in(reader, crate::user_tools::GENERIC);
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn mark_routing_room(lot: u64, room: i32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(reader) = readers.active.as_mut().filter(|r| {
+        r.routing
+            .as_ref()
+            .is_some_and(|w| w.portal_locks.contains_key(&lot))
+    }) {
+        reader.portal_edits.mark_room(lot, room);
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn finish_editor_routing() {
+    use crate::route_plan::Unsupported;
+    use crate::route_search::{
+        planner::connectivity::refresh_area, world::RouteFilter, SearchWorld,
+    };
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(id) = reader.portal_edits.editing() else {
+        return;
+    };
+    let result = routes::obstruction::query_world(reader, RouteFilter::default(), |world| {
+        world.world_failure()?;
+        let view = world.lot_portals(id, None).ok_or(Unsupported)?;
+        let mut lot = view.lot.connectivity.clone();
+        if !view.rebuild(&mut lot)? {
+            return Err(Unsupported);
+        }
+        for index in 0..lot.areas.len() {
+            let area = u16::try_from(index).map_err(|_| Unsupported)?;
+            if !refresh_area(&view, &mut lot, area)? {
+                return Err(Unsupported);
+            }
+        }
+        Ok(lot)
+    });
+    match result {
+        Ok(lot) => reader.portal_edits.complete(id, lot),
+        Err(_) => record_unimplemented_in(reader, "RouteManager_OnExitBuildBuy"),
     }
 }
 

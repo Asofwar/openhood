@@ -157,7 +157,7 @@ fn obstruction(
     })
 }
 
-pub(super) fn query_world<T>(
+pub(in crate::saved_native_reader) fn query_world<T>(
     reader: &Reader,
     filter: RouteFilter,
     check: impl FnOnce(&SavedSearchWorld<'_>) -> Result<T, Unsupported>,

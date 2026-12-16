@@ -153,7 +153,7 @@ pub(super) enum PlayMode {
 }
 
 impl PlayMode {
-    fn editor(self) -> bool {
+    pub(super) fn editor(self) -> bool {
         matches!(self, Self::Build | Self::Buy | Self::Blueprint)
     }
 
