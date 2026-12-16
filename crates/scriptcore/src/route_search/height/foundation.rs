@@ -177,6 +177,35 @@ impl Deck {
         anyhow::bail!("foundation catalog unavailable")
     }
 
+    /// A single sector suffices for the lot-wide construction query.
+    #[cfg(native_stubs)]
+    pub(crate) fn has_foundation(&self) -> Result<bool, Unsupported> {
+        let Some(grid) = self.layer()? else {
+            return Ok(false);
+        };
+        let [width, depth, levels] = grid.dimensions();
+        for layer in 0..levels {
+            for x in 0..width {
+                for z in 0..depth {
+                    let products = grid
+                        .products([x as i32, z as i32], layer)
+                        .ok_or(Unsupported)?;
+                    for product in products {
+                        if product != -1
+                            && matches!(
+                                self.kind(product).map_err(|_| Unsupported)?,
+                                Some(1 | 2 | 7..=9)
+                            )
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Product kind shared by all four sectors of a tile.
     pub(crate) fn material(&self, tile: [i32; 2], level: i32) -> Result<Option<u32>, Unsupported> {
         self.sector_material(tile, level, 15, false)

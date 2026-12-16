@@ -557,6 +557,30 @@ impl LotView {
         Ok(self.placement_floor(tile, level, sector)? && !self.curved_pool(point, level)?)
     }
 
+    /// The build query checks the finish before cutouts, and omits a
+    /// pool's surface even when the layer above it has been painted.
+    #[cfg(native_stubs)]
+    pub(crate) fn solid_tile(&self, tile: [i32; 2], level: i32) -> Result<bool, Unsupported> {
+        let border = i32::from(level == 0 && self.houseboat);
+        if !(border..self.width as i32 - border).contains(&tile[0])
+            || !(border..self.depth as i32 - border).contains(&tile[1])
+            || self.layer(level).is_none()
+        {
+            return Ok(false);
+        }
+        if level != 0 || self.houseboat {
+            let grid =
+                lot::floors::FloorPatterns::parse(self.patterns.as_deref().ok_or(Unsupported)?)
+                    .map_err(|_| Unsupported)?;
+            let layer = self.layer(level).ok_or(Unsupported)?;
+            if !(0..4).any(|s| grid.pattern(tile, layer, s).is_some_and(|p| p != 0)) {
+                return Ok(false);
+            }
+        }
+        let below = i32::from((level as i8).wrapping_sub(1));
+        Ok(!matches!(self.foundation_kind(tile, below)?, Some(3 | 6)))
+    }
+
     /// All sectors touched by the placement polygon need a supporting floor.
     #[cfg(any(native_stubs, test))]
     pub(crate) fn placement_floor(

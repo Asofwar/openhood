@@ -640,7 +640,7 @@ pub(super) fn wall_between_tiles(
 
 /// A crossing requires overlapping boxes and wall ends on opposite sides of
 /// (or on) the query line. Query ends must lie strictly on opposite sides of the wall.
-fn segment_crosses_wall(query: [[f32; 2]; 2], wall: [[f32; 2]; 2]) -> bool {
+pub(super) fn segment_crosses_wall(query: [[f32; 2]; 2], wall: [[f32; 2]; 2]) -> bool {
     let [p, q] = query;
     let [a, b] = wall;
     for axis in 0..2 {

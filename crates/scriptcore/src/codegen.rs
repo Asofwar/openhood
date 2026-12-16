@@ -675,6 +675,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_DoesFoundationExistOnLotImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::rooms::build::foundation(_arg0))"),
+            ("ScriptCore.World", "World_GetHighestPointOnLot") => (Scalar("f32"), &[Scalar("u64")], "crate::saved_native_reader::rooms::build::highest(_arg0)"),
+            ("ScriptCore.World", "World_HasBasementImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::rooms::build::basement(_arg0, _arg1.0))"),
+            ("ScriptCore.World", "World_HasDiagonalWallImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::rooms::build::diagonal(_arg0, _arg1.0))"),
+            ("ScriptCore.World", "World_HasSolidFloorImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::rooms::build::solid_floor(_arg0, _arg1.0))"),
+            ("ScriptCore.World", "World_IsWallVertexACornerImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::rooms::build::corner(_arg0, _arg1.0))"),
+            ("ScriptCore.World", "World_WallExistsBetweenPointsImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("i32")], "i8::from(crate::saved_native_reader::rooms::build::between(_arg0, crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0), _arg3))"),
             ("ScriptCore.UIManager", "UIManager_AddToTopWindowImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::windows::management::top_window(_arg0, _arg1, true);"),
             ("ScriptCore.UIManager", "UIManager_RemoveFromTopWindowImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::windows::management::top_window(_arg0, _arg1, false);"),
             ("ScriptCore.UIManager", "UIManager_RemoveChildImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::windows::management::remove_child(_arg0, _arg1);"),
