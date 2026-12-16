@@ -48,6 +48,8 @@ pub(in crate::saved_native_reader) enum Refusal {
     NoRoute,
     Slope,
     Follower(u64),
+    Pond,
+    Material,
 }
 
 /// Keep the catalog and attachment checks out of the per-facing loop.

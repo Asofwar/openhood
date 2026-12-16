@@ -14,6 +14,29 @@ use oh_formats::{
 use oh_world::native_objects::NativeObjects;
 
 #[test]
+fn placement_prioritizes_the_narrower_filter_and_resolves_default_ground_by_world() {
+    use Filter::*;
+    assert_eq!(Filter::from_options(0), None);
+    assert_eq!(Filter::from_options(0x2_1800), Some(DryGround));
+    assert_eq!(Filter::from_options(0x2_1000), Some(Terrain));
+    assert_eq!(Filter::from_options(0x2_0000), Some(Carpet));
+    assert_eq!(DryGround.accepts(0, None), None);
+    assert_eq!(DryGround.accepts(0, Some(0x0859_db48)), Some(false));
+    assert_eq!(DryGround.accepts(0, Some(-1)), Some(true));
+    for index in 1..=38 {
+        assert_eq!(
+            DryGround.accepts(index, None),
+            Some([12, 13].contains(&index))
+        );
+        assert_eq!(
+            Terrain.accepts(index, None),
+            Some([7, 8, 12, 13, 22, 23].contains(&index))
+        );
+        assert_eq!(Carpet.accepts(index, None), Some(index == 6));
+    }
+}
+
+#[test]
 fn road_pieces_precede_water_then_only_ground_level_uses_the_material_map() -> Result<()> {
     let _guard = TEST_WORLD
         .lock()
@@ -69,6 +92,13 @@ fn road_pieces_precede_water_then_only_ground_level_uses_the_material_map() -> R
     assert_eq!(index(8., 12., -1), 32);
     assert_eq!(index(8., 18., 0), 10);
     assert_eq!(index(1., 1., 0), 35);
+    {
+        let package = crate::save_resource_scope::active_package()?.unwrap();
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        assert_eq!(resolve(reader, &package, [1., 1.], 0, Layers::Finish)?, 14);
+        assert_eq!(resolve(reader, &package, [8., 7.], 0, Layers::Ground)?, 31);
+    }
     assert_eq!(index(-1., 1., 1), 35);
     READERS
         .lock()

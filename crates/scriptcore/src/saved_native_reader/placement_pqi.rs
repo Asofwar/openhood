@@ -24,10 +24,9 @@ pub(crate) mod errors;
 
 const ENTRY: &str = "World_TestObjectPlacementPQI";
 const SKIP_SLOPE: u32 = 0x20_0000;
-const CHECK_DEPTH: u32 = 0x40_0000;
-const SURFACE_FILTER: u32 = 0x800 | 0x1000 | 0x2_0000;
+const CHECK_POND: u32 = 0x40_0000;
 const LOT_CONSTRAINTS: u32 =
-    0x40 | 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x200_0000 | SURFACE_FILTER;
+    0x40 | 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x200_0000;
 
 /// The supplied quaternion turns +Z. The game levels that direction before
 /// comparing it with +Z, then subtracts the lot heading from the signed turn.
@@ -38,6 +37,31 @@ fn local_angle(rotation: [f32; 4], heading: f32) -> f32 {
         v.map(|component| component * scale)
     };
     signed_angle(once([0., 0., 1., 0.]), once(normalize([x, 0., z, 0.]))) - heading
+}
+
+/// First identify the pond under the origin. A bridge removes a point
+/// from the pond even when the water surface is higher than the ground.
+fn in_one_pond(
+    pose: RoadPlace,
+    bounds: Option<slope::Bounds>,
+    mut at: impl FnMut([f32; 2]) -> Option<usize>,
+) -> bool {
+    let [x, _, z] = pose.position;
+    let Some(pond) = at([x, z]) else { return false };
+    let corners = if let Some([[lx, _, lz], [hx, _, hz]]) = bounds {
+        [[lx, lz], [lx, hz], [hx, lz], [hx, hz]].map(|[u, v]| {
+            let [dx, _, dz] = rotate_vector(pose.rotation, [u, 0., v]);
+            [x + dx, z + dz]
+        })
+    } else {
+        [
+            [x - 0.5, z - 0.5],
+            [x - 0.5, z + 0.5],
+            [x + 0.5, z - 0.5],
+            [x + 0.5, z + 0.5],
+        ]
+    };
+    corners.into_iter().all(|point| at(point) == Some(pond))
 }
 
 pub(super) fn place(
@@ -117,15 +141,21 @@ fn refusal(
                 }
             }
         }
-        if options & CHECK_DEPTH != 0 {
-            return Err(Unsupported);
+        if options & CHECK_POND != 0 {
+            let water = super::ponds::SavedWater::new(
+                reader,
+                reader.routing.as_ref().ok_or(Unsupported)?,
+                Some(package),
+            );
+            if !in_one_pond(pose, model()?, |point| {
+                crate::pond_water::pond_at(&water, point, true)
+            }) {
+                return Ok(Some(Refusal::Pond));
+            }
         }
     }
     if let Some(id) = blocking_follower(reader, object.guid, ignored, pose, model()?)? {
         return Ok(Some(Refusal::Follower(id)));
-    }
-    if options & SURFACE_FILTER != 0 {
-        return Err(Unsupported);
     }
     Ok(None)
 }
@@ -170,8 +200,8 @@ pub(crate) unsafe fn diagnose(
     outputs: Option<errors::Outputs>,
 ) -> i8 {
     let result = (|| {
-        let readers = READERS.lock().map_err(|_| Unsupported)?;
-        let Some(reader) = readers.active.as_ref() else {
+        let mut readers = READERS.lock().map_err(|_| Unsupported)?;
+        let Some(reader) = readers.active.as_mut() else {
             return Ok(Some(Refusal::InvalidInput));
         };
         let Some(object) = reader
@@ -199,14 +229,39 @@ pub(crate) unsafe fn diagnose(
         let package = crate::save_resource_scope::active_package()
             .map_err(|_| Unsupported)?
             .ok_or(Unsupported)?;
-        refusal(
+        let polygon = object.location.is_some() && object.spatial.sim;
+        let result = refusal(
             reader,
             &package,
             object,
             options,
             ignored.as_deref().unwrap_or_default(),
             RoadPlace { position, rotation },
-        )
+        )?;
+        let Some(filter) = super::rooms::terrain_surface::Filter::from_options(options) else {
+            return Ok(result);
+        };
+        // The area test follows floor support and precedes object overlap.
+        // A world check occurs only after all geometry and follower tests pass.
+        if polygon
+            && matches!(
+                result,
+                None | Some(Refusal::Overlap(_) | Refusal::NoRoute | Refusal::Follower(_))
+            )
+            && !filter
+                .allows(reader, &package, position, true)
+                .map_err(|_| Unsupported)?
+        {
+            return Ok(Some(Refusal::Material));
+        }
+        if result.is_none()
+            && !filter
+                .allows(reader, &package, position, false)
+                .map_err(|_| Unsupported)?
+        {
+            return Ok(Some(Refusal::Material));
+        }
+        Ok(result)
     })();
     match result {
         Ok(None) => 1,
@@ -230,6 +285,32 @@ pub(crate) unsafe fn diagnose(
 mod tests {
     use super::*;
     use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+
+    #[test]
+    fn pond_requires_the_center_and_all_corners_in_one_body() {
+        let pose = RoadPlace {
+            position: [8., 6., 12.],
+            rotation: [0., 1., 0., 0.],
+        };
+        assert!(!in_one_pond(pose, None, |_| None));
+        assert!(!in_one_pond(pose, None, |[x, z]| (x != 8. || z != 12.).then_some(0)));
+        assert!(!in_one_pond(pose, None, |[x, z]| Some(usize::from(
+            x > 8. && z < 12.
+        ))));
+        let mut points = Vec::new();
+        assert!(in_one_pond(
+            pose,
+            Some([[1., -3., 2.], [3., 6., 4.]]),
+            |point| {
+                points.push(point);
+                Some(4)
+            }
+        ));
+        assert_eq!(
+            points,
+            [[8., 12.], [7., 10.], [7., 8.], [5., 10.], [5., 8.]]
+        );
+    }
 
     #[test]
     fn yaw_is_measured_from_positive_z_before_subtracting_the_lot_heading() {

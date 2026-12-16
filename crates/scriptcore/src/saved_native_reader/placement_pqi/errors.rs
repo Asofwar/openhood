@@ -11,8 +11,10 @@ extern "system" {
 
 /// The retail error set keeps the first entry for the requested position.
 /// The additional indexes by type, position and object are not enumerated.
-fn pair(reason: Refusal) -> (u64, u64) {
-    match reason {
+fn pair(reason: Refusal) -> Option<(u64, u64)> {
+    Some(match reason {
+        Refusal::Material => return None,
+        Refusal::Pond => (0x3d, 0),
         Refusal::InvalidInput => (0, 0),
         Refusal::Outside => (2, 0),
         Refusal::MissingLevel => (3, 0),
@@ -20,7 +22,7 @@ fn pair(reason: Refusal) -> (u64, u64) {
         Refusal::Follower(id) | Refusal::Overlap(id) => (0x11, id),
         Refusal::MissingFloor(owner) => (0x34, owner),
         Refusal::NoRoute => (0xe8, 0),
-    }
+    })
 }
 
 pub(crate) struct Outputs {
@@ -51,14 +53,16 @@ impl Outputs {
     }
 
     pub(super) unsafe fn write(self, reason: Refusal) -> Result<(), Unsupported> {
-        let (code, guid) = pair(reason);
-        let block = |id: u64| {
-            allocate_counted_words(&[id as u32, (id >> 32) as u32]).map_err(|_| Unsupported)
+        let value = pair(reason);
+        let block = |id: Option<u64>| {
+            let words = id.map(|n| [n as u32, (n >> 32) as u32]);
+            allocate_counted_words(words.as_ref().map_or(&[][..], |v| &v[..]))
+                .map_err(|_| Unsupported)
         };
         // Allocate both results before modifying the caller's variables.
-        let data = block(guid)?;
+        let data = block(value.map(|(_, id)| id))?;
         if self.types != self.data {
-            let Ok(types) = block(code) else {
+            let Ok(types) = block(value.map(|(code, _)| code)) else {
                 // SAFETY: the freshly allocated data has not escaped.
                 unsafe { CoTaskMemFree(data) };
                 return Err(Unsupported);
@@ -69,7 +73,7 @@ impl Outputs {
         // SAFETY: the count and data slots belong to this managed call.
         unsafe {
             self.data.write_unaligned(data);
-            self.count.write_unaligned(1);
+            self.count.write_unaligned(u32::from(value.is_some()));
         }
         Ok(())
     }
@@ -92,13 +96,15 @@ mod tests {
 
     #[test]
     fn missing_inputs_and_geometry_errors_have_no_obstructing_object() {
-        assert_eq!(pair(Refusal::InvalidInput), (0, 0));
-        assert_eq!(pair(Refusal::MissingFloor(75)), (52, 75));
-        assert_eq!(pair(Refusal::Overlap(99)), (17, 99));
-        assert_eq!(pair(Refusal::NoRoute), (232, 0));
-        assert_eq!(pair(Refusal::Outside), (2, 0));
-        assert_eq!(pair(Refusal::MissingLevel), (3, 0));
-        assert_eq!(pair(Refusal::Slope), (63, 0));
+        assert_eq!(pair(Refusal::InvalidInput), Some((0, 0)));
+        assert_eq!(pair(Refusal::MissingFloor(75)), Some((52, 75)));
+        assert_eq!(pair(Refusal::Overlap(99)), Some((17, 99)));
+        assert_eq!(pair(Refusal::NoRoute), Some((232, 0)));
+        assert_eq!(pair(Refusal::Outside), Some((2, 0)));
+        assert_eq!(pair(Refusal::MissingLevel), Some((3, 0)));
+        assert_eq!(pair(Refusal::Slope), Some((63, 0)));
+        assert_eq!(pair(Refusal::Pond), Some((61, 0)));
+        assert_eq!(pair(Refusal::Material), None);
     }
 
     #[test]

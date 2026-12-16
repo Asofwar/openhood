@@ -29,6 +29,102 @@ pub(in crate::saved_native_reader) struct Cache {
 pub(super) enum Layers {
     Ground,
     All,
+    Finish,
+    Paint,
+}
+
+/// Placement uses two different material lookups. An individual lot
+/// polygon sees paint without the world fallback. The final check samples
+/// ground level, regardless of the proposed height or the selected floor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::saved_native_reader) enum Filter {
+    DryGround,
+    Terrain,
+    Carpet,
+}
+
+impl Filter {
+    pub(in crate::saved_native_reader) fn from_options(options: u32) -> Option<Self> {
+        if options & 0x800 != 0 {
+            Some(Self::DryGround)
+        } else if options & 0x1000 != 0 {
+            Some(Self::Terrain)
+        } else if options & 0x2_0000 != 0 {
+            Some(Self::Carpet)
+        } else {
+            None
+        }
+    }
+
+    fn accepts(self, index: u32, world: Option<i32>) -> Option<bool> {
+        Some(match self {
+            Self::DryGround if index == 0 => world? != 0x0859_db48,
+            Self::DryGround => matches!(index, 12 | 13),
+            Self::Terrain => matches!(index, 0 | 7 | 8 | 12 | 13 | 22 | 23),
+            Self::Carpet => index == 6,
+        })
+    }
+
+    pub(in crate::saved_native_reader) fn allows(
+        self,
+        reader: &mut Reader,
+        package: &Package,
+        position: [f32; 3],
+        polygon: bool,
+    ) -> Result<bool> {
+        let [x, _, z] = position;
+        let carpet = self == Self::Carpet;
+        let index = if polygon {
+            let part = with_world(reader, Some(package), |world| {
+                let Some(lot) = world.lot_containing(x, z)? else {
+                    return Ok(None);
+                };
+                let p = lot.local(position);
+                let level = lot.nearest_level(p, false)?;
+                if !carpet && lot.wet_floor(p, level)? {
+                    return Ok(Some(Hit::Material(37)));
+                }
+                Ok(Some(Hit::Lot(
+                    lot.id,
+                    Part::at([p.x, p.z], i32::from(level as i8)),
+                )))
+            })
+            .ok()
+            .context("invalid placement level")?;
+            match part {
+                None => return Ok(true),
+                Some(Hit::Material(material)) => material,
+                Some(Hit::Lot(id, part)) => lot_surface(
+                    reader,
+                    package,
+                    id,
+                    part,
+                    if carpet {
+                        Layers::Finish
+                    } else {
+                        Layers::Paint
+                    },
+                )?,
+            }
+        } else {
+            resolve(
+                reader,
+                package,
+                [x, z],
+                0,
+                if carpet {
+                    Layers::Finish
+                } else {
+                    Layers::Ground
+                },
+            )?
+        };
+        self.accepts(
+            index,
+            crate::save_resource_scope::world_identity().map(|w| w.name),
+        )
+        .context("missing world identity for default ground")
+    }
 }
 
 pub(crate) fn index(x: f32, z: f32, level: i32) -> i32 {
@@ -65,12 +161,15 @@ pub(super) fn resolve(
     let hit = with_world(reader, Some(package), |world| {
         if let Some(lot) = world.lot_containing(x, z)? {
             let local = lot.local([x, 0., z]);
-            if lot.wet_floor(local, level)? {
+            if layers != Layers::Finish && lot.wet_floor(local, level)? {
                 return Ok(Hit::Material(37));
             }
             // The water test uses the full level. The tile API keeps one signed byte.
             let part = Part::at([local.x, local.z], i32::from(level as i8));
             return Ok(Hit::Lot(lot.id, part));
+        }
+        if layers == Layers::Finish {
+            return Ok(Hit::Material(0));
         }
         if let Some(roads) = &routing.roads {
             if roads.on_road([x, z]) {
@@ -118,10 +217,12 @@ fn lot_surface(
     layers: Layers,
 ) -> Result<u32> {
     let [x, z] = part.tile;
-    if features::mounted(reader, package, id)?.has([x, z, part.level], 1, u16::MAX) {
+    if layers != Layers::Finish
+        && features::mounted(reader, package, id)?.has([x, z, part.level], 1, u16::MAX)
+    {
         return Ok(PUDDLE);
     }
-    if layers == Layers::All {
+    if matches!(layers, Layers::Finish | Layers::All) {
         let finish = with_world(reader, Some(package), |world| {
             let lot = world.lot(id).ok_or(crate::route_plan::Unsupported)?;
             if lot.layer(part.level).is_none() {
@@ -142,6 +243,12 @@ fn lot_surface(
                 return Ok(material);
             }
         }
+        if layers == Layers::Finish {
+            return Ok(0);
+        }
+    }
+    if matches!(layers, Layers::All | Layers::Paint) {
+        let cache = &mut reader.terrain_surfaces;
         let paint = match cache.paint.entry(id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(paint::Paint::read(&Lot::read(package, id)?)?),
