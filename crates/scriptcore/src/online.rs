@@ -101,6 +101,10 @@ fn lock() -> MutexGuard<'static, State> {
 type Dispatch = extern "system" fn(*const u8, usize) -> u32;
 static TRANSPORT: Mutex<Option<Dispatch>> = Mutex::new(None);
 
+pub(super) fn has_transport() -> bool {
+    TRANSPORT.lock().is_ok_and(|slot| slot.is_some())
+}
+
 #[no_mangle]
 pub extern "system" fn oh_service_set_dispatch_v1(callback: Option<Dispatch>) -> i32 {
     let mut slot = TRANSPORT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -110,6 +114,7 @@ pub extern "system" fn oh_service_set_dispatch_v1(callback: Option<Dispatch>) ->
     *slot = callback;
     drop(slot);
     if callback.is_none() {
+        crate::download_content::challenges::reset();
         events::reset();
         crate::social::reset();
         crate::social::session::oh_session_set_text_reader_v1(None);
@@ -119,6 +124,7 @@ pub extern "system" fn oh_service_set_dispatch_v1(callback: Option<Dispatch>) ->
 }
 
 pub(super) fn clear_session() {
+    crate::download_content::challenges::reset();
     *lock() = State::default();
     events::reset();
 }
@@ -135,6 +141,7 @@ pub(super) fn dispatch(operation: &str, arguments: serde_json::Value) -> Option<
 #[no_mangle]
 pub unsafe extern "system" fn oh_online_snapshot_v1(bytes: *const u8, len: usize) -> i32 {
     if bytes.is_null() && len == 0 {
+        crate::download_content::challenges::reset();
         *lock() = State::default();
         return 1;
     }
@@ -152,6 +159,7 @@ pub unsafe extern "system" fn oh_online_snapshot_v1(bytes: *const u8, len: usize
         .is_some_and(|r| r.user_id != report.user_id || (r.logged_in && !report.logged_in))
     {
         state.cookies.clear();
+        crate::download_content::challenges::reset();
     }
     state.report = Some(report);
     state.pending = false;

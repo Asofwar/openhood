@@ -621,6 +621,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_DownloadChallenges") => (Scalar("i8"), &[], "crate::download_content::challenges::download()"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetNumChallengeManifestEntries") => (Scalar("u32"), &[], "crate::download_content::challenges::count()"),
+            ("ScriptCore.DownloadContent", "DownloadContent_RefreshChallengeManifest") => (Void, &[], "crate::download_content::challenges::refresh()"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetChallengeManifestEntry") => (Scalar("u8"), &[Scalar("u32"), Pointer], "unsafe { crate::download_content::challenges::get(_arg0,_arg1) }"),
+            ("ScriptCore.DownloadContent", "DownloadContent_ManifestContainsChallengeGuid") => (Scalar("u8"), &[AbiKind::WideString], "crate::download_content::challenges::contains(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
             ("ScriptCore.DownloadContent", "DownloadContent_ImportLotContentsImpl") => (Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Pointer, Pointer, Pointer, Pointer, Pointer], "unsafe { crate::download_content::lot_bin::place(_arg0,_arg1,_arg2,_arg3,_arg4,_arg5,_arg6) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_StoreLotContentsImpl") => (Scalar("u64"), &[Scalar("u64"), Pointer, Pointer, Pointer, Scalar("i64")], "unsafe { crate::download_content::lot_bin::store(_arg0,_arg1,_arg2,_arg3,_arg4) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_ImportLotContentsFromExportBinImpl") => (Scalar("u64"), &[AbiKind::WideString, Pointer], "unsafe { crate::download_content::lot_bin::from_library(crate::wide_path(_arg0),_arg1) }"),

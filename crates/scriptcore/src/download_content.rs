@@ -10,6 +10,9 @@ use std::sync::{
 #[cfg(native_stubs)]
 mod bins;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod challenges;
+#[cfg(native_stubs)]
 mod directory;
 #[cfg(native_stubs)]
 mod disk;
