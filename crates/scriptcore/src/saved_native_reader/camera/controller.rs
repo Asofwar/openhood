@@ -9,6 +9,7 @@ pub(in crate::saved_native_reader) struct State {
     before_debug: Option<SavedCameraView>,
     before_photo: Option<SavedCameraView>,
     pub(super) photo: Option<super::photo::Photo>,
+    pub(in crate::saved_native_reader) flight: super::flight::Flight,
     pub(super) plop: bool,
     pub(super) stairs: bool,
     pub(super) locked: bool,
@@ -115,6 +116,10 @@ pub(in crate::saved_native_reader) fn advance(
     seconds: f32,
     delta: [f32; 2],
 ) -> (bool, Option<bool>) {
+    if reader.camera_controller_type == 6 {
+        super::flight::advance(reader, seconds);
+        return (false, None);
+    }
     if reader.camera_controller_type == 5 {
         super::photo::advance(reader, seconds, delta);
         return (false, None);

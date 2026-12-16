@@ -6,6 +6,7 @@ use super::{record_initialization_stub, record_unimplemented_in, Reader, READERS
 use std::sync::OnceLock;
 
 pub(crate) mod controller;
+pub(crate) mod flight;
 pub(crate) mod map;
 pub(crate) mod motion;
 pub(crate) mod photo;

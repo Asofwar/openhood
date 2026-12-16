@@ -3482,6 +3482,7 @@ pub(crate) fn process_sound_completions() {
     let mut finished = Vec::new();
     let mut target_lost = false;
     let mut zoom_event = None;
+    let mut flight_completed = None;
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
@@ -3492,6 +3493,7 @@ pub(crate) fn process_sound_completions() {
                 grid.advance_marks(seconds);
             }
             (target_lost, zoom_event) = camera::controller::advance(reader, seconds, pointer_delta);
+            flight_completed = reader.camera_controls.flight.finished.take();
             swarm::attachment::refresh(reader);
             let global = reader.global_object_group;
             let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
@@ -3507,6 +3509,9 @@ pub(crate) fn process_sound_completions() {
             report_unmanaged(reader);
             finished = reader.sounds.take_finished();
         }
+    }
+    if let Some(id) = flight_completed {
+        camera::flight::complete(id)
     }
     if let Some(at_max_zoom) = zoom_event {
         camera::map::notify_zoom(at_max_zoom);

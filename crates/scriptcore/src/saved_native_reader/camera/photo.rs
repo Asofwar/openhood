@@ -86,6 +86,7 @@ pub(crate) fn activate(id: u64, enable: bool, range: [f32; 2], quality: u32) {
 pub(super) fn lens(r: &Reader) -> Option<f32> {
     let degrees = match r.camera_controller_type {
         5 => r.camera_controls.photo?.fov,
+        6 => r.camera_controls.flight.fov?,
         _ => return None,
     };
     (degrees > 0. && degrees < 180.).then(|| degrees.to_radians())
