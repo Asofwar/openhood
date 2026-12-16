@@ -641,7 +641,7 @@ struct MirrorPipeline {
 enum Draw<'a> {
     Wire(&'a GpuMesh),
     Solid(&'a GpuMesh, Option<&'a [usize]>),
-    Portrait(&'a GpuMesh, &'a Skinning),
+    Portrait(&'a [(&'a GpuMesh, Option<&'a Skinning>)]),
     Instances(&'a InstanceBuffer, &'a [InstanceBatch<'a>]),
 }
 
@@ -1551,11 +1551,26 @@ impl PreviewRenderer {
         pose: &Skinning,
         view: &CameraView,
     ) -> Result<()> {
-        ensure!(
-            mesh.vertex.size() == pose.vertices().size(),
-            "mismatched portrait mesh"
-        );
-        self.draw_frame(device, queue, target, view, Draw::Portrait(mesh, pose));
+        self.draw_group_portrait(device, queue, target, &[(mesh, Some(pose))], view)
+    }
+
+    /// Keep all posed characters and static backdrop models in one depth pass.
+    pub fn draw_group_portrait(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        target: &RenderTarget,
+        models: &[(&GpuMesh, Option<&Skinning>)],
+        view: &CameraView,
+    ) -> Result<()> {
+        ensure!(!models.is_empty(), "empty portrait scene");
+        for &(mesh, pose) in models {
+            ensure!(
+                pose.is_none_or(|skin| mesh.vertex.size() == skin.vertices().size()),
+                "mismatched portrait mesh"
+            );
+        }
+        self.draw_frame(device, queue, target, view, Draw::Portrait(models));
         Ok(())
     }
 
@@ -1604,15 +1619,18 @@ impl PreviewRenderer {
             });
             pass.set_bind_group(0, &self.view, &[]);
             match draw {
-                Draw::Portrait(mesh, pose) => {
-                    pass.set_vertex_buffer(0, pose.vertices().slice(..));
+                Draw::Portrait(models) => {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
                     pass.set_pipeline(&self.filled);
-                    pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-                    for (part, range) in mesh.draws.iter().enumerate() {
-                        if mesh.has_solid_part(part) {
-                            pass.set_bind_group(1, self.solid_binding(mesh, part, false), &[]);
-                            pass.draw_indexed(range.clone(), 0, 0..1);
+                    for &(mesh, pose) in models {
+                        let vertices = pose.map_or(&mesh.vertex, Skinning::vertices);
+                        pass.set_vertex_buffer(0, vertices.slice(..));
+                        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+                        for (part, range) in mesh.draws.iter().enumerate() {
+                            if mesh.has_solid_part(part) {
+                                pass.set_bind_group(1, self.solid_binding(mesh, part, false), &[]);
+                                pass.draw_indexed(range.clone(), 0, 0..1);
+                            }
                         }
                     }
                 }

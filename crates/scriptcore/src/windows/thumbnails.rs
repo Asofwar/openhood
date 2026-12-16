@@ -88,6 +88,11 @@ impl Sizes {
             0xd84e_7fc4 | 0xf6a0_b710 => 0x8c8a_aca8,
             FIRST_IMAGE | 0x9a6b_ff0c => 0xae0b_beee,
             0x56fe_4680 => 0x9a3a_ee83,
+            0x4638_d6d0 => 0x37bf_840d,
+            0x85aa_4520 => 0xd510_1efc,
+            0x0e99_21f0 => 0x0e98_d566,
+            0x7aed_2fc0 => 0x7a28_a359,
+            0x7461_adb0 => 0x6912_f019,
             0x0cc0_ec90 => return [200; 2],
             0xdc0_fb990 => return [64 << size; 2],
             _ => DEFAULT,
@@ -258,6 +263,15 @@ impl Request {
                 0x0580_a2cc + size
             }
             0x0b3a_415e => FIRST_IMAGE + size,
+            types::DDS => match key.group {
+                0x0272_2299 => 0x4638_d6d0 + size,
+                0x0276_a838 | 0x02bd_69a0 => 0x56fe_4680 + size,
+                0x024b_9fca => 0x85aa_4520 + size,
+                0x0e99_28a8 => 0x0e99_21f0 + size,
+                0x0233_c64c => 0x7461_adb0 + size,
+                _ => return None,
+            },
+            types::MODL if key.group == 0x02c3_bdf7 => 0x7aed_2fc0 + size,
             0x0276_a838 | 0x02bd_69a0 => 0x56fe_4680 + size,
             0x436f_ee4c => 0xd84e_7fc4 + size,
             0x9a6b_ff0c | 0xf6a0_b710 | CUSTOM => key.type_id + size,

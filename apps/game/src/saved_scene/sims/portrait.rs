@@ -176,8 +176,19 @@ fn vector<const N: usize>(value: &str) -> Result<[f32; N]> {
     Ok(result)
 }
 
-fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<CameraView> {
+struct Lens {
+    scale: f32,
+    direction: Vec3,
+    offset: Vec3,
+    fov: f32,
+    near: [f32; 2],
+    far: [f32; 2],
+    fit: bool,
+}
+
+fn lens(ini: &[u8], section: u32) -> Result<Option<Lens>> {
     let mut active = false;
+    let mut found = false;
     let mut scale = 1f32;
     let mut direction = None;
     let mut up = Vec3::Y;
@@ -192,7 +203,8 @@ fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<Camera
     {
         let line = line.split(';').next().unwrap_or_default().trim();
         if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            active = name.trim().eq_ignore_ascii_case(section);
+            active = name_hash(name.trim()) == section;
+            found |= active;
         } else if active {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -215,36 +227,67 @@ fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<Camera
             }
         }
     }
+    if !found {
+        return Ok(None);
+    }
     ensure!(
-        fit && scale > 0. && up == Vec3::Y && near[0] <= near[1] && far[0] <= far[1],
+        scale.is_finite() && scale > 0. && up == Vec3::Y && near[0] <= near[1] && far[0] <= far[1],
         "invalid portrait camera {section}"
     );
     let direction = direction
         .and_then(Vec3::try_normalize)
         .context("missing camera view")?;
     let fov = fov.context("missing portrait field of view")?;
+    Ok(Some(Lens {
+        scale,
+        direction,
+        offset,
+        fov,
+        near,
+        far,
+        fit,
+    }))
+}
+
+fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<CameraView> {
+    let lens = lens(ini, name_hash(section))?.context("missing portrait camera")?;
+    ensure!(lens.fit, "expected a fitted head camera");
     let target = if section.eq_ignore_ascii_case("DefaultSimHead") {
         jaw
     } else {
-        jaw + offset
+        jaw + lens.offset
     };
     // Bounds are a cube centered on the animated jaw, with 0.15-unit half edges.
-    let radius = Vec3::splat(0.15).length();
-    let distance = radius / (0.5 * fov).sin() * scale;
-    let eye = target - direction * distance;
-    let depths = [
-        ((distance - radius) * 0.99).clamp(near[0], near[1]),
-        ((distance + radius) * 1.01).clamp(far[0], far[1]),
-    ];
-    CameraView::look_at_with_horizontal_fov(
-        eye.into(),
-        target.into(),
-        size[0] as f32 / size[1] as f32,
-        depths,
-        fov,
-    )
+    lens.view(target, Vec3::splat(0.15).length(), size)
 }
 
+impl Lens {
+    fn view(&self, center: Vec3, radius: f32, size: [u32; 2]) -> Result<CameraView> {
+        let (eye, target, distance) = if self.fit {
+            let distance = radius / (0.5 * self.fov).sin() * self.scale;
+            (center - self.direction * distance, center, distance)
+        } else {
+            (
+                self.offset,
+                self.offset + self.direction,
+                (center - self.offset).dot(self.direction),
+            )
+        };
+        let depths = [
+            ((distance - radius) * 0.99).clamp(self.near[0], self.near[1]),
+            ((distance + radius) * 1.01).clamp(self.far[0], self.far[1]),
+        ];
+        CameraView::look_at_with_horizontal_fov(
+            eye.into(),
+            target.into(),
+            size[0] as f32 / size[1] as f32,
+            depths,
+            self.fov,
+        )
+    }
+}
+
+pub(in crate::saved_scene) mod group;
 mod packed;
 pub(in crate::saved_scene) use packed::Packed;
 

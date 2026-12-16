@@ -255,6 +255,7 @@ pub(super) struct SavedSceneBinding {
     setter: SetFrameProducer,
     set_photo: SetPhotoProducerV1,
     set_portrait: oh_scriptcore::thumbnail_frame::SetPortraitProducerV1,
+    set_group_portrait: oh_scriptcore::thumbnail_frame::SetGroupPortraitProducerV1,
     set_display: SetDisplayModeV1,
     detail_status_setter: SetSceneMonitor,
     detail_priority_setter: SetLotDetailCallback,
@@ -317,6 +318,13 @@ impl SavedSceneBinding {
         let set_portrait =
             *unsafe { library.get::<SetPortraitProducerV1>(SET_PORTRAIT_PRODUCER_V1) }
                 .context("find the outfit portrait registration export")?;
+        use oh_scriptcore::thumbnail_frame::{
+            SetGroupPortraitProducerV1, SET_GROUP_PORTRAIT_PRODUCER_V1,
+        };
+        // SAFETY: Both sides use the same versioned request and visitor ABI.
+        let set_group_portrait =
+            *unsafe { library.get::<SetGroupPortraitProducerV1>(SET_GROUP_PORTRAIT_PRODUCER_V1) }
+                .context("find the group portrait registration export")?;
         let worker = SavedSceneWorker::start(game, save, Some(sources), spatial_readiness)?;
         let mut requests = REQUESTS
             .lock()
@@ -356,12 +364,22 @@ impl SavedSceneBinding {
             requests.take();
             anyhow::bail!("native library rejected outfit portrait registration");
         }
+        if set_group_portrait(Some(sims::portrait::group::produce)) != 1 {
+            set_portrait(None);
+            set_photo(None);
+            (detail_priority_setter)(None);
+            (detail_status_setter)(None);
+            (setter)(None);
+            requests.take();
+            anyhow::bail!("native library rejected group portrait registration");
+        }
         // The offscreen texture has no presentation clock or fullscreen surface.
         set_display(FRAME_SIZE[0], FRAME_SIZE[1], 0, 0);
         Ok(Self {
             setter,
             set_photo,
             set_portrait,
+            set_group_portrait,
             set_display,
             detail_status_setter,
             detail_priority_setter,
@@ -374,6 +392,7 @@ impl SavedSceneBinding {
 impl Drop for SavedSceneBinding {
     fn drop(&mut self) {
         // Unregister waits until any native frame callback has returned.
+        (self.set_group_portrait)(None);
         (self.set_portrait)(None);
         (self.set_photo)(None);
         (self.setter)(None);
@@ -486,6 +505,7 @@ struct FrameRequest {
 enum SceneRequest {
     Frame(FrameRequest),
     Portrait(sims::portrait::Request, Sender<Result<Vec<u8>>>),
+    GroupPortrait(sims::portrait::group::Request, Sender<Result<Vec<u8>>>),
     ExportPortrait(export_portrait::Request, Sender<Result<Vec<u8>>>),
     Photo(photo_queue::Request, Sender<Result<Vec<u8>>>),
     Window(
@@ -588,6 +608,20 @@ impl SavedSceneWorker {
                                 let renderer = saved_renderer(&mut renderer)?;
                                 renderer.capture_photo(active_lot, request.style, &request.subjects, live.map(|source| source.photo_trace))
                             })).unwrap_or_else(|_| Err(anyhow::anyhow!("photo renderer panicked")));
+                            let _ = reply.send(result);
+                        }
+                        SceneRequest::GroupPortrait(request, reply) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                let renderer = saved_renderer(&mut renderer)?;
+                                let (_, lot, sims) = renderer.lots.get_mut(&active_lot)
+                                    .context("missing active group portrait lot")?;
+                                let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                let pixels = sims.group_portrait(request, lot, (&renderer.device, &renderer.queue), &renderer.preview);
+                                if let Some(error) = pollster::block_on(validation.pop()) {
+                                    return Err(error).context("validate group portrait GPU work");
+                                }
+                                pixels
+                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("group portrait renderer panicked")));
                             let _ = reply.send(result);
                         }
                         SceneRequest::ExportPortrait(request, reply) => {

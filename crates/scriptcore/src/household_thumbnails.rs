@@ -12,7 +12,18 @@ pub(crate) const VALIDATION: Tgi = Tgi {
 };
 
 pub(crate) fn is_image(key: Tgi) -> bool {
-    matches!(key.type_id & !3, FIRST_IMAGE | 0x0580_a2cc | 0xd84e_7fc4)
+    matches!(
+        key.type_id & !3,
+        FIRST_IMAGE
+            | 0x0580_a2cc
+            | 0xd84e_7fc4
+            | 0x4638_d6d0
+            | 0x56fe_4680
+            | 0x85aa_4520
+            | 0x0e99_21f0
+            | 0x7aed_2fc0
+            | 0x7461_adb0
+    )
 }
 
 /// The description uses household_id. Each target already has an explicit

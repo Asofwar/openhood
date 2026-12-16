@@ -9,6 +9,9 @@ pub(crate) mod database;
 pub(crate) mod generation;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
+pub(crate) mod group_portrait;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
 pub(crate) mod portraits;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
