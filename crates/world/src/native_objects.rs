@@ -2588,6 +2588,55 @@ mod tests {
     }
 
     #[test]
+    fn steering_options_and_avoidance_values_follow_the_component_lifetime() -> Result<()> {
+        use super::vehicle::VehicleRouteUpdate::{
+            AdvancedAvoidance, AvoidanceRange, AvoidanceSmoothing, HandleObstructions,
+            SteeringOption,
+        };
+        let mut world = NativeObjects::from_saved([object(5, None)])?;
+        let mut sim = object(6, None);
+        sim.spatial.steering = true;
+        let handle = world.insert_dynamic(sim.clone())?;
+        let defaults = world.vehicle_route_settings(6).unwrap().clone();
+        assert_eq!(defaults.steering_options, 0);
+        assert!(defaults.avoidance.handle_obstructions);
+        assert_eq!(defaults.avoidance.range_scale, 1.);
+        assert_eq!(defaults.avoidance.smoothing, 0.);
+        assert!(!defaults.avoidance.advanced);
+        for update in [
+            SteeringOption(3, true),
+            SteeringOption(1, false),
+            SteeringOption(4, true),
+            SteeringOption(0x8000_0000, true),
+            AvoidanceRange(-3.5),
+            AvoidanceSmoothing(-1.),
+            AdvancedAvoidance(true),
+            HandleObstructions(false),
+        ] {
+            world.update_vehicle_route(6, update);
+        }
+        let set = world.vehicle_route_settings(6).unwrap();
+        assert_eq!(set.steering_options, 0x8000_0002);
+        assert_eq!(set.avoidance.range_scale, -3.5);
+        assert_eq!(set.avoidance.smoothing, 0.);
+        assert!(set.avoidance.advanced);
+        assert!(!set.avoidance.handle_obstructions);
+        for (input, result) in [(1.25, 1.), (0.25, 0.25)] {
+            world.update_vehicle_route(6, AvoidanceSmoothing(input));
+            assert_eq!(
+                world.vehicle_route_settings(6).unwrap().avoidance.smoothing,
+                result
+            );
+        }
+        world.update_vehicle_route(5, AdvancedAvoidance(true));
+        assert!(world.vehicle_route_settings(5).is_none());
+        assert!(world.remove_dynamic(handle));
+        world.insert_dynamic(sim)?;
+        assert_eq!(world.vehicle_route_settings(6), Some(&defaults));
+        Ok(())
+    }
+
+    #[test]
     fn vehicle_route_settings_follow_the_steering_component() -> Result<()> {
         use super::vehicle::{RouteSoundSpec, VehicleRouteUpdate};
 

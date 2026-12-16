@@ -272,6 +272,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteManager", "RouteManager_SetSteeringOption") => (Void, &[Scalar("u64"), Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::SteeringOption(_arg1, _arg2 != 0));"),
+            ("ScriptCore.RouteManager", "RouteManager_SetAvoidanceFieldRangeScale") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::AvoidanceRange(_arg1));"),
+            ("ScriptCore.RouteManager", "RouteManager_SetAvoidanceFieldSmoothing") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::AvoidanceSmoothing(_arg1));"),
+            ("ScriptCore.RouteManager", "RouteManager_SetAvoidanceFieldUseAdvancedAvoidance") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::AdvancedAvoidance(_arg1 != 0));"),
+            ("ScriptCore.RouteManager", "RouteManager_SetShouldHandleObstructionsEncountered") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::HandleObstructions(_arg1 != 0));"),
             ("ScriptCore.RouteManager", "RouteManager_GetFootBoundaryRectForAgeSpecies") => (AbiKind::Aggregate(16), &[Scalar("u32")], "NativeAggregate16(crate::resources::foot_boundary_rect(_arg0))"),
             ("ScriptCore.RouteManager", "RouteManager_SetRoutingDisplayOption") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::route_display::set(_arg0, _arg1);"),
             ("ScriptCore.RouteManager", "RouteManager_GetRoutingDisplayOption") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::route_display::get(_arg0)"),

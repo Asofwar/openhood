@@ -13,6 +13,20 @@ pub struct RouteSoundSpec {
     pub stop: Vec<u16>,
 }
 
+/// User options of the steering controller's local avoidance field.
+/// These are component state, independent of the current route's filter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvoidanceSettings {
+    /// Raw multiplier used by the neighbor search.
+    pub range_scale: f32,
+    /// Smoothed contribution, limited to the unit interval.
+    pub smoothing: f32,
+    /// Advanced local avoidance enabled by the script.
+    pub advanced: bool,
+    /// Allow the moving controller to handle an encountered obstruction.
+    pub handle_obstructions: bool,
+}
+
 /// Steering settings retained independently of the active locomotion body.
 #[derive(Clone, Component, Debug, PartialEq)]
 pub struct VehicleRouteSettings {
@@ -24,6 +38,10 @@ pub struct VehicleRouteSettings {
     pub fade_priority: u32,
     /// Whether the scripts mark this vehicle as a player object.
     pub is_player_object: bool,
+    /// Steering option bits stored separately from the route's options.
+    pub steering_options: u32,
+    /// Script-controlled avoidance field parameters.
+    pub avoidance: AvoidanceSettings,
     /// Driving events passed to the locomotion body.
     pub audio: RouteSoundSpec,
 }
@@ -33,6 +51,13 @@ static DEFAULT_SETTINGS: VehicleRouteSettings = VehicleRouteSettings {
     acceleration: 5.0,
     fade_priority: 0,
     is_player_object: false,
+    steering_options: 0,
+    avoidance: AvoidanceSettings {
+        range_scale: 1.,
+        smoothing: 0.,
+        advanced: false,
+        handle_obstructions: true,
+    },
     audio: RouteSoundSpec {
         start_loop: Vec::new(),
         stop: Vec::new(),
@@ -49,6 +74,16 @@ pub enum VehicleRouteUpdate {
     FadePriority(u32),
     /// Sets or clears the player flag on the Steering agent.
     PlayerObject(bool),
+    /// Change only the selected steering bits.
+    SteeringOption(u32, bool),
+    /// Assign the avoidance range multiplier without clamping.
+    AvoidanceRange(f32),
+    /// Limit the new smoothing value on assignment.
+    AvoidanceSmoothing(f32),
+    /// Switch advanced local avoidance.
+    AdvancedAvoidance(bool),
+    /// Change local obstacle handling.
+    HandleObstructions(bool),
     /// Changes the pair of driving event names without starting playback.
     Sound(RouteSoundSpec),
 }
@@ -82,6 +117,24 @@ impl NativeObjects {
             VehicleRouteUpdate::FadePriority(value) => settings.fade_priority = value,
             VehicleRouteUpdate::PlayerObject(value) => settings.is_player_object = value,
             VehicleRouteUpdate::Sound(value) => settings.audio = value,
+            VehicleRouteUpdate::SteeringOption(bits, on) => {
+                // The original guard is a signed comparison against four.
+                if (bits as i32) < 4 {
+                    if on {
+                        settings.steering_options |= bits;
+                    } else {
+                        settings.steering_options &= !bits;
+                    }
+                }
+            }
+            VehicleRouteUpdate::AvoidanceRange(value) => settings.avoidance.range_scale = value,
+            VehicleRouteUpdate::AvoidanceSmoothing(value) => {
+                settings.avoidance.smoothing = value.clamp(0., 1.)
+            }
+            VehicleRouteUpdate::AdvancedAvoidance(value) => settings.avoidance.advanced = value,
+            VehicleRouteUpdate::HandleObstructions(value) => {
+                settings.avoidance.handle_obstructions = value
+            }
         }
     }
 
