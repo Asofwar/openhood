@@ -198,11 +198,14 @@ fn run(
 ) -> i8 {
     let caller = tasks::oh_task_current();
     let result = (|| {
-        if !super::is_active() {
+        if callback.is_null() || !super::is_active() {
             return None;
         }
         let owner = scope::active_package().ok()??;
         let (source, output) = work(caller)?;
+        if tasks::oh_task_current() != caller || !super::is_active() {
+            return None;
+        }
         scope::pictures::publish(&owner, source, output.resource, output.images, consumed)
     })();
     if tasks::oh_task_current() != caller {

@@ -610,6 +610,7 @@ fn detach_updates_script_queries_and_removes_inherited_state() -> anyhow::Result
         assert_eq!(super::child_words(world, 1, SEAT), [3, 0x8000_0001]);
     }
     #[cfg(native_stubs)]
+    #[allow(unsafe_code)]
     {
         use crate::native::safearray;
         let array = super::native_children(1, SEAT);
