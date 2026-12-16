@@ -98,7 +98,11 @@ impl File<'_> {
         let mut rows = Rows::new();
         for (target, product, material) in surfaces {
             let Some(material) = material else {
-                rows.insert(target, [keys.index(EMPTY)?; 4]);
+                let mut style = [keys.index(EMPTY)?; 4];
+                if matches!(target.kind, 5 | 6 | 9) {
+                    style[0] = keys.index(product)?;
+                }
+                rows.insert(target, style);
                 continue;
             };
             let [first, second, preset] = match bindings.entry(material.key) {

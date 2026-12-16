@@ -222,15 +222,19 @@ pub(crate) fn set_part(bytes: [u8; 16]) -> bool {
     select(0, selected)
 }
 
-fn product(mode: u32, key: Tgi, preset: Tgi) -> Option<Selection> {
-    let expected = match mode {
+fn product_type(mode: u32) -> Option<u32> {
+    Some(match mode {
         2 | 3 | 7 | 8 => catalog_wall::FINISH_TYPE,
         4 => objd::build::FENCE,
         5 => types::STAIR_STYLE,
         6 => types::RAILING_STYLE,
         9 => catalog_foundation::TYPE,
         _ => return None,
-    };
+    })
+}
+
+fn product(mode: u32, key: Tgi, preset: Tgi) -> Option<Selection> {
+    let expected = product_type(mode)?;
     if key.type_id != expected {
         return None;
     }

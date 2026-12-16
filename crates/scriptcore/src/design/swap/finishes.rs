@@ -108,7 +108,9 @@ pub(crate) fn finish_key(target: Target) -> Option<Tgi> {
 pub(crate) fn pick(kind: u32, point: [f32; 3]) -> Option<(Tgi, Tgi, Option<Vec<u16>>)> {
     let source = geometry::locate(kind, point, false, false)?;
     if let Some(finish) = surfaces().get(&source.target).cloned() {
-        let material = finish.material?;
+        let Some(material) = finish.material else {
+            return (finish.product != EMPTY).then_some((finish.product, EMPTY, None));
+        };
         let xml = (!material.xml.is_empty()).then(|| material.xml.to_vec());
         return Some((finish.product, material.key, xml));
     }
@@ -214,7 +216,8 @@ impl FinishChange {
     }
 
     pub(crate) fn replace_object(&mut self, old: u64, new: u64) {
-        if old == new || !matches!(self.kind, 5 | 6) {
+        // A blueprint is a mixed operation and can also own flights.
+        if old == new || !matches!(self.kind, 0 | 5 | 6) {
             return;
         }
         let mut surfaces = surfaces();
@@ -291,11 +294,15 @@ type PaintPreset = ([Tgi; 3], Option<Vec<u16>>);
 /// A style ID is not a position in the catalog list. Preserve the XML
 /// until compilation so pattern references retain their input overrides.
 pub(crate) fn preset(kind: u32, product: Tgi, preset_id: u32) -> Option<PaintPreset> {
-    if !matches!(kind, 2 | 3 | 8) || product.type_id != catalog_wall::FINISH_TYPE {
+    if product.type_id != crate::design::product_type(kind)? {
         return None;
     }
     let data = read_data(product)?;
-    let entries = objd::finish_presets_xml(&data).ok()?;
+    let entries = if product.type_id == catalog_wall::FINISH_TYPE {
+        objd::finish_presets_xml(&data).ok()?
+    } else {
+        objd::build::presets_xml(product.type_id, &data).ok()?
+    };
     let user = crate::resources::user_presets::for_product(product);
     let xml = user
         .iter()
@@ -332,13 +339,28 @@ fn paint_material(kind: u32, keys: [Tgi; 3], xml: Option<Vec<u16>>) -> Option<Fi
             material: None,
         });
     }
-    if !matches!(kind, 2 | 3 | 8) || product.type_id != catalog_wall::FINISH_TYPE {
+    if product.type_id != crate::design::product_type(kind)? {
         return None;
     }
     let data = read_data(product)?;
-    let finish = catalog_wall::parse_finish(&data).ok()?;
-    if (kind == 3 && finish.kind != 2) || (matches!(kind, 2 | 8) && finish.kind != 1) {
-        return None;
+    if product.type_id == catalog_wall::FINISH_TYPE {
+        let finish = catalog_wall::parse_finish(&data).ok()?;
+        if (kind == 3 && finish.kind != 2) || (matches!(kind, 2 | 8) && finish.kind != 1) {
+            return None;
+        }
+    } else {
+        let style = objd::build::product(product.type_id, &data).ok()?;
+        if xml.as_ref().is_none_or(Vec::is_empty)
+            && diffuse == EMPTY
+            && specular == EMPTY
+            && style.preset_ids.is_empty()
+        {
+            // A fixed-material style uses the textures on its own model.
+            return Some(Finish {
+                product,
+                material: None,
+            });
+        }
     }
     let xml = xml
         .filter(|s| !s.is_empty())
@@ -386,6 +408,10 @@ pub(crate) fn apply_blueprint(faces: Vec<BlueprintFace>) -> Option<FinishChange>
     let mut owner = None;
     for (kind, point, keys, xml) in faces {
         let source = geometry::locate(kind, point, false, true)?;
+        if matches!(kind, 4 | 5 | 6 | 9) && source.product != keys[0] {
+            // The structure must already own the requested catalog model.
+            return None;
+        }
         if *owner.get_or_insert(source.target.lot) != source.target.lot {
             return None;
         }
