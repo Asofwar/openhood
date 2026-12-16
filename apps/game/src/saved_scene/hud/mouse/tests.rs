@@ -224,9 +224,14 @@ fn fullscreen_uses_game_resolution_for_layout_and_scales_cursor_to_monitor() -> 
     output.textures_delta.clear();
     frame.unwrap()?;
     assert_eq!(SIZE.get(), [800, 600]);
-    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(|cmd|
-        matches!(cmd,egui::ViewportCommand::CursorPosition(point) if *point==egui::pos2(510.,290.))
-    ));
+    assert!(
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::CursorPosition(point) if *point == egui::pos2(510., 290.))),
+        "commands: {:?}",
+        output.viewport_output[&egui::ViewportId::ROOT].commands
+    );
     Ok(())
 }
 

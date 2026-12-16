@@ -79,6 +79,12 @@ fn key(button: PointerButton) -> (i32, i32) {
 }
 
 impl Layer {
+    /// Cursor requests use the integer pixel extent passed to the UI manager.
+    fn client_pixels(&self, ui: &egui::Ui, viewport: Rect) -> [u32; 2] {
+        let pixels = self.render_rect(ui, viewport).size() * ui.ctx().pixels_per_point();
+        [pixels.x.round() as u32, pixels.y.round() as u32]
+    }
+
     /// The script runs between input and paint. Consume its request even
     /// after a focus loss so a later frame cannot replay a stale move.
     pub(super) fn apply_cursor_request(&self, ui: &egui::Ui, viewport: Rect) {
@@ -90,9 +96,19 @@ impl Layer {
         if unsafe { take(&mut point) } != 1 || !ui.input(|i| i.focused) {
             return;
         }
-        let render = self.render_rect(ui, viewport);
-        let offset = egui::vec2(point[0] as f32, point[1] as f32) / ui.ctx().pixels_per_point()
-            * (viewport.size() / render.size());
+        let [width, height] = self.client_pixels(ui, viewport);
+        if width == 0 || height == 0 {
+            return;
+        }
+        // Rounding a fullscreen scale factor to f32 before multiplication
+        // can move even the exact center of the client off the viewport center.
+        let map = |pixel: i32, span: f32, size: u32| {
+            (f64::from(pixel) * f64::from(span) / f64::from(size)) as f32
+        };
+        let offset = egui::vec2(
+            map(point[0], viewport.width(), width),
+            map(point[1], viewport.height(), height),
+        );
         if (0.0..viewport.width()).contains(&offset.x)
             && (0.0..viewport.height()).contains(&offset.y)
         {
@@ -108,8 +124,8 @@ impl Layer {
         ui: &egui::Ui,
         viewport: Rect,
     ) -> Result<bool> {
-        let pixels = self.render_rect(ui, viewport).size() * ui.ctx().pixels_per_point();
-        (self.source.resize)(pixels.x.round() as u32, pixels.y.round() as u32);
+        let [width, height] = self.client_pixels(ui, viewport);
+        (self.source.resize)(width, height);
         self.queue_mouse(ui, viewport)
     }
 
