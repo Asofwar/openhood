@@ -106,7 +106,7 @@ impl Segments {
     }
 }
 
-fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported> {
+pub(super) fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported> {
     reader
         .world
         .saved_world_transform(guid)

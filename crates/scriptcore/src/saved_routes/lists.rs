@@ -6,11 +6,18 @@ use crate::{
 };
 use std::sync::Arc;
 
+mod geometry;
+
+enum EndPolicy {
+    FromRoute(Option<RouteEnd>),
+    Geometry { cyclic: bool, update: bool },
+}
+
 pub(crate) struct Incoming {
     paths: Arc<[RoutingPath]>,
     progress: Vec<PathProgress>,
     shares: Vec<Option<Arc<()>>>,
-    end: Option<RouteEnd>,
+    end: EndPolicy,
 }
 
 impl SavedRoute {
@@ -27,7 +34,7 @@ impl SavedRoute {
             paths: Arc::clone(&plan.subpaths),
             shares: plan.shared_paths.clone(),
             progress,
-            end: plan.end,
+            end: EndPolicy::FromRoute(plan.end),
         }
     }
 
@@ -47,9 +54,6 @@ impl SavedRoute {
         paths.extend_from_slice(&plan.subpaths[..at]);
         paths.extend_from_slice(&incoming.paths);
         paths.extend_from_slice(&plan.subpaths[at..]);
-        if at == before {
-            plan.end = incoming.end;
-        }
         plan.subpaths = paths.into();
         plan.shared_paths.resize(before, None);
         plan.shared_paths.splice(at..at, incoming.shares);
@@ -61,6 +65,25 @@ impl SavedRoute {
         {
             if *cursor >= at {
                 *cursor += count;
+            }
+        }
+        match incoming.end {
+            EndPolicy::FromRoute(end) => {
+                if at == before {
+                    plan.end = end;
+                }
+            }
+            EndPolicy::Geometry { cyclic, update } => {
+                plan.following = Some(0);
+                if cyclic {
+                    plan.loop_start = Some(at);
+                }
+                if update {
+                    if let Some(position) = plan.subpaths.last().and_then(RoutingPath::end_point) {
+                        let forward = plan.end.and_then(|end| end.forward).map(|_| [0., 0., 1.]);
+                        plan.end = Some(RouteEnd { position, forward });
+                    }
+                }
             }
         }
         let total = route_length(&plan.subpaths);

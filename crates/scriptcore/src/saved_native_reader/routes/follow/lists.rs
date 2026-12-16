@@ -96,6 +96,84 @@ pub(crate) fn insert(handle: u32, index: u32, other: u32) {
     }
 }
 
+pub(crate) fn custom(
+    handle: u32,
+    index: u32,
+    points: Option<Vec<f32>>,
+    cyclic: bool,
+    update: bool,
+    hash: u32,
+) -> bool {
+    let Some(source) = points
+        .as_deref()
+        .and_then(|v| Incoming::custom(v, hash, cyclic, update))
+    else {
+        return false;
+    };
+    let Ok(mut readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return false;
+    };
+    let Some(&slot) = reader.object_handles.get(&handle) else {
+        return false;
+    };
+    if at(reader, slot).is_none() {
+        return false;
+    }
+    if splice(reader, slot, index as usize, source).is_err() {
+        record_unimplemented_in(reader, "Route_InsertCustomPathAtIndex");
+        return false;
+    }
+    true
+}
+
+pub(crate) fn portal(handle: u32, index: u32, id: u64) -> bool {
+    let Ok(mut readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return false;
+    };
+    let Some(&slot) = reader.object_handles.get(&handle) else {
+        return false;
+    };
+    let Some(route) = at(reader, slot) else {
+        return false;
+    };
+    let guid = route.follower();
+    // The index names the predecessor. Storage appends the portal record
+    // even when the previous path is in the middle of the list.
+    let paths = &route.plan_state().subpaths;
+    let count = paths.len();
+    let anchor = index
+        .checked_sub(1)
+        .and_then(|i| paths.get(i as usize))
+        .map(|p| (p.end_point().unwrap_or_default(), p.rotation));
+    let (position, rotation) = match anchor {
+        Some(pose) => pose,
+        None => {
+            let Ok(pose) = advance::transform(reader, guid) else {
+                return false;
+            };
+            (pose.position, pose.rotation)
+        }
+    };
+    if splice(
+        reader,
+        slot,
+        count,
+        Incoming::portal(id, position, rotation),
+    )
+    .is_err()
+    {
+        record_unimplemented_in(reader, "Route_InsertPortalSubPathAtIndex");
+        return false;
+    }
+    true
+}
+
 fn reassign(reader: &mut Reader, slot: usize, guid: u64) -> Result<bool, Unsupported> {
     let Some(previous) = reader.routes.followers.get(&guid) else {
         return Ok(false);

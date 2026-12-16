@@ -178,6 +178,7 @@ namespace OpenHood.Compat
                         AdjustWorldArrayReturn(method, import);
                         AdjustWorldArrayOutputs(method, import);
                         AdjustStreamBuffer(method, import);
+                        AdjustRoutePoints(method, import);
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
@@ -243,6 +244,48 @@ namespace OpenHood.Compat
                 Cookie = string.Empty
             };
             result.HasFieldMarshal = true;
+        }
+
+        // The public wrapper builds a local float[] and passes it by
+        // reference. The import only reads it. Adapt the load as well as
+        // the parameter so the existing counted input marshaler owns it.
+        private static void AdjustRoutePoints(MethodDefinition method, PInvokeInfo import)
+        {
+            if (method.Module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.Route"
+                || import.EntryPoint != "Route_InsertCustomPathAtIndex")
+                return;
+            var points = method.Parameters.Count == 6 ? method.Parameters[2] : null;
+            var reference = points == null ? null : points.ParameterType as ByReferenceType;
+            var array = points == null ? null : points.MarshalInfo as SafeArrayMarshalInfo;
+            if (!method.IsStatic || reference == null || reference.ElementType.FullName != "System.Single[]"
+                || array == null || array.ElementType != VariantType.R4)
+                throw new InvalidOperationException("Unexpected custom route array signature.");
+
+            var calls = method.DeclaringType.Methods.Where(m => m.HasBody)
+                .SelectMany(m => m.Body.Instructions)
+                .Where(i => i.OpCode == OpCodes.Call && i.Operand == method).ToArray();
+            if (calls.Length == 0)
+                throw new InvalidOperationException("Custom route array has no managed caller.");
+            foreach (var call in calls)
+            {
+                var load = call;
+                for (int i = 0; i < 4 && load != null; ++i)
+                    load = load.Previous;
+                var local = load == null ? null : load.Operand as VariableDefinition;
+                if (local == null || local.VariableType.FullName != "System.Single[]"
+                    || (load.OpCode != OpCodes.Ldloca_S && load.OpCode != OpCodes.Ldloca))
+                    throw new InvalidOperationException("Unexpected custom route array call.");
+                load.OpCode = load.OpCode == OpCodes.Ldloca_S ? OpCodes.Ldloc_S : OpCodes.Ldloc;
+            }
+            points.ParameterType = reference.ElementType;
+            points.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = method.Module.ImportReference(typeof(FloatArrayMarshaler)),
+                Cookie = string.Empty
+            };
+            points.HasFieldMarshal = true;
         }
 
         private static void AdjustStreamBuffer(MethodDefinition method, PInvokeInfo import)
