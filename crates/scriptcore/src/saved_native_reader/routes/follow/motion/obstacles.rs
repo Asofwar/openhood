@@ -20,7 +20,7 @@ impl Motion {
             Drive::Simple(body) => body.prediction.as_ref(),
             Drive::Animated(body) => Some(&body.prediction),
             Drive::Vehicle(body) => body.prediction.as_ref(),
-            Drive::Rail => None,
+            Drive::Rail(_) => None,
         }
     }
 }

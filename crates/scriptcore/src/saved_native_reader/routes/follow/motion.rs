@@ -3,6 +3,7 @@
 
 use super::{route_animation::Animation, Body, Reader, RoutingPath, Unsupported};
 use crate::route_search::planner::path::{advance::Cursor, segments};
+use crate::saved_world_routing::rails::Journey;
 use crate::sim_frame::SimSampleV1;
 use oh_world::native_objects::slot_rotation;
 
@@ -39,7 +40,7 @@ enum Drive {
     Vehicle(vehicle::Vehicle),
     Simple(simple::Simple),
     Animated(Box<animated::Animated>),
-    Rail,
+    Rail(Option<Box<Journey>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,7 +77,7 @@ impl Motion {
                 options,
                 prediction(),
             ))),
-            Body::Rail => Drive::Rail,
+            Body::Rail => Drive::Rail(None),
         };
         Ok(Self {
             cursor: Cursor::default(),
@@ -101,7 +102,7 @@ impl Motion {
             Drive::Simple(body) => body.prediction.as_mut(),
             Drive::Animated(body) => Some(&mut body.prediction),
             Drive::Vehicle(body) => body.prediction.as_mut(),
-            Drive::Rail => None,
+            Drive::Rail(_) => None,
         };
         for field in prediction
             .into_iter()
@@ -125,7 +126,7 @@ impl Motion {
         match &mut self.drive {
             Drive::Simple(simple) => simple.update_animation(animation),
             Drive::Vehicle(vehicle) => vehicle.update_animation(animation),
-            Drive::Animated(_) | Drive::Rail => {}
+            Drive::Animated(_) | Drive::Rail(_) => {}
         }
         Ok(())
     }
@@ -212,7 +213,16 @@ impl Motion {
             Drive::Vehicle(vehicle) => vehicle.setup(reader, guid),
             Drive::Simple(simple) => simple.setup(reader, guid),
             Drive::Animated(body) => body.setup(reader, guid),
-            Drive::Rail => Err(Unsupported),
+            Drive::Rail(ride) => {
+                let rails = &reader.routing.as_ref().ok_or(Unsupported)?.rails;
+                let stations = reader.world.rail_indices(guid).ok_or(Unsupported)?;
+                *ride = Some(Box::new(
+                    rails
+                        .journey(stations, reader.world.rail_clock(guid))
+                        .ok_or(Unsupported)?,
+                ));
+                Ok(())
+            }
         }
     }
 
@@ -222,7 +232,11 @@ impl Motion {
             Drive::Simple(simple) => simple.resume_at(distance),
             Drive::Vehicle(vehicle) => vehicle.resume_at(distance),
             Drive::Animated(body) => body.distance = distance,
-            Drive::Rail => {}
+            Drive::Rail(ride) => {
+                if let Some(r) = ride {
+                    r.distance = distance;
+                }
+            }
         }
     }
 
@@ -231,7 +245,7 @@ impl Motion {
             Drive::Simple(body) => body.velocity,
             Drive::Animated(body) => body.velocity,
             Drive::Vehicle(body) => body.velocity,
-            Drive::Rail => [0.; 3],
+            Drive::Rail(r) => r.as_ref().map_or([0.; 3], |r| r.velocity),
         }
     }
 
@@ -240,17 +254,28 @@ impl Motion {
             Drive::Simple(simple) => simple.distance(),
             Drive::Vehicle(vehicle) => vehicle.distance(),
             Drive::Animated(body) => body.distance,
-            Drive::Rail => 0.,
+            Drive::Rail(r) => r.as_ref().map_or(0., |r| r.distance),
         }
     }
 
     /// Vehicle and animated controllers sample the path before body integration,
     /// including before the front is first projected onto it.
     pub(super) fn controller_index(&mut self, path: &RoutingPath) -> Result<usize, Unsupported> {
-        if !matches!(self.drive, Drive::Vehicle(_) | Drive::Animated(_)) {
+        if !matches!(
+            self.drive,
+            Drive::Vehicle(_) | Drive::Animated(_) | Drive::Rail(_)
+        ) {
             return Err(Unsupported);
         }
         Ok(self.cursor.pose_at(path, self.distance())?.index)
+    }
+
+    pub(super) fn rail_clock(&self) -> Option<(u8, f32)> {
+        if let Drive::Rail(Some(r)) = &self.drive {
+            Some(r.clock())
+        } else {
+            None
+        }
     }
 
     pub(super) fn step(
@@ -276,7 +301,31 @@ impl Motion {
                 simple.step(cursor, path, seconds, stop, position, rotation)
             }
             Drive::Animated(body) => body.step(cursor, path, seconds, stop, position, rotation),
-            Drive::Rail => Err(Unsupported),
+            Drive::Rail(state) => {
+                let train = state.as_mut().ok_or(Unsupported)?;
+                let stopped = stop.is_some();
+                let pose = if stopped {
+                    None
+                } else {
+                    train.advance(seconds, rotation).ok_or(Unsupported)?
+                };
+                let finished = pose.is_none() && !stopped;
+                let (position, rotation) =
+                    pose.map_or((position, rotation), |p| (p.position, p.rotation));
+                if finished {
+                    train.distance = path.length;
+                } else if !stopped {
+                    train.distance = cursor.distance_at(path, position)?;
+                }
+                Ok(Progress {
+                    distance: train.distance,
+                    projected: None,
+                    stopped,
+                    finished,
+                    position,
+                    rotation,
+                })
+            }
         }
     }
 }

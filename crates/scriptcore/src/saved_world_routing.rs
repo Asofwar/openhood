@@ -19,7 +19,7 @@ use crate::{
 };
 
 mod blocker;
-mod rails;
+pub(crate) mod rails;
 mod shape_spaces;
 mod stairs;
 #[cfg(test)]
@@ -450,7 +450,7 @@ impl SavedWorldRouting {
         Ok(Self {
             grid: Default::default(),
             stairs: stairs::read(saved),
-            rails: rails::Rails::load(saved, installed),
+            rails: rails::Rails::load(saved, installed, &terrain),
             graph,
             components,
             bounds,

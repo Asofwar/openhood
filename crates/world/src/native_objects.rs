@@ -199,7 +199,7 @@ struct SteeringDebugIdentifier(Vec<u8>);
 struct WeatherOverride(u16);
 
 #[derive(Component)]
-struct RailIndices([u8; 2]);
+struct RailIndices([u8; 2], Option<(u8, f32)>);
 
 /// Placement state retained on a materialized entity.
 #[derive(Component, Clone, Debug, PartialEq)]
@@ -1137,13 +1137,33 @@ impl NativeObjects {
             .get::<NativeObjectState>(entity)
             .is_some_and(|o| o.spatial.steering)
         {
-            self.world.entity_mut(entity).insert(RailIndices(indices));
+            self.world
+                .entity_mut(entity)
+                .insert(RailIndices(indices, None));
         }
     }
 
     pub fn rail_indices(&self, id: u64) -> Option<[u8; 2]> {
         let entity = self.entity_for_handle(self.handle_for_guid(id)?)?;
         self.world.get::<RailIndices>(entity).map(|r| r.0)
+    }
+
+    /// Section and local elapsed time are independent of route distance.
+    pub fn rail_clock(&self, id: u64) -> Option<(u8, f32)> {
+        let entity = self.entity_for_handle(self.handle_for_guid(id)?)?;
+        self.world.get::<RailIndices>(entity)?.1
+    }
+
+    pub fn save_rail_clock(&mut self, id: u64, clock: Option<(u8, f32)>) {
+        let Some(entity) = self
+            .handle_for_guid(id)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return;
+        };
+        if let Some(mut train) = self.world.get_mut::<RailIndices>(entity) {
+            train.1 = clock;
+        }
     }
 
     /// Route effects resolve the override at the next animation event. The

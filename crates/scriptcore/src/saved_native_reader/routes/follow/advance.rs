@@ -287,6 +287,11 @@ fn advance(
     }
     let p = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation)?;
     let lost = placement::apply(reader, guid, p.position, p.rotation)?;
+    if let Some(clock) = motion.rail_clock() {
+        reader
+            .world
+            .save_rail_clock(guid, (!p.finished).then_some(clock));
+    }
     let actor = reader.routes.followers.get_mut(&guid).ok_or(Unsupported)?;
     if let Some(samples) = motion.take_samples() {
         if reader.routes.trace.is_some() {
