@@ -1,0 +1,26 @@
+--- a/apps/game/src/saved_scene/window.rs
++++ b/apps/game/src/saved_scene/window.rs
+@@ -20,6 +20,8 @@
+ use super::{
+     hud, sims::Focus, CompletedSavedFrame, SavedCameraProjection, SavedCameraView,
+     SavedSceneRenderer, Status, WgpuSetupExisting,
+ };
+
++mod lot_trace;
++
+ /// Shared only by the window and the saved-lot render worker. Detail requests
+@@ -122,5 +124,6 @@
+     levels: usize,
+     completed_seconds: Option<f32>,
+     last_progress: Option<(bool, bool, usize, Status, Status)>,
++    lot_trace: lot_trace::LotTrace,
+ }
+
+@@ -282,6 +285,7 @@
+         use std::io::Write;
+         self.completed_seconds = seconds;
+         let status = &frame.status;
++        self.lot_trace.report(frame);
+         let progress = (
+             status.loading == 0,
+             status.pending_resources == 0,
