@@ -144,6 +144,7 @@ pub(crate) struct MediaPart {
     pub glass: bool,
     pub video: bool,
     pub painting: bool,
+    pub reveal: Option<Tgi>,
 }
 
 impl MediaPart {
@@ -179,7 +180,15 @@ impl MediaPart {
             .any(matches),
             painting: matches("Painting")
                 || matches("PaintingCanvas")
+                || matches("photoReveal")
+                || matches("frameReveal")
                 || mesh.part_shader(index) == Some(0xaa49_5821),
+            // RevealMap stores the intermediate canvas stages, one per channel.
+            reveal: part
+                .textures
+                .iter()
+                .find(|binding| binding.parameter == 0xf3f2_2ac4)
+                .map(|binding| binding.texture),
         }
     }
 }

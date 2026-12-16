@@ -32,20 +32,46 @@ pub enum MediaCommand<'a> {
         rgba: &'a [u8],
     },
     BurnedGlass,
-    Sculpture,
+    Sculpture {
+        ice: bool,
+        parameters: [f32; 4],
+    },
+    SculptureNormal,
     Model(&'a [u8]),
 }
 
 #[derive(Clone)]
 enum Asset {
-    Texture(Arc<PreparedTexture>),
+    Texture(Arc<LiveTexture>),
     Model(Arc<ObjectModel>),
 }
 
 #[derive(Clone)]
 enum Input {
     Installed(Tgi),
-    Live(TextureFrame, Arc<PreparedTexture>),
+    Live(TextureFrame, Arc<LiveTexture>),
+}
+
+struct LiveTexture {
+    image: Arc<PreparedTexture>,
+    level: Option<u32>,
+    revealed: std::sync::OnceLock<Arc<PreparedTexture>>,
+}
+
+impl LiveTexture {
+    fn displayed(&self, vfs: &Vfs, reveal: Option<Tgi>) -> &Arc<PreparedTexture> {
+        let Some(level @ 0..=4) = self.level else {
+            return &self.image;
+        };
+        self.revealed.get_or_init(|| {
+            let mask = reveal.and_then(|key| {
+                let source = vfs.get(&key)?;
+                let data = vfs.read(&source).ok()?;
+                oh_render::preview::prepare_texture(&data, false).ok()
+            });
+            Arc::new(revealed(&self.image, level, mask.as_ref()))
+        })
+    }
 }
 
 #[derive(Default, Clone)]
@@ -54,6 +80,9 @@ struct Surface {
     video: Option<Input>,
     burned_glass: bool,
     sculpture: Option<Input>,
+    normal: Option<Tgi>,
+    ice: bool,
+    parameters: [u32; 4],
 }
 
 impl Surface {
@@ -135,10 +164,16 @@ impl LiveMedia {
             MediaCommand::BurnedGlass => {
                 self.surfaces.entry(owner).or_default().burned_glass = true;
             }
-            MediaCommand::Sculpture => {
+            MediaCommand::Sculpture { ice, parameters } => {
                 if key.type_id != 0 {
-                    self.surfaces.entry(owner).or_default().sculpture = Some(Input::Installed(key));
+                    let target = self.surfaces.entry(owner).or_default();
+                    target.sculpture = Some(Input::Installed(key));
+                    target.ice = ice;
+                    target.parameters = parameters.map(f32::to_bits);
                 }
+            }
+            MediaCommand::SculptureNormal => {
+                self.surfaces.entry(owner).or_default().normal = Some(key);
             }
             MediaCommand::Painting { size, rgba, .. } | MediaCommand::Video { size, rgba } => {
                 let stage = match command {
@@ -150,7 +185,11 @@ impl LiveMedia {
                 } else {
                     let texture = match cached {
                         Some(Asset::Texture(image)) => Arc::clone(image),
-                        _ => Arc::new(image(size, rgba, stage)?),
+                        _ => Arc::new(LiveTexture {
+                            image: Arc::new(image(size, rgba)?),
+                            level: stage,
+                            revealed: std::sync::OnceLock::new(),
+                        }),
                     };
                     self.next
                         .insert(revision, Asset::Texture(Arc::clone(&texture)));
@@ -172,7 +211,7 @@ impl LiveMedia {
     }
 }
 
-fn image(size: [u32; 2], rgba: &[u8], stage: Option<u32>) -> Result<PreparedTexture> {
+fn image(size: [u32; 2], rgba: &[u8]) -> Result<PreparedTexture> {
     let [width, height] = size;
     let pitch = width.checked_mul(4).context("scene image pitch overflow")?;
     let bytes = u64::from(pitch) * u64::from(height);
@@ -180,23 +219,43 @@ fn image(size: [u32; 2], rgba: &[u8], stage: Option<u32>) -> Result<PreparedText
         bytes != 0 && bytes == rgba.len() as u64,
         "invalid scene image dimensions"
     );
-    let mut data = rgba.to_vec();
-    if let Some(level) = stage.filter(|level| *level < 5) {
-        // Both easel progress and the electronic picture frame use a
-        // six-position reveal control. Keep authored coverage unchanged.
-        for pixel in data.chunks_exact_mut(4) {
-            for channel in &mut pixel[..3] {
-                let amount = u32::from(*channel);
-                *channel = ((amount * level + 255 * (5 - level) + 2) / 5) as u8;
-            }
-        }
-    }
     Ok(PreparedTexture {
         size,
         row_pitch: pitch,
         layout: PixelLayout::Rgba8,
-        data,
+        data: rgba.to_vec(),
     })
+}
+
+fn revealed(image: &PreparedTexture, level: u32, map: Option<&PreparedTexture>) -> PreparedTexture {
+    // Painting uses the chosen channel as the fraction of canvas left
+    // uncovered. Photo frames without RevealMap use a uniform fade.
+    let mut data = image.data.clone();
+    let [width, height] = image.size.map(|d| d as usize);
+    let map = map.filter(|tex| tex.layout == PixelLayout::Rgba8 && !tex.size.contains(&0));
+    for (i, pixel) in data.chunks_exact_mut(4).enumerate() {
+        let canvas = match (level, map) {
+            (0, _) => 255,
+            (1..=4, Some(mask)) => {
+                let [w, h] = mask.size.map(|d| d as usize);
+                let x = ((i % width) * 2 + 1) * w / (width * 2);
+                let y = ((i / width) * 2 + 1) * h / (height * 2);
+                let index = y * mask.row_pitch as usize + 4 * x + level as usize - 1;
+                u32::from(mask.data[index])
+            }
+            _ => 255 * 5u32.saturating_sub(level) / 5,
+        };
+        for channel in &mut pixel[..3] {
+            let value = u32::from(*channel);
+            *channel = ((value * (255 - canvas) + 255 * canvas + 127) / 255) as u8;
+        }
+    }
+    PreparedTexture {
+        size: image.size,
+        row_pitch: image.row_pitch,
+        layout: PixelLayout::Rgba8,
+        data,
+    }
 }
 
 fn decode_model(key: Tgi, bytes: &[u8]) -> Result<ObjectModel> {
@@ -284,9 +343,13 @@ impl Bindings {
         owner: Option<u64>,
         lod: &ColorLod,
         index: usize,
+        vfs: &Vfs,
     ) -> Option<(TextureFrame, &Arc<PreparedTexture>)> {
         match self.input(owner, lod, index)? {
-            Input::Live(key, image) => Some((*key, image)),
+            Input::Live(key, image) => Some((
+                *key,
+                image.displayed(vfs, lod.media_parts.get(index).and_then(|p| p.reveal)),
+            )),
             _ => None,
         }
     }
@@ -295,13 +358,19 @@ impl Bindings {
 impl LotObjects {
     pub(super) fn surface(&self, placement: &Placement, lod: Tgi) -> materials::Surface {
         let mut surface = self.materials.surface(placement, lod);
-        surface.burned_glass = placement
-            .native_id
-            .and_then(|guid| self.media.surfaces.get(&guid))
-            .is_some_and(|target| target.burned_glass);
-        surface.media = placement
-            .native_id
-            .filter(|id| self.media.surfaces.contains_key(id));
+        if let Some(guid) = placement.native_id {
+            if let Some(target) = self.media.surfaces.get(&guid) {
+                surface.burned_glass = target.burned_glass;
+                surface.media = Some(guid);
+                if let Some(Input::Installed(key)) = &target.sculpture {
+                    surface.sculpture = Some((*key, target.ice, target.parameters));
+                    surface.normal = target.normal;
+                }
+                if let Some(Input::Live(texture, _)) = &target.video {
+                    surface.video = Some(texture.key);
+                }
+            }
+        }
         surface
     }
 
@@ -346,10 +415,16 @@ mod tests {
     #[test]
     fn painting_reveal_keeps_coverage_and_preserves_the_full_stage() -> Result<()> {
         let pixels = [0, 80, 250, 56];
-        assert_eq!(image([1, 1], &pixels, Some(0))?.data, [255, 255, 255, 56]);
-        assert_eq!(image([1, 1], &pixels, Some(5))?.data, pixels);
-        assert_eq!(image([1, 1], &pixels, None)?.data, pixels);
-        assert!(image([2, 1], &pixels, None).is_err());
+        let full = image([1, 1], &pixels)?;
+        let mask = image([1, 1], &[255, 200, 96, 20])?;
+        assert_eq!(revealed(&full, 0, Some(&mask)).data, [255, 255, 255, 56]);
+        for (index, &channel) in mask.data.iter().enumerate() {
+            let sample = revealed(&full, index as u32 + 1, Some(&mask));
+            assert_eq!(sample.data[0], channel);
+            assert_eq!(sample.data[3], pixels[3]);
+        }
+        assert_eq!(revealed(&full, 5, None).data, pixels);
+        assert!(image([2, 1], &pixels).is_err());
         Ok(())
     }
 }

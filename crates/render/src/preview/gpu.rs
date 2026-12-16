@@ -476,6 +476,17 @@ pub struct GpuImage {
     view: TextureView,
 }
 
+/// Role of the second sampler when resolving a live object material.
+#[derive(Clone, Copy, Debug)]
+pub enum SceneSurface {
+    /// Optional dirt overlay.
+    Object,
+    /// Emissive movie frame.
+    Screen,
+    /// Color or ice noise and an optional authored bump map.
+    Sculpture { ice: bool, parameters: [f32; 4] },
+}
+
 /// One uploaded static reflection probe, shared across meshes and detail levels.
 pub struct GpuCube(BindGroup);
 
@@ -976,11 +987,55 @@ impl PreviewRenderer {
         device: &Device,
         slots: impl IntoIterator<Item = (&'a GpuImage, Option<&'a GpuImage>)>,
     ) -> GpuMaterials {
+        self.bind_scene_images(
+            device,
+            slots
+                .into_iter()
+                .map(|(base, overlay)| (base, overlay, SceneSurface::Object)),
+        )
+    }
+
+    /// Bind video frames and sculpture materials to their existing draw
+    /// slots, sharing the uploaded image with all other object variants.
+    pub fn bind_scene_images<'a>(
+        &self,
+        device: &Device,
+        slots: impl IntoIterator<Item = (&'a GpuImage, Option<&'a GpuImage>, SceneSurface)>,
+    ) -> GpuMaterials {
         let bindings = slots
             .into_iter()
-            .map(|(base, overlay)| {
-                let Some(overlay) = overlay else {
-                    return base.clone();
+            .map(|(base, overlay, style)| {
+                let params = match style {
+                    SceneSurface::Object if overlay.is_none() => return base.clone(),
+                    SceneSurface::Object => None,
+                    SceneSurface::Screen => Some([[0.0f32; 4], [0., 0., 3., 0.]]),
+                    SceneSurface::Sculpture {
+                        parameters: [x, y, z, a],
+                        ice,
+                    } => {
+                        let mode = if ice { 5. } else { 4. };
+                        let has_normal = if overlay.is_some() { 1. } else { 0. };
+                        Some([[0., x, y, z], [a, 0., mode, has_normal]])
+                    }
+                };
+                let uniform = params.map(|values| {
+                    device.create_buffer_init(&util::BufferInitDescriptor {
+                        label: Some("Live scene material"),
+                        contents: bytemuck::bytes_of(&values),
+                        usage: BufferUsages::UNIFORM,
+                    })
+                });
+                let aux = match (style, overlay) {
+                    (SceneSurface::Sculpture { .. }, Some(normal)) => {
+                        let tex = normal.view.texture();
+                        tex.create_view(&TextureViewDescriptor {
+                            label: Some("Sculpture normal data"),
+                            format: Some(tex.format().remove_srgb_suffix()),
+                            ..Default::default()
+                        })
+                    }
+                    (_, Some(layer)) => layer.view.clone(),
+                    (_, None) => self.neutral_view.clone(),
                 };
                 GpuImage {
                     view: base.view.clone(),
@@ -988,8 +1043,8 @@ impl PreviewRenderer {
                         device,
                         &self.material_layout,
                         (&self.sampler, &self.bloom_sampler),
-                        (&base.view, &overlay.view),
-                        &self.overlay_params,
+                        (&base.view, &aux),
+                        uniform.as_ref().unwrap_or(&self.overlay_params),
                     ),
                 }
             })

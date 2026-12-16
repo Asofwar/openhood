@@ -270,6 +270,8 @@ struct TextureFrame {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
     burned_glass: bool,
+    sculpture: Option<(Tgi, bool, [u32; 4])>,
+    video: Option<Tgi>,
     clock: Option<(u64, Tgi, usize)>,
     meteor: bool,
     mesh: Tgi,
@@ -317,6 +319,8 @@ impl ObjectGroup {
         });
         BatchKey {
             burned_glass: self.surface.burned_glass,
+            sculpture: self.surface.sculpture,
+            video: self.surface.video,
             meteor: self.meteor,
             clock: self
                 .clock
@@ -1191,8 +1195,15 @@ fn resolve_colors(
         .map(|jet| (jet.material.ramp.as_slice(), false));
     // The overlay uses a second sampler. It must not replace the saved preset
     // or be treated as one of the jet's optional ramps.
-    let overlays: Vec<_> = (0..lod.overlay_slots.len())
-        .map(|part| group.surface.overlay(lod, part))
+    let overlays: Vec<_> = (0..lod.mesh.parts.len())
+        .map(|part| {
+            if let Some((color, ..)) = group.surface.sculpture {
+                if media.replacement(group.surface.media, lod, part) == Some(color) {
+                    return group.surface.normal;
+                }
+            }
+            group.surface.overlay(lod, part)
+        })
         .collect();
     let base_count = lod.colors.len() + lod.particle_jets.len();
     let layers = overlays.iter().map(|key| (key.as_slice(), false));
@@ -1204,7 +1215,9 @@ fn resolve_colors(
                 group.colors.push(None);
                 continue;
             }
-            if let Some((texture, image)) = media.texture(group.surface.media, lod, index) {
+            if let Some((texture, image)) =
+                media.texture(group.surface.media, lod, index, assets.server.vfs())
+            {
                 frame
                     .live_images
                     .entry(texture)

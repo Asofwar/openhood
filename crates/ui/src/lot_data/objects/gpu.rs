@@ -12,7 +12,7 @@ use oh_render::preview::{
 
 use super::{clocks::PosedClock, BatchKey, ObjectFrame, TextureFrame};
 use crate::viewer_data::ColorLod;
-use oh_render::preview::{Influence, Skinning, SkinningPipeline, Vertex};
+use oh_render::preview::{Influence, SceneSurface, Skinning, SkinningPipeline, Vertex};
 
 /// Counters for one draw and the cache's resident resource payload.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -422,16 +422,29 @@ impl LotObjectGpu {
                     let overlay = key.overlays.get(part).copied().flatten();
                     image.map(|base| {
                         *indices.entry((base, overlay)).or_insert_with(|| {
+                            let style = if key.video == Some(base.key) {
+                                SceneSurface::Screen
+                            } else if let Some((_, ice, bits)) =
+                                key.sculpture.filter(|s| s.0 == base.key)
+                            {
+                                SceneSurface::Sculpture {
+                                    ice,
+                                    parameters: bits.map(f32::from_bits),
+                                }
+                            } else {
+                                SceneSurface::Object
+                            };
                             slots.push((
                                 &self.images[&base].0,
                                 overlay.map(|image| &self.images[&image].0),
+                                style,
                             ));
                             slots.len() - 1
                         })
                     })
                 })
                 .collect();
-            let materials = renderer.bind_object_images(device, slots);
+            let materials = renderer.bind_scene_images(device, slots);
             let (assignments, ramps) = assignments
                 .split_at_checked(lod.mesh.parts.len())
                 .ok_or_else(|| anyhow::anyhow!("incomplete model texture bindings"))?;

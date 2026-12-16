@@ -3,7 +3,8 @@
 use anyhow::{ensure, Result};
 use oh_dbpf::Tgi;
 use oh_scriptcore::model_frame::media::{
-    SceneMediaV1, VisitSceneMediaV1, GLASS, MODEL, PAINTING, PRELOAD, SCULPTURE, VIDEO,
+    SceneMediaV1, VisitSceneMediaV1, GLASS, MODEL, PAINTING, PRELOAD, SCULPTURE, SCULPTURE_NORMAL,
+    VIDEO,
 };
 use oh_ui::lot_data::viewer::{CreatedModel, LiveMedia, MediaCommand, OpenLot};
 use std::ffi::c_void;
@@ -76,7 +77,11 @@ extern "system" fn collect(context: *mut c_void, row: *const SceneMediaV1) {
     let command = match row.kind {
         PRELOAD => MediaCommand::Preload,
         GLASS => MediaCommand::BurnedGlass,
-        SCULPTURE => MediaCommand::Sculpture,
+        SCULPTURE => MediaCommand::Sculpture {
+            ice: row.value & 0x7f == 16,
+            parameters: row.parameters,
+        },
+        SCULPTURE_NORMAL => MediaCommand::SculptureNormal,
         MODEL => MediaCommand::Model(bytes),
         VIDEO => MediaCommand::Video { size, rgba: bytes },
         PAINTING => MediaCommand::Painting {

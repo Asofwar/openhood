@@ -41,6 +41,7 @@ pub(crate) struct Row {
     key: Tgi,
     revision: u64,
     value: u32,
+    parameters: [f32; 4],
     content: Content,
 }
 
@@ -51,6 +52,7 @@ impl Row {
             kind,
             key,
             value,
+            parameters: [0.; 4],
             revision: revision(),
             content: Content::None,
         }
@@ -67,6 +69,7 @@ impl Row {
             revision: self.revision,
             kind: self.kind,
             value: self.value,
+            parameters: self.parameters,
             instance: self.key.instance,
             type_id: self.key.type_id,
             group: self.key.group,
@@ -83,6 +86,7 @@ struct Target {
     preload: BTreeMap<Tgi, Row>,
     glass: Option<Row>,
     skin: Option<Row>,
+    normal: Option<Row>,
     painting: Option<Row>,
     video: Option<video::Player>,
 }
@@ -242,16 +246,29 @@ fn material(name: &str, group: u32) -> Tgi {
     }
 }
 
-fn sculpture_texture(kind: u32) -> Tgi {
-    match kind {
-        1 => material("SculptureClay_d", 0x1800_0000),
-        2 => material("SculptureWood_d", 0x1800_0000),
-        3 => material("SculptureHumanStatue_d", 0x5800_0000),
-        4 => material("SculptureStone_d", 0x1800_0000),
-        16 => material("SculptureMarble_d", 0x1800_0000),
-        64 => material("gold_d", 0x5800_0000),
-        _ => EMPTY,
-    }
+/// The low seven bits select the surface. The next bit suppresses the
+/// bump map of polished stone. Higher bits select a zero-based variant.
+fn sculpture_maps(kind: u32) -> Option<(Tgi, Option<Tgi>)> {
+    let selector = kind & 0x7f;
+    let variant = kind >> 8;
+    let (stem, group, variant) = match selector {
+        1 => ("Clay", 0x1800_0000, variant),
+        2 => ("Wood", 0x1800_0000, variant),
+        3 => ("Bronze", 0, 0),
+        4 => ("Stone", 0, variant),
+        16 => {
+            return Some((
+                material("ImpostorDetailTexture", 0),
+                Some(material("mediaIce01_n", 0x1800_0000)),
+            ))
+        }
+        64 => ("Gold", 0x7000_0000, 0),
+        _ => return None,
+    };
+    let digit = char::from_digit(variant.checked_add(1)?, 10)?;
+    let key = |usage: &str| material(&format!("media{stem}0{digit}_{usage}"), group);
+    let normal = (selector != 4 || kind & 0x80 == 0).then(|| key("n"));
+    Some((key("d"), normal))
 }
 
 pub(crate) fn burn(guid: u64) {
@@ -268,7 +285,32 @@ pub(crate) fn burn(guid: u64) {
     });
 }
 
+fn sculpture_parameters(ice: bool) -> Option<[f32; 4]> {
+    use oh_formats::shader_constants::Library;
+    use std::{fs::File, io::BufReader, path::PathBuf, sync::OnceLock};
+    static PARAMS: OnceLock<[[f32; 4]; 2]> = OnceLock::new();
+    let index = usize::from(ice);
+    if let Some(fields) = PARAMS.get() {
+        return Some(fields[index]);
+    }
+    let root = PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR")?);
+    let file = File::open(root.join("Game/Bin/Shaders_Win32.precomp")).ok()?;
+    let mut library = Library::open(BufReader::with_capacity(64 * 1024, file))?;
+    let opaque = library.find("SculptureOpaque", None, None)?;
+    let glass = library.find("SculptureIce", None, None)?;
+    let lookup =
+        |rows: &[(u32, [f32; 4])], n| rows.iter().find_map(|&(slot, v)| (slot == n).then_some(v));
+    let opaque = lookup(&library.pixel(opaque)?, 15)?;
+    let glass = library.pixel(glass)?;
+    let [r, g, b, _] = lookup(&glass, 15)?;
+    let amount = lookup(&glass, 12)?[0];
+    Some(PARAMS.get_or_init(|| [opaque, [r, g, b, amount]])[index])
+}
+
 pub(crate) fn sculpture(guid: u64, kind: u32) {
+    let maps = sculpture_maps(kind);
+    // Reading the installed data must not hold the mounted world lock.
+    let parameters = maps.and_then(|_| sculpture_parameters(kind & 0x7f == 16));
     let Ok(mut readers) = READERS.lock() else {
         return;
     };
@@ -280,8 +322,17 @@ pub(crate) fn sculpture(guid: u64, kind: u32) {
         .set_sculpture_enabled(guid, kind != 0)
         .is_some()
     {
-        reader.scene_media.owners.entry(guid).or_default().skin =
-            (kind != 0).then(|| Row::new(guid, SCULPTURE, sculpture_texture(kind), kind));
+        let target = reader.scene_media.owners.entry(guid).or_default();
+        target.skin = maps.map(|(key, _)| {
+            let mut row = Row::new(guid, SCULPTURE, key, kind);
+            if let Some(values) = parameters {
+                row.parameters = values;
+            }
+            row
+        });
+        target.normal = maps
+            .and_then(|(_, key)| key)
+            .map(|key| Row::new(guid, SCULPTURE_NORMAL, key, kind));
     }
 }
 
@@ -356,6 +407,7 @@ pub(crate) fn snapshot(owners: &[u64]) -> Option<Vec<Row>> {
         result.extend(target.preload.values().cloned());
         result.extend(target.glass.iter().cloned());
         result.extend(target.skin.iter().cloned());
+        result.extend(target.normal.iter().cloned());
         result.extend(target.painting.iter().cloned());
         if let Some(player) = &target.video {
             result.extend(player.frame());
@@ -392,5 +444,23 @@ pub(crate) fn detach(owner: u64, destroy: bool) {
         } else if super::destroy_dynamic_in(reader, effect).is_some() {
             reader.particle_scene.remove(effect, &mut reader.sounds);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_sculpture_variants_keep_their_product_and_normal() {
+        let (color, normal) = sculpture_maps(2 | (2 << 8)).unwrap();
+        assert_eq!(color, material("mediaWood03_d", 0x1800_0000));
+        assert_eq!(normal, Some(material("mediaWood03_n", 0x1800_0000)));
+        let stone = sculpture_maps(4 | (1 << 8)).unwrap();
+        let smooth = sculpture_maps(4 | 0x80 | (1 << 8)).unwrap();
+        assert_eq!(stone.0, smooth.0);
+        assert!(stone.1.is_some() && smooth.1.is_none());
+        assert_eq!(sculpture_maps(3), sculpture_maps(3 | (2 << 8)));
+        assert!(sculpture_maps(0).is_none());
     }
 }

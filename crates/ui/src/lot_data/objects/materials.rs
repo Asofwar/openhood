@@ -33,6 +33,9 @@ struct Overlays {
 pub(super) struct Surface {
     pub(super) burned_glass: bool,
     pub(super) media: Option<u64>,
+    pub(super) sculpture: Option<(Tgi, bool, [u32; 4])>,
+    pub(super) normal: Option<Tgi>,
+    pub(super) video: Option<Tgi>,
     pub(super) diffuse: Option<Tgi>,
     selected: Option<DiffuseMaps>,
     overlays: Option<Arc<Overlays>>,
@@ -102,6 +105,9 @@ impl Bindings {
         Surface {
             burned_glass: false,
             media: None,
+            sculpture: None,
+            normal: None,
+            video: None,
             diffuse: self
                 .stairs
                 .get(&placement.id)

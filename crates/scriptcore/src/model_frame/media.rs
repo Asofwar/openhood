@@ -8,6 +8,7 @@ pub const VIDEO: u32 = 3;
 pub const GLASS: u32 = 4;
 pub const SCULPTURE: u32 = 5;
 pub const MODEL: u32 = 6;
+pub const SCULPTURE_NORMAL: u32 = 7;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 #[no_mangle]
@@ -21,6 +22,8 @@ pub struct SceneMediaV1 {
     pub revision: u64,
     pub kind: u32,
     pub value: u32,
+    /// Opaque normal decoding or ice tint and noise scale from SPKG.
+    pub parameters: [f32; 4],
     pub instance: u64,
     pub type_id: u32,
     pub group: u32,

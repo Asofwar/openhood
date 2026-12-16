@@ -14,7 +14,7 @@ pub use gpu::{
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
     PendingSceneTiming, PickSample, PickedGeometry, PortraitProgram, PortraitSurface,
     PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches, SceneEffects,
-    SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneTimes,
+    SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneSurface, SceneTimes,
     SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer,
     TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
     WorldTerrainNormalMaps, WorldTerrainPaint,

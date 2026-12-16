@@ -156,6 +156,52 @@ fn shade_wall_top(input: VertexOutput, color: vec4<f32>) -> vec3<f32> {
     return mix(color.rgb * light, sunlight.terrain_fog_color.rgb, fog);
 }
 
+// The model exported by a capture has normals and UVs but does not
+// retain tangents. Derive a frame from the actual deformed triangle.
+fn sculpture_lighting(
+    input: VertexOutput, front: bool, color: vec3<f32>, visibility: f32, ice: bool,
+) -> vec3<f32> {
+    let px = dpdx(input.world);
+    let py = dpdy(input.world);
+    let ux = dpdx(input.uv);
+    let uy = dpdy(input.uv);
+    let det = ux.x * uy.y - ux.y * uy.x;
+    let face = cross(py, px);
+    let side = select(-1.0, 1.0, front);
+    var normal = side * normalize(select(face, input.normal, dot(input.normal,input.normal) > 0.0001));
+    let params = authored_material.bloom_and_tint.yzw;
+    if authored_material.alpha_test.w > 0.0 {
+        let encoded = textureSample(material_aux, diffuse_sampler, input.uv);
+        var bump = encoded.ab * params.x + vec2(params.y);
+        if ice || params.x == 0.0 {
+            bump = 2.0 * encoded.ab - vec2(1.0);
+        }
+        let along = (px * uy.y - py * ux.y) * sign(det);
+        let tangent = along - normal * dot(normal, along);
+        if abs(det) > 1e-10 && dot(tangent, tangent) > 1e-12 {
+            let t = normalize(tangent);
+            let b = cross(normal, t) * side * sign(det);
+            let z = sqrt(max(0.0, 1.0 - dot(bump,bump)));
+            normal = normalize(t * bump.x - b * bump.y + normal * z);
+        }
+    }
+    let ambient = exterior_lighting(normal, rotate_y(normal,sunlight.diffuse_probe.yz), visibility);
+    let light = select(ambient, 2.0 * input.interior_light, input.interior_flag != 0.0);
+    let toward_eye = normalize(sunlight.camera_eye.xyz - input.world);
+    let reflected = reflect(-toward_eye,normal);
+    let fresnel = 1.0 - clamp(dot(toward_eye, normal), 0.0, 1.0);
+    let probe = textureSampleLevel(
+        exterior_diffuse_cube, exterior_diffuse_sampler,
+        rotate_y(reflected,sunlight.diffuse_probe.yz), 0.0,
+    ).rgb * sunlight.diffuse_probe.x;
+    if ice {
+        let tint = select(vec3(1.0), params, any(params != vec3(0.0)));
+        let detail = authored_material.alpha_test.x * (color.r - 0.5);
+        return mix(tint * light, probe, clamp(fresnel + detail,0.0,1.0));
+    }
+    return color * light + probe * (fresnel * fresnel * fresnel);
+}
+
 @fragment
 fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var bloom_alpha = 0.0;
@@ -175,6 +221,13 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
     }
     let visibility = light_visibility(input.world);
     let lighting = authored_material.alpha_test.z;
+    if lighting == 3.0 {
+        return encode_scene_lighting(color.rgb, bloom_alpha);
+    }
+    if lighting == 4.0 || lighting == 5.0 {
+        let result = sculpture_lighting(input, front, color.rgb, visibility, lighting == 5.0);
+        return encode_scene_lighting(result, bloom_alpha);
+    }
     if lighting == 2.0 {
         return encode_scene_lighting(parcel_color(input, shade_wall_top(input, color)), bloom_alpha);
     }
@@ -274,6 +327,9 @@ fn shaded_fullbright(input: FullBrightOutput) -> @location(0) vec4<f32> {
 
 @fragment
 fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if authored_material.alpha_test.z == 3.0 {
+        return encode_scene_lighting(sample_object_color(input).rgb, 0.0);
+    }
     // Cubemap faces use left-handed views, which reverse winding on screen.
     return shade_scene_material(input, sample_object_color(input), !front, 1.0, -1.0, 0.0);
 }
