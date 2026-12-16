@@ -103,10 +103,7 @@ impl Deck {
         out.insert(self.key(types::LDES, 0), self.description());
         out.insert(self.key(types::LOT_OBJECTS, 0), self.objects());
         out.insert(self.routing_key(), self.routing());
-        let mut keys = 3u16.to_le_bytes().to_vec();
-        keys.push(0);
-        keys.extend(words([0, 0]));
-        out.insert(self.key(types::LOT_KEYS, 0), keys);
+        out.extend(super::super::deck::resources(self.id, self.size));
         out.insert(floors::height_grid_key(self.id), grid(points, 1, 4, 0));
         let mut terrain = words([1, points[0], points[1]]);
         terrain.resize(terrain.len() + (points[0] * points[1]) as usize * 4, 0);
@@ -115,9 +112,7 @@ impl Deck {
             floors::deck_foundation_key(self.id),
             grid(self.size, 1, 16, 0xff),
         );
-        out.insert(floors::floor_mask_key(self.id), grid(self.size, 1, 1, 0));
         out.insert(floors::basement_mask_key(self.id), grid(self.size, 0, 1, 0));
-        out.insert(floors::floor_pattern_key(self.id), grid(points, 1, 8, 0));
         for definition in 0..4 {
             out.insert(
                 rooms::definition_key(self.id, definition),
@@ -149,7 +144,7 @@ impl Deck {
         ] {
             out.insert(self.key(types::LOT_WALL_ATTRIBUTES, group), words([4, 0]));
         }
-        for group in [0x0093_d9d1, 0x003b_1255, 0x000d_2507] {
+        for group in [0x003b_1255, 0x000d_2507] {
             out.insert(self.key(0x0553_ead4, group), words([4, 0, 0, 0, 0, 0]));
         }
         for group in [0x002e_7df7, 0x004b_e299, 0x0082_07aa, 0x00dd_3460] {
@@ -192,12 +187,6 @@ mod tests {
         assert!(routing.portal_costs()?.is_empty());
         assert_eq!(
             lot::parse_placements(&resources[&deck.key(types::LOT_OBJECTS, 0)])?.record_count,
-            0
-        );
-        assert_eq!(
-            lot::parse_key_table(&resources[&deck.key(types::LOT_KEYS, 0)])?
-                .keys
-                .len(),
             0
         );
         let graph = lot::parse_walls(

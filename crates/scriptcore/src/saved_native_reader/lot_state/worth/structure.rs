@@ -142,7 +142,7 @@ fn fence_prices() -> Option<&'static HashMap<Tgi, f32>> {
 fn fences(items: &[Item], rooms: &Rooms) -> i32 {
     let mut sum = 0.;
     for item in items {
-        if item.product.build & FENCE == 0 || !rooms.includes(item.room) {
+        if item.product.build & FENCE == 0 || !rooms.includes_item(item) {
             continue;
         }
         if let Some(&price) = item.key.and_then(|key| fence_prices()?.get(&key)) {
@@ -367,15 +367,28 @@ fn stair_amount(source: &Source<'_>, space: &Space<'_>, catalog: &mut Catalog) -
         let stair = group.placement;
         let (from, to) = (stair.from, stair.to);
         let delta = [to.x - from.x, to.z - from.z];
-        let inside = [from.x + delta[0] * 0.5, from.z + delta[1] * 0.5];
-        if space.point(inside, from.level) {
+        // The end landing chooses the room, sampled half a tile inward.
+        let [dx, dz] = match stair.orientation {
+            0 => [-0.5, 0.5],
+            2 => [0.5, 0.5],
+            4 => [0.5, -0.5],
+            6 => [-0.5, -0.5],
+            _ => continue,
+        };
+        if space.point([to.x + dx, to.z + dz], to.level) {
             sum += stair_steps(delta, stair.orientation) * f64::from(catalog.get(key).price);
         }
     }
     sum as i32
 }
 
-pub(super) fn amount(id: u64, rooms: &Rooms, apartment: bool, items: &[Item]) -> i32 {
+pub(super) fn amount(
+    id: u64,
+    rooms: &Rooms,
+    apartment: bool,
+    items: &mut [Item],
+    cached: Option<i32>,
+) -> i32 {
     let Some(package) = crate::save_resource_scope::active_package().ok().flatten() else {
         return 0;
     };
@@ -411,6 +424,14 @@ pub(super) fn amount(id: u64, rooms: &Rooms, apartment: bool, items: &[Item]) ->
             .and_then(|bytes| lot::floors::DeckFoundationLayer::parse(bytes).ok()),
         lowest: desc.level_range[0],
     };
+    if rooms.private_only && space.grid.is_some() {
+        for item in items.iter_mut() {
+            item.private = item.local.map(|(point, level)| space.point(point, level));
+        }
+    }
+    if let Some(value) = cached {
+        return value;
+    }
     let mut catalog = Catalog::default();
     wall_amount(&source, &space, &mut catalog)
         .wrapping_add(floor_amount(&source, &space, &mut catalog))

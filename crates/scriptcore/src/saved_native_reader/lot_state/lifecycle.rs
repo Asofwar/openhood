@@ -75,6 +75,9 @@ fn install(width: u32, depth: u32, class: u32, subtype: u32) -> Option<u64> {
     let (owner, deck) = reserve(class, subtype, dimensions(width, depth))?;
     let id = deck.id;
     let resources = deck.resources();
+    // No installed deck or base floor product means the lot would be
+    // missing a required layer. Leave the previous package untouched.
+    resources.get(&oh_formats::lot::floors::floor_pattern_key(id))?;
     let routing = resources.get(&deck.routing_key())?.clone();
     let changed = resources.keys().copied().collect();
     if package

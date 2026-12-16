@@ -2,6 +2,7 @@
 use super::READERS;
 use crate::save_handles::LotKind;
 
+pub(crate) mod deck;
 pub(crate) mod hand;
 pub(crate) mod houseboat;
 pub(crate) mod land;
@@ -24,6 +25,7 @@ pub(super) struct Lot {
     worth_dirty: [bool; 4],
     worth: worth::Cache,
     entrance_effects: [u64; 2],
+    debug_visible: bool,
     build_revision: u64,
 }
 

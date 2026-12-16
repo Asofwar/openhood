@@ -34,18 +34,50 @@ pub(crate) fn restrict(value: i32) {
 }
 
 pub(crate) fn buy_debug(value: i32) {
-    BUY_DEBUG.store(value as u8, Relaxed);
+    if BUY_DEBUG.swap(value as u8, Relaxed) != value as u8 {
+        if let Ok(mut readers) = READERS.lock() {
+            if let Some(reader) = readers.active.as_mut().filter(|r| r.play_mode.editor()) {
+                update_debug_models(reader);
+            }
+        }
+    }
+}
+
+fn update_debug_models(reader: &mut Reader) {
+    let active = crate::display_levels::active();
+    let mut lots = Vec::new();
+    for (&id, lot) in &mut reader.lot_state {
+        if lot.debug_visible && Some(id) != active {
+            lots.push((id, false));
+            lot.debug_visible = false;
+        }
+    }
+    if let Some(id) = active.filter(|id| reader.lot_ids.contains(id)) {
+        let shown = BUY_DEBUG.load(Relaxed) != 0 && reader.play_mode.editor();
+        reader.lot_state.entry(id).or_default().debug_visible = shown;
+        lots.push((id, shown));
+    }
+    for (id, shown) in lots {
+        for guid in super::super::lot_roster::contents(reader, id) {
+            if is_debug_model(reader, guid) {
+                reader.world.set_scene_visible(guid, shown);
+            }
+        }
+    }
+}
+
+fn is_debug_model(reader: &Reader, guid: u64) -> bool {
+    reader
+        .components
+        .get(&guid)
+        .and_then(|c| c.transfer.as_ref())
+        .is_some_and(|model| model.model_flags == 1 << 31)
 }
 
 /// Debug models participate in normal scene visibility once their lot is
 /// being edited. The flag never overrides hidden, hand or CAS state.
 pub(in crate::saved_native_reader) fn model_visible(reader: &Reader, guid: u64) -> bool {
-    let debug = reader
-        .components
-        .get(&guid)
-        .and_then(|c| c.transfer.as_ref())
-        .is_some_and(|model| model.model_flags == 1 << 31);
-    !debug
+    !is_debug_model(reader, guid)
         || (BUY_DEBUG.load(Relaxed) != 0
             && reader.play_mode.editor()
             && crate::display_levels::active()
@@ -119,6 +151,7 @@ pub(crate) fn refresh_entrance() {
         let Some(reader) = readers.active.as_mut() else {
             return;
         };
+        update_debug_models(reader);
         let active = edited(reader);
         let mut obsolete = Vec::new();
         for (&id, lot) in &mut reader.lot_state {

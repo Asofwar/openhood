@@ -143,6 +143,8 @@ struct Item {
     product: Product,
     key: Option<Tgi>,
     room: Option<i16>,
+    local: Option<([f32; 2], i32)>,
+    private: Option<bool>,
     scripted: bool,
     count: u32,
 }
@@ -165,11 +167,17 @@ impl Item {
             .and_then(|location| reader.location_fields(object, location))
             .and_then(|p| p.room)
             .or_else(|| reader.locations.get(&guid)?.room);
+        let local = super::super::location_root(reader, object)
+            .and_then(|root| root.location)
+            .filter(|&location| !super::super::unplaced_location(location))
+            .map(|location| ([location.x, location.z], location.level));
         Some(Self {
             guid,
             product: product(reader, guid).unwrap_or_default(),
             key: object.catalog,
             room,
+            local,
+            private: None,
             scripted,
             count,
         })
@@ -182,6 +190,13 @@ struct Rooms {
 }
 
 impl Rooms {
+    fn includes_item(&self, item: &Item) -> bool {
+        !self.private_only
+            || item
+                .private
+                .unwrap_or_else(|| item.room.is_none() || self.includes(item.room))
+    }
+
     fn includes(&self, room: Option<i16>) -> bool {
         !self.private_only || room.is_some_and(|id| id > 0 && !self.shared.contains(&id))
     }
@@ -195,7 +210,7 @@ fn prices(
 ) -> Objects {
     let mut sums = Objects::default();
     for item in items {
-        if item.product.build & (FENCE | FENCE_POST) != 0 || !rooms.includes(item.room) {
+        if item.product.build & (FENCE | FENCE_POST) != 0 || !rooms.includes_item(item) {
             continue;
         }
         let unit = if item.scripted {
@@ -231,7 +246,7 @@ pub(crate) fn get(id: u64, furnished: bool) -> i32 {
         return 0;
     };
 
-    let (stamp, revision, items, apartment, rooms, previous) = {
+    let (stamp, revision, mut items, apartment, rooms, previous) = {
         let Ok(mut readers) = READERS.lock() else {
             return 0;
         };
@@ -273,16 +288,20 @@ pub(crate) fn get(id: u64, furnished: bool) -> i32 {
         (stamp, revision, items, apartment, rooms, previous)
     };
 
-    let construction = match previous {
-        Some((was_apartment, total)) if was_apartment == apartment => total,
-        _ => {
+    let cached =
+        previous.and_then(|(was_apartment, total)| (was_apartment == apartment).then_some(total));
+    let construction = if rooms.private_only {
+        // Even on a cache hit the objects may have changed rooms.
+        structure::amount(id, &rooms, apartment, &mut items, cached)
+    } else {
+        cached.unwrap_or_else(|| {
             let land_cost = if apartment {
                 0
             } else {
                 land::value(dimensions, land::installed_rate())
             };
-            land_cost.wrapping_add(structure::amount(id, &rooms, apartment, &items))
-        }
+            land_cost.wrapping_add(structure::amount(id, &rooms, apartment, &mut items, None))
+        })
     };
     let totals = Totals {
         construction,
@@ -332,6 +351,8 @@ mod tests {
             },
             key: None,
             room: Some(room),
+            local: None,
+            private: None,
             scripted: false,
             count: 1,
         }

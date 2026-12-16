@@ -109,6 +109,12 @@ impl NativeObjects {
         self.change_visibility(guid, OWN, shown)
     }
 
+    /// The scene gate controls editor-only models independently of the
+    /// object's own visibility. Children inherit the parent's own gates.
+    pub fn set_scene_visible(&mut self, guid: u64, shown: bool) -> bool {
+        self.change_visibility(guid, SCENE, shown)
+    }
+
     /// Recheck the immediate Transform parent. Missing VisualState on the
     /// parent opens this gate, even when a more distant ancestor is hidden.
     pub fn reset_parent_visibility(&mut self, guid: u64) -> bool {
