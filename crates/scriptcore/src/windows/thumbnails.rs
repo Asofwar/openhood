@@ -371,6 +371,11 @@ pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Resu
     if let Some(value) = save_resource_scope::with_resource(&key, &read)? {
         return Ok(Some(value));
     }
+    if key.type_id == super::BUILT_IMAGE_TYPE {
+        if let Some(data) = crate::download_content::featured::thumbnail(key)? {
+            return read(&data).map(Some);
+        }
+    }
     if key.type_id & !3 == 0x5437_2470 {
         if let Some(data) = crate::download_content::travel::read_sim(&key) {
             return read(&data).map(Some);

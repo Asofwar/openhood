@@ -65,6 +65,21 @@ fn metadata_keeps_all_64_bits_and_separate_output_columns() {
 }
 
 #[test]
+fn thumbnail_requires_the_exact_preset_on_the_named_product() {
+    let key = Tgi {
+        type_id: 0x0cc0_ec90,
+        group: 0x0123_4567,
+        instance: 0x1_0000_0008,
+    };
+    let mut product = item(key.instance, 1, 1);
+    product["presets"] = json!([key.to_string()]);
+    let data = catalog(vec![product]);
+    assert!(data.has_preset(key));
+    assert!(!data.has_preset(Tgi { group: 9, ..key }));
+    assert!(!data.has_preset(Tgi { instance: 8, ..key }));
+}
+
+#[test]
 fn duplicate_keys_and_malformed_presets_reject_the_entire_update() {
     assert!(
         serde_json::from_value::<Catalog>(snapshot(vec![item(8, 1, 0), item(8, 2, 0)])).is_err()

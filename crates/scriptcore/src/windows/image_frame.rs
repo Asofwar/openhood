@@ -524,6 +524,7 @@ pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option
     }
     if !FACTORY_IMAGE_TYPES.contains(&key.type_id)
         && !super::READER_IMAGE_TYPES.contains(&(key.type_id & !3))
+        && key.type_id != super::BUILT_IMAGE_TYPE
         && super::hit_mask_type(key.type_id) != Some(true)
     {
         return Ok(None);

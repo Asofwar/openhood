@@ -86,6 +86,8 @@ internal static class PInvokeRedirectTests
         CheckWideStringResult("UIManager", "UIManager_GetSaveGameMetadataImpl", 3);
         CheckWideStringResult("UIManager", "UIManager_GetCustomMusicInfoImpl", 1);
         CheckWideStringResult("UIManager", "UIManager_ComboBoxGetValueImpl", 2);
+        CheckWideStringResult("UserToolUtils", "UserToolUtils_FeaturedItemGenericImpl", 9);
+        CheckStorefrontArrays();
         CheckWideStringResult("CASUtils", "CASUtils_FacialBlendGetNameImpl", 1);
         CheckWideStringResult("CASUtils", "CASUtils_SimOutfitGetPartPresetImpl", 2);
         CheckWideStringResult("DownloadContent", "DownloadContent_GetExportBinPackageNamesImpl", 0);
@@ -114,6 +116,74 @@ internal static class PInvokeRedirectTests
         CheckRoadPlacesBuffer();
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
+    }
+
+    private static void CheckStorefrontArrays()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var owner = new TypeDefinition("ScriptCore", "UserToolUtils",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            var variant = new TypeDefinition("ScriptCore", "StringFromVariantMarshaler",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(owner);
+            module.Types.Add(variant);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var u = module.TypeSystem.UInt32;
+            var wide = module.TypeSystem.UInt64;
+            var b = module.TypeSystem.Boolean;
+            Action<string, TypeReference, TypeReference[]> add = (name, result, args) =>
+            {
+                var method = new MethodDefinition(name, Mono.Cecil.MethodAttributes.Static
+                    | Mono.Cecil.MethodAttributes.PInvokeImpl, new ArrayType(result));
+                method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl,
+                    "UserToolUtils_" + name + "Impl", native);
+                foreach (var arg in args)
+                    method.Parameters.Add(new ParameterDefinition(arg));
+                method.MethodReturnType.MarshalInfo = new CustomMarshalInfo { ManagedType = variant };
+                method.MethodReturnType.HasFieldMarshal = true;
+                owner.Methods.Add(method);
+            };
+            add("GetFeaturedCASItemsListFiltered", wide, new[] { u, u, u, u, b });
+            add("GetFeaturedItemsListFiltered", wide, new[] { u, u, wide, wide, wide, wide, u, u });
+            add("GetFeaturedItemsList", wide, new[] { u });
+            add("GetFeaturedMainMenuItemsList", wide, new TypeReference[0]);
+            add("GetTNSFeatureItem", wide, new TypeReference[0]);
+            add("GetTNSListFeatureItems", wide, new TypeReference[0]);
+            add("GetMoodletEffectTextIds", u, new[] { u, wide, u });
+            add("GetMoodletEffectTextValues", u, new[] { u, wide, u });
+            fixture.Write(image);
+            var aliases = new StringBuilder();
+            foreach (var method in owner.Methods)
+                aliases.Append("ScriptCore\t").Append(method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture))
+                    .Append("\toh_").Append(method.Name).Append('\n');
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(aliases.ToString()));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "featured and moodlet aliases consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                foreach (var method in output.MainModule.GetType("ScriptCore.UserToolUtils").Methods)
+                {
+                    var info = method.MethodReturnType.MarshalInfo as CustomMarshalInfo;
+                    var cookie = method.ReturnType.FullName == "System.UInt64[]" ? "featured-items" : string.Empty;
+                    Require(info != null && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName
+                        && (info.Cookie ?? string.Empty) == cookie && method.PInvokeInfo.EntryPoint == "oh_" + method.Name,
+                        "storefront array ABI " + method.Name);
+                }
+            }
+        }
+        var reader = SlotNamesMarshaler.GetInstance("featured-items");
+        var buffer = Marshal.AllocCoTaskMem(3 * sizeof(int));
+        Marshal.Copy(new[] { 2, -1, int.MinValue }, 0, buffer, 3);
+        var ids = (ulong[])reader.MarshalNativeToManaged(buffer);
+        Require(ids.Length == 1 && ids[0] == 0x80000000FFFFFFFFUL, "full featured IDs");
+        var empty = Marshal.AllocCoTaskMem(sizeof(int));
+        Marshal.WriteInt32(empty, 0);
+        Require(((ulong[])reader.MarshalNativeToManaged(empty)).Length == 0, "empty featured list");
     }
 
     private static void CheckCameraFollowEvent()

@@ -2837,7 +2837,15 @@ pub(crate) fn load_ui_image(instance: u64, group: u32, type_id: u32) -> Option<u
         return image_handle(instance, group, type_id, false);
     }
     if type_id == BUILT_IMAGE_TYPE {
-        return None;
+        let key = Tgi {
+            type_id,
+            group,
+            instance,
+        };
+        if crate::download_content::featured::thumbnail_path(key).is_none() {
+            return Some(0);
+        }
+        return lock(&WINDOWS).register_image(ImageObject::from_key(key, false));
     }
     Some(0)
 }
@@ -4746,7 +4754,7 @@ mod tests {
     #[test]
     fn only_image_types_with_a_reader_load_images() {
         assert_eq!(load_ui_image(1, 0, 0x1234_5678), Some(0));
-        assert_eq!(load_ui_image(1, 0, BUILT_IMAGE_TYPE), None);
+        assert_eq!(load_ui_image(1, 0, BUILT_IMAGE_TYPE), Some(0));
         assert_eq!(load_ui_hit_mask(1, 0, 0x2f7d_0032), Some(0));
         assert_eq!(load_ui_hit_mask(1, 0, u32::MAX), None);
         // Without the game lookup the resource cannot be checked.

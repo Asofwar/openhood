@@ -44,6 +44,10 @@ pub(crate) fn single_first() -> i8 {
     i8::from(catalog(|store| store.single_first()).unwrap_or(false))
 }
 
+pub(crate) fn has_preset(key: Tgi) -> bool {
+    catalog(|store| store.has_preset(key)).unwrap_or(false)
+}
+
 pub(crate) fn viewed(id: u64) {
     catalog(|store| store.viewed(id));
 }
@@ -64,20 +68,22 @@ pub(crate) enum Request {
     MainMenuUpdate,
 }
 
-pub(crate) fn request(id: u64, action: Request) {
-    // Copy the offer under the lock. A synchronous provider may immediately
-    // reenter oh_online_snapshot_v1. Never debit points or install content here.
-    let Some(args) = catalog(|store| {
+impl Request {
+    fn message(self, store: &Catalog, id: u64) -> Option<(&'static str, serde_json::Value)> {
         let (ofb, price) = store.service_item(id)?;
-        Some(match action {
+        Some(match self {
             Request::Purchase => ("store_featured_purchase_request", json!([ofb, price])),
             Request::MainMenuUpdate => ("store_main_menu_update", json!([ofb])),
         })
-    })
-    .flatten() else {
-        return;
-    };
-    dispatch(args.0, args.1);
+    }
+}
+
+pub(crate) fn request(id: u64, action: Request) {
+    // Copy the offer under the lock. A synchronous provider may immediately
+    // reenter oh_online_snapshot_v1. Never debit points or install content here.
+    if let Some((op, args)) = catalog(|store| action.message(store, id)).flatten() {
+        dispatch(op, args);
+    }
 }
 
 /// # Safety
@@ -87,7 +93,7 @@ pub(crate) unsafe fn generic(
     id: u64,
     operation: u32,
     index: u32,
-    [word, instance, group, type_id, member]: [*mut c_void; 5],
+    outputs: [*mut c_void; 5],
 ) -> *mut c_void {
     let state = lock();
     let Some(property) = state
@@ -98,6 +104,14 @@ pub(crate) unsafe fn generic(
     else {
         return null_mut();
     };
+    // SAFETY: the original managed references are forwarded without conversion.
+    unsafe { write_property(property, outputs) }
+}
+
+unsafe fn write_property(
+    property: Property<'_>,
+    [word, instance, group, type_id, member]: [*mut c_void; 5],
+) -> *mut c_void {
     let write_key = |key: Tgi| {
         // SAFETY: the caller guarantees pinned scalar references.
         unsafe {
@@ -126,4 +140,58 @@ pub(crate) unsafe fn generic(
         }
     }
     null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_uses_the_offer_identifier_and_current_price_without_debiting() {
+        let store: Catalog = serde_json::from_value(json!({
+            "balance": 15, "views_per_cycle": 5, "cas_set_limit": 4,
+            "tns_skip": 7, "tns_single_limit": 1, "tns_first": 0,
+            "items": [{"id":8,"kind":5,"price":12,"score":1,"ofb_id":"offer-X"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            Request::Purchase.message(&store, 8),
+            Some(("store_featured_purchase_request", json!(["offer-X", 12])))
+        );
+        assert_eq!(
+            Request::MainMenuUpdate.message(&store, 8),
+            Some(("store_main_menu_update", json!(["offer-X"])))
+        );
+        assert!(Request::Purchase.message(&store, 9).is_none());
+        assert_eq!(store.balance(true), 15);
+        assert_eq!(store.list(List::MainMenu), [8]);
+    }
+
+    #[test]
+    fn property_changes_only_the_documented_byrefs() {
+        let mut word = 1u32;
+        let mut instance = 2u64;
+        let mut group = 3u32;
+        let mut kind = 4u32;
+        let mut member = 5u64;
+        let mut outputs = [
+            std::ptr::from_mut(&mut word).cast(),
+            std::ptr::from_mut(&mut instance).cast(),
+            std::ptr::from_mut(&mut group).cast(),
+            std::ptr::from_mut(&mut kind).cast(),
+            std::ptr::from_mut(&mut member).cast(),
+        ];
+        // SAFETY: all slots point to the local scalar of the declared type.
+        unsafe { write_property(Property::Pair([7, 8]), outputs) };
+        assert_eq!((word, instance, group, kind, member), (7, 2, 3, 8, 5));
+        outputs[1] = null_mut();
+        let key = Tgi {
+            type_id: 0,
+            group: 1,
+            instance: 2,
+        };
+        // SAFETY: a null byref explicitly tests the incomplete output path.
+        unsafe { write_property(Property::World(44, key), outputs) };
+        assert_eq!((word, instance, group, kind, member), (7, 2, 3, 8, 5));
+    }
 }

@@ -52,6 +52,18 @@ struct World {
 }
 
 #[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct Preset(Tgi);
+
+impl TryFrom<String> for Preset {
+    type Error = oh_dbpf::TgiParseError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse().map(Self)
+    }
+}
+
+#[derive(Deserialize)]
 struct Item {
     id: u64,
     kind: u32,
@@ -71,7 +83,7 @@ struct Item {
     #[serde(default)]
     on_sale: bool,
     #[serde(default)]
-    presets: Vec<String>,
+    presets: Vec<Preset>,
     #[serde(default)]
     icon: [u32; 2],
     #[serde(default)]
@@ -115,7 +127,6 @@ impl TryFrom<Feed> for Catalog {
                 || item.kind > 6
                 || item.ofb_id.is_empty()
                 || item.ofb_id.contains('\0')
-                || item.presets.iter().any(|s| s.parse::<Tgi>().is_err())
             {
                 return Err("invalid featured item");
             }
@@ -134,7 +145,7 @@ impl TryFrom<Feed> for Catalog {
 // An absent member is not an assertion of ownership.
 fn hide_owned_sets(items: &mut [Item]) {
     let mut parents: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-    let mut remaining = vec![0; items.len()];
+    let mut remaining = vec![0usize; items.len()];
     let mut pending = VecDeque::new();
     for (index, item) in items.iter().enumerate() {
         if item.owned {
@@ -315,6 +326,11 @@ impl Catalog {
         }
     }
 
+    pub(crate) fn has_preset(&self, key: Tgi) -> bool {
+        self.item(key.instance)
+            .is_some_and(|item| item.presets.iter().any(|preset| preset.0 == key))
+    }
+
     pub(crate) fn service_item(&self, id: u64) -> Option<(&str, u32)> {
         let item = self.item(id)?;
         Some((&item.ofb_id, item.price))
@@ -374,7 +390,7 @@ impl Catalog {
             5 => Key(item
                 .presets
                 .get(index)
-                .and_then(|key| key.parse().ok())
+                .map(|preset| preset.0)
                 .unwrap_or(Tgi {
                     type_id: 0,
                     group: 0,
