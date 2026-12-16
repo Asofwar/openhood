@@ -115,12 +115,30 @@ fn design(key: Tgi, data: &[u8]) -> Result<Option<Raster>> {
 }
 
 fn product(target: Target) -> Option<Scene> {
+    product_scene(target.source, target.geometry, target.material, None)
+}
+
+/// A design-mode export already owns its live atlas. The catalog supplies
+/// geometry and the camera, even before that design has a saved preset id.
+pub(crate) fn design_scene(source: Tgi, raster: Raster) -> Option<Scene> {
+    product_scene(source, 0, 0, Some(raster))
+}
+
+fn product_scene(
+    source: Tgi,
+    geometry: u32,
+    material: u32,
+    raster: Option<Raster>,
+) -> Option<Scene> {
     use oh_formats::audio_tuning::name_hash;
 
-    let source = target.source;
+    let surface = |data: &[u8]| match raster {
+        Some(atlas) => Some(Some(atlas)),
+        None => design(source, data).ok(),
+    };
     let mut scene = Scene {
-        geometry_id: if target.geometry != 0 {
-            target.geometry
+        geometry_id: if geometry != 0 {
+            geometry
         } else {
             name_hash(match source.type_id {
                 objd::build::FENCE => "thumbnailfence",
@@ -128,15 +146,20 @@ fn product(target: Target) -> Option<Scene> {
                 _ => "thumbnail",
             })
         },
-        material_id: target.material,
+        material_id: material,
         ..Default::default()
     };
     let model = match source.type_id {
         types::MODL => source,
         types::OBJD => {
             let data = saved_or_catalog(catalog_key(source)).ok()??;
-            scene.object_design = design(source, &data).ok()?;
+            scene.object_design = surface(&data)?;
             source
+        }
+        oh_formats::catalog_foundation::TYPE => {
+            let data = saved_or_catalog(catalog_key(source)).ok()??;
+            scene.object_design = surface(&data)?;
+            objd::build::stilt_proxy(&data).ok()?
         }
         objd::build::FENCE | objd::build::FIREPLACE => {
             let data = saved_or_catalog(catalog_key(source)).ok()??;
@@ -147,7 +170,7 @@ fn product(target: Target) -> Option<Scene> {
                 } else {
                     "DefaultFence"
                 }));
-                scene.object_design = design(source, &data).ok()?;
+                scene.object_design = surface(&data)?;
             }
             objd::build::preview_model(source.type_id, &data).ok()??
         }
@@ -155,14 +178,14 @@ fn product(target: Target) -> Option<Scene> {
             let data = saved_or_catalog(catalog_key(source)).ok()??;
             let model = objd::parse_modular_models(source.type_id, &data).ok()?;
             scene.camera = Some(name_hash("DefaultStairs"));
-            scene.object_design = design(source, &data).ok()?;
+            scene.object_design = surface(&data)?;
             model.tile?
         }
         catalog_wall::FINISH_TYPE => {
             let data = saved_or_catalog(catalog_key(source)).ok()??;
             let finish = objd::finish_product(&data).ok()?;
             scene.camera = Some(name_hash("DefaultPattern"));
-            scene.object_design = design(source, &data).ok()?;
+            scene.object_design = surface(&data)?;
             finish.model_link.filter(|key| key.type_id == types::VPXY)?
         }
         _ => return None,
