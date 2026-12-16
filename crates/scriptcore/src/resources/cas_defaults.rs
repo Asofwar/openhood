@@ -39,34 +39,37 @@ impl Defaults {
         lookup: impl Fn(Tgi) -> Option<(u32, u32)>,
     ) -> Option<Tgi> {
         let requested = ags & AGE_GENDER;
-        for category in [category, 2, 0] {
-            // Categories and body types are shifted/combined as full words.
-            let pattern = (((requested << 8) | category) << 8) | body_type;
-            let upper = pattern >> 16;
-            if let Some(&(_, key)) = self.0.iter().find(|&&(stored, _)| {
-                pattern == u32::MAX
-                    || (stored >> 16) & upper == upper && (stored as u16) == (pattern as u16)
-            }) {
-                return Some(key);
-            }
-            // This pass checks the actual CASP and ignores the packed category.
-            // Stripping the requested species above selects the human default.
-            for &(_, key) in &self.0 {
-                let catalog_key = Tgi {
-                    group: key.group & 0xff00_0000,
-                    ..key
-                };
-                if let Some((flags, slot)) = lookup(catalog_key) {
-                    if flags & requested == requested
-                        && matches!(flags & 0xcf00, 0 | 0x100)
-                        && slot == body_type
-                    {
-                        return Some(key);
-                    }
-                }
-            }
+        [category, 2, 0]
+            .into_iter()
+            .find_map(|category| self.thumbnail(requested, category, body_type, &lookup))
+    }
+
+    /// One lookup with the caller's full flags, preserving the original
+    /// group on success even when a catalog probe masks its low bytes.
+    pub(super) fn thumbnail(
+        &self,
+        ags: u32,
+        category: u32,
+        body_type: u32,
+        lookup: impl Fn(Tgi) -> Option<(u32, u32)>,
+    ) -> Option<Tgi> {
+        use super::cas_catalog::species;
+        let pattern = (((ags << 8) | category) << 8) | body_type;
+        let upper = pattern >> 16;
+        if let Some(&(_, key)) = self.0.iter().find(|&&(stored, _)| {
+            pattern == u32::MAX
+                || (stored >> 16) & upper == upper && (stored as u16) == (pattern as u16)
+        }) {
+            return Some(key);
         }
-        None
+        self.0.iter().find_map(|&(_, key)| {
+            let (flags, slot) = lookup(Tgi {
+                group: key.group & 0xff00_0000,
+                ..key
+            })?;
+            (ags & AGE_GENDER & !flags == 0 && species(flags) == species(ags) && slot == body_type)
+                .then_some(key)
+        })
     }
 }
 
@@ -224,6 +227,25 @@ mod tests {
         assert_eq!(
             defaults.preferred(0x1020, 0x1004, 7, |_| panic!()),
             Some(part(2))
+        );
+    }
+
+    #[test]
+    fn direct_thumbnail_keeps_species_and_never_retries_everyday() {
+        let defaults = Defaults(vec![(0x1008_0205, part(1)), (0x1408_0605, part(2))]);
+        assert_eq!(
+            defaults.thumbnail(0x1408, 6, 5, |_| panic!()),
+            Some(part(2))
+        );
+        assert_eq!(defaults.thumbnail(0x1008, 4, 5, |_| None), None);
+        let key = defaults.thumbnail(0x1408, 2, 5, |key| {
+            assert_eq!(key.group, 0x4800_0000);
+            Some((if key.instance == 1 { 0x1008 } else { 0x1408 }, 5))
+        });
+        assert_eq!(key, Some(part(2)));
+        assert_eq!(
+            defaults.thumbnail(u32::MAX, u32::MAX, u32::MAX, |_| panic!()),
+            Some(part(1))
         );
     }
 

@@ -136,7 +136,7 @@ struct Request {
     categories: u32,
 }
 
-fn species(ages: u32) -> u32 {
+pub(super) fn species(ages: u32) -> u32 {
     match ages & SPECIES {
         0 => HUMAN,
         other => other,
@@ -233,14 +233,26 @@ impl Catalog {
     }
 }
 
+fn defaults() -> Option<&'static super::cas_defaults::Defaults> {
+    static DEFAULTS: OnceLock<super::cas_defaults::Defaults> = OnceLock::new();
+    let vfs = player_vfs().ok()?;
+    Some(DEFAULTS.get_or_init(|| super::cas_defaults::Defaults::read(vfs)))
+}
+
+pub(crate) fn thumbnail_cas_part(ages: u32, category: u32, body: u32) -> [u8; 16] {
+    managed_key_bytes(defaults().and_then(|defaults| {
+        defaults.thumbnail(ages, category, body, |key| {
+            installed()?.find(key).map(|part| (part.ages, part.body))
+        })
+    }))
+}
+
 pub(crate) fn select_cas_part(ages: u32, category: u32, body: u32, random: bool) -> [u8; 72] {
     let Some(catalog) = installed() else {
         return [0; 72];
     };
     if !random {
-        static DEFAULTS: OnceLock<super::cas_defaults::Defaults> = OnceLock::new();
-        if let Ok(vfs) = player_vfs() {
-            let defaults = DEFAULTS.get_or_init(|| super::cas_defaults::Defaults::read(vfs));
+        if let Some(defaults) = defaults() {
             let key = defaults.preferred(ages, category, body, |key| {
                 catalog.find(key).map(|part| (part.ages, part.body))
             });
