@@ -1,8 +1,8 @@
 //! Resolve the two portrait color operations from the installed shader
 //! package. Keep only their small color matrices on the scene worker.
 use anyhow::{ensure, Context, Result};
-use oh_formats::audio_tuning::name_hash;
-use std::{fs, path::Path};
+use oh_formats::shader_constants::Library;
+use std::{fs::File, io::BufReader, path::Path};
 
 type Matrix = [[f32; 3]; 3];
 
@@ -23,9 +23,9 @@ impl Filters {
             _ => anyhow::bail!("unknown Sim portrait technique {technique}"),
         };
         if self.0.is_none() {
-            let data = fs::read(game.join("Game").join("Bin").join("Shaders_Win32.precomp"))
+            let data = File::open(game.join("Game").join("Bin").join("Shaders_Win32.precomp"))
                 .context("open installed portrait shader table")?;
-            self.0 = Some(matrices(&data).context("find installed portrait matrices")?);
+            self.0 = Some(matrices(data).context("find installed portrait matrices")?);
         }
         let matrix = self.0.as_ref().context("missing portrait filter")?[i];
         ensure!(rgba.len() % 4 == 0, "partial RGBA pixel in portrait");
@@ -39,58 +39,20 @@ impl Filters {
     }
 }
 
-fn word(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        bytes.get(offset..)?.get(..4)?.try_into().ok()?,
-    ))
-}
-
-fn matrices(data: &[u8]) -> Option<[Matrix; 2]> {
-    if data.get(..4)? != b"SPKG"
-        || word(data, 4)? != 2
-        || data.get(8..12)? != b"SHDB"
-        || data.get(16..20)? != b"LINK"
-    {
-        return None;
-    }
-    let end = 16usize.checked_add(word(data, 12)? as usize)?;
-    if data.get(end..)?.get(..4)? != b"SMDB" {
-        return None;
-    }
-    let mut links = data.get(24..end)?;
-    let count = word(data, 20)? as usize;
-    if count > links.len() / 15 {
-        return None;
-    }
-    let mut programs = Vec::with_capacity(count);
-    for _ in 0..count {
-        let size = word(links, 3)? as usize;
-        let row = links.get(7..)?.get(..size)?;
-        programs.push(row);
-        links = links.get(7 + size..)?;
-    }
-    let mut wanted = [None, None];
-    let hashes = ["CreateThumbnailR2Grey", "CreateThumbnailR2Sepia"].map(name_hash);
-    for (i, &b) in data.iter().enumerate().skip(end) {
-        if b != b'T' || !data[i..].starts_with(b"TECH") {
-            continue;
+fn matrices(file: File) -> Option<[Matrix; 2]> {
+    let mut library = Library::open(BufReader::with_capacity(64 * 1024, file))?;
+    let mut fields = |name: &str| {
+        let pass = library.find("CreateThumbnail", None, Some(name))?;
+        let mut params = [None; 5];
+        for (register, value) in library.pixel(pass)? {
+            if let Some(slot) = params.get_mut(register as usize) {
+                *slot = Some(value);
+            }
         }
-        let record = &data[i..];
-        let hash = word(record, 4)?;
-        let Some(index) = hashes.iter().position(|h| *h == hash) else {
-            continue;
-        };
-        if word(record, 8)? != 1 || record.get(12..16)? != b"PASS" {
-            continue;
-        }
-        let slot = (word(record, 28)? as usize).checked_sub(1)?;
-        wanted[index] = Some(constants(programs.get(slot)?)?);
-        if wanted.iter().all(Option::is_some) {
-            break;
-        }
-    }
-    let grey = wanted[0]?[1]?;
-    let sepia = wanted[1]?;
+        Some(params)
+    };
+    let grey = fields("CreateThumbnailR2Grey")?[1]?;
+    let sepia = fields("CreateThumbnailR2Sepia")?;
     let [g0, r0, b0, g1] = sepia[2]?;
     let [r1, b1, g2, r2] = sepia[3]?;
     let b2 = sepia[4]?[0];
@@ -98,44 +60,6 @@ fn matrices(data: &[u8]) -> Option<[Matrix; 2]> {
         [[grey[0], grey[1], grey[2]]; 3],
         [[r0, g0, b0], [r1, g1, b1], [r2, g2, b2]],
     ])
-}
-
-/// Extract only the needed float definitions. Skip unrelated instructions
-/// and comments using their declared word counts.
-fn constants(program: &[u8]) -> Option<[Option<[f32; 4]>; 5]> {
-    if program.get(..4)? != b"PSHD" || word(program, 4)? as usize != program.len().checked_sub(8)? {
-        return None;
-    }
-    let mut fields = [None; 5];
-    let mut rest = program.get(12..)?;
-    loop {
-        let header = word(rest, 0)?;
-        let code = header & 65535;
-        if code == 65535 {
-            return Some(fields);
-        }
-        let count = if code == 65534 {
-            header >> 16
-        } else {
-            (header >> 24) & 15
-        } as usize;
-        let length = 4 * (count + 1);
-        let instruction = rest.get(..length)?;
-        if code == 81 && count == 5 {
-            let index = (word(instruction, 4)? & 2047) as usize;
-            if let Some(slot) = fields.get_mut(index) {
-                let mut values = [0.; 4];
-                for (i, v) in values.iter_mut().enumerate() {
-                    *v = f32::from_bits(word(instruction, 8 + 4 * i)?);
-                    if !v.is_finite() {
-                        return None;
-                    }
-                }
-                *slot = Some(values)
-            }
-        }
-        rest = rest.get(length..)?;
-    }
 }
 
 #[cfg(test)]

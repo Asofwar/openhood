@@ -67,6 +67,8 @@ pub mod save_metadata;
 pub mod save_native;
 /// Persisted script object records and their class table.
 pub mod save_objects;
+/// Linked shader parameters and float definitions from installed SPKG data.
+pub mod shader_constants;
 pub mod slots;
 /// SpeedTree metadata and authored billboards.
 pub mod speedtree;
