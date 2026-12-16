@@ -19,6 +19,8 @@ pub(crate) struct PortalEdits {
 
 #[derive(Default)]
 pub(super) struct LotEdits {
+    #[cfg(native_stubs)]
+    pub(super) entrance: Entrance,
     pub(super) dirty_areas: std::collections::BTreeSet<u16>,
     pub(super) rebuilt: Option<Box<super::planner::connectivity::LotConnectivity>>,
     /// Kept in order because removal swaps in the last portal.
@@ -26,6 +28,47 @@ pub(super) struct LotEdits {
     /// Only the last cost assigned to each saved owner matters.
     pub(super) costs: BTreeMap<u64, f32>,
     pub(super) permissions: BTreeMap<u64, u64>,
+}
+
+/// Door ownership survives a portal index change. A zero owner explicitly
+/// clears a choice, whereas None retains the saved selection.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Entrance {
+    pub(crate) point: [f32; 3],
+    pub(crate) enabled: bool,
+    pub(crate) refresh_boundary: bool,
+    doors: [Option<u64>; 2],
+}
+
+#[cfg(native_stubs)]
+impl Entrance {
+    pub(crate) fn select(&mut self, mode: u32, owner: u64) -> bool {
+        let slot = match mode {
+            1 => 1,
+            2 => 0,
+            _ => return false,
+        };
+        self.doors[slot] = Some(owner);
+        if owner != 0 {
+            self.enabled = false;
+        }
+        true
+    }
+
+    pub(crate) fn apply(&self, lot: &mut super::planner::connectivity::LotConnectivity) {
+        for (slot, owner) in self.doors.iter().enumerate() {
+            let Some(owner) = owner else {
+                continue;
+            };
+            lot.front_doors[slot] = lot
+                .portal_list
+                .iter()
+                .position(|p| *owner != 0 && p.owner == *owner)
+                .and_then(|index| i32::try_from(index).ok())
+                .unwrap_or(-1);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +89,28 @@ pub(super) struct AddedPortal {
 }
 
 impl PortalEdits {
+    #[cfg(native_stubs)]
+    pub(crate) fn entrance(&self, lot: u64) -> Entrance {
+        self.lots.get(&lot).map(|v| v.entrance).unwrap_or_default()
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn set_entrance(&mut self, lot: u64, entrance: Entrance) {
+        let edits = self.lots.entry(lot).or_default();
+        edits.entrance = entrance;
+        edits.rebuilt = None;
+    }
+
+    /// Retain a completed boundary update without ending a build session.
+    #[cfg(native_stubs)]
+    pub(crate) fn cache_entrance(
+        &mut self,
+        lot: u64,
+        current: super::planner::connectivity::LotConnectivity,
+    ) {
+        self.lots.entry(lot).or_default().rebuilt = Some(Box::new(current));
+    }
+
     pub(crate) fn mode(&mut self, editing: bool, active: u64) {
         if editing {
             self.editing.get_or_insert(active);

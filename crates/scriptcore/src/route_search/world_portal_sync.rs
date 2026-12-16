@@ -39,12 +39,18 @@ impl super::world::SavedSearchWorld<'_> {
                     current.main_entrance = lot.main_entrance;
                     continue;
                 }
-                if replay(lot, edits, changes, |node| {
+                let structural = replay(lot, edits, changes, |node| {
                     self.grids(*id)?.portal_area(node)
-                })? {
+                })?;
+                changes.entrance.apply(lot);
+                if structural || changes.entrance.refresh_boundary {
                     let view = self.lot_portals(*id, None).ok_or(Unsupported)?;
-                    if !view.rebuild(lot)? {
-                        return Err(Unsupported);
+                    if structural {
+                        if !view.rebuild(lot)? {
+                            return Err(Unsupported);
+                        }
+                    } else {
+                        view.refresh_entrance(lot)?;
                     }
                     current.main_entrance = lot.main_entrance;
                 }

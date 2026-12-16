@@ -16,6 +16,8 @@ pub struct WorldHeightmap {
     height_scale: f32,
     spacing: f32,
     samples: Vec<u16>,
+    expanded: Option<Vec<f32>>,
+    keep_loaded: bool,
 }
 
 /// Failure to decode the supported world heightmap format.
@@ -68,7 +70,33 @@ impl WorldHeightmap {
             height_scale,
             spacing,
             samples,
+            expanded: None,
+            keep_loaded: false,
         })
+    }
+
+    /// Prepare height samples for repeated ground and routing queries. Keep
+    /// the scale outside interpolation so both representations round alike.
+    pub fn load_related(&mut self, keep_loaded: bool) {
+        if self.expanded.is_none() {
+            self.expanded = Some(self.samples.iter().copied().map(f32::from).collect());
+        }
+        self.keep_loaded |= keep_loaded;
+    }
+
+    /// A retained grid survives ordinary releases, even after a nested load.
+    pub fn unload_related(&mut self, force: bool) {
+        if force || !self.keep_loaded {
+            self.keep_loaded = false;
+            self.expanded = None;
+        }
+    }
+
+    fn sample(&self, index: usize) -> f32 {
+        match &self.expanded {
+            Some(values) => values[index],
+            None => f32::from(self.samples[index]),
+        }
     }
 
     /// Number of stored sample columns and rows, including the final boundary.
@@ -94,7 +122,7 @@ impl WorldHeightmap {
         let (column, dx) = locate(x, width)?;
         let (row, dz) = locate(z, depth)?;
         let i = row * width + column;
-        let sample = |offset| f32::from(self.samples[i + offset]);
+        let sample = |offset| self.sample(i + offset);
         let near = sample(0);
         let far = sample(width + 1);
         let (rise_x, rise_z) = if dz >= dx {
@@ -123,7 +151,7 @@ impl WorldHeightmap {
         let next_row = (row + 1).min(depth - 1);
         let horizontal = (x - column as f64) as f32;
         let vertical = (z - row as f64) as f32;
-        let sample = |column, row| f32::from(self.samples[row * width + column]);
+        let sample = |column, row| self.sample(row * width + column);
         let interpolate = |a, b, fraction| a + (b - a) * fraction;
         let top = interpolate(sample(column, row), sample(next_column, row), horizontal);
         let bottom = interpolate(
@@ -148,6 +176,24 @@ mod tests {
             bytes.extend(sample.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn pinned_samples_survive_a_nested_load_until_forced_release() {
+        let mut map = WorldHeightmap::parse(&fixture()).unwrap();
+        let read = |m: &WorldHeightmap| (m.routing_height(0.2, 0.3), m.sample_height(0.1, 0.6));
+        let expected = read(&map);
+        map.load_related(true);
+        map.load_related(false);
+        map.unload_related(false);
+        assert!(map.expanded.is_some());
+        assert_eq!(read(&map), expected);
+        map.unload_related(true);
+        assert!(map.expanded.is_none());
+        map.load_related(false);
+        map.unload_related(false);
+        assert!(map.expanded.is_none());
+        assert_eq!(read(&map), expected);
     }
 
     #[test]

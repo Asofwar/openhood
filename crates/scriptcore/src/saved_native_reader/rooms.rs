@@ -1,6 +1,7 @@
 //! Queries on a mounted lot's portal tables and room grids.
 
 pub(crate) mod build;
+pub(crate) mod entrance;
 pub(crate) mod features;
 mod finishes;
 mod information;

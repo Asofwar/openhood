@@ -3249,7 +3249,11 @@ pub(crate) fn lot_main_entrance(lot: u64) -> Option<[f32; 3]> {
         record_unimplemented(ENTRY);
         return None;
     };
-    let ([x, z], level) = routing.main_entrance(lot)?;
+    let ([x, z], level) = if reader.portal_edits.entrance(lot).refresh_boundary {
+        rooms::entrance::boundary(reader, package.as_deref()?, lot)?
+    } else {
+        routing.main_entrance(lot)?
+    };
     let height = if level == 0 {
         package
             .as_deref()

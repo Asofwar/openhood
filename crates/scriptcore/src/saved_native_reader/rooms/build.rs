@@ -10,6 +10,20 @@ use oh_formats::{
 use super::{query, resource, Lot, LotView};
 use crate::{route_search::world_lot::LotPoint, save_handles::WALL_QUERY_GRAPH_GROUP};
 
+pub(crate) fn height_data(load: bool, flag: bool) {
+    let Ok(mut readers) = super::READERS.lock() else {
+        return;
+    };
+    let Some(world) = readers.active.as_mut().and_then(|r| r.routing.as_mut()) else {
+        return;
+    };
+    if load {
+        world.heightmap.load_related(flag);
+    } else {
+        world.heightmap.unload_related(flag);
+    }
+}
+
 fn location(bytes: [u8; 12]) -> ([i32; 2], i32) {
     (
         [0, 4].map(|i| i32::from(bytes[i] as i8)),

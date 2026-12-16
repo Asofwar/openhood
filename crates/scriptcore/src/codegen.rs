@@ -705,6 +705,12 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_LoadHeightMapRelatedDataImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::rooms::build::height_data(true, _arg0 as u8 != 0)"),
+            ("ScriptCore.World", "World_LotGetEntraceTargetPointImpl") => (AbiKind::Aggregate(12), &[Scalar("u64")], "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::rooms::entrance::point(_arg0)))"),
+            ("ScriptCore.World", "World_LotIsEntranceFromTargetPointImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::rooms::entrance::uses_point(_arg0))"),
+            ("ScriptCore.World", "World_LotSetEntranceByTargetPointImpl") => (Void, &[Scalar("u64"), Scalar("i8"), AbiKind::Aggregate(12)], "crate::saved_native_reader::rooms::entrance::set_point(_arg0, _arg1 != 0, crate::native::read_vector3(_arg2.0))"),
+            ("ScriptCore.World", "World_SetLotFrontDoorImpl") => (Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("u32")], "i8::from(crate::saved_native_reader::rooms::entrance::set_front_door(_arg0, _arg1, _arg2))"),
+            ("ScriptCore.World", "World_UnloadHeightMapRelatedDataImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::rooms::build::height_data(false, _arg0 as u8 != 0)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetCollectionListImpl") => (Pointer, &[], "crate::download_content::collections::list()"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetCollectionPresetListImpl") => (Pointer, &[Scalar("u64")], "crate::download_content::collections::presets(_arg0)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_CreateNewCollectionImpl") => (Scalar("u64"), &[AbiKind::WideString, Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::download_content::collections::create(unsafe { crate::native::read_string(_arg0, usize::MAX) }, _arg1, oh_dbpf::Tgi { instance: _arg2, group: _arg3, type_id: _arg4 })"),
