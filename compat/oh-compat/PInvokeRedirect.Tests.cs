@@ -79,6 +79,7 @@ internal static class PInvokeRedirectTests
         marshaler.CleanUpNativeData(pointer);
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
         CheckXmlResult(marshaler);
+        CheckUiLocalization();
         CheckWideStringResult("CASUtils", "CASUtils_CompoundBlendGetNameImpl", 1);
         CheckWideStringResult("CASUtils", "CASUtils_PartDataGetPresetImpl", 2);
         CheckWideStringResult("UIManager", "UIManager_GetStringPropertyImpl", 2);
@@ -222,6 +223,66 @@ internal static class PInvokeRedirectTests
             && Sims3.SimIFace.CameraController.MaxZoom, "camera leaves map mode");
         Require((int)map.Invoke(null, new object[] { 4u, 0u }) == 1
             && !Sims3.SimIFace.CameraController.MaxZoom, "camera leaves normal zoom limit");
+    }
+
+    private static void CheckUiLocalization()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("UI", new Version(1, 0)), "UI.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var service = new TypeDefinition("Sims3.UI", "LocalizedStringService",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(service);
+            var variant = new TypeDefinition("Sims3.UI", "StringFromVariantMarshaler",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(variant);
+            var native = new ModuleReference("UTFConnector.dll");
+            module.ModuleReferences.Add(native);
+            var names = new[] { "GetLocalizedStringByUInt64", "GetLocalizedStringByString",
+                "GetLocalizedStringByStringKey", "ChangeLocale" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                var method = new MethodDefinition(names[i],
+                    Mono.Cecil.MethodAttributes.Static | Mono.Cecil.MethodAttributes.PInvokeImpl,
+                    i == 3 ? module.TypeSystem.Void : module.TypeSystem.String);
+                method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl,
+                    "LocalizedStringService_" + names[i], native);
+                var key = new ParameterDefinition(i == 0 ? module.TypeSystem.UInt64 : module.TypeSystem.String);
+                if (i != 0)
+                {
+                    key.MarshalInfo = new MarshalInfo(NativeType.LPWStr);
+                    key.HasFieldMarshal = true;
+                }
+                method.Parameters.Add(key);
+                method.MethodReturnType.MarshalInfo = new CustomMarshalInfo { ManagedType = variant };
+                method.MethodReturnType.HasFieldMarshal = true;
+                service.Methods.Add(method);
+            }
+            fixture.Write(image);
+            var aliases = new StringBuilder();
+            foreach (var method in service.Methods)
+                aliases.Append("UI\t").Append(method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture))
+                    .Append("\toh_").Append(method.Name).Append('\n');
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(aliases.ToString()));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "UI localization aliases consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var methods = output.MainModule.GetType("Sims3.UI.LocalizedStringService").Methods;
+                for (int i = 0; i < names.Length; i++)
+                {
+                    var method = methods[i];
+                    Require(method.PInvokeInfo.EntryPoint == "oh_" + names[i], "UI localization alias");
+                    Require(i == 0 ? method.Parameters[0].ParameterType.MetadataType == MetadataType.UInt64
+                        : method.Parameters[0].MarshalInfo.NativeType == NativeType.LPWStr, "UI key ABI");
+                    Require(i == 3 ? method.ReturnType.MetadataType == MetadataType.Void
+                        && !method.MethodReturnType.HasMarshalInfo
+                        : method.MethodReturnType.MarshalInfo.NativeType == NativeType.LPWStr, "UI result ABI");
+                }
+            }
+        }
     }
 
     private static MethodDefinition ConnectorMethod(TypeDefinition owner, ModuleReference library, string entry,

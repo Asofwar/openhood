@@ -2,30 +2,7 @@
 //! can inspect or replace them.
 
 use super::{attribute, BytesStart, Result};
-
-/// In a LAYO resource key the type and group are hexadecimal. The instance
-/// can also be written as two words with eight digits after the apostrophe.
-fn instance(key: &str) -> Option<u64> {
-    fn hex(word: &str) -> Option<u64> {
-        let word = word.trim_ascii_start();
-        let word = word
-            .strip_prefix("0x")
-            .or_else(|| word.strip_prefix("0X"))
-            .unwrap_or(word);
-        u64::from_str_radix(word, 16).ok()
-    }
-    let (kind, rest) = key.split_once(':')?;
-    let (group, instance) = rest.split_once(':')?;
-    hex(kind)?;
-    hex(group)?;
-    let instance = instance.trim_ascii_start().split(' ').next()?;
-    if let Some((high, low)) = instance.split_once('\'') {
-        let high = u32::try_from(hex(high)?).ok()?;
-        let low = u32::try_from(hex(low)?).ok().filter(|_| low.len() == 8)?;
-        return Some(u64::from(high) << 32 | u64::from(low));
-    }
-    hex(instance)
-}
+use crate::game_locale::key_instance;
 
 /// A key takes precedence even when the value is an editor preview or
 /// the localized entry is missing. Array elements carry their own type.
@@ -36,7 +13,7 @@ pub(super) fn value(
     if let Some(key) = attribute(tag, b"key")? {
         let key = quick_xml::escape::unescape(std::str::from_utf8(&key)?)?;
         let text = if attribute(tag, b"type")?.as_deref() == Some(b"string") {
-            instance(&key).map(lookup).unwrap_or_default()
+            key_instance(&key).map(lookup).unwrap_or_default()
         } else {
             String::new()
         };

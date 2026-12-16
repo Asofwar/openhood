@@ -166,14 +166,16 @@ namespace OpenHood.Compat
         private static string LowerType(Type type, MarshalAsAttribute marshal, CharSet charSet,
             bool isReturn)
         {
+            // UI.ChangeLocale declares a return marshaler even though its
+            // managed signature has no return value.
+            if (type == typeof(void) && isReturn)
+                return "void";
             if (type.IsByRef)
                 return "ptr";
             if (marshal != null && marshal.Value == UnmanagedType.CustomMarshaler)
                 return "ptr";
             if (type.IsEnum)
                 type = Enum.GetUnderlyingType(type);
-            if (type == typeof(void) && isReturn)
-                return "void";
             if (type == typeof(bool))
                 return LowerBoolean(marshal);
             // Classic Mono emits the scalar as declared. Its scalar and char

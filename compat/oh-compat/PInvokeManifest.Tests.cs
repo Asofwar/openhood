@@ -36,6 +36,10 @@ internal static class PInvokeManifestTests
     [DllImport("OtherLibrary")]
     private static extern int SkipMe();
 
+    [DllImport("UTFConnector", EntryPoint = "VoidWithMarshal")]
+    [return: MarshalAs(UnmanagedType.CustomMarshaler, MarshalTypeRef = typeof(PInvokeManifestTests))]
+    private static extern void VoidWithMarshal([MarshalAs(UnmanagedType.LPWStr)] string locale);
+
     private static void Main()
     {
         var name = typeof(PInvokeManifestTests).Assembly.GetName().Name;
@@ -46,6 +50,7 @@ internal static class PInvokeManifestTests
         Require(json, "\"module\":\"UTFConnector\"");
         Require(json, "\"entry_point\":\"Probe\",\"result\":\"i8\"");
         Require(json, "\"entry_point\":\"MakeTriple\",\"result\":\"aggregate:12\"");
+        Require(json, "\"entry_point\":\"VoidWithMarshal\",\"result\":\"void\"");
         Require(json, "\"entry_point\":\"Opaque\",\"result\":\"ptr\"");
         Require(json, "\"name\":\"text\",\"kind\":\"wstr\"");
         Require(json, "\"name\":\"text\",\"kind\":\"cstr\"");

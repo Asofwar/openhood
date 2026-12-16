@@ -61,14 +61,37 @@ struct Import {
     module: String,
     entry_point: String,
     result: Option<String>,
+    result_marshal: Option<String>,
     arguments: Vec<Argument>,
     error: Option<String>,
 }
 
 impl Import {
+    fn ui_localization(&self, common: bool) -> bool {
+        !common
+            && self.assembly == "UI"
+            && self.class == "Sims3.UI.LocalizedStringService"
+            && matches!(
+                self.entry_point.as_str(),
+                "LocalizedStringService_GetLocalizedStringByUInt64"
+                    | "LocalizedStringService_GetLocalizedStringByString"
+                    | "LocalizedStringService_GetLocalizedStringByStringKey"
+                    | "LocalizedStringService_ChangeLocale"
+            )
+    }
+
     // Only the handler lookup is shared. The original MethodDef, owner, module,
     // argument names and trace policy still describe the actual caller.
     fn binding_class(&self, common: bool) -> Option<&str> {
+        if self.ui_localization(common) {
+            return Some(match self.entry_point.as_str() {
+                "LocalizedStringService_GetLocalizedStringByUInt64"
+                | "LocalizedStringService_GetLocalizedStringByString" => {
+                    "ScriptCore.LocalizedStringService"
+                }
+                _ => self.class.as_str(),
+            });
+        }
         if self.assembly != "ScriptCore" {
             return None;
         }
@@ -219,6 +242,9 @@ impl ValidatedImport {
     }
 
     fn requires_abi_alias(&self) -> bool {
+        if self.row.ui_localization(self.trace) {
+            return true;
+        }
         self.row.binding_class(self.trace).is_some_and(|class| {
             matches!(
                 (class, self.row.entry_point.as_str()),
@@ -351,6 +377,14 @@ impl ValidatedImport {
                         "Simulator_GetSimulationObjectNameImpl"
                     )
                     | ("ScriptCore.World", "World_FindPlacesToDisembarkOnShoreline")
+                    | (
+                        "ScriptCore.LocalizedStringService",
+                        "LocalizedStringService_GetLocalizedStringByUInt64"
+                    )
+                    | (
+                        "ScriptCore.LocalizedStringService",
+                        "LocalizedStringService_GetLocalizedStringByString"
+                    )
                     | (
                         "ScriptCore.RouteManager",
                         "RouteManager_PlaceGroupSocialImpl"
@@ -804,6 +838,17 @@ impl ValidatedImport {
         }
         let result =
             AbiKind::parse(row.result.as_deref()).map_err(|error| format!("return: {error}"))?;
+        // Older manifests mistook UI's orphaned return marshal descriptor for
+        // a pointer. The MethodDef and the import both actually return void.
+        let result = if row.ui_localization(trace)
+            && row.entry_point == "LocalizedStringService_ChangeLocale"
+            && row.result_marshal.as_deref() == Some("CustomMarshaler")
+            && result == AbiKind::Pointer
+        {
+            AbiKind::Void
+        } else {
+            result
+        };
         let arguments = row
             .arguments
             .iter()
@@ -3659,6 +3704,16 @@ fn native_forwarder(
         ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedStringByUInt64") => {
             (Pointer, &[Scalar("u64")], "crate::game_locale::localized_string(_arg0)")
         }
+        ("Sims3.UI.LocalizedStringService", "LocalizedStringService_GetLocalizedStringByStringKey") => (
+            Pointer,
+            &[AbiKind::WideString],
+            "crate::game_locale::localized_string_by_key(unsafe { crate::native::read_string(_arg0, usize::MAX) })",
+        ),
+        ("Sims3.UI.LocalizedStringService", "LocalizedStringService_ChangeLocale") => (
+            Void,
+            &[AbiKind::WideString],
+            "crate::game_locale::change_locale(unsafe { crate::native::read_string(_arg0, usize::MAX) })",
+        ),
         ("ScriptCore.LocalizedStringService", "LocalizedStringService_GetLocalizedStringByString") => (
             Pointer,
             &[AbiKind::WideString],
@@ -7381,6 +7436,81 @@ mod tests {
             declaration["arguments"] = arguments;
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
             assert!(generated.rust_source.contains(call), "{entry}");
+        }
+    }
+
+    #[test]
+    fn binds_ui_localization_for_both_shared_and_standalone_symbols() {
+        for (suffix, argument, result, call, shared) in [
+            (
+                "GetLocalizedStringByString",
+                "wstr",
+                "ptr",
+                "crate::native::localized_string_by_name(",
+                true,
+            ),
+            (
+                "GetLocalizedStringByUInt64",
+                "u64",
+                "ptr",
+                "crate::game_locale::localized_string(",
+                true,
+            ),
+            (
+                "GetLocalizedStringByStringKey",
+                "wstr",
+                "ptr",
+                "crate::game_locale::localized_string_by_key(",
+                false,
+            ),
+            (
+                "ChangeLocale",
+                "wstr",
+                "void",
+                "crate::game_locale::change_locale(",
+                false,
+            ),
+        ] {
+            let entry = format!("LocalizedStringService_{suffix}");
+            let mut ui = import(0x0600_0001, "UTFConnector.dll", &entry, result);
+            ui["assembly"] = json!("UI");
+            ui["class"] = json!("Sims3.UI.LocalizedStringService");
+            ui["arguments"] = json!([{"name":"key","kind":argument}]);
+            let mut declarations = vec![ui.clone()];
+            if shared {
+                let mut common = ui.clone();
+                common["assembly"] = json!("ScriptCore");
+                common["module"] = json!("Sims3Common");
+                common["class"] = json!("ScriptCore.LocalizedStringService");
+                declarations.push(common);
+            }
+            let generated = generate_stubs(&json!(declarations).to_string()).unwrap();
+            assert_eq!(generated.aliases.len(), if shared { 2 } else { 1 });
+            let mut bodies = generated.rust_source.split("#[export_name = ").skip(1);
+            let original = bodies.next().unwrap();
+            assert!(original.contains(call), "{entry}");
+            assert_eq!(original.contains("variant::take_wide"), result == "ptr");
+            for alias in &generated.aliases {
+                let body = bodies.next().unwrap();
+                assert!(body.contains(&alias.symbol));
+                assert!(body.contains(call));
+                assert!(!body.contains("variant::take_wide"));
+                assert!(!body.contains("record_initialization_stub"));
+            }
+            if result == "void" {
+                let mut legacy = ui.clone();
+                legacy["result"] = json!("ptr");
+                assert!(generate_stubs(&json!([legacy]).to_string()).is_err());
+                legacy["result_marshal"] = json!("CustomMarshaler");
+                let corrected = generate_stubs(&json!([legacy]).to_string()).unwrap();
+                assert_eq!(corrected.rust_source, generated.rust_source);
+            }
+            let mut other = ui.clone();
+            other["assembly"] = json!("Other");
+            let absent = generate_stubs(&json!([other]).to_string()).unwrap();
+            assert!(!absent.rust_source.contains(call));
+            ui["arguments"][0]["kind"] = json!("u32");
+            assert!(generate_stubs(&json!([ui]).to_string()).is_err());
         }
     }
 

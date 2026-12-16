@@ -367,6 +367,7 @@ namespace OpenHood.Compat
                     {
                         AdjustVideoSettingsReturn(method, import);
                         AdjustUIImageResult(method, import);
+                        AdjustUiLocalization(method, import);
                         AdjustColorArrayReturn(method, import);
                         AdjustFloatArrayReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
@@ -392,9 +393,9 @@ namespace OpenHood.Compat
                         bool coverage = method.DeclaringType.FullName == "ScriptCore.World"
                             && IsEngineImportModule(import.Module.Name)
                             && import.EntryPoint == "World_GetObjectScreenCoverageData";
-                        if ((simulationKeys || coverage || (method.DeclaringType.FullName == "ScriptCore.DeviceConfig"
-                            && import.EntryPoint == "DeviceConfig_GetResolutionList"))
-                            && IsEngineImportModule(import.Module.Name))
+                        if (simulationKeys || coverage || (method.DeclaringType.FullName == "ScriptCore.DeviceConfig"
+                            && import.EntryPoint == "DeviceConfig_GetResolutionList"
+                            && IsEngineImportModule(import.Module.Name)))
                         {
                             var result = method.MethodReturnType;
                             var array = result.MarshalInfo as SafeArrayMarshalInfo;
@@ -1484,8 +1485,37 @@ namespace OpenHood.Compat
             }
         }
 
-        // Localized strings, formatted text and window properties come back
-        // through the variant marshaler, whose managed side always yields null.
+        // UI has its own working VARIANT marshaler. Calling it on the aliases'
+        // task-allocated UTF-16 buffers would read and free the wrong object.
+        private static void AdjustUiLocalization(MethodDefinition method, PInvokeInfo import)
+        {
+            if (method.Module.Assembly.Name.Name != "UI"
+                || method.DeclaringType.FullName != "Sims3.UI.LocalizedStringService"
+                || IsEngineImportModule(import.Module.Name))
+                return;
+            bool number = import.EntryPoint == "LocalizedStringService_GetLocalizedStringByUInt64";
+            bool change = import.EntryPoint == "LocalizedStringService_ChangeLocale";
+            if (!number && !change && import.EntryPoint != "LocalizedStringService_GetLocalizedStringByString"
+                && import.EntryPoint != "LocalizedStringService_GetLocalizedStringByStringKey")
+                return;
+
+            var argument = method.Parameters.Count == 1 ? method.Parameters[0] : null;
+            var result = method.MethodReturnType;
+            var variant = result.MarshalInfo as CustomMarshalInfo;
+            if (!method.IsStatic || argument == null
+                || argument.ParameterType.MetadataType != (number ? MetadataType.UInt64 : MetadataType.String)
+                || (number ? argument.HasMarshalInfo : argument.MarshalInfo == null
+                    || argument.MarshalInfo.NativeType != NativeType.LPWStr)
+                || method.ReturnType.MetadataType != (change ? MetadataType.Void : MetadataType.String)
+                || variant == null || variant.ManagedType == null
+                || variant.ManagedType.FullName != "Sims3.UI.StringFromVariantMarshaler")
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+            result.MarshalInfo = change ? null : new MarshalInfo(NativeType.LPWStr);
+            result.HasFieldMarshal = !change;
+        }
+
+        // ScriptCore's variant marshaler always yields null.
         private static void AdjustLocalizedStringReturns(ModuleDefinition module)
         {
             if (module.Assembly.Name.Name != "ScriptCore")
