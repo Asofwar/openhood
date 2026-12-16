@@ -325,6 +325,10 @@ fn read_saved_objects(id: u32) -> Result<()> {
         mount.add_travel_photos(travel)?;
     }
     save_resource_scope::set_file_name(slot.active_world_file_name());
+    match crate::world_load::metadata::for_save(slot) {
+        Ok(key) => save_resource_scope::set_world_name_key(key),
+        Err(error) => eprintln!("Cannot read the active world's localization key: {error:#}"),
+    }
     if let (Some(db), Some(name)) = (
         save_resource_scope::companions(),
         slot.active_world_file_name(),

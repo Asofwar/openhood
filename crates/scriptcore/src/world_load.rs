@@ -1,6 +1,9 @@
 //! Read-only world package indexing for the managed bootstrap.
 
 #[cfg(native_stubs)]
+pub(crate) mod metadata;
+
+#[cfg(native_stubs)]
 use std::collections::HashSet;
 use std::env;
 use std::io::{self, Write};

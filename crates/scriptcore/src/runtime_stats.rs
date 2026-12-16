@@ -38,6 +38,11 @@ pub(crate) fn single_threaded() -> i8 {
     i8::from(FRAME_OWNER.load(Relaxed) == SIM_OWNER.load(Relaxed))
 }
 
+pub(crate) fn on_frame_thread() -> bool {
+    // SAFETY: the system returns the current thread id by value.
+    FRAME_OWNER.load(Relaxed) == unsafe { GetCurrentThreadId() }
+}
+
 struct Meter(AtomicUsize);
 
 #[global_allocator]

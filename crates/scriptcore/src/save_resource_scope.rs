@@ -30,6 +30,8 @@ struct SavedWorld {
     /// manager names it (`Package::vt+0x28` without its directory).
     #[cfg_attr(not(native_stubs), allow(dead_code))]
     file_name: Option<String>,
+    #[cfg(native_stubs)]
+    name_key: Option<Arc<[u16]>>,
     /// The Sim service starts with restored outfits and owns new CAS entries.
     outfits: Arc<OnceLock<Mutex<OutfitTable>>>,
 }
@@ -119,6 +121,8 @@ pub(crate) fn mount_saved_world(
             identity,
             sky_times,
             file_name: None,
+            #[cfg(native_stubs)]
+            name_key: None,
             outfits: Arc::default(),
         });
     }
@@ -197,6 +201,19 @@ pub(crate) fn set_file_name(name: Option<String>) {
     if let Some(world) = mounted.as_mut() {
         world.file_name = name;
     }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn set_world_name_key(key: Option<Arc<[u16]>>) {
+    let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(world) = mounted.as_mut() {
+        world.name_key = key;
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn world_name_key() -> Option<Arc<[u16]>> {
+    SAVED_WORLD.lock().ok()?.as_ref()?.name_key.clone()
 }
 
 /// The file name of the mounted world package, if known.

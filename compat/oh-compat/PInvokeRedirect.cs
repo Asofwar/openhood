@@ -1276,7 +1276,7 @@ namespace OpenHood.Compat
             AdjustStringReturns(module, "ScriptCore.UIManager", 2,
                 "UIManager_GetStringPropertyImpl", "UIManager_ComboBoxGetValueImpl");
             AdjustStringReturns(module, "ScriptCore.UIManager", 3, "UIManager_GetSaveGameMetadataImpl");
-            AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName");
+            AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName", "World_GetWorldNameKey");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 3, "UserToolUtils_GetPresetStringImpl");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 0, "UserToolUtils_GetCollectionListImpl");
             AdjustStringReturns(module, "ScriptCore.Simulator", 1, "Simulator_CreateScriptErrorFileImpl",

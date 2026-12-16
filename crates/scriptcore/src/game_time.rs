@@ -4,7 +4,7 @@ use std::time::Instant;
 
 // Installed TS3W applies the game scale after capping the performance-counter interval.
 const MAX_FRAME_SECONDS: f32 = 1.0 / 6.0;
-const TICK_SECONDS: f32 = 1.0 / 30.0;
+pub(crate) const TICK_SECONDS: f32 = 1.0 / 30.0;
 const MAX_TICKS_PER_FRAME: u32 = 10;
 const MAX_PENDING_TICKS: u32 = 20;
 

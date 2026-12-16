@@ -3575,6 +3575,18 @@ fn continue_playlists(reader: &mut Reader) {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn loading_audio() {
+    let finished = READERS.lock().ok().and_then(|mut readers| {
+        let reader = readers.active.as_mut()?;
+        advance_sound_clock(reader);
+        Some(reader.sounds.take_finished())
+    });
+    if let Some(finished) = finished {
+        crate::sound_callbacks::deliver(&finished);
+    }
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn process_sound_completions() {
     let pointer_delta = crate::windows::take_camera_delta();
     let mut finished = Vec::new();
