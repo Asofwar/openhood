@@ -77,6 +77,20 @@ impl Pipeline {
     }
 }
 
+/// The builder owns the handle. A scene assignment pins the result
+/// independently, so it can outlive the builder or a geometry rebuild.
+pub(crate) fn lookup(handle: u32) -> Option<Arc<Model>> {
+    if handle == 0 {
+        return None;
+    }
+    super::BUILDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .find(|b| b.model.handle == handle)
+        .and_then(|b| b.model.active.clone())
+}
+
 pub(crate) fn get_handle(handle: u32) -> u32 {
     with(handle, |b| {
         if b.model.active.is_some() && b.model.handle == 0 {

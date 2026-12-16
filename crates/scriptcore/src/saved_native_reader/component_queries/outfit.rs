@@ -90,6 +90,41 @@ fn request(bytes: [u8; 16], guid: u64, ready: *mut c_void) -> Result<()> {
     Ok(())
 }
 
+/// Direct model messages carry no outfit key. In particular they do not
+/// replace the component's saved SIMO or its animation state.
+pub(crate) fn set_model(handle: u32, guid: u64, ready: Option<*mut c_void>) {
+    if handle == 0 {
+        return;
+    }
+    let model = crate::sim_builder::model::lookup(handle);
+    let callback = match Callback::retain(ready.unwrap_or(std::ptr::null_mut())) {
+        Ok(callback) => callback,
+        Err(error) => {
+            eprintln!("Cannot retain ready callback for {guid:016X}: {error:#}");
+            record_unimplemented("CASUtils_SetModelInGameObjectDelayedImpl");
+            return;
+        }
+    };
+    let Ok(readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return;
+    };
+    let receiver = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h))
+        .is_some_and(|obj| {
+            obj.spatial.model || reader.components.get(&guid).is_some_and(|c| c.is_sim())
+        });
+    if receiver {
+        swap::install(reader.handle, guid, model, ready.is_some(), callback);
+    } else if let Some(callback) = callback {
+        callback.ready(reader.handle, guid);
+    }
+}
+
 /// The Sim component copies the secondary key even when that key is null.
 /// The scene promotes a replacement only when it actually owns one.
 pub(crate) fn complete(guid: u64) {

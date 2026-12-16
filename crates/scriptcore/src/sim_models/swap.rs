@@ -44,6 +44,35 @@ impl Replacement {
     }
 }
 
+/// Install an already assembled model without opening a SIMO or dispatching
+/// an outfit job. A delayed assignment is ready on its first simulation tick.
+pub(crate) fn install(
+    owner: u32,
+    guid: u64,
+    model: Option<Arc<super::Model>>,
+    deferred: bool,
+    callback: Option<Callback>,
+) {
+    let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(registry) = models.as_mut().filter(|r| r.owner == owner) else {
+        return;
+    };
+    let state = model.map_or(State::Failed, State::Built);
+    let node = registry.nodes.entry(guid).or_insert(State::Failed);
+    if deferred {
+        registry.delayed.insert(
+            guid,
+            Replacement {
+                result: Arc::new(OnceLock::from(state)),
+                callback,
+            },
+        );
+    } else {
+        registry.activating.remove(&guid);
+        *node = state;
+    }
+}
+
 /// The presence of a ready callback selects deferred activation.
 pub(crate) fn request(owner: u32, sim: SavedSim, callback: Option<Callback>) -> Result<()> {
     let guid = sim.guid;

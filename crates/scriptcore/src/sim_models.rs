@@ -173,7 +173,11 @@ fn finish(owner: u32, guid: u64, state: State) {
         .filter(|registry| registry.owner == owner)
         .and_then(|registry| registry.nodes.get_mut(&guid))
     {
-        *node = state;
+        // A direct scene assignment can supersede the initial worker
+        // before its queued load completes.
+        if matches!(node, State::Building) {
+            *node = state;
+        }
     }
 }
 
