@@ -1,11 +1,13 @@
 //! Register at domain startup. Call the managed sinks without the reader or manager lock.
 use oh_dbpf::Tgi;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{ffi::c_void, sync::OnceLock};
 
 type Register = extern "system" fn(usize);
 type Notify = extern "system" fn(u32, u32, u32);
 type World = extern "system" fn(u32, u64, u64, *const u8) -> i32;
 static SINKS: OnceLock<(Register, Notify, World)> = OnceLock::new();
+static WAITING_FOR_CATALOG: AtomicBool = AtomicBool::new(false);
 
 /// The managed bridge owns all three callbacks for the lifetime of its domain.
 #[allow(unsafe_code)]
@@ -24,6 +26,7 @@ pub extern "system" fn oh_user_tool_callbacks_v1(
 pub(crate) fn register(token: *mut c_void) {
     if let Some((register, _, _)) = SINKS.get() {
         register(token as usize);
+        WAITING_FOR_CATALOG.store(!token.is_null(), Ordering::Release);
     } else if !token.is_null() {
         crate::saved_native_reader::record_unimplemented(
             "UserToolUtils_SetBuildBuyGenericCallbackImpl",
@@ -50,6 +53,18 @@ pub(crate) unsafe fn register_interface(callback: *mut c_void) {
 pub(crate) fn notify(kind: u32, tool: u32, product: u32) {
     if let Some((_, notify, _)) = SINKS.get() {
         notify(kind, tool, product);
+    }
+}
+
+pub(super) fn advance() {
+    if WAITING_FOR_CATALOG.load(Ordering::Acquire)
+        && crate::catalog_products::loaded()
+        && WAITING_FOR_CATALOG.swap(false, Ordering::AcqRel)
+    {
+        notify(0, 0, 0);
+    }
+    if crate::download_content::collections::refresh() {
+        notify(5, 0, 0);
     }
 }
 

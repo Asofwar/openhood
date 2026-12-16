@@ -170,7 +170,7 @@ pub extern "system" fn oh_user_tool_open_v1(close: Option<CloseTool>) -> i32 {
 
 /// Clear the active tool before notifying it. Closing can reenter the manager.
 pub(crate) fn on_close() {
-    close(false);
+    close(true);
 }
 
 fn close(cancelled: bool) {
@@ -179,6 +179,7 @@ fn close(cancelled: bool) {
         let Some(manager) = lock.as_mut() else {
             return;
         };
+        manager.settings.cancel_repeat();
         (manager.close_current.take(), manager.active.take())
     };
     if let Some(tool) = active {

@@ -13,10 +13,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{c_void, OsStr},
     ptr,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 
-const COLLECTION: u32 = 0x0c07_456d;
+pub(super) const COLLECTION: u32 = 0x0c07_456d;
 const ORDER: Tgi = Tgi {
     type_id: 0x0c07_469f,
     group: 0,
@@ -176,6 +179,25 @@ impl Library {
                 library.records.insert(id, record);
             }
         }
+        // Installed collections can arrive after the read-only VFS mount.
+        // Copy the keys before resolving any package through the registry.
+        let installed = super::packages::REGISTRY
+            .read()
+            .ok()?
+            .overlay
+            .keys()
+            .filter(|key| key.type_id == COLLECTION && key.instance != 0)
+            .copied()
+            .collect::<Vec<_>>();
+        for key in installed {
+            if disk::removed(FOLDER, OsStr::new(&file_name(key.instance))) {
+                continue;
+            }
+            if let Some(record) = super::install::resource(key).and_then(|b| Collection::decode(&b))
+            {
+                library.records.insert(key.instance, record);
+            }
+        }
         if let Some(entries) = overlay().and_then(|root| std::fs::read_dir(root.join(FOLDER)).ok())
         {
             for entry in entries.flatten() {
@@ -317,6 +339,53 @@ impl Library {
 }
 
 static LIBRARY: Mutex<Option<Library>> = Mutex::new(None);
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn packages_changed() {
+    CHANGED.store(true, Ordering::Release);
+}
+
+/// Reload only at a script pass boundary. Managed edits supply their own
+/// CollectionChanged event and must not cause a duplicate grid refresh.
+pub(crate) fn refresh() -> bool {
+    if !CHANGED.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    let mut guard = LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(current) = guard.as_mut() {
+        let Some(mut next) = Library::mount() else {
+            CHANGED.store(true, Ordering::Release);
+            return false;
+        };
+        // A previous failed disk write still belongs to the user's live edit.
+        for &id in &current.dirty {
+            match current.records.remove(&id) {
+                Some(record) => {
+                    next.records.insert(id, record);
+                }
+                None => {
+                    next.records.remove(&id);
+                }
+            }
+        }
+        next.dirty = std::mem::take(&mut current.dirty);
+        if current.order_dirty {
+            let mut order = std::mem::take(&mut current.order);
+            order.retain(|id| next.records.contains_key(id));
+            let retained = order.iter().copied().collect::<BTreeSet<_>>();
+            order.extend(
+                next.order
+                    .iter()
+                    .copied()
+                    .filter(|id| !retained.contains(id) && next.records.contains_key(id)),
+            );
+            next.order = order;
+            next.order_dirty = true;
+        }
+        *current = next;
+    }
+    true
+}
 
 fn with_library<T>(f: impl FnOnce(&mut Library) -> T) -> Option<T> {
     let mut guard = LIBRARY.lock().unwrap_or_else(|e| e.into_inner());

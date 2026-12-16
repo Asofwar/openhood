@@ -254,11 +254,18 @@ fn open(path: &Path) -> Result<u32, u32> {
     let mut committed = Vec::new();
     let mut designs = Vec::new();
     let mut status = OK;
+    let mut collections = false;
     for item in items {
         let kind = item.meta.kind;
+        let contains_collection = item
+            .pkg
+            .entries()
+            .iter()
+            .any(|e| e.has_stream() && e.tgi.type_id == super::collections::COLLECTION);
         match add(item, &mut sims, &mut designs) {
             Ok((id, result)) => {
                 if result == OK {
+                    collections |= contains_collection;
                     committed.push((id, kind));
                 }
                 status = result;
@@ -286,6 +293,9 @@ fn open(path: &Path) -> Result<u32, u32> {
         .any(|(_, kind)| matches!(*kind, 0x0b3a_415e | 0x436f_ee4c))
     {
         export_bin::refresh();
+    }
+    if collections {
+        super::collections::packages_changed();
     }
     Ok(status)
 }
@@ -344,6 +354,10 @@ fn remove(id: Id) -> Option<u32> {
     } else {
         None
     };
+    let collections = meta
+        .keys
+        .iter()
+        .any(|(key, _)| key.type_id == super::collections::COLLECTION);
     if registry.paths.contains_key(&id) {
         if !disk::remove(folder, &name) {
             return Some(0);
@@ -361,6 +375,9 @@ fn remove(id: Id) -> Option<u32> {
     drop(registry);
     if removal.is_some() {
         crate::design_presets::reset_thumbnails();
+    }
+    if collections {
+        super::collections::packages_changed();
     }
     Some(OK)
 }

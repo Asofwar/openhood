@@ -24,6 +24,7 @@ pub(crate) struct Gesture {
     pub(crate) turn: i32,
     pub(crate) dimensions: Option<[i32; 2]>,
     pub(crate) stairs: (u32, bool),
+    pub(crate) single_sector: bool,
 }
 
 fn rectangle([a, b]: [[f32; 2]; 2], size: [u32; 2], diamond: bool) -> Vec<[u32; 2]> {
@@ -214,26 +215,61 @@ impl Gesture {
     }
 
     fn floor_area(&self) -> Result<bool> {
-        let mut work = Workspace::open(lot().context("no lot")?)?;
+        use crate::route_search::height::foundation::sector_mask;
+        use crate::saved_native_reader::rooms::design::{locate, Piece};
+        let id = lot().context("no lot")?;
+        let mut work = Workspace::open(id)?;
         let points = self.local(&work)?;
         let level = work.level_at(self.start)?;
+        let layer = work.layer(level)?;
         let erase = (self.mode & 1 != 0) ^ (self.modifiers & 1 != 0);
+        let flood = (self.mode & 2 != 0) ^ (self.modifiers & 2 != 0);
         let keys = if erase { [EMPTY; 3] } else { self.keys };
-        let mut faces = Vec::new();
-        for at in rectangle(points, work.size, false) {
-            let centre = at.map(|v| v as f32 + 0.5);
-            let point = work.point(centre, level)?;
-            work.floor(at, level, 15, (!erase).then_some(keys[0]))?;
-            faces.push((2, point, keys, if erase { None } else { self.xml.clone() }));
+        let mut cells = std::collections::BTreeMap::<[u32; 2], u8>::new();
+        if flood {
+            // Choose the connected surface in the old grid before changing
+            // the palette. A room may have more than one floor covering.
+            let source = locate(2, self.end, true, true).context("no connected floor")?;
+            for target in source.targets {
+                let Piece::Tile {
+                    layer: selected,
+                    tile: [x, z],
+                    sector,
+                } = target.piece
+                else {
+                    continue;
+                };
+                ensure!(
+                    target.lot == id && selected == layer && sector < 4,
+                    "invalid floor selection"
+                );
+                *cells
+                    .entry([u32::try_from(x)?, u32::try_from(z)?])
+                    .or_default() |= 1 << sector;
+            }
+        } else {
+            let mask = if self.single_sector {
+                sector_mask(points[1].map(f32::fract))
+            } else {
+                15
+            };
+            for at in rectangle(points, work.size, false) {
+                cells.insert(at, mask);
+            }
         }
-        if faces.is_empty() {
+        if cells.is_empty() {
             return Ok(false);
+        }
+        for (&at, &mask) in &cells {
+            work.floor(at, level, mask, (!erase).then_some(keys[0]))?;
         }
         let geometry = work.finish()?;
         if let Some(change) = &geometry {
             change.publish(true)?;
         }
-        if let Some(materials) = swap::apply_blueprint(faces) {
+        let xml = if erase { None } else { self.xml.clone() };
+        let quarter = self.turn.rem_euclid(8) as u8 / 2;
+        if let Some(materials) = swap::apply_floor(id, layer, &cells, keys, xml, quarter) {
             return Ok(history::surfaces(geometry, materials));
         }
         if let Some(change) = &geometry {

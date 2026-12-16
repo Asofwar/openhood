@@ -189,7 +189,7 @@ impl Contents {
                 let product = lists::foundation_product(3).context("missing pool product")?;
                 work.deck(tile, level, mask, Some(product))?;
                 if floor.cutout {
-                    work.floor(tile, level, mask, None)?;
+                    work.cut_floor(tile, level, mask)?;
                 }
             }
         }

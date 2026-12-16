@@ -46,6 +46,7 @@ struct Action {
     turn: i32,
     dimensions: Option<[i32; 2]>,
     stairs: (u32, bool),
+    single_sector: bool,
     inventory: i32,
     created: Option<u64>,
 }
@@ -111,6 +112,7 @@ impl Tool {
             turn: self.turn,
             dimensions: self.dimensions,
             stairs: (1, false),
+            single_sector: false,
             inventory: self.inventory,
             created: self.created,
             elapsed_ms: capture
@@ -123,6 +125,13 @@ impl Tool {
 pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
     if event > 3 || (event < 2 && button != 1000) {
         return;
+    }
+    if event == 3 {
+        if let Ok(mut manager) = MANAGER.lock() {
+            if let Some(manager) = manager.as_mut() {
+                manager.settings.cancel_repeat();
+            }
+        }
     }
     let Some(choice) = super::with_current(|tool| tool.choice.clone()) else {
         return;
@@ -158,6 +167,7 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
             .unwrap_or_default();
         let mut action = tool.pointer(event, hit, mask, drop, brush);
         if let Some(a) = &mut action {
+            a.single_sector = manager.settings.single_sector;
             a.stairs = (
                 manager.settings.stairs_width.unwrap_or(1),
                 manager.settings.auto_railing,
@@ -301,7 +311,7 @@ pub(super) fn turn(choice: &Arc<Choice>, direction: i32) {
     }
     if matches!(choice.id, 16 | 31) {
         same(choice, |tool| {
-            tool.turn = (tool.turn + direction * 2).rem_euclid(8)
+            tool.turn = (tool.turn - direction * 2).rem_euclid(8)
         });
         return;
     }
@@ -501,6 +511,7 @@ impl Action {
             turn: self.turn,
             dimensions: self.dimensions,
             stairs: self.stairs,
+            single_sector: self.single_sector,
         })
     }
 
@@ -514,7 +525,7 @@ impl Action {
             _ => return,
         };
         let flood = (self.mode & 2 != 0) ^ (self.modifiers & 2 != 0);
-        if !flood && kind == 2 {
+        if kind == 2 {
             if let Some(gesture) = self.gesture() {
                 tool_edit::finish_area(gesture);
             }

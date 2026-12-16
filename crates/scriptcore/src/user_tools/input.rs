@@ -8,7 +8,10 @@ use super::{events, running, tool_edit, MANAGER};
 use crate::catalog_products::lists;
 use crate::saved_native_reader::lot_state::hand;
 use oh_dbpf::Tgi;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(crate) use pointer::{mouse, preview_target};
 
@@ -87,7 +90,53 @@ pub(super) struct Settings {
     brushes: [Brush; 3],
     stairs_width: Option<u32>,
     auto_railing: bool,
+    floor_turn: i32,
+    single_sector: bool,
     trigger: Option<(u32, Instant)>,
+}
+
+impl Settings {
+    pub(super) fn cancel_repeat(&mut self) {
+        self.trigger = None;
+    }
+
+    fn key_down(&mut self, code: u32, now: Instant) {
+        self.trigger = matches!(code, 0x0255_1000 | 0x0255_1001)
+            .then(|| (code, now + Duration::from_millis(1500)));
+    }
+
+    fn repeat(&mut self, now: Instant) -> Option<u32> {
+        let (code, due) = self.trigger.as_mut()?;
+        if now < *due {
+            return None;
+        }
+        // A delayed simulation pass consumes at most one command.
+        *due = now + Duration::from_millis(500);
+        Some(*code)
+    }
+
+    fn stairs_key(&mut self, code: u32) {
+        let width = self.stairs_width.unwrap_or(1);
+        match code {
+            0x0255_2000 => self.stairs_width = Some(width.saturating_add(1).min(20)),
+            0x0255_2001 => self.stairs_width = Some(width.saturating_sub(1).max(1)),
+            0x0255_2002 => self.auto_railing = !self.auto_railing,
+            _ => {}
+        }
+    }
+}
+
+/// The simulation pass observes key repeats even when no pointer events
+/// arrive. Managed callbacks may immediately replace the active selection.
+pub(crate) fn advance() {
+    events::advance();
+    let code = MANAGER
+        .lock()
+        .ok()
+        .and_then(|mut m| m.as_mut()?.settings.repeat(Instant::now()));
+    if let Some(code) = code {
+        super::generic_with_product(100 + (code & 1), 0, 0, 0, 0);
+    }
 }
 
 fn brush_index(id: u32) -> Option<usize> {
@@ -174,7 +223,9 @@ impl Tool {
             if self.choice.id == 11 {
                 events::world(22, 0, 0);
             }
-            events::notify(1, self.choice.id, 0);
+            // This callback's ToolID is a Boolean suppressing the automatic
+            // reset to the hand. Ordinary cancellation passes zero.
+            events::notify(1, 0, 0);
         }
     }
 }
@@ -199,6 +250,14 @@ pub(super) fn replace(old: u64, new: u64) {
         }
         if tool.selected_world == Some(old) {
             tool.selected_world = Some(new);
+        }
+        if let Some((id, pose)) = tool.capture.snap.as_mut() {
+            if *id == old {
+                *id = new;
+            }
+            if let Some(parent) = pose.parent.as_mut().filter(|link| link.guid == old) {
+                parent.guid = new;
+            }
         }
         for hit in [&mut tool.capture.origin, &mut tool.capture.last]
             .into_iter()
@@ -267,7 +326,11 @@ fn select(choice: Choice) -> bool {
         if manager.active.is_some() || manager.close_current.is_some() {
             return false;
         }
-        manager.active = Some(Tool::new(choice.clone()));
+        let mut tool = Tool::new(choice.clone());
+        if choice.id == 2 {
+            tool.turn = manager.settings.floor_turn;
+        }
+        manager.active = Some(tool);
     }
     if let Some(key) = choice.object_key() {
         if !create(&choice, key) {
@@ -405,8 +468,15 @@ pub(crate) fn trigger(action: u32, code: u32) {
             return;
         };
         match action {
-            DOWN => manager.settings.trigger = Some((code, Instant::now())),
-            UP => manager.settings.trigger = None,
+            DOWN => manager.settings.key_down(code, Instant::now()),
+            UP => manager.settings.cancel_repeat(),
+            0x5ece_0002 => {
+                manager.settings.cancel_repeat();
+                if let Some(tool) = &mut manager.active {
+                    tool.capture.modifiers = 0;
+                }
+                return;
+            }
             _ => return,
         }
         let Some(tool) = manager.active.as_mut() else {
@@ -418,10 +488,29 @@ pub(crate) fn trigger(action: u32, code: u32) {
             return;
         }
         tool.capture.modifiers |= mask.unwrap_or(0);
+        if tool.choice.id == 16 {
+            manager.settings.stairs_key(code);
+        }
+        if tool.choice.id == 2 {
+            match code {
+                0x0255_2003 | 0x0255_2004 => {
+                    let step = if code & 1 != 0 { 2 } else { -2 };
+                    tool.turn = (tool.turn + step).rem_euclid(8);
+                    manager.settings.floor_turn = tool.turn;
+                    return;
+                }
+                0x0255_2100 => {
+                    manager.settings.single_sector = !manager.settings.single_sector;
+                    return;
+                }
+                _ => {}
+            }
+        }
         tool.choice.clone()
     };
     match code {
         0x0255_1003 => super::close(true),
+        0x0255_1004 if matches!(choice.id, 16 | 31) => super::close(true),
         0x0255_1004 if same(&choice, |tool| tool.delete_key) == Some(true) => {
             pointer::delete_held(&choice);
         }
@@ -483,6 +572,38 @@ mod tests {
             tool.capture.active = true;
             assert_eq!(tool.busy(), matches!(id, 0 | 3 | 8 | 19 | 25 | 26 | 30));
         }
+    }
+
+    #[test]
+    fn history_key_waits_for_initial_delay_then_repeats_once_per_pass() {
+        let mut settings = Settings::default();
+        let start = Instant::now();
+        let undo = 0x0255_1000;
+        settings.key_down(undo, start);
+        assert_eq!(settings.repeat(start + Duration::from_millis(1499)), None);
+        assert_eq!(
+            settings.repeat(start + Duration::from_millis(1500)),
+            Some(undo)
+        );
+        assert_eq!(settings.repeat(start + Duration::from_millis(1999)), None);
+        let late = start + Duration::from_secs(8);
+        assert_eq!(settings.repeat(late), Some(undo));
+        assert_eq!(settings.repeat(late), None);
+        settings.cancel_repeat();
+        assert_eq!(settings.repeat(late + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn stair_trigger_adjustments_remember_the_user_setting() {
+        let mut settings = Settings::default();
+        settings.stairs_key(0x0255_2001);
+        assert_eq!(settings.stairs_width, Some(1));
+        for _ in 0..25 {
+            settings.stairs_key(0x0255_2000);
+        }
+        assert_eq!(settings.stairs_width, Some(20));
+        settings.stairs_key(0x0255_2002);
+        assert!(settings.auto_railing);
     }
 
     #[test]

@@ -433,6 +433,8 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
             crate::online::events::advance();
             crate::saved_native_reader::process_sound_completions();
             #[cfg(native_stubs)]
+            crate::user_tools::input::advance();
+            #[cfg(native_stubs)]
             crate::sim_models::swap::advance();
             #[cfg(native_stubs)]
             crate::windows::map_tags::advance_simulation();

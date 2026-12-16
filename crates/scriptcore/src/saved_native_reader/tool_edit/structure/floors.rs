@@ -124,7 +124,26 @@ impl Workspace {
                 row.use_count = row.use_count.saturating_add(1);
             }
         }
+        // Removing a finish at ground level exposes the terrain. Only an
+        // explicit cutout is allowed to remove its support sectors.
+        if level == 0 && product.is_none() {
+            return Ok(());
+        }
         self.mask(at, layer, sectors, product.is_some())
+    }
+
+    pub(in crate::saved_native_reader::tool_edit) fn cut_floor(
+        &mut self,
+        at: [u32; 2],
+        level: i32,
+        sectors: u8,
+    ) -> Result<()> {
+        self.floor(at, level, sectors, None)?;
+        if level == 0 {
+            let layer = self.layer(level)?;
+            self.mask(at, layer, sectors, false)?;
+        }
+        Ok(())
     }
 
     pub(in crate::saved_native_reader::tool_edit) fn deck(
