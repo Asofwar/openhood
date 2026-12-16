@@ -175,10 +175,9 @@ impl Editor {
             if save && self.original != 0 && self.current() != 0 {
                 if let Some(material) =
                     materials::Material::new(xml.clone(), &self.programs, &self.built)
+                        .or_else(|| materials::Material::paint(xml, [EMPTY; 2]))
                 {
                     materials::apply_object(self.original, material);
-                } else if !xml.is_empty() {
-                    materials::set_object_preset(self.original, Some(xml));
                 }
             }
             self.clear();

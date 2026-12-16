@@ -99,18 +99,17 @@ impl Material {
             programs: programs.clone(),
         })
     }
+}
 
+impl Programs {
     fn transfer(&self) -> world::Channels {
-        let mut entries: BTreeMap<_, _> = self
-            .programs
-            .entries()
-            .map(|p| (p.key, p.bytes.to_vec()))
-            .collect();
+        let mut entries: BTreeMap<_, _> =
+            self.entries().map(|p| (p.key, p.bytes.to_vec())).collect();
         // Locally edited fabrics are already separate Model resources.
         // Persist other dependencies supplied by the VFS as inline programs,
         // so this channel remains usable after an inventory transfer.
-        for program in self.programs.channels.values() {
-            let Some(recipe) = self.programs.resolved(program) else {
+        for program in self.channels.values() {
+            let Some(recipe) = self.resolved(program) else {
                 continue;
             };
             if recipe.embedded.iter().any(|entry| {
@@ -123,7 +122,7 @@ impl Material {
             }
         }
         let channels = [DIFFUSE, SPECULAR].map(|hash| {
-            let key = self.programs.channels.get(&hash)?.key;
+            let key = self.channels.get(&hash)?.key;
             entries.contains_key(&key).then_some(key)
         });
         (channels, entries)
@@ -162,7 +161,7 @@ pub(super) fn apply_object(guid: u64, material: Material) -> bool {
         guid,
         Some(material.key),
         Some(data),
-        Some(material.transfer()),
+        Some(material.programs.transfer()),
     ) {
         return false;
     }
@@ -252,6 +251,9 @@ pub(crate) fn reset_object_texture(guid: u64) -> bool {
         return false;
     }
     forget(guid);
+    let Some(preset) = world::preset_key(guid) else {
+        return true;
+    };
     let Some(xml) = object_preset(guid).filter(|text| !text.is_empty()) else {
         return true;
     };
@@ -265,6 +267,9 @@ pub(crate) fn reset_object_texture(guid: u64) -> bool {
     else {
         return false;
     };
+    if !world::replace_channels(guid, preset, programs.transfer()) {
+        return false;
+    }
     show(guid, image);
     true
 }
