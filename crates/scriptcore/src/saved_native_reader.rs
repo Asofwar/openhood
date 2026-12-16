@@ -3347,6 +3347,15 @@ pub(crate) fn room_at_position(position: [f32; 3], definition: i32) -> i16 {
 
 #[cfg(native_stubs)]
 pub(crate) fn door_rooms(guid: u64, definition: i32) -> *mut c_void {
+    door_rooms_to(guid, definition, crate::slots::allocate_words)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn door_rooms_to(
+    guid: u64,
+    definition: i32,
+    write: rooms::arrays::Writer,
+) -> *mut c_void {
     let lookup = || -> Result<*mut c_void> {
         let Some(package) = crate::save_resource_scope::active_package()? else {
             return Ok(std::ptr::null_mut());
@@ -3400,7 +3409,7 @@ pub(crate) fn door_rooms(guid: u64, definition: i32) -> *mut c_void {
         let cutouts = oh_formats::objd::wall_cutouts(&data)?;
         let rows =
             crate::save_handles::door_rooms_on_lot(&package, lot, pose, definition, &cutouts)?;
-        crate::slots::allocate_words(&rows)
+        write(&rows)
     };
     lookup().unwrap_or_else(|_| {
         record_unimplemented("World_GetDoorRoomsImpl");

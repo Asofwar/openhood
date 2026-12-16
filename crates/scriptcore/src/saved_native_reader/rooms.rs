@@ -1,5 +1,6 @@
 //! Queries on a mounted lot's portal tables and room grids.
 
+pub(crate) mod arrays;
 pub(crate) mod build;
 pub(crate) mod changes;
 pub(crate) mod demolition;
@@ -182,6 +183,10 @@ fn routing_area(room: i32, level: i32) -> u16 {
 }
 
 pub(crate) fn connected(lot: u64, room: i32, level: i32) -> *mut c_void {
+    connected_to(lot, room, level, crate::slots::allocate_words)
+}
+
+pub(crate) fn connected_to(lot: u64, room: i32, level: i32, write: arrays::Writer) -> *mut c_void {
     query("World_GetConnectedRoomsImpl", lot, |reader, package| {
         let area = routing_area(room, level);
         portals(reader, package, lot, |map| {
@@ -192,7 +197,7 @@ pub(crate) fn connected(lot: u64, room: i32, level: i32) -> *mut c_void {
                 .prepared(area)
                 .map_err(|_| anyhow!("cannot refresh room links"))?;
             let rooms = table.adjacent_rooms(area).context("lost room area")?;
-            crate::slots::allocate_words(&rooms)
+            write(&rooms)
         })
     })
 }
@@ -337,6 +342,15 @@ fn inside_ids(
 }
 
 pub(crate) fn inside(id: u64, level: i32, definition: i32) -> *mut c_void {
+    inside_to(id, level, definition, crate::slots::allocate_words)
+}
+
+pub(crate) fn inside_to(
+    id: u64,
+    level: i32,
+    definition: i32,
+    write: arrays::Writer,
+) -> *mut c_void {
     query("World_GetInsideRoomsAtLevelImpl", id, |_, package| {
         let lot = Lot::read(package, id)?;
         let bytes = lot.grid(definition)?;
@@ -355,7 +369,7 @@ pub(crate) fn inside(id: u64, level: i32, definition: i32) -> *mut c_void {
             level,
             mask.as_ref(),
         )?;
-        crate::slots::allocate_words(&ids)
+        write(&ids)
     })
 }
 

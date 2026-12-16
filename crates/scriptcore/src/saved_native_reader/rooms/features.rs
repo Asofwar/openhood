@@ -231,6 +231,16 @@ pub(crate) fn has(id: u64, location: [u8; 12], flags: i32, mask: u16) -> i8 {
 }
 
 pub(crate) fn tiles(id: u64, definition: i32, flags: i32, mask: u16) -> *mut std::ffi::c_void {
+    tiles_to(id, definition, flags, mask, crate::slots::allocate_words)
+}
+
+pub(crate) fn tiles_to(
+    id: u64,
+    definition: i32,
+    flags: i32,
+    mask: u16,
+    write: super::arrays::Writer,
+) -> *mut std::ffi::c_void {
     query(
         "World_GetTilesWithFloorFeaturesImpl",
         id,
@@ -254,7 +264,7 @@ pub(crate) fn tiles(id: u64, definition: i32, flags: i32, mask: u16) -> *mut std
                 Some(rain) => rain.at_corner(xz),
                 None => Ok(false),
             })?;
-            crate::slots::allocate_words(&words)
+            write(&words)
         },
     )
 }

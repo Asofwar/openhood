@@ -167,6 +167,27 @@ struct ValidatedImport {
 }
 
 impl ValidatedImport {
+    /// The original Windows entry and the Mono alias have identical pointer
+    /// widths but distinct buffer formats. Only dispatch validated signatures.
+    fn original_array_body(&self) -> Option<&'static str> {
+        self.native_body?;
+        match (self.row.class.as_str(), self.row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_GetDoorRoomsImpl") => Some(
+                "crate::saved_native_reader::door_rooms_to(_arg0, _arg1, crate::saved_native_reader::rooms::arrays::ids)",
+            ),
+            ("ScriptCore.World", "World_GetConnectedRoomsImpl") => Some(
+                "crate::saved_native_reader::rooms::connected_to(_arg0, _arg1, _arg2, crate::saved_native_reader::rooms::arrays::ids)",
+            ),
+            ("ScriptCore.World", "World_GetInsideRoomsAtLevelImpl") => Some(
+                "crate::saved_native_reader::rooms::inside_to(_arg0, _arg1, _arg2, crate::saved_native_reader::rooms::arrays::ids)",
+            ),
+            ("ScriptCore.World", "World_GetTilesWithFloorFeaturesImpl") => Some(
+                "crate::saved_native_reader::rooms::features::tiles_to(_arg0, _arg1, _arg2, _arg3, crate::saved_native_reader::rooms::arrays::tiles)",
+            ),
+            _ => None,
+        }
+    }
+
     fn requires_abi_alias(&self) -> bool {
         self.trace
             && self.row.assembly == "ScriptCore"
@@ -865,7 +886,7 @@ fn native_forwarder(
             ("ScriptCore.World", "World_ChimneyCapObjectFromFireplaceObjectImpl") => (Scalar("u64"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::rooms::owners::chimney_cap(_arg0,_arg1)"),
             ("ScriptCore.World", "World_FireplaceObjectFromChimneyObjectImpl") => (Scalar("u64"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::rooms::owners::fireplace(_arg0,_arg1)"),
             ("ScriptCore.World", "World_GetPoolObjectIdForPoolBelowPositionImpl") => (Scalar("u64"), &[AbiKind::Aggregate(12)], "crate::saved_native_reader::rooms::owners::pool_below(crate::native::read_vector3(_arg0.0))"),
-            ("ScriptCore.World", "World_GetPoolRoomsImpl") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::rooms::owners::pool_rooms(_arg0)"),
+            ("ScriptCore.World", "World_GetPoolRoomsImpl") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::rooms::owners::pool_rooms(_arg0, false)"),
             ("ScriptCore.World", "World_StairsGetFloorCoverExtents") => (Void, &[AbiKind::Aggregate(8), Pointer, Pointer], "unsafe { crate::saved_native_reader::rooms::owners::cover(u64::from_le_bytes(_arg0.0), _arg1, _arg2) }"),
             ("ScriptCore.World", "World_StairsGetProductInformation") => (Void, &[AbiKind::Aggregate(12), Pointer, Pointer], "unsafe { crate::saved_native_reader::rooms::owners::product(crate::native::read_vector3(_arg0.0), _arg1, _arg2) }"),
             ("ScriptCore.World", "World_AreHolidayHouseLightsEnabledImpl") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::world_weather::holiday_enabled(_arg0)"),
@@ -4838,7 +4859,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         .unwrap();
     }
     let body = if import.requires_abi_alias() && symbol == import.row.entry_point {
-        None
+        import.original_array_body()
     } else {
         import.native_body
     };
@@ -8935,8 +8956,9 @@ mod tests {
     }
 
     #[test]
-    fn room_queries_bind_typed_results_and_marshal_only_array_aliases() {
+    fn room_queries_bind_automation_arrays_and_counted_mono_aliases() {
         for (name, result, kinds, method) in [
+            ("GetDoorRooms", "ptr", &["u64", "i32"][..], "door_rooms"),
             (
                 "GetConnectedRooms",
                 "ptr",
@@ -8999,7 +9021,12 @@ mod tests {
                     .collect(),
             );
             let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
-            let target = format!("crate::saved_native_reader::rooms::{method}(");
+            let module = if name == "GetDoorRooms" {
+                "crate::saved_native_reader"
+            } else {
+                "crate::saved_native_reader::rooms"
+            };
+            let target = format!("{module}::{method}(");
             assert_eq!(
                 generated.aliases.len(),
                 usize::from(result == "ptr"),
@@ -9011,6 +9038,15 @@ mod tests {
                     .split_once(&format!("#[export_name = {:?}]", alias.symbol))
                     .unwrap();
                 assert!(!original.contains(&target));
+                let writer = if name == "GetTilesWithFloorFeatures" {
+                    "tiles"
+                } else {
+                    "ids"
+                };
+                assert!(original.contains(&format!("{module}::{method}_to(")));
+                assert!(original.contains(&format!("rooms::arrays::{writer})")));
+                assert!(!original.contains("record_initialization_stub"));
+                assert!(!alias.contains("rooms::arrays::"));
                 alias
             } else {
                 &generated.rust_source
