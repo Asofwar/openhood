@@ -142,6 +142,37 @@ fn the_retained_track_uses_the_most_recent_points_and_the_distance_threshold() {
 }
 
 #[test]
+fn activity_changes_resize_history_from_the_oldest_end() {
+    let mut p = forecast(0., 0.15);
+    let mut shape = oh_world::native_objects::vehicle::Clearance {
+        offsets: [1.5, 3.],
+        radius: 0.25,
+        sides: [1.; 4],
+        separation: 0.,
+        extended: true,
+        history: 15,
+    };
+    p.clearance(shape);
+    assert_eq!([p.front, p.radius], [1.5, 0.25]);
+    for i in 0..18 {
+        p.remember([i as f32, 0., 0.]);
+    }
+    assert_eq!(p.history.len(), 15);
+    shape.history = 10;
+    p.clearance(shape);
+    assert_eq!(p.history[0][0], 8.);
+    assert_eq!(p.history.last().unwrap()[0], 17.);
+    shape.extended = false;
+    p.clearance(shape);
+    assert!(p.history.is_empty());
+    shape.extended = true;
+    shape.history = 0;
+    p.clearance(shape);
+    p.remember(ZERO);
+    assert!(p.history.is_empty());
+}
+
+#[test]
 fn the_simple_follower_turns_toward_the_predicted_target_unless_disabled() {
     let step = |bypass| {
         let mut predictor = forecast(0., 0.25);

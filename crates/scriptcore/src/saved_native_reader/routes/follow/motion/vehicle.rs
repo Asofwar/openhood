@@ -23,7 +23,7 @@ pub(super) struct Vehicle {
     speed: f32,
     limit: f32,
     acceleration: f32,
-    prediction: Option<Prediction>,
+    pub(super) prediction: Option<Prediction>,
 }
 
 impl Vehicle {

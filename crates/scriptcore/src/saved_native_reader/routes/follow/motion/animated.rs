@@ -21,7 +21,7 @@ pub(super) struct Animated {
     pub(super) timeline: Timeline,
     pub(super) distance: f32,
     pub(super) samples: Option<Vec<SimSampleV1>>,
-    prediction: Prediction,
+    pub(super) prediction: Prediction,
     rear: f32,
     options: u64,
 }

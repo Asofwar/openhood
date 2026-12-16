@@ -18,7 +18,7 @@ fn normal(flags: u32) -> Option<Clearance> {
         offsets: [front, rear],
         sides,
         separation: 0.,
-        extended: !matches!(flags & 0xcf00, 0x100 | 0x800 | 0x900 | 0xa00 | 0xb00),
+        extended: !matches!(flags & 0xcf00, 0 | 0x100 | 0x800..=0xb00),
         history: 10,
     })
 }

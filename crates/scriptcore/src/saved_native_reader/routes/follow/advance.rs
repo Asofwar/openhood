@@ -233,6 +233,7 @@ fn changes(reader: &mut Reader, guid: u64, seconds: f32) -> Result<Vec<[u32; 2]>
     let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
     let simple = actor.body == Body::Simple;
     let mut controller = actor.motion.clone();
+    controller.refresh_clearance(reader, guid);
     // Only a simple controller derives its index from the current pose.
     // Keep the body untouched until all callbacks have had a chance to stop it.
     let index = if simple {
@@ -257,6 +258,7 @@ fn advance(
     let actor = &reader.routes.followers[&guid];
     let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
     let mut motion = actor.motion.clone();
+    motion.refresh_clearance(reader, guid);
     let owned = reader
         .components
         .get_mut(&guid)

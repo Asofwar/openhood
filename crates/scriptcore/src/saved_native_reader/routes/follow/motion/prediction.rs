@@ -22,6 +22,7 @@ pub(super) struct Prediction {
     radius: f32,
     aquatic: bool,
     track: bool,
+    history_limit: usize,
     history: Vec<Point>,
     points: Vec<Point>,
     first: usize,
@@ -36,6 +37,7 @@ impl Prediction {
             radius,
             aquatic: false,
             track: false,
+            history_limit: 10,
             history: Vec::new(),
             points: Vec::new(),
             first: usize::MAX,
@@ -55,8 +57,20 @@ impl Prediction {
         self.aquatic = matches!(species, 0xc00..=0xf00 | 0x4500 | 0x4600);
     }
 
+    /// Read after script callbacks so that an activity change reaches
+    /// the very next projection, including a retained animated controller.
+    pub(super) fn clearance(&mut self, shape: oh_world::native_objects::vehicle::Clearance) {
+        self.front = shape.offsets[0];
+        self.radius = shape.radius;
+        self.track = shape.extended;
+        self.history_limit = shape.history as usize;
+        let keep = if self.track { self.history_limit } else { 0 };
+        let retired = self.history.len().saturating_sub(keep);
+        self.history.drain(..retired);
+    }
+
     fn remember(&mut self, center: Point) {
-        if !self.track {
+        if !self.track || self.history_limit == 0 {
             self.history.clear();
             return;
         }
@@ -67,7 +81,7 @@ impl Prediction {
         {
             return;
         }
-        if self.history.len() == 10 {
+        if self.history.len() >= self.history_limit {
             self.history.remove(0);
         }
         self.history.push(center);

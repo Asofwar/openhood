@@ -92,6 +92,28 @@ impl Motion {
         ))
     }
 
+    pub(super) fn refresh_clearance(&mut self, reader: &Reader, guid: u64) {
+        let Some(shape) = reader
+            .world
+            .vehicle_route_settings(guid)
+            .and_then(|settings| settings.avoidance.clearance)
+        else {
+            return;
+        };
+        let prediction = match &mut self.drive {
+            Drive::Simple(body) => body.prediction.as_mut(),
+            Drive::Animated(body) => Some(&mut body.prediction),
+            Drive::Vehicle(body) => body.prediction.as_mut(),
+            Drive::Rail => None,
+        };
+        if let Some(prediction) = prediction {
+            prediction.clearance(shape);
+        }
+        if let Some(body) = &mut self.retained {
+            body.prediction.clearance(shape);
+        }
+    }
+
     pub(super) fn has_retained_body(&self) -> bool {
         self.retained.is_some()
     }

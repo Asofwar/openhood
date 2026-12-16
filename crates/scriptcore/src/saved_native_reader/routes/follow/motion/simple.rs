@@ -24,7 +24,7 @@ pub(super) struct Simple {
     is_sim: bool,
     distance: f32,
     pending_end: bool,
-    prediction: Option<Prediction>,
+    pub(super) prediction: Option<Prediction>,
 }
 
 impl Simple {
