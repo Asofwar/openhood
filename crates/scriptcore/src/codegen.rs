@@ -174,6 +174,18 @@ impl ValidatedImport {
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
+                        "ScriptCore.DownloadContent",
+                        "DownloadContent_GetImportsFolderImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
+                        "DownloadContent_GetFirstFilename"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
+                        "DownloadContent_GetNextFilename"
+                    )
+                    | (
                         "ScriptCore.OnlineFeatures",
                         "OnlineFeaturesHost_ShareHolidayGreetingCard"
                     )
@@ -561,6 +573,18 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_GetBaseGameId") => (Void, &[Pointer, Pointer], "unsafe { crate::download_content::launcher::base(_arg0,_arg1) };"),
+            ("ScriptCore.DownloadContent", "DownloadContent_InitImpl") => (Void, &[], "crate::download_content::launcher::init();"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetImportsFolderImpl") => (Pointer, &[], "crate::download_content::launcher::folder()"),
+            ("ScriptCore.DownloadContent", "DownloadContent_SetExportMode") => (Void, &[Scalar("u16")], "crate::download_content::launcher::mode(false,_arg0);"),
+            ("ScriptCore.DownloadContent", "DownloadContent_SetSimSaveMode") => (Void, &[Scalar("u16")], "crate::download_content::launcher::mode(true,_arg0);"),
+            ("ScriptCore.DownloadContent", "DownloadContent_IsDevBuild") => (Scalar("i8"), &[], "crate::download_content::launcher::development()"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetFirstFilename") => (Pointer, &[], "crate::download_content::launcher::file(true)"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetNextFilename") => (Pointer, &[], "crate::download_content::launcher::file(false)"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetFirstPackageId") => (Scalar("i8"), &[Pointer], "unsafe { crate::download_content::launcher::package(true,_arg0,None) }"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetNextPackageId") => (Scalar("i32"), &[Pointer], "i32::from(unsafe { crate::download_content::launcher::package(false,_arg0,None) })"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetFirstPackageEnableData") => (Scalar("i8"), &[Pointer, Pointer], "unsafe { crate::download_content::launcher::package(true,_arg0,Some(_arg1)) }"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetNextPackageEnableData") => (Scalar("i8"), &[Pointer, Pointer], "unsafe { crate::download_content::launcher::package(false,_arg0,Some(_arg1)) }"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_WaitForDownload") => (Void, &[Scalar("u64"), Pointer], "crate::tasks::requests::download(_arg0,_arg1);"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_ShareMemory") => (Void, &[Scalar("u32"), Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, Scalar("i8"), Scalar("u32")], "crate::online::share::memory(_arg0,_arg1,_arg2.0,[unsafe { crate::native::read_string(_arg3, usize::MAX) },unsafe { crate::native::read_string(_arg4, usize::MAX) },unsafe { crate::native::read_string(_arg5, usize::MAX) }],_arg6,_arg7);"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_ShareHolidayGreetingCard") => (Void, &[Scalar("u32"), Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString, AbiKind::WideString, Pointer], "crate::online::share::card(_arg0,_arg1,_arg2.0,[unsafe { crate::native::read_string(_arg3, usize::MAX) },unsafe { crate::native::read_string(_arg4, usize::MAX) }],unsafe { crate::native::object_ids(_arg5) });"),

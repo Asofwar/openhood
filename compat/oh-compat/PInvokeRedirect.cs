@@ -128,6 +128,10 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustStringReturns(module, "ScriptCore.DownloadContent", 1,
+                    "DownloadContent_GetImportsFolderImpl",
+                    "DownloadContent_GetFirstFilename",
+                    "DownloadContent_GetNextFilename");
                 AdjustArrayParameter(module, "ScriptCore.OnlineFeatures", "OnlineFeaturesHost_ShareHolidayGreetingCard", 6, 5,
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustStringReturns(module, "ScriptCore.SocialFeatures", 1,
