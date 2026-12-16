@@ -9,6 +9,7 @@ pub(crate) mod controller;
 pub(crate) mod map;
 pub(crate) mod motion;
 pub(crate) mod shake;
+pub(crate) mod tether;
 pub(super) mod transition;
 pub(crate) mod travel;
 mod visibility;

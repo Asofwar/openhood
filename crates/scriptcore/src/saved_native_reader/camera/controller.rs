@@ -12,6 +12,7 @@ pub(in crate::saved_native_reader) struct State {
     pub(super) entry: bool,
     pub(super) tutorial: bool,
     pub(super) motion: super::motion::Motion,
+    pub(super) tether: Option<super::tether::Tether>,
 }
 
 impl State {
@@ -110,6 +111,7 @@ pub(in crate::saved_native_reader) fn advance(
     let moved = super::travel::advance(reader, seconds);
     let zoom = map::advance(reader, seconds).or(moved);
     let zoom = super::motion::advance(reader, seconds, delta).or(zoom);
+    super::tether::constrain(reader);
     super::shake::advance(reader, seconds);
     (lost, zoom)
 }
