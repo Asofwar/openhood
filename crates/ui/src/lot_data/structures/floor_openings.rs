@@ -173,7 +173,9 @@ mod tests {
         push(&mut mesh, &points, &uv, 0, &[cut(), cut()]);
         let area = mesh
             .indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|t| {
                 let point = |i: usize| Vec3::from_array(mesh.positions[t[i] as usize]).xz();
                 ((point(1) - point(0)).perp_dot(point(2) - point(0))).abs() * 0.5

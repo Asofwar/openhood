@@ -517,10 +517,13 @@ pub fn open_lot_with_install(
     )
 }
 
+/// Decoded overrides keyed by lot resource. Missing bytes remove an existing entry.
+pub type LotEdits = Vec<(Tgi, Option<Vec<u8>>)>;
+
 /// The live world supplies decoded lot resources that supersede the on-disk save.
 pub fn open_lot_with_edits(
     preset: &str,
-    (sources, edits): (&[PathBuf], Vec<(Tgi, Option<Vec<u8>>)>),
+    (sources, edits): (&[PathBuf], LotEdits),
     (game_dir, user_dir): (Option<&Path>, Option<&Path>),
     locale: u8,
     budget: usize,

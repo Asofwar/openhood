@@ -55,7 +55,7 @@ pub(super) fn triangles(structures: &Structures, lights: HouseLights) -> Vec<Bur
             continue;
         }
         let indices = &mesh.triangles[range.start as usize..range.end as usize];
-        for face in indices.chunks_exact(3) {
+        for face in indices.as_chunks::<3>().0 {
             collect(
                 &mut outline,
                 std::array::from_fn(|i| Vec3::from_array(mesh.vertices[face[i] as usize].position)),

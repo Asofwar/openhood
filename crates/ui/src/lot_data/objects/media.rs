@@ -98,9 +98,7 @@ impl Surface {
                 return self.painting.as_ref();
             }
         }
-        if lod.source_groups.get(index).copied().flatten().is_none() {
-            return None;
-        }
+        lod.source_groups.get(index).copied().flatten()?;
         if self.sculpture.is_some() {
             return self.sculpture.as_ref();
         }
@@ -233,7 +231,7 @@ fn revealed(image: &PreparedTexture, level: u32, map: Option<&PreparedTexture>) 
     let mut data = image.data.clone();
     let [width, height] = image.size.map(|d| d as usize);
     let map = map.filter(|tex| tex.layout == PixelLayout::Rgba8 && !tex.size.contains(&0));
-    for (i, pixel) in data.chunks_exact_mut(4).enumerate() {
+    for (i, pixel) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let canvas = match (level, map) {
             (0, _) => 255,
             (1..=4, Some(mask)) => {

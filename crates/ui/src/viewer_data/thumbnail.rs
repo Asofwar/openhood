@@ -157,7 +157,9 @@ fn select_geometry(
         "empty or oversized thumbnail state"
     );
     mesh.lines = triangles
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .flat_map(|f| [f[0], f[1], f[1], f[2], f[2], f[0]])
         .collect();
     mesh.triangles = triangles;

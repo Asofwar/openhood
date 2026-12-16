@@ -2,13 +2,12 @@
 use anyhow::{ensure, Result};
 use oh_dbpf::Tgi;
 use oh_scriptcore::lot_terrain::VisitLotEditsV1;
+use oh_ui::lot_data::viewer::LotEdits;
 use std::ffi::c_void;
-
-type Edits = Vec<(Tgi, Option<Vec<u8>>)>;
 
 struct Copy {
     lot: u64,
-    edits: Edits,
+    edits: LotEdits,
 }
 
 unsafe extern "system" fn append(
@@ -51,7 +50,7 @@ unsafe extern "system" fn append(
     1
 }
 
-pub(super) fn read(visit: VisitLotEditsV1, lot: u64) -> Result<Edits> {
+pub(super) fn read(visit: VisitLotEditsV1, lot: u64) -> Result<LotEdits> {
     let mut state = Copy {
         lot,
         edits: Vec::new(),

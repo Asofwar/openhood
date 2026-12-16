@@ -85,7 +85,7 @@ impl Shell {
                 let next = row(z + 1)?;
                 for x in 0..width as usize {
                     let [a, b, c, d] = [previous[x], previous[x + 1], next[x], next[x + 1]];
-                    let odd = ((x + z as usize) % 2 != 0) == grid.even;
+                    let odd = (x + z as usize).is_multiple_of(2) != grid.even;
                     self.cell([a, b, c, d], odd);
                     if x == 0 {
                         self.fascia(a, c);
