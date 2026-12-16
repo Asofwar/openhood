@@ -184,6 +184,55 @@ pub fn name(data: &[u8]) -> Result<&str, Error> {
     section_name(section(data)?)
 }
 
+/// Actor named by the CLIP wrapper, independent of the animation name.
+/// The string offset is relative to its own word, just like the IK table.
+pub fn actor_hash(data: &[u8]) -> Result<Option<u32>, Error> {
+    let header = records(data, 0, 1, 40, "CLIP header")?;
+    if word(header, 0, "CLIP type")? != crate::types::CLIP {
+        return Err(Error::Invalid("CLIP type"));
+    }
+    let offset = word(header, 20, "actor offset")? as usize;
+    if offset == 0 {
+        return Ok(None);
+    }
+    let start = 20usize
+        .checked_add(offset)
+        .ok_or(Error::Invalid("actor offset"))?;
+    if start < header.len() {
+        return Err(Error::Invalid("actor offset"));
+    }
+    let mut end = data.len();
+    for base in [4usize, 12, 16, 24, 36] {
+        let next = word(header, base, "CLIP section offset")? as usize;
+        let next = base
+            .checked_add(next)
+            .ok_or(Error::Invalid("CLIP section offset"))?;
+        if next >= start {
+            end = end.min(next);
+        }
+    }
+    let (name, hash) = ik_name(data.get(start..end).ok_or(Error::Truncated("actor name"))?)?;
+    Ok((!name.is_empty()).then_some(hash))
+}
+
+#[test]
+fn actor_role_uses_its_own_relative_string_and_respects_the_next_section() {
+    let mut data = [0; 48];
+    data[..4].copy_from_slice(&crate::types::CLIP.to_le_bytes());
+    assert_eq!(actor_hash(&data).unwrap(), None);
+    data[20..24].copy_from_slice(&20u32.to_le_bytes());
+    data[24..28].copy_from_slice(&20u32.to_le_bytes());
+    data[40..44].copy_from_slice(b"AbC\0");
+    assert_eq!(
+        actor_hash(&data).unwrap(),
+        Some(crate::audio_tuning::name_hash("abc"))
+    );
+    data[43] = b'd';
+    assert!(actor_hash(&data).is_err());
+    data[20..24].copy_from_slice(&1u32.to_le_bytes());
+    assert!(actor_hash(&data).is_err());
+}
+
 /// Decodes the version 2 pose and scalar channels from a CLIP resource.
 pub fn parse(data: &[u8]) -> Result<Clip<'_>, Error> {
     parse_channels(data, false)

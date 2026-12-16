@@ -182,6 +182,18 @@ pub fn custom_head_lights(vfs: &Vfs, id: u32) -> Result<Option<oh_render::previe
     named_lights(std::str::from_utf8(&bytes)?, id)
 }
 
+/// Expansions add thumbnail profiles in their own resource groups.
+pub fn portrait_lights(vfs: &Vfs, profile: &str) -> Result<Option<oh_render::preview::HeadLights>> {
+    let id = oh_world::lot_lighting::light_rig_id(profile.encode_utf16());
+    for entry in vfs.instance_matches(0x1f88_6ead, 0xb835_0818_0dd9_e97f) {
+        let bytes = vfs.read(&entry)?;
+        if let Some(lights) = named_lights(std::str::from_utf8(&bytes)?, id)? {
+            return Ok(Some(lights));
+        }
+    }
+    Ok(None)
+}
+
 fn named_lights(text: &str, id: u32) -> Result<Option<oh_render::preview::HeadLights>> {
     for line in text.trim_start_matches('\u{feff}').lines() {
         let section = line

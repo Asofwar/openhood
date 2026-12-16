@@ -18,6 +18,7 @@ use super::{
 pub(super) struct Model {
     pub rig: Rig,
     pub mesh: PreparedMesh,
+    pub shaders: Vec<u32>,
     pub influences: Vec<Influence>,
     pub appearance: Appearance,
 }
@@ -88,15 +89,18 @@ impl Model {
         };
         let mut mesh = Mesh::default();
         let mut influences = Vec::new();
+        let mut shaders = Vec::new();
         // SAFETY: Stream descriptors and their arrays are all borrowed from the same callback.
         for stream in unsafe { slice(&data.meshes)? } {
             unsafe { append(stream, &rig.skeleton, &mut mesh, &mut influences) }?;
+            shaders.push(stream.shader);
             appearance.materials.push(Material::from_stream(stream)?);
         }
         let mesh = prepare_mesh(&mesh)?;
         Ok(Self {
             rig,
             mesh,
+            shaders,
             influences,
             appearance,
         })
@@ -192,6 +196,7 @@ fn resolves_separate_palettes_and_rejects_bad_influences() -> Result<()> {
     let mut stream = SimMeshV1 {
         part: Default::default(),
         category: 3,
+        shader: 0,
         diffuse: Default::default(),
         overlay: Default::default(),
         positions: positions.as_slice().into(),

@@ -7,6 +7,7 @@ use anyhow::Result;
 struct Part {
     part: SimKeyV1,
     category: u32,
+    shader: u32,
     diffuse: SimKeyV1,
     overlay: SimKeyV1,
     positions: Vec<[f32; 3]>,
@@ -37,6 +38,7 @@ impl Packed {
                 parts.push(Part {
                     part: m.part,
                     category: m.category,
+                    shader: m.shader,
                     diffuse: m.diffuse,
                     overlay: m.overlay,
                     positions: model::slice(&m.positions)?.to_vec(),
@@ -65,6 +67,7 @@ impl Packed {
             .map(|m| SimMeshV1 {
                 part: m.part,
                 category: m.category,
+                shader: m.shader,
                 diffuse: m.diffuse,
                 overlay: m.overlay,
                 positions: m.positions.as_slice().into(),

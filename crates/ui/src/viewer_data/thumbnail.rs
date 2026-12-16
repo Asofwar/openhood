@@ -10,6 +10,7 @@ pub fn load_thumbnail(
     mut key: Tgi,
     geometry: u32,
     material: u32,
+    design: Option<([u32; 2], &[u8])>,
     options: TextureOptions,
 ) -> Result<ModelPreview> {
     let preset = if key.type_id == types::OBJD {
@@ -24,7 +25,7 @@ pub fn load_thumbnail(
         .into_iter()
         .next()
         .context("thumbnail lacks geometry")?;
-    if preset != 0 {
+    if preset != 0 && design.is_none() {
         let (_, object) = catalog.describe(key)?;
         if let Some(surface) = object
             .preset_ids
@@ -98,7 +99,12 @@ pub fn load_thumbnail(
             }
         }
     }
-    Ok(prepare_preview(vfs, lod.source, name, vec![lod], options))
+    let design_parts = super::thumbnail_design::parts(&lod);
+    let mut preview = prepare_preview(vfs, lod.source, name, vec![lod], options);
+    if let Some((size, data)) = design {
+        super::thumbnail_design::apply(&mut preview, &design_parts, size, data, options)?;
+    }
+    Ok(preview)
 }
 
 fn select_geometry(

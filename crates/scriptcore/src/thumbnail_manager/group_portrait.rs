@@ -71,6 +71,12 @@ unsafe extern "system" fn visit(
                 |model| {
                     let member = PortraitMemberV1 {
                         model,
+                        namespace: if scene.namespaces.len() == scene.models.len() {
+                            scene.namespaces[i]
+                        } else {
+                            0
+                        },
+                        occult: scene.occult.get(i).copied().unwrap_or_default(),
                         pose: scene
                             .poses
                             .get(i)
@@ -104,12 +110,20 @@ pub(super) fn capture(scene: &Scene, extent: [u32; 2], kind: u32) -> Option<Fram
         || extent.iter().any(|n| !(1..=512).contains(n))
         || (!scene.poses.is_empty() && scene.poses.len() < count)
         || (!scene.rigs.is_empty() && scene.rigs.len() < count)
-        || (scene.object.is_some() && scene.object_model.is_none())
+        || ((scene.object.is_some() || scene.object_design.is_some())
+            && scene.object_model.is_none())
     {
         return None;
     }
     let guard = PRODUCER.read().ok()?;
     let produce = (*guard)?;
+    let (design_extent, design) = match &scene.object_design {
+        Some(image) if crate::thumbnail_frame::valid_design(image.size, image.data.len()) => {
+            (image.size, image.data.as_slice())
+        }
+        Some(_) => return None,
+        None => ([0; 2], &[][..]),
+    };
     let request = GroupPortraitV1 {
         kind,
         camera: scene.camera.unwrap_or_default(),
@@ -117,6 +131,8 @@ pub(super) fn capture(scene: &Scene, extent: [u32; 2], kind: u32) -> Option<Fram
         backdrop: scene.object_model.map(Into::into).unwrap_or_default(),
         geometry_id: scene.geometry_id,
         material_id: scene.material_id,
+        design_extent,
+        object_design: design.into(),
         placement: placement(scene, count),
         context: std::ptr::from_ref(scene).cast(),
         visit,

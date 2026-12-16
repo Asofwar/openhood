@@ -718,10 +718,10 @@ impl SavedSceneWorker {
                         SceneRequest::GroupPortrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let renderer = saved_renderer(&mut renderer)?;
-                                let (_, lot, sims) = renderer.lots.get_mut(&active_lot)
-                                    .context("missing active group portrait lot")?;
+                                let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&active_lot)
+                                    .map(|(_, lot, sims)| (lot.character_assets(), sims)))?;
                                 let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                                let pixels = sims.group_portrait(request, lot, (&renderer.device, &renderer.queue), &renderer.preview);
+                                let pixels = sims.group_portrait(request, assets.vfs(), (&renderer.device, &renderer.queue), &renderer.preview);
                                 if let Some(error) = pollster::block_on(validation.pop()) {
                                     return Err(error).context("validate group portrait GPU work");
                                 }

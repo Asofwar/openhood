@@ -36,6 +36,9 @@ pub(crate) fn render(
         .copied()
         .map(Into::into)
         .unwrap_or_default();
+    if let Some(state) = scene.occult.first() {
+        request.occult.copy_from_slice(&state.to_le_bytes()[..3]);
+    }
     let operation = || {
         let send = |model: *const crate::sim_frame::SimModelV2| {
             let guard = PRODUCER.read().ok()?;

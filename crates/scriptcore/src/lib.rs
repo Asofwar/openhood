@@ -205,7 +205,6 @@ mod database_cache;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod enum_values;
-#[cfg(native_stubs)]
 mod installed_image;
 #[cfg(any(native_stubs, test))]
 mod lot_walls;

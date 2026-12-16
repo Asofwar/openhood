@@ -1,5 +1,8 @@
 //! Synchronous snapshot of a CAS outfit. No identity or resident actor is required.
-use crate::sim_frame::SimKeyV1;
+use crate::sim_frame::{SimArrayV1, SimKeyV1};
+
+/// Installed material settings shared by portrait producers.
+pub mod ghost;
 
 /// Internal camera selector for a catalog attachment, distinct from the
 /// managed head and bust indices. Zero body type frames the entire outfit.
@@ -23,6 +26,9 @@ pub struct PortraitV1 {
     pub index: i32,
     pub camera: i32,
     pub technique: u8,
+    /// Death type and appearance selectors. These occupy the three bytes
+    /// before extent, preserving all existing field offsets.
+    pub occult: [u8; 3],
     pub extent: [u32; 2],
 }
 
@@ -53,6 +59,8 @@ pub struct PortraitPlacementV1 {
 pub struct PortraitMemberV1 {
     pub model: *const crate::sim_frame::SimModelV2,
     pub pose: SimKeyV1,
+    pub namespace: u32,
+    pub occult: u32,
     pub placement: PortraitPlacementV1,
 }
 
@@ -79,9 +87,34 @@ pub struct GroupPortraitV1 {
     pub backdrop: SimKeyV1,
     pub geometry_id: u32,
     pub material_id: u32,
+    /// A zero extent and empty buffer denote the model's original material.
+    pub design_extent: [u32; 2],
+    /// Composited RGBA8, borrowed until the synchronous producer returns.
+    pub object_design: SimArrayV1<u8>,
     pub placement: PortraitPlacementV1,
     pub context: *const std::ffi::c_void,
     pub visit: VisitGroupV1,
+}
+
+/// Reject incomplete, non-addressable or empty supplied design images.
+/// Absence is encoded separately as [0, 0] with no data.
+pub fn valid_design([width, height]: [u32; 2], length: usize) -> bool {
+    width != 0
+        && height != 0
+        && length <= isize::MAX as usize
+        && (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            == Some(length)
+}
+
+#[test]
+fn designs_require_complete_rgba_pixels() {
+    assert!(valid_design([4, 2], 32));
+    assert!(!valid_design([2, 0], 0));
+    assert!(!valid_design([0, 0], 0));
+    assert!(!valid_design([2, 4], 31));
+    assert!(!valid_design([u32::MAX, u32::MAX], 0));
 }
 
 /// Writes a base level of RGBA8 for the world texture and a separate PNG

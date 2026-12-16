@@ -7,9 +7,14 @@ use oh_assets::catalog::Catalog;
 use oh_scriptcore::thumbnail_frame::{GroupPortraitV1, PortraitMemberV1, PortraitPlacementV1};
 use oh_ui::viewer_data::{load_thumbnail, TextureOptions};
 
+mod poses;
+
 struct Member {
     model: Packed,
+    rig: Tgi,
     pose: Option<Tgi>,
+    namespace: u32,
+    occult: u32,
     placement: Mat4,
 }
 
@@ -18,10 +23,12 @@ struct Backdrop {
     placement: Mat4,
     geometry: u32,
     material: u32,
+    design: Option<([u32; 2], Vec<u8>)>,
 }
 
 pub(in crate::saved_scene) struct Request {
     camera: u32,
+    kind: u32,
     extent: [u32; 2],
     members: Vec<Member>,
     backdrop: Option<Backdrop>,
@@ -46,7 +53,10 @@ unsafe extern "system" fn receive(context: *mut c_void, member: *const PortraitM
         let model = unsafe { Packed::capture(source)? };
         members.push(Member {
             model,
+            rig: source.rig.key().context("missing portrait rig")?,
             pose: member.pose.key(),
+            namespace: member.namespace,
+            occult: member.occult,
             placement: placement(member.placement)?,
         });
         Ok(())
@@ -82,11 +92,27 @@ fn submit(frame: &GroupPortraitV1) -> Result<Vec<u8>> {
             placement: placement(frame.placement)?,
             geometry: frame.geometry_id,
             material: frame.material_id,
+            design: if frame.design_extent == [0; 2] && frame.object_design.len == 0 {
+                None
+            } else {
+                ensure!(
+                    oh_scriptcore::thumbnail_frame::valid_design(
+                        frame.design_extent,
+                        frame.object_design.len
+                    ),
+                    "invalid thumbnail design extent"
+                );
+                // SAFETY: the synchronous producer lends the selected design
+                // together with the model streams. Only an owned copy is queued.
+                let pixels = unsafe { model::slice(&frame.object_design)? };
+                Some((frame.design_extent, pixels.to_vec()))
+            },
         }),
         None => None,
     };
     let request = Request {
         camera,
+        kind: frame.kind,
         extent: frame.extent,
         members,
         backdrop,
@@ -180,6 +206,10 @@ fn backdrop(
         object.key,
         object.geometry,
         object.material,
+        object
+            .design
+            .as_ref()
+            .map(|(size, bytes)| (*size, bytes.as_slice())),
         options,
     )?;
     let mut lod = model
@@ -218,27 +248,22 @@ impl Scene {
     pub(in crate::saved_scene) fn group_portrait(
         &mut self,
         request: Request,
-        lot: &OpenLot,
+        vfs: &Vfs,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<Vec<u8>> {
-        let vfs = lot.asset_vfs();
         let camera = group_lens(vfs, request.camera)?;
         let mut models = Vec::with_capacity(request.members.len() + 1);
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for member in request.members {
+        for member in poses::resolve(request.members, vfs)? {
             let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-            let model = member.model.unpack(vfs)?;
-            let sample = member.pose.map(|pose| SimSampleV1 {
-                clip_instance: pose.instance,
-                clip_group: pose.group,
-                weight: 1.,
-                ..Default::default()
-            });
-            let palette = model
-                .rig
-                .palette(vfs, sample.as_slice(), &[], &[], member.placement)?;
+            let mut model = member.model;
+            let style = occult::Style {
+                state: member.occult,
+                shaders: std::mem::take(&mut model.shaders),
+            };
+            let palette = member.palette;
             for (vertex, influence) in model.mesh.vertices.iter().zip(&model.influences) {
                 let position = influence.position(vertex.position, &palette)?;
                 min = min.min(position);
@@ -250,7 +275,7 @@ impl Scene {
             pipelines
                 .skinning
                 .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;
-            models.push((mesh, Some(actor.skin)));
+            models.push((mesh, Some(actor.skin), Some(style)));
         }
         if let Some(object) = request.backdrop {
             let (mesh, lower, upper) = backdrop(object, vfs, gpu, preview)?;
@@ -258,14 +283,28 @@ impl Scene {
                 min = lower;
                 max = upper;
             }
-            models.push((mesh, None));
+            models.push((mesh, None, None));
         }
         let center = (min + max) * 0.5;
         let radius = (max - min).length() * 0.5;
         let view = camera.view(center, radius, request.extent)?;
+        let profile = match request.kind {
+            2 => "ThumbnailHousehold",
+            5 => "ThumbnailProm",
+            6 => "ThumbnailPhotobooth",
+            7 if request.camera == name_hash("Equestrian") => "ThumbnailEquestrian",
+            7 => "ThumbnailSimsUsingObject",
+            10 => "ThumbnailServobot",
+            _ => "ThumbnailSim",
+        };
+        for (mesh, _, style) in &mut models {
+            if let Some(style) = style {
+                style.apply(mesh, profile, &view, vfs, gpu, preview)?;
+            }
+        }
         let draws = models
             .iter()
-            .map(|(mesh, skin)| (mesh, skin.as_ref()))
+            .map(|(mesh, skin, _)| (mesh, skin.as_ref()))
             .collect::<Vec<_>>();
         let target = RenderTarget::new(gpu.0, request.extent);
         preview.draw_group_portrait(gpu.0, gpu.1, &target, &draws, &view)?;

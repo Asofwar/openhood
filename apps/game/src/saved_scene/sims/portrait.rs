@@ -298,6 +298,7 @@ impl Lens {
 }
 
 pub(in crate::saved_scene) mod group;
+mod occult;
 mod packed;
 pub(in crate::saved_scene) use packed::Packed;
 
@@ -443,10 +444,22 @@ impl Scene {
         let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
         let catalog = oh_scriptcore::thumbnail_frame::cas_camera_body(request.camera)
             .map(|body| catalog_vertices(&model, body));
-        let (actor, mesh) =
+        let [low, high, flags] = request.occult;
+        let mut model = model;
+        let style = occult::Style {
+            state: u32::from_le_bytes([low, high, flags, 0]),
+            shaders: std::mem::take(&mut model.shaders),
+        };
+        let (actor, mut mesh) =
             pipelines.upload_for_extent(key.instance, model, vfs, gpu, preview, request.extent)?;
         let (view, skin) =
             Self::prepared(&actor, pipelines, vfs, request, gpu, catalog.as_deref())?;
+        let profile = if matches!(request.age_gender & 0xcf00, 0 | 0x100) {
+            "ThumbnailSim"
+        } else {
+            "ThumbnailPet"
+        };
+        style.apply(&mut mesh, profile, &view, vfs, gpu, preview)?;
         let target = RenderTarget::new(gpu.0, request.extent);
         preview.draw_portrait(gpu.0, gpu.1, &target, &mesh, &skin, &view)?;
         readback(gpu, &target)

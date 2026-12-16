@@ -16,6 +16,7 @@ mod drop_shadow;
 mod heads;
 mod particle_jet;
 mod picking;
+mod portrait;
 mod scene;
 mod sea;
 mod skinning;
@@ -23,6 +24,7 @@ mod terrain_paint;
 mod world_terrain;
 pub use heads::{HeadDraw, HeadLights, HeadPipeline};
 pub use picking::{PickSample, PickedGeometry, ScenePicker};
+pub use portrait::{PortraitProgram, PortraitSurface};
 pub use scene::{
     BurntFloor, BurntMaterial, BurntVertex, IndicatorDraw, ParticleModel, ParticleModelDraw,
     ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PreparedTerrainShadow,
@@ -101,6 +103,7 @@ impl OrbitCamera {
 /// Model geometry and material bindings resident on the GPU.
 pub struct GpuMesh {
     vertex: Buffer,
+    portrait: Vec<Option<BindGroup>>,
     /// Lighting and waterline for a character already skinned into lot space.
     room_instance: Option<(InstanceTransform, Buffer)>,
     vertex_count: usize,
@@ -667,6 +670,7 @@ impl RenderTarget {
 
 /// Preview pipelines sharing geometry, camera and texture bindings.
 pub struct PreviewRenderer {
+    portrait: std::sync::OnceLock<portrait::Pipeline>,
     jet_layout: BindGroupLayout,
     jet_instances: std::sync::Mutex<Option<Buffer>>,
     filled: RenderPipeline,
@@ -910,6 +914,7 @@ impl PreviewRenderer {
             }),
             neutral,
             neutral_view,
+            portrait: Default::default(),
             identity,
         }
     }
@@ -1551,6 +1556,7 @@ impl PreviewRenderer {
         Ok(GpuMesh {
             vertex,
             room_instance: None,
+            portrait: Vec::new(),
             vertex_count: mesh.vertices.len(),
             triangles,
             lines,
@@ -1716,13 +1722,23 @@ impl PreviewRenderer {
             match draw {
                 Draw::Portrait(models) => {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
-                    pass.set_pipeline(&self.filled);
                     for &(mesh, pose) in models {
                         let vertices = pose.map_or(&mesh.vertex, Skinning::vertices);
                         pass.set_vertex_buffer(0, vertices.slice(..));
                         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
                         for (part, range) in mesh.draws.iter().enumerate() {
                             if mesh.has_solid_part(part) {
+                                if let Some((binding, pipeline)) = mesh
+                                    .portrait
+                                    .get(part)
+                                    .and_then(Option::as_ref)
+                                    .zip(self.portrait.get())
+                                {
+                                    pass.set_pipeline(&pipeline.render);
+                                    pass.set_bind_group(2, binding, &[]);
+                                } else {
+                                    pass.set_pipeline(&self.filled);
+                                }
                                 pass.set_bind_group(1, self.solid_binding(mesh, part, false), &[]);
                                 pass.draw_indexed(range.clone(), 0, 0..1);
                             }
@@ -2159,6 +2175,7 @@ fn pipeline(
             compilation_options: Default::default(),
             targets: &[Some(ColorTargetState {
                 write_mask,
+                blend: (fragment == "portrait_surface").then_some(BlendState::ALPHA_BLENDING),
                 ..COLOR.into()
             })],
         }),

@@ -129,6 +129,8 @@ pub struct SimDeltaV1 {
 pub struct SimMeshV1 {
     pub part: SimKeyV1,
     pub category: u32,
+    /// GEOM surface family, in the existing alignment space before diffuse.
+    pub shader: u32,
     pub diffuse: SimKeyV1,
     pub overlay: SimKeyV1,
     pub positions: SimArrayV1<[f32; 3]>,

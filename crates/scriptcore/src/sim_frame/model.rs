@@ -89,6 +89,7 @@ pub(crate) fn with_adjustments<T>(
         meshes.push(SimMeshV1 {
             part: mesh.part.into(),
             category: part.category.0,
+            shader: geom.material.as_ref().map_or(0, |m| m.shader),
             diffuse: diffuse.map(Into::into).unwrap_or_default(),
             overlay: overlay.map(Into::into).unwrap_or_default(),
             positions: mesh.positions.as_ref().into(),
