@@ -89,11 +89,20 @@ fn reads_the_fire_type_between_environment_score_and_theft_flags() {
         body[score..score + 4].copy_from_slice(&9.5f32.to_le_bytes());
         body[score + 4..score + 8].copy_from_slice(&fire_type.to_le_bytes());
         body[score + 8..score + 10].copy_from_slice(&[1, 1]);
+        body[score + 10..score + 14].copy_from_slice(&(-11i32).to_le_bytes());
+        body[score + 15] = 1;
+        body[score + 16..score + 20].copy_from_slice(&0xa012_3456u32.to_le_bytes());
+        let levels = flags + if version >= 0x1a { 20 } else { 16 };
+        body[levels..levels + 4].copy_from_slice(&3u32.to_le_bytes());
         let bytes = keyed_resource(version, body, &[OBJK]);
         let object = objd::parse(&bytes).unwrap();
         assert_eq!(object.fire_type, fire_type);
         assert_eq!(object.environment_score, 9.5);
         assert!(object.stealable && object.repossessable);
+        assert_eq!(object.sort_priority, -11);
+        assert_eq!(object.product_set, 0xa012_3456);
+        assert!(object.visible_in_world_builder);
+        assert_eq!(object.levels, 3);
         assert_eq!(object.model_link, Some(OBJK));
     }
 }

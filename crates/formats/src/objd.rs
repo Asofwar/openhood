@@ -37,7 +37,10 @@ pub struct Object {
     pub catalog_status: u8,
     pub stealable: bool,
     pub repossessable: bool,
+    pub sort_priority: i32,
     pub product_set: u32,
+    pub visible_in_world_builder: bool,
+    pub levels: u32,
     pub show_in_catalog: bool,
     /// Instance of the catalog thumbnail override, if the record specifies one.
     pub thumbnail_instance: Option<u64>,
@@ -241,6 +244,83 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     catalog_parts(data, decode_presets).map(|(object, _, _)| object)
 }
 
+fn common_product(body: &mut Reader<'_>, instance_name: String) -> Result<Object, Error> {
+    const EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
+    let version = body.word()?;
+    let (mut name_key, mut description_key) = if version >= 10 {
+        (body.long()?, body.long()?)
+    } else {
+        (EMPTY, EMPTY)
+    };
+    let mut internal_name = body.catalog_string()?;
+    if internal_name.is_empty() {
+        internal_name = instance_name.clone();
+    }
+    let description = body
+        .catalog_bytes()?
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    let price = f32::from_bits(body.word()?);
+    if !price.is_finite() {
+        return Err(Error::Invalid("catalog price"));
+    }
+    body.skip(8)?;
+    let mut catalog_status = body.byte()?;
+    if version < 5 {
+        catalog_status |= if catalog_status & 2 != 0 { 16 } else { 32 };
+    }
+    if version < 6 {
+        body.catalog_bytes()?;
+    }
+    let thumb = body.long()?;
+    if version < 9 {
+        body.skip(8)?;
+    }
+    body.skip(1)?;
+    let environment_score = if version >= 3 {
+        f32::from_bits(body.word()?)
+    } else {
+        0.
+    };
+    let fire_type = if version >= 7 { body.word()? } else { 0 };
+    let stealable = version >= 8 && body.byte()? != 0;
+    let repossessable = version >= 11 && body.byte()? != 0;
+    let sort_priority = if version >= 12 {
+        body.word()? as i32
+    } else {
+        0
+    };
+    if (4..10).contains(&version) {
+        name_key = body.long()?;
+        description_key = body.long()?;
+    }
+    if version >= 13 {
+        body.skip(1)?;
+    }
+    let visible_in_world_builder = version >= 14 && body.byte()? != 0;
+    let product_set = if version >= 15 { body.word()? } else { 0 };
+    Ok(Object {
+        name_key,
+        description_key,
+        description,
+        internal_name,
+        instance_name,
+        price,
+        environment_score,
+        fire_type,
+        stealable,
+        repossessable,
+        sort_priority,
+        product_set,
+        visible_in_world_builder,
+        catalog_status,
+        show_in_catalog: catalog_status & 1 != 0,
+        thumbnail_instance: (thumb != 0).then_some(thumb),
+        ..Object::default()
+    })
+}
+
 fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Reader<'_>), Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     let material_count = body.count()?;
@@ -258,36 +338,7 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
     } else {
         String::new()
     };
-    let common_version = body.word()?;
-    let name_key = body.long()?;
-    let description_key = body.long()?;
-    let mut internal_name = body.catalog_string()?;
-    if internal_name.is_empty() {
-        internal_name = instance_name.clone();
-    }
-    let description = body
-        .catalog_bytes()?
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-        .collect();
-    let price = f32::from_bits(body.word()?);
-    if !price.is_finite() {
-        return Err(Error::Invalid("catalog price"));
-    }
-    body.skip(8)?; // Niceness and crap scores.
-    let catalog_status = body.byte()?;
-    let show_in_catalog = catalog_status & 1 != 0;
-    let thumbnail_instance = body.long()?;
-    body.skip(1)?; // Reserved.
-    let environment_score = f32::from_bits(body.word()?);
-    let fire_type = body.word()?;
-    let stealable = body.byte()? != 0;
-    let repossessable = body.byte()? != 0;
-    let product_set = body.word()?;
-    body.skip(usize::from(common_version >= 0x0d) + usize::from(common_version >= 0x0e))?;
-    if common_version >= 0x0f {
-        body.skip(4)?;
-    }
+    let common = common_product(&mut body, instance_name)?;
 
     let model_link = lookup(&keys, body.count()?)?;
     let placement = body.take(if version >= 0x1a { 24 } else { 20 })?;
@@ -301,6 +352,7 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
         u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 16 + i]));
     let movement_flags =
         u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 12 + i]));
+    let levels = u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 4 + i]));
     let cutouts = usize::from(body.byte()?);
     let wall_cutouts = body
         .take(cutouts * 24)?
@@ -330,7 +382,11 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
     let function_categories = body.word()?;
     let first_subcategories = body.long()?;
     let second_subcategories = if version >= 0x1c { body.long()? } else { 0 };
-    let placement_masks = u64::from(body.word()?) | u64::from(body.word()?) << 32;
+    let placement_masks = if version >= 0x14 {
+        body.long()?
+    } else {
+        first_subcategories
+    };
     let build_categories = body.word()?;
     let mut plants = keys
         .into_iter()
@@ -339,21 +395,8 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
         .next()
         .filter(|first| plants.all(|key| key == *first));
     let object = Object {
-        name_key,
-        description_key,
-        description,
-        environment_score,
-        catalog_status,
-        stealable,
-        repossessable,
-        product_set,
+        levels,
         second_subcategories,
-        internal_name,
-        instance_name,
-        price,
-        fire_type,
-        show_in_catalog,
-        thumbnail_instance: (thumbnail_instance != 0).then_some(thumbnail_instance),
         object_flags,
         secondary_flags,
         function_categories,
@@ -376,6 +419,7 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
         wall_placement,
         movement_flags,
         placement_masks,
+        ..common
     };
     Ok((object, version, body))
 }

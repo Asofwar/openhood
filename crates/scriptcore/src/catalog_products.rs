@@ -41,8 +41,51 @@ struct Product {
     object: Arc<objd::Object>,
 }
 
+/// An empty native category has a dedicated high bit. Retain the original
+/// fields in the format reader for consumers that need the on-disk flags.
+fn normalize_categories(object: &mut objd::Object) {
+    const EMPTY: u32 = 1 << 31;
+    for value in [
+        &mut object.room_categories,
+        &mut object.function_categories,
+        &mut object.build_categories,
+    ] {
+        if *value == 0 {
+            *value = EMPTY;
+        }
+    }
+    for value in [
+        &mut object.first_subcategories,
+        &mut object.second_subcategories,
+        &mut object.placement_masks,
+    ] {
+        if *value == 0 {
+            *value = 1 << 63;
+        }
+    }
+    if object.build_categories == EMPTY {
+        for (source, target) in [
+            (3, 1),
+            (4, 2),
+            (5, 3),
+            (7, 5),
+            (11, 6),
+            (12, 7),
+            (13, 9),
+            (14, 4),
+        ] {
+            if object.object_flags & (1 << source) != 0 {
+                object.build_categories |= 1 << target;
+            }
+        }
+    }
+}
+
 impl Product {
-    fn new(key: Tgi, object: objd::Object) -> Self {
+    fn new(key: Tgi, mut object: objd::Object) -> Self {
+        if key.type_id == types::OBJD {
+            normalize_categories(&mut object);
+        }
         Self {
             key,
             object: Arc::new(object),
@@ -301,6 +344,8 @@ fn product_word(operation: u32, object: &objd::Object) -> Option<u32> {
         12 => object.build_categories,
         22 | 25 | 27 => 0,
         28 => object.product_set,
+        29 => object.levels,
+        30 => u32::from(object.visible_in_world_builder),
         _ => return object_word(operation, object.routing()),
     })
 }
@@ -369,6 +414,21 @@ fn product_text(object: &objd::Object, operation: u32) -> Option<*mut c_void> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_categories_use_a_dedicated_bit_before_inference() {
+        let mut object = objd::Object {
+            object_flags: (1 << 3) | (1 << 14),
+            ..Default::default()
+        };
+        normalize_categories(&mut object);
+        assert_eq!(object.build_categories, 0x8000_0012);
+        assert_eq!(object.function_categories, 1 << 31);
+        assert_eq!(object.second_subcategories, 1 << 63);
+        object.build_categories = 0x40;
+        normalize_categories(&mut object);
+        assert_eq!(object.build_categories, 0x40);
+    }
 
     #[test]
     fn refund_depends_on_the_catalog_and_not_on_open_handles() {
