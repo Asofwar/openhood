@@ -13,6 +13,7 @@ namespace OpenHood.Compat
         private static readonly UiEventSink sink = Dispatch;
         private static readonly RetainSink retain = RetainProperties;
         private static readonly ApplySink apply = ApplyProperty;
+        private static readonly ReadSink read = ReadProperty;
         private static readonly ReleaseSink release = ReleaseProperties;
         private static readonly ICustomMarshaler properties = OpaqueReferenceMarshaler.GetInstance(null);
         private static MethodInfo processEvent;
@@ -47,10 +48,15 @@ namespace OpenHood.Compat
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int ApplySink(IntPtr token, uint window, uint property, ushort kind, IntPtr data, int size);
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ReadSink(IntPtr token, uint window, uint property, ushort kind);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void ReleaseSink(IntPtr token);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_ui_enable_properties", ExactSpelling = true)]
         private static extern int EnableProperties(IntPtr retainCallback, IntPtr applyCallback, IntPtr releaseCallback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_ui_enable_property_getter_v1", ExactSpelling = true)]
+        private static extern int EnableGetter(IntPtr callback);
 
         internal static void Enable()
         {
@@ -62,6 +68,8 @@ namespace OpenHood.Compat
             if (EnableProperties(Marshal.GetFunctionPointerForDelegate(retain),
                 Marshal.GetFunctionPointerForDelegate(apply), Marshal.GetFunctionPointerForDelegate(release)) != 1)
                 throw new InvalidOperationException("Unable to initialize the UI property bridge.");
+            if (EnableGetter(Marshal.GetFunctionPointerForDelegate(read)) != 1)
+                throw new InvalidOperationException("Unable to initialize the UI getter bridge.");
         }
 
         // All IUnknowns belong to the P/Invoke caller. Publish one complete
@@ -195,6 +203,31 @@ namespace OpenHood.Compat
         private static void ReleaseProperties(IntPtr token)
         {
             properties.CleanUpNativeData(token);
+        }
+
+        // A custom getter runs synchronously. The class accessor never
+        // publishes its temporary result through a generic property read.
+        // The status here indicates whether the managed invocation ran.
+        private static int ReadProperty(IntPtr token, uint window, uint property, ushort kind)
+        {
+            try
+            {
+                var pair = (Delegate[])properties.MarshalNativeToManaged(token);
+                var getter = pair[0];
+                var signature = getter.GetType().GetMethod("Invoke");
+                if (signature == null || signature.GetParameters().Length != 0 || signature.ReturnType == typeof(void))
+                    throw new ArgumentException("Expected a parameterless UI property getter.");
+                getter.DynamicInvoke(new object[0]);
+                return 1;
+            }
+            catch (Exception error)
+            {
+                while (error is TargetInvocationException && error.InnerException != null)
+                    error = error.InnerException;
+                Console.Error.WriteLine("UI property getter " + property + " on window " + window
+                    + " (type " + kind + ") failed. " + error);
+                return 0;
+            }
         }
 
         // Only contiguous float fields may consume a point or rectangle.

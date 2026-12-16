@@ -2984,6 +2984,9 @@ fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option
 
 /// Float fields read from layout objects, grid defaults and effect descriptors.
 pub(crate) fn float_property(handle: u32, property: u32) -> Option<f32> {
+    if let Some(value) = custom::get_word(&WINDOWS, handle, property) {
+        return value.map(f32::from_bits);
+    }
     float_property_with(&lock(&WINDOWS), handle, property)
 }
 
@@ -2998,6 +3001,9 @@ fn float_property_with(registry: &WindowRegistry, handle: u32, property: u32) ->
 /// A known miss leaves the caller's rectangle untouched. Outer None means
 /// the class, width or source data is unsupported.
 pub(crate) fn rect_float_property(handle: u32, property: u32) -> Option<Option<[f32; 4]>> {
+    if let Some(value) = custom::get_word(&WINDOWS, handle, property) {
+        return value.map(|_| None);
+    }
     float_fields::rectangle(&lock(&WINDOWS), handle, property)
 }
 
@@ -4835,7 +4841,11 @@ mod tests {
         windows.factories.insert(0x0aa0_0001);
         let (factory, _) = windows.create(0x0aa0_0001).unwrap();
         let (plain, _) = windows.create(0x0aa0_0002).unwrap();
-        let entry = |kind| CustomProperty { kind, setter: None };
+        let entry = |kind| CustomProperty {
+            kind,
+            getter: None,
+            setter: None,
+        };
         windows.register_delegates(factory, 7, entry(3));
         windows.register_delegates(factory, 7, entry(4));
         windows.register_delegates(factory, 8, entry(1));

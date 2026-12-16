@@ -15,6 +15,10 @@ const EDIT_BORDER: u32 = 0x0ff1_1732;
 const EDIT_INTERVAL: u32 = 0x0ff1_1733;
 const EDIT_SCROLL_OFFSETS: u32 = 0x0ff1_173f;
 const CAPTION_INSETS: u32 = 0xaf58_f7dc;
+const MESSAGE_DIALOG: u32 = 0x6f38_282b;
+const CUSTOM_DIALOG: u32 = 0x03aa_4148;
+const SLIDER: u32 = 0x2f00_bdb3;
+const SPINNER: u32 = 0x4f06_3bb3;
 
 /// Constructor values before layout properties have been applied. The
 /// three managed proxies inherit from Window, Button and Dialog respectively.
@@ -29,11 +33,22 @@ fn initial(class: u32, property: u32) -> Option<PropertyValue> {
         }
         (BUTTON_CLASS | 0x03aa_4138, BUTTON_BORDER) => Rect([1.; 4]),
         (BUTTON_CLASS | 0x03aa_4138, PRESSED_OFFSET) => Point([1.; 2]),
-        (DIALOG_CLASS | 0x03aa_4148, 0xeec2_a009 | 0xeec2_a00a) => Float(0.),
-        (DIALOG_CLASS | 0x03aa_4148, 0xeec2_a00b | 0xeec2_a00c) => Float(10_000.),
-        (DIALOG_CLASS | 0x03aa_4148, 0xeec2_a003 | 0xeec2_a004) => Rect([3.; 4]),
-        (DIALOG_CLASS | 0x03aa_4148, 0xeec2_a008) => Rect([3., 0., 0., 0.]),
+        (BUTTON_CLASS | 0x03aa_4138, hud::BUTTON_COLORS) => PropertyValue::ControlColors([0; 8]),
+        (DIALOG_CLASS | CUSTOM_DIALOG | MESSAGE_DIALOG, 0xeec2_a009 | 0xeec2_a00a) => Float(0.),
+        (DIALOG_CLASS | CUSTOM_DIALOG | MESSAGE_DIALOG, 0xeec2_a00b | 0xeec2_a00c) => {
+            Float(10_000.)
+        }
+        (DIALOG_CLASS | CUSTOM_DIALOG | MESSAGE_DIALOG, 0xeec2_a003 | 0xeec2_a004) => Rect([3.; 4]),
+        (DIALOG_CLASS | CUSTOM_DIALOG | MESSAGE_DIALOG, 0xeec2_a008) => Rect([3., 0., 0., 0.]),
+        (MESSAGE_DIALOG, 0xeec2_c003 | 0xeec2_c007) => Rect([5.; 4]),
+        (MESSAGE_DIALOG, 0xeec2_c00c) => Float(70.),
+        (MESSAGE_DIALOG, 0xeec2_c00d) => Float(30.),
+        (MESSAGE_DIALOG, 0xeec2_c00e) => Float(10.),
+        (MESSAGE_DIALOG, 0xeec2_c011) => Float(5.),
         (TEXT_CLASS, TEXT_BORDER) => Rect([0.; 4]),
+        (TEXT_EDIT_CLASS, uint32::EDIT_COLORS) => {
+            PropertyValue::ControlColors(uint32::DEFAULT_EDIT_COLORS)
+        }
         (TEXT_EDIT_CLASS, EDIT_BORDER) => Rect([4.; 4]),
         (TEXT_EDIT_CLASS, EDIT_INTERVAL) => Float(0.25),
         (TEXT_EDIT_CLASS, EDIT_SCROLL_OFFSETS) => Rect([0.; 4]),
@@ -91,14 +106,25 @@ fn field(r: &WindowRegistry, handle: u32, property: u32) -> Option<PropertyValue
             };
         }
         if property == AREA_PROPERTY {
-            return r
-                .requested(handle)
-                .or_else(|| {
-                    (handle == MAIN_WINDOW || window.native)
-                        .then_some(window.actual)
-                        .flatten()
-                })
-                .map(Rect);
+            let area = if handle == MAIN_WINDOW || window.native {
+                window.actual
+            } else if matches!(
+                window.class,
+                CUSTOM_DIALOG | MESSAGE_DIALOG | SLIDER | SPINNER
+            ) {
+                Some([0.; 4])
+            } else {
+                r.requested(handle)
+            };
+            return area.map(Rect);
+        }
+        if window.factory {
+            return None;
+        }
+        if window.class == COMBO_BOX_CLASS && property == combo::COLORS {
+            let mut colors = [0; 8];
+            colors[..6].copy_from_slice(&window.combo_colors());
+            return Some(PropertyValue::ControlColors(colors));
         }
         return initial(window.class, property);
     }
@@ -188,18 +214,22 @@ fn assign(
 ) -> bool {
     if let Some(window) = r.windows.get_mut(&handle) {
         let owner = match family(window) {
-            Family::Grid | Family::Button | Family::Combo | Family::Dialog | Family::TextEdit => {
-                Owner::DirtyLayout
-            }
-            Family::Window | Family::Text => Owner::Window,
-            _ if window.class == 0x03aa_4148 => Owner::DirtyLayout,
+            Family::Grid | Family::Button | Family::Combo | Family::Dialog => Owner::DirtyLayout,
+            Family::Window | Family::Text | Family::TextEdit => Owner::Window,
+            _ if matches!(window.class, CUSTOM_DIALOG | MESSAGE_DIALOG) => Owner::DirtyLayout,
             _ => return false,
         };
         window.properties.insert(property, value);
-        return field_changed(window, handle, owner, sent);
+        let result = field_changed(window, handle, owner, sent);
+        r.invalidate(handle);
+        return result;
     }
     if let Some(object) = r.drawable_object(handle) {
-        return object.write_float_field(property, value);
+        if !object.write_float_field(property, value) {
+            return false;
+        }
+        r.invalidate_drawable(handle);
+        return true;
     }
     r.effects.write(handle, property, value).unwrap_or(false)
 }
@@ -234,7 +264,15 @@ pub(super) fn store(
         (Some(Point(_)), Point(point)) => Point(point),
         (Some(PropertyValue::U64(_)), Point([x, y])) => PropertyValue::U64(pair(x, y)),
         (Some(PropertyValue::I64(_)), Point([x, y])) => PropertyValue::I64(pair(x, y) as i64),
-        (None | Some(PropertyValue::Unsigned(_) | PropertyValue::Signed(_)), _) => {
+        (
+            None
+            | Some(
+                PropertyValue::Unsigned(_)
+                | PropertyValue::Signed(_)
+                | PropertyValue::ControlColors(_),
+            ),
+            _,
+        ) => {
             if missing(r, handle, property) {
                 return true;
             }
@@ -253,22 +291,37 @@ pub(super) fn set(
     property: u32,
     value: PropertyValue,
 ) -> bool {
-    let mut registry = lock(windows);
-    if let Some(entry) = registry
-        .windows
-        .get(&handle)
-        .and_then(|w| w.custom_properties.get(&property))
-    {
-        if !matches!((entry.kind, &value), (11, Float(_)) | (17, Point(_))) {
-            return false;
-        }
-        let Some(setter) = entry.setter.clone() else {
-            return false;
+    if property == uint32::SELECTION {
+        // The ComboBox accessor can re-enter the script during selection.
+        // Use the same path for its first input word regardless of the ABI.
+        let first = match value {
+            Float(x) | Point([x, _]) => x.to_bits(),
+            _ => return false,
         };
-        // A managed setter can immediately call the window API again.
-        drop(registry);
-        return setter(handle, property, &value);
+        let registry = lock(windows);
+        if registry.windows.get(&handle).is_some_and(|w| {
+            family(w) == Family::Combo && !w.custom_properties.contains_key(&property)
+        }) {
+            drop(registry);
+            return uint32::set(windows, events, &script_reply, handle, property, first);
+        }
     }
+    let custom = match value {
+        Float(x) => custom::set_word(windows, events, handle, property, x.to_bits()),
+        Point([x, y]) => custom::set_channels(
+            windows,
+            events,
+            handle,
+            property,
+            x.to_bits(),
+            Some(y.to_bits()),
+        ),
+        _ => return false,
+    };
+    if let Some(result) = custom {
+        return result;
+    }
+    let mut registry = lock(windows);
     let mut sent = Vec::new();
     let handled = store(&mut registry, handle, property, value, &mut sent);
     if !sent.is_empty() {

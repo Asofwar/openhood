@@ -18,6 +18,36 @@ public static class UiEventBridgeTests
     }
 
     private static readonly Type Bridge = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.UiEventBridge", true);
+    private delegate Position GetPosition();
+
+    private static void CheckGetter()
+    {
+        int calls = 0;
+        GetPosition get = delegate { ++calls; return new Position { X = 4, Y = 7 }; };
+        IntPtr pointer = Marshal.GetIUnknownForObject(get);
+        IntPtr token;
+        try
+        {
+            token = (IntPtr)Invoke("RetainProperties", pointer, IntPtr.Zero);
+        }
+        finally
+        {
+            Marshal.Release(pointer);
+        }
+        try
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            if ((int)Invoke("ReadProperty", token, 41u, 52u, (ushort)17) != 1 || calls != 1)
+                throw new InvalidOperationException("The UI getter did not run once.");
+        }
+        finally
+        {
+            Invoke("ReleaseProperties", token);
+        }
+        if (OpaqueReferenceMarshaler.GetInstance(null).MarshalNativeToManaged(token) != null)
+            throw new InvalidOperationException("Released UI getter is still rooted.");
+    }
 
     private static object Invoke(string name, params object[] args)
     {
@@ -129,6 +159,7 @@ public static class UiEventBridgeTests
     {
         CheckDispatch();
         CheckRegistration();
+        CheckGetter();
         bool flag = false;
         sbyte narrow = 0;
         short medium = 0;

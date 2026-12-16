@@ -414,6 +414,9 @@ pub(crate) unsafe fn vector2_float_into(
     if output.is_null() {
         return true;
     }
+    if let Some(value) = custom::get_word(&WINDOWS, handle, property) {
+        return value.is_some();
+    }
     let Some(result) = lock(&WINDOWS).vector2_float(handle, property) else {
         return false;
     };

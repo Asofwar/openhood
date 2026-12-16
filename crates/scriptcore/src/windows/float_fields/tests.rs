@@ -58,6 +58,7 @@ fn requested_area_and_partially_overridden_borders_use_their_own_storage() {
 fn scalar_and_point_setters_use_the_owning_window_and_preserve_float_bits() {
     let mut r = WindowRegistry::new();
     let (dialog, _) = r.create(DIALOG_CLASS).unwrap();
+    let (message, _) = r.create(MESSAGE_DIALOG).unwrap();
     let (button, _) = r.create(BUTTON_CLASS).unwrap();
     let (text, _) = r.create(TEXT_CLASS).unwrap();
     let (edit, _) = r.create(TEXT_EDIT_CLASS).unwrap();
@@ -68,7 +69,26 @@ fn scalar_and_point_setters_use_the_owning_window_and_preserve_float_bits() {
     assert_eq!(rectangle(&r, combo, combo::GUTTERS), Some(Some([2.; 4])));
     assert_eq!(scalar(&r, dialog, 0xeec2_a009), Some(0.));
     assert_eq!(scalar(&r, dialog, 0xeec2_a00c), Some(10_000.));
+    assert_eq!(scalar(&r, message, 0xeec2_a00b), Some(10_000.));
+    assert_eq!(scalar(&r, message, 0xeec2_c00d), Some(30.));
+    assert_eq!(rectangle(&r, message, 0xeec2_c003), Some(Some([5.; 4])));
+    assert_eq!(rectangle(&r, message, AREA_PROPERTY), Some(Some([0.; 4])));
     assert_eq!(point(&r, button, PRESSED_OFFSET), Some(Some([1.; 2])));
+    assert_eq!(
+        rectangle(&r, edit, uint32::EDIT_COLORS)
+            .unwrap()
+            .unwrap()
+            .map(f32::to_bits),
+        uint32::DEFAULT_EDIT_COLORS[..4]
+    );
+    assert_eq!(
+        point(&r, combo, combo::COLORS)
+            .unwrap()
+            .unwrap()
+            .map(f32::to_bits),
+        r.windows[&combo].combo_colors()[..2]
+    );
+    assert_eq!(point(&r, button, hud::BUTTON_COLORS), Some(Some([0.; 2])));
     let mut sent = Vec::new();
     let payload = 0x7fc0_0001;
     assert!(write_word(&mut r, dialog, 0xeec2_a009, payload, &mut sent));
@@ -154,6 +174,7 @@ fn custom_setter_can_reenter_and_a_mismatched_channel_is_not_dispatched() {
         222,
         CustomProperty {
             kind: 17,
+            getter: None,
             setter: Some(Arc::new(move |win, key, value| {
                 let strong = weak.upgrade().unwrap();
                 let r = strong.try_lock().unwrap();
@@ -164,5 +185,48 @@ fn custom_setter_can_reenter_and_a_mismatched_channel_is_not_dispatched() {
     drop(r);
     assert!(!set(&windows, &|_| {}, handle, 222, Float(1.)));
     assert!(set(&windows, &|_| {}, handle, 222, Point([1., 2.])));
+    assert_eq!(lock(&windows).windows[&handle].pending_properties.len(), 1);
+    custom::finish_load(&windows, handle);
+    assert!(set(&windows, &|_| {}, handle, 222, Point([1., 2.])));
     assert_eq!(point(&lock(&windows), handle, 222), None);
+}
+
+#[test]
+fn custom_getter_runs_outside_the_lock_without_publishing_a_temporary_value() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let windows = Arc::new(Mutex::new(WindowRegistry::new()));
+    let weak = Arc::downgrade(&windows);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let mut r = lock(&windows);
+    r.factories.insert(0xbb0011);
+    let (handle, _) = r.create(0xbb0011).unwrap();
+    r.register_delegates(
+        handle,
+        300,
+        CustomProperty {
+            kind: 11,
+            getter: Some(Arc::new(move |win, property| {
+                let strong = weak.upgrade().unwrap();
+                let r = strong.try_lock().unwrap();
+                observed.fetch_add(1, Ordering::Relaxed);
+                r.windows.contains_key(&win) && property == 300
+            })),
+            setter: None,
+        },
+    );
+    r.register_delegates(
+        handle,
+        301,
+        CustomProperty {
+            kind: 16,
+            getter: Some(Arc::new(|_, _| false)),
+            setter: None,
+        },
+    );
+    drop(r);
+    assert_eq!(custom::get_word(&windows, handle, 300), Some(Some(0)));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(custom::get_word(&windows, handle, 301), Some(None));
+    assert_eq!(custom::get_word(&windows, handle, 302), None);
 }

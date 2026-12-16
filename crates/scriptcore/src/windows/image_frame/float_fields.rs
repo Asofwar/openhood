@@ -27,6 +27,7 @@ impl DrawableObject {
             (STANDARD, GLOW_SCALE) => Point(style.glow_scale),
             (STANDARD, SCALE_AREA) => Rect(style.area),
             (STANDARD, BEVEL_WIDTH) => Float(style.bevel_width),
+            (ICON, super::STATE_COLORS) => PropertyValue::ControlColors(style.colors),
             (IMAGE, IMAGE_SCALE) | (ICON, ICON_SCALE) => Float(style.scale[0]),
             _ => return None,
         })
