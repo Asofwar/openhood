@@ -103,6 +103,7 @@ pub extern "system" fn oh_service_set_dispatch_v1(callback: Option<Dispatch>) ->
     drop(slot);
     if callback.is_none() {
         events::reset();
+        crate::social::reset();
         *lock() = State::default();
     }
     1

@@ -110,6 +110,16 @@ pub(crate) fn answer(share: bool, accepted: bool) {
     }
 }
 
+pub(crate) fn social(first: u32, second: u32, third: i64) {
+    queue().notices.push_back(Notice {
+        kind: 4,
+        first,
+        second,
+        third,
+        text: Vec::new(),
+    });
+}
+
 pub(crate) fn advance() {
     let Some(invoke) = INVOKE.get() else { return };
     let pending = std::mem::take(&mut queue().notices);

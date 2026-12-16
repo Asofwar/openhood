@@ -174,6 +174,54 @@ impl ValidatedImport {
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetEntitlementName"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfileName"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfilePersona"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfileMyStatus"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfileCrossroadsDesc"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetLatestStatusUpdateText"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfileBadgeName"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfileBadgeDesc"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfileBadgeStartDate"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfileBadgeNameIndex"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfileBadgeDescIndex"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetProfileBadgeStartDateIndex"
+                    )
+                    | (
                         "ScriptCore.OnlineFeatures",
                         "OnlineFeaturesHost_RegisterPromptForCredentialsCallback"
                     )
@@ -375,6 +423,39 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfile") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32"), Scalar("u32")], "crate::social::profile(_arg0,_arg1,_arg2,false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_RefreshProfile") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32"), Scalar("u32")], "crate::social::profile(_arg0,_arg1,_arg2,true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetCrossroadsTime") => (Scalar("u32"), &[], "crate::social::time()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetJobCount") => (Scalar("u32"), &[], "crate::social::jobs()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetEntitlementImageKey") => (AbiKind::Aggregate(16), &[Scalar("u32")], "NativeAggregate16(crate::social::product_image(_arg0))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetEntitlementName") => (Pointer, &[Scalar("u32")], "crate::social::product_name(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileEntitlements") => (Scalar("u32"), &[Scalar("i64")], "crate::social::entitlements(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileImage") => (AbiKind::Aggregate(16), &[Scalar("i64")], "NativeAggregate16(crate::social::image(_arg0))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_HasRegisteredProduct") => (Scalar("i8"), &[Scalar("i64")], "crate::social::registered(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfProfileBadges") => (Scalar("u32"), &[Scalar("i64")], "crate::social::badge_count(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetLatestStatusUpdate") => (Scalar("u32"), &[Scalar("i64")], "crate::social::latest(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SetProfileMyStatus") => (Scalar("u32"), &[Scalar("i64"), AbiKind::WideString], "crate::social::edit(_arg0,unsafe { crate::native::read_string(_arg1, usize::MAX) },false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SetProfileCrossroadsDesc") => (Scalar("u32"), &[Scalar("i64"), AbiKind::WideString], "crate::social::edit(_arg0,unsafe { crate::native::read_string(_arg1, usize::MAX) },true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileName")
+            | ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfilePersona") => (Pointer, &[Scalar("i64")], "crate::social::text(_arg0,crate::social::Field::Name)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileMyStatus") => (Pointer, &[Scalar("i64")], "crate::social::text(_arg0,crate::social::Field::Status)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileCrossroadsDesc") => (Pointer, &[Scalar("i64")], "crate::social::text(_arg0,crate::social::Field::Description)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetLatestStatusUpdateText") => (Pointer, &[Scalar("i64")], "crate::social::text(_arg0,crate::social::Field::Latest)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPrivacySettingsIsProfileViewable") => (Scalar("i8"), &[Scalar("i64")], "crate::social::permission(_arg0,crate::social::Permission::Profile)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPrivacySettingsIsWallActivityViewable") => (Scalar("i8"), &[Scalar("i64")], "crate::social::permission(_arg0,crate::social::Permission::Wall)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPrivacySettingsIsFriendsListViewable") => (Scalar("i8"), &[Scalar("i64")], "crate::social::permission(_arg0,crate::social::Permission::Friends)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPrivacySettingsIsPostAllowed") => (Scalar("i8"), &[Scalar("i64")], "crate::social::permission(_arg0,crate::social::Permission::Post)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPrivacySettingsIsReshareAllowed") => (Scalar("i8"), &[Scalar("i64")], "crate::social::permission(_arg0,crate::social::Permission::Reshare)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPrivacySettingsIsFbTokenValid") => (Scalar("u32"), &[Scalar("i64")], "crate::social::token_status(_arg0,false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPrivacySettingsIsTwitterTokenValid") => (Scalar("u32"), &[Scalar("i64")], "crate::social::token_status(_arg0,true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileBadgeName") => (Pointer, &[Scalar("i64"), AbiKind::WideString], "crate::social::badge_text(_arg0,crate::social::By::Id(unsafe { crate::native::read_string(_arg1, usize::MAX) }),crate::social::BadgeField::Name)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileBadgeDesc") => (Pointer, &[Scalar("i64"), AbiKind::WideString], "crate::social::badge_text(_arg0,crate::social::By::Id(unsafe { crate::native::read_string(_arg1, usize::MAX) }),crate::social::BadgeField::Description)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileBadgeImageKey") => (AbiKind::Aggregate(16), &[Scalar("i64"), AbiKind::WideString], "NativeAggregate16(crate::social::badge_image(_arg0,crate::social::By::Id(unsafe { crate::native::read_string(_arg1, usize::MAX) })))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileBadgeStartDate") => (Pointer, &[Scalar("i64"), AbiKind::WideString], "crate::social::badge_text(_arg0,crate::social::By::Id(unsafe { crate::native::read_string(_arg1, usize::MAX) }),crate::social::BadgeField::Start)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileBadgeNameIndex") => (Pointer, &[Scalar("i64"), Scalar("u32")], "crate::social::badge_text(_arg0,crate::social::By::Index(_arg1),crate::social::BadgeField::Name)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileBadgeDescIndex") => (Pointer, &[Scalar("i64"), Scalar("u32")], "crate::social::badge_text(_arg0,crate::social::By::Index(_arg1),crate::social::BadgeField::Description)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileBadgeImageKeyIndex") => (AbiKind::Aggregate(16), &[Scalar("i64"), Scalar("u32")], "NativeAggregate16(crate::social::badge_image(_arg0,crate::social::By::Index(_arg1)))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfileBadgeStartDateIndex") => (Pointer, &[Scalar("i64"), Scalar("u32")], "crate::social::badge_text(_arg0,crate::social::By::Index(_arg1),crate::social::BadgeField::Start)"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_RegisterPromptForCredentialsCallback") => (Void, &[Pointer], "crate::online::events::register(1,_arg0,\"OnlineFeaturesHost_RegisterPromptForCredentialsCallback\");"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_RegisterPromptForShareCredentialsCallback") => (Void, &[Pointer], "crate::online::events::register(2,_arg0,\"OnlineFeaturesHost_RegisterPromptForShareCredentialsCallback\");"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_RegisterMemoryUploadStatusChangedCallback") => (Void, &[Pointer], "crate::online::events::register(3,_arg0,\"OnlineFeaturesHost_RegisterMemoryUploadStatusChangedCallback\");"),

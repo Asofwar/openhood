@@ -238,6 +238,9 @@ mod sky_time;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod slots;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod social;
 #[cfg(any(native_stubs, test))]
 mod sound_arrays;
 #[cfg(any(native_stubs, test))]

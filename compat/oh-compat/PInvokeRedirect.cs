@@ -128,6 +128,19 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustStringReturns(module, "ScriptCore.SocialFeatures", 2,
+                    "SocialFeaturesHost_GetEntitlementName",
+                    "SocialFeaturesHost_GetProfileName",
+                    "SocialFeaturesHost_GetProfilePersona",
+                    "SocialFeaturesHost_GetProfileMyStatus",
+                    "SocialFeaturesHost_GetProfileCrossroadsDesc",
+                    "SocialFeaturesHost_GetLatestStatusUpdateText",
+                    "SocialFeaturesHost_GetProfileBadgeName",
+                    "SocialFeaturesHost_GetProfileBadgeDesc",
+                    "SocialFeaturesHost_GetProfileBadgeStartDate",
+                    "SocialFeaturesHost_GetProfileBadgeNameIndex",
+                    "SocialFeaturesHost_GetProfileBadgeDescIndex",
+                    "SocialFeaturesHost_GetProfileBadgeStartDateIndex");
                 AdjustStringReturns(module, "ScriptCore.OnlineFeatures", 1,
                     "OnlineFeaturesHost_GetUserID",
                     "OnlineFeaturesHost_GetPersonaName",
