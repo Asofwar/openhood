@@ -118,6 +118,37 @@ pub(super) struct Request {
     additional_sizes: u32,
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn portrait_target(
+    source: Tgi,
+    index: i32,
+    size: u32,
+    camera: i32,
+    technique: i32,
+    template: u64,
+) -> Option<(Tgi, [u32; 2])> {
+    if size > 3 {
+        return None;
+    }
+    let key = Request {
+        source,
+        template,
+        index,
+        age_gender: 0,
+        size,
+        live_update: false,
+        camera,
+        technique,
+        geometry: 0,
+        material: 0,
+        placeholder: 0,
+        do_not_cache: false,
+        additional_sizes: 0,
+    }
+    .key(size, None)?;
+    Some((key, Sizes::installed()?.extent(key, size as usize)))
+}
+
 impl Request {
     fn resolve(&mut self, template: ThumbnailTemplate) -> bool {
         let source = match template {
@@ -274,6 +305,12 @@ pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Resu
     }
     if save_resource_scope::household_image_evicted(key) {
         return Ok(None);
+    }
+    #[cfg(native_stubs)]
+    if matches!(key.type_id, types::SIMO | 0x0580_a2cc..=0x0580_a2cf) {
+        if let Some(data) = crate::download_content::source::saved_resource(key) {
+            return read(&data).map(Some);
+        }
     }
     resources::installed_bytes(key)?
         .map(|bytes| read(&bytes))

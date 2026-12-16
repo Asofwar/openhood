@@ -169,6 +169,10 @@ pub(crate) fn folder() -> *mut c_void {
     units.push(u16::from(b'\\'));
     string(&units)
 }
+pub(super) fn sim_mode() -> u16 {
+    lock().sim_mode
+}
+
 pub(crate) fn mode(sim: bool, value: u16) {
     let mut state = lock();
     if sim {

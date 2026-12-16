@@ -26,7 +26,7 @@ pub fn with_model<T>(
     )
 }
 
-pub(super) fn with_adjustments<T>(
+pub(crate) fn with_adjustments<T>(
     character: &GameCharacter,
     outfit_bytes: &[u8],
     scene: &CharacterScene,

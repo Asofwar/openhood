@@ -8,6 +8,8 @@ use oh_dbpf::Tgi;
 mod model;
 pub mod pose;
 pub use crate::clip_ids::clip_instance_from_name;
+#[cfg(native_stubs)]
+pub(crate) use model::with_adjustments;
 pub use model::with_model;
 
 /// The CAS compositor's per-frame index uniforms and body slot map.

@@ -3,6 +3,13 @@
 
 use std::sync::Mutex;
 
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod portraits;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod preparation;
+
 static CALLBACKS: Mutex<Option<[usize; 2]>> = Mutex::new(None);
 
 pub(crate) fn set_callbacks(prepare: usize, pregenerate: usize) {
@@ -19,7 +26,10 @@ pub(crate) fn is_active() -> bool {
 pub(crate) fn shutdown() {
     *CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     #[cfg(native_stubs)]
-    crate::household_thumbnails::reset();
+    {
+        preparation::reset();
+        crate::household_thumbnails::reset();
+    }
 }
 
 #[cfg(test)]

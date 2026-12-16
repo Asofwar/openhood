@@ -457,6 +457,10 @@ fn with_cas_resource<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Result<R
 }
 
 fn with_installed_cas_resource<R>(key: Tgi, read: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
+    #[cfg(native_stubs)]
+    if let Some(data) = crate::download_content::source::saved_resource(key) {
+        return read(&data);
+    }
     let vfs = player_vfs()?;
     let entry = vfs
         .get(&key)

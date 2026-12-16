@@ -12,6 +12,35 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+mod custom;
+
+/// # Safety
+/// The alias lends two counted byte streams and a counted object ID array.
+pub(crate) unsafe fn custom(
+    keys: *const c_void,
+    ids: *const c_void,
+    script: *const c_void,
+    name: Option<std::ffi::OsString>,
+    outfit: [u8; 16],
+    trait_index: i32,
+    age_gender: u32,
+) -> i8 {
+    // SAFETY: Transfer copies all three inputs before any delegate can run.
+    let Some(data) = (unsafe { Transfer::input(keys, ids, script) }) else {
+        return 0;
+    };
+    i8::from(
+        custom::submit(
+            data,
+            name.unwrap_or_default(),
+            resources::managed_key(outfit),
+            trait_index,
+            age_gender,
+        )
+        .is_some(),
+    )
+}
+
 pub(super) static EDIT: Mutex<()> = Mutex::new(());
 use super::{remap, source::Reader, streams::Transfer};
 use std::os::windows::ffi::OsStringExt;
@@ -170,6 +199,12 @@ pub(super) fn collect_resources(
 }
 
 pub(super) fn resource(key: &Tgi) -> Option<Vec<u8>> {
+    if key.type_id == oh_formats::types::SIMO {
+        return resources::with_outfit(*key, |bytes| Ok(bytes.to_vec())).ok();
+    }
+    if let Some(data) = source::saved_resource(*key) {
+        return Some(data);
+    }
     if let Some(value) = save_resource_scope::with_resource(key, |data| Ok(data.to_vec())).ok()? {
         return Some(value);
     }
@@ -398,7 +433,7 @@ pub(crate) fn delete(raw: [u8; 16]) -> i8 {
     let deleted = source::saved_sims()
         .get(&key)
         .and_then(|p| p.file_name())
-        .is_some_and(|name| disk::remove("SavedSims", name));
+        .is_some_and(|name| custom::remove(name, key));
     if let Some(mut rows) = source::sim_index() {
         if let Some(i) = rows.iter().position(|r| r.local == key) {
             rows.remove(i);

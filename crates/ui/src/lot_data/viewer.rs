@@ -2376,6 +2376,11 @@ impl OpenLot {
         self.scene.snapshot()
     }
 
+    /// Shared part decoders for transient character previews.
+    pub fn character_assets(&self) -> &AssetServer {
+        &self.assets
+    }
+
     /// Borrows this lot's package mount, with the same installation and user overrides.
     pub fn asset_vfs(&self) -> &Vfs {
         self.assets.vfs()

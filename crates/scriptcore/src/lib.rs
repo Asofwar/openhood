@@ -21,6 +21,7 @@ pub mod photo_frame;
 pub mod saved_camera;
 pub mod scene_pick;
 pub mod sim_frame;
+pub mod thumbnail_frame;
 pub mod ui_frame;
 pub mod ui_image_frame;
 

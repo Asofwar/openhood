@@ -175,6 +175,10 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.DownloadContent",
+                        "DownloadContent_SaveCustomSim"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
                         "DownloadContent_SaveTravelSim"
                     )
                     | (
@@ -589,6 +593,19 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddModel") => (Scalar("u64"), &[Scalar("u32")], "crate::thumbnail_manager::preparation::model(_arg0)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddSimBuilder") => (Scalar("u64"), &[Scalar("u32")], "crate::thumbnail_manager::preparation::builder(_arg0)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddBoneDeltaFromBuilder") => (Scalar("u64"), &[Scalar("u32")], "crate::thumbnail_manager::preparation::bones(_arg0)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_NotifyPreparationCompleted") => (Void, &[], "crate::thumbnail_manager::preparation::notify()"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddPose") => (Scalar("u64"), &[AbiKind::Aggregate(16)], "crate::thumbnail_manager::preparation::edit(|s| s.poses.push(crate::resources::managed_key(_arg0.0)))"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddRig") => (Scalar("u64"), &[AbiKind::Aggregate(16)], "crate::thumbnail_manager::preparation::edit(|s| s.rigs.push(crate::resources::managed_key(_arg0.0)))"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddNameSpace") => (Scalar("u64"), &[Scalar("u32")], "crate::thumbnail_manager::preparation::edit(|s| s.namespaces.push(_arg0))"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddOccultState") => (Scalar("u64"), &[Scalar("u32")], "crate::thumbnail_manager::preparation::edit(|s| s.occult.push(_arg0))"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddRotation") => (Scalar("u64"), &[Scalar("f32")], "crate::thumbnail_manager::preparation::edit(|s| s.rotations.push(_arg0))"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddDisplacement") => (Scalar("u64"), &[Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::thumbnail_manager::preparation::edit(|s| s.offsets.push([_arg0,_arg1,_arg2]))"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_SetHouseholdCamera") => (Void, &[Scalar("u32")], "{ crate::thumbnail_manager::preparation::edit(|s| s.camera = Some(_arg0)); }"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_SetLotView") => (Void, &[AbiKind::Aggregate(12)], "{ crate::thumbnail_manager::preparation::edit(|s| s.lot_view = Some(crate::native::read_vector3(_arg0.0))); }"),
+            ("ScriptCore.DownloadContent", "DownloadContent_SaveCustomSim") => (Scalar("i8"), &[Pointer, Pointer, Pointer, AbiKind::WideString, AbiKind::Aggregate(16), Scalar("i32"), Scalar("u32")], "{let name=unsafe { crate::wide_path(_arg3) }; unsafe { crate::download_content::sim_storage::custom(_arg0,_arg1,_arg2,name,_arg4.0,_arg5,_arg6) } }"),
             ("ScriptCore.DownloadContent", "DownloadContent_SaveTravelSim") => (Scalar("i8"), &[Pointer, Pointer, Pointer, AbiKind::Aggregate(16), Pointer], "unsafe { crate::download_content::sim_storage::travel(_arg0,_arg1,_arg2,_arg3.0,_arg4) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_ImportSimDescriptionImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16), Pointer, Pointer, Pointer], "unsafe { crate::download_content::sim_storage::description(_arg0.0,_arg1,_arg2,_arg3) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_GetImportedSimResourceKeys") => (Scalar("i32"), &[Pointer, Scalar("i32")], "unsafe { crate::download_content::sim_storage::imported(_arg0,_arg1) }"),

@@ -121,8 +121,34 @@ pub(super) fn sim_index() -> Option<Vec<SimIndex>> {
     read_index(&pkg.read(entry).ok()?)
 }
 
+static SAVED: std::sync::Mutex<Option<BTreeMap<Tgi, PathBuf>>> = std::sync::Mutex::new(None);
+
+pub(super) fn invalidate_sims() {
+    *SAVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+pub(crate) fn saved_resource(key: Tgi) -> Option<Vec<u8>> {
+    let path = SAVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(sim_files)
+        .get(&key)?
+        .clone();
+    super::packages::from_package(&path, key, |bytes| Some(bytes.to_vec()))
+}
+
 pub(super) fn saved_sims() -> BTreeMap<Tgi, PathBuf> {
+    sim_files()
+        .into_iter()
+        .filter(|(k, _)| k.type_id == SIME)
+        .collect()
+}
+
+fn sim_files() -> BTreeMap<Tgi, PathBuf> {
     let mut files = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
     for root in directories("SavedSims") {
         let Ok(dir) = std::fs::read_dir(root) else {
             continue;
@@ -132,21 +158,21 @@ pub(super) fn saved_sims() -> BTreeMap<Tgi, PathBuf> {
             if super::disk::removed("SavedSims", &item.file_name()) {
                 continue;
             }
-            if !path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("sim"))
+            if (!item.file_name().eq_ignore_ascii_case("SavedSims.cache")
+                && !path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("sim")))
                 || !item.file_type().is_ok_and(|t| t.is_file())
             {
+                continue;
+            }
+            if !seen.insert(item.file_name().to_ascii_lowercase()) {
                 continue;
             }
             let Ok(package) = Package::open(&path) else {
                 continue;
             };
-            for row in package
-                .entries()
-                .iter()
-                .filter(|r| r.tgi.type_id == SIME && r.has_stream())
-            {
+            for row in package.entries().iter().filter(|r| r.has_stream()) {
                 files.entry(row.tgi).or_insert_with(|| path.clone());
             }
         }

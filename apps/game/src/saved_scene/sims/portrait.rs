@@ -245,7 +245,84 @@ fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<Camera
     )
 }
 
+mod packed;
+pub(in crate::saved_scene) use packed::Packed;
+
 impl Scene {
+    fn prepared(
+        actor: &Actor,
+        pipelines: &Pipelines,
+        vfs: &Vfs,
+        request: oh_scriptcore::thumbnail_frame::PortraitV1,
+        gpu: Gpu<'_>,
+    ) -> Result<(CameraView, Skinning)> {
+        let key = if let Some(pose) = request.pose.key() {
+            pose
+        } else {
+            clip(request.age_gender, request.index, |key| {
+                vfs.get(key).is_some()
+            })?
+        };
+        let sample = SimSampleV1 {
+            clip_instance: key.instance,
+            clip_group: key.group,
+            weight: 1.,
+            ..Default::default()
+        };
+        let rig = &actor.rig;
+        let pose = abi::pose::sample_pose(&rig.skeleton, &[sample], &rig.adjustments, |key| {
+            read(vfs, key)
+        })?;
+        let joint = rig
+            .skeleton
+            .slot(name_hash("b__Jaw__"))
+            .context("no jaw in portrait rig")?;
+        let jaw = pose.world()[joint].w_axis.truncate();
+        let (key, section) = camera_section(request.age_gender, request.camera);
+        let view = camera(&read(vfs, key)?, &section, jaw, request.extent)?;
+        let mut palette = pose.skinning().to_vec();
+        palette.push(Mat4::IDENTITY);
+        let skin = pipelines.skinning.separate_pose(gpu.0, &actor.skin);
+        pipelines.skinning.dispatch(gpu.0, gpu.1, &skin, &palette)?;
+        Ok((view, skin))
+    }
+
+    pub(in crate::saved_scene) fn export_portrait(
+        &mut self,
+        request: oh_scriptcore::thumbnail_frame::PortraitV1,
+        bytes: &[u8],
+        packed: Option<&Packed>,
+        lot: &OpenLot,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+    ) -> Result<Vec<u8>> {
+        let key = request.outfit.key().context("missing portrait outfit")?;
+        let server = lot.character_assets();
+        let vfs = server.vfs();
+        let model = if let Some(packed) = packed {
+            packed.unpack(vfs)?
+        } else {
+            let outfit = oh_formats::sim_presets::parse_simo(bytes)?;
+            let character = oh_assets::game_character::from_outfit(vfs, key, outfit)?;
+            let selected =
+                oh_assets::character_assembly::request_installed(server, &character.spec)?;
+            while selected.is_pending() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let scene = selected.scene().context("outfit assembly did not finish")?;
+            abi::with_model(&character, bytes, &scene, request.rig.key(), vfs, |data| {
+                // SAFETY: The local model visitor owns all borrowed components for this call.
+                unsafe { model::Model::copy(data, vfs) }
+            })??
+        };
+        let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
+        let (actor, mesh) = pipelines.upload(key.instance, model, vfs, gpu, preview)?;
+        let (view, skin) = Self::prepared(&actor, pipelines, vfs, request, gpu)?;
+        let target = RenderTarget::new(gpu.0, request.extent);
+        preview.draw_portrait(gpu.0, gpu.1, &target, &mesh, &skin, &view)?;
+        readback(gpu, &target)
+    }
+
     pub(in crate::saved_scene) fn publish_models(&self, models: &mut Vec<ModelId>) {
         models.clear();
         models.extend(self.actors.iter().map(|(&handle, actor)| ModelId {
@@ -269,31 +346,20 @@ impl Scene {
             .filter(|a| a.guid == model.guid && a.outfit == model.outfit)
             .context("portrait model is no longer resident")?;
         let pipelines = self.pipelines.as_ref().context("missing Sim pipelines")?;
-        let vfs = lot.asset_vfs();
-        let key = clip(request.age_gender, request.pose, |key| {
-            vfs.get(key).is_some()
-        })?;
-        let sample = SimSampleV1 {
-            clip_instance: key.instance,
-            clip_group: key.group,
-            weight: 1.,
-            ..Default::default()
-        };
-        let rig = &actor.rig;
-        let pose = abi::pose::sample_pose(&rig.skeleton, &[sample], &rig.adjustments, |key| {
-            read(vfs, key)
-        })?;
-        let joint = rig
-            .skeleton
-            .slot(name_hash("b__Jaw__"))
-            .context("no jaw in portrait rig")?;
-        let jaw = pose.world()[joint].w_axis.truncate();
-        let (key, section) = camera_section(request.age_gender, request.camera);
-        let view = camera(&read(vfs, key)?, &section, jaw, request.extent)?;
-        let mut palette = pose.skinning().to_vec();
-        palette.push(Mat4::IDENTITY);
-        let skin = pipelines.skinning.separate_pose(gpu.0, &actor.skin);
-        pipelines.skinning.dispatch(gpu.0, gpu.1, &skin, &palette)?;
+        let (view, skin) = Self::prepared(
+            actor,
+            pipelines,
+            lot.asset_vfs(),
+            oh_scriptcore::thumbnail_frame::PortraitV1 {
+                outfit: model.outfit.into(),
+                age_gender: request.age_gender,
+                index: request.pose,
+                camera: request.camera,
+                extent: request.extent,
+                ..Default::default()
+            },
+            gpu,
+        )?;
         let mesh = lot
             .actor_mesh_mut(model.handle)
             .context("missing portrait geometry")?;

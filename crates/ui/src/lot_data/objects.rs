@@ -92,6 +92,7 @@ pub(super) fn open(
     let localization = Catalog::new(&vfs, locale)?.localization();
     let mut server = AssetServer::with_resident_limit(vfs, workers, budget_bytes)?;
     register_decoders(&mut server, localization, textures, demo, recipes)?;
+    oh_assets::character_assembly::register(&mut server)?;
     Ok(server)
 }
 

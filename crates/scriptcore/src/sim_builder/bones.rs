@@ -186,7 +186,7 @@ pub(super) fn build(vfs: &Vfs, character: &GameCharacter) -> Option<Pose> {
     Some(pose)
 }
 
-pub(super) fn get(handle: u32) -> Option<Arc<Pose>> {
+pub(crate) fn get(handle: u32) -> Option<Arc<Pose>> {
     let (pose, server, flags) = with(handle, |b| {
         Some((
             model::pose(b),
