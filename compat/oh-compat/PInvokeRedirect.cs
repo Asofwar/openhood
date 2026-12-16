@@ -357,21 +357,24 @@ namespace OpenHood.Compat
             bool route = method.DeclaringType.FullName == "ScriptCore.Route"
                 && (import.EntryPoint == "Route_GetObjectsToIgnoreForRoute"
                     || import.EntryPoint == "Route_GetObjectsToIgnoreForRouteEndTurn");
-            bool wide = children || route;
+            bool obstacles = method.DeclaringType.FullName == "ScriptCore.Route"
+                && import.EntryPoint == "Route_FindObstaclesForSimAlongRoute";
+            bool pair = children || obstacles;
+            bool wide = pair || route;
             bool footprint = method.DeclaringType.FullName == "ScriptCore.World"
                 && import.EntryPoint == "World_ObjectGetFootprintNameHashes";
             bool slots = method.DeclaringType.FullName == "ScriptCore.Slots"
                 && (children || import.EntryPoint == "Slots_GetRoutingSlotNamesImpl"
                     || import.EntryPoint == "Slots_GetContainmentSlotNamesImpl");
-            if (module.Assembly.Name.Name != "ScriptCore" || (!slots && !footprint && !route)
+            if (module.Assembly.Name.Name != "ScriptCore" || (!slots && !footprint && !route && !obstacles)
                 || !IsEngineImportModule(import.Module.Name))
                 return;
             var result = method.MethodReturnType;
             var array = result.MarshalInfo as SafeArrayMarshalInfo;
             if (method.ReturnType.FullName != (wide ? "System.UInt64[]" : "System.UInt32[]")
-                || method.Parameters.Count != (children ? 2 : 1)
+                || method.Parameters.Count != (pair ? 2 : 1)
                 || method.Parameters[0].ParameterType.FullName != (route ? "System.UInt32" : "System.UInt64")
-                || (children && method.Parameters[1].ParameterType.FullName != "System.UInt32")
+                || (pair && method.Parameters[1].ParameterType.FullName != "System.UInt32")
                 || array == null || array.ElementType != (wide ? VariantType.UI8 : VariantType.UI4))
                 throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
 
@@ -379,7 +382,7 @@ namespace OpenHood.Compat
             {
                 UnmanagedType = string.Empty,
                 ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
-                Cookie = route ? "route-owners" : children ? "slot-children" : footprint ? "footprint-names" : string.Empty
+                Cookie = route ? "route-owners" : pair ? "slot-children" : footprint ? "footprint-names" : string.Empty
             };
             result.HasFieldMarshal = true;
         }

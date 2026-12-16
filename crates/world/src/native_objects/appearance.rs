@@ -364,6 +364,15 @@ impl NativeObjects {
         Some(self.world.get::<Appearance>(entity)?.visual?.on_active_lot)
     }
 
+    /// VisualState's ghost flag is independent of visibility and alpha.
+    pub fn is_ghost(&self, owner: u64) -> bool {
+        self.handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+            .and_then(|e| self.world.get::<Appearance>(e))
+            .and_then(|a| a.visual)
+            .is_some_and(|v| v.ghost[0] != 0)
+    }
+
     /// `World_ObjectSetNeverFade` toggles VisualState bit `0x200`, which the
     /// loader also clears. The scene stores it as model flag `0x20`.
     pub fn set_never_fade(&mut self, owner: u64, enabled: bool) -> bool {

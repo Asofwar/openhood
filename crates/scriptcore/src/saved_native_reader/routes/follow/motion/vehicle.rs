@@ -83,6 +83,18 @@ impl Vehicle {
         self.distance.unwrap_or(self.initial_distance)
     }
 
+    pub(super) fn forecast_offset(&self) -> f32 {
+        if self.kind == Body::Paddleboat {
+            if self.distance.is_some() {
+                self.front_offset
+            } else {
+                2.
+            }
+        } else {
+            0.
+        }
+    }
+
     pub(super) fn step(
         &mut self,
         cursor: &mut Cursor,

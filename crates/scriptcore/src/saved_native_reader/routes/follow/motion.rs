@@ -7,6 +7,7 @@ use crate::sim_frame::SimSampleV1;
 use oh_world::native_objects::slot_rotation;
 
 mod animated;
+pub(super) mod obstacles;
 mod prediction;
 mod simple;
 #[cfg(test)]
@@ -93,11 +94,7 @@ impl Motion {
     }
 
     pub(super) fn refresh_clearance(&mut self, reader: &Reader, guid: u64) {
-        let Some(shape) = reader
-            .world
-            .vehicle_route_settings(guid)
-            .and_then(|settings| settings.avoidance.clearance)
-        else {
+        let Some(settings) = reader.world.vehicle_route_settings(guid) else {
             return;
         };
         let prediction = match &mut self.drive {
@@ -106,11 +103,14 @@ impl Motion {
             Drive::Vehicle(body) => body.prediction.as_mut(),
             Drive::Rail => None,
         };
-        if let Some(prediction) = prediction {
-            prediction.clearance(shape);
-        }
-        if let Some(body) = &mut self.retained {
-            body.prediction.clearance(shape);
+        for field in prediction
+            .into_iter()
+            .chain(self.retained.as_mut().map(|body| &mut body.prediction))
+        {
+            field.range(settings.avoidance.range_scale);
+            if let Some(shape) = settings.avoidance.clearance {
+                field.clearance(shape);
+            }
         }
     }
 

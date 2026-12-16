@@ -157,7 +157,7 @@ fn obstruction(
     })
 }
 
-fn query_world<T>(
+pub(super) fn query_world<T>(
     reader: &Reader,
     filter: RouteFilter,
     check: impl FnOnce(&SavedSearchWorld<'_>) -> Result<T, Unsupported>,

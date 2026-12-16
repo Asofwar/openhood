@@ -11,6 +11,18 @@ fn forecast(front: f32, radius: f32) -> Prediction {
     }
 }
 
+#[test]
+fn broad_phase_includes_rear_samples_but_only_active_samples_are_probed() {
+    let mut field = forecast(0., 0.25);
+    field.range(2.);
+    assert!(field.bounds().is_none());
+    field.push([-2., 0., 0.], false);
+    field.push([2., 0., 0.], true);
+    assert_eq!(field.bounds(), Some(([0.; 3], 2.5)));
+    assert_eq!(field.active(), &[[2., 0., 0.]]);
+    assert_eq!(field.points().len(), 2);
+}
+
 fn corner() -> RoutingPath {
     let mut path = RoutingPath {
         nodes: vec![

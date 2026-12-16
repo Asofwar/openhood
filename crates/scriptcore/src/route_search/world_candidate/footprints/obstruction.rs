@@ -59,34 +59,76 @@ impl SavedSearchWorld<'_> {
             let [x, y, z, _] = node.point;
             let start = [x, y, z];
             let end = std::array::from_fn(|i| node.point[i] + node.direction[i] * node.length);
-            let level = self.level_of_point(start)?;
-            let from = RoutePoint::at(start, level);
-            let to = RoutePoint::at(end, level);
-            let lot = if let Some(lot) = self.lot_containing(end[0], end[2])? {
-                lot
-            } else if let Some(lot) = self.lot_containing(x, z)? {
-                lot
-            } else {
-                continue;
-            };
-            let owners = self.lot_footprints_between(lot.id, &from, &to, 0.0001, true, &cache)?;
-            let (_, tables) = self.lot_register(lot.id)?;
-            let a = local_xz(tables, &from);
-            let b = local_xz(tables, &to);
-            for handle in owners {
-                if matches!(self.footprint_kind(handle)?, 20 | 9 | 17 | 12 | 13 | 23) {
-                    continue;
-                }
-                let owner = self.footprint_owner_id(handle)?;
-                if !result.contains(&owner)
-                    && (!self.footprint_owner_c0(handle)?
-                        || self.route_shape_intersects(handle, 0, a, b, 0.)?)
-                {
-                    result.push(owner);
-                }
-            }
+            self.crossed_owners(start, end, &cache, &mut result, |_| false)?;
         }
         Ok(result)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn forecast_obstacles(
+        &self,
+        samples: &[[f32; 3]],
+        radius: f32,
+        profile: u32,
+        excluded: &[u64],
+    ) -> Result<Vec<u64>, Unsupported> {
+        let Some(&start) = samples.first() else {
+            return Ok(Vec::new());
+        };
+        let point = RoutePoint::at(start, self.level_of_point(start)?);
+        let mut initial = Vec::new();
+        for handle in self
+            .route_footprints_near(&point, radius, false, profile)?
+            .unwrap_or_default()
+        {
+            initial.push(self.footprint_owner_id(handle)?);
+        }
+        let cache = query_cache(profile, 0);
+        let mut result = Vec::new();
+        for &sample in samples {
+            self.crossed_owners(sample, sample, &cache, &mut result, |id| {
+                initial.contains(&id) || self.filter.ignored.contains(&id) || excluded.contains(&id)
+            })?;
+        }
+        Ok(result)
+    }
+
+    fn crossed_owners(
+        &self,
+        start: [f32; 3],
+        end: [f32; 3],
+        cache: &crate::route_search::planner::portal_state::PortalCheckCache,
+        result: &mut Vec<u64>,
+        skip: impl Fn(u64) -> bool,
+    ) -> Result<(), Unsupported> {
+        let level = self.level_of_point(start)?;
+        let from = RoutePoint::at(start, level);
+        let to = RoutePoint::at(end, level);
+        let lot = if let Some(lot) = self.lot_containing(end[0], end[2])? {
+            lot
+        } else if let Some(lot) = self.lot_containing(start[0], start[2])? {
+            lot
+        } else {
+            return Ok(());
+        };
+        let owners = self.lot_footprints_between(lot.id, &from, &to, 0.0001, true, cache)?;
+        let (_, tables) = self.lot_register(lot.id)?;
+        let a = local_xz(tables, &from);
+        let b = local_xz(tables, &to);
+        for handle in owners {
+            if matches!(self.footprint_kind(handle)?, 20 | 9 | 17 | 12 | 13 | 23) {
+                continue;
+            }
+            let owner = self.footprint_owner_id(handle)?;
+            if !skip(owner)
+                && !result.contains(&owner)
+                && (!self.footprint_owner_c0(handle)?
+                    || self.route_shape_intersects(handle, 0, a, b, 0.)?)
+            {
+                result.push(owner);
+            }
+        }
+        Ok(())
     }
 
     /// An addressed lot, even if empty, ends the search. Only points

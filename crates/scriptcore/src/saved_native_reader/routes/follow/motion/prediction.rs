@@ -19,6 +19,7 @@ const TRANSITION: u32 = 0x443F_45CE;
 pub(super) struct Prediction {
     bypass: bool,
     front: f32,
+    scale: f32,
     radius: f32,
     aquatic: bool,
     track: bool,
@@ -31,17 +32,53 @@ pub(super) struct Prediction {
 impl Prediction {
     pub(super) fn new(animation: &Animation, options: u64) -> Self {
         let [front, radius] = animation.prediction_dimensions().unwrap_or([0., 0.15]);
+        Self::with_dimensions(front, radius, options)
+    }
+
+    pub(super) fn with_dimensions(front: f32, radius: f32, options: u64) -> Self {
         Self {
             bypass: options & (1 << 53) != 0,
             front,
             radius,
             aquatic: false,
+            scale: 1.,
             track: false,
             history_limit: 10,
             history: Vec::new(),
             points: Vec::new(),
             first: usize::MAX,
         }
+    }
+
+    pub(super) fn range(&mut self, scale: f32) {
+        self.scale = scale;
+    }
+
+    pub(super) fn radius(&self) -> f32 {
+        self.radius
+    }
+
+    pub(super) fn active(&self) -> &[Point] {
+        self.points.get(self.first..).unwrap_or_default()
+    }
+
+    pub(super) fn points(&self) -> &[Point] {
+        &self.points
+    }
+
+    pub(super) fn bounds(&self) -> Option<(Point, f32)> {
+        let first = *self.points.first()?;
+        let mut min = first;
+        let mut max = first;
+        for p in &self.points[1..] {
+            for i in 0..3 {
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
+            }
+        }
+        let center = from_fn(|i| (max[i] + min[i]) * 0.5);
+        let half = from_fn(|i| (max[i] - min[i]) * 0.5);
+        Some((center, squared(half).sqrt() + self.scale * self.radius))
     }
 
     pub(super) fn update_dimensions(&mut self, animation: &Animation) {
@@ -127,8 +164,10 @@ impl Prediction {
         self.remember(center);
         self.points.clear();
         self.first = usize::MAX;
+        let horizon = ((self.scale - 1.) * 0.5 + 1.) * HORIZON;
+        let radius = self.scale * self.radius;
         let offset = self.front - travelled;
-        let total = self.front + HORIZON - offset.max(0.);
+        let total = self.front + horizon - offset.max(0.);
         let mut previous = if self.front <= 0. {
             reference
         } else if offset < 0. && self.history.len() > 1 {
@@ -140,9 +179,9 @@ impl Prediction {
         let start = projection.max((-offset).max(0.));
         self.push(previous, close(previous, reference, NEAR));
         let stride = if self.aquatic {
-            (self.radius * 2.) / (self.radius / 0.75)
+            (radius * 2.) / (radius / 0.75)
         } else {
-            self.radius * 2.
+            radius * 2.
         };
         let mut left = total;
         // The controller increments its iteration counter before each pass
@@ -152,11 +191,11 @@ impl Prediction {
             if path.hash == TRANSITION || at >= path.length {
                 let end = path.end_point().ok_or(Unsupported)?;
                 let active = if path.hash == TRANSITION {
-                    left - length(previous, end) <= HORIZON
+                    left - length(previous, end) <= horizon
                 } else {
                     let projected = cursor.distance_at(path, previous)?;
                     f64::from(left) - (f64::from(path.length) - f64::from(projected))
-                        <= f64::from(HORIZON)
+                        <= f64::from(horizon)
                 };
                 let tolerance = if path.hash == TRANSITION {
                     f32::EPSILON
@@ -173,19 +212,19 @@ impl Prediction {
             }
             let sample = cursor.pose_at(path, at)?.position;
             left -= stride;
-            let next = if left > HORIZON && self.history.len() > 1 {
-                self.behind(reference, left - HORIZON)
+            let next = if left > horizon && self.history.len() > 1 {
+                self.behind(reference, left - horizon)
             } else {
                 advance(previous, unit(previous, sample), stride)
             };
             if !close(next, previous, NEAR) {
-                if left <= HORIZON && self.first == usize::MAX {
-                    left = HORIZON;
+                if left <= horizon && self.first == usize::MAX {
+                    left = horizon;
                     previous = reference;
                 } else {
                     previous = next;
                 }
-                self.push(previous, left <= HORIZON);
+                self.push(previous, left <= horizon);
             }
             if left <= NEAR {
                 break;

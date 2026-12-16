@@ -10,7 +10,7 @@ use oh_world::native_objects::vehicle::{
 
 mod spacing;
 
-fn normal(flags: u32) -> Option<Clearance> {
+pub(super) fn normal(flags: u32) -> Option<Clearance> {
     let [front, rear, radius] = resources::steering_dimensions(flags).ok()??;
     let sides = resources::steering_sides(flags).ok()?;
     Some(Clearance {
