@@ -2,14 +2,13 @@ struct PortraitInputs {
     header: vec4<u32>,
     eye: vec4<f32>,
     noise: vec4<f32>,
-    directions: array<vec4<f32>, 8>,
-    colors: array<vec4<f32>, 8>,
     constants: array<vec4<f32>, 16>,
     ops: array<vec4<u32>, 128>,
 }
 
 @group(2) @binding(0) var<uniform> portrait: PortraitInputs;
 @group(2) @binding(1) var portrait_pattern: texture_2d<f32>;
+@group(2) @binding(2) var portrait_probe: texture_cube<f32>;
 
 fn portrait_class(token: u32) -> u32 {
     return ((token >> 28u) & 7u) | ((token >> 8u) & 24u);
@@ -26,16 +25,6 @@ fn portrait_source(token: u32, temp: vec4<f32>, coord: vec4<f32>) -> vec4<f32> {
     let reordered = vec4(input[s & 3u], input[(s >> 2u) & 3u],
         input[(s >> 4u) & 3u], input[(s >> 6u) & 3u]);
     return select(reordered, -reordered, (token & 0x01000000u) != 0u);
-}
-
-// The thumbnail scene has no resident room probe. Reconstruct its diffuse
-// value in the requested direction from the vertex bank of the chosen rig.
-fn portrait_probe(n: vec3<f32>) -> vec4<f32> {
-    var rgb = vec3(0.);
-    for (var i = 4u; i < 8u; i++) {
-        rgb += saturate(dot(n, portrait.directions[i].xyz)) * portrait.colors[i].rgb;
-    }
-    return vec4(rgb, 1.);
 }
 
 @fragment
@@ -94,7 +83,7 @@ fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> 
             }
             case 66u: {
                 if (ins.w & 1u) == 0u && portrait.header.w == 3u {
-                    v = portrait_probe(a.xyz);
+                    v = textureSampleLevel(portrait_probe, diffuse_sampler, a.xyz, 0.);
                 } else if (ins.w & 1u) == 0u && style == 3u {
                     v = textureSampleLevel(portrait_pattern, diffuse_sampler, a.xy, 0.);
                 } else {

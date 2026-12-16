@@ -232,7 +232,7 @@ pub fn load_default_specular_probe(
 }
 
 /// Resolves and decodes the installed CAS diffuse cubemap within the given byte budget.
-pub(crate) fn load_default_diffuse_probe(
+pub fn load_default_diffuse_probe(
     vfs: &Vfs,
     max_dimension: u32,
     budget: u64,

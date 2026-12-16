@@ -100,6 +100,12 @@ pub fn load_thumbnail(
         }
     }
     let design_parts = super::thumbnail_design::parts(&lod);
+    if design.is_some() {
+        // A complete design already includes these source layers.
+        for &part in &design_parts {
+            lod.colors[part].clear();
+        }
+    }
     let mut preview = prepare_preview(vfs, lod.source, name, vec![lod], options);
     if let Some((size, data)) = design {
         super::thumbnail_design::apply(&mut preview, &design_parts, size, data, options)?;

@@ -102,7 +102,13 @@ impl Style {
                 continue;
             };
             let mut program = programs::get(kind, change)?;
-            program.lights = lights;
+            if program.uses_probe() {
+                preview.prepare_portrait_probe(gpu.0, gpu.1, || {
+                    let (probe, _) =
+                        oh_ui::viewer_data::load_default_diffuse_probe(vfs, 64, 256 * 1024)?;
+                    Ok(probe)
+                })?;
+            }
             program.eye = [x, y, z, 1.];
             for i in 0..4 {
                 program.set_constant(i, lights.directions[i]);
@@ -112,11 +118,13 @@ impl Style {
                 program.noise = material.noise;
                 program.set_constant(8, material.colors[0]);
                 program.set_constant(9, material.colors[1]);
+                // LightingTweaks.w scales the cubemap. The private CAS
+                // probe is already authored at the desired exposure.
                 if kind == PortraitSurface::GhostHorse {
                     program.set_constant(10, material.tint);
-                    program.set_constant(11, material.filter);
+                    program.set_constant(11, [0., 0., 0., 1.]);
                 } else {
-                    program.set_constant(10, material.filter);
+                    program.set_constant(10, [0., 0., 0., 1.]);
                 }
                 if kind == PortraitSurface::GhostHair {
                     program.set_constant(0, material.colors[1]);

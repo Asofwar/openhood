@@ -23,7 +23,6 @@ pub struct PortraitProgram {
     header: [u32; 4],
     pub eye: [f32; 4],
     pub noise: [f32; 4],
-    pub lights: HeadLights,
     constants: [[f32; 4]; 16],
     ops: [[u32; 8]; MAX_OPS],
 }
@@ -45,6 +44,10 @@ fn operand(token: u32) -> bool {
 }
 
 impl PortraitProgram {
+    pub fn uses_probe(&self) -> bool {
+        self.header[3] == 3
+    }
+
     /// The caller supplies the light/material registers. Literal declarations
     /// have precedence, including shaders that replace the entire light bank.
     pub fn set_constant(&mut self, slot: usize, value: [f32; 4]) {
@@ -134,6 +137,8 @@ impl PortraitProgram {
 pub(super) struct Pipeline {
     pub(super) render: RenderPipeline,
     parameters: BindGroupLayout,
+    probe: std::sync::OnceLock<TextureView>,
+    unused_cube: TextureView,
 }
 
 impl Pipeline {
@@ -157,6 +162,16 @@ impl Pipeline {
                     ty: BindingType::Texture {
                         sample_type: TextureSampleType::Float { filterable: true },
                         view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::Cube,
                         multisampled: false,
                     },
                     count: None,
@@ -192,11 +207,47 @@ impl Pipeline {
             false,
             ColorWrites::ALL,
         );
-        Self { render, parameters }
+        // Non-probe materials share the layout without triggering a VFS read.
+        let unused_cube = cube_texture_view(&device.create_texture(&TextureDescriptor {
+            label: Some("Unused portrait cube"),
+            size: Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }));
+        Self {
+            render,
+            parameters,
+            probe: Default::default(),
+            unused_cube,
+        }
     }
 }
 
 impl PreviewRenderer {
+    /// A private photo scene uses the installed CAS probe independently
+    /// of the active lot's time of day and room illumination.
+    pub fn prepare_portrait_probe(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        load: impl FnOnce() -> Result<PreparedCube>,
+    ) -> Result<()> {
+        let pipeline = self.portrait.get_or_init(|| Pipeline::new(device, self));
+        if pipeline.probe.get().is_none() {
+            let cube = upload_cube_texture(device, queue, &load()?)?;
+            pipeline.probe.get_or_init(|| cube_texture_view(&cube));
+        }
+        Ok(())
+    }
+
     /// Bindings belong to the temporary portrait mesh. World and menu draws
     /// continue using the same, unmodified character textures.
     pub fn set_portrait_effect(
@@ -209,6 +260,14 @@ impl PreviewRenderer {
     ) -> Result<()> {
         ensure!(part < mesh.draws.len(), "unknown portrait part");
         let pipeline = self.portrait.get_or_init(|| Pipeline::new(device, self));
+        let probe = if program.uses_probe() {
+            pipeline
+                .probe
+                .get()
+                .context("missing portrait diffuse probe")?
+        } else {
+            &pipeline.unused_cube
+        };
         let buffer = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Portrait registers"),
             contents: bytemuck::bytes_of(program),
@@ -227,6 +286,10 @@ impl PreviewRenderer {
                     resource: BindingResource::TextureView(
                         noise.map_or(&self.neutral_view, |image| &image.view),
                     ),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(probe),
                 },
             ],
         });
