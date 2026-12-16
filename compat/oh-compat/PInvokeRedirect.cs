@@ -660,7 +660,8 @@ namespace OpenHood.Compat
                 "LocalizedStringService_GetLocale",
                 "LocalizedStringService_GetLocalizedLogoSuffix",
                 "LocalizedStringService_GetLocalizedLogoSuffixEP");
-            AdjustStringReturns(module, "ScriptCore.CASUtils", 1, "CASUtils_CompoundBlendGetNameImpl");
+            AdjustStringReturns(module, "ScriptCore.CASUtils", 1, "CASUtils_CompoundBlendGetNameImpl",
+                "CASUtils_PartDataGetNameImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 3, "CASUtils_TextSearchLookupKeywordResultImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_PartDataGetPresetImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 4, "CASUtils_InjectHairColorsImpl");
