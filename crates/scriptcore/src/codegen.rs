@@ -272,6 +272,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            // Updates use the follower stored in the route, including when the redundant GUID differs.
+            ("ScriptCore.Route", "Route_UpdateRouteAnimationSpec") => (Void, &[Scalar("u32"), Scalar("u64"), AbiKind::Aggregate(16)], "crate::saved_native_reader::update_route_spec(_arg0, _arg2.0);"),
             ("ScriptCore.RouteManager", "RouteManager_SetAvoidanceFieldForSnorkeling") => (Void, &[Scalar("u64")], "crate::saved_native_reader::route_avoidance::snorkel(_arg0, true);"),
             ("ScriptCore.RouteManager", "RouteManager_ResetAvoidanceFieldForSnorkeling") => (Void, &[Scalar("u64")], "crate::saved_native_reader::route_avoidance::snorkel(_arg0, false);"),
             ("ScriptCore.RouteManager", "RouteManager_InitShutdownPairedAvoidance") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::route_avoidance::pair(_arg0, _arg1, _arg2, _arg3 != 0);"),

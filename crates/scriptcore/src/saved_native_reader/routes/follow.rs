@@ -265,6 +265,55 @@ fn start(
     Ok(true)
 }
 
+/// The standalone update targets the route's current owner and leaves the
+/// path, pending stops, travelled distance and notification state untouched.
+fn update_spec(reader: &mut Reader, handle: u32, spec: [u8; 16]) -> Result<(), Unsupported> {
+    let Some(&slot) = reader.object_handles.get(&handle) else {
+        return Ok(());
+    };
+    let Some(SavedPayload::Route(route)) = reader.payloads.get_mut(slot).and_then(Option::as_mut)
+    else {
+        return Ok(());
+    };
+    let route = route.get_mut();
+    route.set_animation_spec(spec);
+    let guid = route.follower();
+    if reader.world.vehicle_route_settings(guid).is_none() {
+        return Ok(());
+    }
+    let actor = reader.routes.followers.get(&guid);
+    let mut animation = actor.map(|a| a.animation.clone()).unwrap_or_default();
+    route_animation::apply(
+        reader,
+        guid,
+        &mut animation,
+        spec,
+        actor.map_or(0, |a| a.flags),
+        actor.map_or(true, |a| {
+            a.body == Body::Simple && !a.motion.has_retained_body()
+        }),
+        actor.map(|a| a.options),
+    )?;
+    if let Some(actor) = reader.routes.followers.get_mut(&guid) {
+        actor.motion.update_animation(&animation)?;
+        actor.animation = animation.clone();
+    }
+    super::avoidance::animation(reader, guid, &animation);
+    Ok(())
+}
+
+pub(crate) fn update_route_spec(handle: u32, spec: [u8; 16]) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if update_spec(reader, handle, spec).is_err() {
+        super::super::record_unimplemented_in(reader, "Route_UpdateRouteAnimationSpec");
+    }
+}
+
 pub(crate) fn start_route(handle: u32, spec: [u8; 16], flags: u32) -> bool {
     let Ok(mut readers) = READERS.lock() else {
         return false;

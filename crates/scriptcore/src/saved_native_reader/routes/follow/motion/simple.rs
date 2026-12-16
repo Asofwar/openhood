@@ -47,6 +47,14 @@ impl Simple {
         self.distance
     }
 
+    pub(super) fn update_animation(&mut self, animation: &super::Animation) {
+        self.speed = animation.speed;
+        self.rear = animation.rear();
+        if let Some(prediction) = &mut self.prediction {
+            prediction.update_dimensions(animation);
+        }
+    }
+
     pub(super) fn setup(&mut self, reader: &Reader, guid: u64) -> Result<(), Unsupported> {
         let handle = reader.world.handle_for_guid(guid).ok_or(Unsupported)?;
         let object = reader.world.get(handle).ok_or(Unsupported)?;

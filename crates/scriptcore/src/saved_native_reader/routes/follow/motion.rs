@@ -92,6 +92,22 @@ impl Motion {
         ))
     }
 
+    pub(super) fn has_retained_body(&self) -> bool {
+        self.retained.is_some()
+    }
+
+    pub(super) fn update_animation(&mut self, animation: &Animation) -> Result<(), Unsupported> {
+        if let Some(body) = self.track() {
+            body.update_animation(animation)?;
+        }
+        match &mut self.drive {
+            Drive::Simple(simple) => simple.update_animation(animation),
+            Drive::Vehicle(vehicle) => vehicle.update_animation(animation),
+            Drive::Animated(_) | Drive::Rail => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn hide(&self, animation: &Animation, options: u64, retain: bool) -> Self {
         let retained = match &self.drive {
             Drive::Animated(body) if retain => Some(body.clone()),

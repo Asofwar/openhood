@@ -415,8 +415,13 @@ impl SavedRoute {
 
     /// The animation argument is recorded even when there is no path to start.
     #[cfg(native_stubs)]
-    pub(crate) fn prepare_start(&mut self, spec: [u8; 16]) -> (&mut PlanState, u64) {
+    pub(crate) fn set_animation_spec(&mut self, spec: [u8; 16]) {
         self.animation_spec = spec;
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn prepare_start(&mut self, spec: [u8; 16]) -> (&mut PlanState, u64) {
+        self.set_animation_spec(spec);
         (&mut self.plan, self.route.filter.leading_objects[0])
     }
 

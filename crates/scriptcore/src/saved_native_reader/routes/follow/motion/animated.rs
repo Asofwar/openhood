@@ -102,6 +102,16 @@ impl Animated {
         }
     }
 
+    pub(super) fn update_animation(
+        &mut self,
+        animation: &super::Animation,
+    ) -> Result<(), Unsupported> {
+        self.timeline.retarget(animation.timeline()?);
+        self.rear = animation.rear();
+        self.prediction.update_dimensions(animation);
+        Ok(())
+    }
+
     pub(super) fn setup(&mut self, reader: &Reader, guid: u64) -> Result<(), Unsupported> {
         reader
             .components

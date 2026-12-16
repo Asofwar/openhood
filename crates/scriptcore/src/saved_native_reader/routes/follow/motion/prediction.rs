@@ -42,6 +42,13 @@ impl Prediction {
         }
     }
 
+    pub(super) fn update_dimensions(&mut self, animation: &Animation) {
+        if let Some([front, radius]) = animation.prediction_dimensions() {
+            self.front = front;
+            self.radius = radius;
+        }
+    }
+
     pub(super) fn set_species(&mut self, flags: u32) {
         let species = flags & 0xcf00;
         self.track = !matches!(species, 0 | 0x100 | 0x800..=0xb00);

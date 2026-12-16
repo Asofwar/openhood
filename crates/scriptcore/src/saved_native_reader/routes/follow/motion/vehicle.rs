@@ -45,6 +45,14 @@ impl Vehicle {
         }
     }
 
+    pub(super) fn update_animation(&mut self, animation: &super::Animation) {
+        self.limit = animation.speed;
+        self.acceleration = animation.acceleration;
+        if let Some(prediction) = &mut self.prediction {
+            prediction.update_dimensions(animation);
+        }
+    }
+
     pub(super) fn setup(&mut self, reader: &Reader, guid: u64) -> Result<(), Unsupported> {
         if let Some(prediction) = &mut self.prediction {
             prediction.set_species(crate::saved_native_reader::steering_flags(guid)?);
