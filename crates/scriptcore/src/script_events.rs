@@ -6,6 +6,22 @@ type Register = extern "system" fn(u32, u32, usize, usize);
 type Query = extern "system" fn(u32, u64, &mut i32) -> i32;
 static HANDLERS: OnceLock<(Register, Query)> = OnceLock::new();
 
+type LotEvent = extern "system" fn(u32, u64, i32);
+static LOT_EVENT: OnceLock<LotEvent> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn oh_world_lot_event_enable_v1(callback: Option<LotEvent>) -> i32 {
+    i32::from(callback.is_some_and(|f| LOT_EVENT.set(f).is_ok()))
+}
+
+/// Deliver lifecycle notifications only after releasing the reader and the
+/// package lock. An event handler may inspect the lot or edit it immediately.
+pub(crate) fn lot_event(event: u32, id: u64, value: i32) {
+    if let Some(callback) = LOT_EVENT.get() {
+        callback(event, id, value);
+    }
+}
+
 type Intersection = extern "system" fn(u64, u64, &[[f32; 4]; 4]) -> i32;
 static INTERSECTION: OnceLock<Intersection> = OnceLock::new();
 

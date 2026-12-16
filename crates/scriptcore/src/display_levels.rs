@@ -124,6 +124,18 @@ pub(crate) fn active() -> Option<u64> {
     active_notification().filter(|&id| id != 0)
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn remove_lot(id: u64) {
+    if let Ok(mut state) = STATE.lock() {
+        if let Some(current) = state.as_mut() {
+            current.lots.remove(&id);
+            if current.active == Some(id) {
+                current.active = Some(0);
+            }
+        }
+    }
+}
+
 /// The scene distinguishes an explicit clear from a world with no messages yet.
 pub(crate) fn active_notification() -> Option<u64> {
     STATE.lock().ok()?.as_ref()?.active

@@ -5,6 +5,7 @@ use crate::save_handles::LotKind;
 pub(crate) mod hand;
 pub(crate) mod houseboat;
 pub(crate) mod land;
+pub(crate) mod lifecycle;
 pub(crate) mod modes;
 pub(crate) mod tuning;
 pub(crate) mod worth;

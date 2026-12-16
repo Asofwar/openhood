@@ -23,6 +23,7 @@ use std::{
     ffi::{c_void, OsStr, OsString},
     sync::PoisonError,
 };
+pub(crate) use store::layer as lot_layer;
 pub(crate) use store::store;
 
 fn dependent(records: &Entries, id: u64) -> BTreeSet<Tgi> {

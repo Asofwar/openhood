@@ -10,6 +10,11 @@ pub(crate) struct Discovery {
 }
 
 impl Discovery {
+    #[cfg(native_stubs)]
+    pub(crate) fn forget_lot(&mut self, id: u64) {
+        self.distances.remove(&id);
+    }
+
     pub(crate) fn set(&mut self, lot: u64, radius: f32) {
         self.distances.insert(lot, radius);
         if self.margin < radius {

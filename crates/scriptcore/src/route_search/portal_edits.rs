@@ -120,6 +120,20 @@ impl PortalEdits {
         self.lots.entry(lot).or_default().rebuilt = Some(Box::new(current));
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn forget_lot(&mut self, id: u64) {
+        self.lots.remove(&id);
+        if self.editing == Some(id) {
+            self.editing = None;
+        }
+        // Handles index the vector. Keep all other portal indices stable.
+        for portal in &mut self.added {
+            if portal.lot == id {
+                portal.handle_live = false;
+            }
+        }
+    }
+
     pub(crate) fn mode(&mut self, editing: bool, active: u64) {
         if editing {
             self.editing.get_or_insert(active);

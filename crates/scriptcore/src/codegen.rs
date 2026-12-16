@@ -755,6 +755,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_CreateHouseboatLotImpl") => (Scalar("u64"), &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::lot_state::lifecycle::create(_arg0, _arg1, _arg2, _arg3)"),
+            ("ScriptCore.World", "World_DeleteHouseboatLotImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::lot_state::lifecycle::remove(_arg0, true))"),
             ("ScriptCore.World", "World_EnableBuyDebugModeImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::lot_state::modes::buy_debug(_arg0)"),
             ("ScriptCore.World", "World_EnableInGameAdsImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::lot_state::modes::ads(_arg0)"),
             ("ScriptCore.World", "World_SetTestingCheatsEnabledImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::lot_state::modes::testing(_arg0)"),

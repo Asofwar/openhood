@@ -122,6 +122,33 @@ impl SavedWorldRouting {
         }
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn add_lot(&mut self, data: &[u8]) -> Result<()> {
+        let routing = lot_routing::parse(data)?;
+        let placement = routing.placement();
+        let id = placement.id();
+        ensure!(
+            !self.lots.iter().any(|p| p.id() == id),
+            "duplicate routing lot"
+        );
+        let spaces = LotShapeSpaces::read(&routing)?;
+        let portals = routing.portal_costs()?;
+        self.lots.push(placement);
+        self.shape_spaces.insert(id, spaces);
+        self.portals.insert(id, portals);
+        self.portal_locks.insert(id, false);
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn forget_lot(&mut self, id: u64) {
+        self.lots.retain(|p| p.id() != id);
+        self.portal_locks.remove(&id);
+        self.portals.remove(&id);
+        self.shape_spaces.remove(&id);
+        self.stairs.retain(|(lot, _), _| *lot != id);
+    }
+
     pub(crate) fn removed_owners(&self) -> &HashSet<u64> {
         &self.removed_owners
     }

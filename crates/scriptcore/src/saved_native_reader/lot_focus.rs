@@ -9,6 +9,12 @@ pub(super) struct Focus {
 }
 
 impl Focus {
+    pub(super) fn forget(&mut self, id: u64) {
+        if self.lot == Some(id) {
+            self.lot = Some(0);
+        }
+    }
+
     pub(super) fn new() -> Self {
         Self {
             lot: None,

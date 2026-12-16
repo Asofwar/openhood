@@ -20,7 +20,7 @@ pub(super) const IDS: u32 = 0x0611_b0e7;
 
 /// Per-lot construction resources. Never transfer OBJN or the save's
 /// managed object indices into a portable property stream.
-pub(super) fn layer(k: Tgi) -> bool {
+pub(crate) fn layer(k: Tgi) -> bool {
     match k.type_id {
         KEYS => k.group == 0,
         0x06dc_847e => k.group != 0x00c2_67b3,
