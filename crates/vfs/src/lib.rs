@@ -296,6 +296,21 @@ impl Vfs {
             .all(|e| self.get(&e.tgi).is_some_and(|r| r.package == owner.package)))
     }
 
+    /// Tests the source labels of the winning and shadowed entries for one key.
+    /// The common hit avoids constructing the secondary index.
+    pub fn has_source(&self, key: &Tgi, matches: impl Fn(&str) -> bool) -> Result<bool> {
+        let Some(winner) = self.get(key) else {
+            return Ok(false);
+        };
+        if matches(&self.files[winner.package as usize].label) {
+            return Ok(true);
+        }
+        Ok(self
+            .other_sources(key)?
+            .iter()
+            .any(|row| matches(&self.files[row.package as usize].label)))
+    }
+
     /// Number of mounted packages containing this complete key. A deletion
     /// marker has an index entry even though there is no readable stream.
     pub fn copy_count(&self, key: &Tgi) -> Result<usize> {

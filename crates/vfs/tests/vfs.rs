@@ -191,6 +191,10 @@ fn discovers_addons_and_applies_mod_config_priorities() {
     let (path, product) = vfs.source(&store).unwrap();
     assert!(path.ends_with("DCCache/custom.dbc"));
     assert_eq!(product, "DCCache");
+    assert!(vfs.has_source(&KEY, |s| s == "EP10").unwrap());
+    assert!(vfs.has_source(&KEY, |s| s == "Mods").unwrap());
+    assert!(!vfs.has_source(&KEY, |s| s == "DCCache").unwrap());
+    assert!(vfs.has_source(&OTHER, |s| s == "DCCache").unwrap());
     assert_eq!(
         vfs.read(&vfs.get(&KEY).unwrap()).unwrap().as_ref(),
         b"override"

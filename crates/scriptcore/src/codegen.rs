@@ -573,6 +573,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_GetContentSourceImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16)], "crate::download_content::source::source(_arg0.0)"),
+            ("ScriptCore.DownloadContent", "DownloadContent_IsCustomContentImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16)], "i8::from(crate::download_content::source::source(_arg0.0)!=1)"),
+            ("ScriptCore.DownloadContent", "DownloadContent_IsCustomContentEnabled") => (Scalar("i8"), &[], "crate::download_content::source::enabled()"),
             ("ScriptCore.DownloadContent", "DownloadContent_GetBaseGameId") => (Void, &[Pointer, Pointer], "unsafe { crate::download_content::launcher::base(_arg0,_arg1) };"),
             ("ScriptCore.DownloadContent", "DownloadContent_InitImpl") => (Void, &[], "crate::download_content::launcher::init();"),
             ("ScriptCore.DownloadContent", "DownloadContent_GetImportsFolderImpl") => (Pointer, &[], "crate::download_content::launcher::folder()"),
