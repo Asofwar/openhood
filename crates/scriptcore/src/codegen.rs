@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_GetObjectsImpl")
                     | ("ScriptCore.World", "World_RegisterCallbackDelegateImpl")
                     | (
                         "ScriptCore.PersistImports",
@@ -653,6 +654,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_GetObjectsImpl") => (Pointer, &[Scalar("u64"), AbiKind::Aggregate(12)], "crate::saved_native_reader::lot_queries::tiles::objects(_arg0,_arg1.0)"),
+            ("ScriptCore.World", "World_GetObjectCountImpl") => (Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(12)], "crate::saved_native_reader::lot_queries::tiles::count(_arg0,_arg1.0)"),
             ("ScriptCore.CameraController", "Camera_StartFlyThrough") => (Void, &[Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::camera::flight::start(_arg0,_arg1!=0);"),
             ("ScriptCore.CameraController", "Camera_GetCustomFlyThroughIndex") => (Scalar("u32"), &[], "crate::saved_native_reader::camera::flight::index()"),
             ("ScriptCore.CameraController", "Camera_ActivatePhotographMode") => (Void, &[Scalar("u64"), Scalar("i8"), Scalar("f32"), Scalar("f32"), Scalar("u32")], "crate::saved_native_reader::camera::photo::activate(_arg0,_arg1!=0,[_arg2,_arg3],_arg4);"),

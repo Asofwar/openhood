@@ -7,6 +7,8 @@ use crate::{
 };
 
 pub(crate) mod pools;
+#[cfg(native_stubs)]
+pub(crate) mod tiles;
 
 #[cfg(native_stubs)]
 pub(super) fn with_world<T>(

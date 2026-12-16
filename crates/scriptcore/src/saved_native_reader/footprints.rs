@@ -14,6 +14,25 @@ use crate::{
 pub(crate) mod contains;
 mod extents;
 mod overlap;
+
+pub(crate) fn instances<'a>(
+    reader: &'a super::Reader,
+    object: u64,
+    points: &'a [[f32; 2]],
+) -> impl Iterator<Item = std::borrow::Cow<'a, [[f32; 2]]>> + 'a {
+    let frames = reader
+        .components
+        .get(&object)
+        .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
+        .unwrap_or_default();
+    frames
+        .is_empty()
+        .then_some(std::borrow::Cow::Borrowed(points))
+        .into_iter()
+        .chain(frames.iter().map(move |frame| {
+            std::borrow::Cow::Owned(points.iter().map(|&p| frame.project(p)).collect())
+        }))
+}
 pub(crate) use extents::query as extents;
 pub(super) use extents::PlantFrame;
 pub(crate) use overlap::overlapping_sims;

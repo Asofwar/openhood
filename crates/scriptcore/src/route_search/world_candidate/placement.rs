@@ -266,8 +266,12 @@ impl SavedSearchWorld<'_> {
         Ok(Projection {
             tile_exempt: !state.spatial.sim && footprint.allows_tile_overlap(),
             areas: areas
+                .flat_map(|(points, intersection)| {
+                    crate::saved_native_reader::footprints::instances(reader, object, points)
+                        .map(move |p| (p, intersection))
+                })
                 .filter_map(|(points, intersection)| {
-                    let points = project(points, [location.x, location.z], angle, offset);
+                    let points = project(&points, [location.x, location.z], angle, offset);
                     Some(Area {
                         bounds: bounds(&points)?,
                         points,
@@ -375,7 +379,7 @@ impl SavedSearchWorld<'_> {
     }
 
     /// Portal checks observe every registered placement, irrespective of OBJD.
-    pub(in crate::route_search) fn lot_placement_ids(
+    pub(crate) fn lot_placement_ids(
         &self,
         lot: u64,
         polygon: &[Point],
