@@ -127,6 +127,8 @@ namespace OpenHood.Compat
                 // but leaves the SafeArray subtype unspecified.
                 AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectHairColorsImpl", 4, 3,
                     "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
+                AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_DesignPresetReplaceHairColorsImpl", 2, 1,
+                    "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
                 for (int i = 1; i <= 4; ++i)
@@ -212,7 +214,8 @@ namespace OpenHood.Compat
         private static void AdjustColorArrayReturn(MethodDefinition method, PInvokeInfo import)
         {
             var module = method.Module;
-            bool hair = import.EntryPoint == "CASUtils_ExtractHairColorImpl";
+            bool hair = import.EntryPoint == "CASUtils_ExtractHairColorImpl"
+                || import.EntryPoint == "CASUtils_ExtractEyebrowColorImpl";
             if (module.Assembly.Name.Name != "ScriptCore"
                 || method.DeclaringType.FullName != "ScriptCore.CASUtils"
                 || (!hair && import.EntryPoint != "CASUtils_GetColorInfoBytesImpl")
@@ -664,7 +667,9 @@ namespace OpenHood.Compat
                 "CASUtils_PartDataGetNameImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 3, "CASUtils_TextSearchLookupKeywordResultImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_PartDataGetPresetImpl");
-            AdjustStringReturns(module, "ScriptCore.CASUtils", 4, "CASUtils_InjectHairColorsImpl");
+            AdjustStringReturns(module, "ScriptCore.CASUtils", 4, "CASUtils_InjectHairColorsImpl",
+                "CASUtils_InjectEyebrowColorImpl");
+            AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_DesignPresetReplaceHairColorsImpl");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 0, "DownloadContent_GetExportBinPackageNamesImpl");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 1, "DownloadContent_GetExportBinPackageInfoImpl");
             AdjustStringReturns(module, "ScriptCore.EAText", 4,

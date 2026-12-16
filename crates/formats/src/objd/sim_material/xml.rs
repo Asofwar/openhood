@@ -59,13 +59,48 @@ pub fn replace_material_colors<'a, const N: usize>(
     names: [&str; N],
     colors: [u32; N],
 ) -> Option<std::borrow::Cow<'a, [u16]>> {
+    replace_colors(original, names, colors, ColorTarget::Builder)
+}
+
+/// A detached preset returns the changes already made when a later
+/// channel is absent. There is no builder to update in this mode.
+pub fn replace_preset_colors<'a, const N: usize>(
+    original: &'a [u16],
+    names: [&str; N],
+    colors: [u32; N],
+) -> Option<std::borrow::Cow<'a, [u16]>> {
+    replace_colors(original, names, colors, ColorTarget::Detached)
+}
+
+/// The one-channel builder requires the named property to exist.
+pub fn replace_required_color<'a>(
+    original: &'a [u16],
+    name: &str,
+    color: u32,
+) -> Option<std::borrow::Cow<'a, [u16]>> {
+    replace_colors(original, [name], [color], ColorTarget::Required)
+}
+
+#[derive(PartialEq)]
+enum ColorTarget {
+    Builder,
+    Detached,
+    Required,
+}
+
+fn replace_colors<'a, const N: usize>(
+    original: &'a [u16],
+    names: [&str; N],
+    colors: [u32; N],
+    target: ColorTarget,
+) -> Option<std::borrow::Cow<'a, [u16]>> {
     use std::borrow::Cow;
     let mut ids = Names::default();
     let Some(mut material) = String::from_utf16(original)
         .ok()
         .and_then(|xml| read_with_names(&xml, &mut ids))
     else {
-        return Some(Cow::Borrowed(original));
+        return (target != ColorTarget::Required).then_some(Cow::Borrowed(original));
     };
     let mut changed = false;
     for (name, color) in names.into_iter().zip(colors) {
@@ -78,11 +113,16 @@ pub fn replace_material_colors<'a, const N: usize>(
         if !changed
             && first
                 .and_then(|(_, v)| v.word)
-                .map_or(true, |word| word == color)
+                .map_or(target != ColorTarget::Required, |word| word == color)
         {
             continue;
         }
-        let (index, _) = first?;
+        let Some((index, _)) = first else {
+            if target == ColorTarget::Detached && changed {
+                break;
+            }
+            return None;
+        };
         let order = value_id(ids.intern(name), 2, &color.to_le_bytes());
         material.values.remove(index);
         if !material.values.iter().any(|v| v.order == order) {

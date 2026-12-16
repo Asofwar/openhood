@@ -10,6 +10,7 @@ use crate::character_materials::{Complate, Pattern};
 
 mod xml;
 pub use xml::{material_value_words, material_xml, replace_material_colors};
+pub use xml::{replace_preset_colors, replace_required_color};
 
 struct Node {
     template: Option<Tgi>,
