@@ -55,6 +55,37 @@ fn preset(text: &str) -> Vec<u16> {
 }
 
 #[test]
+fn direct_pattern_lookup_reserves_the_key_used_by_later_compilation() {
+    let h = create();
+    let key = managed_key_bytes(Some(PART));
+    let id = hash("pieceLining");
+    let get = || pattern_key(h, key, id);
+    assert_eq!(get(), [0; 16]);
+    assert!(parts::add(h, key));
+    assert!(parts::add(h, key));
+    let other = managed_key_bytes(Some(Tgi {
+        group: 0x4500_0009,
+        ..PART
+    }));
+    assert_eq!(pattern_key(h, other, id), [0; 16]);
+    let first = get();
+    assert_eq!(resources::managed_key(first).type_id, types::TXTF);
+    let seed = with(h, |b| b.material_seed);
+    assert_eq!(get(), first);
+    assert_eq!(with(h, |b| b.material_seed), seed);
+    assert!(apply_with(h, PART, &preset(PRESET), load, |_| false));
+    assert_eq!(get(), first);
+    with(h, |b| {
+        assert!(b.parts[0].bindings[&id].recipe.is_some());
+        assert!(b.parts[1].bindings.is_empty());
+    });
+    parts::remove(h, key);
+    assert_ne!(get(), first);
+    free(h);
+    assert_eq!(get(), [0; 16]);
+}
+
+#[test]
 fn a_complete_recipe_is_bound_to_the_first_matching_key_and_reuses_its_names() {
     let h = create();
     let key = managed_key_bytes(Some(PART));
