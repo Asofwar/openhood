@@ -10,6 +10,7 @@ pub struct PortraitV1 {
     pub age_gender: u32,
     pub index: i32,
     pub camera: i32,
+    pub technique: u8,
     pub extent: [u32; 2],
 }
 

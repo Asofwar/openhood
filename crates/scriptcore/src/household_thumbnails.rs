@@ -50,6 +50,7 @@ pub(crate) fn reset() {
 pub(crate) struct Index {
     valid: HashSet<Tgi>,
     evicted: HashSet<Tgi>,
+    revisions: std::collections::HashMap<Tgi, u64>,
 }
 
 impl Index {
@@ -79,11 +80,27 @@ impl Index {
     /// A validated copy loses its validation first. Only a key that was
     /// already unvalidated selects the writable world database for deletion.
     pub(crate) fn invalidate(&mut self, key: Tgi) -> bool {
-        self.evicted.insert(key);
+        self.expire(key);
         !self.valid.remove(&key)
     }
 
+    pub(crate) fn revision(&self, key: Tgi) -> u64 {
+        self.revisions.get(&key).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn publish(&mut self, key: Tgi, revision: u64) -> bool {
+        if self.revision(key) != revision {
+            return false;
+        }
+        self.revisions.insert(key, revision.wrapping_add(1));
+        self.valid.remove(&key);
+        self.evicted.remove(&key);
+        true
+    }
+
     pub(crate) fn expire(&mut self, key: Tgi) {
+        self.revisions
+            .insert(key, self.revision(key).wrapping_add(1));
         self.evicted.insert(key);
     }
 
@@ -114,6 +131,20 @@ mod tests {
         assert_eq!(targets(true, 0, 0, 15).len(), 4);
         assert!(targets(false, 12, cache, 15).is_empty());
         assert!(targets(true, 12, cache, !15).is_empty());
+    }
+
+    #[test]
+    fn stale_render_cannot_restore_an_evicted_image() {
+        let key = targets(true, 2, 3, 1)[0];
+        let mut index = Index::default();
+        let old = index.revision(key);
+        index.expire(key);
+        assert!(!index.publish(key, old));
+        assert!(index.evicted(&key));
+        let new = index.revision(key);
+        assert!(index.publish(key, new));
+        assert!(!index.evicted(&key));
+        assert!(!index.publish(key, new));
     }
 
     #[test]

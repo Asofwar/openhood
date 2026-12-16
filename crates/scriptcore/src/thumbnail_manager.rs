@@ -6,6 +6,8 @@ use std::sync::Mutex;
 #[cfg(native_stubs)]
 pub(crate) mod database;
 #[cfg(native_stubs)]
+pub(crate) mod generation;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod portraits;
 #[cfg(native_stubs)]

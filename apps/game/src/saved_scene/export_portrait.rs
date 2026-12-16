@@ -1,5 +1,8 @@
 //! The simulation lends its outfit bytes only for this callback. Give the
 //! scene worker its own copy and encode the reply outside the render thread.
+mod effects;
+pub(super) use effects::Filters;
+
 use super::{SceneRequest, REQUESTS};
 use anyhow::{ensure, Context, Result};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};

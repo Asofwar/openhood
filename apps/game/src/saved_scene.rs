@@ -553,6 +553,7 @@ impl SavedSceneWorker {
             .name("saved-lot-renderer".to_owned())
             .spawn(move || {
                 let mut renderer = None;
+                let mut portrait_filters=export_portrait::Filters::default();
                 for message in incoming {
                     match message {
                         SceneRequest::Window(source, camera, set_display, reply) => {
@@ -582,7 +583,9 @@ impl SavedSceneWorker {
                                 if let Some(error) = pollster::block_on(validation.pop()) {
                                     return Err(error).context("validate portrait GPU work");
                                 }
-                                pixels
+                                let mut pixels=pixels?;
+                                portrait_filters.apply(&game, request.frame.technique,&mut pixels)?;
+                                Ok(pixels)
                             })).unwrap_or_else(|_| Err(anyhow::anyhow!("portrait renderer panicked")));
                             let _ = reply.send(result);
                         }

@@ -593,6 +593,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateHouseholdSimThumbnail") => (Void, &[AbiKind::Aggregate(16), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u8"), Scalar("i8"), Scalar("u32"), Pointer], "crate::thumbnail_manager::generation::Sim{outfit:_arg0.0, group:_arg2,sizes:_arg3, technique:_arg4, invalidate:_arg5!=0,age_gender:_arg6}.generate(_arg7)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_KeyExistsInDB") => (Scalar("i8"), &[AbiKind::Aggregate(16), Scalar("u64"), Scalar("i32"), Scalar("i32"), Scalar("i32"), Scalar("i32")], "crate::thumbnail_manager::database::Query{source:_arg0.0,template:_arg1,index:_arg2,size:_arg3,camera:_arg4,technique:_arg5}.exists()"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_InvalidateThumbnail") => (Void, &[Scalar("i32"), AbiKind::Aggregate(16), Scalar("u64"), Scalar("i32"), Scalar("i32"), Scalar("i32"), Scalar("i32")], "crate::thumbnail_manager::database::Query{source:_arg1.0,template:_arg2,index:_arg3,size:_arg4,camera:_arg5,technique:_arg6}.invalidate(_arg0 as u8 != 0)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_InvalidateLotThumbnails") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32")], "crate::thumbnail_manager::database::lot(_arg0,_arg1,_arg2,None)"),

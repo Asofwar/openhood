@@ -144,6 +144,35 @@ pub(crate) fn invalidate_images(package: &Arc<Package>, keys: &[Tgi], expire: bo
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn thumbnail_revision(owner: &Arc<Package>, key: Tgi) -> Option<u64> {
+    SAVED_WORLD
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|world| Arc::ptr_eq(&world.package, owner))
+        .map(|world| world.household_thumbnails.revision(key))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn publish_thumbnail(
+    owner: &Arc<Package>,
+    key: Tgi,
+    revision: u64,
+    data: Vec<u8>,
+) -> bool {
+    let mut mount = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(world) = mount.as_mut().filter(|w| Arc::ptr_eq(owner, &w.package)) else {
+        return false;
+    };
+    if data.is_empty() || !world.household_thumbnails.publish(key, revision) {
+        return false;
+    }
+    world.entries.remove(&key);
+    world.imported.insert(key, Resource::Bytes(data.into()));
+    true
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn household_image_evicted(key: Tgi) -> bool {
     SAVED_WORLD
         .lock()
