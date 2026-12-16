@@ -253,6 +253,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            // These overloads use the current orientation or an explicit quaternion, without exclusions.
+            ("ScriptCore.World", "World_TestObjectPlacementP") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer], "unsafe { crate::saved_native_reader::placement_pqi::pose(\"World_TestObjectPlacementP\", _arg0, _arg1, std::ptr::null(), _arg2, std::ptr::null()) }"),
+            ("ScriptCore.World", "World_TestObjectPlacementPQ") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Pointer], "unsafe { crate::saved_native_reader::placement_pqi::pose(\"World_TestObjectPlacementPQ\", _arg0, _arg1, std::ptr::null(), _arg2, _arg3) }"),
             ("ScriptCore.World", "World_ObjectFootprintContainsPoint") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(12)], "crate::saved_native_reader::footprints::contains::point(_arg0, _arg1, crate::native::read_vector3(_arg2.0))"),
             ("ScriptCore.World", "World_ObjectFootprintContainsPoints") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Pointer], "unsafe { crate::saved_native_reader::footprints::contains::points(_arg0, _arg1, _arg2, _arg3) }"),
             ("ScriptCore.World", "World_ObjectGetFootprintNameHashes") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::footprints::contains::names(_arg0)"),
@@ -3249,15 +3252,23 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                         return "crate::saved_native_reader::route_start_argument(_arg0, _arg1.0)"
                             .to_owned();
                     }
-                    if matches!(index, 3 | 4)
-                        && *kind == AbiKind::Pointer
+                    if *kind == AbiKind::Pointer
                         && import.native_body.is_some()
                         && import.row.class == "ScriptCore.World"
-                        && import.row.entry_point == "World_TestObjectPlacementPQI"
                     {
-                        return format!(
-                            "serde_json::json!(unsafe {{ crate::saved_native_reader::placement_pqi::vector::<{index}>(_arg{index}) }})"
-                        );
+                        let width = match (import.row.entry_point.as_str(), index) {
+                            ("World_TestObjectPlacementP" | "World_TestObjectPlacementPQ", 2)
+                            | ("World_TestObjectPlacementPQI", 3) => Some(3),
+                            ("World_TestObjectPlacementPQ", 3)
+                            | ("World_TestObjectPlacementPQI", 4) => Some(4),
+                            _ => None,
+                        };
+                        if let Some(n) = width {
+                            return format!(
+                                "serde_json::json!(unsafe {{ crate::saved_native_reader::placement_pqi::vector::<{n}>(_arg{index}) }})"
+                            );
+                        }
+                            return format!("serde_json::json!(unsafe {{ crate::saved_native_reader::placement_pqi::vector::<{n}>(_arg{index}) }})");}
                     }
                     if index == 1
                         && *kind == AbiKind::Aggregate(12)

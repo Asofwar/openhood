@@ -129,6 +129,18 @@ pub(crate) unsafe fn test(
     position: *const c_void,
     rotation: *const c_void,
 ) -> i8 {
+    // SAFETY: all borrowed buffers are passed through unchanged.
+    unsafe { pose(ENTRY, guid, options, ids, position, rotation) }
+}
+
+pub(crate) unsafe fn pose(
+    entry: &'static str,
+    guid: u64,
+    options: u32,
+    ids: *const c_void,
+    position: *const c_void,
+    rotation: *const c_void,
+) -> i8 {
     let result = (|| {
         let readers = READERS.lock().map_err(|_| Unsupported)?;
         let Some(reader) = readers.active.as_ref() else {
@@ -149,8 +161,7 @@ pub(crate) unsafe fn test(
             .or_else(|| {
                 reader
                     .world
-                    .saved_world_transform(guid)
-                    .or_else(|| object.world_transform())
+                    .current_rigid_transform(guid)
                     .map(|transform| transform.rotation)
             })
             .ok_or(Unsupported)?;
@@ -172,7 +183,7 @@ pub(crate) unsafe fn test(
     match result {
         Ok(allowed) => i8::from(allowed),
         Err(Unsupported) => {
-            super::record_unimplemented(ENTRY);
+            super::record_unimplemented(entry);
             0
         }
     }

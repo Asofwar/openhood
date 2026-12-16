@@ -840,6 +840,35 @@ fn placement_pqi_distinguishes_missing_inputs_from_unsupported_constraints() {
             assert_eq!(placement_pqi::test(u64::MAX, 0, bad, pointer, null()), 0);
             assert_eq!(placement_pqi::test(7, 0, bad, null(), null()), 0);
             assert_eq!(placement_pqi::test(7, 0, null(), pointer, null()), 1);
+            let rotation = [0.0f32, 0.0, 0.0, 1.0];
+            for (method, argument) in [
+                ("World_TestObjectPlacementP", null()),
+                ("World_TestObjectPlacementPQ", rotation.as_ptr().cast()),
+            ] {
+                assert_eq!(
+                    placement_pqi::pose(method, 7, 0, null(), pointer, argument),
+                    1
+                );
+                assert_eq!(
+                    placement_pqi::pose(method, 7, 0, null(), null(), argument),
+                    0
+                );
+                assert_eq!(
+                    placement_pqi::pose(method, 7, 0x200, null(), pointer, argument),
+                    0
+                );
+                assert_eq!(
+                    READERS
+                        .lock()
+                        .unwrap()
+                        .active
+                        .as_ref()
+                        .unwrap()
+                        .unimplemented
+                        .get(method),
+                    Some(&1)
+                );
+            }
             assert_eq!(placement_pqi::test(7, 0x200, null(), pointer, null()), 0);
             assert_eq!(placement_pqi::test(7, 0, bad, pointer, null()), 0);
         }

@@ -37,14 +37,6 @@ pub(crate) fn names(guid: u64) -> *mut c_void {
     }
 }
 
-pub(super) fn rigid_pose(reader: &Reader, id: u64) -> Option<NativeTransform> {
-    if let Some(pose) = reader.world.saved_world_transform(id) {
-        return Some(pose);
-    }
-    let (local, parent) = reader.world.edit_frame(id)?;
-    Some(parent.map_or(local, |frame| frame.compose_child(local)))
-}
-
 type Polygon<'a> = Cow<'a, [[f32; 2]]>;
 struct Outlines<'a> {
     level: i8,
@@ -115,7 +107,7 @@ impl<'a> Outlines<'a> {
             {
                 continue;
             }
-            let position = rigid_pose(reader, guid)?.position;
+            let position = reader.world.current_rigid_transform(guid)?.position;
             if !on_level(reader, &mut lots, position, self.level)? {
                 continue;
             }

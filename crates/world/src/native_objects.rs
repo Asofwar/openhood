@@ -1204,6 +1204,16 @@ impl NativeObjects {
         self.world_poses.get(index)?.map(|pose| pose.transform)
     }
 
+    /// World rotation and translation of both loaded and runtime objects.
+    /// Keep the quaternion in its original frame for the no-orientation queries.
+    pub fn current_rigid_transform(&self, guid: u64) -> Option<NativeTransform> {
+        if let Some(pose) = self.saved_world_transform(guid) {
+            return Some(pose);
+        }
+        let (local, parent) = self.edit_frame(guid)?;
+        Some(parent.map_or(local, |frame| frame.compose_child(local)))
+    }
+
     /// Returns the current world pose, if the placement chain is supported.
     pub fn world_pose(&self, guid: u64) -> Option<NativeWorldPose> {
         let handle = self.handle_for_guid(guid)?;
