@@ -285,6 +285,16 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchCreateImpl") => (Scalar("u32"), &[], "crate::cas_text_search::create()"),
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchFreeImpl") => (Void, &[Scalar("u32")], "crate::cas_text_search::free(_arg0);"),
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchAddKeywordImpl") => (Void, &[Scalar("u32"), AbiKind::WideString, AbiKind::Aggregate(16)], "crate::cas_text_search::add(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) }, _arg2.0);"),
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchStartSearchImpl") => (Scalar("u32"), &[Scalar("u32"), Scalar("i8"), AbiKind::WideString], "crate::cas_text_search::start(_arg0, _arg1 != 0, unsafe { crate::native::read_string(_arg2, usize::MAX) })"),
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchEndSearchImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::cas_text_search::end(_arg0, _arg1);"),
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchSearchImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Scalar("f32")], "crate::cas_text_search::search(_arg0, _arg1, _arg2)"),
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchCountResultsImpl") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32")], "crate::cas_text_search::count(_arg0, _arg1, false)"),
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchCountKeywordResultsImpl") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32")], "crate::cas_text_search::count(_arg0, _arg1, true)"),
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchLookupResultImpl") => (AbiKind::Aggregate(72), &[Scalar("u32"), Scalar("u32"), Scalar("u32")], "NativeAggregate72(crate::cas_text_search::part(_arg0, _arg1, _arg2))"),
+            ("ScriptCore.CASUtils", "CASUtils_TextSearchLookupKeywordResultImpl") => (Pointer, &[Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::cas_text_search::keyword(_arg0, _arg1, _arg2)"),
             ("ScriptCore.CASUtils", "CASUtils_BlendUnitLoadImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16)], "crate::blend_unit::load(_arg0.0)"),
             ("ScriptCore.CASUtils", "CASUtils_BlendUnitFreeImpl") => (Void, &[Scalar("u32")], "crate::blend_unit::free(_arg0);"),
             ("ScriptCore.CASUtils", "CASUtils_BlendUnitGetLocalizationKeyImpl") => (Scalar("u64"), &[Scalar("u32")], "crate::blend_unit::get(_arg0, |u| u.localization)"),

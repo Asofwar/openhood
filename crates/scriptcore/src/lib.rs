@@ -69,6 +69,8 @@ mod blend_unit;
 #[allow(unsafe_code)]
 mod boot_events;
 #[cfg(native_stubs)]
+mod cas_text_search;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod catalog_products;
 mod clip_ids;
