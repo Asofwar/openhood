@@ -349,7 +349,7 @@ pub use menu::pie_menu;
 pub(crate) mod sacs;
 #[cfg(native_stubs)]
 pub(crate) use routes::{
-    create as create_routes, events as route_events,
+    create as create_routes, display as route_display, events as route_events,
     follow::{
         advance_routes, create_segment_before_route_end, reset_steering, route_sample,
         route_segment_before, set_path_data, set_path_end_orientation, set_travel_interval,

@@ -25,6 +25,7 @@ use crate::{
 type Outcome = Result<[u8; RESULT_SIZE], Unsupported>;
 
 pub(crate) mod create;
+pub(crate) mod display;
 pub(crate) mod events;
 pub(super) mod follow;
 pub(super) mod obstruction;
@@ -96,6 +97,7 @@ pub(super) struct State {
     random: RefCell<NativeRandom>,
     goal_locations: RefCell<BTreeMap<usize, GoalLocation>>,
     free_route_slots: Vec<usize>,
+    display: display::Options,
     events: events::Arguments,
     completed: u64,
     trace: Option<Trace>,
@@ -112,6 +114,7 @@ impl State {
             random: RefCell::new(NativeRandom::new(seed)),
             goal_locations: RefCell::default(),
             free_route_slots: Vec::new(),
+            display: display::Options::default(),
             events: events::Arguments::default(),
             completed: 0,
             trace: Trace::new(std::env::var("OPENHOOD_ROUTE_TRACE").as_deref().ok()),
