@@ -61,6 +61,9 @@ impl DrawableHandle {
 #[derive(Debug, PartialEq)]
 pub(super) enum ImageObject {
     Bitmap(Tgi),
+    /// A decoded source need not exist in the active world. Retain its
+    /// encoded bytes as long as a script or drawable owns the UI handle.
+    Encoded(std::sync::Arc<[u8]>),
     HitMask(Tgi),
     Thumbnail(Box<super::thumbnails::Thumbnail>),
 }

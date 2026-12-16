@@ -345,6 +345,7 @@ namespace OpenHood.Compat
                     {
                         AdjustVideoSettingsReturn(method, import);
                         AdjustColorArrayReturn(method, import);
+                        AdjustUIImageResult(method, import);
                         AdjustFloatArrayReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustProductArrayReturn(method, import);
@@ -593,6 +594,35 @@ namespace OpenHood.Compat
                 UnmanagedType = string.Empty,
                 ManagedType = method.Module.ImportReference(typeof(FloatArrayMarshaler)),
                 Cookie = "result"
+            };
+            result.HasFieldMarshal = true;
+        }
+
+        private static void AdjustUIImageResult(MethodDefinition method, PInvokeInfo import)
+        {
+            if (method.Module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.UIManager"
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            bool pixel = import.EntryPoint == "UIManager_PickPixelImpl";
+            if (!pixel && import.EntryPoint != "UIManager_GetColorPickerSwatchesImpl")
+                return;
+            var result = method.MethodReturnType;
+            var array = result.MarshalInfo as SafeArrayMarshalInfo;
+            var args = method.Parameters;
+            // The swatch import declares VT_UINT (23), distinct from VT_UI4.
+            if (array == null || array.ElementType != (pixel ? VariantType.R4 : (VariantType)23)
+                || method.ReturnType.FullName != (pixel ? "System.Single[]" : "System.UInt32[]")
+                || args.Count != (pixel ? 3 : 1)
+                || args[0].ParameterType.FullName != (pixel ? "Sims3.SimIFace.ResourceKey" : "System.UInt64")
+                || (pixel && (args[1].ParameterType.FullName != "System.Single"
+                    || args[2].ParameterType.FullName != "System.Single")))
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+            result.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = method.Module.ImportReference(pixel ? typeof(FloatArrayMarshaler) : typeof(SlotNamesMarshaler)),
+                Cookie = pixel ? "result" : string.Empty
             };
             result.HasFieldMarshal = true;
         }
@@ -1278,6 +1308,9 @@ namespace OpenHood.Compat
             AdjustStringReturns(module, "ScriptCore.UIManager", 2,
                 "UIManager_GetStringPropertyImpl", "UIManager_ComboBoxGetValueImpl");
             AdjustStringReturns(module, "ScriptCore.UIManager", 3, "UIManager_GetSaveGameMetadataImpl");
+            AdjustStringReturns(module, "ScriptCore.UIManager", 6, "UIManager_GetWorldMetadataImpl");
+            AdjustStringReturns(module, "ScriptCore.UIManager", 1, "UIManager_GetWorldNameMetadataImpl",
+                "UIManager_GetCustomMusicInfoImpl");
             AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName", "World_GetWorldNameKey");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 3, "UserToolUtils_GetPresetStringImpl");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 0, "UserToolUtils_GetCollectionListImpl");

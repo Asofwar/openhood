@@ -208,6 +208,7 @@ impl WindowRegistry {
     fn registered_key(&self, handle: u32) -> Option<UiImageKeyV1> {
         let key = match &self.images.get(&handle)?.source {
             ImageObject::Bitmap(key) | ImageObject::HitMask(key) => *key,
+            ImageObject::Encoded(_) => super::image_services::owned_key(handle),
             ImageObject::Thumbnail(image) => image.variants.first()?.key,
         };
         Some(key.into())
@@ -504,6 +505,10 @@ pub(super) fn scrollbar_regions(
 }
 
 pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option<()>> {
+    if let Some(bytes) = super::image_services::owned_bytes(key) {
+        send(&bytes);
+        return Ok(Some(()));
+    }
     if !FACTORY_IMAGE_TYPES.contains(&key.type_id)
         && !crate::save_resource_scope::household_image_evicted(key)
     {

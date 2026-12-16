@@ -173,6 +173,11 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.UIManager", "UIManager_PickPixelImpl")
+                    | (
+                        "ScriptCore.UIManager",
+                        "UIManager_GetColorPickerSwatchesImpl"
+                    )
                     | ("ScriptCore.World", "World_GetPoolRoomsImpl")
                     | ("ScriptCore.VideoRecorder", "VideoRecorder_SetSettings")
                     | ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastPath")
@@ -718,6 +723,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UIManager", "UIManager_GetWorldMetadataImpl") => (Pointer, &[AbiKind::WideString, Pointer, Pointer, Pointer, Pointer, Pointer], "unsafe { crate::windows::world_metadata::details(crate::wide_path(_arg0).as_deref().unwrap_or_default(), _arg1.cast(), _arg2.cast(), _arg3.cast(), _arg4.cast(), _arg5.cast()) }"),
+            ("ScriptCore.UIManager", "UIManager_GetWorldNameMetadataImpl") => (Pointer, &[AbiKind::WideString], "crate::windows::world_metadata::name(unsafe { crate::wide_path(_arg0) }.as_deref().unwrap_or_default())"),
+            ("ScriptCore.UIManager", "UIManager_PickPixelImpl") => (Pointer, &[AbiKind::Aggregate(16), Scalar("f32"), Scalar("f32")], "crate::windows::image_services::pick(_arg0.0, _arg1, _arg2)"),
+            ("ScriptCore.UIManager", "UIManager_GetColorPickerSwatchesImpl") => (Pointer, &[Scalar("u64")], "crate::windows::image_services::swatches(_arg0)"),
             ("ScriptCore.UIManager", "UIManager_FreezeMouseImpl") => (Void, &[Scalar("i32")], "crate::windows::freeze_mouse(_arg0 != 0);"),
             ("ScriptCore.UIManager", "UIManager_WinAttachToCycleImpl") => (Void, &[Scalar("u32"), Scalar("f32")], "crate::windows::cycling::set(_arg0, Some(_arg1));"),
             ("ScriptCore.UIManager", "UIManager_WinDetachFromCycleImpl") => (Void, &[Scalar("u32")], "crate::windows::cycling::set(_arg0, None);"),

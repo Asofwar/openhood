@@ -9,6 +9,7 @@ mod effects;
 pub(crate) mod grid;
 mod hud;
 mod image_frame;
+pub(crate) mod image_services;
 mod images;
 pub(crate) mod input;
 mod layout_strings;
@@ -20,6 +21,7 @@ pub(crate) mod scene;
 mod text;
 mod thumbnails;
 mod tick;
+pub(crate) mod world_metadata;
 
 pub(crate) use cursor::{
     invalidate_cursor, register_window_cursor, set_override_cursor, window_cursor,
