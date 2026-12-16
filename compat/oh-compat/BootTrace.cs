@@ -18,6 +18,7 @@ namespace OpenHood.Compat
         private const int StartupTicks = 8;
         private const byte StartupComplete = 1;
         private const byte EnterNotInWorld = 2;
+        private const byte StartupYield = 4;
         private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
         private static readonly WriteSavedObjects savedObjectWriter = WriteObjects;
         private static readonly ReleaseSavedObjectReader releaseSavedObjectReader = ReleaseSavedObjects;
@@ -483,10 +484,14 @@ namespace OpenHood.Compat
                 scriptCore.GetType("ScriptCore.Simulator", true));
             bool startupSent = false;
             int startupTimeout = ManagedTaskBridge.StartupTimeoutMillis();
-            for (long tick = 0; tick < StartupTicks; ++tick)
+            var clock = Stopwatch.StartNew();
+            for (long tick = 0; tick < StartupTicks; )
             {
+                long remaining = startupTimeout - clock.ElapsedMilliseconds;
+                if (remaining <= 0)
+                    throw new TimeoutException("Startup did not finish within " + startupTimeout + " ms at tick " + tick + ".");
                 Stage("dispatch startup tasks at game tick " + tick);
-                int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit, startupTimeout);
+                int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit, (int)remaining);
                 ManagedTaskBridge.VerifySimClock();
                 ResourceBridge.CheckFailures();
                 int worldStatus = WorldLoadStatus();
@@ -513,6 +518,7 @@ namespace OpenHood.Compat
                 }
                 if ((events & EnterNotInWorld) != 0)
                     WorldEventBridge.Notify(1, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld"));
+                tick = NextStartupTick(tick, events);
             }
 
             if (!string.IsNullOrEmpty(selectedSave)
@@ -522,6 +528,13 @@ namespace OpenHood.Compat
                     "The selected world was not requested within the startup trace horizon.");
             }
             return new byte[0];
+        }
+
+        // A loader can yield once per group of initializers. The next permit
+        // resumes that work without consuming another simulation tick.
+        private static long NextStartupTick(long tick, byte events)
+        {
+            return events == StartupYield ? tick : tick + 1;
         }
 
         private static byte[] CheckSelectedSave(Assembly scriptCore, string selectedSave)

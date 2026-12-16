@@ -18,6 +18,9 @@ pub(crate) fn startup(callback: *mut c_void) {
     let caller = oh_task_current();
     let completed = {
         let _snapshot = super::control::capture_native(callback);
+        if caller != 0 {
+            crate::boot_events::startup_yield();
+        }
         oh_task_yield_pass() == 1
     };
     if completed {
