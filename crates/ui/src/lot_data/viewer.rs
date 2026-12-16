@@ -2097,6 +2097,13 @@ impl OpenLot {
         }
     }
 
+    /// Switch the ambient baseline without unloading geometry or losing daylight.
+    pub fn set_dark_lot(&mut self, enabled: bool) {
+        if let Some(job) = &mut self.lot_lighting {
+            job.set_dark_lot(enabled);
+        }
+    }
+
     /// Reports whether the selected lot's room lighting has been built.
     pub fn lot_lighting_readiness(&self) -> LotDetailStatus {
         self.lot_lighting

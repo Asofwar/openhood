@@ -300,6 +300,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_IsDarkLotRenderingEnabled") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::lot_state::oh_dark_lot_v1(_arg0)"),
+            ("ScriptCore.World", "World_SetDarkLotRendering") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::lot_state::set_dark(_arg0, _arg1 != 0)"),
             ("ScriptCore.World", "World_ObjectSetCustomLightRig") => (Void, &[Scalar("u64"), AbiKind::WideString], "crate::saved_native_reader::light_rigs::assign(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
             ("ScriptCore.World", "World_GetUpdateLightRigsImpl") => (Scalar("i8"), &[], "i8::from(crate::saved_native_reader::light_rigs::enabled())"),
             ("ScriptCore.World", "World_SetUpdateLightRigsImpl") => (Void, &[Scalar("i8")], "crate::saved_native_reader::light_rigs::enable(_arg0 != 0)"),

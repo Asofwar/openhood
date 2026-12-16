@@ -25,6 +25,10 @@ impl LotFocusV1 {
 pub type GetLotFocusV1 = unsafe extern "C" fn(*mut LotFocusV1) -> i32;
 pub const GET_LOT_FOCUS_SYMBOL_V1: &[u8] = b"openhood_get_lot_focus_v1\0";
 
+/// Nonzero selects the dark ambient base for this lot's indoor rooms.
+pub type GetDarkLotV1 = extern "system" fn(u64) -> i8;
+pub const DARK_LOT_SYMBOL_V1: &[u8] = b"oh_dark_lot_v1\0";
+
 #[cfg(test)]
 mod tests {
     use super::*;

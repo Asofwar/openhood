@@ -17,7 +17,9 @@ use oh_render::preview::{
 };
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
-    lot_focus::{GetLotFocusV1, LotFocusV1, GET_LOT_FOCUS_SYMBOL_V1},
+    lot_focus::{
+        GetDarkLotV1, GetLotFocusV1, LotFocusV1, DARK_LOT_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
+    },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
     saved_camera::{
@@ -98,6 +100,7 @@ struct LiveSceneSources {
     particles: particles::Source,
     pick: pick::Source,
     focus: GetLotFocusV1,
+    dark_lot: GetDarkLotV1,
     terrain: CopyLotTerrainV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     materials: materials::Source,
@@ -162,6 +165,9 @@ impl LiveSceneSources {
             scene_draw,
             sims: sims::load(library)?,
             heads: sims::private::load(library)?,
+            // SAFETY: the scene library exposes a synchronous scalar query.
+            dark_lot: *unsafe { library.get::<GetDarkLotV1>(DARK_LOT_SYMBOL_V1) }
+                .context("find the lot ambient switch")?,
             created_models: created_models::load(library)?,
             slot_models: created_models::load_slots(library)?,
             particle_jet,
@@ -906,6 +912,7 @@ impl SavedSceneRenderer {
             state.visible(lot_id, lot.houseboat, focused_houseboat)
         }));
         if let Some((sources, _)) = live {
+            lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
             lot.refresh_terrain(&self.device, |previous, [width, depth], vertices| {
                 // SAFETY: the renderer supplies one float per vertex, including
                 // the far row and column, and keeps the DLL loaded for the call.

@@ -201,6 +201,22 @@ impl LotLightingJob {
                 .all(|level| level.rooms.iter().all(|room| room.phase == Phase::Done))
     }
 
+    /// Queue only rooms whose ambient base depends on the lot flag.
+    /// Pending input and already-applied maps remain valid through the switch.
+    pub fn set_dark_lot(&mut self, dark: bool) {
+        if self.dark_lot == dark {
+            return;
+        }
+        self.dark_lot = dark;
+        for level in &mut self.levels {
+            for room in &mut level.rooms {
+                if !room.sunny && room.phase == Phase::Done {
+                    room.phase = Phase::Relighting;
+                }
+            }
+        }
+    }
+
     /// Updates daylight on the existing window copies. Only rooms with a
     /// changed window need a new solve, at their current detail.
     pub fn set_window_daylight(&mut self, direction: V3, color: V3, sky: Option<[V3; 2]>) {
@@ -879,6 +895,36 @@ mod tests {
             occluders: Vec::new(),
             clusters: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn dark_lot_relights_the_indoor_room_once_and_restores_its_ambient() {
+        let mut job = LotLightingJob::new(
+            vec![level(0, [3; 4]), level(1, [5; 4])],
+            &BTreeSet::from([5]),
+            1,
+            false,
+            0,
+        );
+        for _ in 0..=START_POLLS + 4 {
+            job.frame(Duration::MAX);
+        }
+        assert!(job.settled());
+        let ambient = job.room_ambient(0, 3).unwrap();
+        let generation = job.generation(1);
+        job.set_dark_lot(true);
+        assert!(!job.settled());
+        assert_eq!(job.room_ambient(0, 3), Some(ambient));
+        job.frame(Duration::MAX);
+        job.frame(Duration::MAX);
+        assert_ne!(job.room_ambient(0, 3), Some(ambient));
+        job.set_dark_lot(true);
+        assert!(job.settled());
+        job.set_dark_lot(false);
+        job.frame(Duration::MAX);
+        job.frame(Duration::MAX);
+        assert_eq!(job.room_ambient(0, 3), Some(ambient));
+        assert_eq!(job.generation(1), generation);
     }
 
     #[test]

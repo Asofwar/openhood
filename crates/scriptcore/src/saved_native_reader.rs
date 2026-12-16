@@ -247,6 +247,8 @@ pub(crate) struct Reader {
     tool: u32,
     lot_ids: BTreeSet<u64>,
     #[cfg(native_stubs)]
+    lot_state: HashMap<u64, lot_state::Lot>,
+    #[cfg(native_stubs)]
     map_tag_lots: HashMap<u64, map_tag::Bounds>,
     /// Grows whenever saved Locations or spatial shapes change; with the
     /// world revision it keys [`Reader::query_cache`].
@@ -314,6 +316,8 @@ pub(crate) mod lot_focus;
 pub(crate) mod lot_queries;
 #[cfg(native_stubs)]
 mod lot_roster;
+#[cfg(native_stubs)]
+pub(crate) mod lot_state;
 #[cfg(native_stubs)]
 pub(crate) mod lot_terrain;
 #[cfg(all(native_stubs, test))]
@@ -722,6 +726,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             tool: 0x12E,
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
+            #[cfg(native_stubs)]
+            lot_state: HashMap::new(),
             #[cfg(native_stubs)]
             map_tag_lots: HashMap::new(),
             query_revision: 0,
