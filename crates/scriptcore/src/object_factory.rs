@@ -83,6 +83,28 @@ pub unsafe extern "system" fn oh_object_create(
 }
 
 /// # Safety
+/// The original import borrows a nullable, one-dimensional SAFEARRAY of bytes.
+pub(crate) unsafe fn create_from_array(
+    instance: u64,
+    group: u32,
+    type_id: u32,
+    array: *mut std::ffi::c_void,
+) -> u64 {
+    // SAFETY: read copies the bytes and releases the lock before invoking script code.
+    let Some(bytes) = (unsafe { crate::native::safearray::read::<u8>(array) }) else {
+        return 0;
+    };
+    create_pinned(
+        Tgi {
+            instance,
+            group,
+            type_id,
+        },
+        bytes.as_deref().unwrap_or_default(),
+    )
+}
+
+/// # Safety
 /// The alias supplies a nullable StreamBufferMarshaler byte descriptor.
 pub(crate) unsafe fn create_from_buffer(
     instance: u64,
@@ -561,6 +583,18 @@ fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_array_rejects_non_byte_input_and_preserves_the_callers_array() {
+        use crate::native::safearray;
+        let wrong = safearray::allocate(&[777_u16]).unwrap();
+        // SAFETY: the test owns a valid descriptor of a different element type.
+        unsafe {
+            assert_eq!(create_from_array(1, 2, 3, wrong), 0);
+            assert_eq!(safearray::read::<u16>(wrong), Some(Some(vec![777])));
+            safearray::destroy(wrong);
+        }
+    }
 
     #[test]
     fn omitted_creation_data_uses_catalog_defaults_but_rejects_truncated_counts() {

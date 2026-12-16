@@ -13,7 +13,8 @@ namespace OpenHood.Compat
     {
         private enum Operation : uint
         {
-            Get = 1, Methods, Set, GetValue, SetValue, Resolve, Link, Checksum, Capture, Resume
+            Get = 1, Methods, Set, GetValue, SetValue, Resolve, Link, Checksum, Capture, Resume,
+            ChecksumHandle
         }
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -78,9 +79,11 @@ namespace OpenHood.Compat
         {
             try
             {
-                if (op == Operation.Checksum)
+                if (op == Operation.Checksum || op == Operation.ChecksumHandle)
                 {
-                    var method = SavedTaskResume.ResolveMethod(opaque.MarshalNativeToManaged(a), null);
+                    var method = op == Operation.ChecksumHandle
+                        ? OriginalScriptImports.ResolveMethod(a)
+                        : SavedTaskResume.ResolveMethod(opaque.MarshalNativeToManaged(a), null);
                     uint checksum;
                     if (!AssemblyRewriter.TryGetSavedMethodChecksum(method, out checksum))
                         return IntPtr.Zero;

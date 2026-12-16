@@ -40,7 +40,7 @@ $sources = @(
     'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'SerializerBridge.cs', 'WorldEventBridge.cs', 'NativeProbe.cs',
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs', 'UiEventBridge.cs',
     'CameraFollowBridge.cs', 'PhotoBridge.cs', 'SacsEventBridge.cs', 'AnimationPlaybackBridge.cs', 'CasModelBridge.cs',
-    'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'TaskControlBridge.cs', 'TaskFrameCapture.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
+    'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'TaskControlBridge.cs', 'OriginalScriptImports.cs', 'TaskFrameCapture.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
     'SavedProfileFrameDriver.cs',
     'RouteLockBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs', 'RoadPlacesBridge.cs', 'AudioCallbackBridge.cs', 'AudioModifierBridge.cs', 'SoundArrayBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'StreamBufferMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
@@ -72,7 +72,7 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 
 ### Восстановление и повторное выполнение задач с нативным планировщиком
 
-Для проверок `SavedTaskResume.Tests.cs` и `LegacyTask.Tests.cs` требуется [библиотека с нативными привязками](../../docs/script-host.md#нативные-импорты-и-проверка-s04).
+Для проверок `SavedTaskResume.Tests.cs`, `LegacyTask.Tests.cs` и `OriginalScriptImports.Tests.cs` требуется [библиотека с нативными привязками](../../docs/script-host.md#нативные-импорты-и-проверка-s04).
 После её сборки продолжите в той же сессии PowerShell. Mono ищет библиотеку
 по имени импорта `OpenHoodTaskBridge` рядом с тестовой сборкой.
 
@@ -81,7 +81,7 @@ if (-not $env:OPENHOOD_NATIVE_LIBRARY -or -not (Test-Path -LiteralPath $env:OPEN
     throw 'Set OPENHOOD_NATIVE_LIBRARY to the built oh_scriptcore.dll'
 }
 Copy-Item -LiteralPath $env:OPENHOOD_NATIVE_LIBRARY -Destination (Join-Path $shimOut 'OpenHoodTaskBridge.dll')
-foreach ($fixture in @('SavedTaskResume.Tests.cs', 'LegacyTask.Tests.cs')) {
+foreach ($fixture in @('SavedTaskResume.Tests.cs', 'LegacyTask.Tests.cs', 'OriginalScriptImports.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }

@@ -134,6 +134,17 @@ mod tests {
         assert_eq!(writable(a).unwrap().1.encode(), Some(vec![5]));
         assert_eq!(save(0x4100_0001, a), -1);
         assert_eq!(save(0x4200_0001, b), -1);
+        let writer = crate::native_writer::create();
+        assert_eq!(save(writer, b), -1);
+        assert_eq!(save(writer, external), -1);
+        assert_eq!(save(writer, a), 0);
+        assert_eq!(save(writer, a), 0);
+        let other = retain(decode(KIND, &[5]).unwrap());
+        assert_eq!(save(writer, other), 1);
+        release(other);
+        assert_eq!(save(writer, other), -1);
+        crate::native_writer::destroy(writer);
+        assert_eq!(save(writer, a), -1);
         release(b);
         release(external);
         assert!(can_save(a));

@@ -25,6 +25,7 @@ enum Operation {
     Checksum,
     Capture,
     Resume,
+    ChecksumHandle,
 }
 
 /// Install the rooted managed callback before starting any script workers.
@@ -163,8 +164,18 @@ pub(crate) fn link(id: u64, slot: Pointer, source: Pointer) {
 }
 
 pub(crate) fn checksum(method: Pointer, output: Pointer) -> i32 {
+    checksum_for(Operation::Checksum, method, output)
+}
+
+/// The original symbol receives RuntimeMethodHandle.Value. Never dereference it
+/// or use it as a function pointer. The managed bridge resolves its identity.
+pub(crate) fn checksum_handle(method: Pointer, output: Pointer) -> i32 {
+    checksum_for(Operation::ChecksumHandle, method, output)
+}
+
+fn checksum_for(operation: Operation, method: Pointer, output: Pointer) -> i32 {
     if method.is_null() || output.is_null() {
         return 0;
     }
-    i32::from(!invoke(Operation::Checksum, 0, method, output).is_null())
+    i32::from(!invoke(operation, 0, method, output).is_null())
 }

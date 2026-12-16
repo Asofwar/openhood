@@ -40,6 +40,28 @@ pub extern "system" fn oh_task_set_yield_dispatch(callback: Option<YieldDispatch
     }
 }
 
+/// # Safety
+/// The three arguments are borrowed COM interfaces for managed delegates or null.
+pub(crate) unsafe fn configure_analysis_interfaces(
+    task: *mut c_void,
+    method: *mut c_void,
+    call: *mut c_void,
+) {
+    use crate::native::delegate::Token;
+    // SAFETY: all three interfaces remain valid until this call returns.
+    let tokens = [task, method, call].map(|p| unsafe { Token::borrow(p) });
+    let [Some(task), Some(method), Some(call)] = tokens else {
+        crate::saved_native_reader::record_unimplemented("Simulator_EnableYieldAnalysis");
+        return;
+    };
+    // The managed dispatch roots the delegates before the three tokens drop.
+    configure_analysis(
+        task.get() as *mut c_void,
+        method.get() as *mut c_void,
+        call.get() as *mut c_void,
+    );
+}
+
 pub(crate) fn configure_analysis(task: *mut c_void, method: *mut c_void, call: *mut c_void) {
     use std::sync::atomic::Ordering;
     OBSERVE_YIELDS.store(false, Ordering::Release);

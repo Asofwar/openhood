@@ -242,6 +242,9 @@ namespace OpenHood.Compat
                 var table = handles.MarshalNativeToManaged(meta) as Array;
                 if (op == 0) return Lookup(table);
                 object obj = handles.MarshalNativeToManaged(value);
+                // A null read target skips the fields. A stale non-null root
+                // must fail before advancing the stream.
+                if (value != IntPtr.Zero && obj == null) return 0;
                 if (op == 3 || op == 4)
                 {
                     var array = obj as Array;

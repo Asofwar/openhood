@@ -832,10 +832,8 @@ fn simulation_words(mut keys: Vec<Tgi>, mut readable: impl FnMut(Tgi) -> bool) -
     words
 }
 
-pub(crate) fn simulation_keys() -> *mut c_void {
-    let Ok(vfs) = player_vfs() else {
-        return null_mut();
-    };
+fn mounted_simulation_words() -> Result<Vec<u32>> {
+    let vfs = player_vfs()?;
     let mut keys: Vec<_> = vfs
         .iter_type(types::OBJK)
         .map(|entry| entry.tgi())
@@ -853,7 +851,25 @@ pub(crate) fn simulation_keys() -> *mut c_void {
             .and_then(|item| vfs.read(&item).ok())
             .is_some_and(|data| valid(&data))
     });
-    crate::slots::allocate_counted_words(&words).unwrap_or(null_mut())
+    Ok(words)
+}
+
+pub(crate) fn simulation_keys() -> *mut c_void {
+    mounted_simulation_words()
+        .and_then(|words| crate::slots::allocate_counted_words(&words))
+        .unwrap_or(null_mut())
+}
+
+pub(crate) fn simulation_keys_array() -> *mut c_void {
+    mounted_simulation_words()
+        .and_then(|words| crate::native::safearray::allocate_pairs(&words))
+        .unwrap_or_else(|error| {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot return simulation keys: {error:#}"
+            );
+            null_mut()
+        })
 }
 
 /// One slot per mounted database, in the same order as the indexed reads.
@@ -1289,6 +1305,15 @@ mod tests {
         let other = key(high.instance, 3);
         let values = super::simulation_words(vec![low, high, other, low], |k| k != high);
         assert_eq!(values, [1, 1, 0, 0, 2, 0]);
+        let array = crate::native::safearray::allocate_pairs(&values).unwrap();
+        // SAFETY: the caller owns this array through the read and releases it once.
+        unsafe {
+            assert_eq!(
+                crate::native::safearray::read::<u64>(array),
+                Some(Some(vec![other.instance, 0, low.instance])),
+            );
+            crate::native::safearray::destroy(array);
+        }
     }
 
     #[test]

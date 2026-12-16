@@ -98,6 +98,21 @@ impl Registry {
     }
 }
 
+/// # Safety
+/// The caller borrows an Interface-marshaled managed delegate through registration.
+pub(crate) unsafe fn register_interface(
+    name: Option<Vec<u16>>,
+    help: Option<Vec<u16>>,
+    handler: *mut c_void,
+    hidden: i32,
+) -> i8 {
+    // SAFETY: The original import lends a COM interface for this call only.
+    let Some(token) = (unsafe { crate::native::delegate::Token::borrow(handler) }) else {
+        return 0;
+    };
+    register(name, help, token.get() as *mut c_void, hidden)
+}
+
 pub(crate) fn register(
     name: Option<Vec<u16>>,
     help: Option<Vec<u16>>,
