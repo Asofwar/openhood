@@ -342,6 +342,28 @@ pub(crate) fn recipe(bytes: &[u8]) -> Option<Recipe> {
     parse_recipe(bytes).ok()
 }
 
+/// Build/Buy thumbnails use the same channel bindings and child fabrics as
+/// the live designer. The caller may request an explicit preview resolution.
+pub(crate) fn preset_raster(
+    xml: &[u16],
+    extent: Option<[u32; 2]>,
+) -> Option<oh_assets::compositor::Raster> {
+    let programs = Programs::from_xml(xml)?;
+    let recipe = programs.resolved(programs.channels.get(&DIFFUSE)?)?;
+    let text = String::from_utf16(xml).ok()?;
+    let size = [["MaskWidth", "MaskHeight"], ["Width", "Height"]]
+        .into_iter()
+        .find_map(|fields| {
+            let [w, h] = objd::material_value_words(&text, fields);
+            let values = [f32::from_bits(w?), f32::from_bits(h?)];
+            values
+                .into_iter()
+                .all(|v| (1.0..=2048.0).contains(&v) && v.fract() == 0.)
+                .then(|| values.map(|v| v as u32))
+        });
+    oh_assets::compositor::compose_with_dimensions(&recipe, extent, size, 2048, images::source).ok()
+}
+
 pub(crate) fn set_thumbnail(id: u64, small: Option<Recipe>, large: Option<Recipe>) {
     editor().swatches.set(id, small, large);
 }

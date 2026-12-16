@@ -271,7 +271,7 @@ pub(crate) fn apply(handle: u32) {
             let Some(source) = geometry::source(kind, point, flood) else {
                 return;
             };
-            let Some(change) = finishes::commit(source, None, material) else {
+            let Some(change) = finishes::commit(source, None, Some(material)) else {
                 return;
             };
             {

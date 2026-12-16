@@ -36,6 +36,19 @@ pub fn compose(
     recipe: &Recipe,
     size: Option<[u32; 2]>,
     limit: u32,
+    load: impl FnMut(Tgi) -> Result<Raster>,
+) -> Result<Raster> {
+    compose_with_dimensions(recipe, size, None, limit, load)
+}
+
+/// Select an explicit output extent, the authored multiplier atlas, the
+/// template's size or the base mask, in that order. Tiled child fabrics do
+/// not set the dimensions of their parent.
+pub fn compose_with_dimensions(
+    recipe: &Recipe,
+    size: Option<[u32; 2]>,
+    dimensions: Option<[u32; 2]>,
+    limit: u32,
     mut load: impl FnMut(Tgi) -> Result<Raster>,
 ) -> Result<Raster> {
     let limit = limit.min(2048);
@@ -43,12 +56,16 @@ pub fn compose(
     collect_images(recipe, &mut images, &mut load, 0, &mut 0)?;
     let size = match size {
         Some(size) => size,
-        None => atlas_size(recipe, &images)?,
+        None => atlas_size(recipe, &images, dimensions)?,
     };
     execute(recipe, size, &images, limit)
 }
 
-fn atlas_size(recipe: &Recipe, images: &BTreeMap<Tgi, Raster>) -> Result<[u32; 2]> {
+fn atlas_size(
+    recipe: &Recipe,
+    images: &BTreeMap<Tgi, Raster>,
+    dimensions: Option<[u32; 2]>,
+) -> Result<[u32; 2]> {
     // This PC diffuse recipe family has a single full-size multiplier pass.
     // Stand-in masks, stencils and tiled fabrics may have different dimensions.
     let mut sizes = recipe.steps.iter().filter_map(|step| {
@@ -61,9 +78,24 @@ fn atlas_size(recipe: &Recipe, images: &BTreeMap<Tgi, Raster>) -> Result<[u32; 2
             None
         }
     });
-    let size = sizes
-        .next()
-        .context("missing object TXTC multiplier atlas")?;
+    let Some(size) = sizes.next() else {
+        if let Some(extent) = dimensions {
+            return Ok(extent);
+        }
+        let image = |step: &Step, key| images.get(&reference(step, key)?).map(|image| image.size);
+        return recipe
+            .steps
+            .iter()
+            .find_map(|step| {
+                if matches!(step.id, Some(CHANNEL_SELECT | REMAPPED_CHANNEL_SELECT)) {
+                    image(step, IMAGE_KEY)
+                } else {
+                    image(step, MASK_KEY)
+                }
+            })
+            .or_else(|| recipe.steps.iter().find_map(|step| image(step, IMAGE_KEY)))
+            .context("missing object TXTC atlas dimensions");
+    };
     ensure!(
         sizes.all(|other| other == size),
         "conflicting object TXTC atlas sizes"

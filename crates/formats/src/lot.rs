@@ -19,6 +19,7 @@ pub mod room_grid;
 pub mod rooms;
 mod slots;
 mod stairs;
+pub mod stilts;
 pub mod world_collision;
 pub mod world_ground;
 pub mod world_mesh;

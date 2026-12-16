@@ -125,7 +125,10 @@ pub(super) fn wall(
             product,
             preset,
         );
-        if !paint && product == EMPTY && preset == EMPTY && !swap::has_finish(candidate.target) {
+        if !paint
+            && (swap::finish_key(candidate.target) == Some(EMPTY)
+                || product == EMPTY && preset == EMPTY && !swap::has_finish(candidate.target))
+        {
             continue;
         }
         nearest = Some((candidate, edge, side));

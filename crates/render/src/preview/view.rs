@@ -649,6 +649,19 @@ impl Instance {
         }
     }
 
+    /// Stretch an upright mesh along Y without widening it. The transform
+    /// stores a common scale and the two coefficients of its horizontal
+    /// rotation. Compensate both coefficients to keep X/Z unchanged.
+    pub fn with_vertical_scale(mut self, factor: f32) -> Self {
+        if factor.is_finite() && factor > 0. && !self.is_meteor_shadow() {
+            self.transform.position_scale[3] *= factor;
+            for coefficient in &mut self.transform.sin_cos {
+                *coefficient /= factor;
+            }
+        }
+        self
+    }
+
     /// A rotating depth-only caster. The basis is already in the receiving scene's axes.
     pub fn meteor_shadow(position: [f32; 3], scale: f32, [x, y, z]: [[f32; 3]; 3]) -> Self {
         let mut instance = Self::new(position, scale, 0.);
@@ -751,7 +764,14 @@ impl Instance {
     }
 
     pub(super) fn transform_radius(&self, radius: f32) -> f32 {
-        self.transform.position_scale[3].abs() * radius
+        let [sin, cos] = self.transform.sin_cos;
+        let horizontal = sin * sin + cos * cos;
+        let stretch = if horizontal > 1.00001 {
+            horizontal.sqrt()
+        } else {
+            1.
+        };
+        self.transform.position_scale[3].abs() * stretch * radius
     }
 
     /// Applies the same transform used by the vertex shader.
@@ -778,6 +798,19 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_post_height_preserves_footprint_and_conservative_bounds() {
+        let base = Instance::new([3., 1., 4.], 1., 0.7);
+        for factor in [0.25, 2.] {
+            let post = base.with_vertical_scale(factor);
+            let [x, _, z] = base.transform_point([1., 3., -2.]);
+            let [px, py, pz] = post.transform_point([1., 3., -2.]);
+            assert!((x - px).abs() < 1e-5 && (z - pz).abs() < 1e-5);
+            assert!((py - 1. - 3. * factor).abs() < 1e-5);
+            assert!((post.transform_radius(1.) - factor.max(1.)).abs() < 1e-5);
+        }
+    }
 
     #[test]
     fn projection_offset_preserves_pose_and_depth_and_shifts_the_frustum() -> Result<()> {

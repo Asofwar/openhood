@@ -31,6 +31,9 @@ const FOUNDATION: u32 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Piece {
+    Stilts {
+        group: u32,
+    },
     Tile {
         layer: u32,
         tile: [i32; 2],
@@ -142,7 +145,7 @@ pub(crate) fn locate(kind: u32, position: [f32; 3], flood: bool, paint: bool) ->
         FLOOR | CEILING => floor(&lot, kind, part, layer, flood, paint),
         WALL | FENCE | EDGE => wall(&lot, kind, xz, level, flood, paint),
         STAIRS | RAILING => stairs(&lot, kind, xz, level, flood),
-        FOUNDATION => foundation(&lot, part, layer, flood),
+        FOUNDATION => foundation(&lot, part, layer, xz),
         _ => None,
     }
 }
@@ -195,9 +198,50 @@ fn floor(
     } else {
         0x0093_deb7
     };
-    let patterns = lot.data(types::LOT_GRID, group)?;
-    let grid = lot::floors::FloorPatterns::parse(&patterns).ok()?;
-    let id = grid.pattern(part.tile, layer, sector)?;
+    let patterns = lot.data(types::LOT_GRID, group);
+    let grid = patterns
+        .as_deref()
+        .map(lot::floors::FloorPatterns::parse)
+        .transpose()
+        .ok()?;
+    if grid.is_none() && kind != CEILING {
+        return None;
+    }
+    let slab_data = if kind == CEILING {
+        Some(lot.data(types::LOT_GRID, 0x0093_deb7)?)
+    } else {
+        None
+    };
+    let slabs = slab_data
+        .as_deref()
+        .map(lot::floors::FloorPatterns::parse)
+        .transpose()
+        .ok()?;
+    let pattern = |tile, sector| {
+        if let Some(slabs) = &slabs {
+            let floor = Target {
+                lot: lot.id,
+                kind: FLOOR,
+                piece: Piece::Tile {
+                    layer,
+                    tile,
+                    sector,
+                },
+            };
+            let covered = match crate::design::swap::finish_key(floor) {
+                Some(key) => key != EMPTY,
+                None => slabs.pattern(tile, layer, sector)? != 0,
+            };
+            if !covered {
+                return None;
+            }
+        }
+        match &grid {
+            Some(grid) => grid.pattern(tile, layer, sector),
+            None => Some(0),
+        }
+    };
+    let id = pattern(part.tile, sector)?;
     let piece = Piece::Tile {
         layer,
         tile: part.tile,
@@ -215,10 +259,13 @@ fn floor(
     };
     let (product, preset) = match super::finishes::Palette::default().finish(lot, id).ok()? {
         Some((key, preset, _)) if key.type_id != 0xdead => (key, preset),
-        _ if paint && kind == FLOOR && id == 0 => (EMPTY, EMPTY),
+        _ if paint && id == 0 => (EMPTY, EMPTY),
         _ if crate::design::swap::has_finish(target) => (EMPTY, EMPTY),
         _ => return None,
     };
+    if !paint && crate::design::swap::finish_key(target) == Some(EMPTY) {
+        return None;
+    }
     // The upper and lower faces of a slab need separate edit identities.
     let mut source = lot.source_for(kind, piece, product, preset);
     let room_data = lot.grid(0).ok();
@@ -250,7 +297,7 @@ fn floor(
         if current.is_some() || overlay.is_some() {
             return current == overlay;
         }
-        grid.pattern(tile, layer, sector) == Some(id)
+        pattern(tile, sector) == Some(id)
     };
     source.targets = connected((part.tile, sector), flood && rooms.is_some(), matches)
         .into_iter()
@@ -266,7 +313,7 @@ fn floor(
     (!source.targets.is_empty()).then_some(source)
 }
 
-fn foundation(lot: &Lot<'_>, part: Part, layer: u32, flood: bool) -> Option<Source> {
+fn foundation(lot: &Lot<'_>, part: Part, layer: u32, point: [f32; 2]) -> Option<Source> {
     let data = resource(lot.package, lot::floors::deck_foundation_key(lot.id)).ok()??;
     let data = crate::route_search::height::foundation::deck_bytes(
         data,
@@ -278,40 +325,25 @@ fn foundation(lot: &Lot<'_>, part: Part, layer: u32, flood: bool) -> Option<Sour
     let grid = lot::floors::DeckFoundationLayer::parse(&data).ok()?;
     let sector = part.sector.trailing_zeros() as usize;
     let index = grid.products(part.tile, layer)?[sector];
-    if index == -1 || !matches!(super::super::foundation_kind(index).ok()??, 12..=14) {
+    // The deck stores a catalog instance. Stilt catalog kinds are 7..=9;
+    // converted runtime foundation classes use a separate enumeration.
+    if index == -1 || !matches!(super::super::foundation_kind(index).ok()??, 7..=9) {
         return None;
     }
-    let vfs = crate::resources::player_vfs().ok()?;
-    let product = vfs
-        .iter_type(catalog_foundation::TYPE)
-        .map(|entry| entry.tgi())
-        .filter(|k| k.instance as i32 == index)
-        .min_by_key(|k| k.instance)?;
-    let mut source = lot.source_for(
+    let groups = lot::stilts::parse(&lot.data(lot::stilts::TYPE, 0)?).ok()?;
+    let group = lot::stilts::closest(&groups, point)?;
+    let keys = lot.keys()?;
+    let product = keys.get(&group.style[0]).copied()?;
+    if product.type_id != catalog_foundation::TYPE {
+        return None;
+    }
+    let preset = keys.get(&group.style[3]).copied().unwrap_or(EMPTY);
+    Some(lot.source_for(
         FOUNDATION,
-        Piece::Tile {
-            layer,
-            tile: part.tile,
-            sector,
-        },
+        Piece::Stilts { group: group.id },
         product,
-        EMPTY,
-    );
-    source.targets = connected((part.tile, sector), flood, |tile, sector| {
-        grid.products(tile, layer)
-            .is_some_and(|row| row[sector] == index)
-    })
-    .into_iter()
-    .map(|(tile, sector)| Target {
-        piece: Piece::Tile {
-            layer,
-            tile,
-            sector,
-        },
-        ..source.target
-    })
-    .collect();
-    Some(source)
+        preset,
+    ))
 }
 
 /// Squared distance to a finite edge and side of the directed edge.

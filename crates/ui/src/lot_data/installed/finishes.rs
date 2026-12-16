@@ -17,6 +17,8 @@ const FLOOR_PATTERNS: (u32, u32) = (types::LOT_GRID, 0x0093_deb7);
 const FLOOR_FLAGS: (u32, u32) = (types::LOT_GRID, 0x0093_d6a5);
 const FLOOR_PALETTE: (u32, u32) = (0x0553_ead4, 0x0093_d9d1);
 const WALL_ATTRIBUTES: (u32, u32) = (types::LOT_WALL_ATTRIBUTES, 0x004b_faab);
+const WALL_SPECULAR_ATTRIBUTES: (u32, u32) = (types::LOT_WALL_ATTRIBUTES, 0x0082_079a);
+const WALL_PRESET_ATTRIBUTES: (u32, u32) = (types::LOT_WALL_ATTRIBUTES, 0x00dd_33e4);
 const WALL_FIRST_PROGRAM: (u32, u32) = (0xf12e_5e12, 0x004b_e299);
 const WALL_SECOND_PROGRAM: (u32, u32) = (0xf12e_5e12, 0x0082_07aa);
 const WALL_PRESETS: (u32, u32) = (0xf12e_5e12, 0x00dd_3460);
@@ -135,12 +137,14 @@ pub(super) fn add_ground_floors(
 
 #[derive(Default)]
 pub(in crate::lot_data) struct Bindings {
+    pub stilts: super::stilts::Set,
     pub wall_sides: usize,
     pub floor_cells: usize,
     pub recipes: BTreeMap<u16, (Tgi, Recipe)>,
     pub walls: BTreeMap<u32, [Option<u16>; 2]>,
     pub floors: BTreeMap<u32, u16>,
     pub floor_faces: BTreeMap<u32, [Option<u16>; 4]>,
+    pub ceilings: BTreeMap<u32, [Option<u16>; 4]>,
 }
 
 /// Resolves the visible building surfaces to their stored diffuse programs.
@@ -151,7 +155,7 @@ pub(super) fn inspect(
     package: &Package,
     lot: Tgi,
     spec: &LotSpec,
-    ground_level: u32,
+    _ground_level: u32,
     upper_edges: &[u32],
     stairs: &mut Stairs,
 ) -> Result<Bindings> {
@@ -174,7 +178,7 @@ pub(super) fn inspect(
     let presets: BTreeSet<_> = lot::parse_compositor_presets(&compositor_data)?
         .into_iter()
         .filter(|preset| {
-            !preset.material.is_empty()
+            (!preset.material.is_empty() || (preset.version, preset.flags) == (2, 2))
                 && preset
                     .references
                     .iter()
@@ -204,15 +208,24 @@ pub(super) fn inspect(
         });
     let [first, second, wall_presets] = wall_palettes;
     let (first, second, wall_presets) = (first?, second?, wall_presets?);
-    let wall_attributes =
-        lot::parse_wall_edge_attributes(&resource(package, key(lot, WALL_ATTRIBUTES))?)?;
-    let wall_program = |id| {
-        let (first, second, preset) = (first.get(&id)?, second.get(&id)?, wall_presets.get(&id)?);
+    let read_attributes = |group| -> Result<_> {
+        Ok(lot::parse_wall_edge_attributes(&resource(
+            package,
+            key(lot, group),
+        )?)?)
+    };
+    let wall_attributes = read_attributes(WALL_ATTRIBUTES)?;
+    let specular_attributes = read_attributes(WALL_SPECULAR_ATTRIBUTES)?;
+    let preset_attributes = read_attributes(WALL_PRESET_ATTRIBUTES)?;
+    let specular =
+        |ordinal| is_program(ordinal) || keys.keys.get(&ordinal).is_some_and(|k| k.type_id == 0);
+    let wall_program = |id, side: usize| {
+        let first = first.get(&wall_attributes.get(&id)?.sides[side])?;
+        let second = second.get(&specular_attributes.get(&id)?.sides[side])?;
+        let preset = wall_presets.get(&preset_attributes.get(&id)?.sides[side])?;
         let ordinal = first.key_ordinals[0];
-        (first.use_count == second.use_count
-            && first.use_count == preset.use_count
-            && is_program(ordinal)
-            && is_program(second.key_ordinals[0])
+        (is_program(ordinal)
+            && specular(second.key_ordinals[0])
             && is_preset(preset.key_ordinals[0]))
         .then_some(ordinal)
     };
@@ -221,23 +234,64 @@ pub(super) fn inspect(
         .iter()
         .map(|wall| wall.id)
         .chain(upper_edges.iter().copied())
-        .filter_map(|id| {
-            let attributes = wall_attributes.get(&id)?;
-            Some((id, attributes.sides.map(wall_program)))
-        })
+        .map(|id| (id, [wall_program(id, 0), wall_program(id, 1)]))
         .collect();
 
+    let optional = |kind, group| -> Result<_> {
+        let target = key(lot, (kind, group));
+        package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi == target && entry.has_stream())
+            .map(|entry| package.read(entry).map_err(Into::into))
+            .transpose()
+    };
+    let style_program = |[_, first, second, preset]: [u16; 4]| {
+        (is_program(first) && specular(second) && is_preset(preset)).then_some(first)
+    };
+    for (binding, table, mask) in [
+        (0x003b_166c, 0x003b_1255, 0),
+        (0x000d_22a0, 0x000d_2507, super::PLATFORM_WALL_ID),
+    ] {
+        let (Some(edges), Some(palette)) = (
+            optional(0x0a0c_e7a9, binding)?,
+            optional(0x0553_ead4, table)?,
+        ) else {
+            continue;
+        };
+        let palette = lot::parse_floor_finish_palette(&palette)?;
+        for (edge, index) in lot::parse_edge_finishes(&edges)? {
+            if let Some(program) = palette
+                .get(&index)
+                .and_then(|entry| style_program(entry.key_ordinals))
+            {
+                walls.insert(mask | edge, [Some(program); 2]);
+            }
+        }
+    }
     let floor_palette = floor_finish_palette(package, lot)?;
     let pattern_data = floor_pattern_data(package, lot)?;
     let patterns = lot::parse_floor_patterns(&pattern_data)?;
-    let floor_program = |id| {
-        let [_, first, second, preset] = floor_palette.get(&id)?.key_ordinals;
-        (is_program(first) && is_program(second) && is_preset(preset)).then_some(first)
-    };
+    let floor_program = |id| style_program(floor_palette.get(&id)?.key_ordinals);
+    let underside = optional(types::LOT_GRID, 0x0081_53da)?;
+    let underside = underside
+        .as_deref()
+        .map(lot::parse_floor_patterns)
+        .transpose()?;
+    let mut ceilings = BTreeMap::new();
     let mut floors = BTreeMap::new();
     let mut floor_faces = BTreeMap::new();
     for floor in &spec.floors {
         let [x, z] = floor.bounds.min;
+        if let Some(ids) = underside
+            .as_ref()
+            .and_then(|grid| grid.sample(floor.level, x, z))
+        {
+            let faces = ids.map(floor_program);
+            if faces.iter().any(Option::is_some) {
+                ceilings.insert(floor.id, faces);
+            }
+        }
         let Some(ids) = patterns.sample(floor.level, x, z) else {
             continue;
         };
@@ -245,7 +299,7 @@ pub(super) fn inspect(
             if let Some(ordinal) = floor_program(ids[0]) {
                 floors.insert(floor.id, ordinal);
             }
-        } else if floor.level == ground_level {
+        } else {
             floor_faces.insert(floor.id, ids.map(floor_program));
         }
     }
@@ -282,6 +336,7 @@ pub(super) fn inspect(
         .flat_map(|sides| sides.iter().flatten())
         .chain(floors.values())
         .chain(floor_faces.values().flatten().flatten())
+        .chain(ceilings.values().flatten().flatten())
         .copied()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -301,12 +356,14 @@ pub(super) fn inspect(
         faces.iter().any(Option::is_some)
     });
     Ok(Bindings {
+        stilts: super::stilts::read(package, lot, &keys.keys, recipe_for)?,
         wall_sides: walls.values().flatten().flatten().count(),
         floor_cells: floors.len() + floor_faces.len(),
         recipes,
         walls,
         floors,
         floor_faces,
+        ceilings,
     })
 }
 

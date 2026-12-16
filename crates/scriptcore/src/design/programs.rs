@@ -7,7 +7,7 @@ use std::{
 
 use oh_dbpf::Tgi;
 use oh_formats::{
-    character_materials::{parse_recipe, EmbeddedRecipe, Recipe},
+    character_materials::{encode_recipe, parse_recipe, EmbeddedRecipe, Recipe},
     types,
 };
 
@@ -17,16 +17,18 @@ use super::{fresh_key, images, materials::Texture, read_data};
 pub(super) struct Program {
     pub(super) key: Tgi,
     pub(super) recipe: Arc<Recipe>,
-    pub(super) bytes: Option<Arc<[u8]>>,
+    pub(super) bytes: Arc<[u8]>,
 }
 
 impl Program {
     fn parse(key: Tgi, data: &[u8]) -> Option<Self> {
-        Some(Self {
-            key,
-            recipe: Arc::new(parse_recipe(data).ok()?),
-            bytes: Some(data.into()),
-        })
+        let recipe = Arc::new(parse_recipe(data).ok()?);
+        let bytes = if recipe.version < 6 {
+            encode_recipe(&recipe).ok()?.into()
+        } else {
+            data.into()
+        };
+        Some(Self { key, recipe, bytes })
     }
 }
 
@@ -62,6 +64,7 @@ impl Programs {
         if bytes.is_empty() {
             return false;
         }
+        self.channels.remove(&id);
         let Some(program) = fresh_key(types::TXTC).and_then(|k| Program::parse(k, bytes)) else {
             return false;
         };
@@ -69,19 +72,51 @@ impl Programs {
         true
     }
 
+    pub(super) fn image(&mut self, hash: u32, key: Tgi) -> Option<()> {
+        use oh_formats::character_materials::{PropertyReference, Step};
+        let recipe = Recipe {
+            version: 8,
+            part_type: 4,
+            pattern_size: 0,
+            embedded: Vec::new(),
+            steps: vec![Step {
+                id: Some(0xa152_00b1),
+                references: vec![PropertyReference {
+                    property: 0xf6cc_8471,
+                    key: Some(key),
+                }],
+                parameters: Vec::new(),
+            }],
+        };
+        self.channels.insert(
+            hash,
+            Program {
+                key: fresh_key(types::TXTC)?,
+                bytes: encode_recipe(&recipe).ok()?.into(),
+                recipe: Arc::new(recipe),
+            },
+        );
+        Some(())
+    }
+
     pub(super) fn from_xml(xml: &[u16]) -> Option<Self> {
         let outputs =
             crate::sim_builder::apply_preset::design_programs(xml, || fresh_key(types::TXTF))?;
         let mut programs = Self::default();
-        for (id, fabric, recipe) in outputs {
+        for (id, fabric, mut recipe) in outputs {
+            // Object channels share the 4-bit material target used by saved
+            // lot recipes. Their nested fabrics retain their own part flags.
+            if fabric.is_none() && recipe.part_type == 0 {
+                recipe.part_type = 4;
+            }
             let key = match fabric {
                 Some(key) => key,
                 None => fresh_key(types::TXTC)?,
             };
             let program = Program {
                 key,
+                bytes: encode_recipe(&recipe).ok()?.into(),
                 recipe: Arc::new(recipe),
-                bytes: None,
             };
             if fabric.is_some() {
                 programs.keys.insert(id, key);
@@ -131,9 +166,14 @@ impl Programs {
         Some(())
     }
 
-    pub(super) fn render(&self, program: &Program) -> Option<Arc<Texture>> {
+    pub(super) fn resolved(&self, program: &Program) -> Option<Recipe> {
         let mut recipe = program.recipe.as_ref().clone();
         self.resolve(&mut recipe, 0, &mut 256)?;
+        Some(recipe)
+    }
+
+    pub(super) fn render(&self, program: &Program) -> Option<Arc<Texture>> {
+        let recipe = self.resolved(program)?;
         let raster =
             images::render(&recipe, None).or_else(|| images::render(&recipe, Some([1024; 2])))?;
         Some(Arc::new(Texture {

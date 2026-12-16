@@ -465,6 +465,18 @@ impl LotObjects {
         }
     }
 
+    pub(super) fn scale_stilts(&mut self, scales: &BTreeMap<u32, f32>) {
+        if scales.is_empty() {
+            return;
+        }
+        for placement in &mut self.placements {
+            if let Some(&factor) = scales.get(&placement.id) {
+                placement.transform = placement.transform.with_vertical_scale(factor);
+                placement.scale *= factor.max(1.);
+            }
+        }
+    }
+
     pub(super) fn bind_native_ids(&mut self, ids: &BTreeMap<u32, u64>, hideable: &BTreeSet<u32>) {
         for placement in &mut self.placements {
             placement.native_id = ids.get(&placement.id).copied();

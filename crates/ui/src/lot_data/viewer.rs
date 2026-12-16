@@ -720,7 +720,9 @@ fn prepare_open_lot(
         houseboat = parts.houseboat;
         world_origin = Some(parts.origin);
         object_appearance = parts.object_appearance;
-        finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
+        let mut bindings = parts.finishes;
+        let stilts = std::mem::take(&mut bindings.stilts);
+        finishes = installed::apply_surface_finishes(&mut lot, bindings, parts.ground_floors);
         wall_heights = parts.wall_heights;
         wall_geometry = parts.wall_geometry;
         if let Some(ground) = parts.world_ground {
@@ -739,6 +741,7 @@ fn prepare_open_lot(
         }
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
         structure_issues.extend(parts.stairs.apply(&mut lot, &vfs, &mut object_appearance));
+        structure_issues.extend(stilts.apply(&mut lot, &vfs, &mut object_appearance));
         lot_lighting_lowest_level = parts.lowest_level;
         terrain_openings = parts.terrain_openings;
         lot_lighting_display_level = parts.display_level;
@@ -1323,6 +1326,7 @@ fn prepare_open_lot(
     objects.set_world_heading(world_heading.unwrap_or_default());
     objects.bind_native_ids(&object_appearance.native_ids, &object_appearance.hideable);
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
+    objects.scale_stilts(&object_appearance.stilt_scale);
     objects.set_wall_objects(on_wall);
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
@@ -1350,6 +1354,7 @@ fn prepare_open_lot(
                 &object_appearance.diffuse,
                 &object_appearance.plant_models,
             );
+            objects.scale_stilts(&object_appearance.stilt_scale);
             let target = SceneProbe::new(device, preview, 64)?;
             object_gpu.reserve_scene_probe(target.resident_bytes())?;
             Ok(ExteriorProbe {
@@ -1452,6 +1457,7 @@ fn prepare_open_lot(
             active: Vec::new(),
             built: 0,
             stairs: object_appearance.stair_parts,
+            stilts: object_appearance.stilt_parts,
         }),
         objects,
         assets,

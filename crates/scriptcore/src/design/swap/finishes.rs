@@ -19,7 +19,7 @@ use crate::design::{
 #[derive(Clone)]
 struct Finish {
     product: Tgi,
-    material: Arc<Material>,
+    material: Option<Arc<Material>>,
 }
 
 type Map = BTreeMap<Target, Finish>;
@@ -41,7 +41,7 @@ pub(crate) fn snapshot(lot: u64, previous: u64) -> (u64, Vec<SurfaceMaterialV1>)
         .iter()
         .filter(|(t, _)| t.lot == lot)
         .map(|(target, finish)| {
-            let key = finish.material.diffuse.key;
+            let key = finish.material.as_ref().map_or(EMPTY, |m| m.diffuse.key);
             let mut row = SurfaceMaterialV1 {
                 instance: key.instance,
                 group: key.group,
@@ -50,6 +50,7 @@ pub(crate) fn snapshot(lot: u64, previous: u64) -> (u64, Vec<SurfaceMaterialV1>)
                 ..Default::default()
             };
             match target.piece {
+                Piece::Stilts { group } => row.edge = group,
                 Piece::Tile {
                     layer,
                     tile: [x, z],
@@ -95,14 +96,21 @@ pub(crate) fn has_finish(target: Target) -> bool {
 }
 
 pub(crate) fn finish_key(target: Target) -> Option<Tgi> {
-    Some(surfaces().get(&target)?.material.key)
+    Some(
+        surfaces()
+            .get(&target)?
+            .material
+            .as_ref()
+            .map_or(EMPTY, |m| m.key),
+    )
 }
 
 pub(crate) fn pick(kind: u32, point: [f32; 3]) -> Option<(Tgi, Tgi, Option<Vec<u16>>)> {
     let source = geometry::locate(kind, point, false, false)?;
     if let Some(finish) = surfaces().get(&source.target).cloned() {
-        let xml = (!finish.material.xml.is_empty()).then(|| finish.material.xml.to_vec());
-        return Some((finish.product, finish.material.key, xml));
+        let material = finish.material?;
+        let xml = (!material.xml.is_empty()).then(|| material.xml.to_vec());
+        return Some((finish.product, material.key, xml));
     }
     let xml = source
         .xml()
@@ -113,15 +121,17 @@ pub(crate) fn pick(kind: u32, point: [f32; 3]) -> Option<(Tgi, Tgi, Option<Vec<u
 pub(in crate::design) fn applied(key: Tgi) -> Option<Arc<Material>> {
     surfaces()
         .values()
-        .find(|v| v.material.key == key)
-        .map(|v| v.material.clone())
+        .filter_map(|v| v.material.as_ref())
+        .find(|v| v.key == key)
+        .cloned()
 }
 
 pub(in crate::design) fn texture(key: Tgi) -> Option<Arc<Texture>> {
     surfaces()
         .values()
-        .find(|v| v.material.diffuse.key == key)
-        .map(|v| v.material.diffuse.clone())
+        .filter_map(|v| v.material.as_ref())
+        .find(|v| v.diffuse.key == key)
+        .map(|v| v.diffuse.clone())
 }
 
 pub(crate) fn has_floor_changes(lot: u64) -> bool {
@@ -138,8 +148,7 @@ pub(crate) fn floor_product(lot: u64, layer: u32, tile: [i32; 2], sector: usize)
             sector,
         },
     };
-    let product = surfaces().get(&target)?.product;
-    (product != EMPTY).then_some(product)
+    Some(surfaces().get(&target)?.product)
 }
 
 pub(crate) fn wall_product(lot: u64, edge: u32, side: usize) -> Option<Tgi> {
@@ -148,8 +157,7 @@ pub(crate) fn wall_product(lot: u64, edge: u32, side: usize) -> Option<Tgi> {
         kind: 3,
         piece: Piece::Edge { edge, side },
     };
-    let product = surfaces().get(&target)?.product;
-    (product != EMPTY).then_some(product)
+    Some(surfaces().get(&target)?.product)
 }
 
 struct Edit {
@@ -238,7 +246,7 @@ impl FinishChange {
 pub(super) fn commit(
     source: Source,
     product: Option<Tgi>,
-    material: Arc<Material>,
+    material: Option<Arc<Material>>,
 ) -> Option<FinishChange> {
     let mut edits = BTreeMap::new();
     {
@@ -248,7 +256,15 @@ pub(super) fn commit(
             let product = product
                 .or_else(|| before.map(|v| v.product))
                 .unwrap_or(source.product);
-            if before.is_some_and(|v| v.product == product && v.material.key == material.key) {
+            if (before.is_none()
+                && material.is_none()
+                && source.product == EMPTY
+                && source.preset == EMPTY)
+                || before.is_some_and(|v| {
+                    v.product == product
+                        && v.material.as_ref().map(|m| m.key) == material.as_ref().map(|m| m.key)
+                })
+            {
                 continue;
             }
             let after = Finish {
@@ -301,15 +317,21 @@ pub(crate) fn preset(kind: u32, product: Tgi, preset_id: u32) -> Option<PaintPre
     Some(([product, EMPTY, EMPTY], Some(xml)))
 }
 
-pub(in crate::design) fn saved() -> Vec<(Target, Tgi, Arc<Material>)> {
+pub(in crate::design) fn saved() -> Vec<(Target, Tgi, Option<Arc<Material>>)> {
     surfaces()
         .iter()
         .map(|(&target, finish)| (target, finish.product, finish.material.clone()))
         .collect()
 }
 
-fn paint_material(kind: u32, keys: [Tgi; 3], xml: Option<Vec<u16>>) -> Option<Arc<Material>> {
+fn paint_material(kind: u32, keys: [Tgi; 3], xml: Option<Vec<u16>>) -> Option<Finish> {
     let [product, diffuse, specular] = keys;
+    if matches!(kind, 2 | 3 | 8) && keys == [EMPTY; 3] && xml.is_none() {
+        return Some(Finish {
+            product,
+            material: None,
+        });
+    }
     if !matches!(kind, 2 | 3 | 8) || product.type_id != catalog_wall::FINISH_TYPE {
         return None;
     }
@@ -327,7 +349,10 @@ fn paint_material(kind: u32, keys: [Tgi; 3], xml: Option<Vec<u16>>) -> Option<Ar
             preset(kind, product, u32::MAX)?.1
         })
         .unwrap_or_default();
-    Some(Arc::new(Material::paint(xml, [diffuse, specular])?))
+    Some(Finish {
+        product,
+        material: Some(Arc::new(Material::paint(xml, [diffuse, specular])?)),
+    })
 }
 
 pub(crate) fn paint(
@@ -343,7 +368,7 @@ pub(crate) fn paint(
     let Some(material) = paint_material(kind, keys, xml) else {
         return false;
     };
-    let Some(change) = commit(source, Some(keys[0]), material) else {
+    let Some(change) = commit(source, Some(keys[0]), material.material) else {
         return false;
     };
     crate::user_tools::submit_finish(change);
@@ -372,13 +397,7 @@ pub(crate) fn apply_blueprint(faces: Vec<BlueprintFace>) -> Option<FinishChange>
             }
         };
         for target in source.targets {
-            painted.insert(
-                target,
-                Finish {
-                    product: keys[0],
-                    material: Arc::clone(material),
-                },
-            );
+            painted.insert(target, material.clone());
         }
     }
     let lot = owner?;
@@ -430,7 +449,7 @@ mod tests {
         .unwrap();
         Finish {
             product: EMPTY,
-            material: Arc::new(material),
+            material: Some(Arc::new(material)),
         }
     }
 
@@ -456,9 +475,20 @@ mod tests {
         drag.extend(change(2, 3));
         let edit = &drag.edits[&target];
         assert_eq!(
-            edit.before.as_ref().unwrap().material.diffuse.key.instance,
+            edit.before
+                .as_ref()
+                .unwrap()
+                .material
+                .as_ref()
+                .unwrap()
+                .diffuse
+                .key
+                .instance,
             1
         );
-        assert_eq!(edit.after.material.diffuse.key.instance, 3);
+        assert_eq!(
+            edit.after.material.as_ref().unwrap().diffuse.key.instance,
+            3
+        );
     }
 }

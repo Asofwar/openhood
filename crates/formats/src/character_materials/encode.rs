@@ -26,7 +26,11 @@ fn index(keys: &mut Vec<Tgi>, key: Option<Tgi>) -> Result<u8, Error> {
     Ok(slot)
 }
 
-fn step(bytes: &mut Vec<u8>, keys: &mut Vec<Tgi>, step: &Step) -> Result<(), Error> {
+fn write_step<const N: usize>(
+    bytes: &mut Vec<u8>,
+    step: &Step,
+    mut ordinal: impl FnMut(Option<Tgi>) -> Result<[u8; N], Error>,
+) -> Result<(), Error> {
     if let Some(id) = step.id {
         bytes.extend(OPERATION.to_le_bytes());
         bytes.extend([0, 7]);
@@ -52,12 +56,26 @@ fn step(bytes: &mut Vec<u8>, keys: &mut Vec<Tgi>, step: &Step) -> Result<(), Err
             return Err(Error::Invalid("TXTC reference name"));
         }
         bytes.extend(reference.property.to_le_bytes());
-        bytes.extend([0, 12, index(keys, reference.key)?]);
+        bytes.extend([0, 12]);
+        bytes.extend(ordinal(reference.key)?);
     }
     bytes.extend(0u32.to_le_bytes());
     Ok(())
 }
 
+/// Write a rule in the wall/floor compositor's external u16 index space.
+pub fn encode_lot_step(
+    step: &Step,
+    mut ordinal: impl FnMut(Option<Tgi>) -> Option<u16>,
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    write_step(&mut bytes, step, |key| {
+        Ok(ordinal(key)
+            .ok_or(Error::Invalid("lot compositor key"))?
+            .to_le_bytes())
+    })?;
+    Ok(bytes)
+}
 fn set_size(bytes: &mut [u8], slot: usize) -> Result<(), Error> {
     let end = slot + 4;
     let size = u32::try_from(bytes.len() - end).map_err(|_| Error::Invalid("TXTC body size"))?;
@@ -97,7 +115,7 @@ fn write(
     bytes.extend((recipe.steps.len() as u32).to_le_bytes());
     bytes.push(0);
     for op in &recipe.steps {
-        step(bytes, keys, op)?;
+        write_step(bytes, op, |key| Ok([index(keys, key)?]))?;
     }
     set_size(bytes, body_size)?;
     if depth == 0 {
@@ -188,5 +206,60 @@ mod tests {
         assert!(encode_recipe(&recipe).is_err());
         recipe.steps[0].references.pop();
         assert!(encode_recipe(&recipe).is_ok());
+    }
+
+    #[test]
+    fn programs_keep_nested_and_null_references_in_a_single_table() {
+        let key = Tgi {
+            type_id: crate::types::TXTF,
+            group: 3,
+            instance: 7,
+        };
+        let nested_key = Tgi {
+            type_id: crate::types::DDS,
+            instance: 99,
+            ..key
+        };
+        let recipe = |key| Recipe {
+            version: 8,
+            pattern_size: 0,
+            part_type: 4,
+            embedded: Vec::new(),
+            steps: vec![Step {
+                id: Some(11),
+                references: vec![
+                    PropertyReference {
+                        property: 4,
+                        key: Some(key),
+                    },
+                    PropertyReference {
+                        property: 5,
+                        key: None,
+                    },
+                ],
+                parameters: vec![StepParameter {
+                    property: 7,
+                    encoding: 13,
+                    value: vec![1, 2, 3],
+                }],
+            }],
+        };
+        let mut outer = recipe(key);
+        outer.embedded.push(EmbeddedRecipe {
+            key: Some(key),
+            recipe: recipe(nested_key),
+        });
+        let encoded = encode_recipe(&outer).unwrap();
+        let result = parse_recipe(&encoded).unwrap();
+        assert_eq!(result.steps[0].references[0].key, Some(key));
+        assert_eq!(result.steps[0].references[1].key, None);
+        assert_eq!(
+            result.embedded[0].recipe.steps[0].references[0].key,
+            Some(nested_key)
+        );
+        assert_eq!(
+            result.embedded[0].recipe.steps[0].parameters[0].value,
+            [1, 2, 3]
+        );
     }
 }

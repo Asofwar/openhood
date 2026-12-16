@@ -36,6 +36,23 @@ pub fn preset_section(kind: u32) -> Option<u32> {
 pub fn product(kind: u32, data: &[u8]) -> Result<Object, Error> {
     read(kind, data, None, None)
 }
+
+/// The catalog's stilted foundation variants each use one visual proxy.
+/// Other entries in the table belong to presets, walls and floor finishes.
+pub fn stilt_proxy(data: &[u8]) -> Result<Tgi, Error> {
+    let (version, mut body, keys) = super::keyed(data, false)?;
+    if version < 4 || !matches!(body.word()?, 7..=9) {
+        return Err(Error::Invalid("stilted foundation catalog kind"));
+    }
+    let mut links = keys.into_iter().filter(|key| key.type_id == types::VPXY);
+    let link = links
+        .next()
+        .ok_or(Error::Invalid("missing stilt model proxy"))?;
+    if links.next().is_some() {
+        return Err(Error::Invalid("ambiguous stilt model proxy"));
+    }
+    Ok(link)
+}
 pub fn presets_xml(kind: u32, data: &[u8]) -> Result<Vec<PresetXml>, Error> {
     let mut designs = Vec::new();
     read(kind, data, Some(&mut designs), None)?;

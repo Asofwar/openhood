@@ -34,9 +34,17 @@ fn transform_vertex(
     uv: vec2<f32>, secondary_uv: vec2<f32>, billboard: vec2<f32>,
 ) -> VertexOutput {
     let world = position_scale.xyz + position_scale.w * rotate_y(position, sin_cos);
+    var world_normal = rotate_y(normal, sin_cos);
+    let horizontal_squared = dot(sin_cos, sin_cos);
+    // A vertically scaled post uses reciprocal horizontal coefficients.
+    // Apply the inverse transpose for its normals, preserving zero vectors.
+    if abs(horizontal_squared - 1.0) > 0.00001 && dot(normal, normal) > 0.0 {
+        world_normal.y *= horizontal_squared;
+        world_normal = normalize(world_normal);
+    }
     return VertexOutput(
         view_projection * vec4<f32>(world, 1.0),
-        rotate_y(normal, sin_cos),
+        world_normal,
         uv,
         world,
         secondary_uv,

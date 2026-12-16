@@ -19,6 +19,7 @@ pub(super) struct Building {
     pub(super) revision: u64,
     pub(super) active: Vec<SurfaceMaterial>,
     pub(super) built: u64,
+    pub(super) stilts: BTreeMap<u32, u32>,
     pub(super) stairs: BTreeMap<u32, (u64, Option<u32>)>,
 }
 
@@ -89,7 +90,7 @@ fn update_tile(
                 && floor.bounds.max == [x + 1, z + 1]
         })
         .or_else(|| {
-            if row.kind == 2 && row.layer == ground {
+            if row.kind == 2 && row.layer == ground && row.diffuse.type_id != 0 {
                 add_ground_cell(lot, row.layer, [x, z], floors, material)
             } else {
                 None
@@ -100,10 +101,11 @@ fn update_tile(
     };
     let floor = &lot.floors[index];
     let detail = floors.entry(floor.id).or_default();
+    let painted = (row.diffuse.type_id != 0).then_some(material);
     if row.kind == 8 {
-        detail.ceiling[row.side as usize] = Some(material);
+        detail.ceiling[row.side as usize] = painted;
     } else {
-        detail.sectors.get_or_insert([Some(floor.material); 4])[row.side as usize] = Some(material);
+        detail.sectors.get_or_insert([Some(floor.material); 4])[row.side as usize] = painted;
     }
 }
 
@@ -117,21 +119,14 @@ fn update_wall(lot: &LotSpec, walls: &mut Walls, row: SurfaceMaterial, material:
         return;
     };
     if row.kind == 3 {
-        walls.entry(id).or_insert([wall.material; 2])[row.side as usize] = material;
+        walls.entry(id).or_insert([wall.material; 2])[row.side as usize] =
+            if row.diffuse.type_id == 0 {
+                wall.material
+            } else {
+                material
+            };
     } else {
         walls.insert(id, [material; 2]);
-    }
-}
-
-fn update_foundation(lot: &LotSpec, walls: &mut Walls, row: SurfaceMaterial, material: u32) {
-    let [x, z] = row.tile;
-    let ends = [[x, z], [x + 1, z], [x + 1, z + 1], [x, z + 1]];
-    let a = ends[row.side as usize].map(|axis| axis as u32);
-    let b = ends[(row.side as usize + 1) % 4].map(|axis| axis as u32);
-    for wall in lot.walls.iter().filter(|w| {
-        w.level == row.layer && ((w.from == a && w.to == b) || (w.from == b && w.to == a))
-    }) {
-        walls.insert(wall.id, [material; 2]);
     }
 }
 
@@ -166,6 +161,11 @@ impl OpenLot {
                 )
             })
             .collect();
+        let stilts: BTreeMap<_, _> = rows
+            .iter()
+            .filter(|row| row.kind == 9)
+            .map(|row| (row.edge, row.diffuse))
+            .collect();
         let stairs = self.objects.design_stairs();
         stairs.clear();
         stairs.extend(
@@ -174,12 +174,18 @@ impl OpenLot {
                 .iter()
                 .filter_map(|(&id, part)| Some((id, *styles.get(part)?))),
         );
+        stairs.extend(
+            building
+                .stilts
+                .iter()
+                .filter_map(|(&id, group)| Some((id, *stilts.get(group)?))),
+        );
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.design_stairs().clone_from(stairs);
             probe.requested_at = None;
         }
         rows.retain(|row| match row.kind {
-            2 | 8 | 9 => row.side < 4,
+            2 | 8 => row.side < 4,
             3 => row.side < 2,
             4 | 7 => true,
             _ => false,
@@ -205,24 +211,27 @@ impl OpenLot {
         let mut ids = BTreeMap::new();
         let mut highest = lot.materials.iter().map(|m| m.id).max().unwrap_or(0);
         for &row in &rows {
-            let material = match ids.entry(row.diffuse) {
-                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    highest = highest
-                        .checked_add(1)
-                        .context("building material ID overflow")?;
-                    lot.materials.push(MaterialSpec {
-                        id: highest,
-                        color: [128, 128, 128, 255],
-                        texture: Some(AssetKey(row.diffuse)),
-                    });
-                    *entry.insert(highest)
+            let material = if row.diffuse.type_id == 0 {
+                0
+            } else {
+                match ids.entry(row.diffuse) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        highest = highest
+                            .checked_add(1)
+                            .context("building material ID overflow")?;
+                        lot.materials.push(MaterialSpec {
+                            id: highest,
+                            color: [128, 128, 128, 255],
+                            texture: Some(AssetKey(row.diffuse)),
+                        });
+                        *entry.insert(highest)
+                    }
                 }
             };
             match row.kind {
                 2 | 8 => update_tile(&mut lot, &mut floors, row, material, ground),
                 3 | 4 | 7 => update_wall(&lot, &mut walls, row, material),
-                9 => update_foundation(&lot, &mut walls, row, material),
                 _ => (),
             }
         }
