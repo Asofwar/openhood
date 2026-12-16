@@ -58,7 +58,7 @@ impl Drop for SavedWorldMount {
 
 #[cfg(native_stubs)]
 impl SavedWorldMount {
-    /// Retain only indexed memory photographs. Decoding runs on first access.
+    /// Retain travel resources by key. Decoding runs on first access.
     pub(crate) fn add_travel_photos(&self, package: Arc<Package>) -> Result<()> {
         let mut mounted = SAVED_WORLD
             .lock()
@@ -67,7 +67,9 @@ impl SavedWorldMount {
             .as_mut()
             .context("no active world for travel photos")?;
         for (index, entry) in package.entries().iter().enumerate() {
-            if crate::photo_resource::is_photo(&entry.tgi)
+            if (crate::photo_resource::is_photo(&entry.tgi)
+                || crate::recording::is_video(&entry.tgi)
+                || crate::sculpture::is_sculpture(&entry.tgi))
                 && entry.has_stream()
                 && !world.entries.contains_key(&entry.tgi)
             {

@@ -574,6 +574,7 @@ impl InstanceDraw {
 }
 
 /// Color and depth attachments for the model viewport.
+#[derive(Clone)]
 pub struct RenderTarget {
     pub color: TextureView,
     depth: TextureView,

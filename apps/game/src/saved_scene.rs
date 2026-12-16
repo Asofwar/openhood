@@ -52,6 +52,7 @@ mod particles;
 mod photo;
 mod photo_queue;
 mod pick;
+mod recording;
 mod sims;
 mod window;
 
@@ -97,6 +98,7 @@ struct LiveSceneSources {
     publish_coverage: unsafe extern "system" fn(u64, *const u64, usize),
     scene_draw: extern "system" fn() -> i32,
     debug_lines: oh_scriptcore::debug_frame::VisitDebugFrameV1,
+    present_recording: oh_scriptcore::recording_frame::PresentSceneV1,
     sims: sims::Source,
     heads: sims::private::Source,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
@@ -182,6 +184,7 @@ impl LiveSceneSources {
             // SAFETY: the getter and publisher are versioned exports of the same DLL.
             coverage_epoch: *unsafe { library.get(b"oh_coverage_epoch_v1\0") }?,
             publish_coverage: *unsafe { library.get(b"oh_publish_coverage_v1\0") }?,
+            present_recording: recording::load_present(library)?,
             sims: sims::load(library)?,
             heads: sims::private::load(library)?,
             // SAFETY: the scene library exposes a synchronous scalar query.
@@ -265,6 +268,7 @@ pub(super) struct SavedSceneBinding {
     detail_status_setter: SetSceneMonitor,
     detail_priority_setter: SetLotDetailCallback,
     _worker: SavedSceneWorker,
+    _recording: recording::Binding,
     // Join the worker before releasing its native function pointers.
     library: Arc<libloading::Library>,
 }
@@ -330,6 +334,7 @@ impl SavedSceneBinding {
         let set_group_portrait =
             *unsafe { library.get::<SetGroupPortraitProducerV1>(SET_GROUP_PORTRAIT_PRODUCER_V1) }
                 .context("find the group portrait registration export")?;
+        let recording = recording::Binding::attach(&library)?;
         let worker = SavedSceneWorker::start(game, save, Some(sources), spatial_readiness)?;
         let mut requests = REQUESTS
             .lock()
@@ -390,6 +395,7 @@ impl SavedSceneBinding {
             detail_priority_setter,
             library: Arc::new(library),
             _worker: worker,
+            _recording: recording,
         })
     }
 }
@@ -905,6 +911,7 @@ struct SavedSceneRenderer {
     preview: PreviewRenderer,
     renderer: SceneRenderer,
     target: RenderTarget,
+    detail_target: Option<RenderTarget>,
     lots: BTreeMap<u64, (u64, OpenLot, sims::Scene)>,
     live_shadows: Option<bool>,
     particles: particles::SceneParticles,
@@ -937,6 +944,7 @@ impl SavedSceneRenderer {
             preview,
             renderer,
             target,
+            detail_target: None,
             lots: BTreeMap::new(),
             live_shadows: None,
             particles: Default::default(),
@@ -1082,6 +1090,7 @@ impl SavedSceneRenderer {
                 .transpose()?
                 .unwrap_or_default(),
         )?;
+        let has_ui = viewport.is_some();
         let (target, camera, view) = if let Some(viewport) = &mut viewport {
             viewport.prepare(lot, frame, focus)?
         } else {
@@ -1096,7 +1105,16 @@ impl SavedSceneRenderer {
                     .with_projection_offset(frame.projection_offset)?,
                 None => lot.start.view(self.target.size)?,
             };
-            (&self.target, camera, BuildingView::Exterior)
+            // Untimed detail scans must not overwrite the last displayed
+            // offscreen texture while a scripted image request is pending.
+            let target = if matches!(live, Some((_, Some(_)))) {
+                &self.target
+            } else {
+                &*self
+                    .detail_target
+                    .get_or_insert_with(|| RenderTarget::new(&self.device, FRAME_SIZE))
+            };
+            (target, camera, BuildingView::Exterior)
         };
         let wall_focus = live.and_then(|(sources, _)| {
             cutaway_point(
@@ -1168,6 +1186,15 @@ impl SavedSceneRenderer {
             let words = lot.object_coverage()?;
             // SAFETY: the synchronous publisher copies these words before returning.
             unsafe { publish(epoch, words.as_ptr(), words.len()) };
+        }
+        if let Some((sources, Some(_))) = live {
+            recording::present(
+                sources.present_recording,
+                &self.device,
+                &self.queue,
+                target,
+                has_ui,
+            );
         }
         if let Some(request) = pick {
             request.publish(lot.picked()?)?;

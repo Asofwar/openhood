@@ -138,6 +138,8 @@ namespace OpenHood.Compat
                 AdjustArrayParameter(module, "ScriptCore.World", "World_SetGameObjTuningDataImpl", 2, 1,
                     "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
                 AdjustStringReturns(module, "ScriptCore.AutomationUtils", 0, "Automation_GetNextScript");
+                AdjustStringReturns(module, "ScriptCore.VideoRecorder", 0,
+                    "VideoRecorder_GetLastPath", "VideoRecorder_GetLastSnapshotPath");
                 AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_CreateHostMySimInvite", 14, 10,
                     "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
                 AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_CreateHostMySimInvite", 14, 11,

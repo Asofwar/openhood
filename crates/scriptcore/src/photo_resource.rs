@@ -19,7 +19,7 @@ pub(crate) fn is_photo(key: &Tgi) -> bool {
 /// World_DeleteTravelDBResource accepts a managed key and returns a one-byte boolean.
 pub(crate) fn delete(bytes: [u8; 16]) -> i8 {
     let key = crate::resources::managed_key(bytes);
-    if is_photo(&key) {
+    if is_photo(&key) || crate::recording::is_video(&key) {
         return i8::from(save_resource_scope::delete_photo(&key));
     }
     if bytes != [0; 16] {

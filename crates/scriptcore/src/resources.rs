@@ -629,7 +629,11 @@ pub(crate) fn installed_resource_exists(key: &Tgi) -> Option<bool> {
 
 /// The UI can also load memory images before any save is written.
 pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
-    if crate::photo_resource::is_photo(key) && save_resource_scope::contains(key) {
+    if (crate::photo_resource::is_photo(key)
+        || crate::recording::is_video(key)
+        || crate::sculpture::is_sculpture(key))
+        && save_resource_scope::contains(key)
+    {
         return Some(true);
     }
     installed_resource_exists(key)

@@ -19,6 +19,7 @@ pub mod model_frame;
 pub mod parallel;
 pub mod particle_frame;
 pub mod photo_frame;
+pub mod recording_frame;
 pub mod saved_camera;
 pub mod scene_pick;
 pub mod sim_frame;
@@ -28,6 +29,10 @@ pub mod ui_image_frame;
 
 #[cfg(any(native_stubs, test))]
 mod random;
+
+#[cfg(any(native_stubs, test))]
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+mod recording;
 
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

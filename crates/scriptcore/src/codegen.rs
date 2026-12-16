@@ -173,6 +173,11 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastPath")
+                    | (
+                        "ScriptCore.VideoRecorder",
+                        "VideoRecorder_GetLastSnapshotPath"
+                    )
                     | ("ScriptCore.AutomationUtils", "Automation_GetNextScript")
                     | ("ScriptCore.World", "World_GetObjectScreenCoverageData")
                     | (
@@ -711,6 +716,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.AutomationUtils", "Automation_TakeSnapShot") => (Void, &[AbiKind::WideString], "crate::recording::automation_snapshot(unsafe { crate::native::wide_path(_arg0) })"),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastPath") => (Pointer, &[], "crate::recording::path(false)"),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastSnapshotPath") => (Pointer, &[], "crate::recording::path(true)"),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_SetFileName") => (Void, &[AbiKind::WideString], "crate::recording::set_name(unsafe { crate::native::wide_path(_arg0) }, false)"),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_SetSnapshotFileName") => (Void, &[AbiKind::WideString], "crate::recording::set_name(unsafe { crate::native::wide_path(_arg0) }, true)"),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_TakeSnapshot") => (Void, &[], "crate::recording::snapshot(false)"),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_TakeSnapshotWithUI") => (Void, &[], "crate::recording::snapshot(true)"),
             ("ScriptCore.AutomationUtils", "Automation_EnableNetworkListening") => (Scalar("i8"), &[], "crate::automation::enable()"),
             ("ScriptCore.AutomationUtils", "Automation_GetNextScript") => (Pointer, &[], "crate::automation::next_script()"),
             ("ScriptCore.AutomationUtils", "Automation_SetFailureExitCode") => (Void, &[Scalar("i32")], "crate::automation::failure(_arg0)"),

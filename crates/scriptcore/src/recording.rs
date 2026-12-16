@@ -1,0 +1,208 @@
+//! ScriptCore's shared scene image, explicitly requested stills and video recorder.
+mod output;
+mod profile;
+#[allow(unsafe_code)]
+mod source;
+
+#[cfg(native_stubs)]
+use std::ffi::OsString;
+use std::{
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
+};
+
+/// Return the most recent completed scene without any interface elements.
+pub(crate) fn scene_frame() -> Option<Arc<Frame>> {
+    source::scene_frame()
+}
+
+/// Tightly packed top-down RGBA8 without row padding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Frame {
+    fn rgb(&self) -> Vec<u8> {
+        self.rgba
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect()
+    }
+}
+
+const VIDEO_TYPE: u32 = 0x0b2c_b440;
+const VIDEO_GROUP: u32 = 0x00cc_b050;
+
+pub(crate) fn is_video(key: &oh_dbpf::Tgi) -> bool {
+    key.type_id == VIDEO_TYPE && key.group == VIDEO_GROUP
+}
+
+#[derive(Default)]
+struct Requests {
+    scene: Vec<PathBuf>,
+    ui: Vec<PathBuf>,
+    skip_flash: bool,
+    viewport: Option<(u64, Vec<PathBuf>)>,
+    next: u64,
+}
+
+impl Requests {
+    fn push(&mut self, path: PathBuf, with_ui: bool) {
+        if with_ui {
+            self.ui.push(path)
+        } else {
+            self.scene.push(path)
+        }
+        self.skip_flash = true;
+    }
+
+    fn scene(&mut self, has_ui: bool) -> Vec<PathBuf> {
+        let mut paths = std::mem::take(&mut self.scene);
+        if !has_ui {
+            paths.append(&mut self.ui);
+            self.skip_flash = false;
+        }
+        paths
+    }
+
+    fn request_viewport(&mut self) -> u64 {
+        self.skip_flash = false;
+        if self.viewport.is_some() || self.ui.is_empty() {
+            return 0;
+        }
+        self.next = self.next.wrapping_add(1).max(1);
+        self.viewport = Some((self.next, std::mem::take(&mut self.ui)));
+        self.next
+    }
+
+    fn complete(&mut self, ticket: u64) -> Option<Vec<PathBuf>> {
+        self.viewport
+            .take_if(|(id, _)| *id == ticket)
+            .map(|(_, paths)| paths)
+    }
+}
+
+#[derive(Default)]
+struct Recorder {
+    requests: Requests,
+    names: [Option<String>; 2],
+    last: [Option<PathBuf>; 2],
+    settings: Option<profile::Settings>,
+}
+
+fn recorder() -> MutexGuard<'static, Recorder> {
+    static RECORDER: LazyLock<Mutex<Recorder>> = LazyLock::new(Default::default);
+    RECORDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(native_stubs)]
+impl Recorder {
+    fn destination(&self, snapshot: bool) -> anyhow::Result<PathBuf> {
+        let name = self.names[usize::from(snapshot)]
+            .as_deref()
+            .unwrap_or(if snapshot { "Screenshot" } else { "Video" });
+        let ext = if snapshot {
+            "jpg"
+        } else if self.settings().flv() {
+            "flv"
+        } else {
+            "avi"
+        };
+        output::requested(snapshot, name, ext)
+    }
+
+    fn settings(&self) -> profile::Settings {
+        self.settings.unwrap_or(profile::Settings::OFFLINE)
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn set_name(value: Option<OsString>, snapshot: bool) {
+    let mut state = recorder();
+    let index = usize::from(snapshot);
+    state.names[index] =
+        value.map(|text| output::name(&text, if snapshot { "Screenshot" } else { "Video" }));
+    match state.destination(snapshot) {
+        Ok(path) => state.last[index] = Some(path),
+        Err(error) => eprintln!("Cannot select recording path: {error:#}"),
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn path(snapshot: bool) -> *mut std::ffi::c_void {
+    use std::os::windows::ffi::OsStrExt;
+    let state = recorder();
+    let value = state.last[usize::from(snapshot)]
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    crate::resources::game_paths::native_path(Some(value.as_os_str().encode_wide().collect()))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn snapshot(with_ui: bool) {
+    let mut state = recorder();
+    match state.destination(true) {
+        Ok(path) => {
+            state.last[1] = Some(path.clone());
+            state.requests.push(path, with_ui);
+        }
+        Err(error) => eprintln!("Cannot request snapshot: {error:#}"),
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn automation_snapshot(value: Option<OsString>) {
+    let Some(value) = value else { return };
+    match output::automation(&value) {
+        Ok(path) => {
+            let mut state = recorder();
+            state.last[1] = Some(path.clone());
+            state.requests.push(path, true);
+        }
+        Err(error) => eprintln!("Cannot request automation snapshot: {error:#}"),
+    }
+}
+
+/// The paint procedure defers its flash until the requested frame is captured.
+pub(crate) fn camera_flash() -> bool {
+    std::mem::take(&mut recorder().requests.skip_flash)
+}
+
+fn capture(paths: Vec<PathBuf>, frame: Option<Arc<Frame>>) {
+    let Some(image) = frame else {
+        eprintln!("Recording readback unavailable");
+        return;
+    };
+    for path in paths {
+        match output::snapshot(&image, path) {
+            Ok(path) => recorder().last[1] = Some(path),
+            Err(error) => eprintln!("Cannot encode snapshot: {error:#}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_requests_have_separate_frames_and_cannot_reuse_a_ticket() {
+        let mut queue = Requests::default();
+        queue.push("hud".into(), true);
+        queue.push("scene".into(), false);
+        assert_eq!(queue.scene(true), [PathBuf::from("scene")]);
+        let ticket = queue.request_viewport();
+        assert_ne!(ticket, 0);
+        assert_eq!(queue.request_viewport(), 0);
+        assert!(queue.complete(ticket + 1).is_none());
+        assert_eq!(queue.complete(ticket).unwrap(), [PathBuf::from("hud")]);
+        assert!(queue.complete(ticket).is_none());
+        queue.push("without_window".into(), true);
+        assert_eq!(queue.scene(false), [PathBuf::from("without_window")]);
+    }
+}

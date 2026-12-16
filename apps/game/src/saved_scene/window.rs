@@ -361,6 +361,12 @@ impl LiveWindow {
         };
         let mut result = Ok(0);
         let surface = self.surface.clone();
+        let recording = self
+            .manual
+            .as_ref()
+            .and_then(|camera| camera._library.clone())
+            .map(super::recording::Viewport::load)
+            .transpose()?;
         surface.lock()?.attach_camera(self.manual, target);
         let run = eframe::run_native(
             "OpenHood · Live",
@@ -374,6 +380,7 @@ impl LiveWindow {
                     gpu,
                     surface: self.surface,
                     hud: hud::Layer::for_window(self.source, target.is_none()),
+                    recording,
                     driver,
                     target,
                     result: &mut result,
@@ -393,6 +400,7 @@ struct LiveApp<'a> {
     gpu: egui_wgpu::RenderState,
     surface: Surface,
     hud: hud::Layer,
+    recording: Option<super::recording::Viewport>,
     driver: &'a mut dyn WindowDriver,
     target: Option<i64>,
     result: &'a mut Result<i64>,
@@ -462,6 +470,9 @@ impl LiveApp<'_> {
             paint_viewport(ui, rect, id);
         }
         self.hud.paint(ui, rect)?;
+        if let Some(recording) = &self.recording {
+            recording.request(ui.ctx());
+        }
         Ok(ticks)
     }
 }
@@ -794,6 +805,7 @@ mod tests {
             gpu,
             surface: window.surface,
             hud: hud::Layer::new(window.source),
+            recording: None,
             driver: &mut render,
             target: Some(112_500),
             result: &mut result,

@@ -2562,6 +2562,8 @@ name = "oh-scriptcore"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "flate2",
+ "image",
  "oh-anim",
  "oh-assets",
  "oh-audio",
