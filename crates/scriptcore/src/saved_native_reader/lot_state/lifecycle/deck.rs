@@ -87,12 +87,7 @@ impl Deck {
         let mut bytes = words([5, 2, 11, place.len() as u32]);
         bytes.extend(place);
         bytes.extend(words([10, 0])); // No boundary portal until docking.
-        let levels = words([1, 0, 1, 0, 0, 0, 0]);
-        let geometry = words([11, 0]);
-        bytes.extend(words([levels.len() as u32 + 4, geometry.len() as u32]));
-        bytes.extend(levels);
-        bytes.extend(geometry);
-        bytes.extend(words([1, 0]));
+        super::super::deck::ground_routing(&mut bytes);
         bytes
     }
 
@@ -162,6 +157,39 @@ impl Deck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demolition_keeps_boundary_portals_with_variants_and_discards_object_portals(
+    ) -> anyhow::Result<()> {
+        let deck = Deck {
+            id: 9,
+            origin: [18., 3., 74.],
+            size: [5, 8],
+            class: 0,
+            subtype: 0,
+        };
+        let mut data = deck.routing();
+        let end = 16 + u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+        let mut portals = words([10, 2]);
+        for (owner, count) in [(0x0003_1205u64, 1u32), (0x0001_0002, 0)] {
+            let mut portal = vec![0; 102 + 56 * count as usize];
+            portal[4..12].copy_from_slice(&owner.to_le_bytes());
+            portal[98..102].copy_from_slice(&count.to_le_bytes());
+            portals.extend(portal);
+        }
+        data[16..20].copy_from_slice(&(portals.len() as u32).to_le_bytes());
+        data.splice(end..end + 8, portals);
+        let cleaned = super::super::super::deck::clear_geometry(&data).unwrap();
+        let routing = oh_formats::lot_routing::parse(&cleaned)?;
+        assert_eq!(routing.placement().id(), 9);
+        assert_eq!(routing.placement().local_to_world([0.; 3]), deck.origin);
+        let costs = routing.portal_costs()?;
+        assert_eq!(costs.len(), 1);
+        assert_eq!(costs[0].owner, 0x0003_1205);
+        assert_eq!(routing.levels(&routing.geometry()?)?.len(), 1);
+        assert!(super::super::super::deck::clear_geometry(&data[..end]).is_none());
+        Ok(())
+    }
 
     #[test]
     fn detached_deck_has_a_consistent_empty_resource_set() -> anyhow::Result<()> {

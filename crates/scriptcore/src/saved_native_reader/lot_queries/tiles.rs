@@ -21,6 +21,23 @@ pub(crate) fn count(lot: u64, location: [u8; 12]) -> u32 {
     ids(lot, location, "World_GetObjectCountImpl").map_or(0, |v| v.len() as u32)
 }
 
+/// The original import returns an Automation vector of unsigned 64-bit IDs.
+/// The caller owns the descriptor, including one for a valid empty tile.
+pub(crate) fn objects_array(lot: u64, location: [u8; 12]) -> *mut c_void {
+    owner_array(ids(lot, location, "World_GetObjectsImpl").as_deref())
+}
+
+fn owner_array(owners: Option<&[u64]>) -> *mut c_void {
+    let Some(owners) = owners else {
+        return ptr::null_mut();
+    };
+    crate::native::safearray::allocate_allow_empty(owners).unwrap_or_else(|error| {
+        eprintln!("World_GetObjectsImpl failed to allocate an owner array: {error:#}");
+        super::super::record_unimplemented("World_GetObjectsImpl");
+        ptr::null_mut()
+    })
+}
+
 pub(crate) fn objects(lot: u64, location: [u8; 12]) -> *mut c_void {
     let Some(owners) = ids(lot, location, "World_GetObjectsImpl") else {
         return ptr::null_mut();
@@ -34,6 +51,25 @@ pub(crate) fn objects(lot: u64, location: [u8; 12]) -> *mut c_void {
         super::super::record_unimplemented("World_GetObjectsImpl");
         ptr::null_mut()
     })
+}
+
+#[cfg(test)]
+#[test]
+#[allow(unsafe_code)]
+fn original_array_distinguishes_missing_lots_from_empty_tiles_and_keeps_full_ids() {
+    use crate::native::safearray;
+    assert!(owner_array(None).is_null());
+    let ids = [0, 0x80ff_1000_0000_0003, u64::MAX];
+    for owners in [&ids[..0], &ids[..]] {
+        let array = owner_array(Some(owners));
+        assert!(!array.is_null());
+        // SAFETY: the test owns this live descriptor until destroy.
+        unsafe {
+            assert_eq!(safearray::read::<u64>(array), Some(Some(owners.to_vec())));
+            assert!(safearray::read::<i64>(array).is_none());
+            safearray::destroy(array);
+        }
+    }
 }
 
 #[cfg(test)]

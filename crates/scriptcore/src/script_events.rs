@@ -61,9 +61,29 @@ pub(crate) fn camera_method(id: u32, ty: *const u16, name: *const u16) {
 }
 
 pub(crate) fn delegate(id: u32, callback: *mut c_void) {
+    register_delegate(id, callback as usize);
+}
+
+fn register_delegate(id: u32, token: usize) {
     if let Some((register, _)) = HANDLERS.get().filter(|_| id < 76) {
-        register(1, id, callback as usize, 0);
+        register(1, id, token, 0);
     }
+}
+
+/// # Safety
+/// The original import lends a managed delegate interface, or null to clear
+/// the handler. WorldEventBridge roots the delegate before this lease ends.
+pub(crate) unsafe fn delegate_interface(id: u32, interface: *mut c_void) {
+    if id >= 76 {
+        return;
+    }
+    // SAFETY: the borrow is confined to this synchronous registration.
+    let Some(token) = (unsafe { crate::native::delegate::Token::borrow(interface) }) else {
+        eprintln!("World_RegisterCallbackDelegateImpl could not resolve event {id}");
+        crate::saved_native_reader::record_unimplemented("World_RegisterCallbackDelegateImpl");
+        return;
+    };
+    register_delegate(id, token.get());
 }
 
 /// Managed queries may call back into the simulation. No reader or world
