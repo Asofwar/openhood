@@ -173,6 +173,22 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_RegisterPromptForCredentialsCallback"
+                    )
+                    | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_RegisterPromptForShareCredentialsCallback"
+                    )
+                    | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_RegisterMemoryUploadStatusChangedCallback"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_RegisterSocialFeaturesCallback"
+                    )
                     | ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetUserID")
                     | (
                         "ScriptCore.OnlineFeatures",
@@ -359,6 +375,12 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_RegisterPromptForCredentialsCallback") => (Void, &[Pointer], "crate::online::events::register(1,_arg0,\"OnlineFeaturesHost_RegisterPromptForCredentialsCallback\");"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_RegisterPromptForShareCredentialsCallback") => (Void, &[Pointer], "crate::online::events::register(2,_arg0,\"OnlineFeaturesHost_RegisterPromptForShareCredentialsCallback\");"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_RegisterMemoryUploadStatusChangedCallback") => (Void, &[Pointer], "crate::online::events::register(3,_arg0,\"OnlineFeaturesHost_RegisterMemoryUploadStatusChangedCallback\");"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_RegisterSocialFeaturesCallback") => (Void, &[Pointer], "crate::online::events::register(4,_arg0,\"SocialFeaturesHost_RegisterSocialFeaturesCallback\");"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_HandlePromptForCredentialsResponse") => (Void, &[Scalar("i8")], "crate::online::events::answer(false,_arg0!=0);"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_HandlePromptForShareCredentialsResponse") => (Void, &[Scalar("i8")], "crate::online::events::answer(true,_arg0!=0);"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetSharingInfoStatus") => (Scalar("u32"), &[], "crate::online::info()"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetSharingServiceStatus") => (Scalar("u32"), &[Scalar("u32")], "crate::online::sharing_status(_arg0)"),
             ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_IsSharingServiceEnabled") => (Scalar("i8"), &[Scalar("u32")], "crate::online::enabled(_arg0,false)"),

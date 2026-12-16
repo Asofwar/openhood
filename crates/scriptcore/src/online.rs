@@ -1,6 +1,7 @@
 //! Host snapshots for the online-information service, independent of the
 //! social session. No account secrets or game installation data are persisted.
 
+pub(crate) mod events;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -101,6 +102,7 @@ pub extern "system" fn oh_service_set_dispatch_v1(callback: Option<Dispatch>) ->
     *slot = callback;
     drop(slot);
     if callback.is_none() {
+        events::reset();
         *lock() = State::default();
     }
     1

@@ -117,6 +117,45 @@ namespace OpenHood.Compat
             }
         }
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ServiceInvoke(int kind, IntPtr token, uint a, uint b, long id, IntPtr text, int length);
+        private static readonly ServiceInvoke serviceInvoke = InvokeService;
+        private static readonly Delegate[] serviceDelegates = new Delegate[4];
+
+        private static int InvokeService(int kind, IntPtr token, uint a, uint b, long id, IntPtr text, int length)
+        {
+            try
+            {
+                Delegate handler;
+                lock (serviceDelegates)
+                {
+                    if (kind < 0)
+                    {
+                        var input = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+                        serviceDelegates[-kind - 1] = (Delegate)input.MarshalNativeToManaged(token);
+                        return 1;
+                    }
+                    handler = serviceDelegates[kind - 1];
+                }
+                if (handler == null)
+                    return 0;
+                if (kind == 3)
+                {
+                    handler.DynamicInvoke(a, b, checked((uint)id));
+                    return 1;
+                }
+                if (kind == 4)
+                    return (bool)handler.DynamicInvoke(a, b, id) ? 1 : 0;
+                string caption = length == 0 ? string.Empty : Marshal.PtrToStringUni(text, length);
+                return (bool)handler.DynamicInvoke(caption) ? 1 : 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Service callback failed: " + error.GetType().Name);
+                return -1;
+            }
+        }
+
         private static readonly HeapSize heapSize = () => GC.GetTotalMemory(false);
         private static readonly ClearReflection clearReflection = BootTrace.ClearReflectionCache;
         private static TickFields tickFields;
@@ -255,6 +294,8 @@ namespace OpenHood.Compat
                 "bind enum field lookup");
             RequireSuccess(Native.SetCommandDispatch(Marshal.GetFunctionPointerForDelegate(commandDispatch)),
                 "bind script commands");
+            RequireSuccess(Native.SetServiceInvoke(Marshal.GetFunctionPointerForDelegate(serviceInvoke)),
+                "bind service notifications");
             return true;
         }
 
@@ -1082,6 +1123,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_command_set_dispatch", ExactSpelling = true)]
             internal static extern int SetCommandDispatch(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_service_set_invoke_v1", ExactSpelling = true)]
+            internal static extern int SetServiceInvoke(IntPtr callback);
 
             [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
             internal static extern int Register(ulong id);

@@ -297,6 +297,19 @@ namespace OpenHood.Compat
                             arg.MarshalInfo = OpaqueMarshalInfo(module);
                             arg.HasFieldMarshal = true;
                         }
+                        if ((import.EntryPoint == "OnlineFeaturesHost_RegisterPromptForCredentialsCallback"
+                            || import.EntryPoint == "OnlineFeaturesHost_RegisterPromptForShareCredentialsCallback"
+                            || import.EntryPoint == "OnlineFeaturesHost_RegisterMemoryUploadStatusChangedCallback"
+                            || import.EntryPoint == "SocialFeaturesHost_RegisterSocialFeaturesCallback")
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            var arg = method.Parameters.Count == 1 ? method.Parameters[0] : null;
+                            if (arg == null || arg.MarshalInfo == null || arg.MarshalInfo.NativeType != NativeType.IntF
+                                || !arg.ParameterType.FullName.StartsWith(method.DeclaringType.FullName + "/CppCb", StringComparison.Ordinal))
+                                throw new InvalidOperationException("Unexpected service callback signature.");
+                            arg.MarshalInfo = OpaqueMarshalInfo(module);
+                            arg.HasFieldMarshal = true;
+                        }
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
