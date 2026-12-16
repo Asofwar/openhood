@@ -510,7 +510,7 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScheduleError, Scheduler, TaskId};
+    use super::{ScheduleError, Scheduler, Suspension, TaskId};
 
     #[test]
     fn initialization_grants_only_its_own_task_without_advancing_time() {

@@ -187,11 +187,11 @@ impl Pipeline {
                 module: &shader,
                 entry_point: Some("vertex"),
                 compilation_options: Default::default(),
-                buffers: &[VertexBufferLayout {
+                buffers: &[Some(VertexBufferLayout {
                     array_stride: 16,
                     step_mode: VertexStepMode::Instance,
                     attributes: &vertex_attr_array![0 => Float32x4],
-                }],
+                })],
             },
             primitive: PrimitiveState {
                 topology: PrimitiveTopology::TriangleStrip,
@@ -241,7 +241,7 @@ impl Pipeline {
 
 #[test]
 fn cover_is_conservative_for_motion_missing_data_and_the_eye_plane() {
-    let box_at = |z| Some([[-0.5, -0.25, z - 0.5], [0.5, 0.25, z + 0.5]]);
+    let box_at = |z: f32| Some([[-0.5, -0.25, z - 0.5], [0.5, 0.25, z + 0.5]]);
     let size = Vec2::splat(16.);
     assert_eq!(rectangle(Mat4::IDENTITY, None, size), Some(FULL));
     assert_eq!(

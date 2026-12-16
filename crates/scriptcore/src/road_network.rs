@@ -1572,7 +1572,7 @@ mod places_tests {
             ..WorldRoads::default()
         });
         let (places, enough) = alone
-            .places_on_road([15., 0., 3.], 4, 2, 5., |_, _| Some(0.), |_| Ok(true))
+            .places_on_road([15., 0., 3.], 4, 2, 5., |_, _| Ok(0.), |_| Ok(true))
             .unwrap();
         assert!(places.is_empty() && !enough);
     }
