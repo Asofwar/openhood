@@ -5,12 +5,14 @@ use std::{borrow::Cow, ffi::c_void, ptr};
 use oh_world::native_objects::{rotate_vector, NativeTransform};
 
 use super::{extents::with_geometry, FootprintState, Lookup, PlantFrame};
+#[cfg(test)]
+use crate::saved_native_reader::line_of_sight::IndexItem;
 use crate::{
     estimates::reciprocal,
     route_search::world_candidate::contours,
     saved_native_reader::{
-        index_node, line_of_sight::IndexItem, sight, sim_shape, IndexNode, QueryCandidates,
-        RangeMatch, Reader, INDEX_SIZE, QUERY_LOOKUP,
+        index_node, sight, sim_shape, IndexNode, QueryCandidates, RangeMatch, Reader, INDEX_SIZE,
+        QUERY_LOOKUP,
     },
 };
 

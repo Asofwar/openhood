@@ -16,6 +16,8 @@ use std::sync::OnceLock;
 type Completed = extern "system" fn(u64, u64, u8) -> i32;
 static COMPLETED: OnceLock<Completed> = OnceLock::new();
 
+// The managed bridge registers this symbol by name once per runtime.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "system" fn oh_stair_callback_v1(callback: Option<Completed>) -> i32 {
     i32::from(callback.is_some_and(|f| COMPLETED.set(f).is_ok()))

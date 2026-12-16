@@ -11,6 +11,7 @@ pub(crate) struct RoomMarkers {
 }
 
 /// Seed kinds with a modelled room list.
+#[cfg(native_stubs)]
 pub(crate) const MODELLED_KINDS: [u32; 5] = [0, 1, 2, 3, 4];
 
 #[derive(Default)]

@@ -152,7 +152,10 @@ pub(in crate::saved_native_reader) fn to_world(r: &Reader, id: u64, p: Point) ->
 }
 
 /// The optional second output receives a direction, so it skips translation.
+///
+/// # Safety
 /// Non-null output pointers must each point to a managed three-float vector.
+#[allow(unsafe_code)]
 pub(crate) unsafe fn transform(
     id: u64,
     p: Point,
@@ -171,9 +174,11 @@ pub(crate) unsafe fn transform(
         frame = frame.inverse()
     }
     if !point.is_null() {
+        // SAFETY: this non-null output is a writable three-float slot.
         unsafe { point.cast::<Point>().write_unaligned(frame.point(p)) }
     }
     if let Some(f) = forward.filter(|_| !dir.is_null()) {
+        // SAFETY: the direction output is non-null and the same size as a point.
         unsafe { dir.cast::<Point>().write_unaligned(frame.vector(f)) }
     }
     1
