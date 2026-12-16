@@ -87,9 +87,48 @@ public static class UiEventBridgeTests
         }
     }
 
+    private static void CheckRegistration()
+    {
+        uint closed = 0;
+        int swaps = 0;
+        IntPtr table = Marshal.AllocCoTaskMem(7 * IntPtr.Size);
+        try
+        {
+            for (int i = 0; i < 7; ++i)
+                Marshal.WriteIntPtr(table, i * IntPtr.Size, IntPtr.Zero);
+            IntPtr proxy = Marshal.GetIUnknownForObject(new Action<uint>(value => closed = value));
+            try
+            {
+                Marshal.WriteIntPtr(table, 3 * IntPtr.Size, proxy);
+                if ((int)Invoke("InstallCallbacks", table) != 1)
+                    throw new InvalidOperationException("Failed to register UI callbacks.");
+            }
+            finally { Marshal.Release(proxy); }
+            if ((int)Invoke("Notify", 3, 42u, IntPtr.Zero, 0) != 1 || closed != 42)
+                throw new InvalidOperationException("Missing window close callback.");
+            Marshal.WriteIntPtr(table, 3 * IntPtr.Size, IntPtr.Zero);
+            if ((int)Invoke("InstallCallbacks", table) != 1
+                || (int)Invoke("Notify", 3, 73u, IntPtr.Zero, 0) != 0 || closed != 42)
+                throw new InvalidOperationException("Closing a window called a stale callback.");
+
+            proxy = Marshal.GetIUnknownForObject(new Action(() => ++swaps));
+            try
+            {
+                if ((int)Invoke("RetainAction", 0u, proxy, 0UL) != 1)
+                    throw new InvalidOperationException("Failed to retain the load screen action.");
+            }
+            finally { Marshal.Release(proxy); }
+            if ((int)Invoke("Notify", 7, 0u, IntPtr.Zero, 0) != 1
+                || (int)Invoke("Notify", 7, 0u, IntPtr.Zero, 0) != 0 || swaps != 1)
+                throw new InvalidOperationException("Load screen callback must run exactly once.");
+        }
+        finally { Marshal.FreeCoTaskMem(table); }
+    }
+
     public static int Main()
     {
         CheckDispatch();
+        CheckRegistration();
         bool flag = false;
         sbyte narrow = 0;
         short medium = 0;

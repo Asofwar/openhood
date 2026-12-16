@@ -38,6 +38,7 @@ use geometry::{tint, Plane};
 
 pub(super) struct Source {
     resize: ResizeUiV1,
+    control: Option<oh_scriptcore::ui_frame::TakeUiControlV1>,
     windows: VisitUiFrameV1,
     font: Option<VisitUiFontV1>,
     pointer: Option<VisitUiPointerFrameV1>,
@@ -58,6 +59,13 @@ impl Source {
                 resize: *library
                     .get::<ResizeUiV1>(RESIZE_UI_SYMBOL_V1)
                     .context("find the live UI client resize callback")?,
+                control: Some(
+                    *library
+                        .get::<oh_scriptcore::ui_frame::TakeUiControlV1>(
+                            oh_scriptcore::ui_frame::TAKE_UI_CONTROL_SYMBOL_V1,
+                        )
+                        .context("find the live UI display request reader")?,
+                ),
                 windows: *library
                     .get::<VisitUiFrameV1>(UI_FRAME_SYMBOL_V1)
                     .context("find the live UI window visitor")?,
@@ -185,6 +193,7 @@ impl Source {
         }
         Self {
             resize,
+            control: None,
             windows,
             font: None,
             pointer: None,
@@ -229,6 +238,29 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    /// Resize in physical pixels, accounting for the viewport's scale.
+    /// Refresh and fullscreen notifications use the device's actual mode.
+    pub(super) fn apply_control(&self, ui: &egui::Ui) -> bool {
+        let Some(take) = self.source.control else {
+            return false;
+        };
+        let control = take();
+        if control.quit != 0 {
+            return true;
+        }
+        if control.width != 0 && control.height != 0 {
+            let size = egui::vec2(control.width as f32, control.height as f32)
+                / ui.ctx().pixels_per_point();
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(control.fullscreen != 0));
+            if control.fullscreen == 0 {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
+        }
+        false
+    }
+
     pub(super) fn set_portrait_models(&mut self, models: &[super::sims::portrait::ModelId]) {
         self.portraits.models.clear();
         self.portraits.models.extend_from_slice(models);

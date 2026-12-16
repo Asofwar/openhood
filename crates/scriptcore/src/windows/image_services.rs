@@ -3,7 +3,7 @@ use std::{
     ffi::c_void,
     io::Cursor,
     ptr::null_mut,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -34,7 +34,7 @@ pub(super) fn owned_bytes(key: Tgi) -> Option<Arc<[u8]>> {
         return None;
     }
     match &lock(&WINDOWS).images.get(&handle)?.source {
-        ImageObject::Encoded(bytes) => Some(Arc::clone(bytes)),
+        ImageObject::Encoded(bytes) if !bytes.is_empty() => Some(Arc::clone(bytes)),
         _ => None,
     }
 }
@@ -42,6 +42,82 @@ pub(super) fn owned_bytes(key: Tgi) -> Option<Arc<[u8]>> {
 pub(super) fn register(bytes: Vec<u8>) -> u32 {
     let source = ImageObject::Encoded(bytes.into());
     lock(&WINDOWS).register_image(source).unwrap_or(0)
+}
+
+struct Capture {
+    image: u32,
+    args: [u32; 6],
+}
+
+static CAPTURES: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
+
+/// The caller owns a live handle before pixels are available. A second
+/// reference keeps the image alive even if the caller releases it early.
+pub(crate) fn capture(args: [u32; 6], callback: *mut c_void) -> u32 {
+    if !crate::saved_frames::has_frame_producer() {
+        return 0;
+    }
+    let image = register(Vec::new());
+    if image == 0 {
+        return 0;
+    }
+    if !super::services::retain_capture(image, callback) {
+        lock(&WINDOWS).release_image(image);
+        crate::saved_native_reader::record_unimplemented("UIManager_CaptureSceneAsImage");
+        return 0;
+    }
+    lock(&WINDOWS).retain_image(image);
+    CAPTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Capture { image, args });
+    image
+}
+
+fn capture_png([style, x, y, width, height, skill]: [u32; 6]) -> Result<Vec<u8>> {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    let frame = crate::scene_picture::capture(style, x, y, width, height, skill)
+        .context("invalid scene capture")?;
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(
+        &frame.rgba,
+        frame.width,
+        frame.height,
+        ExtendedColorType::Rgba8,
+    )?;
+    Ok(png)
+}
+
+/// No registry lock crosses the renderer readback or a managed callback.
+pub(super) fn process_captures() {
+    let pending = std::mem::take(&mut *CAPTURES.lock().unwrap_or_else(PoisonError::into_inner));
+    if pending.is_empty() {
+        return;
+    }
+    if crate::saved_frames::has_frame_producer() && crate::recording::scene_frame().is_none() {
+        CAPTURES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .splice(..0, pending);
+        return;
+    }
+    for Capture { image, args } in pending {
+        let encoded = capture_png(args);
+        {
+            let mut registry = lock(&WINDOWS);
+            if let Some(entry) = registry.images.get_mut(&image) {
+                match encoded {
+                    Ok(png) => entry.source = ImageObject::Encoded(png.into()),
+                    Err(error) => {
+                        eprintln!("Cannot encode captured UI image: {error:#}");
+                        entry.source = ImageObject::CaptureFailed;
+                    }
+                }
+            }
+            registry.release_image(image);
+        }
+        super::services::complete_capture(image);
+    }
 }
 
 pub(super) fn decode(kind: u32, bytes: &[u8]) -> Result<RgbaImage> {

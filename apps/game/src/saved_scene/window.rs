@@ -515,6 +515,7 @@ impl LiveApp<'_> {
 impl eframe::App for LiveApp<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.result.is_err()
+            || self.hud.apply_control(ui)
             || self
                 .target
                 .is_some_and(|limit| self.result.as_ref().is_ok_and(|ticks| *ticks >= limit))

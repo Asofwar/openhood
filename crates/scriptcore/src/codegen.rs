@@ -811,6 +811,15 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UIManager", "UIManager_GetCustomMusicInfoImpl") => (Pointer, &[Scalar("u32")], "crate::windows::custom_music::info(_arg0)"),
+            ("ScriptCore.GameUtils", "GameUtils_DestroySceneWindowImpl") => (Void, &[], "crate::windows::services::destroy_scene();"),
+            ("ScriptCore.GameUtils", "GameUtils_RemoveStartupScreen") => (Void, &[], "crate::windows::services::remove_startup();"),
+            ("ScriptCore.GameUtils", "GameUtils_SwapLoadScreen") => (Void, &[Pointer], "crate::windows::services::swap_screen(_arg0);"),
+            ("ScriptCore.GameUtils", "GameUtils_TransitionToQuitImpl") => (Void, &[], "crate::windows::services::quit();"),
+            ("ScriptCore.UIManager", "UIManager_CaptureSceneAsImage") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Pointer], "crate::windows::image_services::capture([_arg0,_arg1,_arg2,_arg3,_arg4,_arg5],_arg6)"),
+            ("ScriptCore.UIManager", "UIManager_SendBrowserCommandImpl") => (Scalar("i32"), &[Scalar("u32")], "crate::online::launcher::browser_command(_arg0)"),
+            ("ScriptCore.UIManager", "UIManager_SetResolutionImpl") => (Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i32")], "crate::windows::services::set_resolution(_arg0,_arg1,_arg2,_arg3 != 0);"),
+            ("ScriptCore.UIManager", "UIManager_SetUICallbacksImpl") => (Void, &[Pointer, Pointer, Pointer, Pointer, Pointer, Pointer, Pointer], "crate::windows::services::callbacks([_arg0,_arg1,_arg2,_arg3,_arg4,_arg5,_arg6]);"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_CheckDeleteObjectImpl") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::tool_edit::check_delete(_arg0)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_DeleteBlueprintsOnLotImpl") => (Void, &[], "crate::saved_native_reader::tool_edit::delete_blueprints()"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_FlushCommandQueues") => (Void, &[], "crate::user_tools::flush()"),

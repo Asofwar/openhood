@@ -35,6 +35,7 @@ vello_cpu = { version = "0.4", default-features = false, features = ["std", "tex
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Globalization",
     "Win32_NetworkManagement_NetBios",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

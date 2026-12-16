@@ -61,6 +61,8 @@ pub(super) fn reset() {
 /// Kinds 1 and 2 are sign-in and sharing prompts. Only their Boolean
 /// disposition is returned. Kind 3 reports upload progress. Kind 4 carries
 /// the two unsigned words and signed identity of a social notification.
+/// Kinds 5-8 are UI locale, new content, store message and hot-install
+/// notifications. A store message uses `first` for the message identifier.
 ///
 /// # Safety
 /// A nonempty caption must be readable for exactly len UTF-16 code units.
@@ -73,9 +75,9 @@ pub unsafe extern "system" fn oh_service_notice_v1(
     text: *const u16,
     len: i32,
 ) -> i32 {
-    if !(1..=4).contains(&kind)
+    if !(1..=8).contains(&kind)
         || len < 0
-        || (len > 0 && (text.is_null() || kind > 2))
+        || (len > 0 && (text.is_null() || (3..=5).contains(&kind)))
         || (kind == 3 && u32::try_from(third).is_err())
     {
         return 0;
@@ -134,6 +136,10 @@ pub(crate) fn advance() {
     let Some(invoke) = INVOKE.get() else { return };
     let pending = std::mem::take(&mut queue().notices);
     for n in pending {
+        if n.kind >= 5 {
+            crate::windows::services::notice(n.kind, n.first, &n.text);
+            continue;
+        }
         let share = n.kind == 2;
         if n.kind <= 2 {
             let mut state = queue();

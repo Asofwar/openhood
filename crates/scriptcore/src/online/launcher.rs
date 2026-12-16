@@ -30,6 +30,23 @@ pub(crate) fn browser(value: Option<Vec<u16>>, crossroads: bool) {
     };
     dispatch("browser_url", json!([target]));
 }
+
+/// Navigation is a request to a registered application provider. An
+/// absent browser, an unknown control and a rejected request all fail.
+/// A request never starts a browser or authorizes an account action here.
+pub(crate) fn browser_command(command: u32) -> i32 {
+    if !matches!(command, 0x02e9_0000..=0x02e9_0010 | 0x02e9_0016..=0x02e9_001a | 0x0dc8_a3ef | 0x0ff5_232a)
+    {
+        return 0;
+    }
+    let url = lock().launcher.browser.clone();
+    let route = if command == 0x0ff5_232a {
+        "external_browser_command"
+    } else {
+        "browser_command"
+    };
+    i32::from(dispatch(route, json!([command, url])) == Some(0))
+}
 pub(crate) fn manifest() -> i32 {
     i32::from(dispatch("store_manifest", json!([])) == Some(0))
 }
@@ -89,6 +106,11 @@ pub(crate) fn proxy(key: i32) -> *const u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_browser_commands_do_not_reach_the_service() {
+        assert_eq!(browser_command(0), 0);
+        assert_eq!(browser_command(0x02e9_0015), 0);
+    }
     #[test]
     fn only_service_relative_urls_gain_the_prefix() {
         assert_eq!(url(None, "a/b"), "a/b");

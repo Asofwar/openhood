@@ -6,7 +6,7 @@
 use std::{ffi::c_void, sync::Mutex};
 
 #[cfg(native_stubs)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct DisplayMode {
     width: u32,
     height: u32,
@@ -54,7 +54,16 @@ pub extern "system" fn oh_set_display_mode_v1(
         refresh,
         fullscreen: u8::from(fullscreen != 0),
     });
-    *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    let old = std::mem::replace(
+        &mut *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()),
+        mode,
+    );
+    if let (Some(old), Some(new)) = (old, mode) {
+        if old != new {
+            let values = |m: DisplayMode| [m.width, m.height, m.refresh, u32::from(m.fullscreen)];
+            crate::windows::services::display_changed(values(old), values(new));
+        }
+    }
 }
 
 /// The three by-reference integers precede a single I1 flag. With no

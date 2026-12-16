@@ -64,6 +64,7 @@ pub(super) enum ImageObject {
     /// A decoded source need not exist in the active world. Retain its
     /// encoded bytes as long as a script or drawable owns the UI handle.
     Encoded(std::sync::Arc<[u8]>),
+    CaptureFailed,
     HitMask(Tgi),
     #[cfg(native_stubs)]
     Composited(Tgi, std::sync::Arc<[u8]>),

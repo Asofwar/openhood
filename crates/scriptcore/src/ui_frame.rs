@@ -6,6 +6,21 @@ use std::ffi::c_void;
 pub type SetDisplayModeV1 = extern "system" fn(u32, u32, u32, u8);
 pub const SET_DISPLAY_MODE_SYMBOL_V1: &[u8] = b"oh_set_display_mode_v1\0";
 
+/// Script requests for the presentation owner. Width zero means no
+/// outstanding mode change. Refresh is the preferred frequency in Hz.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UiControlV1 {
+    pub quit: u32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh: u32,
+    pub fullscreen: u32,
+}
+/// Drain at most one coalesced request on the window thread.
+pub type TakeUiControlV1 = extern "system" fn() -> UiControlV1;
+pub const TAKE_UI_CONTROL_SYMBOL_V1: &[u8] = b"oh_take_ui_control_v1\0";
+
 /// Live client area in physical pixels. May enter script handlers synchronously.
 /// Call from the script owner before admitting pointer events for this frame.
 pub type ResizeUiV1 = extern "system" fn(u32, u32);

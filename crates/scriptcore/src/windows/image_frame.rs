@@ -208,7 +208,9 @@ impl WindowRegistry {
     fn registered_key(&self, handle: u32) -> Option<UiImageKeyV1> {
         let key = match &self.images.get(&handle)?.source {
             ImageObject::Bitmap(key) | ImageObject::HitMask(key) => *key,
-            ImageObject::Encoded(_) => super::image_services::owned_key(handle),
+            ImageObject::Encoded(_) | ImageObject::CaptureFailed => {
+                super::image_services::owned_key(handle)
+            }
             #[cfg(native_stubs)]
             ImageObject::Composited(key, _) => *key,
             ImageObject::Thumbnail(image) => image.variants.first()?.key,
@@ -227,6 +229,11 @@ impl WindowRegistry {
             uv: [0., 0., 1., 1.],
             ..UiImageV1::default()
         };
+        match self.images.get(&field.handle).map(|v| &v.source) {
+            Some(ImageObject::Encoded(bytes)) if bytes.is_empty() => layer.thumbnail_state = 1,
+            Some(ImageObject::CaptureFailed) => layer.thumbnail_state = 4,
+            _ => {}
+        }
         if let Some(ImageObject::Thumbnail(image)) =
             self.images.get(&field.handle).map(|v| &v.source)
         {
