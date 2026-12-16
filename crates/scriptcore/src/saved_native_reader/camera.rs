@@ -119,7 +119,39 @@ pub(crate) fn disable_object_follow() {
     }
 }
 
+pub(crate) fn unlock() {
+    if controller::main_mode(|state| state.locked = false) {
+        disable_object_follow();
+    }
+}
+
+pub(crate) fn lock(guid: u64, offset: [f32; 3], zoom: f32, pitch: f32, yaw: f32, duration: f32) {
+    if !controller::main_mode(|state| state.locked = false) {
+        return;
+    }
+    begin_follow(guid, offset, Some(duration));
+    map::lerp(zoom, pitch, yaw, duration);
+    let changed = READERS.lock().is_ok_and(|mut readers| {
+        let Some(r) = readers
+            .active
+            .as_mut()
+            .filter(|r| r.camera_controller_type == MAIN_CONTROLLER)
+        else {
+            return false;
+        };
+        r.camera_controls.locked = true;
+        std::mem::take(&mut r.camera_map)
+    });
+    if changed {
+        map::notify_mode(false);
+    }
+}
+
 pub(crate) fn enable_object_follow(guid: u64, offset: [f32; 3]) {
+    begin_follow(guid, offset, None);
+}
+
+fn begin_follow(guid: u64, offset: [f32; 3], move_time: Option<f32>) {
     disable_object_follow();
     {
         let Ok(mut readers) = READERS.lock() else {
@@ -140,6 +172,20 @@ pub(crate) fn enable_object_follow(guid: u64, offset: [f32; 3]) {
         });
     }
     notify(guid, true);
+    // Follow callbacks can detach the camera or select a different object.
+    if let Some(duration) = move_time {
+        let target = READERS.lock().ok().and_then(|readers| {
+            let r = readers.active.as_ref()?;
+            let follow = r.camera_follow.filter(|f| !f.closing && f.guid == guid)?;
+            Some(follow.target(r))
+        });
+        match target {
+            Some(Some(point)) => travel::to_follow(point, duration),
+            Some(None) => disable_object_follow(),
+            None => {}
+        }
+        return;
+    }
     let lost = READERS
         .lock()
         .is_ok_and(|mut readers| readers.active.as_mut().is_some_and(update_follow));
@@ -160,7 +206,10 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
     let Some(camera) = reader.applied_camera else {
         return false;
     };
-    if follow.closing || camera.target == target {
+    if follow.closing
+        || (reader.camera_controls.locked && reader.camera_travel.is_some())
+        || camera.target == target
+    {
         return false;
     }
     let eye = std::array::from_fn(|axis| target[axis] + (camera.eye[axis] - camera.target[axis]));
@@ -591,6 +640,42 @@ mod tests {
             }),
             location: None,
         }
+    }
+
+    #[test]
+    fn follow_lock_releases_the_old_object_and_leaves_map_view() -> anyhow::Result<()> {
+        let _guard = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+        let world = NativeObjects::from_saved([object(14, Some([20., 8., 5.]))])?;
+        let _mount =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        set_position_and_target([0., 4., 8.], [1., 0., 2.]);
+        READERS.lock().unwrap().active.as_mut().unwrap().camera_map = true;
+        lock(14, [0., 1., 0.], 4., -20., 30., 0.3);
+        assert_eq!(object_follow_id(), 14);
+        assert_eq!(is_map_view_mode_enabled(), 0);
+        assert!(
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .camera_controls
+                .locked
+        );
+        unlock();
+        assert_eq!(object_follow_id(), 0);
+        assert!(
+            !READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .camera_controls
+                .locked
+        );
+        Ok(())
     }
 
     #[test]

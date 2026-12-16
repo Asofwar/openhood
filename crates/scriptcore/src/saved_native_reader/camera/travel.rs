@@ -116,6 +116,7 @@ fn clamp_view(
     reader: &Reader,
     package: Option<&oh_dbpf::Package>,
     t: &[f32],
+    align_target: bool,
     view: &mut SavedCameraView,
 ) -> Option<bool> {
     let distance = transition::separation(view.eye, view.target);
@@ -134,10 +135,12 @@ fn clamp_view(
         view.eye[i] = view.target[i] - (view.target[i] - view.eye[i]) * (zoom / distance);
     }
     let floor = elevation(reader, package, view.eye);
-    if let Some((height, _)) = elevation(reader, package, view.target) {
-        let delta = height + t[45] - view.target[1];
-        view.target[1] += delta;
-        view.eye[1] += delta;
+    if align_target {
+        if let Some((height, _)) = elevation(reader, package, view.target) {
+            let delta = height + t[45] - view.target[1];
+            view.target[1] += delta;
+            view.eye[1] += delta;
+        }
     }
     if let Some((height, water)) = floor {
         let weight = t[if water { 89 } else { 88 }];
@@ -178,6 +181,13 @@ pub(super) fn step_follow(reader: &mut Reader, from: SavedCameraView, to: SavedC
 }
 
 pub(crate) fn request(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool) {
+    schedule(eye, target, duration, swing, false)
+}
+pub(super) fn to_follow(target: [f32; 3], duration: f32) {
+    schedule(None, target, duration, true, true)
+}
+
+fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool, following: bool) {
     if !duration.is_finite()
         || !target
             .iter()
@@ -194,6 +204,9 @@ pub(crate) fn request(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, sw
         let Some(reader) = readers.active.as_ref() else {
             return;
         };
+        if reader.camera_controls.locked {
+            return;
+        }
         let Some(current) = reader.applied_camera else {
             return;
         };
@@ -222,7 +235,9 @@ pub(crate) fn request(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, sw
         (reader.handle, from, SavedCameraView { eye, target })
     };
     // A stop notification can replace the active world or the follow target.
-    disable_object_follow();
+    if !following {
+        disable_object_follow();
+    }
     let changed = {
         let Ok(mut readers) = READERS.lock() else {
             return;
@@ -239,7 +254,7 @@ pub(crate) fn request(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, sw
             return;
         };
         let mut to = to;
-        let Some(mode) = clamp_view(reader, package.as_deref(), t, &mut to) else {
+        let Some(mode) = clamp_view(reader, package.as_deref(), t, !following, &mut to) else {
             return;
         };
         let mut duration = duration;

@@ -9,6 +9,7 @@ pub(in crate::saved_native_reader) struct State {
     before_debug: Option<SavedCameraView>,
     pub(super) plop: bool,
     pub(super) stairs: bool,
+    pub(super) locked: bool,
     pub(super) entry: bool,
     pub(super) tutorial: bool,
     pub(super) motion: super::motion::Motion,
@@ -64,7 +65,7 @@ pub(crate) fn select(kind: u32) -> i8 {
     1
 }
 
-fn main_mode(change: impl FnOnce(&mut State)) -> bool {
+pub(super) fn main_mode(change: impl FnOnce(&mut State)) -> bool {
     READERS.lock().is_ok_and(|mut readers| {
         let Some(reader) = readers
             .active

@@ -82,7 +82,7 @@ impl Motion {
 }
 
 pub(super) fn advance(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> Option<bool> {
-    if dt <= 0. || !dt.is_finite() {
+    if reader.camera_controls.locked || dt <= 0. || !dt.is_finite() {
         return None;
     }
     let state = &mut reader.camera_controls;

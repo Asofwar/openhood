@@ -653,6 +653,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CameraController", "Camera_Lock") => (Void, &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::camera::lock(_arg0, crate::native::read_vector3(_arg1.0),_arg2,_arg3,_arg4,_arg5);"),
+            ("ScriptCore.CameraController", "Camera_Unlock") => (Void, &[], "crate::saved_native_reader::camera::unlock();"),
             ("ScriptCore.CameraController", "Camera_TetherToLot") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::camera::tether::lot(_arg0,_arg1!=0);"),
             ("ScriptCore.CameraController", "Camera_TetherToObject") => (Void, &[Scalar("u64")], "crate::saved_native_reader::camera::tether::object(_arg0);"),
             ("ScriptCore.CameraController", "Camera_Untether") => (Void, &[], "crate::saved_native_reader::camera::tether::clear();"),
