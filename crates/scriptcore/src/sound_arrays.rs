@@ -80,6 +80,45 @@ unsafe fn wide(pointer: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+/// # Safety
+/// The alias borrows UTF-16 text and the counted slot-marshaler buffer.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn start(
+    label: *const u16,
+    names: *const u16,
+    objects: *const std::ffi::c_void,
+) -> u32 {
+    // SAFETY: All three pointers belong to the live call.
+    let (label, names, ids) =
+        unsafe { (wide(label), wide(names), crate::native::object_ids(objects)) };
+    let Some(Some(ids)) = ids else {
+        return 0;
+    };
+    crate::saved_native_reader::sound_arrays::start(
+        &label.unwrap_or_default(),
+        &names.unwrap_or_default(),
+        &ids,
+    )
+}
+
+/// # Safety
+/// Like start, the input is the custom counted array, never a SAFEARRAY.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn update(id: u32, names: *const u16, objects: *const std::ffi::c_void) -> i8 {
+    // SAFETY: The call lends both buffers exclusively for this read.
+    let (names, ids) = unsafe { (wide(names), crate::native::object_ids(objects)) };
+    let Some(ids) = ids else {
+        return 1;
+    };
+    i8::from(crate::saved_native_reader::sound_arrays::update(
+        id,
+        &names.unwrap_or_default(),
+        &ids.unwrap_or_default(),
+    ))
+}
+
 /// Most children an array takes.
 pub(crate) const MAX_CHILDREN: usize = 8;
 

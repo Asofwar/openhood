@@ -421,6 +421,28 @@ namespace OpenHood.Compat
                             AdjustArrayParameter(module, owner, import.EntryPoint, count, count - 1,
                                 "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                         }
+                        if (method.DeclaringType.FullName == "ScriptCore.Audio"
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            string audio = import.EntryPoint;
+                            if (audio == "Audio_StartSoundArrayImpl" || audio == "Audio_UpdateSoundArrayImpl")
+                                AdjustArrayParameter(module, "ScriptCore.Audio", audio, 3, 2,
+                                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                            else if (audio == "Audio_SoundFinishedCallbackImpl" || audio == "Audio_SetEventModifiersImpl")
+                            {
+                                bool finished = audio == "Audio_SoundFinishedCallbackImpl";
+                                if (method.Parameters.Count != (finished ? 2 : 4))
+                                    throw new InvalidOperationException("Unexpected audio registration arity.");
+                                foreach (var p in method.Parameters.Skip(finished ? 1 : 0))
+                                {
+                                    if (p.ParameterType.FullName != "System.Delegate" || p.MarshalInfo == null
+                                        || p.MarshalInfo.NativeType != NativeType.IntF)
+                                        throw new InvalidOperationException("Unexpected audio registration signature.");
+                                    p.MarshalInfo = OpaqueMarshalInfo(module);
+                                    p.HasFieldMarshal = true;
+                                }
+                            }
+                        }
                         if (import.EntryPoint == "Command_RegisterCommandImpl"
                             && method.DeclaringType.FullName == "ScriptCore.CommandSystem"
                             && IsEngineImportModule(import.Module.Name))

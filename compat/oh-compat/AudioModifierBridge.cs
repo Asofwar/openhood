@@ -115,6 +115,7 @@ namespace OpenHood.Compat
             if (type == null)
                 return false;
             var import = type.Methods.SingleOrDefault(method => method.Name == Import
+                && method.PInvokeInfo != null && method.PInvokeInfo.EntryPoint == Import
                 && method.IsStatic && method.IsPInvokeImpl && method.ReturnType.FullName == "System.Void"
                 && method.Parameters.Count == 4
                 && method.Parameters.All(parameter => parameter.ParameterType.FullName == "System.Delegate"));

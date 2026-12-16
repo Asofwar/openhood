@@ -31,6 +31,32 @@ pub extern "system" fn oh_audio_enable_finished(sink: Option<FinishedSink>) -> i
     i32::from(sink.is_some_and(|sink| FINISHED.set(sink).is_ok()))
 }
 
+/// Delegate tokens have call lifetime. Resolve them into managed roots
+/// synchronously so native queues never hold a collectible reference.
+type Registration = extern "system" fn(u32, u32, usize, usize, usize, usize);
+static REGISTER: OnceLock<Registration> = OnceLock::new();
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_audio_enable_registration_v1(sink: Option<Registration>) -> i32 {
+    i32::from(sink.is_some_and(|f| REGISTER.set(f).is_ok()))
+}
+
+pub(crate) fn finished(id: u32, token: usize) {
+    if id != 0 && token != 0 {
+        if let Some(sink) = REGISTER.get() {
+            sink(0, id, token, 0, 0, 0);
+        }
+    }
+}
+pub(crate) fn modifiers(tokens: [usize; 4]) {
+    if let Some(sink) = REGISTER.get() {
+        let [sim, skill, quality, material] = tokens;
+        sink(1, 0, sim, skill, quality, material);
+    }
+}
+
 /// Reports completed sounds, with their owners, to the managed sink.
 pub(crate) fn deliver(finished: &[(u32, Option<u64>)]) {
     if let Some(sink) = FINISHED.get() {
