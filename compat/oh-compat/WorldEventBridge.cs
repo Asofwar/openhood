@@ -80,6 +80,90 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_intersection_enable_v1", ExactSpelling = true)]
         private static extern int EnableIntersection(IntPtr callback);
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void ToolRegistration(IntPtr token);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void ToolNotification(uint kind, uint tool, uint product);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ToolEvent(uint id, ulong target, ulong argument, IntPtr keys);
+        private static readonly ToolRegistration toolRegistration = RegisterTool;
+        private static readonly ToolNotification toolNotification = NotifyTool;
+        private static readonly ToolEvent toolEvent = DispatchTool;
+        private static Delegate buildBuy;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_user_tool_callbacks_v1", ExactSpelling = true)]
+        private static extern int EnableTools(IntPtr registration, IntPtr notification, IntPtr worldEvent);
+
+        private static void RegisterTool(IntPtr token)
+        {
+            // The opaque token expires as soon as the P/Invoke returns.
+            var handlers = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+            var callback = handlers.MarshalNativeToManaged(token) as Delegate;
+            lock (world) buildBuy = callback;
+        }
+
+        private static void NotifyTool(uint kind, uint tool, uint product)
+        {
+            Delegate callback;
+            lock (world) callback = buildBuy;
+            if (callback == null) return;
+            try { callback.DynamicInvoke(kind, tool, product); }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Build/buy notification failed. " + error.Message);
+            }
+        }
+
+        private static int DispatchTool(uint id, ulong target, ulong argument, IntPtr keys)
+        {
+            try
+            {
+                Binding slot;
+                lock (world) slot = id < world.Length ? world[id] : null;
+                if (slot == null) return 0;
+                var handler = slot.Handler;
+                var method = handler == null ? slot.Resolve() : handler.Method;
+                if (method == null) return 0;
+                object[] args;
+                switch (id)
+                {
+                    case 18: case 19:
+                        args = new object[] { target, argument }; break;
+                    case 32: case 65:
+                        var parameters = method.GetParameters();
+                        if (keys == IntPtr.Zero || parameters.Length != (id == 32 ? 3 : 5)) return 0;
+                        Type key = parameters[id == 32 ? 2 : 1].ParameterType;
+                        if (key.FullName != "Sims3.SimIFace.ResourceKey" || Marshal.SizeOf(key) != 16) return 0;
+                        object first = Marshal.PtrToStructure(keys, key);
+                        args = id == 32
+                            ? new object[] { target, (uint)argument, first }
+                            : new object[] { (int)argument, first, Marshal.PtrToStructure(IntPtr.Add(keys, 16), key),
+                                Marshal.PtrToStructure(IntPtr.Add(keys, 32), key), null };
+                        break;
+                    case 35: case 41: case 42:
+                        args = new object[] { target, (uint)argument }; break;
+                    case 66:
+                        args = new object[] { (uint)target, (uint)argument }; break;
+                    case 67:
+                        args = new object[] { target, unchecked((int)argument) }; break;
+                    case 25: case 26: case 28: case 37: case 38: case 39: case 40: case 53:
+                        args = new object[] { target }; break;
+                    default: return 0;
+                }
+                object result = handler == null ? method.Invoke(null, args) : handler.DynamicInvoke(args);
+                // HandToolAllowPlacement signals refusal by returning an error string.
+                if (id == 26) return result == null ? 1 : 0;
+                if (id == 25 || id == 28 || id == 53)
+                    return result is bool && (bool)result ? 1 : 0;
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Tool world event failed. " + error.Message);
+                return 0;
+            }
+        }
+
         private static int AllowIntersection(ulong owner, ulong other, IntPtr transform)
         {
             try
@@ -143,6 +227,10 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to bind lot events.");
             if (EnableIntersection(Marshal.GetFunctionPointerForDelegate(intersection)) != 1)
                 throw new InvalidOperationException("Unable to bind the placement callback.");
+            if (EnableTools(Marshal.GetFunctionPointerForDelegate(toolRegistration),
+                Marshal.GetFunctionPointerForDelegate(toolNotification),
+                Marshal.GetFunctionPointerForDelegate(toolEvent)) != 1)
+                throw new InvalidOperationException("Unable to bind the build/buy callbacks.");
         }
 
         // Replace a snapshot. Script code may register or remove handlers

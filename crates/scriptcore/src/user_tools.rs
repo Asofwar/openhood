@@ -1,6 +1,12 @@
 //! The user tool manager and the tool switches of `ScriptCore.UserToolUtils`.
 //!
-//! See `docs/scriptcore/UserToolUtils.md`.
+//! See `docs/scriptcore/UserToolUtils.md` and `docs/scriptcore/UserToolCommands.md`.
+
+pub(crate) mod events;
+pub(crate) mod input;
+use crate::saved_native_reader::tool_edit;
+pub(crate) use crate::saved_native_reader::tool_edit::submit_finish;
+use oh_dbpf::Tgi;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -16,6 +22,8 @@ type CloseTool = extern "system" fn();
 struct Manager {
     close_current: Option<CloseTool>,
     prices: PriceScales,
+    active: Option<input::Tool>,
+    settings: input::Settings,
 }
 
 #[derive(Clone, Copy)]
@@ -87,8 +95,46 @@ fn replace_manager(next: Option<Manager>) {
         let mut manager = MANAGER.lock().unwrap_or_else(|error| error.into_inner());
         std::mem::replace(&mut *manager, next)
     };
-    if let Some(close) = previous.and_then(|manager| manager.close_current) {
-        close();
+    if let Some(manager) = previous {
+        if let Some(tool) = manager.active {
+            tool.close(false);
+        }
+        tool_edit::flush(false);
+        if let Some(close) = manager.close_current {
+            close();
+        }
+    }
+}
+
+pub(crate) fn running() -> bool {
+    MANAGER.lock().is_ok_and(|manager| manager.is_some())
+}
+
+pub(crate) fn has_hand() -> bool {
+    input::current_id() == Some(4)
+}
+
+pub(crate) fn replace_undoable(old: u64, new: u64) {
+    if !running() || old == new || old == 0 || new == 0 {
+        return;
+    }
+    input::replace(old, new);
+    tool_edit::replace(old, new);
+}
+
+pub(crate) fn active_lot_changed() {
+    if !running() {
+        return;
+    }
+    if input::current_id().is_some_and(|id| !matches!(id, 28 | 29)) {
+        close(true);
+    }
+    events::notify(4, 0, 0);
+}
+
+pub(crate) fn flush() {
+    if running() {
+        tool_edit::flush(false);
     }
 }
 
@@ -101,7 +147,7 @@ pub extern "system" fn oh_user_tool_open_v1(close: Option<CloseTool>) -> i32 {
     let (Some(manager), Some(close)) = (manager.as_mut(), close) else {
         return 0;
     };
-    if manager.close_current.is_some() {
+    if manager.close_current.is_some() || manager.active.is_some() {
         return 0;
     }
     manager.close_current = Some(close);
@@ -110,13 +156,55 @@ pub extern "system" fn oh_user_tool_open_v1(close: Option<CloseTool>) -> i32 {
 
 /// Clear the active tool before notifying it. Closing can reenter the manager.
 pub(crate) fn on_close() {
-    let current = MANAGER
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_mut()
-        .and_then(|manager| manager.close_current.take());
+    close(false);
+}
+
+fn close(cancelled: bool) {
+    let (current, active) = {
+        let mut lock = MANAGER.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(manager) = lock.as_mut() else {
+            return;
+        };
+        (manager.close_current.take(), manager.active.take())
+    };
+    if let Some(tool) = active {
+        tool.close(cancelled);
+    }
     if let Some(close) = current {
         close();
+    }
+}
+
+pub(crate) fn generic_with_product(
+    operation: u32,
+    instance: u64,
+    group: u32,
+    type_id: u32,
+    preset: u32,
+) {
+    if !running() {
+        return;
+    }
+    match operation {
+        100 | 101 => {
+            if !input::busy() {
+                tool_edit::change_history(operation == 101);
+            }
+        }
+        102 => tool_edit::flush(true),
+        502 => tool_edit::report(),
+        0..=31 | 50 | 51 => {
+            input::product(
+                operation,
+                Tgi {
+                    instance,
+                    group,
+                    type_id,
+                },
+                preset,
+            );
+        }
+        _ => generic(operation),
     }
 }
 

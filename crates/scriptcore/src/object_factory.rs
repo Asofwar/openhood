@@ -104,7 +104,7 @@ pub(crate) unsafe fn create_from_buffer(
     }
 }
 
-fn create_pinned(key: Tgi, bytes: &[u8]) -> u64 {
+pub(crate) fn create_pinned(key: Tgi, bytes: &[u8]) -> u64 {
     match catch_unwind(|| create_object(key, bytes)) {
         Ok(Ok(guid)) => guid.unwrap_or(0),
         Ok(Err(error)) => {

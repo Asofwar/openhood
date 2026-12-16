@@ -1,0 +1,362 @@
+//! Capture is local to a specific tool instance. Hits come from the live
+//! viewport, never from the last pointer position of a different view.
+
+use super::{
+    brush_index, events, hand, lists, same, tool_edit, Arc, Brush, Choice, Tool, EMPTY, MANAGER,
+};
+use crate::scene_pick::kind;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Hit {
+    kind: u32,
+    pub(super) id: u64,
+    point: [f32; 3],
+}
+
+impl Hit {
+    fn read(x: f32, y: f32) -> Option<Self> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let pixel = [x, y].map(|p| p.floor() as i32);
+        let (kind, id, point) = crate::windows::pick::tool_hit(pixel)?;
+        point
+            .iter()
+            .all(|x| x.is_finite())
+            .then_some(Self { kind, id, point })
+    }
+
+    fn object(self) -> Option<tool_edit::Subject> {
+        if self.kind != kind::OBJECT || self.id == 0 {
+            return None;
+        }
+        tool_edit::subject(self.id)
+    }
+}
+
+struct Action {
+    choice: Arc<Choice>,
+    mode: u32,
+    modifiers: u32,
+    hit: Option<Hit>,
+    start: Option<Hit>,
+    path: Vec<[f32; 3]>,
+    elapsed_ms: f32,
+    brush: Brush,
+    turn: i32,
+    inventory: i32,
+    created: Option<u64>,
+}
+
+fn modifier_bits(mask: u32) -> u32 {
+    ((mask & 1) << 1) | ((mask & 2) >> 1) | (mask & 4)
+}
+
+impl Tool {
+    fn pointer(
+        &mut self,
+        event: u32,
+        hit: Option<Hit>,
+        mask: u32,
+        drop: bool,
+        brush: Brush,
+    ) -> Option<Action> {
+        let capture = &mut self.capture;
+        match event {
+            0 => {
+                capture.down = true;
+                capture.began = Some(std::time::Instant::now());
+                capture.origin = hit;
+                capture.active = hit.is_some();
+                capture.path.clear();
+            }
+            1 if capture.down || drop => {
+                capture.down = false;
+                capture.active = false;
+            }
+            2 => {}
+            3 => {
+                *capture = Default::default();
+                return None;
+            }
+            _ => return None,
+        }
+        capture.modifiers = modifier_bits(mask);
+        capture.last = hit;
+        if (capture.active || event == 1) && matches!(self.choice.id, 15 | 18 | 23) {
+            if let Some(point) = hit.map(|hit| hit.point) {
+                if capture.path.last() != Some(&point) {
+                    capture.path.push(point);
+                }
+            }
+        }
+        let start = capture.origin;
+        let path = if event == 1 {
+            capture.origin = None;
+            std::mem::take(&mut capture.path)
+        } else {
+            Vec::new()
+        };
+        Some(Action {
+            choice: self.choice.clone(),
+            mode: self.mode,
+            modifiers: capture.modifiers,
+            hit,
+            start,
+            path,
+            brush,
+            turn: self.turn,
+            inventory: self.inventory,
+            created: self.created,
+            elapsed_ms: capture
+                .began
+                .map_or(0., |t| t.elapsed().as_secs_f32() * 1000.),
+        })
+    }
+}
+
+pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
+    if event > 3 || (event < 2 && button != 1000) {
+        return;
+    }
+    let hit = if event == 3 { None } else { Hit::read(x, y) };
+    let drop = event == 1 && hand::drop_on_mouse_up();
+    let action = {
+        let Ok(mut holder) = MANAGER.lock() else {
+            return;
+        };
+        let Some(manager) = holder.as_mut() else {
+            return;
+        };
+        let Some(tool) = manager.active.as_mut() else {
+            return;
+        };
+        let brush = brush_index(tool.choice.id)
+            .map(|i| manager.settings.brushes[i])
+            .unwrap_or_default();
+        tool.pointer(event, hit, mask, drop, brush)
+    };
+    let Some(action) = action else {
+        return;
+    };
+    match (event, action.choice.id) {
+        (2, 4 | 19 | 20) => action.preview(),
+        (1, 4 | 19 | 20) => action.hand(drop),
+        (1, 12 | 50) => {
+            if let Some(item) = action.hit.and_then(Hit::object) {
+                tool_edit::delete(item.id, false);
+            }
+        }
+        (1, 22) => action.eyedropper(),
+        (1, 1 | 2) => action.finish(),
+        (1, 13..=15 | 18 | 23) => action.terrain(),
+        _ => {}
+    }
+}
+
+fn held(choice: &Arc<Choice>) -> Option<u64> {
+    match choice.id {
+        4 => Some(hand::hand_object()).filter(|&id| id != 0),
+        19 | 20 => same(choice, |tool| tool.created).flatten(),
+        _ => None,
+    }
+}
+
+fn release(choice: &Arc<Choice>, id: u64) {
+    let active = same(choice, |tool| {
+        if tool.created == Some(id) {
+            tool.created = None;
+        }
+        tool.turn = 0;
+        tool.inventory = 0;
+        tool.capture.validity = None;
+    });
+    if active.is_some() && choice.id == 4 && hand::hand_object() == id {
+        hand::hand_detach();
+    }
+}
+
+pub(super) fn delete_held(choice: &Arc<Choice>) {
+    let Some(id) = held(choice) else {
+        return;
+    };
+    let created = same(choice, |tool| tool.created == Some(id)).unwrap_or(false);
+    if created {
+        release(choice, id);
+        events::world(35, id, 1);
+        crate::object_factory::destroy(id);
+    } else if tool_edit::delete(id, true) {
+        release(choice, id);
+    }
+}
+
+pub(super) fn turn(choice: &Arc<Choice>, direction: i32) {
+    let Some(id) = held(choice) else {
+        return;
+    };
+    if same(choice, |tool| {
+        tool.turn = (tool.turn + direction).rem_euclid(8)
+    })
+    .is_some()
+    {
+        events::world(39, id, 0);
+    }
+}
+
+impl Action {
+    fn preview(&self) {
+        let Some(id) = held(&self.choice) else {
+            return;
+        };
+        if self.choice.id == 4 && !hand::hand_visible() {
+            return;
+        }
+        let valid = self
+            .hit
+            .and_then(|h| tool_edit::local(tool_edit::lot()?, h.point))
+            .is_some();
+        let wall = self.hit.is_some_and(|h| h.kind == kind::WALL);
+        let Some(previous) = same(&self.choice, |tool| {
+            tool.capture.validity.replace((id, valid, wall))
+        }) else {
+            return;
+        };
+        if previous.map(|p| (p.0, p.1)) != Some((id, valid)) {
+            events::world(41, id, u64::from(valid));
+        }
+        if previous.map(|p| (p.0, p.2)) != Some((id, wall)) {
+            events::world(42, id, u64::from(!wall));
+        }
+        events::world(if valid { 37 } else { 38 }, id, 0);
+    }
+
+    fn hand(&self, drop: bool) {
+        let Some(id) = held(&self.choice) else {
+            let Some(object) = self.hit.and_then(Hit::object) else {
+                return;
+            };
+            if self.choice.id != 4 || !tool_edit::can_pick_up(object) {
+                return;
+            }
+            if same(&self.choice, |_| ()).is_none() {
+                return;
+            }
+            if hand::hand_attach(object.id, false) {
+                events::pickup(object.id, false, object.key.unwrap_or(EMPTY));
+            }
+            return;
+        };
+        if self.choice.id == 4 && !hand::hand_visible() {
+            return;
+        }
+        let created = self.created == Some(id);
+        if let Some(hit) = self.hit {
+            if tool_edit::place(id, hit.point, created, self.turn) {
+                release(&self.choice, id);
+                if self.inventory != 0 {
+                    events::world(67, id, u64::MAX);
+                }
+                return;
+            }
+        }
+        if drop && hand::hand_object() == id {
+            // An invalid drop keeps the object in the hand. It must not
+            // retry on an unrelated mouse-up with no corresponding press.
+            hand::hand_attach(id, false);
+        }
+        events::world(38, id, 0);
+    }
+
+    fn eyedropper(&self) {
+        let Some(item) = self.hit.and_then(Hit::object) else {
+            return;
+        };
+        let Some(key) = item.key else {
+            return;
+        };
+        if item.script && !events::world(53, item.id, 0) {
+            return;
+        }
+        let product = lists::collection_key(key);
+        let Some(id) = lists::collection_tool(product) else {
+            return;
+        };
+        let keys = [product, item.preset.unwrap_or(EMPTY), EMPTY];
+        events::eyedropper(id, keys);
+        // ScriptCore may have started the new tool synchronously.
+        if same(&self.choice, |_| ()).is_some() {
+            super::set(id as i32, keys, None, 1);
+        }
+    }
+
+    fn finish(&self) {
+        let Some(hit) = self.hit else {
+            return;
+        };
+        let kind = match (self.choice.id, hit.kind) {
+            (1, kind::WALL) => 3,
+            (2, kind::FLOOR | kind::TERRAIN) => 2,
+            _ => return,
+        };
+        let flood = self.mode != 0 || self.modifiers & 1 != 0;
+        crate::design::swap::paint(
+            kind,
+            hit.point,
+            self.choice.keys,
+            self.choice.xml.clone(),
+            flood,
+        );
+    }
+
+    fn terrain(&self) {
+        let Some(hit) = self.hit.or(self.start) else {
+            return;
+        };
+        let Some(lot) = tool_edit::lot() else {
+            return;
+        };
+        let start = self.start.unwrap_or(hit);
+        tool_edit::terrain(
+            lot,
+            tool_edit::Stroke {
+                tool: self.choice.id,
+                key: self.choice.keys[0],
+                mode: self.mode,
+                modifiers: self.modifiers,
+                start: start.point,
+                end: hit.point,
+                trail: &self.path,
+                width: self.brush.width,
+                softness: self.brush.softness,
+                elapsed_ms: self.elapsed_ms,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_rejects_spurious_release_and_lost_focus_discards_the_stroke() {
+        let mut tool = Tool::new(Arc::new(super::super::tests::choice(15)));
+        let hit = Some(Hit {
+            kind: kind::TERRAIN,
+            id: 0,
+            point: [2., 3., 4.],
+        });
+        let brush = Brush::default();
+        assert!(tool.pointer(1, hit, 0, false, brush).is_none());
+        assert!(tool.pointer(0, hit, 1, false, brush).is_some());
+        assert!(tool.capture.active);
+        assert_eq!(tool.capture.modifiers, 2);
+        tool.pointer(2, hit, 6, false, brush);
+        assert_eq!(tool.capture.path.len(), 1);
+        assert_eq!(tool.capture.modifiers, 5);
+        tool.pointer(3, None, 0, false, brush);
+        assert!(!tool.capture.active);
+        assert!(tool.capture.path.is_empty());
+        assert!(tool.pointer(1, hit, 0, false, brush).is_none());
+    }
+}

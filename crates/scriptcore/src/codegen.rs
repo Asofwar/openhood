@@ -195,6 +195,14 @@ impl ValidatedImport {
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_CheckDeleteObjectImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_SetBuildBuyGenericCallbackImpl"
+                    )
+                    | (
                         "ScriptCore.World",
                         "World_DesignModeSwap_SetNewCompositorImpl"
                     )
@@ -803,6 +811,19 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UserToolUtils", "UserToolUtils_CheckDeleteObjectImpl") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::tool_edit::check_delete(_arg0)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_DeleteBlueprintsOnLotImpl") => (Void, &[], "crate::saved_native_reader::tool_edit::delete_blueprints()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_FlushCommandQueues") => (Void, &[], "crate::user_tools::flush()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_ForwardUserToolMouseEventImpl") => (Void, &[Scalar("u32"), Scalar("f32"), Scalar("f32"), Scalar("u32"), Scalar("u32")], "crate::user_tools::input::mouse(_arg0, _arg1, _arg2, _arg3, _arg4)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_ForwardUserToolTriggerEventImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::user_tools::input::trigger(_arg0, _arg1)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_IsBlueprintOnLotImpl") => (Scalar("i8"), &[], "i8::from(crate::saved_native_reader::tool_edit::has_blueprint())"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_IsUserToolBusyImpl") => (Scalar("i8"), &[], "i8::from(crate::user_tools::input::busy())"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_SetBuildBuyGenericCallbackImpl") => (Void, &[Pointer], "crate::user_tools::events::register(_arg0)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_SetCurrentUserToolImpl") => (Scalar("i8"), &[Scalar("i32"), AbiKind::Aggregate(16), AbiKind::Aggregate(16), AbiKind::Aggregate(16), AbiKind::WideString, Scalar("u32")], "i8::from(crate::user_tools::input::set(_arg0, [crate::resources::managed_key(_arg1.0), crate::resources::managed_key(_arg2.0), crate::resources::managed_key(_arg3.0)], unsafe { crate::native::read_string(_arg4, usize::MAX) }, _arg5))"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_SetUserToolModeImpl") => (Void, &[Scalar("u32")], "crate::user_tools::input::mode(_arg0)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_TerrainPaintToolActiveImpl") => (Scalar("i8"), &[], "i8::from(crate::user_tools::input::paint_active())"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_TerrainSculptToolActiveImpl") => (Scalar("i8"), &[], "i8::from(crate::user_tools::input::sculpt_active())"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_ToolInputGenericImpl") => (Void, &[Scalar("u32"), Scalar("f32"), Scalar("f32"), Scalar("i32"), Scalar("i32")], "crate::user_tools::input::generic(_arg0, _arg1, _arg2, _arg3, _arg4)"),
             ("ScriptCore.World", "World_DesignModeSwap_ApplyToObjectImpl") => (Void, &[Scalar("u32")], "crate::design::swap::apply(_arg0);"),
             ("ScriptCore.World", "World_DesignModeSwap_ClearOldCompositorsImpl") => (Void, &[Scalar("u32")], "crate::design::swap::clear(_arg0);"),
             ("ScriptCore.World", "World_DesignModeSwap_CreateImpl") => (Scalar("u32"), &[], "crate::design::swap::create()"),
@@ -3785,7 +3806,7 @@ fn native_forwarder(
             ),
             ("ScriptCore.UserToolUtils", "UserToolUtils_UserToolGenericImpl") => (
                 Void, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")],
-                "crate::user_tools::generic(_arg0)",
+                "crate::user_tools::generic_with_product(_arg0, _arg1, _arg2, _arg3, _arg4)",
             ),
             ("ScriptCore.Audio", "Audio_InitWorldImpl") => (
                 Scalar("i8"), &[], "crate::saved_native_reader::ambience::init_world()",
@@ -6152,7 +6173,7 @@ mod tests {
                     {"name": "b", "kind": "u32"},
                     {"name": "c", "kind": "u32"},
                 ]),
-                "user_tools::generic(_arg0)",
+                "user_tools::generic_with_product(_arg0, _arg1, _arg2, _arg3, _arg4)",
             ),
             (
                 "ScriptCore.Audio",

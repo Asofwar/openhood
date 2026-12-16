@@ -349,6 +349,46 @@ pub(crate) fn collection_key(key: Tgi) -> Tgi {
     key
 }
 
+/// The catalog category and the selected tool use different numbers for
+/// ceilings, half walls and surface products.
+pub(crate) fn collection_tool(key: Tgi) -> Option<u32> {
+    use oh_formats::{catalog_wall::FINISH_TYPE, objd::build};
+    Some(match key.type_id {
+        build::FENCE => 8,
+        types::STAIR_STYLE => 16,
+        types::RAILING_STYLE => 17,
+        build::FIREPLACE => 19,
+        FINISH_TYPE => match collection_product(key)?.object.finish.as_ref()?.kind {
+            1 => 2,
+            2 => 1,
+            _ => return None,
+        },
+        _ => 4,
+    })
+}
+
+pub(crate) fn tool_default(id: u32) -> Option<Tgi> {
+    let item = match id {
+        1 | 2 => surfaces()?
+            .iter()
+            .find(|p| p.object.finish.as_ref().is_some_and(|f| f.kind == 3 - id))?,
+        20 => objects()?
+            .iter()
+            .find(|p| p.object.build_categories & 16 != 0)?,
+        _ => {
+            let category = if id == 30 { 26 } else { id };
+            structural(category)?
+                .iter()
+                .find(|p| within(category, false, p))?
+        }
+    };
+    Some(item.key)
+}
+
+pub(crate) fn fireplace_object(key: Tgi) -> Option<Tgi> {
+    lookup(19, key)?.object.build?.fireplace_object
+}
+
 fn collection_product(key: Tgi) -> Option<&'static Product> {
     use oh_formats::{catalog_wall::FINISH_TYPE, objd::build};
     let rows = match key.type_id {

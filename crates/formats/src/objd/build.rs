@@ -10,6 +10,70 @@ pub const WATER: u32 = 0x060b_390c;
 pub const FIREPLACE: u32 = 0x04f3_cc01;
 pub const PAINT: u32 = catalog_wall::TERRAIN_BRUSH_TYPE;
 
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainBrush {
+    pub operations: [u32; 2],
+    pub tip: oh_dbpf::Tgi,
+    pub rotation: f32,
+    pub width: f32,
+    pub strength: f32,
+    pub texture: Option<oh_dbpf::Tgi>,
+}
+
+/// The tip is a catalog brush shape. Paint products also refer to the
+/// independent diffuse texture that belongs in the lot's layer list.
+pub fn terrain_brush(kind: u32, data: &[u8]) -> Result<TerrainBrush, Error> {
+    if !matches!(kind, WATER | SCULPT | PAINT) {
+        return Err(Error::Invalid("terrain brush type"));
+    }
+    let mut src = Reader(data);
+    let version = src.word()?;
+    if src.word()? != 1 {
+        return Err(Error::Invalid("terrain brush header"));
+    }
+    common_product(&mut src, String::new())?;
+    let operations = [src.word()?, src.word()?];
+    let key = |src: &mut Reader<'_>| -> Result<_, Error> {
+        Ok(oh_dbpf::Tgi {
+            type_id: src.word()?,
+            group: src.word()?,
+            instance: src.long()?,
+        })
+    };
+    let tip = key(&mut src)?;
+    let rotation = f32::from_bits(src.word()?);
+    let width = f32::from_bits(src.word()?);
+    let strength = f32::from_bits(src.word()?);
+    src.skip(5)?;
+    let texture = if kind == PAINT {
+        let texture = key(&mut src)?;
+        if version >= 3 {
+            src.skip(4)?;
+        }
+        if version >= 4 {
+            src.skip(4)?;
+        }
+        Some(texture)
+    } else {
+        None
+    };
+    if !src.0.is_empty()
+        || ![rotation, width, strength].into_iter().all(f32::is_finite)
+        || width <= 0.
+        || strength < 0.
+    {
+        return Err(Error::Invalid("terrain brush fields"));
+    }
+    Ok(TerrainBrush {
+        operations,
+        tip,
+        rotation,
+        width,
+        strength,
+        texture,
+    })
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct BuildFields {
     pub kind: u32,

@@ -527,6 +527,17 @@ namespace OpenHood.Compat
                             arg.MarshalInfo = OpaqueMarshalInfo(module);
                             arg.HasFieldMarshal = true;
                         }
+                        if (import.EntryPoint == "UserToolUtils_SetBuildBuyGenericCallbackImpl"
+                            && method.DeclaringType.FullName == "ScriptCore.UserToolUtils"
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            var arg = method.Parameters.Count == 1 ? method.Parameters[0] : null;
+                            if (arg == null || arg.ParameterType.FullName != "System.Delegate"
+                                || arg.MarshalInfo == null || arg.MarshalInfo.NativeType != NativeType.IntF)
+                                throw new InvalidOperationException("Unexpected build/buy delegate ABI.");
+                            arg.MarshalInfo = OpaqueMarshalInfo(module);
+                            arg.HasFieldMarshal = true;
+                        }
                         if ((import.EntryPoint == "OnlineFeaturesHost_RegisterPromptForCredentialsCallback"
                             || import.EntryPoint == "OnlineFeaturesHost_RegisterPromptForShareCredentialsCallback"
                             || import.EntryPoint == "OnlineFeaturesHost_RegisterMemoryUploadStatusChangedCallback"
@@ -1481,6 +1492,7 @@ namespace OpenHood.Compat
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 3, "UserToolUtils_GetPresetStringImpl");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 0, "UserToolUtils_GetCollectionListImpl");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 9, "UserToolUtils_FeaturedItemGenericImpl");
+            AdjustStringReturns(module, "ScriptCore.UserToolUtils", 1, "UserToolUtils_CheckDeleteObjectImpl");
             AdjustStringReturns(module, "ScriptCore.Simulator", 1, "Simulator_CreateScriptErrorFileImpl",
                 "Simulator_CreateDnPExportFileImpl");
             AdjustStringReturns(module, "ScriptCore.Simulator", 2, "Simulator_CreateExportFileImpl");

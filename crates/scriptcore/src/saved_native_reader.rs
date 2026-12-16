@@ -222,6 +222,8 @@ pub(crate) struct Reader {
     lot_focus: lot_focus::Focus,
     #[cfg(native_stubs)]
     terrain_edits: HashMap<u64, lot_terrain::Surface>,
+    #[cfg(native_stubs)]
+    tool_history: tool_edit::History,
     global_object_group: u64,
     pub(crate) locations: HashMap<u64, SavedPlacedLocation>,
     #[cfg(native_stubs)]
@@ -343,6 +345,8 @@ mod lot_roster;
 pub(crate) mod lot_state;
 #[cfg(native_stubs)]
 pub(crate) mod lot_terrain;
+#[cfg(native_stubs)]
+pub(crate) mod tool_edit;
 #[cfg(all(native_stubs, test))]
 use lot_roster::{lot_candidates_cached, lot_candidates_reference};
 #[cfg(native_stubs)]
@@ -754,6 +758,8 @@ impl SavedNativeReader {
             lot_focus: lot_focus::Focus::new(),
             #[cfg(native_stubs)]
             terrain_edits: HashMap::new(),
+            #[cfg(native_stubs)]
+            tool_history: tool_edit::History::default(),
             global_object_group,
             locations,
             #[cfg(native_stubs)]

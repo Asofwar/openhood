@@ -35,6 +35,26 @@ impl Default for Snapshot {
     }
 }
 
+/// Bind a forwarded tool event to the matching live view. A delayed sample
+/// from another window or position cannot be used to edit an object.
+pub(crate) fn tool_hit(point: [i32; 2]) -> Option<(u32, u64, [f32; 3])> {
+    let registry = lock(&WINDOWS);
+    let pointer = registry.cursor.pointer?;
+    if pointer.scene != 1 || pointer.position.map(|p| p.floor() as i32) != point {
+        return None;
+    }
+    let window = registry
+        .windows
+        .get(&pointer.handle)
+        .filter(|window| window.attached)?;
+    let sample = window.scene_pick.as_deref()?;
+    (sample.kind != kind::NONE && sample.point == point).then_some((
+        sample.kind,
+        sample.object,
+        sample.world,
+    ))
+}
+
 fn road_kind(
     surface: u32,
     point: [f32; 2],

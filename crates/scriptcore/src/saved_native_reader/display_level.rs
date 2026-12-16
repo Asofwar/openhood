@@ -57,4 +57,5 @@ pub(crate) fn set_active_lot(lot: u64) {
         super::mark_active_lot_objects(lot, true);
     }
     super::lot_state::modes::refresh_entrance();
+    crate::user_tools::active_lot_changed();
 }
