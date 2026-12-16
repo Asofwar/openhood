@@ -165,7 +165,7 @@ pub(super) fn set_image(
         detach
     };
     if let Some((old, inner)) = detach {
-        management::remove_child_with(windows, events, inner, old);
+        remove_child(windows, events, inner, old);
     }
     mark_dirty(windows, events, handle);
     Some(true)
@@ -300,7 +300,7 @@ pub(super) fn delete(
         removed.sort_unstable_by_key(|&((column, row), _)| (row, column));
         for (_, cell) in removed {
             if let Some(window) = cell.window {
-                management::remove_child_with(windows, events, inner, window);
+                remove_child(windows, events, inner, window);
             }
         }
     }

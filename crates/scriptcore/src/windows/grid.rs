@@ -672,7 +672,8 @@ pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), 
 }
 
 /// Unlink the child, detach it if its parent is attached, then clear its
-/// parent.
+/// parent. A grid releases the cell slot but keeps the window available for
+/// reuse. Destructive operations handle the window's lifetime separately.
 pub(super) fn remove_child(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -681,17 +682,26 @@ pub(super) fn remove_child(
 ) {
     let attached = {
         let mut registry = lock(windows);
+        // An earlier detach callback in a batch may have moved this window.
+        if registry.windows.get(&child).and_then(|w| w.parent) != Some(parent) {
+            return;
+        }
         let Some(window) = registry.windows.get_mut(&parent) else {
             return;
         };
-        window.children.retain(|&handle| handle != child);
+        let Some(index) = window.children.iter().position(|&handle| handle == child) else {
+            return;
+        };
+        window.children.remove(index);
         window.attached
     };
     if attached {
         detach(windows, events, child);
     }
     if let Some(window) = lock(windows).windows.get_mut(&child) {
-        window.parent = None;
+        if window.parent == Some(parent) {
+            window.parent = None;
+        }
     }
 }
 
@@ -786,7 +796,7 @@ fn clear_cell(
         return Some(false);
     };
     if let (Some(window), Some(inner)) = (cell.window, inner) {
-        management::remove_child_with(windows, events, inner, window);
+        remove_child(windows, events, inner, window);
     }
     mark_dirty(windows, events, grid);
     Some(true)
@@ -888,7 +898,7 @@ fn set_cell_window(
     let (old, inner) = inner;
     // Remove the old window while keeping the cell entry.
     if let (Some(old), Some(inner)) = (old, inner) {
-        management::remove_child_with(windows, events, inner, old);
+        remove_child(windows, events, inner, old);
     }
     // Add the window to the inner window (slot `0xDC`) for attachment, then
     // place it in the cell.

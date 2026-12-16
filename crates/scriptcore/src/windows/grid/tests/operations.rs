@@ -85,6 +85,28 @@ fn image_ownership_survives_a_script_release_and_preserves_cell_format_and_data(
 }
 
 #[test]
+fn replacing_a_window_with_an_image_keeps_the_window_reusable() {
+    let f = fixture([0., 0., 300., 200.]);
+    let image = picture(&f);
+    let child = cell_window(&f.windows, [12., 12.]);
+    let run = |op, value| call(&f, &|_| {}, op, 0, 0, value, 0.).0;
+    assert_eq!(run(GRID_SET_CELL_WINDOW, child), Some(true));
+    assert_eq!(run(GRID_SET_CELL_IMAGE, image), Some(true));
+    {
+        let mut registry = lock(&f.windows);
+        registry.release_image(image);
+        assert_eq!(registry.windows[&child].parent, None);
+        assert!(!registry.windows[&child].attached);
+        assert!(registry.windows[&f.inner].children.is_empty());
+    }
+    assert_eq!(run(GRID_SET_CELL_WINDOW, child), Some(true));
+    let registry = lock(&f.windows);
+    assert_eq!(registry.windows[&f.inner].children, [child]);
+    assert!(registry.windows[&child].attached);
+    assert!(!registry.images.contains_key(&image));
+}
+
+#[test]
 fn deleting_tracks_moves_cell_payloads_but_preserves_unrelated_track_metadata() {
     let f = fixture([0., 0., 420., 200.]);
     let run = |code, a, b, c, value| call(&f, &|_| {}, code, a, b, c, value);

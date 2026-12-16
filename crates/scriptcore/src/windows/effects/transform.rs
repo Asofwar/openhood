@@ -83,6 +83,23 @@ impl Transform {
     }
 }
 
+impl Window {
+    /// A new plain window can use its zero physical rectangle. It cannot
+    /// stand in for a placement that still depends on the parent's bounds.
+    fn transform_area(&self) -> Option<[f32; 4]> {
+        let mut area = self.physical_area()?;
+        if self.actual.is_none() && self.procedures {
+            if self.layouts.is_empty() {
+                return None;
+            }
+            for layout in &self.layouts {
+                layout.apply(None, &mut area)?;
+            }
+        }
+        Some(area)
+    }
+}
+
 impl WindowRegistry {
     /// Maps the top-left-based drawing space into the parent's coordinate system.
     pub(in crate::windows) fn local_transform(
@@ -143,7 +160,7 @@ impl WindowRegistry {
         let mut current = Some(handle);
         while let Some(handle) = current {
             let window = self.windows.get(&handle)?;
-            let [left, top, right, bottom] = window.physical_area()?;
+            let [left, top, right, bottom] = window.transform_area()?;
             point[0] -= (right - left) * 0.5;
             point[1] -= (bottom - top) * 0.5;
             point = self.transform(handle, window).point(point);
@@ -170,7 +187,7 @@ impl WindowRegistry {
         // point. Per-window subtractions would round it once per ancestor.
         let mut inverse = Transform::identity();
         for (handle, window) in path.into_iter().rev() {
-            let [left, top, right, bottom] = window.physical_area()?;
+            let [left, top, right, bottom] = window.transform_area()?;
             inverse.offset[0] -= (right + left) * 0.5;
             inverse.offset[1] -= (bottom + top) * 0.5;
             if window.procedures || self.anchors.contains_key(&handle) {

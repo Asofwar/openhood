@@ -1494,8 +1494,8 @@ enum Frame {
     Drawable(Box<DrawableObject>),
     DrawableChildren(Vec<Option<Box<DrawableObject>>>),
     DrawableColors(Vec<String>),
-    FrameStyles(Vec<frame_border::State>),
-    FrameStyle(frame_border::State),
+    BorderStyles(Vec<frame_border::State>),
+    BorderStyle(frame_border::State),
     /// An image array of a drawable object and the elements read so far.
     DrawableImages {
         property: u32,
@@ -1612,17 +1612,17 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                             _ => Frame::Skip,
                         }
                     }
-                    Some(Frame::FrameStyles(states)) if tag.name().as_ref() == b"struct" => {
+                    Some(Frame::BorderStyles(states)) if tag.name().as_ref() == b"struct" => {
                         ensure!(states.len() < 8, "too many border states");
                         let state = frame_border::Border::default().states[states.len()];
                         if open {
-                            Frame::FrameStyle(state)
+                            Frame::BorderStyle(state)
                         } else {
                             states.push(state);
                             Frame::Skip
                         }
                     }
-                    Some(Frame::FrameStyle(state)) if tag.name().as_ref() == b"prop" => {
+                    Some(Frame::BorderStyle(state)) if tag.name().as_ref() == b"prop" => {
                         let id = attribute(tag, b"propid")?.as_deref().and_then(number);
                         if let Some(value) = attribute(tag, b"value")?.as_deref().and_then(number) {
                             match id {
@@ -1690,7 +1690,7 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                             (Some(frame_border::STATES), Some(b"struct"))
                                 if open && drawable.frame.is_some() =>
                             {
-                                Frame::FrameStyles(Vec::new())
+                                Frame::BorderStyles(Vec::new())
                             }
                             (Some(frame_border::OUTLINE), _) if drawable.frame.is_some() => {
                                 if let (Some(frame), Some(value)) = (
@@ -1922,12 +1922,12 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                         drawable.images.insert(property, slots);
                     }
                 }
-                Some(Frame::FrameStyle(state)) => {
-                    if let Some(Frame::FrameStyles(states)) = frames.last_mut() {
+                Some(Frame::BorderStyle(state)) => {
+                    if let Some(Frame::BorderStyles(states)) = frames.last_mut() {
                         states.push(state);
                     }
                 }
-                Some(Frame::FrameStyles(states)) => {
+                Some(Frame::BorderStyles(states)) => {
                     if let Some(Frame::Drawable(object)) = frames.last_mut() {
                         if let Some(frame) = object.frame.as_mut() {
                             frame.states[..states.len()].copy_from_slice(&states);
@@ -4570,6 +4570,34 @@ mod tests {
             AREA_PROPERTY,
             [1.0, 1.0, 2.0, 2.0]
         ));
+    }
+
+    #[test]
+    fn detached_windows_round_trip_until_an_ancestor_needs_placement() {
+        let mut registry = WindowRegistry::new();
+        let (parent, _) = registry.create(WINDOW_CLASS).unwrap();
+        let (child, _) = registry.create(WINDOW_CLASS).unwrap();
+        registry.insert_child(parent, child).unwrap();
+        let point = [4.0, -6.0];
+        let screen = registry.window_to_screen(child, point).unwrap();
+        assert_eq!(
+            registry.screen_to_window(child, screen),
+            Some((true, point))
+        );
+
+        let window = registry.windows.get_mut(&parent).unwrap();
+        window.procedures = true;
+        window.layouts.push(LayoutProc::Simple(9));
+        assert_eq!(registry.window_to_screen(child, point), None);
+        assert_eq!(registry.screen_to_window(child, screen), None);
+
+        registry.windows.get_mut(&parent).unwrap().actual = Some([8.0, 3.0, 24.0, 12.0]);
+        let screen = registry.window_to_screen(child, point).unwrap();
+        assert_eq!(screen, [12.0, -3.0]);
+        assert_eq!(
+            registry.screen_to_window(child, screen),
+            Some((true, point))
+        );
     }
 
     #[test]
