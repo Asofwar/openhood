@@ -175,6 +175,14 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.DownloadContent",
+                        "DownloadContent_ExportLotImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
+                        "DownloadContent_ExportHouseholdImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
                         "DownloadContent_ImportLotContentsImpl"
                     )
                     | (
@@ -621,6 +629,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_ExportHouseholdImpl") => (Scalar("i8"), &[AbiKind::WideString, Pointer], "unsafe { crate::download_content::publish::share(crate::wide_path(_arg0),_arg1,false) }"),
+            ("ScriptCore.DownloadContent", "DownloadContent_ExportLotImpl") => (Scalar("i8"), &[AbiKind::WideString, Pointer], "unsafe { crate::download_content::publish::share(crate::wide_path(_arg0),_arg1,true) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_InstallContentImpl") => (Scalar("u32"), &[AbiKind::WideString], "crate::download_content::install::install(unsafe { crate::wide_path(_arg0) })"),
             ("ScriptCore.DownloadContent", "DownloadContent_UnInstallContentImpl") => (Scalar("u32"), &[AbiKind::WideString], "crate::download_content::install::uninstall(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
             ("ScriptCore.DownloadContent", "DownloadContent_LoadNewlyDownloadedChallenges") => (Void, &[], "crate::download_content::install::load_challenges()"),
