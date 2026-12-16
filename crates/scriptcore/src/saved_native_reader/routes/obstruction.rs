@@ -193,6 +193,37 @@ fn run(handle: u32, query: Query, name: &'static str) -> u64 {
     })
 }
 
+pub(crate) fn object_obstruction(
+    object: u64,
+    point: [f32; 3],
+    options: [u64; 2],
+    ignored: u64,
+    path_type: u32,
+) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 8;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 8;
+    };
+    if !point.into_iter().all(f32::is_finite) {
+        return 8;
+    }
+    let filter = RouteFilter {
+        options,
+        ..Default::default()
+    };
+    query_world(reader, filter, |world| {
+        let reason = world.direct_point(object, point, ignored, path_type)?;
+        world.world_failure()?;
+        Ok(reason)
+    })
+    .unwrap_or_else(|Unsupported| {
+        record_unimplemented_in(reader, "RouteManager_IsRouteToObjectUnobstructed");
+        8
+    })
+}
+
 /// Test one routing slot without creating or reusing a route. The ignored
 /// object is a separate reference, never the follower of the temporary filter.
 pub(crate) fn slot_obstruction(

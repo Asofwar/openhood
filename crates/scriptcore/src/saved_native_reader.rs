@@ -382,9 +382,9 @@ pub(crate) use routes::{
         start_route_group, stop_route, update_route_group, update_route_spec,
     },
     obstruction::{
-        idle_at_current_location, obstruction_at_world_or_lot_point, route_destination_obstruction,
-        route_point_obstruction, route_point_routable, route_sim_obstruction, set_route_profile,
-        slot_obstruction,
+        idle_at_current_location, object_obstruction, obstruction_at_world_or_lot_point,
+        route_destination_obstruction, route_point_obstruction, route_point_routable,
+        route_sim_obstruction, set_route_profile, slot_obstruction,
     },
     route_start_argument,
 };

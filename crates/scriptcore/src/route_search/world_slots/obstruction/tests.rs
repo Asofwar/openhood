@@ -141,6 +141,19 @@ fn direct_slot_requires_an_enabled_matching_row_even_for_zero() {
 }
 
 #[test]
+fn arbitrary_point_preserves_blocking_reason_without_slot_lookup() {
+    with_lot(&slot_package(15, None), &[1], |world| {
+        let point = [0.25, 5., 0.5];
+        world.slots.tables.borrow_mut().insert(TABLE, Vec::new());
+        assert_eq!(world.direct_point(41, point, 102, 0), Ok(3));
+        assert_eq!(world.direct_point(41, point, 101, 0), Ok(0));
+        assert_eq!(world.direct_point(900, point, 0, 0), Ok(0));
+        world.filter.options = [OVERRIDE, 0];
+        assert_eq!(world.direct_point(41, point, 0, 0), Ok(0));
+    });
+}
+
+#[test]
 fn direct_slot_preserves_numeric_reasons_filter_and_reference() {
     let package = slot_package(15, None);
     for (category, code) in [(1, 3), (12, 4), (9, 6), (10, 7)] {

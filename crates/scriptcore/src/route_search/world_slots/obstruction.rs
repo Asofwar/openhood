@@ -101,6 +101,34 @@ enum Segment {
 }
 
 impl SavedSearchWorld<'_> {
+    /// A caller-provided point already has world coordinates. Its lot and
+    /// level belong to that point, even if the target is across a lot edge.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn direct_point(
+        &self,
+        object: u64,
+        point: [f32; 3],
+        reference: u64,
+        path_type: u32,
+    ) -> Result<i32, Unsupported> {
+        if !self.object_exists(object) {
+            return Ok(0);
+        }
+        let [primary, secondary] = self.filter.options;
+        let lot = self.lot_containing(point[0], point[2])?.map(|l| l.id);
+        let level = self.level_of_point(point)?;
+        let result = self.slot_obstruction(&SlotGoalCheck {
+            object,
+            point: RoutePoint::at(point, level),
+            lot,
+            reference,
+            path_type,
+            options: RouteOptions { primary, secondary },
+            blocking: false,
+        })?;
+        Ok(i32::from(result.code))
+    }
+
     /// Standalone query. Its level comes from the position, but the sector
     /// and pool checks belong to the slot owner's current group.
     #[cfg(any(native_stubs, test))]
