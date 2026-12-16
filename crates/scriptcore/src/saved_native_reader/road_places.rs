@@ -9,6 +9,9 @@ use crate::route_search::{
 };
 use std::ffi::c_void;
 
+#[allow(unsafe_code)]
+pub(crate) mod automation;
+
 const ENTRY: &str = "World_FindPlacesOnRoad";
 
 pub(super) fn find(
@@ -89,6 +92,22 @@ pub(crate) unsafe fn arrays(
     if positions.is_null() || rotations.is_null() || positions == rotations {
         return 0;
     }
+    unsafe {
+        emit(object, position, kind, count, spacing, |places| {
+            write_arrays(ENTRY, places, positions, rotations)
+        })
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn emit(
+    object: u64,
+    position: *const c_void,
+    kind: u32,
+    count: u32,
+    spacing: f32,
+    publish: impl FnOnce(&[RoadPlace]) -> i8,
+) -> i8 {
     let Some(start) = (unsafe { placement_pqi::vector::<3>(position) }) else {
         return 0;
     };
@@ -99,7 +118,7 @@ pub(crate) unsafe fn arrays(
     if !enough {
         return 0;
     }
-    unsafe { write_arrays(ENTRY, &places, positions, rotations) }
+    publish(&places)
 }
 
 #[allow(unsafe_code)]

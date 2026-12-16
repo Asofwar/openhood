@@ -70,6 +70,22 @@ pub(crate) unsafe fn arrays(
     positions: *mut c_void,
     rotations: *mut c_void,
 ) -> i8 {
+    // SAFETY: The wrapper keeps the two distinct output slots alive until adoption.
+    unsafe {
+        emit(id, start, count, raised, |entry, places| {
+            road_places::write_arrays(entry, places, positions, rotations)
+        })
+    }
+}
+
+#[allow(unsafe_code)]
+pub(super) unsafe fn emit(
+    id: u64,
+    start: *const c_void,
+    count: u32,
+    raised: Option<bool>,
+    publish: impl FnOnce(&'static str, &[RoadPlace]) -> i8,
+) -> i8 {
     let entry = if raised.is_some() {
         "World_FindPlacesOnShoreline"
     } else {
@@ -86,6 +102,5 @@ pub(crate) unsafe fn arrays(
             return 0;
         }
     };
-    // SAFETY: The wrapper keeps the two distinct output slots alive until adoption.
-    unsafe { road_places::write_arrays(entry, &places, positions, rotations) }
+    publish(entry, &places)
 }
