@@ -168,6 +168,33 @@ pub fn stilt_proxy(data: &[u8]) -> Result<Tgi, Error> {
     }
     Ok(link)
 }
+
+/// The first linked segment in a keyed fence, or the appliance at the base
+/// of a modular fireplace. The remaining links describe joins and chimneys.
+pub fn preview_model(kind: u32, data: &[u8]) -> Result<Option<oh_dbpf::Tgi>, Error> {
+    let (version, mut body, keys) = super::keyed(data, false)?;
+    if kind == FENCE && version >= 5 {
+        if version >= 7 {
+            for _ in 0..body.count()? {
+                body.skip(1)?;
+                let size = body.count()?;
+                body.skip(size)?;
+                body.skip(4)?;
+            }
+        }
+        common_product(&mut body, String::new())?;
+        let key = lookup(&keys, body.count()?)?;
+        return Ok(key.filter(|key| key.type_id == types::VPXY));
+    }
+    if kind == FIREPLACE && version == 2 {
+        common_product(&mut body, String::new())?;
+        body.skip(1)?;
+        let key = lookup(&keys, body.count()?)?;
+        return Ok(key.filter(|key| key.type_id == types::OBJD));
+    }
+    Ok(None)
+}
+
 pub fn presets_xml(kind: u32, data: &[u8]) -> Result<Vec<PresetXml>, Error> {
     let mut designs = Vec::new();
     read(kind, data, Some(&mut designs), None)?;

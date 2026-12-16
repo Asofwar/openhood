@@ -85,6 +85,9 @@ impl Sizes {
             0x0580_a2cc | 0x5437_2470 => SIM,
             0x0580_a2b4 | 0x2653_e3c8 | 0x5de9_dba0 | 0x2d42_84f0 => OBJECT,
             0x0589_dc44 => 0x6143_7143,
+            0x05b1_7698 | 0x05b1_b524 => OBJECT,
+            0x7aed_2fc0 => 0x7a28_a359,
+            0xad36_6f94 => 0x703e_7dae,
             0x626f_60cc => 0x6283_ae8a,
             0xd84e_7fc4 | 0xf6a0_b710 => 0x8c8a_aca8,
             FIRST_IMAGE | 0x9a6b_ff0c => 0xae0b_beee,
@@ -134,6 +137,18 @@ pub(crate) fn portrait_target(
     template: u64,
 ) -> Option<(Tgi, [u32; 2])> {
     let key = make_key(source, index, size, camera, technique, template, None)?;
+    Some((key, Sizes::installed()?.extent(key, size as usize)))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn pregeneration_target(
+    source: Tgi,
+    index: i32,
+    size: u32,
+    camera: i32,
+    replacement: Option<u64>,
+) -> Option<(Tgi, [u32; 2])> {
+    let key = make_key(source, index, size, camera, 0, 0, replacement)?;
     Some((key, Sizes::installed()?.extent(key, size as usize)))
 }
 
@@ -255,11 +270,25 @@ impl Request {
             types::RAILING_STYLE => 0x2d42_84f0 + size,
             oh_formats::catalog_wall::FINISH_TYPE => 0x0589_dc44 + size,
             oh_formats::catalog_foundation::TYPE => types::IMAG_PNG,
-            types::CASP | types::COMPOUND_BLEND | 0x93d8_4841 => {
+            types::MODL if key.group == 0x02c3_bdf7 => 0x7aed_2fc0 + size,
+            types::MODL => {
+                let state = self
+                    .material
+                    .to_le_bytes()
+                    .into_iter()
+                    .fold(self.geometry, |hash, byte| {
+                        hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+                    });
+                key.instance = u64::from(key.instance as u32) | (u64::from(state) << 32);
+                0xad36_6f94 + size
+            }
+            objd::build::FIREPLACE => 0x05b1_7698 + size,
+            objd::build::PAINT => 0x05b1_b524 + size,
+            types::CASP | types::COMPOUND_BLEND | types::FUR_BLEND => {
                 group = self.index.max(0) as u32;
                 0x626f_60cc + size
             }
-            0x0355_5ba8 => 0x626f_60cc + size,
+            types::HAIR_TONE | types::FACE | types::SKIN_TONE_PRESET => 0x626f_60cc + size,
             0x04f8_8964 => {
                 group = camera;
                 0x5437_2470 + size.min(2)
@@ -381,6 +410,10 @@ pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Resu
         if let Some(data) = crate::download_content::featured::thumbnail(key)? {
             return read(&data).map(Some);
         }
+    }
+    #[cfg(native_stubs)]
+    if let Some(bytes) = crate::thumbnail_manager::pregeneration::packed(key) {
+        return read(&bytes).map(Some);
     }
     if key.type_id & !3 == 0x5437_2470 {
         if let Some(data) = crate::download_content::travel::read_sim(&key) {
@@ -630,6 +663,24 @@ pub(crate) fn thumbnail_image(
     else {
         return Some(0);
     };
+    #[cfg(native_stubs)]
+    {
+        use crate::thumbnail_manager::pregeneration::{collect, Target};
+        let request = &thumbnail.request;
+        collect(|| {
+            thumbnail.variants.iter().map(move |variant| Target {
+                source: request.source,
+                key: variant.key,
+                extent: variant.extent,
+                age_gender: request.age_gender,
+                preset: request.index,
+                camera: request.camera,
+                technique: request.technique,
+                geometry: request.geometry,
+                material: request.material,
+            })
+        });
+    }
     let mut queue = queue();
     let mut registry = lock(&WINDOWS);
     let handle = registry.register_thumbnail(thumbnail)?;

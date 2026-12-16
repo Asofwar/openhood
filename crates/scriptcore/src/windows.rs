@@ -53,6 +53,7 @@ pub(crate) use thumbnails::{
 #[cfg(native_stubs)]
 pub(crate) use thumbnails::{
     database_key, effect_thumbnail, image_exists, invalidate_images, packed_image, portrait_target,
+    pregeneration_target,
 };
 pub(crate) use triggers::{activate_trigger_hook, add_trigger_hook, remove_trigger_hook};
 

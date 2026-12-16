@@ -103,7 +103,7 @@ fn species(flags: u32) -> u32 {
     }
 }
 
-fn matches_flags(blend: &Blend, requested: u32) -> bool {
+pub(crate) fn matches_flags(blend: &Blend, requested: u32) -> bool {
     let wanted = species(requested);
     for (_, flags) in entries(blend) {
         if requested & !flags & 0x307f != 0 {

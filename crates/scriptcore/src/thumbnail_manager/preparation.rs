@@ -12,6 +12,8 @@ use std::{
 pub(crate) struct Scene {
     pub object: Option<u64>,
     pub object_model: Option<Tgi>,
+    pub geometry_id: u32,
+    pub material_id: u32,
     pub(crate) copies: Vec<Preview>,
     pub poses: Vec<Tgi>,
     pub rigs: Vec<Tgi>,

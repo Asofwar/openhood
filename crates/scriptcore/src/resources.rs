@@ -302,6 +302,13 @@ pub(crate) fn installed_product_flags() -> u32 {
 
 /// Supplies an explicitly selected installed world to the original command-line facade.
 pub(crate) fn command_line_switch(flag: &str) -> *mut c_void {
+    if flag.eq_ignore_ascii_case("generateThumbnails") {
+        let Some(selection) = env::var_os("OPENHOOD_BOOT_GENERATE_THUMBNAILS") else {
+            return null_mut();
+        };
+        let units = selection.encode_wide().collect::<Vec<_>>();
+        return task_string(&units, 0u16).map_or(null_mut(), |value| value.cast());
+    }
     if flag.eq_ignore_ascii_case("SimulatorRandomSeed") {
         let Some(seed) = crate::random::configured_seed() else {
             return null_mut();
@@ -644,6 +651,10 @@ pub(crate) fn installed_resource_exists(key: &Tgi) -> Option<bool> {
 
 /// The UI can also load memory images before any save is written.
 pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
+    #[cfg(native_stubs)]
+    if crate::thumbnail_manager::pregeneration::packed(*key).is_some() {
+        return Some(true);
+    }
     if crate::household_thumbnails::is_image(*key) {
         if save_resource_scope::household_image_evicted(*key) {
             return Some(false);

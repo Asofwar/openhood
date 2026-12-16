@@ -465,6 +465,36 @@ pub(crate) fn collection_for(items: &[(Tgi, u32)], variant: bool) -> *mut c_void
     }
 }
 
+/// Startup generation consumes the same winning products and designs as
+/// Build/Buy, without allocating any managed catalog handles.
+pub(crate) fn visit_thumbnails(category: u32, mut visit: impl FnMut(Tgi, Option<u64>)) {
+    let records = match category {
+        1 | 2 => surfaces(),
+        4 => objects(),
+        _ => structural(category),
+    };
+    let Some(records) = records else { return };
+    for row in records {
+        if row
+            .object
+            .finish
+            .as_ref()
+            .is_some_and(|finish| finish.kind != category)
+        {
+            continue;
+        }
+        let key = row.key;
+        let replacement = row.object.thumbnail_instance;
+        visit(key, replacement);
+        if objd::build::preset_section(key.type_id).is_some() {
+            for preset in super::presets::List::new(key, &row.object).ids() {
+                let group = (key.group & 0xff00_0000) | (preset & 0x00ff_ffff);
+                visit(Tgi { group, ..key }, replacement);
+            }
+        }
+    }
+}
+
 pub(super) fn lookup(category: u32, key: Tgi) -> Option<Product> {
     let index = structural(category)?;
     let result = index

@@ -197,6 +197,12 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_stop_thumbnails", ExactSpelling = true)]
         private static extern void StopThumbnails();
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_thumbnail_pregeneration_step", ExactSpelling = true)]
+        private static extern int ThumbnailPregenerationStep();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "ThumbnailManager_GetPregenerationStatus", ExactSpelling = true)]
+        private static extern ulong ThumbnailPregenerationStatus();
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_update_sacs", ExactSpelling = true)]
         private static extern ulong UpdateSavedSacs();
 
@@ -218,14 +224,14 @@ namespace OpenHood.Compat
             {
                 bool profile = UsesTracy() && !SavedProfileRequested() && !LiveWindowRequested();
                 if (!profile)
-                    return RunStartup();
+                    return StartAndGenerateThumbnails();
 
                 WaitForProfile();
                 ProfileWorkload(1);
                 byte[] report;
                 try
                 {
-                    report = RunStartup();
+                    report = StartAndGenerateThumbnails();
                 }
                 finally
                 {
@@ -352,6 +358,40 @@ namespace OpenHood.Compat
             return Environment.GetEnvironmentVariable("OPENHOOD_BOOT_PROFILE") == "1";
         }
 
+        private static bool ThumbnailGenerationRequested()
+        {
+            return Environment.GetEnvironmentVariable("OPENHOOD_BOOT_GENERATE_THUMBNAILS") != null;
+        }
+
+        private static byte[] StartAndGenerateThumbnails()
+        {
+            byte[] result = RunStartup();
+            if (result.Length != 0 || !ThumbnailGenerationRequested())
+                return result;
+
+            Stage("generate selected catalog thumbnails");
+            int timeout = ManagedTaskBridge.StartupTimeoutMillis();
+            while (true)
+            {
+                int next = ThumbnailPregenerationStep();
+                if (next < 0)
+                    throw new InvalidOperationException("Unable to prepare the thumbnail catalog.");
+                if (next == 0)
+                    break;
+                if (next == 2)
+                {
+                    ManagedTaskBridge.AdvanceAtMost(ManagedTaskBridge.Now(), InitialTickDispatchLimit, timeout);
+                    ManagedTaskBridge.CheckFailures();
+                    ResourceBridge.CheckFailures();
+                }
+            }
+            ulong status = ThumbnailPregenerationStatus();
+            const ulong mask = (1UL << 20) - 1;
+            Stage("processed " + (status & mask) + " of " + ((status >> 20) & mask)
+                + " thumbnails, generated " + ((status >> 40) & mask));
+            return result;
+        }
+
         private static byte[] RunStartup()
         {
             Stage("mount installed resources for managed lookups");
@@ -386,6 +426,8 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.GameUtils");
             Construct(scriptCore, "ScriptCore.CameraController");
             Construct(scriptCore, "ScriptCore.LoadSaveManager");
+            if (!SavedTaskResume.Enabled && ThumbnailGenerationRequested())
+                Construct(scriptCore, "ScriptCore.ThumbnailManager");
             if (SavedTaskResume.Enabled)
             {
                 Construct(scriptCore, "ScriptCore.CacheManager");

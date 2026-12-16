@@ -61,6 +61,7 @@ mod pick;
 mod recording;
 mod screen_effect;
 mod sims;
+pub(super) mod startup_thumbnails;
 mod weather;
 mod window;
 
@@ -661,6 +662,16 @@ impl SavedSceneWorker {
                 )
             })
             .collect();
+        Self::start_with_lots(game, live, spatial_readiness, active_lot, selections)
+    }
+
+    fn start_with_lots(
+        game: &Path,
+        live: Option<LiveSceneSources>,
+        spatial_readiness: LotSpatialReadiness,
+        active_lot: u64,
+        selections: BTreeMap<u64, SavedLotSelection>,
+    ) -> Result<Self> {
         let details = Arc::new(Mutex::new(LotDetails::new(
             selections.keys().copied(),
             active_lot,
@@ -674,6 +685,7 @@ impl SavedSceneWorker {
                 let mut renderer = None;
                 let mut thumbnail = lot_thumbnail::Snapshot::default();
                 let mut portrait_filters=export_portrait::Filters::default();
+                let mut gallery = startup_thumbnails::Assets::default();
                 for message in incoming {
                     match message {
                         SceneRequest::Window(source, camera, set_display, reply) => {
@@ -720,10 +732,10 @@ impl SavedSceneWorker {
                         SceneRequest::ExportPortrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let renderer = saved_renderer(&mut renderer)?;
-                                let (_, lot, sims) = renderer.lots.get_mut(&active_lot)
-                                    .context("missing active portrait lot")?;
+                                let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&active_lot)
+                                    .map(|(_, lot, sims)| (lot.character_assets(), sims)))?;
                                 let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                                let pixels = sims.export_portrait(request.frame, &request.bytes, request.model.as_deref(),lot, (&renderer.device, &renderer.queue), &renderer.preview);
+                                let pixels = sims.export_portrait(request.frame, &request.bytes, request.model.as_deref(), assets, (&renderer.device, &renderer.queue), &renderer.preview);
                                 if let Some(error) = pollster::block_on(validation.pop()) {
                                     return Err(error).context("validate portrait GPU work");
                                 }

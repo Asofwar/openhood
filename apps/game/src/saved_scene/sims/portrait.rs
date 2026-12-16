@@ -418,12 +418,11 @@ impl Scene {
         request: oh_scriptcore::thumbnail_frame::PortraitV1,
         bytes: &[u8],
         packed: Option<&Packed>,
-        lot: &OpenLot,
+        server: &oh_assets::AssetServer,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<Vec<u8>> {
         let key = request.outfit.key().context("missing portrait outfit")?;
-        let server = lot.character_assets();
         let vfs = server.vfs();
         let model = if let Some(packed) = packed {
             packed.unpack(vfs)?

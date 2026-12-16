@@ -27,6 +27,7 @@ pub(crate) struct Capture {
     pub(crate) saved: bool,
     pub(crate) live: bool,
     pub(crate) seed: Option<u32>,
+    pub(crate) generate_thumbnails: Option<String>,
 }
 
 pub(crate) fn run(
@@ -85,6 +86,11 @@ pub(crate) fn run(
         command.env("OPENHOOD_BOOT_RANDOM_SEED", seed.to_string());
     } else {
         command.env_remove("OPENHOOD_BOOT_RANDOM_SEED");
+    }
+    if let Some(selection) = capture.generate_thumbnails.as_deref() {
+        command.env("OPENHOOD_BOOT_GENERATE_THUMBNAILS", selection);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_GENERATE_THUMBNAILS");
     }
     if let Some(world) = world {
         command.env("OPENHOOD_BOOT_WORLD", world);

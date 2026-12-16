@@ -41,6 +41,10 @@ struct Args {
     /// Start the isolated managed host and record its boot report.
     #[arg(long, conflicts_with_all = ["load", "tuning_install", "city", "script_boot_child"])]
     script_boot_trace: bool,
+    /// Prebuild selected thumbnail categories and products in the isolated host.
+    #[arg(long = "generateThumbnails", alias = "generate-thumbnails", requires = "script_boot_trace",
+        num_args = 0..=1, default_missing_value = "base", value_name = "CATEGORIES.PRODUCTS")]
+    generate_thumbnails: Option<String>,
     /// Write the boot trace and report to a new directory.
     #[arg(long, requires = "script_boot_trace", value_name = "DIRECTORY")]
     script_boot_output: Option<PathBuf>,
@@ -82,13 +86,30 @@ struct Args {
 
 impl Args {
     fn boot_timeout(&self) -> Duration {
-        let default = if self.script_boot_saved_profile || self.script_boot_live {
+        let default = if self.script_boot_saved_profile
+            || self.script_boot_live
+            || self.generate_thumbnails.is_some()
+        {
             3600
         } else {
             30
         };
         Duration::from_secs(self.script_boot_seconds.unwrap_or(default))
     }
+}
+
+fn thumbnail_switch(value: std::ffi::OsString) -> std::ffi::OsString {
+    let Some(text) = value.to_str() else {
+        return value;
+    };
+    let Some(option) = text.strip_prefix(['-', '/']) else {
+        return value;
+    };
+    let (name, selection) = option.split_once([':', '=']).unwrap_or((option, "base"));
+    if name.eq_ignore_ascii_case("generateThumbnails") {
+        return format!("--generateThumbnails={selection}").into();
+    }
+    value
 }
 
 fn main() -> Result<()> {
@@ -106,7 +127,7 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let args = Args::parse();
+    let args = Args::parse_from(std::env::args_os().map(thumbnail_switch));
     if args.script_boot_trace {
         if let Some(world) = args.script_boot_world.as_deref() {
             oh_scriptcore::validate_world_selection(world)?;
@@ -127,6 +148,7 @@ fn run() -> Result<()> {
                 saved: args.script_boot_saved_profile,
                 live: args.script_boot_live,
                 seed: args.script_boot_seed,
+                generate_thumbnails: args.generate_thumbnails,
             },
         );
     }

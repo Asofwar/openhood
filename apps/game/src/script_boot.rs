@@ -79,6 +79,12 @@ pub(crate) fn run() -> Result<()> {
         .map(|save| SavedSceneBinding::attach(&library, &root, save))
         .transpose()
         .context("attach the saved-lot frame producer")?;
+    let _catalog =
+        if save.is_none() && std::env::var_os("OPENHOOD_BOOT_GENERATE_THUMBNAILS").is_some() {
+            Some(crate::saved_scene::startup_thumbnails::Registration::attach(&library, &root)?)
+        } else {
+            None
+        };
 
     stage("enter managed boot")?;
     let live = std::env::var_os("OPENHOOD_BOOT_LIVE").is_some_and(|value| value == "1");

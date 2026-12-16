@@ -20,6 +20,9 @@ pub(crate) mod pictures;
 pub(crate) mod portraits;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
+pub(crate) mod pregeneration;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
 pub(crate) mod preparation;
 #[cfg(native_stubs)]
 pub(crate) mod preview;
@@ -52,6 +55,7 @@ pub(crate) fn shutdown() {
     #[cfg(native_stubs)]
     {
         preparation::reset();
+        pregeneration::reset();
         crate::household_thumbnails::reset();
     }
 }

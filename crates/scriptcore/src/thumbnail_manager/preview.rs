@@ -132,19 +132,51 @@ fn bounds(guid: u64) -> Option<Bounds> {
     })
 }
 
-pub(crate) fn bound(guid: u64) -> *mut c_void {
-    let Some(values) = bounds(guid) else {
+fn encode(
+    values: Option<Bounds>,
+    allocate: impl FnOnce(&Bounds) -> anyhow::Result<*mut c_void>,
+) -> *mut c_void {
+    let Some(values) = values else {
         return null_mut();
     };
-    slots::allocate_words(&values.map(f32::to_bits)).unwrap_or_else(|_| {
+    allocate(&values).unwrap_or_else(|_| {
         saved_native_reader::record_unimplemented("ThumbnailManager_LookupBBPreviewBound");
         null_mut()
     })
 }
 
+pub(crate) fn bound(guid: u64) -> *mut c_void {
+    encode(bounds(guid), |values| {
+        slots::allocate_words(&values.map(f32::to_bits))
+    })
+}
+
+/// Ownership of a successful SAFEARRAY(VT_R4) passes to the Automation caller.
+pub(crate) fn automation_bound(guid: u64) -> *mut c_void {
+    encode(bounds(guid), |values| native::safearray::allocate(values))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn automation_returns_two_xyz_vectors_as_six_floats() {
+        let values = [-7.0, -2.5, 0.0, 3.0, 4.0, 11.5];
+        let array = encode(Some(values), |data| native::safearray::allocate(data));
+        assert!(!array.is_null());
+        // SAFETY: The descriptor is owned here and released after both reads.
+        let (floats, words) = unsafe {
+            let floats = native::safearray::read::<f32>(array);
+            let words = native::safearray::read::<u32>(array);
+            native::safearray::destroy(array);
+            (floats, words)
+        };
+        assert_eq!(floats, Some(Some(values.to_vec())));
+        assert!(words.is_none());
+        assert!(encode(None, |_| unreachable!()).is_null());
+    }
 
     fn key(type_id: u32, instance: u64) -> Tgi {
         Tgi {
