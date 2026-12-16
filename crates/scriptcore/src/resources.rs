@@ -751,6 +751,43 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
     keys
 }
 
+/// The manager compares the instance low word before the high word,
+/// then group and type. The output slot advances even for a failed load.
+fn simulation_words(mut keys: Vec<Tgi>, mut readable: impl FnMut(Tgi) -> bool) -> Vec<u32> {
+    keys.sort_unstable_by_key(|k| (k.instance as u32, k.instance >> 32, k.group, k.type_id));
+    keys.dedup();
+    let mut words = Vec::with_capacity(keys.len() * 2);
+    for key in keys {
+        let value = if readable(key) { key.instance } else { 0 };
+        words.extend([value as u32, (value >> 32) as u32]);
+    }
+    words
+}
+
+pub(crate) fn simulation_keys() -> *mut c_void {
+    let Ok(vfs) = player_vfs() else {
+        return null_mut();
+    };
+    let mut keys: Vec<_> = vfs
+        .iter_type(types::OBJK)
+        .map(|entry| entry.tgi())
+        .collect();
+    keys.extend(save_resource_scope::keys_of_type(types::OBJK));
+    let words = simulation_words(keys, |key| {
+        let valid = |data: &[u8]| oh_formats::objd::parse_objk_visibility(data).is_ok();
+        if save_resource_scope::contains(&key) {
+            return save_resource_scope::with_resource(&key, |data| Ok(valid(data)))
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+        }
+        vfs.get(&key)
+            .and_then(|item| vfs.read(&item).ok())
+            .is_some_and(|data| valid(&data))
+    });
+    crate::slots::allocate_counted_words(&words).unwrap_or(null_mut())
+}
+
 /// One slot per mounted database, in the same order as the indexed reads.
 pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
     let key = Tgi {
@@ -1163,6 +1200,20 @@ mod tests {
             CoTaskMemFree(empty);
         }
         Ok(())
+    }
+
+    #[test]
+    fn simulator_compares_instance_words_and_keeps_unreadable_slots() {
+        let key = |instance, group| Tgi {
+            instance,
+            group,
+            type_id: types::OBJK,
+        };
+        let low = key(2, 0);
+        let high = key(0x1_0000_0001, 4);
+        let other = key(high.instance, 3);
+        let values = super::simulation_words(vec![low, high, other, low], |k| k != high);
+        assert_eq!(values, [1, 1, 0, 0, 2, 0]);
     }
 
     #[test]

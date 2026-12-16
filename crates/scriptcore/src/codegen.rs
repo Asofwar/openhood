@@ -175,6 +175,10 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.Simulator",
+                        "Simulator_GetAllSimulationObjectKeysImpl"
+                    )
+                    | (
+                        "ScriptCore.Simulator",
                         "Simulator_AppendToScriptErrorFileImpl"
                     )
                     | ("ScriptCore.CASUtils", "CASUtils_GetColorInfoBytesImpl")
@@ -323,6 +327,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Simulator", "Simulator_GetAllSimulationObjectKeysImpl") => (Pointer, &[], "crate::resources::simulation_keys()"),
             ("ScriptCore.Simulator", "Simulator_LoadNthXmlAsDocument") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::resources::nth_document(_arg0,_arg1,_arg2,_arg3)"),
             ("ScriptCore.Simulator", "Simulator_LoadNthXmlAsString") => (AbiKind::AnsiString, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::resources::nth_string(_arg0,_arg1,_arg2,_arg3)"),
             ("ScriptCore.Simulator", "Simulator_CreateExportFileImpl") => (Pointer, &[Pointer, AbiKind::WideString], "unsafe { crate::script_files::create(_arg0,crate::native::read_string(_arg1,usize::MAX),false) }"),

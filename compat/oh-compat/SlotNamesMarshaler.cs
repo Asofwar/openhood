@@ -24,6 +24,8 @@ namespace OpenHood.Compat
 
         public static ICustomMarshaler GetInstance(string cookie)
         {
+            if (cookie == "simulation-keys")
+                return placement;
             if (cookie == "footprint-names")
                 return footprintNames;
             if (cookie == "color-bytes" || cookie == "stream-result")
