@@ -15,6 +15,8 @@ pub(crate) mod portraits;
 pub(crate) mod preparation;
 #[cfg(native_stubs)]
 pub(crate) mod preview;
+#[cfg(native_stubs)]
+pub(crate) mod statue;
 
 /// Retail 1.67.2 initializes the debug flag to false. The setter consumes
 /// its argument without a write and the face report operation always fails.

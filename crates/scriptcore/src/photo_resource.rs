@@ -41,7 +41,7 @@ pub(crate) fn store(rgba: &[u8]) -> Result<Tgi> {
 }
 
 #[allow(unsafe_code)]
-fn counter() -> Result<u64> {
+pub(crate) fn counter() -> Result<u64> {
     #[link(name = "kernel32")]
     extern "system" {
         fn QueryPerformanceCounter(value: *mut i64) -> i32;
