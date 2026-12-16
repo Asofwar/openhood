@@ -59,6 +59,7 @@ mod photo;
 mod photo_queue;
 mod pick;
 mod recording;
+mod screen_effect;
 mod sims;
 mod weather;
 mod window;
@@ -108,6 +109,7 @@ struct LiveSceneSources {
     scene_draw: extern "system" fn() -> i32,
     debug_lines: oh_scriptcore::debug_frame::VisitDebugFrameV1,
     present_recording: oh_scriptcore::recording_frame::PresentSceneV1,
+    scene_settings: oh_scriptcore::ui_frame::GetSceneSettingsV1,
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
@@ -199,6 +201,11 @@ impl LiveSceneSources {
             coverage_epoch: *unsafe { library.get(b"oh_coverage_epoch_v1\0") }?,
             publish_coverage: *unsafe { library.get(b"oh_publish_coverage_v1\0") }?,
             present_recording: recording::load_present(library)?,
+            // SAFETY: this export returns a fixed-size C struct by value.
+            scene_settings: *unsafe {
+                library.get::<oh_scriptcore::ui_frame::GetSceneSettingsV1>(b"oh_scene_settings_v1")
+            }
+            .context("find the live scene settings")?,
             sims: sims::load(library)?,
             // SAFETY: the versioned symbol takes the node GUID and returns one float.
             pool_surface: *unsafe {
@@ -985,6 +992,7 @@ struct SavedSceneRenderer {
     queue: wgpu::Queue,
     preview: PreviewRenderer,
     renderer: SceneRenderer,
+    screen_effect: Option<Result<screen_effect::ScreenEffect, String>>,
     target: RenderTarget,
     detail_target: Option<RenderTarget>,
     lots: BTreeMap<u64, (u64, OpenLot, sims::Scene)>,
@@ -1019,6 +1027,7 @@ impl SavedSceneRenderer {
             queue,
             preview,
             renderer,
+            screen_effect: None,
             target,
             detail_target: None,
             lots: BTreeMap::new(),
@@ -1079,6 +1088,9 @@ impl SavedSceneRenderer {
             self.compositor_revisions.insert(lot_id, generation);
         }
         let scene_visible = live.map_or(true, |(sources, _)| (sources.scene_draw)() != 0);
+        let settings = live
+            .map(|(sources, _)| (sources.scene_settings)())
+            .unwrap_or_default();
         let focus = match live {
             Some((sources, _)) => sources.lot_focus()?,
             None => None,
@@ -1288,6 +1300,8 @@ impl SavedSceneRenderer {
         let submission = live
             .and_then(|(sources, _)| sources.submission)
             .map(Submission::begin);
+        self.renderer
+            .debug_draw_mode(settings.no_render != 0, settings.no_fill != 0);
         let options = LotFrameOptions {
             view,
             roofs: if live.is_some_and(|(sources, _)| (sources.draw_roof)(lot_id) == 0) {
@@ -1322,7 +1336,24 @@ impl SavedSceneRenderer {
                 ),
             )
         };
-        if let Some((sources, Some(_))) = live.filter(|_| frame.is_ok() && scene_visible) {
+        self.renderer.debug_draw_mode(false, false);
+        if frame.is_ok() && settings.style != 0 && settings.no_render == 0 && settings.no_fill == 0
+        {
+            let effect = self.screen_effect.get_or_insert_with(|| {
+                screen_effect::ScreenEffect::new(game, lot.asset_vfs(), &self.device, &self.queue)
+                    .map_err(|error| {
+                        let message = format!("Cannot load installed screen effect: {error:#}");
+                        let _ = writeln!(io::stderr().lock(), "{message}");
+                        message
+                    })
+            });
+            if let Ok(effect) = effect {
+                effect.draw(&self.device, &self.queue, target, settings.style);
+            }
+        }
+        if let Some((sources, Some(_))) =
+            live.filter(|_| frame.is_ok() && scene_visible && settings.no_render == 0)
+        {
             let segments = debug_lines::read(sources.debug_lines, lot);
             self.preview
                 .draw_debug_lines(&self.device, &self.queue, target, &camera, &segments);

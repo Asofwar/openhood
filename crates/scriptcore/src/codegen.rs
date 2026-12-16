@@ -811,6 +811,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.GameUtils", "GameUtils_FreezeLotLODs") => (Void, &[Scalar("i32")], "crate::saved_lot_detail::freeze(_arg0 as u8 != 0);"),
+            ("ScriptCore.GameUtils", "GameUtils_SetDebugOption") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "crate::game_settings::set(unsafe { crate::wide_path(_arg0) },unsafe { crate::wide_path(_arg1) })"),
+            ("ScriptCore.GameUtils", "GameUtils_SetScreenPostProcessOverride") => (Void, &[Scalar("i32")], "crate::game_settings::screen_override(_arg0);"),
             ("ScriptCore.UIManager", "UIManager_GetCustomMusicInfoImpl") => (Pointer, &[Scalar("u32")], "crate::windows::custom_music::info(_arg0)"),
             ("ScriptCore.GameUtils", "GameUtils_DestroySceneWindowImpl") => (Void, &[], "crate::windows::services::destroy_scene();"),
             ("ScriptCore.GameUtils", "GameUtils_RemoveStartupScreen") => (Void, &[], "crate::windows::services::remove_startup();"),

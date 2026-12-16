@@ -65,7 +65,7 @@ pub(super) struct Request {
 }
 
 fn new_random() -> Mutex<JobRandom> {
-    let seed = if crate::random::configured_seed().is_some() {
+    let seed = if crate::random::deterministic() {
         1337
     } else {
         crate::random::clock_seed()

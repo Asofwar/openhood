@@ -19,6 +19,16 @@ pub struct UiControlV1 {
 }
 /// Drain at most one coalesced request on the window thread.
 pub type TakeUiControlV1 = extern "system" fn() -> UiControlV1;
+
+/// Rendering flags and the screen effect selected by the active world.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SceneSettingsV1 {
+    pub no_render: u32,
+    pub no_fill: u32,
+    pub style: u32,
+}
+pub type GetSceneSettingsV1 = extern "system" fn() -> SceneSettingsV1;
 pub const TAKE_UI_CONTROL_SYMBOL_V1: &[u8] = b"oh_take_ui_control_v1\0";
 
 /// Live client area in physical pixels. May enter script handlers synchronously.
