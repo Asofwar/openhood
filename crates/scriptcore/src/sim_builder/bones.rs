@@ -170,7 +170,7 @@ fn slot_weights([a, b, c]: [f32; 3], d: f32) -> [f32; 5] {
     [1. - (a + b + d + c), a, b, c, d]
 }
 
-pub(super) fn build(vfs: &Vfs, character: &GameCharacter) -> Option<Pose> {
+pub(crate) fn build(vfs: &Vfs, character: &GameCharacter) -> Option<Pose> {
     let appearance = &character.outfit.appearance;
     let flags = identity(appearance.age_gender_species());
     let key = resources::managed_key(resources::sim_rig_key(flags));

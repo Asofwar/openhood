@@ -14,6 +14,8 @@ use oh_dbpf::Tgi;
 use oh_formats::{sim_presets, types};
 
 #[cfg(native_stubs)]
+pub(crate) mod shape;
+#[cfg(native_stubs)]
 pub(crate) mod swap;
 
 pub(crate) const SIM_SCENE_TYPE: u32 = oh_world::lot_detail::SIM;

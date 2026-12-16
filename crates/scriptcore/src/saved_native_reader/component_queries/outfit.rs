@@ -90,6 +90,25 @@ fn request(bytes: [u8; 16], guid: u64, ready: *mut c_void) -> Result<()> {
     Ok(())
 }
 
+/// A body edit belongs to the current Sim, independent of delayed swaps.
+pub(crate) fn shape(guid: u64, weights: [f32; 4]) {
+    let Some(owner) = READERS.lock().ok().and_then(|readers| {
+        let r = readers.active.as_ref()?;
+        r.components.get(&guid)?.is_sim().then_some(r.handle)
+    }) else {
+        return;
+    };
+    let Some(model) = crate::sim_models::built_model(owner, guid) else {
+        return;
+    };
+    if let Err(error) = resources::player_vfs()
+        .and_then(|vfs| crate::sim_models::shape::apply(vfs, owner, guid, &model, weights))
+    {
+        eprintln!("Cannot update body shape for {guid:016X}: {error:#}");
+        record_unimplemented("CASUtils_SetBodyShapeInGameObjectImpl");
+    }
+}
+
 /// Direct model messages carry no outfit key. In particular they do not
 /// replace the component's saved SIMO or its animation state.
 pub(crate) fn set_model(handle: u32, guid: u64, ready: Option<*mut c_void>) {
