@@ -49,6 +49,10 @@ impl Services {
             .unwrap_or_default()
     }
 
+    pub(super) fn social_state(&self) -> u32 {
+        self.status().social_state
+    }
+
     pub(super) fn is_logged_in(&self) -> i8 {
         let status = self.status();
         i8::from(status.social_state == 8 && status.session_usable != 0)

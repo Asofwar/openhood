@@ -28,6 +28,10 @@ pub(in crate::social) struct Counters {
     now: i64,
 }
 impl Counters {
+    pub(in crate::social) fn begin_session(&mut self) {
+        self.reset(true);
+        self.now = 0;
+    }
     fn elapsed(&self) -> i32 {
         if self.first == 0 {
             return 0;

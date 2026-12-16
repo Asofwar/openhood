@@ -12,6 +12,8 @@ pub(super) struct Wall {
     pending: bool,
     loaded: bool,
     items: Vec<Entry>,
+    offline_count: i32,
+    last_notice: Option<i64>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -32,6 +34,7 @@ struct Entry {
     passport_slot: Option<i32>,
     passport_id: Option<i32>,
     invite_status: Option<i32>,
+    save_id: Option<u64>,
     gift: Option<gifts::Gift>,
     comment_count: Option<u32>,
     comments: Vec<Entry>,
@@ -272,6 +275,41 @@ pub(crate) fn to_me(owner: i64, id: i64) -> i8 {
             .value(&lock(), owner)
             .is_some_and(|e| e.category & 1 != 0),
     )
+}
+pub(crate) fn tied(post: i64) -> i8 {
+    let s = lock();
+    i8::from(s.current_save.is_some_and(|id| {
+        s.own()
+            .and_then(|p| Target::Post(post).get(p))
+            .is_some_and(|e| e.save_id == Some(id))
+    }))
+}
+pub(crate) fn offline_count() -> i32 {
+    lock().own().map_or(0, |p| p.wall.offline_count)
+}
+// The retail getter ignores the supplied index and returns a zero ID.
+pub(crate) const fn offline_id(_index: i32) -> i64 {
+    0
+}
+pub(crate) fn clear_offline() {
+    let mut s = lock();
+    let Some(owner) = s.own_id else {
+        return;
+    };
+    let Some(p) = s.profiles.get_mut(&owner) else {
+        return;
+    };
+    let Some(first) = p.wall.items.first() else {
+        return;
+    };
+    let mark = first.id;
+    let notify = p.wall.offline_count == 0;
+    p.wall.last_notice = Some(mark);
+    p.wall.offline_count = 0;
+    drop(s);
+    if notify {
+        online::dispatch("last_offline_notice", json!([owner, mark]));
+    }
 }
 pub(crate) fn broadcast(owner: i64, id: i64) -> i8 {
     i8::from(

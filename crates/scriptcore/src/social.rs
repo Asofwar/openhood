@@ -3,6 +3,7 @@
 pub(crate) mod badges;
 pub(crate) mod friends;
 pub(crate) mod passport;
+pub(crate) mod session;
 pub(crate) mod wall;
 use crate::online::{self, events};
 use serde::Deserialize;
@@ -129,6 +130,11 @@ struct Snapshot {
     server_time: [u32; 5],
     invite_minutes: Option<i64>,
     gifting: wall::gifts::Counters,
+    current_save: Option<u64>,
+    highest_product: u32,
+    share_fb: i32,
+    share_twitter: i32,
+    external_session: bool,
     passport: Option<passport::Manager>,
     listings: badges::Listings,
     search: Vec<friends::ResultRow>,

@@ -104,9 +104,15 @@ pub extern "system" fn oh_service_set_dispatch_v1(callback: Option<Dispatch>) ->
     if callback.is_none() {
         events::reset();
         crate::social::reset();
+        crate::social::session::oh_session_set_text_reader_v1(None);
         *lock() = State::default();
     }
     1
+}
+
+pub(super) fn clear_session() {
+    *lock() = State::default();
+    events::reset();
 }
 
 pub(super) fn dispatch(operation: &str, arguments: serde_json::Value) -> Option<u32> {

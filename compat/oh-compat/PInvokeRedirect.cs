@@ -129,6 +129,10 @@ namespace OpenHood.Compat
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
                 AdjustStringReturns(module, "ScriptCore.SocialFeatures", 1,
+                    "SocialFeaturesHost_GetBlazeLoginToken",
+                    "SocialFeaturesHost_GetLoginToken",
+                    "SocialFeaturesHost_GetRegCode");
+                AdjustStringReturns(module, "ScriptCore.SocialFeatures", 1,
                     "SocialFeaturesHost_GetPassportInviteeName",
                     "SocialFeaturesHost_GetPassportMessageText",
                     "SocialFeaturesHost_GetPassportSimName");

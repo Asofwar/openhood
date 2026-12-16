@@ -175,6 +175,15 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetBlazeLoginToken"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetLoginToken"
+                    )
+                    | ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetRegCode")
+                    | (
+                        "ScriptCore.SocialFeatures",
                         "SocialFeaturesHost_GetPassportInviteeName"
                     )
                     | (
@@ -548,6 +557,20 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_ClearOfflineTNSMessages") => (Void, &[], "crate::social::wall::clear_offline();"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumOfflineTNSMessages") => (Scalar("i32"), &[], "crate::social::wall::offline_count()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetOfflineTNSMessageId") => (Scalar("i64"), &[Scalar("i32")], "crate::social::wall::offline_id(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_IsTiedToCurentSave") => (Scalar("i8"), &[Scalar("i64")], "crate::social::wall::tied(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetBlazeLoginToken") => (Pointer, &[], "crate::social::session::provided(2,0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetLoginToken") => (Pointer, &[], "crate::social::session::provided(1,0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetRegCode") => (Pointer, &[Scalar("u32")], "crate::social::session::provided(0,_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetHighestRegCode") => (Scalar("u32"), &[], "crate::social::session::highest()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetID") => (Scalar("i64"), &[], "crate::social::session::account()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetShareToFB") => (Scalar("i32"), &[], "crate::social::session::share(false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetShareToTwitter") => (Scalar("i32"), &[], "crate::social::session::share(true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_IsLoggedInFromLauncherOrWeb") => (Scalar("i8"), &[], "crate::social::session::launcher()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_Login") => (Scalar("u32"), &[], "crate::social::session::login()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_Logout") => (Scalar("u32"), &[Scalar("i32")], "crate::social::session::logout(_arg0)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_AcceptHostMySimInvite") => (Void, &[Scalar("i64")], "crate::social::passport::accept(_arg0);"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_CancelPassport") => (Void, &[Scalar("i32")], "crate::social::passport::cancel(_arg0);"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_CompletePassportHosting") => (Void, &[Scalar("i32")], "crate::social::passport::complete(_arg0);"),
