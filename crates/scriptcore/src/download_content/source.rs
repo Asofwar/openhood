@@ -130,6 +130,9 @@ pub(super) fn invalidate_sims() {
 }
 
 pub(crate) fn saved_resource(key: Tgi) -> Option<Vec<u8>> {
+    if let Some(bytes) = super::install::resource(key) {
+        return Some(bytes);
+    }
     let path = SAVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -189,6 +192,9 @@ pub(crate) fn source(bytes: [u8; 16]) -> u32 {
     let base = resources::installed_resource_exists(&key);
     if base == Some(true) {
         return 1;
+    }
+    if super::install::contains(&key) {
+        return 2;
     }
     let mut local = save_resource_scope::contains(&key);
     if let Ok(vfs) = resources::player_vfs() {

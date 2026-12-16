@@ -257,6 +257,8 @@ pub(super) struct Registry {
     pub(super) active: BTreeMap<Id, Cached>,
     pub(super) pending: BTreeMap<Id, Cached>,
     pub(super) imports: BTreeMap<Id, (PathBuf, Vec<u16>)>,
+    pub(super) overlay: BTreeMap<Tgi, Vec<Id>>,
+    pub(super) paths: BTreeMap<Id, (PathBuf, u32)>,
 }
 impl Registry {
     fn load() -> Self {
@@ -279,6 +281,7 @@ impl Registry {
                 data.imports.insert(id, (path, title));
             }
         }
+        super::install::mount(&mut data);
         data
     }
     fn title(&self, id: Id) -> Option<Vec<u16>> {

@@ -8,6 +8,8 @@ use std::sync::{
 };
 
 #[cfg(native_stubs)]
+mod archive;
+#[cfg(native_stubs)]
 mod bins;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
@@ -21,6 +23,8 @@ pub(crate) mod export_bin;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod household;
+#[cfg(native_stubs)]
+pub(crate) mod install;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod inventory;

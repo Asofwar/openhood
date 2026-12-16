@@ -174,6 +174,10 @@ pub(super) fn deleted_audio_stream(vfs: &Vfs, name: &str) -> Result<bool> {
 }
 
 pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
+    #[cfg(native_stubs)]
+    if let Some(bytes) = crate::download_content::install::resource(key) {
+        return Ok(Some(Cow::Owned(bytes)));
+    }
     let vfs = &XML_RESOURCES
         .get()
         .context("installed resources are unavailable")?
@@ -634,6 +638,10 @@ fn resource_packages(type_id: u32) -> Option<&'static Vfs> {
 }
 
 pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
+    #[cfg(native_stubs)]
+    if crate::download_content::install::contains(key) {
+        return true;
+    }
     (key.type_id != XML && save_resource_scope::contains(key))
         || resource_packages(key.type_id).is_some_and(|packages| packages.get(key).is_some())
 }

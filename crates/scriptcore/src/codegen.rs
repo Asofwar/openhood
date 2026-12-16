@@ -621,6 +621,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_InstallContentImpl") => (Scalar("u32"), &[AbiKind::WideString], "crate::download_content::install::install(unsafe { crate::wide_path(_arg0) })"),
+            ("ScriptCore.DownloadContent", "DownloadContent_UnInstallContentImpl") => (Scalar("u32"), &[AbiKind::WideString], "crate::download_content::install::uninstall(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
+            ("ScriptCore.DownloadContent", "DownloadContent_LoadNewlyDownloadedChallenges") => (Void, &[], "crate::download_content::install::load_challenges()"),
             ("ScriptCore.DownloadContent", "DownloadContent_DownloadChallenges") => (Scalar("i8"), &[], "crate::download_content::challenges::download()"),
             ("ScriptCore.DownloadContent", "DownloadContent_GetNumChallengeManifestEntries") => (Scalar("u32"), &[], "crate::download_content::challenges::count()"),
             ("ScriptCore.DownloadContent", "DownloadContent_RefreshChallengeManifest") => (Void, &[], "crate::download_content::challenges::refresh()"),

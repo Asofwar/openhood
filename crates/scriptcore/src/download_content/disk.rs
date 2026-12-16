@@ -100,6 +100,14 @@ pub(super) fn write(folder: &str, name: &OsStr, bytes: &[u8]) -> io::Result<()> 
     Ok(())
 }
 
+pub(super) fn hide(folder: &str, name: &OsStr) -> io::Result<()> {
+    let _guard = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    replace(
+        &local(folder, name, true).ok_or(io::ErrorKind::InvalidInput)?,
+        &[],
+    )
+}
+
 pub(super) fn remove(folder: &str, name: &OsStr) -> bool {
     let _guard = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(path) = file(folder, name) else {
