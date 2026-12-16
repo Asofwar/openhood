@@ -4098,6 +4098,42 @@ pub(crate) fn set_light_color(owner: u64, red: f32, green: f32, blue: f32) {
     reader.world.set_light_color(owner, [red, green, blue]);
 }
 
+/// The object group supplies the lot even for a staircase at its edge.
+/// Only a missing lot interface permits the world position fallback.
+#[cfg(native_stubs)]
+pub(crate) fn is_stair_object(guid: u64) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return false;
+    };
+    let Some(routing) = reader.routing.as_ref() else {
+        return false;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h))
+    else {
+        return false;
+    };
+    let group = reader
+        .lot_ids
+        .contains(&object.group)
+        .then_some(object.group);
+    routing.is_stair(guid, group, || {
+        let position = reader.world.world_pose(guid)?.position;
+        manager_for_position(
+            reader.global_object_group,
+            &reader.lot_ids,
+            Some(routing),
+            0,
+            position,
+        )
+    })
+}
+
 /// The lot lookup precedes every read of the native stair manager or staircase GUID.
 #[cfg(any(native_stubs, test))]
 pub(crate) fn change_stair_state(lot: u64, stair: u64, enabled: i8) {

@@ -3662,6 +3662,12 @@ mod tests {
                 .modular_stair(group, guid)
                 .context("missing modular stair")?;
             assert_eq!([placement.from.level, placement.to.level], levels);
+            assert!(routing.is_stair(guid, Some(group), || panic!(
+                "group already supplies the lot"
+            )));
+            assert!(routing.is_stair(guid, None, || Some(group)));
+            assert!(!routing.is_stair(guid, Some(0), || Some(group)));
+            assert!(!routing.is_stair(0, Some(group), || None));
             if let Some(n) = lanes {
                 assert_eq!(routing.portals_for_owner(group, guid).count(), n);
             }

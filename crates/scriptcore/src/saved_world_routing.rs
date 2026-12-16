@@ -237,6 +237,18 @@ impl SavedWorldRouting {
         }
     }
 
+    pub(super) fn is_stair(
+        &self,
+        owner: u64,
+        lot: Option<u64>,
+        locate: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        owner != 0
+            && lot
+                .or_else(locate)
+                .is_some_and(|lot| self.modular_stair(lot, owner).is_some())
+    }
+
     pub(super) fn modular_stair(
         &self,
         lot: u64,
