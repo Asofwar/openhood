@@ -662,6 +662,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_IsSimNearShoreline") => (Scalar("i8"), &[Scalar("u64"), Pointer], "unsafe { crate::native::near_shore(_arg0, _arg1) }"),
             ("ScriptCore.World", "World_IsSimOnHill") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::lot_queries::on_hill(_arg0))"),
             ("ScriptCore.World", "World_IsSimRoutableImpl") => (Scalar("i8"), &[Scalar("f32"), Scalar("f32")], "i8::from(crate::saved_native_reader::lot_queries::sim_routable(_arg0, _arg1))"),
             ("ScriptCore.World", "World_FindNearbyPointToSwimTo") => (Scalar("i8"), &[AbiKind::Aggregate(12), Scalar("f32"), Scalar("f32"), Pointer], "unsafe { crate::native::nearby_swim(_arg0.0, _arg1, _arg2, _arg3) }"),

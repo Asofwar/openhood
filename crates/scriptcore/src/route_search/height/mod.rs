@@ -302,12 +302,22 @@ impl SavedSearchWorld<'_> {
         z: f32,
         bridges: bool,
     ) -> Result<Option<f32>, Unsupported> {
+        Ok(self.pond_at(x, z, bridges)?.map(|(_, level)| level))
+    }
+
+    /// Retain the first matching pond's identity for shoreline queries.
+    pub(super) fn pond_at(
+        &self,
+        x: f32,
+        z: f32,
+        bridges: bool,
+    ) -> Result<Option<(usize, f32)>, Unsupported> {
         let ponds = self.candidate.sources.ponds;
         #[cfg(native_stubs)]
         let ponds = ponds.or_else(|| self.routing.map(|world| world.ponds.as_slice()));
         let ponds = ponds.ok_or(Unsupported)?;
         let mut floor = None;
-        for pond in ponds {
+        for (index, pond) in ponds.iter().enumerate() {
             if pond.water_at([x, z]) {
                 let ground = match floor {
                     Some(h) => h,
@@ -317,7 +327,7 @@ impl SavedSearchWorld<'_> {
                     if bridges && self.bridge_layer()? && self.bridge_at(x, z)? {
                         return Ok(None);
                     }
-                    return Ok(Some(pond.water_level));
+                    return Ok(Some((index, pond.water_level)));
                 }
             }
         }

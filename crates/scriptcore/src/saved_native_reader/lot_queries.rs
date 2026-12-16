@@ -87,6 +87,16 @@ fn query_world<T: Default>(
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn near_shore(id: u64, to: [f32; 3]) -> bool {
+    query_world("World_IsSimNearShoreline", |reader, world| {
+        let Some(pose) = reader.world.current_rigid_transform(id) else {
+            return Ok(false);
+        };
+        world.near_shore(pose.position, to, super::steering_flags(id)?)
+    })
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn on_hill(id: u64) -> bool {
     use super::{offscreen_road::slope, placement::mounted};
     query_world("World_IsSimOnHill", |reader, world| {

@@ -589,6 +589,15 @@ pub(super) unsafe fn place_destination_point(
     0
 }
 
+pub(super) unsafe fn near_shore(id: u64, to: *mut core::ffi::c_void) -> i8 {
+    if to.is_null() {
+        return 0;
+    }
+    // SAFETY: The caller supplies a pointer to one Vector3, read only.
+    let end = unsafe { to.cast::<[f32; 3]>().read_unaligned() };
+    i8::from(crate::saved_native_reader::lot_queries::near_shore(id, end))
+}
+
 pub(super) unsafe fn nearby_swim(
     start: [u8; 12],
     distance: f32,
