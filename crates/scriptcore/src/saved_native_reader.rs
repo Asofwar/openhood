@@ -170,6 +170,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     camera_transition: camera::transition::Transition,
     #[cfg(native_stubs)]
+    camera_travel: Option<camera::travel::Travel>,
+    #[cfg(native_stubs)]
     camera_shake: camera::shake::Shake,
     /// Camera mode tuning the scripts loaded, by `Camera_LoadTuning` type.
     #[cfg(native_stubs)]
@@ -675,9 +677,11 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             camera_transition: camera::transition::Transition::default(),
             #[cfg(native_stubs)]
+            camera_travel: None,
+            #[cfg(native_stubs)]
             camera_shake: camera::shake::Shake::default(),
             #[cfg(native_stubs)]
-            camera_tuning: BTreeMap::new(),
+            camera_tuning: camera::initial_tuning(),
             #[cfg(native_stubs)]
             time_controllers: HashMap::new(),
             #[cfg(native_stubs)]
@@ -3483,7 +3487,8 @@ pub(crate) fn process_sound_completions() {
                 grid.advance_marks(seconds);
             }
             target_lost = camera::update_follow(reader);
-            zoom_event = camera::map::advance(reader, seconds);
+            let moved = camera::travel::advance(reader, seconds);
+            zoom_event = camera::map::advance(reader, seconds).or(moved);
             camera::shake::advance(reader, seconds);
             swarm::attachment::refresh(reader);
             let global = reader.global_object_group;

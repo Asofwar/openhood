@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 pub(crate) mod map;
 pub(crate) mod shake;
 pub(super) mod transition;
+pub(crate) mod travel;
 mod visibility;
 pub(crate) use visibility::distant_clip_planes;
 pub(super) use visibility::{sphere_on_screen, Visibility};
@@ -194,6 +195,7 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
         }
         // A restored or scripted pose replaces even an off-axis sky focus.
         reader.camera_transition = transition::Transition::default();
+        reader.camera_travel = None;
         true
     });
     if !accepted {
@@ -206,6 +208,18 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
 pub(crate) struct CameraTuning {
     pub(crate) values: Vec<f32>,
     pub(crate) flag: bool,
+}
+
+// Mode values can arrive while the startup scripts run, before any
+// Reader exists. Preserve the current domain's controller configuration.
+type Modes = std::collections::BTreeMap<u32, CameraTuning>;
+static MODES: std::sync::Mutex<Modes> = std::sync::Mutex::new(Modes::new());
+
+pub(super) fn initial_tuning() -> Modes {
+    MODES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// `Camera_LoadTuning` passes the script's values
@@ -221,14 +235,16 @@ pub(crate) fn load_tuning(kind: u32, values: Option<Option<Vec<f32>>>, flag: i8)
         return;
     }
     let accepted = READERS.lock().is_ok_and(|mut readers| {
+        let tuning = CameraTuning {
+            values: values.unwrap_or_default(),
+            flag: flag != 0,
+        };
+        MODES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(kind, tuning.clone());
         if let Some(reader) = readers.active.as_mut() {
-            reader.camera_tuning.insert(
-                kind,
-                CameraTuning {
-                    values: values.unwrap_or_default(),
-                    flag: flag != 0,
-                },
-            );
+            reader.camera_tuning.insert(kind, tuning);
         }
         true
     });

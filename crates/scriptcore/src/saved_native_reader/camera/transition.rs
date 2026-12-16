@@ -236,6 +236,17 @@ pub(in crate::saved_native_reader) struct Transition {
 }
 
 impl Transition {
+    pub(super) fn clear_sky(&mut self) {
+        self.sky = None;
+    }
+    pub(super) fn finish(&mut self) {
+        if let Some(curve) = self.curve.as_mut() {
+            if curve.duration > 0. {
+                curve.elapsed = curve.duration - 0.001;
+            }
+        }
+    }
+
     pub(super) fn centre(&self, view: SavedCameraView) -> [f32; 3] {
         match self.sky {
             None => view.target,

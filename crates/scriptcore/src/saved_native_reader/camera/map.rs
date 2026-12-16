@@ -31,6 +31,10 @@ fn notify(event: u32, enabled: bool) {
     }
 }
 
+pub(super) fn notify_mode(enabled: bool) {
+    notify(MAP_VIEW_ENABLED, enabled);
+}
+
 pub(crate) fn enable(seconds: f32) {
     request(seconds, None);
 }
