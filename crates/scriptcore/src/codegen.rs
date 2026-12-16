@@ -755,6 +755,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_CASCameraModeImpl") => (Void, &[Scalar("i8")], "crate::saved_native_reader::camera::cas::mode(_arg0 != 0);"),
+            ("ScriptCore.CASUtils", "CASUtils_SetCameraOffsetImpl") => (Void, &[Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::camera::cas::offset([_arg0, _arg1, _arg2]);"),
+            ("ScriptCore.CASUtils", "CASUtils_SetCameraPoseImpl") => (Scalar("f32"), &[Scalar("u32"), Scalar("u32"), Scalar("f32"), Scalar("f32"), Scalar("u32")], "crate::saved_native_reader::camera::cas::pose([_arg0, _arg1], _arg2, _arg3, _arg4)"),
             ("ScriptCore.World", "World_LotClusterTreesImpl") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::lot_state::trees::cluster(_arg0, _arg1 != 0)"),
             ("ScriptCore.World", "World_CreateHouseboatLotImpl") => (Scalar("u64"), &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::lot_state::lifecycle::create(_arg0, _arg1, _arg2, _arg3)"),
             ("ScriptCore.World", "World_DeleteHouseboatLotImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::lot_state::lifecycle::remove(_arg0, true))"),

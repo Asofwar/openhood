@@ -41,6 +41,20 @@ impl SavedCameraOptics {
 pub type GetSavedCameraV3 = unsafe extern "C" fn(*mut SavedCameraOptics) -> i32;
 pub const GET_SAVED_CAMERA_SYMBOL_V3: &[u8] = b"openhood_get_saved_camera_v3\0";
 
+/// A CAS camera selects a different scene channel. Its interpolated up axis
+/// can tilt away from world up. A zero depth pair retains the world profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct SavedCameraProjection {
+    pub optics: SavedCameraOptics,
+    pub cas: u32,
+    pub up: [f32; 3],
+    pub depths: [f32; 2],
+}
+
+pub type GetSavedCameraV4 = unsafe extern "C" fn(*mut SavedCameraProjection) -> i32;
+pub const GET_SAVED_CAMERA_SYMBOL_V4: &[u8] = b"openhood_get_saved_camera_v4\0";
+
 /// Inward-facing unit planes in world coordinates. A point is inside a plane
 /// when the dot product with its first three entries plus the fourth is nonnegative.
 #[derive(Clone, Copy, Debug, PartialEq)]

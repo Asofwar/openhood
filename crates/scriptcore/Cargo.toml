@@ -13,6 +13,7 @@ tracy = ["dep:tracy-client", "oh-scripthost/tracy"]
 [dependencies]
 anyhow = "1"
 flate2 = "1"
+glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
 oh-anim = { path = "../anim" }
 oh-assets = { path = "../assets" }

@@ -1965,6 +1965,7 @@ pub struct LotParticles<'a> {
 
 enum ScenePass<'a> {
     Live(Option<LotParticles<'a>>),
+    Cas,
     Photograph,
 }
 
@@ -1978,6 +1979,7 @@ impl ScenePass<'_> {
         // Only the live camera retains its sub-metre shadow anchor across frames.
         let projection = match self {
             Self::Live(_) => shadow.camera.projection(camera, light),
+            Self::Cas => return None,
             Self::Photograph => TerrainShadowCamera::default().projection(camera, light),
         }?;
         Some(TerrainShadowFrame {
@@ -2655,6 +2657,27 @@ impl OpenLot {
         )
     }
 
+    /// Draw only the room and actors selected by the CAS scene channel.
+    /// Keep the lot and its display lists intact for the return to the world.
+    pub fn draw_cas(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        renderer: &SceneRenderer,
+        target: &RenderTarget,
+        camera: &CameraView,
+        options: &LotFrameOptions,
+    ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.draw_view(
+            gpu,
+            preview,
+            renderer,
+            target,
+            camera,
+            (options, ScenePass::Cas),
+        )
+    }
+
     fn draw_view(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
@@ -2666,6 +2689,7 @@ impl OpenLot {
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         self.picking.begin_frame();
         let live = matches!(pass, ScenePass::Live(_));
+        let cas = matches!(pass, ScenePass::Cas);
         let LotParticles {
             swarm: particles,
             jet_rate,
@@ -2675,17 +2699,19 @@ impl OpenLot {
                 self.refresh_interior_lightmaps(gpu, preview)?;
                 particles.unwrap_or_default()
             }
-            ScenePass::Photograph => LotParticles::default(),
+            ScenePass::Photograph | ScenePass::Cas => LotParticles::default(),
         };
-        let solver = self.lot_lighting.as_ref().map(|job| {
+        let solver = self.lot_lighting.as_ref().filter(|_| !cas).map(|job| {
             interior_lightmap_solver::SolverLightmaps::new(job, self.lot_lighting_lowest_level)
         });
-        let lighting_redraw = (!self.interior_lightmaps_ready()).then_some(Duration::ZERO);
+        let lighting_redraw = (!cas && !self.interior_lightmaps_ready()).then_some(Duration::ZERO);
         let world_terrain_near_chunks = self
             .world_terrain_selection
             .as_mut()
+            .filter(|_| !cas)
             .map(|selection| selection.update(gpu.1, &self.terrain, camera));
-        let uses_distant_terrain = options.light.shadows
+        let uses_distant_terrain = !cas
+            && options.light.shadows
             && (self
                 .world_terrain_selection
                 .as_ref()
@@ -2713,9 +2739,11 @@ impl OpenLot {
                 + self.distant_terrain.len()
                 + self.neighborhood_lods.len(),
         );
-        surfaces.push(terrain);
-        self.picking.surface(Surface::LotTerrain);
-        if options.view == BuildingView::SavedExterior {
+        if !cas {
+            surfaces.push(terrain);
+            self.picking.surface(Surface::LotTerrain);
+        }
+        if !cas && options.view == BuildingView::SavedExterior {
             let shell = self
                 .saved_exterior
                 .as_ref()
@@ -2725,7 +2753,7 @@ impl OpenLot {
                 parts: None,
             });
             self.picking.surface(Surface::Shell);
-        } else if let Some((structures, mesh)) = &self.structures {
+        } else if let Some((structures, mesh)) = self.structures.as_ref().filter(|_| !cas) {
             structures.visible_parts_with_focus(
                 camera.eye(),
                 options.view,
@@ -2775,7 +2803,7 @@ impl OpenLot {
         // Every building view keeps the exterior probe: exterior surfaces of an opened
         // level are lit like those of the full building, while room surfaces choose
         // their own model in the shader.
-        let exterior = options.view != BuildingView::SavedExterior;
+        let exterior = !cas && options.view != BuildingView::SavedExterior;
         if let Some(probe) = self.exterior_probe.as_mut().filter(|_| live) {
             if exterior {
                 if let Err(error) = probe.target.prepare_diffuse_fallback(gpu) {
@@ -2883,13 +2911,17 @@ impl OpenLot {
         let captured_probe = exterior_probe
             .filter(|probe| probe.target.is_ready())
             .map(|probe| &probe.target);
-        let probe_redraw = self.exterior_probe.as_ref().and_then(|probe| {
-            if probe.target.is_pending() {
-                Some(Duration::from_millis(16))
-            } else {
-                exterior.then(|| probe.until_capture().max(Duration::from_millis(16)))
-            }
-        });
+        let probe_redraw = self
+            .exterior_probe
+            .as_ref()
+            .filter(|_| !cas)
+            .and_then(|probe| {
+                if probe.target.is_pending() {
+                    Some(Duration::from_millis(16))
+                } else {
+                    exterior.then(|| probe.until_capture().max(Duration::from_millis(16)))
+                }
+            });
         let shadow_frustum =
             world_shadow.and_then(|shadow| ViewFrustum::from_projection(shadow.projection));
         let (casters, mut frame) = if options.view == BuildingView::SavedExterior {
@@ -2942,19 +2974,23 @@ impl OpenLot {
             Vec::new()
         };
         indicators.retain(|draw| draw.visible(camera));
-        let burnt = self.floor_marks.draws(
-            gpu,
-            preview,
-            renderer,
-            self.assets.vfs(),
-            (
-                &self.interior_lightmaps.rooms,
-                solver
-                    .as_ref()
-                    .map(|s| s as &dyn interior_lightmaps::LightmapSource),
-            ),
-            selected,
-        )?;
+        let burnt = if cas {
+            Vec::new()
+        } else {
+            self.floor_marks.draws(
+                gpu,
+                preview,
+                renderer,
+                self.assets.vfs(),
+                (
+                    &self.interior_lightmaps.rooms,
+                    solver
+                        .as_ref()
+                        .map(|s| s as &dyn interior_lightmaps::LightmapSource),
+                ),
+                selected,
+            )?
+        };
         let (prepared, prepared_casters) = self.object_gpu.prepare_with_terrain_shadow(
             gpu,
             preview,
@@ -2998,7 +3034,7 @@ impl OpenLot {
         let used_world_terrain_shadow = terrain_shadow.is_some();
         let local_surface_count = surfaces.len();
         surfaces.extend(exterior_terrain_batches(
-            &self.exterior_terrain,
+            if cas { &[] } else { &self.exterior_terrain },
             world_terrain_near_chunks.unwrap_or_default(),
             |bounds| camera.aabb_visible(bounds),
         ));
@@ -3006,21 +3042,28 @@ impl OpenLot {
         surfaces.extend(
             self.distant_terrain
                 .iter()
+                .filter(|_| !cas)
                 .filter_map(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))),
         );
         let distant_world_terrain_mesh_draws = surfaces.len() - overlap_end;
         let world_terrain_mesh_draws = surfaces.len() - local_surface_count;
         let local_and_terrain_count = surfaces.len();
         self.picking.world_terrain(local_and_terrain_count);
-        surfaces.extend(self.neighborhood_lods.iter().filter_map(|mesh| {
-            let batch = mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))?;
-            self.picking.surface(Surface::Neighbor(mesh.lot));
-            Some(batch)
-        }));
+        surfaces.extend(
+            self.neighborhood_lods
+                .iter()
+                .filter(|_| !cas)
+                .filter_map(|mesh| {
+                    let batch = mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))?;
+                    self.picking.surface(Surface::Neighbor(mesh.lot));
+                    Some(batch)
+                }),
+        );
         let neighborhood_lod_draws = surfaces.len() - local_and_terrain_count;
         let streets = self
             .streets
             .as_ref()
+            .filter(|_| !cas)
             .and_then(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds)));
         let streets_drawn = streets.is_some();
         if streets_drawn {
@@ -3030,6 +3073,7 @@ impl OpenLot {
         let sea = self
             .sea
             .as_ref()
+            .filter(|_| !cas)
             .filter(|sea| self.clear_noon_lighting && camera.eye()[1] > sea.surface_y)
             .and_then(|sea| {
                 sea.surface

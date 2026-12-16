@@ -25,8 +25,8 @@ use oh_scriptcore::{
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
     saved_camera::{
-        GetSavedCameraV3, GetWallCutawayFocusV1, SavedCameraOptics, SavedCameraView,
-        GET_SAVED_CAMERA_SYMBOL_V3, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
+        GetSavedCameraV4, GetWallCutawayFocusV1, SavedCameraProjection, SavedCameraView,
+        GET_SAVED_CAMERA_SYMBOL_V4, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
     SavedLotSelection,
@@ -120,7 +120,7 @@ struct LiveSceneSources {
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
     materials: materials::Source,
-    camera: GetSavedCameraV3,
+    camera: GetSavedCameraV4,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
     submission: Option<SubmissionMarker>,
@@ -161,8 +161,8 @@ impl LiveSceneSources {
             )
         }
         .context("find the live bone position visitor")?;
-        // SAFETY: the DLL's versioned camera export writes one SavedCameraOptics.
-        let camera = *unsafe { library.get::<GetSavedCameraV3>(GET_SAVED_CAMERA_SYMBOL_V3) }
+        // SAFETY: the DLL's versioned camera export writes one SavedCameraProjection.
+        let camera = *unsafe { library.get::<GetSavedCameraV4>(GET_SAVED_CAMERA_SYMBOL_V4) }
             .context("find the active world camera")?;
         // SAFETY: the versioned export traces a borrowed batch in the active reader.
         let photo_trace = *unsafe {
@@ -243,8 +243,8 @@ impl LiveSceneSources {
         }
     }
 
-    fn applied_camera(self) -> Result<Option<SavedCameraOptics>> {
-        let mut frame = SavedCameraOptics::default();
+    fn applied_camera(self) -> Result<Option<SavedCameraProjection>> {
+        let mut frame = SavedCameraProjection::default();
         // SAFETY: the output lives through this synchronous call and the worker
         // is joined before the library containing the export can be released.
         match unsafe { (self.camera)(&mut frame) } {
@@ -1103,6 +1103,10 @@ impl SavedSceneRenderer {
             Some((sources, Some(_))) => sources.applied_camera()?,
             _ => None,
         };
+        let cas = frame.is_some_and(|frame| frame.cas != 0);
+        if cas {
+            lot.set_focus_visibility(true);
+        }
         let mut viewport = self
             .window
             .as_ref()
@@ -1174,14 +1178,15 @@ impl SavedSceneRenderer {
             viewport.prepare(lot, frame, focus)?
         } else {
             let camera = match frame {
+                Some(frame) if cas => window::cas_camera(lot, frame, self.target.size)?,
                 Some(frame) => lot
                     .view_from_world_lens(
-                        frame.pose.eye,
-                        frame.pose.target,
+                        frame.optics.pose.eye,
+                        frame.optics.pose.target,
                         self.target.size,
-                        frame.lens(),
+                        frame.optics.lens(),
                     )?
-                    .with_projection_offset(frame.projection_offset)?,
+                    .with_projection_offset(frame.optics.projection_offset)?,
                 None => lot.start.view(self.target.size)?,
             };
             // Untimed detail scans must not overwrite the last displayed
@@ -1211,7 +1216,7 @@ impl SavedSceneRenderer {
             };
             oh_assets::camera_profile::render_shadows_enabled(game, Path::new(&user))
         });
-        let particle_pass = match live {
+        let particle_pass = match live.filter(|_| !cas) {
             Some((sources, _world_seconds)) => self.particles.prepare(
                 sources.particles,
                 lot_id,
@@ -1231,28 +1236,40 @@ impl SavedSceneRenderer {
         let submission = live
             .and_then(|(sources, _)| sources.submission)
             .map(Submission::begin);
-        let frame = lot.draw_with_particle_sources(
-            (&self.device, &self.queue),
-            &self.preview,
-            &self.renderer,
-            target,
-            &camera,
-            (
-                &LotFrameOptions {
-                    view,
-                    roofs: if live.is_some_and(|(sources, _)| (sources.draw_roof)(lot_id) == 0) {
-                        RoofVisibility::Hidden
-                    } else {
-                        RoofVisibility::ExteriorOnly
+        let options = LotFrameOptions {
+            view,
+            roofs: if live.is_some_and(|(sources, _)| (sources.draw_roof)(lot_id) == 0) {
+                RoofVisibility::Hidden
+            } else {
+                RoofVisibility::ExteriorOnly
+            },
+            light,
+        };
+        let frame = if cas {
+            lot.draw_cas(
+                (&self.device, &self.queue),
+                &self.preview,
+                &self.renderer,
+                target,
+                &camera,
+                &options,
+            )
+        } else {
+            lot.draw_with_particle_sources(
+                (&self.device, &self.queue),
+                &self.preview,
+                &self.renderer,
+                target,
+                &camera,
+                (
+                    &options,
+                    LotParticles {
+                        swarm: particle_pass,
+                        jet_rate: Some(&jet_rate),
                     },
-                    light,
-                },
-                LotParticles {
-                    swarm: particle_pass,
-                    jet_rate: Some(&jet_rate),
-                },
-            ),
-        );
+                ),
+            )
+        };
         if let Some((sources, Some(_))) = live.filter(|_| frame.is_ok() && scene_visible) {
             let segments = debug_lines::read(sources.debug_lines, lot);
             self.preview

@@ -18,8 +18,8 @@ use oh_ui::{
 };
 
 use super::{
-    hud, sims::Focus, CompletedSavedFrame, SavedCameraOptics, SavedCameraView, SavedSceneRenderer,
-    Status, WgpuSetupExisting,
+    hud, sims::Focus, CompletedSavedFrame, SavedCameraProjection, SavedCameraView,
+    SavedSceneRenderer, Status, WgpuSetupExisting,
 };
 
 /// Shared only by the window and the saved-lot render worker. Detail requests
@@ -124,6 +124,30 @@ pub(super) struct Viewport {
     last_progress: Option<(bool, bool, usize, Status, Status)>,
 }
 
+pub(super) fn cas_camera(
+    lot: &OpenLot,
+    frame: SavedCameraProjection,
+    size: [u32; 2],
+) -> Result<CameraView> {
+    let pose = frame.optics.pose;
+    let Some(fov) = frame.optics.lens().filter(|_| frame.depths[0] > 0.) else {
+        return lot.view_from_world_lens(pose.eye, pose.target, size, frame.optics.lens());
+    };
+    let local = |p| {
+        lot.particle_position(p, false)
+            .context("invalid CAS camera origin")
+    };
+    let up = lot.world_vector_to_lot(Vec3::from_array(frame.up));
+    CameraView::look_at_with_horizontal_fov(
+        local(pose.eye)?,
+        local(pose.target)?,
+        size[0] as f32 / size[1] as f32,
+        frame.depths,
+        fov,
+    )?
+    .with_up_axis(up.to_array())
+}
+
 impl Viewport {
     fn attach_camera(&mut self, camera: Option<ManualCamera>, profile_target: Option<i64>) {
         self.manual = camera.filter(|_| profile_target.is_none());
@@ -140,15 +164,26 @@ impl Viewport {
     pub(super) fn prepare(
         &mut self,
         lot: &OpenLot,
-        frame: Option<SavedCameraOptics>,
+        frame: Option<SavedCameraProjection>,
         focus: Option<Focus>,
     ) -> Result<(&RenderTarget, CameraView, BuildingView)> {
         // An optical displacement alone must not reset a user's free camera.
-        let pose = frame.map(|frame| frame.pose);
         let (target, _) = self
             .image
             .as_ref()
             .context("live viewport has no render target")?;
+        if let Some(cas) = frame.filter(|f| f.cas != 0) {
+            if let Some(manual) = &mut self.manual {
+                manual.publish(None)?;
+            }
+            return Ok((
+                target,
+                cas_camera(lot, cas, target.size)?,
+                BuildingView::Exterior,
+            ));
+        }
+        let frame = frame.map(|frame| frame.optics);
+        let pose = frame.map(|frame| frame.pose);
         let tracking = self.follow.as_ref().is_some_and(|f| f.active.is_some());
         if self.camera.is_none()
             || (!tracking && self.pose != pose)
@@ -213,7 +248,7 @@ impl Viewport {
                 pose.eye,
                 pose.target,
                 target.size,
-                frame.and_then(SavedCameraOptics::lens),
+                frame.and_then(|f| f.lens()),
             )?,
             _ => self
                 .camera

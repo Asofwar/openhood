@@ -5,7 +5,8 @@ use super::{apply_pose, map, Reader, SavedCameraView, READERS};
 
 #[derive(Default)]
 pub(in crate::saved_native_reader) struct State {
-    before_cas: Option<SavedCameraView>,
+    before_cas: Option<(u32, Option<SavedCameraView>)>,
+    pub(super) cas: super::cas::Camera,
     before_debug: Option<SavedCameraView>,
     before_photo: Option<SavedCameraView>,
     pub(super) photo: Option<super::photo::Photo>,
@@ -28,18 +29,28 @@ impl State {
         current: Option<SavedCameraView>,
     ) -> Option<SavedCameraView> {
         let mut view = current;
+        let mut from = from;
+        if to == super::cas::CONTROLLER {
+            if from != to {
+                self.before_cas = Some((from, current));
+            }
+            return current;
+        }
+        if from == super::cas::CONTROLLER {
+            if let Some((suspended, pose)) = self.before_cas.take() {
+                from = suspended;
+                view = pose;
+                if to == suspended {
+                    return view;
+                }
+            }
+        }
         if from == 5 && to != 5 {
             view = self.before_photo.take().or(view);
             self.photo = None;
         }
-        if from == 4 {
-            view = self.before_cas.take().or(view);
-        }
         if from == 3 {
             view = self.before_debug.take().or(view);
-        }
-        if to == 4 {
-            self.before_cas = view;
         }
         if to == 3 {
             self.before_debug = view;
@@ -51,6 +62,27 @@ impl State {
     }
 }
 
+pub(super) fn select_in(reader: &mut Reader, kind: u32) {
+    let old = reader.camera_controller_type;
+    if old != kind {
+        if kind == super::cas::CONTROLLER {
+            super::cas::enter(reader);
+        }
+        reader.cas_scene.set_camera(kind == super::cas::CONTROLLER);
+    }
+    reader.camera_controller_type = kind;
+    let view = reader
+        .camera_controls
+        .switch(old, kind, reader.applied_camera);
+    if let Some(view) = view {
+        if reader.applied_camera != Some(view) {
+            apply_pose(reader, view.eye, view.target);
+        }
+    } else if old == super::cas::CONTROLLER {
+        reader.applied_camera = None;
+    }
+}
+
 pub(crate) fn select(kind: u32) -> i8 {
     {
         let Ok(mut readers) = READERS.lock() else {
@@ -59,16 +91,7 @@ pub(crate) fn select(kind: u32) -> i8 {
         let Some(reader) = readers.active.as_mut() else {
             return 1;
         };
-        let old = reader.camera_controller_type;
-        reader.camera_controller_type = kind;
-        if let Some(view) = reader
-            .camera_controls
-            .switch(old, kind, reader.applied_camera)
-        {
-            if reader.applied_camera != Some(view) {
-                apply_pose(reader, view.eye, view.target);
-            }
-        }
+        select_in(reader, kind);
     }
     // The manager broadcasts the selected number even on a reselection.
     // An event listener can inspect or replace the controller immediately.
@@ -116,6 +139,10 @@ pub(in crate::saved_native_reader) fn advance(
     seconds: f32,
     delta: [f32; 2],
 ) -> (bool, Option<bool>) {
+    if reader.camera_controller_type == super::cas::CONTROLLER {
+        super::cas::advance(reader, seconds);
+        return (false, None);
+    }
     if reader.camera_controller_type == 6 {
         super::flight::advance(reader, seconds);
         return (false, None);
@@ -153,6 +180,7 @@ mod tests {
             target: [1.; 3],
         });
         assert_eq!(state.switch(1, 4, main), main);
+        assert_eq!(state.switch(4, 4, other), other);
         assert_eq!(state.switch(4, 3, other), main);
         assert_eq!(state.switch(3, 1, other), main);
     }

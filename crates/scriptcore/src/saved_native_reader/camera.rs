@@ -5,6 +5,7 @@ use crate::saved_camera::{
 use super::{record_initialization_stub, record_unimplemented_in, Reader, READERS};
 use std::sync::OnceLock;
 
+pub(crate) mod cas;
 pub(crate) mod controller;
 pub(crate) mod flight;
 pub(crate) mod map;
@@ -395,6 +396,10 @@ fn publish_manual(planes: Option<ScreenCameraPlanes>, pose: Option<SavedCameraVi
 fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Option<T> {
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
+    if reader.camera_controller_type == cas::CONTROLLER {
+        let pose = reader.applied_camera?;
+        return Some(read(pose, pose.target));
+    }
     if let Some(pose) = reader.camera_visibility.manual_pose() {
         // The free camera has no scripted orbit or independent sky projection.
         return Some(read(pose, pose.target));
@@ -569,20 +574,44 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v3(
     if out.is_null() {
         return 0;
     }
-    let Ok(readers) = READERS.lock() else {
+    let Some(frame) = projection() else { return 0 };
+    unsafe { out.write_unaligned(frame.optics) }
+    1
+}
+
+fn projection() -> Option<crate::saved_camera::SavedCameraProjection> {
+    let readers = READERS.lock().ok()?;
+    let r = readers.active.as_ref()?;
+    let cas = r.cas_scene.camera();
+    let (up, depths) = cas
+        .then(|| r.camera_controls.cas.projection())
+        .flatten()
+        .unwrap_or(([0., 1., 0.], [0.; 2]));
+    Some(crate::saved_camera::SavedCameraProjection {
+        optics: crate::saved_camera::SavedCameraOptics {
+            pose: r.applied_camera?,
+            projection_offset: if cas { [0.; 2] } else { r.camera_shake.offset },
+            horizontal_fov: photo::lens(r).unwrap_or(0.),
+        },
+        cas: u32::from(cas),
+        up,
+        depths,
+    })
+}
+
+/// Reads the lens, pose, clip range and active channel from one world snapshot.
+///
+/// # Safety
+/// A non-null output is writable for one SavedCameraProjection.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_get_saved_camera_v4(
+    out: *mut crate::saved_camera::SavedCameraProjection,
+) -> i32 {
+    if out.is_null() {
         return 0;
-    };
-    let Some(r) = readers.active.as_ref() else {
-        return 0;
-    };
-    let Some(pose) = r.applied_camera else {
-        return 0;
-    };
-    let frame = crate::saved_camera::SavedCameraOptics {
-        pose,
-        projection_offset: r.camera_shake.offset,
-        horizontal_fov: photo::lens(r).unwrap_or(0.),
-    };
+    }
+    let Some(frame) = projection() else { return 0 };
     unsafe { out.write_unaligned(frame) }
     1
 }

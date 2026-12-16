@@ -2072,12 +2072,12 @@ pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>
             return None;
         }
         // Slot parents and global placement groups can change the rendering lot.
-        let placed = scene_entry::location(reader, guid).filter(|p| p.lot == lot)?;
+        let (level, _) = scene_entry::draw_floor(reader, guid, lot)?;
         let world = reader
             .world
             .world_pose(guid)
             .map(|pose| [pose.x_axis(), pose.up, pose.z_axis(), pose.position]);
-        Some((placed.level, world))
+        Some((level, world))
     })
 }
 

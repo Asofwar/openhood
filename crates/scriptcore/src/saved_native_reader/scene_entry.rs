@@ -160,14 +160,31 @@ pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
 }
 
 pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
+    if !reader.cas_scene.world(guid) {
+        return false;
+    }
+    let state = reader.world.model_draw_state(guid);
+    if reader.cas_scene.camera() {
+        return reader
+            .dynamic
+            .get(&guid)
+            .is_none_or(|object| object.published)
+            && !state.is_some_and(|m| m.do_not_draw || m.hidden);
+    }
     visible(reader, guid)
         && !reader.hand.hides(guid)
         && super::lot_state::modes::model_visible(reader, guid)
-        && reader.cas_scene.world(guid)
-        && !reader
-            .world
-            .model_draw_state(guid)
-            .is_some_and(|m| m.do_not_draw)
+        && !state.is_some_and(|m| m.do_not_draw)
+}
+
+/// A CAS room and the models attached to it share a scene-local base plane.
+/// They do not need a saved Location or a floor in a lot's spatial index.
+pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i32)> {
+    if reader.cas_scene.camera() {
+        return reader.cas_scene.world(guid).then_some((0, -1));
+    }
+    let at = location(reader, guid).filter(|at| at.lot == lot)?;
+    Some((at.level, i32::from(at.room.unwrap_or(-1))))
 }
 
 pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
@@ -240,7 +257,7 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
         .dynamic
         .iter()
         .filter_map(|(&guid, dynamic)| {
-            let location = location(reader, guid).filter(|location| location.lot == lot)?;
+            let (level, room) = draw_floor(reader, guid, lot)?;
             let handle = reader.world.handle_for_guid(guid)?;
             let object = reader.world.get(handle)?;
             if object.spatial.sim || !object.spatial.model || !model_visible(reader, guid) {
@@ -257,8 +274,8 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
                 instance: key.instance,
                 type_id: key.type_id,
                 group: key.group,
-                level: location.level,
-                room: i32::from(location.room.unwrap_or(-1)),
+                level,
+                room,
                 allow_hiding: u32::from(allow_hiding),
                 world: [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
             };

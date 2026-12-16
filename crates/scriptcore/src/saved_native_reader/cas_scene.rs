@@ -16,6 +16,7 @@ const SIM: u32 = oh_world::lot_detail::SIM;
 pub(super) struct Scene {
     channels: BTreeMap<u64, u32>,
     hide_sims: bool,
+    camera: bool,
 }
 
 impl Scene {
@@ -24,10 +25,21 @@ impl Scene {
         *entry = (*entry & !mask) | (bits & mask);
     }
 
+    pub(super) fn set_camera(&mut self, enabled: bool) {
+        self.camera = enabled;
+    }
+
+    pub(super) fn camera(&self) -> bool {
+        self.camera
+    }
+
     pub(super) fn world(&self, guid: u64) -> bool {
-        self.channels
-            .get(&guid)
-            .map_or(true, |mask| mask & (WORLD | ROOM) != 0)
+        let mask = self.channels.get(&guid).copied().unwrap_or(WORLD);
+        if self.camera {
+            mask & CAS != 0 && (!self.hide_sims || mask & SIM == 0)
+        } else {
+            mask & (WORLD | ROOM) != 0
+        }
     }
 
     pub(super) fn private(&self, guid: u64) -> bool {
@@ -145,7 +157,11 @@ mod tests {
         scene.update(2, ROOM, ROOM | CAS, CAS);
         assert!(!scene.world(1) && !scene.world(2));
         assert!(scene.private(1) && scene.private(2));
+        scene.set_camera(true);
+        assert!(scene.world(1) && scene.world(2) && !scene.world(3));
         scene.hide_sims = true;
+        assert!(!scene.world(1) && scene.world(2));
+        scene.set_camera(false);
         assert!(!scene.private(1));
         assert!(scene.private(3) && scene.world(3));
         scene.remove(1);
