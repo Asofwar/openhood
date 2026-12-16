@@ -177,6 +177,60 @@ fn cursor_request_targets_only_the_active_client_and_is_consumed_once() -> Resul
 }
 
 #[test]
+fn fullscreen_uses_game_resolution_for_layout_and_scales_cursor_to_monitor() -> Result<()> {
+    use oh_scriptcore::ui_frame::UiControlV1;
+    thread_local! {
+        static SIZE:std::cell::Cell<[u32;2]>=const{std::cell::Cell::new([0;2])};
+    }
+    extern "system" fn resize(width: u32, height: u32) {
+        SIZE.set([width, height]);
+    }
+    extern "system" fn take() -> UiControlV1 {
+        UiControlV1 {
+            width: 800,
+            height: 600,
+            fullscreen: 1,
+            ..Default::default()
+        }
+    }
+    unsafe extern "C" fn cursor(point: *mut [i32; 2]) -> i32 {
+        // SAFETY: the HUD lends writable storage for one request.
+        unsafe { point.write([400, 300]) };
+        1
+    }
+    let mut hud = Layer::for_window(
+        Source {
+            resize,
+            control: Some(take),
+            take_cursor: Some(cursor),
+            ..Source::empty_fixture()
+        },
+        true,
+    );
+    let mut input = egui::RawInput {
+        focused: true,
+        ..Default::default()
+    };
+    let view = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    view.fullscreen = Some(true);
+    view.native_pixels_per_point = Some(2.);
+    let rect = Rect::from_min_size(egui::pos2(30., 20.), egui::vec2(960., 540.));
+    let mut frame = None;
+    let mut output = egui::Context::default().run_ui(input, |ui| {
+        assert!(!hud.apply_control(ui));
+        frame = Some(hud.begin_frame(ui, rect));
+        hud.apply_cursor_request(ui, rect);
+    });
+    output.textures_delta.clear();
+    frame.unwrap()?;
+    assert_eq!(SIZE.get(), [800, 600]);
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(|cmd|
+        matches!(cmd,egui::ViewportCommand::CursorPosition(point) if *point==egui::pos2(510.,290.))
+    ));
+    Ok(())
+}
+
+#[test]
 fn resize_precedes_hit_testing_in_the_same_pixels_as_the_painted_control() -> Result<()> {
     thread_local! {
         static CLIENT: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };

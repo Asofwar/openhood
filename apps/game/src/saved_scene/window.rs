@@ -450,7 +450,8 @@ impl LiveApp<'_> {
         );
         let id = {
             let mut viewport = self.surface.lock()?;
-            ensure_viewport(ui, &self.gpu, &mut viewport.image, rect);
+            let render_rect = self.hud.render_rect(ui, rect);
+            ensure_viewport(ui, &self.gpu, &mut viewport.image, render_rect);
             let (target, id) = viewport
                 .image
                 .as_ref()

@@ -90,7 +90,9 @@ impl Layer {
         if unsafe { take(&mut point) } != 1 || !ui.input(|i| i.focused) {
             return;
         }
-        let offset = egui::vec2(point[0] as f32, point[1] as f32) / ui.ctx().pixels_per_point();
+        let render = self.render_rect(ui, viewport);
+        let offset = egui::vec2(point[0] as f32, point[1] as f32) / ui.ctx().pixels_per_point()
+            * (viewport.size() / render.size());
         if (0.0..viewport.width()).contains(&offset.x)
             && (0.0..viewport.height()).contains(&offset.y)
         {
@@ -106,7 +108,7 @@ impl Layer {
         ui: &egui::Ui,
         viewport: Rect,
     ) -> Result<bool> {
-        let pixels = viewport.size() * ui.ctx().pixels_per_point();
+        let pixels = self.render_rect(ui, viewport).size() * ui.ctx().pixels_per_point();
         (self.source.resize)(pixels.x.round() as u32, pixels.y.round() as u32);
         self.queue_mouse(ui, viewport)
     }

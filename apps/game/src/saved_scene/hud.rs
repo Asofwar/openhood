@@ -227,6 +227,7 @@ struct Counts {
 
 pub(super) struct Layer {
     source: Source,
+    fullscreen_extent: Option<[u32; 2]>,
     portraits: portraits::Cache,
     heads: heads::Textures,
     textures: HashMap<(Key, Key), Texture>,
@@ -240,7 +241,7 @@ pub(super) struct Layer {
 impl Layer {
     /// Resize in physical pixels, accounting for the viewport's scale.
     /// Refresh and fullscreen notifications use the device's actual mode.
-    pub(super) fn apply_control(&self, ui: &egui::Ui) -> bool {
+    pub(super) fn apply_control(&mut self, ui: &egui::Ui) -> bool {
         let Some(take) = self.source.control else {
             return false;
         };
@@ -248,7 +249,13 @@ impl Layer {
         if control.quit != 0 {
             return true;
         }
-        if control.width != 0 && control.height != 0 {
+        let limit = ui.input(|input| input.max_texture_side);
+        if [control.width, control.height]
+            .iter()
+            .all(|&n| n != 0 && n as usize <= limit)
+        {
+            self.fullscreen_extent =
+                (control.fullscreen != 0).then_some([control.width, control.height]);
             let size = egui::vec2(control.width as f32, control.height as f32)
                 / ui.ctx().pixels_per_point();
             ui.ctx()
@@ -259,6 +266,18 @@ impl Layer {
             }
         }
         false
+    }
+
+    /// A borderless window can span the monitor while rendering the game's
+    /// chosen pixel dimensions. Paint and hit testing use the same mapping.
+    pub(super) fn render_rect(&self, ui: &egui::Ui, viewport: Rect) -> Rect {
+        match self.fullscreen_extent {
+            Some([w, h]) if ui.input(|input| input.viewport().fullscreen != Some(false)) => {
+                let size = egui::vec2(w as f32, h as f32) / ui.ctx().pixels_per_point();
+                Rect::from_min_size(viewport.min, size)
+            }
+            _ => viewport,
+        }
     }
 
     pub(super) fn set_portrait_models(&mut self, models: &[super::sims::portrait::ModelId]) {
@@ -279,6 +298,7 @@ impl Layer {
     pub(super) fn new(source: Source) -> Self {
         Self {
             source,
+            fullscreen_extent: None,
             portraits: Default::default(),
             heads: Default::default(),
             textures: HashMap::new(),

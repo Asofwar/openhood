@@ -117,9 +117,9 @@ pub(super) fn process_captures() {
                     }
                 }
             }
-            registry.release_image(image);
         }
         super::services::complete_capture(image);
+        lock(&WINDOWS).release_image(image);
     }
 }
 
