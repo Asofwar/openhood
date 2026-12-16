@@ -353,8 +353,9 @@ pub(crate) use routes::{
     events as route_events,
     follow::{
         advance_routes, create_segment_before_route_end, reset_steering, route_sample,
-        route_segment_before, set_path_data, set_path_end_orientation, set_travel_interval,
-        start_route, start_route_group, stop_route, update_route_group, update_route_spec,
+        route_segment_before, routing_motion, set_path_data, set_path_end_orientation,
+        set_travel_interval, start_route, start_route_group, stop_route, update_route_group,
+        update_route_spec,
     },
     obstruction::{
         idle_at_current_location, route_destination_obstruction, route_point_obstruction,

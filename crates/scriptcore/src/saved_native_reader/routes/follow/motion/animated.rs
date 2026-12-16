@@ -20,6 +20,7 @@ const NO_CORRECTIONS: u64 = 1 << 49;
 pub(super) struct Animated {
     pub(super) timeline: Timeline,
     pub(super) distance: f32,
+    pub(super) velocity: Point,
     pub(super) samples: Option<Vec<SimSampleV1>>,
     pub(super) prediction: Prediction,
     rear: f32,
@@ -98,6 +99,7 @@ impl Animated {
             options,
             prediction,
             distance: 0.,
+            velocity: [0.; 3],
             samples: None,
         }
     }
@@ -217,6 +219,14 @@ impl Animated {
                 progress.rotation = terminal(path).unwrap_or(rotation);
             }
             return Ok(progress);
+        };
+        // The animation component reports its own world-space root
+        // motion before Steering projects the body back onto the path.
+        self.velocity = if seconds > 0. {
+            let inverse = 1. / seconds;
+            rotate_vector(rotation, frame.local().0).map(|d| d * inverse)
+        } else {
+            [0.; 3]
         };
         match frame.path_distance() {
             Some(length) if length > 0. => {

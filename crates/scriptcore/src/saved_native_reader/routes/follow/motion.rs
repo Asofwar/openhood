@@ -226,6 +226,15 @@ impl Motion {
         }
     }
 
+    pub(super) fn velocity(&self) -> [f32; 3] {
+        match &self.drive {
+            Drive::Simple(body) => body.velocity,
+            Drive::Animated(body) => body.velocity,
+            Drive::Vehicle(body) => body.velocity,
+            Drive::Rail => [0.; 3],
+        }
+    }
+
     pub(super) fn distance(&self) -> f32 {
         match &self.drive {
             Drive::Simple(simple) => simple.distance(),

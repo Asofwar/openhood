@@ -19,7 +19,7 @@ mod motion;
 mod placement;
 
 pub(in crate::saved_native_reader) use advance::TravelClock;
-pub(crate) use advance::{advance_routes, set_travel_interval};
+pub(crate) use advance::{advance_routes, routing_motion, set_travel_interval};
 
 #[cfg(test)]
 pub(super) mod tests;

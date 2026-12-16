@@ -40,6 +40,7 @@ fn front_is_projected_once_and_distance_uses_the_new_speed() {
     let mut motion = start_motion(Body::Bicycle, 1., 3.);
     let first = motion.step(&path, 0.25, None, [0.; 3], FORWARD).unwrap();
     assert_eq!(first.distance, 2. + 0.75 * 0.25);
+    assert!((motion.velocity()[2] - 0.75).abs() < 1e-6);
     assert!((first.position[2] - 0.1875).abs() < 1e-6);
     assert!(!first.finished && !first.stopped);
 
@@ -50,6 +51,7 @@ fn front_is_projected_once_and_distance_uses_the_new_speed() {
     assert_eq!(second.distance, first.distance + 0.25);
     assert!((second.position[2] - (second.distance + 2.)).abs() < 1e-6);
     assert!((second.rotation[1] - 1.).abs() < 1e-6);
+    assert!((motion.velocity()[2] + 1.).abs() < 1e-6);
 }
 
 #[test]

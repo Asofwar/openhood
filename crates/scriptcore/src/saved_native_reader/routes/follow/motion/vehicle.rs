@@ -21,6 +21,7 @@ pub(super) struct Vehicle {
     distance: Option<f32>,
     initial_distance: f32,
     speed: f32,
+    pub(super) velocity: Point,
     limit: f32,
     acceleration: f32,
     pub(super) prediction: Option<Prediction>,
@@ -39,6 +40,7 @@ impl Vehicle {
             distance: None,
             initial_distance: 0.,
             speed: 0.,
+            velocity: [0.; 3],
             limit,
             acceleration,
             prediction,
@@ -147,6 +149,9 @@ impl Vehicle {
                 .as_ref()
                 .and_then(|p| p.target(step))
                 .unwrap_or(target);
+            let [x, y, z] = std::array::from_fn(|i| target[i] - front[i]);
+            let (direction, _) = segments::normalize([x, y, z, 0.]);
+            self.velocity = from_fn(|i| direction[i] * speed);
             place(&mut progress, front, target, self.front_offset);
             self.speed = speed;
         }

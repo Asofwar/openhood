@@ -110,6 +110,7 @@ pub(in crate::saved_native_reader) fn check_mounted_motion(handle: u32, guid: u6
 
     assert!(start_route(handle, [0; 16], 0));
     crate::native::check_mounted_route_samples(handle, alias);
+    assert_eq!(routing_motion(guid), Some([[1000., 0., 0.], [0.; 3]]));
     let mut calls = Vec::new();
     let mut capture = |e: Event| {
         assert_eq!(e.follower, guid);
@@ -143,6 +144,7 @@ pub(in crate::saved_native_reader) fn check_mounted_motion(handle: u32, guid: u6
     );
     assert!(runs().unwrap().is_empty());
     assert!(!stop_route(alias, 2));
+    assert!(routing_motion(guid).is_none());
 
     // A callback can replace the follower on exactly the same slot.
     assert!(start_route(handle, [0; 16], 0));
@@ -168,7 +170,13 @@ pub(in crate::saved_native_reader) fn check_mounted_motion(handle: u32, guid: u6
                     Some(event.remaining)
                 );
                 assert_eq!(with_route(handle, |r| r.is_active()), Some(event.kind == 4));
+                if event.kind == 4 && events.is_empty() {
+                    let [position, velocity] = routing_motion(guid).unwrap();
+                    assert_eq!(position, event.position);
+                    assert!((velocity[2] - 0.5).abs() < 1e-5);
+                }
                 if event.kind == 5 {
+                    assert!(routing_motion(guid).is_none());
                     // The natural-arrival listener sees an already detached
                     // controller, even though the route payload still exists.
                     assert!(runs().unwrap().is_empty());

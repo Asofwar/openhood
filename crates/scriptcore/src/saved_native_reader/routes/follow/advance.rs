@@ -119,6 +119,23 @@ fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported>
         .ok_or(Unsupported)
 }
 
+/// Steering outlives the route payload's active bit during a stop
+/// callback. Resolve the controller and the current object transform
+/// under one reader guard, without advancing or projecting the path.
+pub(crate) fn routing_motion(guid: u64) -> Option<[[f32; 3]; 2]> {
+    if guid == 0 {
+        return None;
+    }
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    let actor = reader.routes.followers.get(&guid)?;
+    reader.world.vehicle_route_settings(guid)?;
+    Some([
+        transform(reader, guid).ok()?.position,
+        actor.motion.velocity(),
+    ])
+}
+
 fn blocked(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {
     let actor = &reader.routes.followers[&guid];
     if !matches!(actor.body, Body::Simple | Body::Animated) {

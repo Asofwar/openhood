@@ -542,6 +542,27 @@ pub(super) unsafe fn write_route_vector(
     i8::from(vector.is_some())
 }
 
+/// Read both values before touching either output. Inactive queries must
+/// preserve the caller's vectors, even when the object itself exists.
+///
+/// # Safety
+/// Each non-null output must be a writable three-float managed vector.
+pub(super) unsafe fn write_routing_motion(
+    guid: u64,
+    position: *mut core::ffi::c_void,
+    velocity: *mut core::ffi::c_void,
+) -> i8 {
+    let Some([point, speed]) = crate::saved_native_reader::routing_motion(guid) else {
+        return 0;
+    };
+    for (output, value) in [(position, point), (velocity, speed)] {
+        if !output.is_null() {
+            unsafe { output.cast::<[f32; 3]>().write_unaligned(value) };
+        }
+    }
+    1
+}
+
 /// `Route_GetDestPoint` returns true for a valid subpath and writes its
 /// endpoint if the output pointer is non-null. An unknown route or a route
 /// without a valid subpath returns false and leaves the output untouched.
@@ -791,6 +812,22 @@ mod tests {
             assert_eq!(super::route_rooms(std::ptr::null()), Some(None));
             assert_eq!(super::route_rooms([-1_i32].as_ptr().cast()), None);
         }
+    }
+
+    #[test]
+    fn inactive_motion_preserves_both_vector_outputs() {
+        let mut p = [9u8; 13];
+        let mut v = [1u8; 13];
+        let ok = unsafe {
+            super::write_routing_motion(
+                0,
+                p.as_mut_ptr().add(1).cast(),
+                v.as_mut_ptr().add(1).cast(),
+            )
+        };
+        assert_eq!(ok, 0);
+        assert_eq!(p, [9; 13]);
+        assert_eq!(v, [1; 13]);
     }
 
     #[test]

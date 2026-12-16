@@ -274,6 +274,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteManager", "RouteManager_IsObjectRouting") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer], "unsafe { crate::native::write_routing_motion(_arg0, _arg1, _arg2) }"),
             // Both companion arrays use the counted input marshaler.
             ("ScriptCore.Route", "Route_BeginFollowingRouteAnimationSpecMult") => (Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(16), Pointer, Pointer, Scalar("i8"), Scalar("u32")], "i8::from(crate::saved_native_reader::start_route_group(_arg0, _arg1.0, unsafe { crate::native::route_members(_arg2, _arg3) }, _arg4 != 0, _arg5))"),
             ("ScriptCore.Route", "Route_UpdateRouteAnimationSpecMult") => (Void, &[Scalar("u32"), Scalar("u64"), AbiKind::Aggregate(16), Pointer, Pointer], "crate::saved_native_reader::update_route_group(_arg0, _arg2.0, unsafe { crate::native::route_members(_arg3, _arg4) });"),
