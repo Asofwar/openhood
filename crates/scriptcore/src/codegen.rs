@@ -323,6 +323,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Simulator", "Simulator_LoadNthXmlAsDocument") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::resources::nth_document(_arg0,_arg1,_arg2,_arg3)"),
+            ("ScriptCore.Simulator", "Simulator_LoadNthXmlAsString") => (AbiKind::AnsiString, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::resources::nth_string(_arg0,_arg1,_arg2,_arg3)"),
             ("ScriptCore.Simulator", "Simulator_CreateExportFileImpl") => (Pointer, &[Pointer, AbiKind::WideString], "unsafe { crate::script_files::create(_arg0,crate::native::read_string(_arg1,usize::MAX),false) }"),
             ("ScriptCore.Simulator", "Simulator_CreateDnPExportFileImpl") => (Pointer, &[Pointer], "unsafe { crate::script_files::create(_arg0,Some(\"DnP\".encode_utf16().collect()),false) }"),
             ("ScriptCore.Simulator", "Simulator_CreateScriptErrorFileImpl") => (Pointer, &[Pointer], "unsafe { crate::script_files::create(_arg0,None,true) }"),

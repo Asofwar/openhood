@@ -751,19 +751,14 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
     keys
 }
 
-/// Answers `Simulator_CountResources` for an installed key.
-///
-/// The stock function lists every mounted entry matching the key and returns
-/// how many it found. Its only caller discards the result, so OpenHood
-/// reports whether the winning key exists without counting shadowed copies.
+/// One slot per mounted database, in the same order as the indexed reads.
 pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
     let key = Tgi {
         type_id,
         group,
         instance,
     };
-    let saved = (crate::photo_resource::is_photo(&key) || type_id == types::SIMO)
-        && save_resource_scope::contains(&key);
+    let saved = type_id != XML && save_resource_scope::contains(&key);
     u32::from(saved)
         + resource_packages(type_id)
             .map_or(0, |vfs| counted_resource(vfs, type_id, group, instance))
@@ -775,7 +770,83 @@ fn counted_resource(vfs: &Vfs, type_id: u32, group: u32, instance: u64) -> u32 {
         group,
         instance,
     };
-    u32::from(vfs.get(&key).is_some())
+    vfs.copy_count(&key).unwrap_or_else(|error| {
+        eprintln!("Cannot count sources of {key}: {error:#}");
+        0
+    }) as u32
+}
+
+fn indexed_bytes(index: u32, key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
+    let mut index = index as usize;
+    if key.type_id != XML && save_resource_scope::contains(&key) {
+        if index == 0 {
+            return save_resource_scope::with_resource(&key, |data| {
+                ensure!(
+                    (1..=MAX_XML_BYTES).contains(&data.len()),
+                    "unsupported saved XML size"
+                );
+                Ok(Cow::Owned(data.to_vec()))
+            });
+        }
+        index -= 1;
+    }
+    let Some(vfs) = resource_packages(key.type_id) else {
+        return Ok(None);
+    };
+    let Some(bytes) = vfs.read_copy(&key, index)? else {
+        return Ok(None);
+    };
+    ensure!(
+        (1..=MAX_XML_BYTES).contains(&bytes.len()),
+        "unsupported indexed XML size"
+    );
+    Ok(Some(bytes))
+}
+
+fn nth_xml<R: Default>(index: u32, key: Tgi, read: impl FnOnce(&[u8]) -> Result<R>) -> R {
+    match indexed_bytes(index, key).and_then(|bytes| bytes.as_deref().map(read).transpose()) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(error) => {
+            if !matches!(
+                error.downcast_ref::<oh_dbpf::DbpfError>(),
+                Some(oh_dbpf::DbpfError::NoResourceStream(_))
+            ) {
+                eprintln!("Cannot read XML copy {index} of {key}: {error:#}");
+            }
+            R::default()
+        }
+    }
+}
+
+pub(crate) fn nth_document(index: u32, instance: u64, group: u32, type_id: u32) -> *mut c_void {
+    let Some(resources) = XML_RESOURCES.get() else {
+        return null_mut();
+    };
+    nth_xml(
+        index,
+        Tgi {
+            type_id,
+            group,
+            instance,
+        },
+        |bytes| Ok((resources.parser)(bytes.as_ptr(), bytes.len())),
+    )
+}
+
+pub(crate) fn nth_string(index: u32, instance: u64, group: u32, type_id: u32) -> *const u8 {
+    nth_xml(
+        index,
+        Tgi {
+            type_id,
+            group,
+            instance,
+        },
+        |bytes| {
+            let text = decode_xml_text(bytes)?;
+            ensure!(!text.contains('\0'), "XML text contains a null character");
+            Ok(task_string(text.as_bytes(), 0)? as *const u8)
+        },
+    )
 }
 
 pub(crate) fn task_string<T: Copy>(units: &[T], terminator: T) -> Result<*mut T> {

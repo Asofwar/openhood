@@ -116,6 +116,7 @@ impl File {
 pub struct Vfs {
     files: Vec<File>,
     rows: Vec<ResourceRef>,
+    shadowed: OnceLock<Vec<ResourceRef>>,
     overrides: usize,
     package_counts: BTreeMap<String, usize>,
     cache_hit: bool,
@@ -163,6 +164,7 @@ impl Vfs {
                     overrides,
                     package_counts,
                     cache_hit: true,
+                    shadowed: OnceLock::new(),
                 });
             }
         }
@@ -177,6 +179,7 @@ impl Vfs {
             overrides,
             package_counts,
             cache_hit: false,
+            shadowed: OnceLock::new(),
         })
     }
 
@@ -205,6 +208,10 @@ impl Vfs {
             self.get(&resource.tgi) == Some(*resource),
             "resource is not in this VFS"
         );
+        self.read_indexed(resource)
+    }
+
+    fn read_indexed(&self, resource: &ResourceRef) -> Result<Cow<'_, [u8]>> {
         let file = &self.files[resource.package as usize];
         let package = match file.package.get() {
             Some(package) => package,
@@ -221,6 +228,71 @@ impl Vfs {
         package
             .read(entry)
             .with_context(|| format!("cannot read {} from {}", entry.tgi, file.path.display()))
+    }
+
+    // The normal cache stores only winners. Defer the second index until
+    // a caller explicitly asks for package copies. Open one index at a time
+    // and do not decompress anything while enumerating the shadowed rows.
+    fn other_sources(&self, key: &Tgi) -> Result<&[ResourceRef]> {
+        let Some(winner) = self.get(key) else {
+            return Ok(&[]);
+        };
+        if self.overrides == 0 || winner.package == 0 {
+            return Ok(&[]);
+        }
+        if self.shadowed.get().is_none() {
+            let mut others = Vec::new();
+            for (package, file) in self.files.iter().enumerate().rev() {
+                let opened;
+                let archive = if let Some(known) = file.package.get() {
+                    known
+                } else {
+                    opened = file.open()?;
+                    &opened
+                };
+                for (entry, node) in archive.entries().iter().enumerate() {
+                    let tgi = node.tgi;
+                    if self
+                        .get(&tgi)
+                        .is_some_and(|first| first.package > package as u32)
+                    {
+                        others.push(ResourceRef {
+                            tgi,
+                            package: package as u32,
+                            entry: entry as u32,
+                        });
+                    }
+                }
+            }
+            others.sort_unstable_by_key(|row| (row.tgi, Reverse(row.package), row.entry));
+            // A resource database can occur at most once in the result,
+            // even if its physical package has duplicate index entries.
+            others.dedup_by_key(|row| (row.tgi, row.package));
+            let _ = self.shadowed.set(others);
+        }
+        let rows = self.shadowed.get().context("missing resource copy index")?;
+        let first = rows.partition_point(|r| r.tgi < *key);
+        let end = rows.partition_point(|r| r.tgi <= *key);
+        Ok(&rows[first..end])
+    }
+
+    /// Number of mounted packages containing this complete key. A deletion
+    /// marker has an index entry even though there is no readable stream.
+    pub fn copy_count(&self, key: &Tgi) -> Result<usize> {
+        Ok(usize::from(self.get(key).is_some()) + self.other_sources(key)?.len())
+    }
+
+    /// Read one package in descending precedence, with the winner at zero.
+    /// A missing stream never falls through to another package.
+    pub fn read_copy(&self, key: &Tgi, index: usize) -> Result<Option<Cow<'_, [u8]>>> {
+        let item = if index == 0 {
+            self.get(key)
+        } else {
+            self.other_sources(key)?.get(index - 1).copied()
+        };
+        item.as_ref()
+            .map(|entry| self.read_indexed(entry))
+            .transpose()
     }
 
     /// Iterates over winning resources of the requested type in key order.
