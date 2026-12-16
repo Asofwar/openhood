@@ -470,7 +470,7 @@ pub(crate) fn color_info(resource_key: [u8; 16]) -> *mut c_void {
     with_cas_resource(managed_key(resource_key), counted_bytes).unwrap_or(null_mut())
 }
 
-fn counted_bytes(data: &[u8]) -> Result<*mut c_void> {
+pub(crate) fn counted_bytes(data: &[u8]) -> Result<*mut c_void> {
     let length = data
         .len()
         .checked_add(size_of::<i32>())

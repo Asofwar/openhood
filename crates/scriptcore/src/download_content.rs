@@ -19,6 +19,9 @@ mod package_info;
 #[allow(unsafe_code)]
 pub(crate) mod packages;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod sim_storage;
+#[cfg(native_stubs)]
 pub(crate) mod source;
 
 #[cfg(native_stubs)]

@@ -52,6 +52,12 @@ namespace OpenHood.Compat
                 throw new MarshalDirectiveException("Invalid pond ID block.");
         }
 
+        public static void AdoptContentBytes(ref byte[] result, IntPtr data)
+        {
+            if (data != IntPtr.Zero)
+                result = (byte[])bytes.MarshalNativeToManaged(data);
+        }
+
         public static void AdoptCachedBytes(ref byte[] result, IntPtr data)
         {
             result = data == IntPtr.Zero ? null : (byte[])bytes.MarshalNativeToManaged(data);

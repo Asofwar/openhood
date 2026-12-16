@@ -263,6 +263,11 @@ namespace OpenHood.Compat
                         AdjustTattooDimensionsReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustProductArrayReturn(method, import);
+                        if (method.DeclaringType.FullName == "ScriptCore.DownloadContent" && IsEngineImportModule(import.Module.Name))
+                        {
+                            if (import.EntryPoint == "DownloadContent_GetImportedSimResourceKeys")
+                                AdjustContentOutputs(method, 2, 0);
+                        }
                         bool simulationKeys = method.DeclaringType.FullName == "ScriptCore.Simulator"
                             && import.EntryPoint == "Simulator_GetAllSimulationObjectKeysImpl";
                         if ((simulationKeys || (method.DeclaringType.FullName == "ScriptCore.DeviceConfig"
@@ -733,6 +738,84 @@ namespace OpenHood.Compat
             }
 
             AdoptArrayOutputs(method, outputs, indices ? "AdoptIndices" : "AdoptPlacementValues");
+        }
+
+        // These imports interleave ref arrays and ordinary arguments. Spill all
+        // arguments once so each call preserves the caller's evaluation order,
+        // branch targets, other managed references, and the native return value.
+        private static void AdjustContentOutputs(MethodDefinition method, int count, params int[] indices)
+        {
+            if (!method.IsStatic || method.Parameters.Count != count || indices.Length == 0)
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+            var module = method.Module;
+            var signatures = method.Parameters.Select(p => p.ParameterType).ToArray();
+            var conversions = new Dictionary<int, MethodReference>();
+            foreach (var index in indices)
+            {
+                var type = signatures[index].FullName;
+                string consumer;
+                if (type == "System.Byte[]&")
+                    consumer = "AdoptContentBytes";
+                else if (type == "System.UInt64[]&")
+                    consumer = "AdoptPlacementValues";
+                else
+                    throw new InvalidOperationException("Unexpected content array in " + method.FullName + ".");
+                conversions.Add(index, module.ImportReference(typeof(SlotNamesMarshaler).GetMethod(consumer)));
+            }
+            foreach (var wrapper in method.DeclaringType.Methods.Where(m => m.HasBody))
+            {
+                var body = wrapper.Body;
+                var il = body.GetILProcessor();
+                var calls = body.Instructions.Where(i => i.OpCode == OpCodes.Call &&
+                    ReferenceEquals(i.Operand, method)).ToArray();
+                foreach (var call in calls)
+                {
+                    var locals = signatures.Select(s => new VariableDefinition(s)).ToArray();
+                    foreach (var local in locals)
+                        body.Variables.Add(local);
+                    var blocks = new Dictionary<int, VariableDefinition>();
+                    call.OpCode = OpCodes.Stloc;
+                    call.Operand = locals[count - 1];
+                    var tail = call;
+                    Action<Instruction> append = instruction =>
+                    {
+                        il.InsertAfter(tail, instruction);
+                        tail = instruction;
+                    };
+                    for (int i = count - 2; i >= 0; i--)
+                        append(il.Create(OpCodes.Stloc, locals[i]));
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (!conversions.ContainsKey(i))
+                        {
+                            append(il.Create(OpCodes.Ldloc, locals[i]));
+                            continue;
+                        }
+                        var buffer = new VariableDefinition(module.TypeSystem.IntPtr);
+                        blocks.Add(i, buffer);
+                        body.Variables.Add(buffer);
+                        append(il.Create(OpCodes.Ldc_I4_0));
+                        append(il.Create(OpCodes.Conv_I));
+                        append(il.Create(OpCodes.Stloc, buffer));
+                        append(il.Create(OpCodes.Ldloca, buffer));
+                    }
+                    append(il.Create(OpCodes.Call, method));
+                    foreach (int index in indices)
+                    {
+                        append(il.Create(OpCodes.Ldloc, locals[index]));
+                        append(il.Create(OpCodes.Ldloc, blocks[index]));
+                        append(il.Create(OpCodes.Call, conversions[index]));
+                    }
+                    body.MaxStackSize = Math.Max(body.MaxStackSize, count + 3);
+                }
+            }
+            foreach (int index in indices)
+            {
+                var output = method.Parameters[index];
+                output.ParameterType = new ByReferenceType(module.TypeSystem.IntPtr);
+                output.MarshalInfo = null;
+                output.HasFieldMarshal = false;
+            }
         }
 
         private static void AdoptArrayOutputs(MethodDefinition method, ParameterDefinition[] outputs, string consumer)

@@ -105,16 +105,18 @@ fn read_index(bytes: &[u8]) -> Option<Vec<SimIndex>> {
     Some(records)
 }
 
+pub(super) const SIM_INDEX: Tgi = Tgi {
+    type_id: 0x0704_6b39,
+    group: 0,
+    instance: 0,
+};
+
 pub(super) fn sim_index() -> Option<Vec<SimIndex>> {
     let path = directories("SavedSims")
         .map(|p| p.join("downloadedsims.index"))
         .find(|p| p.is_file())?;
     let pkg = Package::open(path).ok()?;
-    let key = Tgi {
-        type_id: 0x0704_6b39,
-        group: 0,
-        instance: 0,
-    };
+    let key = SIM_INDEX;
     let entry = pkg.entries().iter().find(|e| e.tgi == key)?;
     read_index(&pkg.read(entry).ok()?)
 }
@@ -127,6 +129,9 @@ pub(super) fn saved_sims() -> BTreeMap<Tgi, PathBuf> {
         };
         for item in dir.flatten() {
             let path = item.path();
+            if super::disk::removed("SavedSims", &item.file_name()) {
+                continue;
+            }
             if !path
                 .extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case("sim"))
