@@ -35,6 +35,7 @@ namespace OpenHood.Compat
         public readonly object This;
         public readonly object[] Values;
         public readonly object[] Evaluation;
+        internal object Template;
 
         /// <param name="word">Saved translated word: after the pending call, or after the leaf sleep.</param>
         /// <param name="values">Parameters without <c>this</c>, then locals.</param>
@@ -68,6 +69,8 @@ namespace OpenHood.Compat
         /// <summary>Number of frames.</summary>
         public int Count { get { return frames.Length; } }
 
+        internal SavedTaskFrame[] Frames { get { return frames; } }
+
         public object Value(int frame, int slot) { return frames[frame].Values[slot]; }
         public object Evaluation(int frame, int index) { return frames[frame].Evaluation[index]; }
         public object This(int frame) { return frames[frame].This; }
@@ -79,7 +82,7 @@ namespace OpenHood.Compat
             if (run == null)
                 throw new InvalidOperationException("A saved task stack runs once.");
             entry = null;
-            run(this);
+            TaskFrameCapture.Continue(this, run);
         }
 
         /// <summary>
@@ -96,13 +99,9 @@ namespace OpenHood.Compat
                 return null;
             }
             var stack = new SavedTaskStack(frames.ToArray());
-            var plans = new Plan[frames.Count];
             try
             {
-                for (int index = 0; index < plans.Length; ++index)
-                    plans[index] = Plan.Analyze(stack.frames, index, original);
-                for (int index = 0; index < plans.Length; ++index)
-                    plans[index].CheckTransfers(plans);
+                var plans = Analyze(stack.frames, original);
                 for (int index = plans.Length - 1; index >= 0; --index)
                     plans[index].Build(plans);
                 stack.entry = BuildEntry(stack.frames[0], plans[0]);
@@ -113,6 +112,26 @@ namespace OpenHood.Compat
                 reason = rejected.Message;
                 return null;
             }
+        }
+
+        private static Plan[] Analyze(SavedTaskFrame[] frames, Func<MethodBase, CecilMethod> original)
+        {
+            var plans = new Plan[frames.Length];
+            for (int index = 0; index < plans.Length; ++index)
+                plans[index] = Plan.Analyze(frames, index, original);
+            for (int index = 0; index < plans.Length; ++index)
+                plans[index].CheckTransfers(plans);
+            return plans;
+        }
+
+        internal static bool CanResume(SavedTaskFrame[] frames)
+        {
+            try
+            {
+                Analyze(frames, SavedTaskLayout.Find);
+                return true;
+            }
+            catch (Rejected) { return false; }
         }
 
         private static Action<SavedTaskStack> BuildEntry(SavedTaskFrame root, Plan plan)
@@ -183,6 +202,7 @@ namespace OpenHood.Compat
             internal Op Site;
             internal bool Leaf;
             internal Type SleepFacade;
+            internal int CaptureSite;
             internal DynamicMethod Clone;
 
             internal int ChainArgument { get { return Parameters.Length + (HasThis ? 1 : 0); } }
@@ -228,13 +248,23 @@ namespace OpenHood.Compat
                 if (definition == null || !definition.HasBody)
                     throw Reject(index, method, "the original definition is unavailable");
                 var instructions = definition.Body.Instructions;
-                if (instructions.Count != plan.Ops.Count)
+                var loaded = TaskFrameCapture.Map(definition);
+                if (instructions.Count != (loaded == null ? plan.Ops.Count : loaded.Length))
                     throw Reject(index, method, "the loaded body differs from the original");
                 for (int at = 0; at < instructions.Count; ++at)
-                    if (instructions[at].Offset != plan.Ops[at].Offset
-                        || instructions[at].OpCode.Value != plan.Ops[at].Code.Value)
+                {
+                    int mapped = loaded == null ? at : loaded[at];
+                    if (mapped >= plan.Ops.Count)
+                        throw Reject(index, method, "the loaded body misses a mapped instruction");
+                    var current = plan.Ops[mapped];
+                    var expected = instructions[at].OpCode;
+                    bool widened = loaded != null && current.Code.OperandType == OperandType.InlineBrTarget
+                        && expected.Name == current.Code.Name + ".s";
+                    if ((loaded == null && instructions[at].Offset != current.Offset)
+                        || (!widened && expected.Value != current.Code.Value))
                         throw Reject(index, method, "the loaded body differs from the original at IL_"
                             + plan.Ops[at].Offset.ToString("x4"));
+                }
                 MintLayout layout;
                 try
                 {
@@ -257,7 +287,9 @@ namespace OpenHood.Compat
                 }
                 if (site == null)
                     throw Reject(index, method, "word " + frame.Word + " matches no call");
-                plan.Site = plan.Ops[instructions.IndexOf(site)];
+                int ordinal = instructions.IndexOf(site);
+                plan.Site = plan.Ops[loaded == null ? ordinal : loaded[ordinal]];
+                plan.CaptureSite = TaskFrameCapture.Site(definition, ordinal);
                 plan.Leaf = index == frames.Length - 1;
 
                 foreach (var block in plan.Blocks)
@@ -737,6 +769,14 @@ namespace OpenHood.Compat
             {
                 il.Emit(OpCodes.Ldc_I4_0);
                 il.Emit(OpCodes.Stloc, resuming);
+                if (plan.CaptureSite != 0)
+                {
+                    il.Emit(OpCodes.Ldarg, (short)plan.ChainArgument);
+                    il.Emit(OpCodes.Ldc_I4, plan.Index);
+                    il.Emit(OpCodes.Ldc_I4, plan.CaptureSite);
+                    EmitSlotAddresses();
+                    il.Emit(OpCodes.Call, typeof(TaskFrameCapture).GetMethod("EnterRestored"));
+                }
                 var frame = plan.Frame;
                 for (int item = 0; item < frame.Evaluation.Length; ++item)
                 {
@@ -769,6 +809,31 @@ namespace OpenHood.Compat
                     il.Emit(OpCodes.Call, next.Clone);
                 }
                 il.Emit(OpCodes.Br, labels[plan.Site.Next]);
+            }
+
+            private void EmitSlotAddresses()
+            {
+                if (!plan.Parameters.Any(type => type.IsByRef)
+                    && (plan.Leaf || !plans[plan.Index + 1].Parameters.Any(type => type.IsByRef)))
+                {
+                    il.Emit(OpCodes.Ldnull);
+                    return;
+                }
+                int count = plan.Parameters.Length + plan.Locals.Length;
+                il.Emit(OpCodes.Ldc_I4, count);
+                il.Emit(OpCodes.Newarr, typeof(IntPtr));
+                for (int slot = 0; slot < count; ++slot)
+                {
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Ldc_I4, slot);
+                    if (slot < plan.Parameters.Length)
+                        il.Emit(plan.Parameters[slot].IsByRef ? OpCodes.Ldarg : OpCodes.Ldarga,
+                            (short)(slot + (plan.HasThis ? 1 : 0)));
+                    else
+                        il.Emit(OpCodes.Ldloca, (short)(slot - plan.Parameters.Length));
+                    il.Emit(OpCodes.Conv_I);
+                    il.Emit(OpCodes.Stelem_I);
+                }
             }
 
             private void Copy(Op op)

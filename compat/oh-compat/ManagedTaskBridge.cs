@@ -290,6 +290,7 @@ namespace OpenHood.Compat
                 Marshal.GetFunctionPointerForDelegate(clearReflection)), "bind managed runtime observations");
             RequireSuccess(Native.SetYieldDispatch(Marshal.GetFunctionPointerForDelegate(dispatchYield)),
                 "bind yield observer");
+            RequireSuccess(TaskControlBridge.Register(), "bind task context operations");
             RequireSuccess(Native.SetEnumQuery(Marshal.GetFunctionPointerForDelegate(enumQuery)),
                 "bind enum field lookup");
             RequireSuccess(Native.SetCommandDispatch(Marshal.GetFunctionPointerForDelegate(commandDispatch)),
@@ -754,8 +755,8 @@ namespace OpenHood.Compat
         {
             ulong id = CurrentTask();
             var seconds = SampleWorldSeconds();
-            int result = seconds.HasValue ? Native.WaitTimedSavedFrame(lotId, seconds.Value)
-                : Native.WaitSavedFrame(lotId);
+            int result = TaskControlBridge.Wait(callback, "GameUtils_WaitForFrameEvaluation", () => seconds.HasValue
+                ? Native.WaitTimedSavedFrame(lotId, seconds.Value) : Native.WaitSavedFrame(lotId));
             if (result == -1)
                 throw new TaskCancelled();
             if (result < 0)
@@ -767,7 +768,7 @@ namespace OpenHood.Compat
         public static void WaitForDetailedLots(Delegate callback, ulong lotId, uint flags)
         {
             ulong id = CurrentTask();
-            int result = Native.WaitDetailedLots(lotId, flags);
+            int result = TaskControlBridge.Wait(callback, "World_WaitForDetailedLots", () => Native.WaitDetailedLots(lotId, flags));
             if (result == -1)
                 throw new TaskCancelled();
             if (result == -3)
@@ -784,7 +785,7 @@ namespace OpenHood.Compat
             ulong id = CurrentTask();
             // TS3W waits for scene nodes of the masked types whose model is still building.
             // The native side polls the assembly of the saved Sim models on every pass.
-            int result = Native.WaitSceneReadiness(mask);
+            int result = TaskControlBridge.Wait(callback, "GameUtils_WaitForSceneReadiness", () => Native.WaitSceneReadiness(mask));
             if (result == -1)
                 throw new TaskCancelled();
             if (result != 1)

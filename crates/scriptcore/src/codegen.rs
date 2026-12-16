@@ -173,6 +173,9 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.TaskControl", "TaskControl_GetTaskContext")
+                    | ("ScriptCore.TaskControl", "TaskControl_SetTaskContext")
+                    | ("ScriptCore.TaskControl", "TaskControl_GetMethodChecksum")
                     | ("ScriptCore.World", "World_FindPlacesOnShoreline")
                     | ("ScriptCore.VisualEffect", "Swarm_SetFloatParams")
                     | ("ScriptCore.VisualEffect", "Swarm_SetIntParams")
@@ -750,6 +753,17 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.TaskControl", "TaskControl_CanSaveYieldingCall") => (Scalar("i32"), &[Scalar("u32")], "i32::from(crate::tasks::yielding::can_save(_arg0))"),
+            ("ScriptCore.TaskControl", "TaskControl_LoadNativeYieldObject") => (Scalar("u32"), &[Scalar("u32"), Scalar("i32")], "crate::tasks::yielding::load(_arg0, _arg1)"),
+            ("ScriptCore.TaskControl", "TaskControl_ReleaseYieldingCall") => (Void, &[Scalar("u32")], "crate::tasks::yielding::release(_arg0)"),
+            ("ScriptCore.TaskControl", "TaskControl_SaveNativeYieldObject") => (Scalar("i32"), &[Scalar("u32"), Scalar("u32")], "crate::tasks::yielding::save(_arg0, _arg1)"),
+            ("ScriptCore.TaskControl", "TaskControl_GetTaskContext") => (Scalar("i32"), &[Scalar("u64"), Scalar("i32"), Pointer], "crate::tasks::control::get(_arg0, _arg1, _arg2)"),
+            ("ScriptCore.TaskControl", "TaskControl_SetTaskContext") => (Scalar("i32"), &[Scalar("u64"), Pointer], "crate::tasks::control::set(_arg0, _arg1)"),
+            ("ScriptCore.TaskControl", "TaskControl_GetFieldValue") => (Pointer, &[Scalar("u64"), Pointer], "crate::tasks::control::get_value(_arg0, _arg1)"),
+            ("ScriptCore.TaskControl", "TaskControl_SetFieldValue") => (Void, &[Scalar("u64"), Pointer, Pointer], "crate::tasks::control::set_value(_arg0, _arg1, _arg2)"),
+            ("ScriptCore.TaskControl", "TaskControl_SetFieldReference") => (Void, &[Scalar("u64"), Pointer, Pointer], "crate::tasks::control::link(_arg0, _arg1, _arg2)"),
+            ("ScriptCore.TaskControl", "TaskControl_ResolveFieldReference") => (Scalar("i32"), &[Scalar("u64"), Pointer], "crate::tasks::control::resolve(_arg0, _arg1)"),
+            ("ScriptCore.TaskControl", "TaskControl_GetMethodChecksum") => (Scalar("i32"), &[Pointer, Pointer], "crate::tasks::control::checksum(_arg0, _arg1)"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_SaveGame_Impl") => (Scalar("u32"), &[Scalar("u32"), Scalar("i32"), Scalar("i32")], "crate::save_handles::save_game(_arg0, _arg1 != 0, _arg2 != 0)"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_SaveWorld") => (Void, &[Pointer], "unsafe { crate::save_handles::save_world(_arg0) }"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderShareOutfitImpl") => (Scalar("i8"), &[Scalar("u32"), AbiKind::WideString, AbiKind::WideString, Scalar("u64")], "i8::from(crate::sim_builder::user_outfits::share(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) }, unsafe { crate::native::read_string(_arg2, usize::MAX) }, _arg3))"),

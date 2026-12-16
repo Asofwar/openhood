@@ -286,6 +286,8 @@ mod storefront;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod tasks;
+#[cfg(native_stubs)]
+pub use tasks::yielding as task_yields;
 #[cfg(any(native_stubs, test))]
 mod thumbnail_manager;
 #[cfg(native_stubs)]

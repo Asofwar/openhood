@@ -121,11 +121,13 @@ namespace OpenHood.Compat
                     "WaitForSceneReadiness");
                 bool enumHashRedirected = EnumSimpleHash.Redirect(module);
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
+                bool captureRedirected = TaskFrameCapture.Rewrite(module, image);
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !inheritedLookupRedirected
                     && !checksumRedirected && !objectCreationRepaired
                     && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
-                    && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected)
+                    && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected
+                    && !captureRedirected)
                     return image;
 
                 using (var output = new MemoryStream())
@@ -554,6 +556,8 @@ namespace OpenHood.Compat
             {
                 if (method == null)
                     return false;
+                if (TaskFrameCapture.TryChecksum(method, out checksum))
+                    return true;
                 var body = method.GetMethodBody();
                 return body != null && TryChecksumCil(body.GetILAsByteArray(), out checksum);
             }
@@ -578,7 +582,7 @@ namespace OpenHood.Compat
             return codes;
         }
 
-        private static bool TryChecksumCil(byte[] il, out uint checksum)
+        internal static bool TryChecksumCil(byte[] il, out uint checksum)
         {
             checksum = 0;
             if (il == null || il.Length == 0)

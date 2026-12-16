@@ -169,7 +169,7 @@ public static class SavedTaskResumeTests
     private static void VerifySavedTimersAndWakes()
     {
         var ready = Restore(31, -1);
-        var timed = Restore(32, 4);
+        var timed = Restore(32, 4, false, "RestoreViaTaskControl");
         var early = Restore(33, 9);
         var parked = Restore(34, -2);
         Require(ManagedTaskBridge.AdvanceTo(2) == 1, "only the ready stack ran");
@@ -556,6 +556,26 @@ public static class SavedTaskResumeTests
         };
         proxies.Add(id, proxy);
         return proxy;
+    }
+
+    private static bool RestoreViaTaskControl(ulong id)
+    {
+        var proxy = (ScriptProxy)proxies[id];
+        var source = (Context)proxy.mSavedTaskContext;
+        TaskControlBridge.StageRestore(source);
+        var opaque = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+        var token = opaque.MarshalManagedToNative(source.mTaskContext);
+        try
+        {
+            var invoke = typeof(TaskControlBridge).GetMethod("Invoke", Statics);
+            object set = Enum.Parse(invoke.GetParameters()[0].ParameterType, "Set");
+            return (IntPtr)invoke.Invoke(null, new object[] { set, id, token, IntPtr.Zero, 0, 0u }) != IntPtr.Zero;
+        }
+        finally
+        {
+            opaque.CleanUpNativeData(token);
+            proxy.mSavedTaskContext = null;
+        }
     }
 
     private static bool RestoreObjectStack(ulong id)

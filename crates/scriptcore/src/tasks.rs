@@ -12,7 +12,9 @@ use std::time::Duration;
 const ERROR: i32 = -1;
 const TICK_ERROR: u64 = u64::MAX;
 
+pub(crate) mod control;
 pub(crate) mod requests;
+pub mod yielding;
 
 static TASKS: OnceLock<NativeTasks> = OnceLock::new();
 type LegacyRegistration = extern "system" fn(*mut c_void, u64) -> i32;
@@ -507,6 +509,7 @@ pub extern "system" fn oh_task_finish() -> i32 {
 pub extern "system" fn oh_task_sleep(delay: u32) -> i8 {
     #[cfg(feature = "tracy")]
     let _profile = crate::profile::native_call("oh-scriptcore::oh_task_sleep");
+    let _snapshot = control::capture();
     suspend(|task| task.sleep(u64::from(delay)))
 }
 
@@ -519,6 +522,7 @@ pub extern "system" fn oh_task_yield_pass() -> i8 {
 /// Releases the running permit until explicitly woken or cancelled.
 #[no_mangle]
 pub extern "system" fn oh_task_park() -> i8 {
+    let _snapshot = control::capture();
     suspend(RunningTask::wait)
 }
 
@@ -562,6 +566,7 @@ fn wait_saved_frame(lot_id: u64, render: impl FnOnce() -> u64) -> i8 {
 /// Release the permit while doing independent work. The caller may touch
 /// the live world again only after this worker is dispatched a second time.
 pub(crate) fn external<T>(operation: impl FnOnce() -> T) -> Option<T> {
+    let _snapshot = control::capture_native(std::ptr::null_mut());
     let mut result = None;
     suspend(|task| {
         result = task.external(operation)?;
@@ -578,6 +583,7 @@ pub extern "system" fn oh_task_wait_detailed_lots(lot_id: u64, flags: u32) -> i8
         vec![lot_id.into(), flags.into()]
     });
     analyze_yield();
+    let _snapshot = control::capture_native(std::ptr::null_mut());
     let mut after = 0;
     loop {
         // TS3W registers a monitor and suspends before the manager is queried.
@@ -612,6 +618,7 @@ const SCENE_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[no_mangle]
 pub extern "system" fn oh_task_wait_scene_readiness(mask: u32) -> i8 {
     analyze_yield();
+    let _snapshot = control::capture_native(std::ptr::null_mut());
     use std::io::Write;
     crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_scene_readiness", || {
         vec![mask.into()]
@@ -647,6 +654,7 @@ pub(crate) fn legacy_sleep(delay: u32) -> i8 {
         return 1;
     }
     analyze_yield();
+    let _snapshot = control::capture();
     match delay {
         0 => oh_task_yield_pass(),
         PARKED_SLEEP.. => suspend(RunningTask::wait),

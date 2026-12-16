@@ -9,13 +9,18 @@ use std::ffi::c_void;
 
 pub(crate) fn report_pass() -> bool {
     super::analyze_yield();
+    let _snapshot = super::control::capture_native(std::ptr::null_mut());
     oh_task_yield_pass() == 1
 }
 
 pub(crate) fn startup(callback: *mut c_void) {
     super::analyze_yield();
     let caller = oh_task_current();
-    if oh_task_yield_pass() == 1 {
+    let completed = {
+        let _snapshot = super::control::capture_native(callback);
+        oh_task_yield_pass() == 1
+    };
+    if completed {
         deliver_void(callback, caller, "GameUtils_StartupYield");
     }
 }
@@ -37,6 +42,7 @@ pub(crate) fn download(id: u64, callback: *mut c_void) {
     let caller = oh_task_current();
     if crate::online::share::pending(id) {
         super::analyze_yield();
+        let _snapshot = super::control::capture_native(callback);
         if !wait_service(
             || oh_task_yield_pass() == 1,
             || crate::online::share::pending(id),
@@ -50,6 +56,7 @@ pub(crate) fn download(id: u64, callback: *mut c_void) {
 pub(crate) fn service(callback: *mut c_void, textures: bool) {
     super::analyze_yield();
     let caller = oh_task_current();
+    let snapshot = super::control::capture_native(callback);
     let complete = wait_service(
         || oh_task_yield_pass() == 1,
         || {
@@ -59,6 +66,7 @@ pub(crate) fn service(callback: *mut c_void, textures: bool) {
                 || (!textures && sim_models::swap::service_pending())
         },
     );
+    drop(snapshot);
     if complete {
         deliver_void(
             callback,
@@ -82,22 +90,20 @@ fn finish(callback: *mut c_void, caller: u64, status: i8, entry: &'static str) {
 
 pub(crate) fn scene(mask: u32, callback: *mut c_void) {
     let caller = oh_task_current();
-    finish(
-        callback,
-        caller,
-        super::oh_task_wait_scene_readiness(mask),
-        "GameUtils_WaitForSceneReadiness",
-    );
+    let status = {
+        let _snapshot = super::control::capture_native(callback);
+        super::oh_task_wait_scene_readiness(mask)
+    };
+    finish(callback, caller, status, "GameUtils_WaitForSceneReadiness");
 }
 
 pub(crate) fn detail(callback: *mut c_void, lot: u64, flags: u32) {
     let caller = oh_task_current();
-    finish(
-        callback,
-        caller,
-        super::oh_task_wait_detailed_lots(lot, flags),
-        "World_WaitForDetailedLots",
-    );
+    let status = {
+        let _snapshot = super::control::capture_native(callback);
+        super::oh_task_wait_detailed_lots(lot, flags)
+    };
+    finish(callback, caller, status, "World_WaitForDetailedLots");
 }
 
 /// The managed adapter can supply the calendar sample directly. For calls
@@ -105,12 +111,14 @@ pub(crate) fn detail(callback: *mut c_void, lot: u64, flags: u32) {
 pub(crate) fn frame(callback: *mut c_void) {
     let caller = oh_task_current();
     let lot = crate::save_handles::household_lot();
+    let snapshot = super::control::capture_native(callback);
     let status = match i64::try_from(super::oh_task_now()) {
         Ok(now) => {
             super::oh_task_wait_timed_saved_frame(lot, crate::ambient_world::seconds_of_day(now))
         }
         Err(_) => super::oh_task_wait_saved_frame(lot),
     };
+    drop(snapshot);
     finish(callback, caller, status, "GameUtils_WaitForFrameEvaluation");
 }
 

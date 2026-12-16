@@ -365,6 +365,9 @@ namespace OpenHood.Compat
                             else if (import.EntryPoint == "DownloadContent_ImportSimDescriptionImpl")
                                 AdjustContentOutputs(method, 4, 1, 2, 3);
                         }
+                        if (method.DeclaringType.FullName == "ScriptCore.TaskControl"
+                            && IsEngineImportModule(import.Module.Name))
+                            AdjustTaskControl(method, import.EntryPoint);
                         bool simulationKeys = method.DeclaringType.FullName == "ScriptCore.Simulator"
                             && import.EntryPoint == "Simulator_GetAllSimulationObjectKeysImpl";
                         bool coverage = method.DeclaringType.FullName == "ScriptCore.World"
@@ -1222,6 +1225,74 @@ namespace OpenHood.Compat
                     arg.HasFieldMarshal = true;
                 }
             }
+        }
+
+        // Pass a boxed context through the existing opaque marshaler. The GC owns the
+        // frames and references throughout the call, including a write to an out struct.
+        private static void AdjustTaskControl(MethodDefinition method, string entry)
+        {
+            bool get = entry == "TaskControl_GetTaskContext";
+            bool checksum = entry == "TaskControl_GetMethodChecksum";
+            if (!get && !checksum && entry != "TaskControl_SetTaskContext")
+                return;
+            var wrapper = method.DeclaringType.Methods.SingleOrDefault(candidate =>
+                candidate.HasBody && candidate.IsStatic && candidate.Name == entry.Substring("TaskControl_".Length)
+                && candidate.Body.Instructions.Any(i => i.OpCode == OpCodes.Call && i.Operand == method));
+            var module = method.Module;
+            int index = checksum ? 0 : (get ? 2 : 1);
+            if (wrapper == null || method.Parameters.Count != (get ? 3 : 2)
+                || wrapper.Parameters.Count != method.Parameters.Count || !method.IsStatic
+                || method.ReturnType.MetadataType != MetadataType.Boolean)
+                throw new InvalidOperationException("Unexpected task control adapter " + entry);
+            var parameter = method.Parameters[index];
+            var code = wrapper.Body.Instructions;
+            var call = code.Single(i => i.OpCode == OpCodes.Call && i.Operand == method);
+            if (checksum)
+            {
+                var handle = wrapper.Parameters[0].ParameterType;
+                if (parameter.ParameterType.MetadataType != MetadataType.IntPtr
+                    || handle.FullName != "System.RuntimeMethodHandle" || code.Count != 5
+                    || code[1].OpCode != OpCodes.Call || ((MethodReference)code[1].Operand).Name != "get_Value")
+                    throw new InvalidOperationException("Unexpected method handle adapter.");
+                // An arbitrary native address is never dereferenced as a Mono method.
+                code[0].OpCode = OpCodes.Ldarg_0;
+                code[0].Operand = null;
+                code[1].OpCode = OpCodes.Box;
+                code[1].Operand = handle;
+            }
+            else
+            {
+                var reference = parameter.ParameterType as ByReferenceType;
+                if (reference == null || reference.ElementType.FullName != "ScriptCore.TaskContext"
+                    || wrapper.Parameters[index].ParameterType.FullName != reference.FullName)
+                    throw new InvalidOperationException("Unexpected task context argument.");
+                var context = reference.ElementType;
+                var il = wrapper.Body.GetILProcessor();
+                if (get)
+                {
+                    il.InsertBefore(call, il.Create(OpCodes.Initobj, context));
+                    il.InsertBefore(call, il.Create(OpCodes.Ldarg_2));
+                }
+                il.InsertBefore(call, il.Create(OpCodes.Ldobj, context));
+                il.InsertBefore(call, il.Create(OpCodes.Box, context));
+                if (get)
+                {
+                    var box = new VariableDefinition(module.TypeSystem.Object);
+                    wrapper.Body.Variables.Add(box);
+                    il.InsertBefore(call, il.Create(OpCodes.Dup));
+                    il.InsertBefore(call, il.Create(OpCodes.Stloc, box));
+                    var next = call.Next;
+                    il.InsertBefore(next, il.Create(OpCodes.Ldarg_2));
+                    il.InsertBefore(next, il.Create(OpCodes.Ldloc, box));
+                    il.InsertBefore(next, il.Create(OpCodes.Unbox_Any, context));
+                    il.InsertBefore(next, il.Create(OpCodes.Stobj, context));
+                }
+            }
+            parameter.ParameterType = module.TypeSystem.Object;
+            parameter.IsIn = true;
+            parameter.IsOut = false;
+            parameter.MarshalInfo = OpaqueMarshalInfo(module);
+            parameter.HasFieldMarshal = true;
         }
 
         private static void AdjustSimulatorSleep(ModuleDefinition module)
