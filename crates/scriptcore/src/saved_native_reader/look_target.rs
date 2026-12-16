@@ -88,7 +88,21 @@ pub(super) fn with_pose<T>(
         .entry(guid)
         .or_default()
         .sample(guid, rig, &model, tracks)?;
-    apply(&sample.binding.skeleton, &sample.pose).map(Some)
+    let positions = reader
+        .components
+        .get(&guid)
+        .map(|c| c.positions(rig))
+        .unwrap_or_default();
+    if positions.is_empty() {
+        return apply(&sample.binding.skeleton, &sample.pose).map(Some);
+    }
+    let pose = crate::sim_frame::pose::apply_joint_overrides(
+        &sample.binding.skeleton,
+        sample.pose.clone(),
+        &[],
+        &positions,
+    )?;
+    apply(&sample.binding.skeleton, &pose).map(Some)
 }
 
 fn named_slot(reader: &Reader, target: u64, name: u32) -> Result<Option<StaticSlot>> {
@@ -203,7 +217,12 @@ pub(super) fn object_joint(
             }
         }
     }
-    if samples.is_empty() {
+    let positions = reader
+        .components
+        .get(&target)
+        .map(|c| c.positions(key))
+        .unwrap_or_default();
+    if samples.is_empty() && positions.is_empty() {
         return resting_bone_frame(&rig, bone)
             .context("invalid LookAt joint chain")
             .map(Some);
@@ -211,6 +230,7 @@ pub(super) fn object_joint(
     let skeleton = oh_anim::Skeleton::from_rig(&rig)?;
     let index = skeleton.slot(bone).context("missing LookAt joint")?;
     let pose = sample_pose(&skeleton, &samples, &[], resource)?;
+    let pose = crate::sim_frame::pose::apply_joint_overrides(&skeleton, pose, &[], &positions)?;
     let [x, y, z, _] = pose.world()[index].transpose().to_cols_array_2d();
     Ok(Some([x, y, z]))
 }

@@ -54,6 +54,15 @@ impl ObjectSkin {
 
     /// Evaluate registered local-space rotation channels, leaving translation and scale at bind.
     pub fn palette(&self, rotations: &[(u32, [f32; 4])]) -> Result<Vec<[[f32; 4]; 4]>> {
+        self.palette_with_positions(rotations, &[])
+    }
+
+    /// Evaluate both streams before composing the skinning matrices.
+    pub fn palette_with_positions(
+        &self,
+        rotations: &[(u32, [f32; 4])],
+        positions: &[(u32, [f32; 3])],
+    ) -> Result<Vec<[[f32; 4]; 4]>> {
         let mut local = self.rest.clone();
         for &(hash, rotation) in rotations {
             let slot = self
@@ -61,6 +70,13 @@ impl ObjectSkin {
                 .slot(hash)
                 .with_context(|| format!("unknown rotation track {hash:08X}"))?;
             local[slot].rotation = Quat::from_array(rotation);
+        }
+        for &(hash, p) in positions {
+            let slot = self
+                .skeleton
+                .slot(hash)
+                .with_context(|| format!("unknown position track {hash:08X}"))?;
+            local[slot].translation = p.into();
         }
         let pose = self.skeleton.evaluate(&local)?;
         Ok(self

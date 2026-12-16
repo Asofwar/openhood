@@ -916,6 +916,7 @@ mod tests {
             };
             let rig = "8EAF13DE:00000000:47FE78D410D24705".parse()?;
             objects.set_clock_poses(&[ClockPose {
+                translations: Vec::new(),
                 guid,
                 rig,
                 rotations: vec![

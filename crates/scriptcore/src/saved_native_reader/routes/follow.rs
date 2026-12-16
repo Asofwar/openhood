@@ -200,7 +200,12 @@ fn start(
     }
     let kind = object.spatial.steering_kind;
     // Only Sim bodies switch with visibility. Vehicles do not depend on the camera.
-    let animated = kind == 1 && super::super::camera::steering_visible(reader, guid)?;
+    let animated = kind == 1
+        && (reader
+            .components
+            .get(&guid)
+            .is_some_and(|c| c.forced_animation())
+            || super::super::camera::steering_visible(reader, guid)?);
     let body = Body::select(kind, animated);
     if reader.routes.trace.is_some() {
         let [style, age, gender, species] = route_animation::decode_spec(spec);

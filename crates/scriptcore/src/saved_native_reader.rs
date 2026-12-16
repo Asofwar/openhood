@@ -2021,7 +2021,17 @@ fn sim_nodes(
             world,
             rig: reader.animation_rigs.get(&guid).map(|&(rig, _)| rig),
             rotations: reader.look_at.rotations(guid, handle),
-            translations: reader.look_at.translations(guid, handle),
+            translations: {
+                let look = reader.look_at.translations(guid, handle);
+                match reader
+                    .components
+                    .get(&guid)
+                    .zip(reader.animation_rigs.get(&guid))
+                {
+                    Some((item, &(rig, _))) => item.combined_positions(rig, look),
+                    None => look,
+                }
+            },
             samples: reader
                 .components
                 .get(&guid)

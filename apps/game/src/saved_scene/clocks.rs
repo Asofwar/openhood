@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, ffi::c_void};
 
 use anyhow::{ensure, Result};
 use oh_scriptcore::clock_frame::{ClockTrackV1, VisitClockFrameV1};
+use oh_scriptcore::clock_frame::{PositionV1, VisitPositionFrameV1};
 use oh_ui::lot_data::viewer::ClockPose;
 
 /// Copy the DLL-owned snapshot before any GPU work or subsequent world unload.
@@ -28,11 +29,65 @@ pub(super) fn read(visit: VisitClockFrameV1, lot: u64, seconds: f32) -> Result<V
             guid: track.guid,
             rig,
             rotations: Vec::new(),
+            translations: Vec::new(),
         });
         ensure!(pose.rig == rig, "clock object has multiple active rigs");
         pose.rotations.push((track.bone, track.rotation));
     }
     Ok(poses.into_values().collect())
+}
+
+pub(super) fn positions(
+    visit: VisitPositionFrameV1,
+    lot: u64,
+    poses: &mut Vec<ClockPose>,
+) -> Result<()> {
+    extern "system" fn collect_position(context: *mut c_void, track: *const PositionV1) {
+        // SAFETY: The synchronous visitor lends the record, and context
+        // points to the result vector until the visitor returns.
+        unsafe { (*context.cast::<Vec<PositionV1>>()).push(*track) };
+    }
+    let mut changes = Vec::<PositionV1>::new();
+    let count = visit(
+        lot,
+        Some(collect_position),
+        (&mut changes as *mut Vec<_>).cast(),
+    );
+    ensure!(
+        usize::try_from(count).ok() == Some(changes.len()),
+        "position frame incomplete"
+    );
+    for change in changes {
+        let rig = oh_dbpf::Tgi {
+            type_id: oh_formats::types::RIG,
+            group: change.rig_group,
+            instance: change.rig_instance,
+        };
+        let guid = change.guid;
+        let index = match poses.binary_search_by_key(&guid, |p| p.guid) {
+            Ok(index) => index,
+            Err(index) => {
+                poses.insert(
+                    index,
+                    ClockPose {
+                        guid,
+                        rig,
+                        rotations: vec![],
+                        translations: vec![],
+                    },
+                );
+                index
+            }
+        };
+        ensure!(
+            poses[index].rig == rig,
+            "object controllers disagree on the active rig"
+        );
+        poses[index]
+            .translations
+            .push((change.bone, change.translation));
+    }
+    Ok(())
 }
 
 extern "system" fn collect(context: *mut c_void, track: *const ClockTrackV1) {

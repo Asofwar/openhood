@@ -104,6 +104,7 @@ struct LiveSceneSources {
     dark_lot: GetDarkLotV1,
     terrain: CopyLotTerrainV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
+    positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
     materials: materials::Source,
     camera: GetSavedCameraV3,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
@@ -139,6 +140,13 @@ impl LiveSceneSources {
             )
         }
         .context("find the live clock frame visitor")?;
+        // SAFETY: This is the corresponding synchronous position visitor.
+        let positions = *unsafe {
+            library.get::<oh_scriptcore::clock_frame::VisitPositionFrameV1>(
+                b"oh_saved_visit_position_frame_v1",
+            )
+        }
+        .context("find the live bone position visitor")?;
         // SAFETY: the DLL's versioned camera export writes one SavedCameraOptics.
         let camera = *unsafe { library.get::<GetSavedCameraV3>(GET_SAVED_CAMERA_SYMBOL_V3) }
             .context("find the active world camera")?;
@@ -178,6 +186,7 @@ impl LiveSceneSources {
             focus,
             terrain,
             clocks,
+            positions,
             materials: materials::load(library)?,
             camera,
             photo_trace,
@@ -938,10 +947,13 @@ impl SavedSceneRenderer {
             .map(|(sources, _)| created_models::read(sources.created_models, lot_id))
             .transpose()?
             .unwrap_or_default();
-        let poses = match live {
+        let mut poses = match live {
             Some((sources, Some(seconds))) => clocks::read(sources.clocks, lot_id, seconds)?,
             _ => Vec::new(),
         };
+        if let Some((sources, _)) = live {
+            clocks::positions(sources.positions, lot_id, &mut poses)?;
+        }
         lot.set_clock_poses(&poses);
         lot.set_focus_visibility(focus.map_or(true, |state| {
             state.visible(lot_id, lot.houseboat, focused_houseboat)

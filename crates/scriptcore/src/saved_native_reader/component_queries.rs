@@ -16,6 +16,7 @@ use crate::sim_frame::SimSampleV1;
 
 pub(crate) mod outfit;
 pub(crate) mod playback;
+pub(crate) mod transform;
 
 const SIM_POSE_PROCESSING: u32 = 1 << 10;
 pub(super) const PIE_MENU_POSE: u32 = 1 << 12;
@@ -34,6 +35,8 @@ pub(crate) struct AnimationTracks {
     occupied: BTreeSet<u32>,
     samples: Arc<[SimSampleV1]>,
     playback: playback::Playback,
+    transform: Option<Box<transform::Controller>>,
+    forced: u8,
     // The renderer can reset the current skeleton independently of its controllers.
     bind_pose: bool,
     /// Live flags initialized when the Animation component is constructed.
@@ -46,6 +49,8 @@ impl Default for AnimationTracks {
             occupied: BTreeSet::new(),
             samples: Arc::default(),
             playback: playback::Playback::default(),
+            transform: None,
+            forced: 0,
             bind_pose: false,
             flags: 8,
         }

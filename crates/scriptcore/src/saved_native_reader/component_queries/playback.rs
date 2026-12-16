@@ -223,10 +223,12 @@ fn replace_sample(
 
 impl AnimationTracks {
     pub(super) fn has_live_pose(&self) -> bool {
-        self.playback
-            .tracks
-            .keys()
-            .any(|&priority| self.has(priority))
+        self.transform.is_some()
+            || self
+                .playback
+                .tracks
+                .keys()
+                .any(|&priority| self.has(priority))
     }
 
     fn take_finished(&mut self) -> usize {
@@ -234,6 +236,9 @@ impl AnimationTracks {
     }
 
     fn replace(&mut self, priority: u32, actor: Option<Actor>, clip: Option<Tgi>) {
+        if priority == super::transform::PRIORITY {
+            self.transform = None
+        }
         let track = Track {
             current: actor,
             ..Track::default()
@@ -314,6 +319,9 @@ impl AnimationTracks {
     }
 
     pub(in crate::saved_native_reader) fn stop(&mut self, priority: u32) {
+        if priority == super::transform::PRIORITY {
+            self.transform = None
+        }
         if let Some(track) = self.playback.tracks.remove(&priority) {
             self.playback.finished += track.cancellations();
         }
@@ -348,6 +356,7 @@ impl AnimationTracks {
     }
 
     pub(in crate::saved_native_reader) fn cancel_playback(&mut self) {
+        self.transform = None;
         self.playback.finished += self
             .playback
             .tracks
@@ -372,6 +381,9 @@ impl AnimationTracks {
     }
 
     pub(in crate::saved_native_reader) fn advance(&mut self, seconds: f32) {
+        if let Some(controller) = self.transform.as_mut() {
+            controller.advance()
+        }
         self.bind_pose = false;
         for (&priority, track) in &mut self.playback.tracks {
             if track.route.is_some() {
