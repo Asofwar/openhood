@@ -88,17 +88,40 @@ pub(crate) fn kind(handle: u32) -> u16 {
     }
 }
 
+fn words(handle: u32) -> Option<Vec<u32>> {
+    OBJECTS.lock().ok()?.table(handle)
+}
+
+/// The original import receives a ref byte array containing serialized
+/// little-endian words, starting with the number of keys.
+///
+/// # Safety
+/// A non-null output is a live, writable SAFEARRAY pointer slot.
+pub(crate) unsafe fn array(handle: u32, output: *mut c_void) -> i8 {
+    if output.is_null() {
+        return 0;
+    }
+    let Some(words) = words(handle) else {
+        return 0;
+    };
+    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    // SAFETY: the array slot belongs to the original ref parameter.
+    match unsafe { crate::native::safearray::replace(output, &bytes) } {
+        Ok(()) => 1,
+        Err(_) => {
+            record_unimplemented(RESOURCE_KEYS);
+            0
+        }
+    }
+}
+
 /// The caller provides a writable native pointer slot. The managed bridge
 /// copies the complete serialized key table and frees the task allocation.
 pub(crate) unsafe fn keys(handle: u32, output: *mut c_void) -> i8 {
     if output.is_null() {
         return 0;
     }
-    let Some(words) = OBJECTS
-        .lock()
-        .ok()
-        .and_then(|objects| objects.table(handle))
-    else {
+    let Some(words) = words(handle) else {
         return 0;
     };
     match crate::slots::allocate_counted_words(&words) {
@@ -117,6 +140,39 @@ pub(crate) unsafe fn keys(handle: u32, output: *mut c_void) -> i8 {
 mod tests {
     use super::*;
     use oh_dbpf::Tgi;
+
+    #[test]
+    fn raw_key_table_is_a_byte_array_with_one_serialized_count() {
+        use crate::native::safearray;
+        let key = Tgi {
+            type_id: 0x0403_0201,
+            group: 0x0807_0605,
+            instance: 0x100f_0e0d_0c0b_0a09,
+        };
+        let handle = OBJECTS
+            .lock()
+            .unwrap()
+            .insert(objd::ModularObject {
+                kind: 1,
+                keys: vec![key],
+            })
+            .unwrap();
+        let mut descriptor = safearray::allocate(&[91u8]).unwrap();
+        let slot = (&mut descriptor as *mut *mut c_void).cast::<c_void>();
+        // SAFETY: the test owns the initialized ref slot and the returned array.
+        unsafe {
+            assert_eq!(array(handle, slot), 1);
+            free(handle);
+            let expected: Vec<u8> = [1, 0, 0, 0].into_iter().chain(1..=16).collect();
+            assert_eq!(safearray::read::<u8>(descriptor), Some(Some(expected)));
+            assert_eq!(safearray::read::<u32>(descriptor), None);
+            let previous = descriptor;
+            assert_eq!(array(handle, slot), 0);
+            assert_eq!(descriptor, previous);
+            safearray::destroy(descriptor);
+        }
+    }
+
     #[test]
     fn duplicate_keys_and_their_order_survive_handle_release() {
         let mut store = Registry {

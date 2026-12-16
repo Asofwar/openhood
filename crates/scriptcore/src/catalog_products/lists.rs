@@ -3,6 +3,27 @@
 use super::{objd, record_unimplemented, resources, types, Product, Tgi, PRODUCTS};
 use std::{cmp::Ordering, ffi::c_void, ptr, sync::OnceLock};
 
+/// Lists retain product handles until the selected ABI owns the entire
+/// result. Failure at this last step must also release the new handles.
+#[derive(Clone, Copy)]
+pub(crate) enum Output {
+    Mono,
+    Variant,
+}
+
+impl Output {
+    pub(super) fn encode(self, words: &[u32]) -> anyhow::Result<*mut c_void> {
+        match self {
+            Self::Mono => crate::slots::allocate_words(words),
+            Self::Variant => {
+                let result = crate::native::variant::words(words);
+                anyhow::ensure!(!result.is_null(), "cannot allocate catalog VARIANT");
+                Ok(result)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Filters {
     pub buy: u32,
@@ -132,25 +153,17 @@ fn deliver(
     filters: Option<Filters>,
     names: bool,
     entry: &'static str,
+    output: Output,
 ) -> *mut c_void {
     let mut work = rows.clone();
     merge(&mut rows, &mut work, filters, names);
-    transfer(rows.into_iter().map(|p| (p, None)), entry)
+    transfer(rows.into_iter().map(|p| (p, None)), entry, output)
 }
 
 fn transfer<'a>(
     rows: impl ExactSizeIterator<Item = (&'a Product, Option<u32>)>,
     entry: &'static str,
-) -> *mut c_void {
-    transfer_to(rows, entry, |words| {
-        crate::slots::allocate_words(words).ok()
-    })
-}
-
-fn transfer_to<'a>(
-    rows: impl ExactSizeIterator<Item = (&'a Product, Option<u32>)>,
-    entry: &'static str,
-    allocate: impl FnOnce(&[u32]) -> Option<*mut c_void>,
+    output: Output,
 ) -> *mut c_void {
     let Ok(mut products) = PRODUCTS.lock() else {
         record_unimplemented(entry);
@@ -169,7 +182,7 @@ fn transfer_to<'a>(
             words.push(id);
         }
     }
-    allocate(&words).unwrap_or_else(|| {
+    output.encode(&words).unwrap_or_else(|_| {
         products.live.retain(|h, _| (*h & 0x00ff_ffff) <= first);
         record_unimplemented(entry);
         ptr::null_mut()
@@ -193,6 +206,10 @@ fn finish_order(a: (&Product, objd::FinishPreset), b: (&Product, objd::FinishPre
 }
 
 pub(crate) fn surface_presets(kind: u32, mask: u32) -> *mut c_void {
+    surface_presets_to(kind, mask, Output::Mono)
+}
+
+pub(crate) fn surface_presets_to(kind: u32, mask: u32, output: Output) -> *mut c_void {
     let Some(index) = surfaces() else {
         return ptr::null_mut();
     };
@@ -225,7 +242,11 @@ pub(crate) fn surface_presets(kind: u32, mask: u32) -> *mut c_void {
     } else {
         "UserToolUtils_GetWallPatternPresetListByTypeImpl"
     };
-    transfer(rows.into_iter().map(|(p, id, _)| (p, Some(id))), entry)
+    transfer(
+        rows.into_iter().map(|(p, id, _)| (p, Some(id))),
+        entry,
+        output,
+    )
 }
 
 fn objects() -> Option<&'static [Product]> {
@@ -274,6 +295,10 @@ pub(super) fn surface_key(kind: u32, key: Tgi) -> Option<Product> {
 }
 
 pub(crate) fn surface_products(kind: u32, mask: u32) -> *mut c_void {
+    surface_products_to(kind, mask, Output::Mono)
+}
+
+pub(crate) fn surface_products_to(kind: u32, mask: u32, output: Output) -> *mut c_void {
     let Some(index) = surfaces() else {
         return ptr::null_mut();
     };
@@ -291,7 +316,7 @@ pub(crate) fn surface_products(kind: u32, mask: u32) -> *mut c_void {
     } else {
         "UserToolUtils_GetWallPatternProductListByTypeImpl"
     };
-    deliver(rows, None, true, name)
+    deliver(rows, None, true, name, output)
 }
 
 pub(crate) fn category(handle: u32, category: u32) -> u32 {
@@ -455,14 +480,12 @@ pub(crate) fn collection_for(items: &[(Tgi, u32)], variant: bool) -> *mut c_void
         .filter_map(|&(key, preset)| Some((collection_product(key)?, Some(preset))))
         .collect();
     let entry = "UserToolUtils_GetCollectionPresetListImpl";
-    if variant {
-        transfer_to(rows.into_iter(), entry, |words| {
-            let result = crate::native::variant::words(words);
-            (!result.is_null()).then_some(result)
-        })
+    let output = if variant {
+        Output::Variant
     } else {
-        transfer(rows.into_iter(), entry)
-    }
+        Output::Mono
+    };
+    transfer(rows.into_iter(), entry, output)
 }
 
 /// Startup generation consumes the same winning products and designs as
@@ -533,6 +556,10 @@ fn within(category: u32, all_fences: bool, product: &Product) -> bool {
 }
 
 pub(crate) fn list(category: u32, set: Option<u32>) -> *mut c_void {
+    list_to(category, set, Output::Mono)
+}
+
+pub(crate) fn list_to(category: u32, set: Option<u32>, output: Output) -> *mut c_void {
     if set == Some(0) || (set.is_some() && category > 20 && category != 23) {
         return ptr::null_mut();
     }
@@ -570,10 +597,15 @@ pub(crate) fn list(category: u32, set: Option<u32>) -> *mut c_void {
         } else {
             "UserToolUtils_GetProductListImpl"
         },
+        output,
     )
 }
 
 pub(crate) fn special(category: u32, mask: u32, detail: i32) -> *mut c_void {
+    special_to(category, mask, detail, Output::Mono)
+}
+
+pub(crate) fn special_to(category: u32, mask: u32, detail: i32, output: Output) -> *mut c_void {
     let Some(rows) = structural(category) else {
         return ptr::null_mut();
     };
@@ -593,10 +625,14 @@ pub(crate) fn special(category: u32, mask: u32, detail: i32) -> *mut c_void {
         6 => "UserToolUtils_GetRoofProductListImpl",
         _ => "UserToolUtils_GetTerrainProductListByCategoryImpl",
     };
-    deliver(chosen, None, true, name)
+    deliver(chosen, None, true, name, output)
 }
 
 pub(crate) fn filtered(filters: Filters) -> *mut c_void {
+    filtered_to(filters, Output::Mono)
+}
+
+pub(crate) fn filtered_to(filters: Filters, output: Output) -> *mut c_void {
     let Some(entries) = objects() else {
         return ptr::null_mut();
     };
@@ -609,12 +645,31 @@ pub(crate) fn filtered(filters: Filters) -> *mut c_void {
         Some(filters),
         true,
         "UserToolUtils_GetObjectProductListFilteredImpl",
+        output,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variant_lists_contain_ui4_words_without_the_mono_length_prefix() {
+        use crate::native::{safearray, variant};
+        let pairs = [0x4500_0001, 3, 0x4500_0002, 0x0080_0001];
+        for words in [pairs.as_slice(), &[]] {
+            let result = Output::Variant.encode(words).unwrap();
+            // SAFETY: the test holds the only reference to this variant.
+            unsafe {
+                let array = variant::payload(result, 0x2013);
+                assert_eq!(safearray::read::<u32>(array), Some(Some(words.to_vec())));
+                assert_eq!(safearray::read::<i32>(array), None);
+                variant::destroy(result);
+            }
+        }
+        assert!(Output::Mono.encode(&[]).unwrap().is_null());
+    }
+
     fn mask() -> Filters {
         Filters {
             buy: u32::MAX,

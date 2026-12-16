@@ -16,6 +16,15 @@ const POINTS: &str = "World_ObjectFootprintContainsPoints";
 const NAMES: &str = "World_ObjectGetFootprintNameHashes";
 
 pub(crate) fn names(guid: u64) -> *mut c_void {
+    names_to(guid, crate::slots::allocate_counted_words)
+}
+
+/// Preserve the difference between a missing footprint and an empty one.
+pub(crate) fn names_array(guid: u64) -> *mut c_void {
+    names_to(guid, crate::native::safearray::allocate_allow_empty)
+}
+
+fn names_to(guid: u64, allocate: fn(&[u32]) -> anyhow::Result<*mut c_void>) -> *mut c_void {
     let result = with_component(
         guid,
         NAMES,
@@ -27,7 +36,7 @@ pub(crate) fn names(guid: u64) -> *mut c_void {
             };
             match state.primary_names() {
                 None => Some(ptr::null_mut()),
-                Some(words) => crate::slots::allocate_counted_words(&words).ok(),
+                Some(words) => allocate(&words).ok(),
             }
         },
     );
@@ -85,7 +94,12 @@ impl<'a> Outlines<'a> {
         })
     }
 
-    fn hits(&self, pose: NativeTransform, ids: &[u64], reader: &Reader) -> Option<Vec<u32>> {
+    fn hits<Index: TryFrom<usize>>(
+        &self,
+        pose: NativeTransform,
+        ids: &[u64],
+        reader: &Reader,
+    ) -> Option<Vec<Index>> {
         let mut indices = Vec::new();
         if self.shapes.is_empty() {
             return Some(indices);
@@ -115,7 +129,7 @@ impl<'a> Outlines<'a> {
             let point = [x - origin[0], z - origin[2]];
             for polygon in &self.shapes {
                 if point_inside(polygon, point) {
-                    indices.push(u32::try_from(i).ok()?);
+                    indices.push(Index::try_from(i).ok()?);
                 }
             }
         }
@@ -161,6 +175,49 @@ pub(crate) fn point(guid: u64, name: u32, position: [f32; 3]) -> i8 {
     i8::from(matches!(result, Lookup::Known(true)))
 }
 
+fn hits<Index: TryFrom<usize>>(guid: u64, name: u32, ids: &[u64]) -> Option<Vec<Index>> {
+    if ids.is_empty() {
+        return None;
+    }
+    let result = with_geometry(guid, POINTS, |reader, state, pose, level, frames| {
+        Outlines::new(state, name, level, frames).hits::<Index>(pose, ids, reader)
+    });
+    match result {
+        Lookup::Known(indices) if !indices.is_empty() => Some(indices),
+        _ => None,
+    }
+}
+
+/// The original output contains signed array indices, not object IDs.
+///
+/// # Safety
+/// The input is a borrowed UI8 descriptor. Output is a live ref I4 slot.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn points_array(
+    guid: u64,
+    name: u32,
+    input: *mut c_void,
+    output: *mut c_void,
+) -> i8 {
+    if output.is_null() {
+        return 0;
+    }
+    // SAFETY: the descriptor is borrowed during the copy only.
+    let Some(ids) = (unsafe { crate::native::safearray::read::<u64>(input) }) else {
+        record_unimplemented(POINTS);
+        return 0;
+    };
+    let Some(indices) = ids.and_then(|ids| hits::<i32>(guid, name, &ids)) else {
+        return 0;
+    };
+    // SAFETY: the caller owns the writable result slot of the original ABI.
+    if unsafe { crate::native::safearray::replace(output, &indices) }.is_err() {
+        record_unimplemented(POINTS);
+        return 0;
+    }
+    1
+}
+
 /// The input block belongs to SlotNamesMarshaler. On success the managed
 /// caller adopts a separate block of indices. On failure leave its old
 /// array alone.
@@ -174,18 +231,9 @@ pub(crate) unsafe fn points(guid: u64, name: u32, input: *const c_void, output: 
         record_unimplemented(POINTS);
         return 0;
     };
-    let Some(ids) = ids.filter(|ids| !ids.is_empty()) else {
+    let Some(indices) = ids.and_then(|ids| hits::<u32>(guid, name, &ids)) else {
         return 0;
     };
-    let result = with_geometry(guid, POINTS, |reader, state, pose, level, frames| {
-        Outlines::new(state, name, level, frames).hits(pose, &ids, reader)
-    });
-    let Lookup::Known(indices) = result else {
-        return 0;
-    };
-    if indices.is_empty() {
-        return 0;
-    }
     let Ok(block) = crate::slots::allocate_words(&indices) else {
         record_unimplemented(POINTS);
         return 0;

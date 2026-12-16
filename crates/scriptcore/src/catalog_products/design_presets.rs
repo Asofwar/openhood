@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+pub(crate) mod arrays;
 mod thumbnails;
 pub(crate) use thumbnails::{
     channel, create_thumbnail, reset_thumbnails, set_compositor, shared_compositor_valid, thumbnail,

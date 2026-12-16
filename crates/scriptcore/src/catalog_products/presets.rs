@@ -234,6 +234,15 @@ pub(crate) fn get_string(type_id: u32, instance: u64, packed: u32) -> *mut c_voi
 }
 
 pub(crate) fn ids(type_id: u32, instance: u64, group: u32) -> *mut c_void {
+    ids_to(type_id, instance, group, super::lists::Output::Mono)
+}
+
+pub(crate) fn ids_to(
+    type_id: u32,
+    instance: u64,
+    group: u32,
+    encoding: super::lists::Output,
+) -> *mut c_void {
     let product = resolve(Tgi {
         type_id,
         instance,
@@ -244,7 +253,11 @@ pub(crate) fn ids(type_id: u32, instance: u64, group: u32) -> *mut c_void {
             return Ok(ptr::null_mut());
         };
         let rows = List::new(product.key, &product.object);
-        crate::slots::allocate_words(&rows.ids().collect::<Vec<_>>())
+        let ids: Vec<_> = rows.ids().collect();
+        if ids.is_empty() {
+            return Ok(ptr::null_mut());
+        }
+        encoding.encode(&ids)
     });
     output.unwrap_or_else(|_| {
         record_unimplemented("UserToolUtils_GetObjectProductPresetIdListImpl");

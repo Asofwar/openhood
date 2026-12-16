@@ -188,20 +188,22 @@ pub(crate) fn has_rain_puddles(lot_id: u64) -> i8 {
     i8::from(wetness() >= rain_puddles::THRESHOLD && lot(lot_id).is_some())
 }
 
-/// World positions of the puddles on a lot as a count-prefixed float
-/// buffer of x, y, z triples, or null when there are none.
-fn puddles(lot_id: u64) -> *mut c_void {
+/// Both import paths consume the same world-space points.
+fn positions(lot_id: u64) -> Option<Vec<[f32; 3]>> {
     let wet = wetness();
     if wet < rain_puddles::THRESHOLD {
-        return std::ptr::null_mut();
+        return None;
     }
-    let (Some(lot), Some(noise)) = (lot(lot_id), noise()) else {
-        return std::ptr::null_mut();
-    };
+    let lot = lot(lot_id)?;
+    let noise = noise()?;
     let parts = rain_puddles::admissible_parts(&lot, noise);
     let positions = rain_puddles::puddles(&lot, noise, &parts, wet);
-    let bits: Vec<u32> = positions.iter().flatten().map(|v| v.to_bits()).collect();
-    crate::slots::allocate_words(&bits).unwrap_or(std::ptr::null_mut())
+    (!positions.is_empty()).then_some(positions)
+}
+
+/// Return only the float elements, without the bridge's word-count prefix.
+pub(crate) fn coordinates(lot_id: u64) -> Option<Vec<f32>> {
+    Some(positions(lot_id)?.into_iter().flatten().collect())
 }
 
 /// Bridge for the managed `World_GetRainPuddlesOnLotImpl` wrapper, which
@@ -209,7 +211,11 @@ fn puddles(lot_id: u64) -> *mut c_void {
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "system" fn oh_world_rain_puddles(lot_id: u64) -> *mut c_void {
-    puddles(lot_id)
+    let Some(positions) = positions(lot_id) else {
+        return std::ptr::null_mut();
+    };
+    let bits: Vec<u32> = positions.iter().flatten().map(|v| v.to_bits()).collect();
+    crate::slots::allocate_words(&bits).unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(test)]
