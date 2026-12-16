@@ -107,10 +107,8 @@ impl SavedDriver {
         let mut parameters = BTreeMap::new();
         let mut parameter_order = Vec::new();
         for &(name, value) in &saved.parameters {
-            if graph.parameters.contains_key(&name) {
-                if parameters.insert(name, value).is_none() {
-                    parameter_order.push(name);
-                }
+            if graph.parameters.contains_key(&name) && parameters.insert(name, value).is_none() {
+                parameter_order.push(name);
             }
         }
         let mut text_parameters = BTreeMap::new();

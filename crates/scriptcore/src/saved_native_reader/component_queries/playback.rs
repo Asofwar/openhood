@@ -356,6 +356,7 @@ impl AnimationTracks {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::saved_native_reader) fn start(
         &mut self,
         key: Tgi,

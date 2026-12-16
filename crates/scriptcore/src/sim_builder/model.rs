@@ -236,14 +236,11 @@ fn begin(handle: u32, lod: u8, server: Arc<AssetServer>) -> Result<()> {
     // No builder lock while resolving CASP, opening an outfit or reading
     // its templates. A concurrent free or restart invalidates this token.
     with(handle, |b| {
-        let Some(work) = b
+        let work = b
             .model
             .work
             .as_mut()
-            .filter(|w| Arc::ptr_eq(&w.token, &token))
-        else {
-            return None;
-        };
+            .filter(|w| Arc::ptr_eq(&w.token, &token))?;
         match prepared {
             Ok(job) => {
                 work.waiting = Some(Box::new(job));
