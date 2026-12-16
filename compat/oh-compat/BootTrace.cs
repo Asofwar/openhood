@@ -417,6 +417,9 @@ namespace OpenHood.Compat
 
             Assembly scriptCore = Assembly.Load("ScriptCore");
             Construct(scriptCore, "ScriptCore.Simulator");
+            // Startup tasks can create a FastStreamWriter before a save is selected.
+            // The stream provider must outlive those writers, including their finalizers.
+            Construct(scriptCore, "ScriptCore.StreamHost");
             Construct(scriptCore, "ScriptCore.LocalizedStringService");
             Construct(scriptCore, "ScriptCore.EAText");
             Construct(scriptCore, "ScriptCore.NameGuidMapService");
@@ -523,7 +526,6 @@ namespace OpenHood.Compat
 
         private static byte[] CheckSelectedSave(Assembly scriptCore, string selectedSave)
         {
-            Construct(scriptCore, "ScriptCore.StreamHost");
             Type manager = scriptCore.GetType("ScriptCore.LoadSaveManager", true);
             beginLoadObjects = manager.GetMethod("BeginLoadObjects",
                 BindingFlags.Static | BindingFlags.NonPublic, null,
