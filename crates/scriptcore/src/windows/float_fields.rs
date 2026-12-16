@@ -19,6 +19,20 @@ const MESSAGE_DIALOG: u32 = 0x6f38_282b;
 const CUSTOM_DIALOG: u32 = 0x03aa_4148;
 const SLIDER: u32 = 0x2f00_bdb3;
 const SPINNER: u32 = 0x4f06_3bb3;
+const TREE_VIEW: u32 = 0xf02a_ff4b;
+const TREE_BORDER: u32 = 0x302a_0001;
+pub(super) const TREE_COLORS: u32 = 0x302a_0002;
+pub(super) const DEFAULT_TREE_COLORS: [u32; 9] = [
+    0xff00_0000,
+    u32::MAX,
+    0xff80_8080,
+    u32::MAX,
+    0xff00_0000,
+    0xffc0_c0ff,
+    0xff00_00ff,
+    u32::MAX,
+    0x3000_0000,
+];
 
 /// Constructor values before layout properties have been applied. The
 /// three managed proxies inherit from Window, Button and Dialog respectively.
@@ -46,6 +60,8 @@ fn initial(class: u32, property: u32) -> Option<PropertyValue> {
         (MESSAGE_DIALOG, 0xeec2_c00e) => Float(10.),
         (MESSAGE_DIALOG, 0xeec2_c011) => Float(5.),
         (TEXT_CLASS, TEXT_BORDER) => Rect([0.; 4]),
+        (TREE_VIEW, TREE_BORDER) => Rect([4.; 4]),
+        (TREE_VIEW, TREE_COLORS) => PropertyValue::TreeColors(DEFAULT_TREE_COLORS),
         (TEXT_EDIT_CLASS, uint32::EDIT_COLORS) => {
             PropertyValue::ControlColors(uint32::DEFAULT_EDIT_COLORS)
         }
@@ -100,6 +116,7 @@ fn field(r: &WindowRegistry, handle: u32, property: u32) -> Option<PropertyValue
                 | Point(_)
                 | Rect(_)
                 | PropertyValue::ControlColors(_)
+                | PropertyValue::TreeColors(_)
                 | PropertyValue::I64(_)
                 | PropertyValue::U64(_) => Some(value.clone()),
                 _ => None,
@@ -110,7 +127,7 @@ fn field(r: &WindowRegistry, handle: u32, property: u32) -> Option<PropertyValue
                 window.actual
             } else if matches!(
                 window.class,
-                CUSTOM_DIALOG | MESSAGE_DIALOG | SLIDER | SPINNER
+                CUSTOM_DIALOG | MESSAGE_DIALOG | SLIDER | SPINNER | TREE_VIEW
             ) {
                 Some([0.; 4])
             } else {
@@ -146,6 +163,9 @@ fn missing(r: &WindowRegistry, handle: u32, property: u32) -> bool {
         {
             return false;
         }
+        if window.class == TREE_VIEW && !window.factory {
+            return !matches!(property, 0xeec1_b000..=0xeec1_b010 | 0x302a_0000..=0x302a_000e);
+        }
     } else if r.drawables.contains_key(&handle) {
         if r.drawable_ref(handle).is_none() {
             return false;
@@ -166,6 +186,7 @@ pub(super) fn read_word(r: &WindowRegistry, handle: u32, property: u32) -> Optio
         PropertyValue::U64(value) => value as u32,
         PropertyValue::I64(value) => value as u32,
         PropertyValue::ControlColors(colors) => colors[0],
+        PropertyValue::TreeColors(colors) => colors[0],
         _ => return None,
     })
 }
@@ -184,7 +205,9 @@ pub(super) fn point(r: &WindowRegistry, handle: u32, property: u32) -> Option<Op
         Some(Rect([x, y, ..])) => [x, y],
         Some(PropertyValue::U64(v)) => words(v),
         Some(PropertyValue::I64(v)) => words(v as u64),
-        Some(PropertyValue::ControlColors([x, y, ..])) => [x, y].map(f32::from_bits),
+        Some(PropertyValue::ControlColors([x, y, ..]) | PropertyValue::TreeColors([x, y, ..])) => {
+            [x, y].map(f32::from_bits)
+        }
         None if missing(r, handle, property) => return Some(None),
         _ => return None,
     }))
@@ -197,9 +220,10 @@ pub(super) fn rectangle(
 ) -> Option<Option<[f32; 4]>> {
     match field(r, handle, property) {
         Some(Rect(value)) => Some(Some(value)),
-        Some(PropertyValue::ControlColors([l, t, right, b, ..])) => {
-            Some(Some([l, t, right, b].map(f32::from_bits)))
-        }
+        Some(
+            PropertyValue::ControlColors([l, t, right, b, ..])
+            | PropertyValue::TreeColors([l, t, right, b, ..]),
+        ) => Some(Some([l, t, right, b].map(f32::from_bits))),
         None if missing(r, handle, property) => Some(None),
         _ => None,
     }
@@ -264,6 +288,21 @@ pub(super) fn store(
         (Some(Point(_)), Point(point)) => Point(point),
         (Some(PropertyValue::U64(_)), Point([x, y])) => PropertyValue::U64(pair(x, y)),
         (Some(PropertyValue::I64(_)), Point([x, y])) => PropertyValue::I64(pair(x, y) as i64),
+        // A scalar or a point does not replace a nine-element palette.
+        // TreeView still requests layout and refreshes the attached window.
+        (Some(PropertyValue::TreeColors(_)), _) => {
+            let Some(w) = r
+                .windows
+                .get_mut(&handle)
+                .filter(|w| w.class == TREE_VIEW && !w.factory)
+            else {
+                return false;
+            };
+            set_flag(w, handle, BUTTON_STATE_FLAG, true, sent);
+            let result = field_changed(w, handle, Owner::Window, sent);
+            r.invalidate(handle);
+            return result;
+        }
         (
             None
             | Some(

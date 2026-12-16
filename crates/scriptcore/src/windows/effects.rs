@@ -164,6 +164,7 @@ impl WindowRegistry {
                 LayoutProc::Hud { anchor, dimensions } => LayoutProc::Hud { anchor, dimensions },
                 LayoutProc::Hook { keys } => LayoutProc::Hook { keys },
                 LayoutProc::Scroll(modes) => LayoutProc::Scroll(modes),
+                LayoutProc::NonEffect => LayoutProc::NonEffect,
                 LayoutProc::Other => LayoutProc::Other,
             })
             .collect();

@@ -319,6 +319,12 @@ struct Window {
 }
 
 impl Window {
+    fn has_unknown_layout(&self) -> bool {
+        self.layouts
+            .iter()
+            .any(|p| matches!(p, LayoutProc::Other | LayoutProc::NonEffect))
+    }
+
     fn string_field(&self, property: u32) -> Option<&str> {
         match self.properties.get(&property) {
             Some(PropertyValue::Text(text)) => Some(text),
@@ -367,6 +373,9 @@ enum LayoutProc<E = EffectId> {
     /// false, flags `0x400`) removes hooks on detach. The other is at `+0x3D4`
     /// (`keys` true, flags `0x40`). Neither receives message 0xF.
     Hook { keys: bool },
+    /// A class that exposes neither effect interface. Its geometry and
+    /// message handlers are still unknown to the layout engine.
+    NonEffect,
     /// Any other procedure.
     Other,
 }
@@ -388,6 +397,9 @@ impl LayoutProc<EffectFields> {
                 dimensions: [1024.0, 768.0],
             },
             Some(0xaf3d_f411) => Self::Proportional([0.0; 4]),
+            // CascadeEffect, PerspectiveEffect, BillboardEffect and
+            // FloatingLayout only inherit the common WinProc interfaces.
+            Some(0x0f90_a5ae | 0xcf2b_2ad6 | 0x0486_5278 | 0xaf02_3d64) => Self::NonEffect,
             _ => class
                 .and_then(EffectFields::new)
                 .map_or(Self::Other, Self::Effect),
@@ -454,7 +466,7 @@ impl LayoutProc {
             // `ScrollWindow` receives 0xF (flags `0x88 & 0x108`) and passes it
             // on unhandled.
             Self::Scroll(_) | Self::Hook { .. } => return Some(()),
-            Self::Other => return None,
+            Self::Other | Self::NonEffect => return None,
         }
         if area[0] > area[2] {
             area[2] = area[0];
@@ -580,6 +592,8 @@ enum PropertyValue {
     TextList(Vec<String>),
     /// State-dependent colours of a button or a selection list.
     ControlColors([u32; 8]),
+    /// TreeView has one more state than the button palette.
+    TreeColors([u32; 9]),
     /// A window drawable object from the layout.
     Drawable(Box<DrawableObject>),
 }
@@ -876,7 +890,7 @@ impl WindowRegistry {
         });
         if layout {
             Some(true)
-        } else if window.layouts.contains(&LayoutProc::Other) {
+        } else if window.has_unknown_layout() {
             None
         } else {
             Some(false)
@@ -1768,7 +1782,10 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                     }
                     Some(Frame::FieldValues {
                         property, values, ..
-                    }) if tag.name().as_ref() == b"value" && !uint32::palette(*property) => {
+                    }) if tag.name().as_ref() == b"value"
+                        && !uint32::palette(*property)
+                        && *property != float_fields::TREE_COLORS =>
+                    {
                         match layout_strings::value(tag, lookup)? {
                             None if open => Frame::ProcedureValue(String::new()),
                             value => {
@@ -1854,7 +1871,14 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                 }) => graph.steps.push(LayoutStep::Field {
                     node,
                     property,
-                    value: if uint32::palette(property) {
+                    value: if property == float_fields::TREE_COLORS {
+                        let mut colors = float_fields::DEFAULT_TREE_COLORS;
+                        for (color, value) in colors.iter_mut().zip(values) {
+                            *color =
+                                number(value.trim().as_bytes()).context("invalid tree colour")?;
+                        }
+                        PropertyValue::TreeColors(colors)
+                    } else if uint32::palette(property) {
                         let mut colors = if property == uint32::EDIT_COLORS {
                             uint32::DEFAULT_EDIT_COLORS
                         } else {
@@ -2065,7 +2089,7 @@ fn window_property(
     if open && (property == DRAWABLE_PROPERTY || !images::auxiliary_owners(property).is_empty()) {
         return Ok(Frame::DrawableField { node, property });
     }
-    if uint32::palette(property) && open {
+    if (uint32::palette(property) || property == float_fields::TREE_COLORS) && open {
         return Ok(Frame::FieldValues {
             node,
             property,
@@ -3269,7 +3293,7 @@ fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
     });
     (window.procedures
         && (window.layouts.is_empty()
-            || window.layouts.contains(&LayoutProc::Other)
+            || window.has_unknown_layout()
             || (lays_out && window.events.contains(&AREA_CHANGE_MESSAGE))))
         || window
             .children

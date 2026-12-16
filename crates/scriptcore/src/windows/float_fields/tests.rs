@@ -113,6 +113,55 @@ fn scalar_and_point_setters_use_the_owning_window_and_preserve_float_bits() {
 }
 
 #[test]
+fn tree_view_palette_preserves_nine_entries_and_only_exposes_the_requested_prefix() {
+    let graph = parse_layout(
+        br#"
+      <graph class="Layout" type="Layout">
+        <object clsid="0xf02aff4b" id="1">
+          <prop propid="0x302a0001" type="struct"><struct cls="Borders">
+            <prop propid="4" type="float" value="5.5"/>
+          </struct></prop>
+          <prop propid="0x302a0002" type="uint32" count="9">
+            <value>1</value><value>2</value><value>3</value><value>4</value>
+            <value>5</value><value>6</value><value>7</value><value>8</value><value>9</value>
+          </prop>
+        </object>
+      </graph>"#,
+    )
+    .unwrap();
+    let windows = Mutex::new(WindowRegistry::new());
+    let layout = build_layout(&windows, &|_| {}, &graph, None).unwrap();
+    let mut r = lock(&windows);
+    let tree = r.exported_window(layout, 1).unwrap();
+    assert_eq!(
+        rectangle(&r, tree, TREE_BORDER),
+        Some(Some([4., 4., 4., 5.5]))
+    );
+    assert_eq!(
+        rectangle(&r, tree, TREE_COLORS)
+            .unwrap()
+            .unwrap()
+            .map(f32::to_bits),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        point(&r, tree, TREE_COLORS)
+            .unwrap()
+            .unwrap()
+            .map(f32::to_bits),
+        [1, 2]
+    );
+    assert_eq!(read_word(&r, tree, TREE_COLORS), Some(1));
+    assert!(store(&mut r, tree, TREE_COLORS, Float(7.), &mut Vec::new()));
+    assert_eq!(
+        r.windows[&tree].properties[&TREE_COLORS],
+        PropertyValue::TreeColors([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    );
+    assert_eq!(point(&r, tree, 0x302a_0005), None);
+    assert_eq!(point(&r, tree, 0x1234), Some(None));
+}
+
+#[test]
 fn a_nested_drawable_uses_the_same_channels_before_and_after_layout_release() {
     let graph = parse_layout(
         br#"

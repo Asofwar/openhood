@@ -55,6 +55,28 @@ fn an_effect_list_counts_listed_effects_and_hands_them_out_once() {
 }
 
 #[test]
+fn known_procedures_without_an_effect_interface_leave_geometry_unknown() {
+    let mut registry = WindowRegistry::new();
+    let (window, _) = registry.create(WINDOW_CLASS).unwrap();
+    let mut procs = [0x0f90_a5ae, 0xcf2b_2ad6, 0x0486_5278, 0xaf02_3d64]
+        .map(|class| LayoutProc::new(Some(class)))
+        .to_vec();
+    procs.push(LayoutProc::new(Some(FADE)));
+    registry.set_procedures(window, &procs);
+    assert_eq!(effect_list_with(&mut registry, window, 5, 0, 0), Some(1));
+    let fade = effect_list_with(&mut registry, window, 3, 0, 0).unwrap() as u32;
+    assert_eq!(registry.effects.class_id(fade), Some(FADE));
+    assert_eq!(effect_list_with(&mut registry, window, 2, 0, 0), Some(1));
+    assert_eq!(effect_list_with(&mut registry, window, 5, 0, 0), Some(0));
+    assert_eq!(registry.windows[&window].layouts.len(), 4);
+    assert!(registry.windows[&window].has_unknown_layout());
+    assert_eq!(
+        registry.windows[&window].layouts[0].apply(None, &mut [0.; 4]),
+        None
+    );
+}
+
+#[test]
 fn root_lists_keep_non_effect_procedures_and_independent_registrations() {
     let mut registry = WindowRegistry::new();
     let control = registry.new_effect(6).unwrap();
