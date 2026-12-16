@@ -1,0 +1,324 @@
+use super::*;
+use crate::{
+    resources::managed_key_bytes,
+    route_search::{geometry::tests::Fixture, world_lot::tests::lot_package},
+    save_resource_scope::{active_package, mount_saved_world},
+    saved_lot_groups::SavedLotBinding,
+    saved_native_reader::{display_level, SavedNativeReader, TEST_WORLD},
+    saved_world_routing::routing_fixture,
+};
+use oh_dbpf::PackageWriter;
+use oh_world::native_objects::NativeObjects;
+
+const ID: u64 = 0x77;
+
+fn words(input: &[u32]) -> Vec<u8> {
+    input.iter().flat_map(|n| n.to_le_bytes()).collect()
+}
+
+fn package(kind: u32) -> Result<Package> {
+    let source = lot_package(0., [0; 2]);
+    let mut data = PackageWriter::new();
+    for entry in source.entries() {
+        data.add(entry.tgi, &source.read(entry)?, false)?;
+    }
+    let style = key(ID, types::ROOF_STYLE);
+    let mut keys = vec![3, 0, 0];
+    keys.extend(2_u32.to_le_bytes());
+    for (index, item) in [(0_u16, key(0, 0)), (2, style)] {
+        keys.extend(managed_key_bytes(Some(item)));
+        keys.extend(index.to_le_bytes());
+    }
+    keys.extend([4, 3, 2, 1]);
+    data.add(key(ID, types::LOT_KEYS), &keys, false)?;
+    let product = words(&[2, 24, 0, kind, 0, 0, 0.5_f32.to_bits(), 0]);
+    data.add(style, &product, false)?;
+    let mut roof = words(&[4, 0, 0.5_f32.to_bits(), 0x9876_5432]);
+    roof.push(1);
+    roof.extend(words(&[
+        1,
+        73,
+        1_f32.to_bits(),
+        0,
+        1,
+        2_f32.to_bits(),
+        1_f32.to_bits(),
+        1,
+    ]));
+    roof.extend(2_u16.to_le_bytes());
+    roof.extend(0.5_f32.to_le_bytes());
+    data.add(key(ID, types::LOT_ROOF), &roof, true)?;
+    Ok(Package::from_bytes(data.finish()?)?)
+}
+
+fn with_world(kind: u32, test: impl FnOnce(&Package) -> Result<()>) -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let original = Arc::new(package(kind)?);
+    let _mount = mount_saved_world(original.clone(), None, None)?;
+    let mut routing = routing_fixture(0, false);
+    routing.extents = Some([0., 0., 16., 16.]);
+    let mut location = Fixture::on_floor(0).bytes();
+    location[20..28].copy_from_slice(&ID.to_le_bytes());
+    routing
+        .lots
+        .push(oh_formats::lot_routing::parse(&location)?.placement());
+    let reader = SavedNativeReader::mount(
+        NativeObjects::from_saved([])?,
+        [],
+        vec![],
+        1,
+        vec![SavedLotBinding {
+            id: ID,
+            editable: 1,
+            reserved: 0,
+        }],
+        Default::default(),
+        Some(routing),
+    )?;
+    display_levels::set_active(ID);
+    let result = test(&original);
+    display_levels::reset();
+    result?;
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_hidden_mesh_still_has_a_surface_and_does_not_change_another_lot() -> Result<()> {
+    with_world(5, |_| {
+        assert!(visible(ID));
+        assert!(!visible(999));
+        assert!(has_any(ID));
+        assert!(adjustable(ID));
+        assert!(!has_fixed());
+        assert!(!has_pagoda());
+        show(ID, false);
+        assert!(!visible(ID));
+        assert_eq!(oh_lot_roof_draw_v1(ID), 0);
+        assert!(at_position([0.5, 200., 0.5]));
+        assert!(!at_position([0.49, 0., 0.5]));
+        assert!(at_position([1., -100., 0.5]));
+        show(ID, true);
+        assert_eq!(oh_lot_roof_draw_v1(ID), 1);
+        display_levels::set_active(999);
+        edit::set_angle(69);
+        edit::set_curve(7);
+        assert_eq!((edit::angle(), edit::curve()), (45, 2));
+        assert_eq!(edit::style(999, true), [0; 16]);
+        assert!(!has_any(999));
+        assert!(!allowed(999, false));
+        assert!(!allowed(999, true));
+        display_levels::set_active(ID);
+        assert_eq!((edit::angle(), edit::curve()), (45, 0));
+        Ok(())
+    })
+}
+
+#[test]
+fn auto_style_uses_a_distinct_ordinal_and_never_rewrites_a_piece_key() -> Result<()> {
+    with_world(5, |original| {
+        let default = edit::style(ID, true);
+        assert_eq!(
+            crate::resources::managed_key(default).type_id,
+            types::ROOF_STYLE
+        );
+        assert_eq!(edit::style(ID, false), [0; 16]);
+        let custom = managed_key_bytes(Some(Tgi {
+            type_id: types::ROOF_STYLE,
+            group: 7,
+            instance: u64::MAX,
+        }));
+        edit::set_style(ID, custom);
+        auto_roof(ID);
+        assert_eq!(edit::style(ID, false), custom);
+        assert_eq!(edit::style(ID, true), default);
+        let snapshot = active_package()?.unwrap();
+        let roof = read(&snapshot, ID)?.unwrap();
+        assert_eq!(roof.pieces.len(), 1);
+        assert_eq!(roof.pieces[0].shape_ref, 2);
+        let bytes = saved_resource(&snapshot, key(ID, types::LOT_KEYS))?.unwrap();
+        let table = lot::parse_key_table(&bytes)?;
+        assert_eq!(table.keys.len(), 3);
+        assert_eq!(table.keys[&2], key(ID, types::ROOF_STYLE));
+        assert_eq!(table.tail, &[4, 3, 2, 1]);
+        assert_eq!(read(original, ID)?.unwrap().material_refs[1], 0);
+        edit::set_style(ID, [0; 16]);
+        assert_eq!(edit::style(ID, false), [0; 16]);
+        Ok(())
+    })
+}
+
+#[test]
+fn pitch_and_curve_edit_the_active_construction_and_remove_updates_the_top_level() -> Result<()> {
+    with_world(5, |original| {
+        let copy = |revision: u64, rises: &mut [f32; 2], curve: &mut u32| {
+            let ids = [73_u32, 999];
+            // SAFETY: both arrays are disjoint, live and equally sized.
+            // The separate ordinal is exclusively borrowed for this call.
+            #[allow(unsafe_code)]
+            unsafe {
+                oh_copy_roof_rises_v1(
+                    ID,
+                    revision,
+                    ids.len(),
+                    ids.as_ptr(),
+                    rises.as_mut_ptr(),
+                    curve,
+                )
+            }
+        };
+        let mut heights = [-1.; 2];
+        let mut curve = 9;
+        assert_eq!(copy(0, &mut heights, &mut curve), 0);
+        assert_eq!(curve, 9);
+        assert_eq!(heights, [-1.; 2]);
+        let peak = highest_point(ID).unwrap();
+        edit::set_angle(80);
+        assert_eq!(edit::angle(), 75);
+        assert!(highest_point(ID).unwrap() > peak);
+        let first = copy(0, &mut heights, &mut curve);
+        assert_eq!(curve, 0);
+        assert!((1..u64::MAX).contains(&first));
+        assert!(heights[0] > 0.5);
+        assert_eq!(heights[1], -1.);
+        heights.fill(-1.);
+        assert_eq!(copy(first, &mut heights, &mut curve), first);
+        assert_eq!(heights, [-1.; 2]);
+        edit::set_angle(1);
+        assert_eq!(edit::angle(), 15);
+        edit::set_curve(3);
+        assert_eq!(edit::curve(), 3);
+        let snap = active_package()?.unwrap();
+        let raw = saved_resource(&snap, key(ID, types::LOT_ROOF))?.unwrap();
+        assert_eq!(&raw[..4], &5_u32.to_le_bytes());
+        assert_eq!(&raw[16..20], &0x9876_5432_u32.to_le_bytes());
+        assert_eq!(read(&snap, ID)?.unwrap().pieces[0].id, 73);
+        display_level::roof_up(ID);
+        assert_eq!(
+            &display_level::display_level_info(ID)[..4],
+            &2_i32.to_le_bytes()
+        );
+        edit::remove_all(ID);
+        assert!((first + 1..u64::MAX).contains(&copy(first, &mut heights, &mut curve)));
+        assert_eq!(curve, 3);
+        assert_eq!(heights, [-1.; 2]);
+        assert!(!has_any(ID));
+        assert!(!at_position([1., 0., 0.5]));
+        assert_eq!(highest_point(ID), None);
+        assert_eq!(oh_lot_roof_draw_v1(ID), 0);
+        assert!(visible(ID));
+        assert_eq!(
+            &display_level::display_level_info(ID)[..4],
+            &1_i32.to_le_bytes()
+        );
+        assert_eq!(read(original, ID)?.unwrap().pieces.len(), 1);
+        assert_eq!(read(&snap, ID)?.unwrap().pieces.len(), 1);
+        assert_eq!(edit::curve(), 3);
+        assert_eq!(points::random_values(ID, 3)?, Some(Vec::new()));
+        Ok(())
+    })
+}
+
+#[test]
+fn request_status_is_distinct_from_the_number_of_returned_triples() -> Result<()> {
+    with_world(5, |_| {
+        assert_eq!(points::random_values(ID, 0)?, Some(Vec::new()));
+        assert_eq!(points::random_values(999, 4)?, None);
+        assert_eq!(points::projected_values(ID, &[])?, None);
+        let values = points::random_values(ID, 8)?.unwrap();
+        assert_eq!(values.len(), 24);
+        for p in values.chunks_exact(3) {
+            let [x, y, z] = [p[0], p[1], p[2]].map(f32::from_bits);
+            assert!((0.5..=2.).contains(&x));
+            assert!((0.0..=1.5).contains(&z));
+            assert!(y.is_finite() && y >= 8.);
+        }
+        let input = [1., 0., 0.5, 1., 20., 0.5, 0.25, 1., 0.25, 3., 0., 0., 99.];
+        let output = points::projected_values(ID, &input)?
+            .unwrap()
+            .into_iter()
+            .map(f32::from_bits)
+            .collect::<Vec<_>>();
+        assert_eq!(output.len(), 12);
+        assert!((output[1] - 8.08).abs() < 1e-5);
+        assert_eq!(&output[3..6], &input[3..6]);
+        assert_eq!(&output[6..9], &[0.25, 8., 0.25]);
+        assert_eq!(&output[9..12], &input[9..12]);
+        Ok(())
+    })
+}
+
+#[test]
+fn fixed_and_curved_kinds_overlapping_groups_are_not_interchangeable() -> Result<()> {
+    assert!(fixed(29) && pagoda(29));
+    assert!(fixed(30) && !pagoda(30));
+    assert!(!fixed(18) && pagoda(18));
+    with_world(8, |_| {
+        assert!(has_fixed());
+        assert!(!adjustable(ID));
+        assert!(!has_pagoda());
+        Ok(())
+    })?;
+    with_world(18, |_| {
+        assert!(!has_fixed());
+        assert!(has_pagoda());
+        assert!(adjustable(ID));
+        Ok(())
+    })
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn original_array_exports_borrow_seeds_and_replace_only_a_produced_result() -> Result<()> {
+    use crate::native::safearray;
+    use std::ffi::c_void;
+
+    struct Slot(*mut c_void);
+    impl Slot {
+        fn address(&mut self) -> *mut c_void {
+            std::ptr::addr_of_mut!(self.0).cast()
+        }
+        fn values(&self) -> Vec<f32> {
+            // SAFETY: fixtures allocate live VT_R4 descriptors.
+            unsafe { safearray::read::<f32>(self.0) }.unwrap().unwrap()
+        }
+    }
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            // SAFETY: the slot still owns its latest descriptor.
+            unsafe { safearray::destroy(self.0) };
+        }
+    }
+
+    with_world(5, |_| {
+        let mut input = Slot(safearray::allocate(&[1_f32, 0., 0.5])?);
+        let mut output = Slot(safearray::allocate(&[99_f32])?);
+        let old = output.0;
+        // SAFETY: all calls below use live ref slots of the declared type.
+        unsafe {
+            assert_eq!(points::raw_random(ID, 0, output.address()), 1);
+            assert_eq!(output.0, old);
+            assert_eq!(points::raw_above(999, input.address(), output.address()), 0);
+            assert_eq!(output.0, old);
+            assert_eq!(points::raw_above(ID, input.address(), output.address()), 1);
+            assert_eq!(input.values(), [1., 0., 0.5]);
+            let result = output.values();
+            assert_eq!(result.len(), 3);
+            assert!((result[1] - 8.08).abs() < 1e-5);
+            assert_eq!(points::raw_random(ID, 4, output.address()), 1);
+            assert_eq!(output.values().len(), 12);
+            let same_slot = input.address();
+            assert_eq!(points::raw_above(ID, same_slot, same_slot), 1);
+            assert_eq!(input.values(), result);
+            let mut tail = Slot(safearray::allocate(&[1_f32, 0.])?);
+            assert_eq!(points::raw_above(ID, tail.address(), output.address()), 1);
+            assert!(output.values().is_empty());
+            let mut bad = Slot(safearray::allocate(&[1_u32, 0, 0])?);
+            assert_eq!(points::raw_above(ID, bad.address(), output.address()), 0);
+            assert!(output.values().is_empty());
+        }
+        Ok(())
+    })
+}

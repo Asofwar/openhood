@@ -34,6 +34,13 @@ pub type DrawLotRoofV1 = extern "system" fn(u64) -> i8;
 /// Resolve the per-lot roof display query in the live host.
 pub const DRAW_LOT_ROOF_SYMBOL_V1: &[u8] = b"oh_lot_roof_draw_v1\0";
 
+/// For a new revision, write one rise per requested piece id and the
+/// pagoda profile ordinal. Revision zero means the authored mesh, and
+/// a rise of -1 means the piece was removed.
+pub type CopyRoofRisesV1 =
+    unsafe extern "C" fn(u64, u64, usize, *const u32, *mut f32, *mut u32) -> u64;
+pub const COPY_ROOF_RISES_SYMBOL_V1: &[u8] = b"oh_copy_roof_rises_v1\0";
+
 #[cfg(test)]
 mod tests {
     use super::*;

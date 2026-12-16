@@ -173,6 +173,8 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_FindPointsOnRoofs")
+                    | ("ScriptCore.World", "World_FindPointsOnRoofsAbove")
                     | ("ScriptCore.TaskControl", "TaskControl_GetTaskContext")
                     | ("ScriptCore.TaskControl", "TaskControl_SetTaskContext")
                     | ("ScriptCore.TaskControl", "TaskControl_GetMethodChecksum")
@@ -753,6 +755,16 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_FindPointsOnRoofs") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer], "unsafe { crate::saved_native_reader::roofs::points::random(_arg0, _arg1, _arg2) }"),
+            ("ScriptCore.World", "World_FindPointsOnRoofsAbove") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer], "unsafe { crate::saved_native_reader::roofs::points::above(_arg0, _arg1, _arg2) }"),
+            ("ScriptCore.World", "World_GetPagodaRoofCurveChoiceImpl") => (Scalar("u32"), &[], "crate::saved_native_reader::roofs::edit::curve()"),
+            ("ScriptCore.World", "World_GetRoofSlopeAngleImpl") => (Scalar("u32"), &[], "crate::saved_native_reader::roofs::edit::angle()"),
+            ("ScriptCore.World", "World_LotGetAutoRoofStyleImpl") => (AbiKind::Aggregate(16), &[Scalar("u64")], "NativeAggregate16(crate::saved_native_reader::roofs::edit::style(_arg0, false))"),
+            ("ScriptCore.World", "World_LotGetDefaultAutoRoofStyleImpl") => (AbiKind::Aggregate(16), &[Scalar("u64")], "NativeAggregate16(crate::saved_native_reader::roofs::edit::style(_arg0, true))"),
+            ("ScriptCore.World", "World_LotRemoveAllRoofsImpl") => (Void, &[Scalar("u64")], "crate::saved_native_reader::roofs::edit::remove_all(_arg0)"),
+            ("ScriptCore.World", "World_LotSetAutoRoofStyleImpl") => (Void, &[Scalar("u64"), AbiKind::Aggregate(16)], "crate::saved_native_reader::roofs::edit::set_style(_arg0, _arg1.0)"),
+            ("ScriptCore.World", "World_SetPagodaRoofCurveChoiceImpl") => (Void, &[Scalar("u32")], "crate::saved_native_reader::roofs::edit::set_curve(_arg0)"),
+            ("ScriptCore.World", "World_SetRoofSlopeAngleImpl") => (Void, &[Scalar("u32")], "crate::saved_native_reader::roofs::edit::set_angle(_arg0)"),
             ("ScriptCore.TaskControl", "TaskControl_CanSaveYieldingCall") => (Scalar("i32"), &[Scalar("u32")], "i32::from(crate::tasks::yielding::can_save(_arg0))"),
             ("ScriptCore.TaskControl", "TaskControl_LoadNativeYieldObject") => (Scalar("u32"), &[Scalar("u32"), Scalar("i32")], "crate::tasks::yielding::load(_arg0, _arg1)"),
             ("ScriptCore.TaskControl", "TaskControl_ReleaseYieldingCall") => (Void, &[Scalar("u32")], "crate::tasks::yielding::release(_arg0)"),

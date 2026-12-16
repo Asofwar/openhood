@@ -1,0 +1,263 @@
+//! The placement surface of one constructed roof piece. Grid pitches and
+//! eaves are shared with the scene intersection and map-tag calculations.
+
+use super::{
+    grid::{interpolate, RoofShape, SurfaceGrid, EAVE_DROP},
+    outline::{self, Round},
+    peaks, Profiles,
+};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, FRAC_PI_8, TAU};
+
+type Point = [f32; 2];
+
+#[derive(Clone, Copy, Debug)]
+enum Surface {
+    Grid(SurfaceGrid),
+    Radial(Round),
+}
+
+/// A resolved catalog shape in the coordinate frame of the owning lot.
+#[derive(Clone, Copy, Debug)]
+pub struct Piece {
+    pub shape: RoofShape,
+    pub level: i32,
+    pub base: f32,
+    lot: Point,
+    surface: Surface,
+}
+
+impl Piece {
+    pub fn new(shape: RoofShape, level: i32, base: f32, lot: Point) -> Option<Self> {
+        let shape = RoofShape {
+            kind: peaks::constructed_kind(shape),
+            ..shape
+        };
+        let surface = if matches!(shape.kind, 7..=9 | 22 | 29 | 30) {
+            Surface::Radial(outline::round_geometry(shape, lot))
+        } else {
+            Surface::Grid(peaks::grid(shape, base, lot)?)
+        };
+        Some(Self {
+            shape,
+            level,
+            base,
+            lot,
+            surface,
+        })
+    }
+
+    /// Apply a new rise to the same constructed piece and bounds.
+    pub fn with_rise(&self, rise: f32) -> Option<Self> {
+        Self::new(
+            RoofShape { rise, ..self.shape },
+            self.level,
+            self.base,
+            self.lot,
+        )
+    }
+
+    /// Account for expanded eaves and the actual outline.
+    pub fn covers(&self, point: Point) -> bool {
+        outline::contains(self.shape, self.lot, point, true)
+    }
+
+    pub fn sample(&self, [u, v]: Point) -> Option<Point> {
+        let point = match &self.surface {
+            Surface::Grid(grid) if grid.diagonal => {
+                // The placement generator uses the vertex counts and a
+                // quarter-cell pitch in the two diagonal basis directions.
+                let [a, b] =
+                    [0, 1].map(|i| (grid.cells[i] as f32 + 1. + 0.999) * [u, v][i] * 0.125);
+                [grid.origin[0] + a - b, grid.origin[1] + a + b]
+            }
+            Surface::Grid(grid) => {
+                [0, 1].map(|i| grid.origin[i] + grid.step[i] * grid.cells[i] as f32 * [u, v][i])
+            }
+            Surface::Radial(round) if matches!(self.shape.kind, 7 | 8) => {
+                let distance = round.radius * v;
+                let (sin, cos) = (u * TAU).sin_cos();
+                [
+                    round.centre[0] + distance * cos,
+                    round.centre[1] + distance * sin,
+                ]
+            }
+            Surface::Radial(round) if round.cap.is_none() => {
+                // Each eighth of the first coordinate spans one polygon side.
+                let sector = 8. * u;
+                let angle = (sector.floor() / 8. - 0.5) * TAU;
+                let (s0, c0) = angle.sin_cos();
+                let (s1, c1) = (angle + FRAC_PI_4).sin_cos();
+                let lerp = |a: f32, b: f32| (a + (b - a) * sector.fract()) * (round.radius * v);
+                [
+                    round.centre[0] + lerp(c0, c1),
+                    round.centre[1] + lerp(s0, s1),
+                ]
+            }
+            Surface::Radial(round) => {
+                [0, 1].map(|i| round.centre[i] + (2. * [u, v][i] - 1.) * round.radius)
+            }
+        };
+        self.covers(point).then_some(point)
+    }
+
+    pub fn height(&self, point: Point, profiles: Option<&Profiles>) -> Option<f32> {
+        match &self.surface {
+            Surface::Grid(grid) => {
+                let [x, z] = [0, 1].map(|i| point[i] - grid.origin[i]);
+                let index = if grid.diagonal {
+                    if !outline::contains(self.shape, self.lot, point, true) {
+                        return None;
+                    }
+                    [2. * (z + x), 2. * (z - x)]
+                } else {
+                    [x / grid.step[0], z / grid.step[1]]
+                };
+                let margin = if grid.diagonal { 0.021 } else { 0. };
+                if (0..2).any(|i| !(-margin..=grid.cells[i] as f32 + margin).contains(&index[i])) {
+                    return None;
+                }
+                let index = [0, 1].map(|i| index[i].clamp(0., grid.cells[i] as f32));
+                interpolate(grid, index, |ij| {
+                    grid_height(self.shape.kind, grid, ij, profiles)
+                })
+            }
+            Surface::Radial(round) => {
+                // The elevation query checks the bounding square. The
+                // stricter polygon or circle belongs to placement only.
+                let [x, z] = [0, 1].map(|i| (point[i] - round.centre[i]).abs());
+                if x.max(z) > round.radius {
+                    return None;
+                }
+                let rise = match self.shape.kind {
+                    7 => (round.radius - x.hypot(z)) * self.shape.rise,
+                    8 => (round.radius.powi(2) - (x * x + z * z)).max(0.).sqrt(),
+                    _ => octagon(self.shape, round, [x.max(z), x.min(z)], profiles)?,
+                };
+                Some(self.base + rise)
+            }
+        }
+    }
+}
+
+fn grid_height(
+    kind: u32,
+    grid: &SurfaceGrid,
+    index: [i32; 2],
+    profiles: Option<&Profiles>,
+) -> Option<f32> {
+    let [x, z] = [0, 1].map(|i| index[i].min(grid.cells[i] - index[i]));
+    let edge = x.min(z);
+    let half = (grid.cells[0].min(grid.cells[1]) + 1) / 2;
+    let across = 1 - grid.ridge;
+    let steps = match kind {
+        4 => edge.min((half - 1).clamp(1, 7)) as f32,
+        17 => edge.min((half - 2).clamp(1, 8)) as f32 * 1.19,
+        18 | 19 | 23 | 24 => {
+            let width = grid.cells[across] + 1;
+            let length = if matches!(kind, 19 | 24) {
+                (width + 1) / 2
+            } else {
+                width / 2
+            };
+            let t = [x, z][across] as f32 / length as f32;
+            width as f32 * 0.5 * profiles?.sample("PagodaGableCurves", t)?
+        }
+        20 | 25 => {
+            let length = grid.cells[across] as f32;
+            let t = grid.offset_from_start(index, across) as f32 / length;
+            length * profiles?.sample("PagodaHalfGableCurves", t)?
+        }
+        21 | 26 => {
+            let width = grid.cells[0].min(grid.cells[1]) + 1;
+            let half = (width + 1) / 2;
+            let span = half - edge;
+            let t = edge as f32 / (width / 2) as f32;
+            let centre = profiles?.sample("PagodaHippedCenterCurves", t)?;
+            let distance = (x - z).abs();
+            let factor = if distance >= span {
+                centre
+            } else {
+                let corner = profiles?.sample("PagodaHippedCornerCurves", t)?;
+                centre + (corner - centre) * (1. - distance as f32 / span as f32).powi(2)
+            };
+            return Some(grid.elevation(width as f32 * 0.5 * factor, 0.));
+        }
+        27 | 28 => profiles?.mansard([x, z], grid.diagonal)?,
+        _ => return Some(grid.height(index)),
+    };
+    Some(grid.elevation(steps, EAVE_DROP))
+}
+
+/// Fold the eight faces into one quadrant. Each face interpolates between
+/// the ridge and the eave, with a separate profile near a pagoda corner.
+fn octagon(
+    shape: RoofShape,
+    round: &Round,
+    [x, z]: Point,
+    profiles: Option<&Profiles>,
+) -> Option<f32> {
+    let (long, short) = match round.cap {
+        Some([a, b]) => (a, b),
+        None => (round.radius, round.radius * FRAC_PI_8.tan()),
+    };
+    if long <= 0. || short <= 0. {
+        return None;
+    }
+    let straight = x / long >= (x + z) / (long + short);
+    let (distance, offset, half_side, inside) = if straight {
+        (x, z, short, long)
+    } else {
+        (
+            (x + z) * FRAC_1_SQRT_2,
+            (x - z) * FRAC_1_SQRT_2,
+            (long - short) * FRAC_1_SQRT_2,
+            (long + short) * FRAC_1_SQRT_2,
+        )
+    };
+    let position = distance / inside;
+    let (progress, height, centre_name, corner_name) = if round.cap.is_some() {
+        if position <= 1. {
+            return Some(3.);
+        }
+        let outer = round.radius / long.hypot(short);
+        if position > outer || outer <= 1. {
+            return Some(0.);
+        }
+        if shape.kind == 30 {
+            return Some((round.radius * (1. - position / outer) * 0.7).min(3.));
+        }
+        // The pagoda samples all faces using the run of the first
+        // diagonal face, including when the top is not a regular octagon.
+        let cap = (long + short) * FRAC_1_SQRT_2;
+        (
+            (cap * outer - distance) / (cap * (outer - 1.)),
+            3.,
+            "PagodaOctagonalMansardCenterCurves",
+            "PagodaOctagonalMansardCornerCurves",
+        )
+    } else {
+        if position > 1. {
+            return Some(0.);
+        }
+        (
+            (1. - position).clamp(0., 1.),
+            round.radius * shape.rise * 1.4,
+            "PagodaOctagonalCenterCurves",
+            "PagodaOctagonalCornerCurves",
+        )
+    };
+    if matches!(shape.kind, 22 | 29) {
+        let centre = profiles?.sample(centre_name, progress)?;
+        let corner = profiles?.sample(corner_name, progress)?;
+        let extent = half_side * position;
+        let transition = extent.min(4.);
+        let weight = if transition < f32::EPSILON {
+            1.
+        } else {
+            (1. - (extent - offset) / transition).clamp(0., 1.).powi(2)
+        };
+        Some(height * (centre + weight * (corner - centre)))
+    } else {
+        Some(height * progress)
+    }
+}

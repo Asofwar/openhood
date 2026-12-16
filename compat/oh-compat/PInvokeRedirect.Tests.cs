@@ -105,6 +105,8 @@ internal static class PInvokeRedirectTests
         CheckHairInjection();
         CheckRoomIdAliases();
         CheckPlacementOutputs();
+        CheckRoofPositions(false);
+        CheckRoofPositions(true);
         CheckStreamBuffers();
         CheckFloatArrayArgument();
         CheckCameraShake();
@@ -448,6 +450,74 @@ internal static class PInvokeRedirectTests
                 && Marshal.ReadInt16(Marshal.ReadIntPtr(block), 2) == units[1], "UTF16 storage");
         }
         finally { chars.CleanUpNativeData(block); }
+    }
+
+    private static void CheckRoofPositions(bool above)
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var ts = module.TypeSystem;
+            var world = new TypeDefinition("ScriptCore", "World", Mono.Cecil.TypeAttributes.Public, ts.Object);
+            module.Types.Add(world);
+            var native = new ModuleReference("Sims3Common");
+            module.ModuleReferences.Add(native);
+            var import = new MethodDefinition(above ? "World_FindPointsOnRoofsAbove" : "World_FindPointsOnRoofs",
+                Mono.Cecil.MethodAttributes.Static | Mono.Cecil.MethodAttributes.PInvokeImpl, ts.Boolean);
+            import.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, import.Name, native);
+            world.Methods.Add(import);
+            var caller = new MethodDefinition("Request", Mono.Cecil.MethodAttributes.Static, ts.Boolean);
+            world.Methods.Add(caller);
+            var il = caller.Body.GetILProcessor();
+            TypeReference positions = new ByReferenceType(new ArrayType(ts.Single));
+            foreach (var type in new[] { ts.UInt64, above ? positions : ts.UInt32, positions })
+            {
+                var argument = new ParameterDefinition(type);
+                if (type == positions)
+                {
+                    argument.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.R4 };
+                    argument.HasFieldMarshal = true;
+                }
+                import.Parameters.Add(argument);
+                var copy = new ParameterDefinition(type);
+                caller.Parameters.Add(copy);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg, copy);
+            }
+            il.Emit(Mono.Cecil.Cil.OpCodes.Call, import);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + import.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_roof\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "roof alias consumed");
+            using (var result = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var methods = result.MainModule.GetType("ScriptCore.World").Methods;
+                var args = methods[0].Parameters;
+                Require(args[2].ParameterType.FullName == "System.IntPtr&" && !args[2].HasMarshalInfo,
+                    "native roof output");
+                Require(methods[1].Parameters[2].ParameterType.FullName == "System.Single[]&", "managed roof output");
+                if (above)
+                {
+                    var shape = args[1].MarshalInfo as CustomMarshalInfo;
+                    Require(args[1].ParameterType.FullName == "System.Single[]" && shape != null
+                        && shape.ManagedType.Name == "FloatArrayMarshaler", "borrowed roof seeds");
+                }
+                else
+                    Require(args[1].ParameterType.MetadataType == MetadataType.UInt32, "point count");
+                int loads = 0;
+                int transfers = 0;
+                foreach (var instruction in methods[1].Body.Instructions)
+                {
+                    if (instruction.OpCode == Mono.Cecil.Cil.OpCodes.Ldind_Ref) ++loads;
+                    var target = instruction.Operand as MethodReference;
+                    if (target != null && target.Name == "AdoptRoadValues") ++transfers;
+                }
+                Require(loads == (above ? 1 : 0) && transfers == 1, "one roof result, seed input only");
+            }
+        }
     }
 
     private static void CheckPlacementOutputs()

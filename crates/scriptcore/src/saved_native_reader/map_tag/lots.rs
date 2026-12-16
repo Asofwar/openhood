@@ -40,11 +40,38 @@ pub(super) fn bounds(package: &Package, id: u64, sea: Option<f32>) -> Result<Bou
     let patterns = patterns.as_deref().map(PatternLayer::parse).transpose()?;
     let elevations = floor_range(&desc, &grid, patterns.as_ref())?;
 
+    let peak = roof_peak(package, id, &desc, &grid)?;
+    let mut result = placed(desc.origin, desc.heading, size, elevations, peak);
+    if (desc.class, desc.subtype) == (1, Some(0x50)) {
+        result[0][1] = sea.unwrap_or(10.);
+        result[1][1] = result[0][1] + 0.75;
+    }
+    Ok(result)
+}
+
+/// The building-height query and the map bounds use the same local peak.
+pub(in crate::saved_native_reader) fn roof_peak(
+    package: &Package,
+    id: u64,
+    desc: &lot::Description<'_>,
+    grid: &HeightGrid<'_>,
+) -> Result<Option<f32>> {
+    let resource = |type_id| {
+        crate::roof_volumes::saved_resource(
+            package,
+            Tgi {
+                type_id,
+                group: 0,
+                instance: id,
+            },
+        )
+    };
+    let size = desc.dimensions.map(|d| d as f32);
     let mut roof_peak = None;
-    if let Some(data) = resource(key(types::LOT_ROOF))? {
+    if let Some(data) = resource(types::LOT_ROOF)? {
         let roof = lot::parse_roof(&data)?;
         if !roof.pieces.is_empty() {
-            let data = resource(key(types::LOT_KEYS))?.context("missing lot construction keys")?;
+            let data = resource(types::LOT_KEYS)?.context("missing lot construction keys")?;
             let keys = lot::parse_key_table(&data)?;
             let mut profiles = None;
             for piece in roof.pieces {
@@ -73,7 +100,7 @@ pub(super) fn bounds(package: &Package, id: u64, sea: Option<f32>) -> Result<Bou
                     square_ridge_x: roof.square_ridge_x,
                 };
                 if matches!(kind, 18..=21 | 23..=28) && profiles.is_none() {
-                    profiles = Some(peaks::Profiles::load(roof.pagoda_curve)?);
+                    profiles = Some(peaks::load_profiles(roof.pagoda_curve)?);
                 }
                 let peak = peaks::height(shape, base, size, profiles.as_ref())
                     .context("unresolved roof peak")?;
@@ -81,12 +108,7 @@ pub(super) fn bounds(package: &Package, id: u64, sea: Option<f32>) -> Result<Bou
             }
         }
     }
-    let mut result = placed(desc.origin, desc.heading, size, elevations, roof_peak);
-    if (desc.class, desc.subtype) == (1, Some(0x50)) {
-        result[0][1] = sea.unwrap_or(10.);
-        result[1][1] = result[0][1] + 0.75;
-    }
-    Ok(result)
+    Ok(roof_peak)
 }
 
 fn floor_range(

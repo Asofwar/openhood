@@ -18,8 +18,9 @@ use oh_render::preview::{
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
-        DrawLotRoofV1, GetDarkLotV1, GetLotFocusV1, LotFocusV1, DARK_LOT_SYMBOL_V1,
-        DRAW_LOT_ROOF_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
+        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetLotFocusV1, LotFocusV1,
+        COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1, DRAW_LOT_ROOF_SYMBOL_V1,
+        GET_LOT_FOCUS_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
@@ -111,6 +112,7 @@ struct LiveSceneSources {
     focus: GetLotFocusV1,
     dark_lot: GetDarkLotV1,
     draw_roof: DrawLotRoofV1,
+    roof_rises: CopyRoofRisesV1,
     terrain: CopyLotTerrainV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
@@ -194,6 +196,8 @@ impl LiveSceneSources {
             // SAFETY: the script host owns this synchronous per-lot query.
             draw_roof: *unsafe { library.get::<DrawLotRoofV1>(DRAW_LOT_ROOF_SYMBOL_V1) }
                 .context("find the lot roof visibility switch")?,
+            roof_rises: *unsafe { library.get::<CopyRoofRisesV1>(COPY_ROOF_RISES_SYMBOL_V1) }
+                .context("find the live roof pitch getter")?,
             created_models: created_models::load(library)?,
             slot_models: created_models::load_slots(library)?,
             particle_jet,
@@ -1052,6 +1056,20 @@ impl SavedSceneRenderer {
         }));
         if let Some((sources, _)) = live {
             lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
+            lot.refresh_roofs(&self.device, |previous, ids, rises, curve| {
+                // SAFETY: these disjoint slices have the same length and
+                // remain borrowed while the matching live DLL is loaded.
+                unsafe {
+                    (sources.roof_rises)(
+                        lot_id,
+                        previous,
+                        ids.len(),
+                        ids.as_ptr(),
+                        rises.as_mut_ptr(),
+                        curve,
+                    )
+                }
+            })?;
             lot.refresh_terrain(&self.device, |previous, [width, depth], vertices| {
                 // SAFETY: the renderer supplies one float per vertex, including
                 // the far row and column, and keeps the DLL loaded for the call.

@@ -73,8 +73,21 @@ fn read_resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsuppo
 
 impl LotView {
     /// Lot dimensions along its local X and Z axes.
-    pub(super) fn dimensions(&self) -> [f32; 2] {
+    pub(crate) fn dimensions(&self) -> [f32; 2] {
         [self.width as i32 as f32, self.depth as i32 as f32]
+    }
+
+    /// Inclusive range of signed building levels.
+    #[cfg(native_stubs)]
+    pub(crate) fn level_range(&self) -> [i32; 2] {
+        [self.lowest, self.highest]
+    }
+
+    /// Convert a local building point, including its elevation, to world space.
+    #[cfg(native_stubs)]
+    pub(crate) fn world_point(&self, point: LotPoint) -> [f32; 3] {
+        let [x, z] = self.world_xz([point.x, point.z]);
+        [x, point.y + self.origin[1], z]
     }
 
     /// Convert a local position to world X/Z, including points outside the lot.

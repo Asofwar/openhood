@@ -10,6 +10,7 @@ use oh_formats::{lot, objd, rcol, texture, types};
 use oh_render::preview::{PixelLayout, PreparedTexture};
 use oh_vfs::Vfs;
 use oh_world::lot::{AssetKey, Axis, GridRect, LotSpec, MaterialSpec, RoofShape, RoofSpec};
+use oh_world::lot_roof::{Piece, Profiles, RoofShape as SavedShape};
 
 use super::{
     grid_point,
@@ -100,19 +101,21 @@ impl RoofResources {
                     continue;
                 }
             };
-            if self.is_saved_world() && style.flags == 0 && matches!(style.kind, 1 | 5 | 6) {
-                let verified = (|| -> Result<_> {
-                    let (level, base) = elevation.context("missing authored roof elevation")?;
-                    let grid = RoofSurfaceGrid::new(world.size, piece, style.kind, base)?
-                        .context("unsupported authored roof grid")?;
-                    Ok((piece.id, level, grid))
-                })();
-                match verified {
-                    Ok(surface) => saved_surfaces.push(surface),
-                    Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
-                }
-                continue;
-            }
+            let size = world.size.map(|d| d as f32);
+            let projection = |base| {
+                Piece::new(
+                    SavedShape {
+                        kind: style.kind,
+                        start: piece.start,
+                        end: piece.end,
+                        rise: piece.height,
+                        square_ridge_x: self.roof.square_ridge_x,
+                    },
+                    piece.floors[0],
+                    base,
+                    size,
+                )
+            };
             match self.surface(world, vfs, piece, style) {
                 Ok((mut roof, texture)) => {
                     let material = world.materials.len() as u32;
@@ -129,7 +132,41 @@ impl RoofResources {
                             Err(error) => issues.push(format!("Roof {} atlas: {error:#}", roof.id)),
                         }
                     }
+                    if let Some(shape) = world
+                        .levels
+                        .iter()
+                        .find(|level| level.id == roof.level)
+                        .and_then(|level| projection(level.elevation))
+                    {
+                        details.pieces.insert(piece.id, shape);
+                    }
                     world.roofs.push(roof);
+                }
+                Err(_)
+                    if self.is_saved_world()
+                        && style.flags == 0
+                        && matches!(style.kind, 1..=14 | 17..=30) =>
+                {
+                    let verified = (|| -> Result<_> {
+                        let (level, base) = elevation.context("missing authored roof elevation")?;
+                        let shape = projection(base).context("invalid authored roof shape")?;
+                        if matches!(shape.shape.kind, 18..=29) && details.profiles.is_none() {
+                            let ini = read_catalog(vfs, Profiles::key())?;
+                            details.profiles = Some(Profiles::parse(
+                                std::str::from_utf8(&ini)?,
+                                self.roof.pagoda_curve,
+                            ));
+                        }
+                        // Preserve the stricter grid-node and cell-diagonal
+                        // proof for saves already matched by this decoder.
+                        let grid = RoofSurfaceGrid::new(world.size, piece, style.kind, base)?;
+                        details.pieces.insert(piece.id, shape);
+                        Ok((piece.id, level, grid))
+                    })();
+                    match verified {
+                        Ok(surface) => saved_surfaces.push(surface),
+                        Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
+                    }
                 }
                 Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
             }
@@ -169,7 +206,7 @@ impl RoofResources {
     fn saved_surface_faces(
         &self,
         world: &mut LotSpec,
-        grids: Vec<(u32, u32, RoofSurfaceGrid)>,
+        grids: Vec<(u32, u32, Option<RoofSurfaceGrid>)>,
         details: &mut RoofDetails,
         issues: &mut Vec<String>,
     ) -> Result<()> {
@@ -201,13 +238,19 @@ impl RoofResources {
                 let indices = triangle.map(|index| index as usize);
                 let positions = indices.map(|index| model.mesh.positions[index]);
                 let [a, b, c] = positions.map(Vec3::from_array);
-                if (b - a).cross(c - a).y <= 0. || (a.y == b.y && b.y == c.y) {
+                if (b - a).cross(c - a).y <= 0. {
                     continue;
                 }
-                if let Some(ordinal) = grids
-                    .iter()
-                    .position(|(_, _, grid)| matches_surface(grid, positions))
-                {
+                let flat = a.y == b.y && b.y == c.y;
+                if let Some(ordinal) = grids.iter().position(|(id, _, grid)| match grid {
+                    Some(grid) => !flat && matches_surface(grid, positions),
+                    None => matches_profiled_surface(
+                        &details.pieces[id],
+                        details.profiles.as_ref(),
+                        positions,
+                        flat,
+                    ),
+                }) {
                     surfaces[ordinal]
                         .faces
                         .push((positions, indices.map(|index| model.mesh.uvs[index])));
@@ -461,6 +504,29 @@ impl RoofResources {
             .copied()
             .filter(|key| key.type_id == type_id)
     }
+}
+
+/// The distance mesh stores the original atlas coordinates. Accept a
+/// triangle only when all its vertices lie on this exact physical slope.
+/// A curved surface can bow away from the chord between its vertices.
+fn matches_profiled_surface(
+    piece: &Piece,
+    profiles: Option<&Profiles>,
+    points: [[f32; 3]; 3],
+    flat: bool,
+) -> bool {
+    if flat && !matches!(piece.shape.kind, 4 | 17 | 27..=30) {
+        return false;
+    }
+    let matches = |[x, y, z]: [f32; 3]| {
+        piece.covers([x, z])
+            && piece
+                .height([x, z], profiles)
+                .is_some_and(|h| (h - y).abs() < 0.001)
+    };
+    points.into_iter().all(matches)
+        && (!flat
+            || matches((points.map(Vec3::from_array).into_iter().sum::<Vec3>() / 3.).to_array()))
 }
 
 fn matches_surface(grid: &RoofSurfaceGrid, points: [[f32; 3]; 3]) -> bool {

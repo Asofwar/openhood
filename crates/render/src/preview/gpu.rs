@@ -188,9 +188,15 @@ impl GpuMesh {
     /// Refresh a fixed lot grid while retaining its indices, material bindings
     /// and terrain paint textures. The updated bounds also feed scene picking.
     pub fn update_terrain_vertices(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
+        self.update_lot_vertices(device, mesh)
+    }
+
+    /// Replace positions and normals of a fixed-topology lot mesh while
+    /// keeping its draw ranges, index buffers, light maps and textures.
+    pub fn update_lot_vertices(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
         ensure!(
             mesh.vertices.len() == self.vertex_count && mesh.parts == self.draws,
-            "terrain edit changed mesh topology"
+            "lot edit changed mesh topology"
         );
         self.vertex = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Edited lot vertices"),

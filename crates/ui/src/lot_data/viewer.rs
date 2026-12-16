@@ -2371,6 +2371,18 @@ impl OpenLot {
         self.structures.as_ref().map(|(structures, _)| structures)
     }
 
+    /// Repitch the imported slopes and their gable ends once per edit.
+    pub fn refresh_roofs(
+        &mut self,
+        device: &wgpu::Device,
+        copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32) -> u64,
+    ) -> Result<()> {
+        if let Some((structures, gpu)) = &mut self.structures {
+            structures.refresh_roofs(device, gpu, copy)?;
+        }
+        Ok(())
+    }
+
     /// Reads the same ECS lot used to prepare terrain and other render assets.
     pub fn simulation_lot(&mut self) -> Option<LotSpec> {
         self.scene.snapshot()

@@ -13,6 +13,8 @@ pub mod lot_lighting;
 pub mod lot_lighting_ambient;
 pub mod lot_lighting_job;
 pub mod lot_lighting_lights;
+/// Roof footprints, surface heights and profiles shared by the host and viewer.
+pub mod lot_roof;
 pub mod lot_weather;
 /// Native entities restored from saved world object groups.
 pub mod native_objects;

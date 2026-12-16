@@ -24,6 +24,7 @@ mod tests;
 pub(super) struct State {
     hidden: bool,
     removed: bool,
+    revision: u64,
 }
 
 fn key(id: u64, type_id: u32) -> Tgi {
@@ -154,16 +155,16 @@ pub(crate) fn at_position([x, _, z]: [f32; 3]) -> bool {
                 return Ok(None);
             };
             let point = lot.local([x, 0., z]);
-            let [width, depth, _] = lot.grid_dimensions()?;
             Ok(Some((
                 lot.id,
-                [width as f32, depth as f32],
+                lot.dimensions(),
                 [point.x, point.z],
+                lot.level_range(),
             )))
         })
     };
     let covered = || {
-        let Some((id, size, point)) = target? else {
+        let Some((id, size, point, [low, high])) = target? else {
             return Ok(false);
         };
         let Some(roof) = read(&package, id).map_err(|_| Unsupported)? else {
@@ -171,7 +172,8 @@ pub(crate) fn at_position([x, _, z]: [f32; 3]) -> bool {
         };
         let pieces = shapes(&package, id, &roof).map_err(|_| Unsupported)?;
         Ok::<_, Unsupported>(pieces.into_iter().zip(&roof.pieces).any(|(shape, piece)| {
-            piece.floors[0] >= 0 && roof_volumes::outline::contains(shape, size, point, true)
+            (low.max(0)..=high).contains(&piece.floors[0])
+                && roof_volumes::outline::contains(shape, size, point, true)
         }))
     };
     covered().unwrap_or_else(|_| {
@@ -196,7 +198,11 @@ pub(crate) fn allowed(id: u64, manual: bool) -> bool {
 /// The retail import resolves the manager but does not start a placement
 /// operation. Selecting a style and removing an existing roof are separate calls.
 pub(crate) fn auto_roof(id: u64) {
-    let _ = query(id, "World_LotDoAutoRoofImpl", |_, _| Ok(()));
+    if let Some(package) = mounted(id) {
+        if read(&package, id).is_err() {
+            record_unimplemented("World_LotDoAutoRoofImpl");
+        }
+    }
 }
 
 pub(crate) fn show(id: u64, show: bool) {
@@ -237,14 +243,60 @@ pub extern "system" fn oh_lot_roof_draw_v1(id: u64) -> i8 {
     i8::from(draw.unwrap_or(true))
 }
 
+/// # Safety
+/// The caller owns distinct initialized ids and writable rises for `len`
+/// pieces, and a writable ordinal. All three buffers outlive the callback.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn oh_copy_roof_rises_v1(
+    id: u64,
+    previous: u64,
+    len: usize,
+    ids: *const u32,
+    rises: *mut f32,
+    curve: *mut u32,
+) -> u64 {
+    let read_rises = || -> Result<u64> {
+        let (revision, package) = {
+            let readers = READERS.lock().map_err(|_| anyhow::anyhow!("reader lock"))?;
+            let Some(state) = readers.active.as_ref().and_then(|r| r.lot_state.get(&id)) else {
+                return Ok(0);
+            };
+            let revision = state.roofs.revision;
+            if revision == 0 || revision == previous || len == 0 {
+                return Ok(revision);
+            }
+            (
+                revision,
+                save_resource_scope::active_package()?.context("missing lot")?,
+            )
+        };
+        anyhow::ensure!(
+            !ids.is_null() && !rises.is_null() && !curve.is_null(),
+            "missing roof buffers"
+        );
+        let roof = read(&package, id)?.context("missing roof")?;
+        let edits: HashMap<_, _> = roof.pieces.iter().map(|p| (p.id, p.height)).collect();
+        // SAFETY: the renderer provides matching, nonoverlapping slices.
+        let ids = unsafe { std::slice::from_raw_parts(ids, len) };
+        let rises = unsafe { std::slice::from_raw_parts_mut(rises, len) };
+        // SAFETY: the final pointer is a separate writable ordinal.
+        unsafe { curve.write(roof.pagoda_curve) };
+        for (piece, rise) in ids.iter().zip(rises) {
+            *rise = edits.get(piece).copied().unwrap_or(-1.);
+        }
+        Ok(revision)
+    };
+    read_rises().unwrap_or(u64::MAX)
+}
+
 /// Highest surface in lot-local coordinates. An empty lot contributes no
 /// roof peak to the building-height query.
 pub(crate) fn highest_point(id: u64) -> Option<f32> {
-    let package = mounted(id)?;
-    let roof = read(&package, id).ok()??;
-    if roof.pieces.is_empty() {
-        return None;
-    }
-    let surfaces = points::Surfaces::read(&package, id, &roof).ok()?;
-    surfaces.peak()
+    let package = save_resource_scope::active_package().ok()??;
+    let description = saved_resource(&package, key(id, types::LDES)).ok()??;
+    let desc = lot::parse_description(&description).ok()?;
+    let heights = saved_resource(&package, lot::floors::height_grid_key(id)).ok()??;
+    let grid = lot::floors::HeightGrid::parse(&heights).ok()?;
+    super::map_tag::lots::roof_peak(&package, id, &desc, &grid).ok()?
 }

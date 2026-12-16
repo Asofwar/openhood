@@ -11,6 +11,7 @@ use oh_world::lot::{Axis, GridRect, LotSpec, MaterialSpec, RoofShape, WallSpec};
 
 mod cutaway;
 mod gables;
+mod roof_edits;
 mod walls;
 
 pub(super) use gables::GableWall;
@@ -103,6 +104,7 @@ pub struct Structures {
     materials: Vec<MaterialSpec>,
     mesh: PreparedMesh,
     parts: Vec<StructurePart>,
+    roof_edits: roof_edits::RoofEdits,
     cutaway: cutaway::WallGrid,
     elevations: BTreeMap<u32, f32>,
     /// Lowest terrain height of the lot; a level below it is a basement.
@@ -116,6 +118,7 @@ pub struct Structures {
 impl Structures {
     pub(crate) fn translate_horizontal(&mut self, [x, z]: [f32; 2]) {
         self.mesh.translate([x, 0., z]);
+        self.roof_edits.translate([x, z]);
         for part in &mut self.parts {
             if let Some((origin, _)) = &mut part.cut_plane {
                 *origin += Vec2::new(x, z);
@@ -271,6 +274,11 @@ impl Structures {
         let eye = Vec2::new(eye[0], eye[2]);
         visible.clear();
         visible.extend(self.parts.iter().enumerate().filter_map(|(index, part)| {
+            if matches!(part.kind, StructureKind::Roof | StructureKind::Gable)
+                && self.roof_edits.removed(part.id)
+            {
+                return None;
+            }
             if part.kind == StructureKind::Roof {
                 return match roofs {
                     RoofVisibility::Always => Some(index),
@@ -418,6 +426,9 @@ pub(super) struct RoofSurface {
 
 #[derive(Default)]
 pub(super) struct RoofDetails {
+    /// Original geometry and catalog curves for live slope changes.
+    pub pieces: BTreeMap<u32, oh_world::lot_roof::Piece>,
+    pub profiles: Option<oh_world::lot_roof::Profiles>,
     pub surfaces: Vec<RoofSurface>,
     pub walls: Vec<RoofWalls>,
     /// Near gable ends drawn as finished walls with a sloped cap.
@@ -890,6 +901,7 @@ pub(super) fn prepare_structures_with_details(
         materials,
         mesh: prepare_mesh(&mesh)?,
         parts,
+        roof_edits: roof_edits::RoofEdits::new(roofs),
         cutaway: cutaway::WallGrid::new(lot),
         elevations,
         ground: lot

@@ -914,6 +914,38 @@ namespace OpenHood.Compat
             if (module.Assembly.Name.Name != "ScriptCore" || method.DeclaringType.FullName != "ScriptCore.World"
                 || !IsEngineImportModule(import.Module.Name))
                 return;
+            bool above = import.EntryPoint == "World_FindPointsOnRoofsAbove";
+            if (above || import.EntryPoint == "World_FindPointsOnRoofs")
+            {
+                var parameters = method.Parameters;
+                if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.Boolean
+                    || parameters.Count != 3 || parameters[0].ParameterType.MetadataType != MetadataType.UInt64
+                    || (!above && parameters[1].ParameterType.MetadataType != MetadataType.UInt32))
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                foreach (var parameter in parameters.Skip(above ? 1 : 2))
+                {
+                    var array = parameter.MarshalInfo as SafeArrayMarshalInfo;
+                    if (parameter.ParameterType.FullName != "System.Single[]&"
+                        || array == null || array.ElementType != VariantType.R4)
+                        throw new InvalidOperationException("Unexpected roof positions in " + method.FullName + ".");
+                }
+                if (above)
+                {
+                    // The seed array is borrowed. Load its value only after
+                    // saving the output reference, including when they alias.
+                    var seeds = parameters[1];
+                    seeds.ParameterType = ((ByReferenceType)seeds.ParameterType).ElementType;
+                    seeds.MarshalInfo = new CustomMarshalInfo
+                    {
+                        UnmanagedType = string.Empty,
+                        ManagedType = module.ImportReference(typeof(FloatArrayMarshaler)),
+                        Cookie = string.Empty
+                    };
+                    seeds.HasFieldMarshal = true;
+                }
+                AdoptArrayOutputs(method, new[] { parameters[2] }, "AdoptRoadValues", readPreviousReference: above);
+                return;
+            }
             if (import.EntryPoint == "World_FindPlacesToDisembarkOnShoreline")
             {
                 var parameters = method.Parameters;
@@ -1098,7 +1130,8 @@ namespace OpenHood.Compat
             }
         }
 
-        private static void AdoptArrayOutputs(MethodDefinition method, ParameterDefinition[] outputs, string consumer, ParameterDefinition trailing = null)
+        private static void AdoptArrayOutputs(MethodDefinition method, ParameterDefinition[] outputs, string consumer,
+            ParameterDefinition trailing = null, bool readPreviousReference = false)
         {
             var module = method.Module;
             int length = outputs.Length;
@@ -1127,6 +1160,8 @@ namespace OpenHood.Compat
                         code.Variables.Add(blocks[i]);
                         il.InsertBefore(call, il.Create(OpCodes.Stloc, targets[i]));
                     }
+                    if (readPreviousReference)
+                        il.InsertBefore(call, il.Create(OpCodes.Ldind_Ref));
                     foreach (var block in blocks)
                     {
                         il.InsertBefore(call, il.Create(OpCodes.Ldc_I4_0));
