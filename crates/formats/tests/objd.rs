@@ -29,6 +29,24 @@ fn reads_localization_and_model_link_from_catalog_entry() {
 }
 
 #[test]
+fn modular_key_indices_reorder_and_repeat_entries() {
+    let other = Tgi {
+        instance: 52,
+        ..OBJK
+    };
+    let mut body = 7u16.to_le_bytes().to_vec();
+    body.extend(3u16.to_le_bytes());
+    body.extend([1u32, 0, 1].into_iter().flat_map(u32::to_le_bytes));
+    let mut bytes = 1u16.to_le_bytes().to_vec();
+    bytes.extend(&keyed_resource(0, body, &[OBJK, other])[4..]);
+    let item = objd::modular_object(&bytes).unwrap();
+    assert_eq!(item.kind, 7);
+    assert_eq!(item.keys, [other, OBJK, other]);
+    bytes[14] = 2;
+    assert!(objd::modular_object(&bytes).is_err());
+}
+
+#[test]
 fn both_preset_encodings_keep_the_following_id_aligned() {
     let original =
         r#"<preset><complate name="a" reskey="key:0333406c:00000000:0000000000000055"/></preset>"#;

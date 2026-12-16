@@ -50,6 +50,26 @@ namespace OpenHood.Compat
                 throw new MarshalDirectiveException("Invalid pond ID block.");
         }
 
+        public static void AdoptKeyTable(ref byte[] result, IntPtr data)
+        {
+            if (data == IntPtr.Zero)
+                return;
+            try
+            {
+                int words = Marshal.ReadInt32(data);
+                if (words < 1 || words > 1 + 4 * ushort.MaxValue || (words - 1) % 4 != 0
+                    || Marshal.ReadInt32(data, 4) != (words - 1) / 4)
+                    throw new MarshalDirectiveException("Invalid modular key table.");
+                byte[] bytes = new byte[words * 4];
+                Marshal.Copy(IntPtr.Add(data, 4), bytes, 0, bytes.Length);
+                result = bytes;
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(data);
+            }
+        }
+
         public static void AdoptRoadValues(ref float[] values, IntPtr data)
         {
             if (data == IntPtr.Zero)

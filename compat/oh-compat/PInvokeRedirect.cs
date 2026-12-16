@@ -186,6 +186,16 @@ namespace OpenHood.Compat
                         AdjustTattooDimensionsReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustProductArrayReturn(method, import);
+                        if (method.DeclaringType.FullName == "ScriptCore.CTProductModularObject"
+                            && import.EntryPoint == "CTProductModularObject_GetResourceKeysImpl"
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            if (method.Parameters.Count != 2 || method.ReturnType.FullName != "System.Boolean"
+                                || method.Parameters[0].ParameterType.FullName != "System.UInt32"
+                                || method.Parameters[1].ParameterType.FullName != "System.Byte[]&")
+                                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                            AdoptArrayOutputs(method, new[] { method.Parameters[1] }, "AdoptKeyTable");
+                        }
                         AdjustWorldArrayReturn(method, import);
                         AdjustWorldArrayOutputs(method, import);
                         AdjustStreamBuffer(method, import);

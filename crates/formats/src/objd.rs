@@ -495,6 +495,35 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
     Ok((object, version, body))
 }
 
+pub const MODULAR_OBJECT: u32 = 0xcf9a_4ace;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModularObject {
+    pub kind: u16,
+    pub keys: Vec<Tgi>,
+}
+
+/// A modular object's version and element count are both 16-bit values.
+/// Its indices are words, with repeats and a possible non-identity order.
+pub fn modular_object(bytes: &[u8]) -> Result<ModularObject, Error> {
+    let mut reader = Reader(bytes);
+    if u16::from_le_bytes(reader.array()?) == 0 {
+        return Err(Error::Invalid("modular object version"));
+    }
+    let (mut data, table) = key_section(reader, false)?;
+    let kind = u16::from_le_bytes(data.array()?);
+    let count = u16::from_le_bytes(data.array()?);
+    let mut keys = Vec::new();
+    for _ in 0..count {
+        keys.push(
+            *table
+                .get(data.count()?)
+                .ok_or(Error::Invalid("modular object key index"))?,
+        );
+    }
+    Ok(ModularObject { kind, keys })
+}
+
 /// Visual proxies for one tile, a single step, and the side cap or railing post.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModularModels {

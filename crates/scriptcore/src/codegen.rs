@@ -175,6 +175,10 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | ("ScriptCore.CASUtils", "CASUtils_GetColorInfoBytesImpl")
                     | (
+                        "ScriptCore.CTProductModularObject",
+                        "CTProductModularObject_GetResourceKeysImpl"
+                    )
+                    | (
                         "ScriptCore.UserToolUtils",
                         "UserToolUtils_GetObjectProductPresetIdListImpl"
                             | "UserToolUtils_GetProductListImpl"
@@ -314,6 +318,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CTProductModularObject", "CTProductModularObject_LoadImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16)], "crate::catalog_products::modular::load(_arg0.0)"),
+            ("ScriptCore.CTProductModularObject", "CTProductModularObject_FreeImpl") => (Void, &[Scalar("u32")], "crate::catalog_products::modular::free(_arg0)"),
+            ("ScriptCore.CTProductModularObject", "CTProductModularObject_GetModularObjectTypeImpl") => (Scalar("u16"), &[Scalar("u32")], "crate::catalog_products::modular::kind(_arg0)"),
+            ("ScriptCore.CTProductModularObject", "CTProductModularObject_GetResourceKeysImpl") => (Scalar("i8"), &[Scalar("u32"), Pointer], "unsafe { crate::catalog_products::modular::keys(_arg0,_arg1) }"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetProductListImpl") => (Pointer, &[Scalar("u32")], "crate::catalog_products::lists::list(_arg0,None)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetProductSetImpl") => (Pointer, &[Scalar("u32"), Scalar("u32")], "crate::catalog_products::lists::list(_arg0,Some(_arg1))"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetDeckProductListByTypeImpl") => (Pointer, &[Scalar("u32"), Scalar("i32")], "crate::catalog_products::lists::special(3,_arg0,_arg1)"),
