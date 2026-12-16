@@ -662,6 +662,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteManager", "RouteManager_BeginPortalRouting") => (Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(80), AbiKind::Aggregate(16)], "crate::saved_native_reader::begin_stairs(_arg0, _arg1.0, _arg2.0)"),
             ("ScriptCore.RouteManager", "RouteManager_IsRouteToObjectUnobstructed") => (Scalar("i32"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::object_obstruction(_arg0, crate::native::read_vector3(_arg1.0), [_arg2,_arg3], _arg4, _arg5)"),
             ("ScriptCore.RouteManager", "RouteManager_PlaceGroupSocialImpl") => (Scalar("i8"), &[Pointer, Pointer, Pointer, Pointer, Scalar("f32")], "unsafe { crate::saved_native_reader::footprints::group::arrays(_arg0, _arg1, _arg2, _arg3, _arg4) }"),
             ("ScriptCore.RouteManager", "RouteManager_PlaceDestinationPointImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12), Pointer], "unsafe { crate::native::place_destination_point(_arg0.0, _arg1) }"),

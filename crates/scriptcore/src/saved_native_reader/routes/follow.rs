@@ -19,6 +19,7 @@ pub(crate) mod lists;
 mod motion;
 pub(crate) use motion::obstacles::find_route_obstacles;
 mod placement;
+pub(in crate::saved_native_reader) mod stairs;
 
 pub(in crate::saved_native_reader) use advance::TravelClock;
 pub(crate) use advance::{advance_routes, routing_motion, set_travel_interval};
@@ -471,6 +472,7 @@ fn stop(reader: &mut Reader, handle: u32, mode: i32) -> bool {
 
 /// Drop this run's controller, path and avoidance state without sending an event.
 fn detach(reader: &mut Reader, guid: u64) {
+    stairs::detach(reader, guid);
     let Some(previous) = reader.routes.followers.remove(&guid) else {
         return;
     };

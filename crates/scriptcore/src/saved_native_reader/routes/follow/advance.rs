@@ -535,6 +535,9 @@ pub(crate) fn advance_routes(time: u64, seconds: f32) -> bool {
     if !seconds.is_finite() || seconds <= 0. {
         return false;
     }
+    if !super::stairs::advance(seconds) {
+        return false;
+    }
     let Ok(runs) = runs() else {
         return false;
     };

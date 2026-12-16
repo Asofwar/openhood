@@ -341,6 +341,14 @@ pub(crate) fn object_on_screen(guid: u64) -> i8 {
     }
 }
 
+pub(super) fn steering_at(
+    reader: &Reader,
+    guid: u64,
+    point: [f32; 3],
+) -> Result<bool, crate::route_plan::Unsupported> {
+    visibility::steering_at(reader, guid, Some(point))
+}
+
 /// Body selection uses a larger sphere and the simulation camera only.
 pub(super) fn steering_visible(
     reader: &Reader,

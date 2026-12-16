@@ -20,7 +20,7 @@ fn squared([x, y, z]: [f32; 3]) -> f32 {
 
 /// Face a nonzero direction. On a slope the two cross products retain
 /// their lengths when the basis is converted to a quaternion.
-fn orientation([dx, dy, dz]: [f32; 3]) -> [f32; 4] {
+pub(super) fn orientation([dx, dy, dz]: [f32; 3]) -> [f32; 4] {
     let ([x, y, z, _], _) = segments::normalize([dx, dy, dz, 0.]);
     let right = [z, 0., -x];
     let up = [-x * y, z * z + x * x, -z * y];

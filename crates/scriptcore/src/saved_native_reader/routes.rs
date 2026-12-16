@@ -93,6 +93,7 @@ pub(crate) fn route_start_argument(handle: u32, spec: [u8; 16]) -> serde_json::V
 pub(super) struct State {
     pub(super) cache: SearchCache,
     pub(super) followers: BTreeMap<u64, follow::Follower>,
+    stairs: BTreeMap<u64, follow::stairs::Traverse>,
     pub(super) intervals: BTreeMap<u64, follow::TravelClock>,
     run_id: u64,
     random: RefCell<NativeRandom>,
@@ -110,6 +111,7 @@ impl State {
         Self {
             cache: SearchCache::default(),
             followers: BTreeMap::new(),
+            stairs: BTreeMap::new(),
             intervals: BTreeMap::new(),
             run_id: 0,
             random: RefCell::new(NativeRandom::new(seed)),

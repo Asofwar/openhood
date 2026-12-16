@@ -239,6 +239,15 @@ fn steering_position(
 }
 
 fn sphere(reader: &Reader, guid: u64, steering: bool) -> Result<Option<Sphere>, Unsupported> {
+    sphere_at(reader, guid, steering, None)
+}
+
+fn sphere_at(
+    reader: &Reader,
+    guid: u64,
+    steering: bool,
+    point: Option<Point>,
+) -> Result<Option<Sphere>, Unsupported> {
     let Some(object) = reader
         .world
         .handle_for_guid(guid)
@@ -249,7 +258,10 @@ fn sphere(reader: &Reader, guid: u64, steering: bool) -> Result<Option<Sphere>, 
     if object.transform.is_none() {
         return Ok(None);
     }
-    let mut position = reader.world.world_pose(guid).ok_or(Unsupported)?.position;
+    let mut position = match point {
+        Some(p) => p,
+        None => reader.world.world_pose(guid).ok_or(Unsupported)?.position,
+    };
     if steering {
         position = steering_position(reader, object, position)?;
     }
@@ -301,10 +313,18 @@ pub(in crate::saved_native_reader) fn sphere_on_screen(
 }
 
 pub(super) fn steering_visible(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {
+    steering_at(reader, guid, None)
+}
+
+pub(super) fn steering_at(
+    reader: &Reader,
+    guid: u64,
+    point: Option<Point>,
+) -> Result<bool, Unsupported> {
     let Some(camera) = reader.applied_camera else {
         return Ok(false);
     };
-    let Some(mut sphere) = sphere(reader, guid, true)? else {
+    let Some(mut sphere) = sphere_at(reader, guid, true, point)? else {
         return Ok(false);
     };
     sphere.radius *= 3.;

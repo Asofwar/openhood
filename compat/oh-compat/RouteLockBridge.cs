@@ -23,6 +23,34 @@ namespace OpenHood.Compat
         private delegate int PortalQuery(ulong lot, ulong router, ulong owner, ushort from, ushort to,
             byte locked, out uint result);
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int StairDispatch(ulong stairs, ulong actor, byte success);
+        private static readonly StairDispatch stairDispatch = FinishStairs;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_stair_callback_v1", ExactSpelling = true)]
+        private static extern int EnableStairs(IntPtr callback);
+
+        private static int FinishStairs(ulong stairs, ulong actor, byte success)
+        {
+            try
+            {
+                var type = Type.GetType("Sims3.Gameplay.Core.Stairs, Sims3GameplaySystems", true);
+                var method = type.GetMethod("OnStairsCompleted",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic |
+                    System.Reflection.BindingFlags.Public, null,
+                    new[] { typeof(ulong), typeof(ulong), typeof(bool) }, null);
+                if (method == null)
+                    throw new MissingMethodException(type.FullName, "OnStairsCompleted");
+                method.Invoke(null, new object[] { stairs, actor, success != 0 });
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Stair callback failed for " + actor + ": " + error);
+                return 0;
+            }
+        }
+
         private static readonly PortalQuery portalQuery = QueryPortalLocked;
         private static volatile PortalListener portalListener;
         private static readonly RouteDispatch routeDispatch = DispatchRouteEvent;
@@ -36,6 +64,8 @@ namespace OpenHood.Compat
 
         internal static void EnableCallbacks()
         {
+            if (EnableStairs(Marshal.GetFunctionPointerForDelegate(stairDispatch)) != 1)
+                throw new InvalidOperationException("Unable to initialize the stair callback.");
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(portalQuery)) != 1)
                 throw new InvalidOperationException("Unable to initialize the portal lock callback.");
             if (EnableRouteEvent(Marshal.GetFunctionPointerForDelegate(routeDispatch)) != 1)

@@ -7,7 +7,7 @@ use oh_world::native_objects::vehicle::{RouteGroup, RouteMember};
 mod clip_speed;
 mod locomotion;
 pub(crate) use locomotion::estimated_travel_time;
-pub(super) use locomotion::{Request, Timeline};
+pub(super) use locomotion::{Request, StairMotion, Timeline};
 
 pub(super) fn angle([x, _, z]: [f32; 3], [dx, _, dz]: [f32; 3]) -> f32 {
     let norm = ((x * x + z * z) * (dx * dx + dz * dz)).sqrt();
