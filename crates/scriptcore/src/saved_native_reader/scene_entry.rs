@@ -162,6 +162,7 @@ pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
 
 pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
     visible(reader, guid)
+        && reader.cas_scene.world(guid)
         && !reader
             .world
             .model_draw_state(guid)
@@ -178,10 +179,11 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
             .iter()
             .copied()
             .filter(|&guid| {
-                reader
-                    .world
-                    .model_draw_state(guid)
-                    .is_some_and(|m| m.do_not_draw)
+                !reader.cas_scene.world(guid)
+                    || reader
+                        .world
+                        .model_draw_state(guid)
+                        .is_some_and(|m| m.do_not_draw)
             })
             .collect(),
     )

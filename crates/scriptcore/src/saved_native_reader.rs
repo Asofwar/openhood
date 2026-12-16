@@ -179,6 +179,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     animation_rigs: HashMap<u64, (Tgi, bool)>,
     #[cfg(native_stubs)]
+    cas_scene: cas_scene::Scene,
+    #[cfg(native_stubs)]
     look_bindings: std::cell::RefCell<HashMap<u64, look_target::Target>>,
     #[cfg(native_stubs)]
     slot_joints: BTreeMap<u64, slot_links::Joint>,
@@ -282,6 +284,8 @@ pub(crate) struct Reader {
 pub(crate) mod ambience;
 #[cfg(native_stubs)]
 pub(crate) mod camera;
+#[cfg(native_stubs)]
+pub(crate) mod cas_scene;
 #[cfg(native_stubs)]
 pub(crate) mod component_queries;
 #[cfg(native_stubs)]
@@ -660,6 +664,8 @@ impl SavedNativeReader {
             visual_bindings: HashMap::new(),
             #[cfg(native_stubs)]
             animation_rigs: HashMap::new(),
+            #[cfg(native_stubs)]
+            cas_scene: Default::default(),
             #[cfg(native_stubs)]
             look_bindings: Default::default(),
             #[cfg(native_stubs)]
@@ -1950,6 +1956,7 @@ pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame:
     let origin = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
     let mut nodes = sim_nodes(|reader, guid| {
         (objects.contains(&guid)
+            && reader.cas_scene.private(guid)
             && !reader
                 .world
                 .model_draw_state(guid)
@@ -2499,6 +2506,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.components.remove(&guid);
     crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);
+    reader.cas_scene.remove(guid);
     reader.look_bindings.get_mut().remove(&guid);
     reader.reset_requests.remove(&guid);
     scene_entry::forget(reader, guid);

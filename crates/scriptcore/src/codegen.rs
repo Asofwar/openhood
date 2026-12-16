@@ -300,6 +300,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderApplyBoneDeltasImpl") => (Void, &[Scalar("u32")], "crate::sim_builder::model::apply_deltas(_arg0);"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderAttachToSceneObjectImpl") => (Void, &[Scalar("u32"), Scalar("u64")], "crate::sim_builder::model::attach(_arg0, _arg1);"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetupCASRoomObjectImpl") => (Void, &[Scalar("u32"), Scalar("u64")], "crate::saved_native_reader::cas_scene::room(_arg1);"),
+            ("ScriptCore.CASUtils", "CASUtils_SimsVisibleInCASImpl") => (Void, &[Scalar("i8")], "crate::saved_native_reader::cas_scene::visible(_arg0 != 0);"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetNumBonesImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::sim_builder::bones::count(_arg0)"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetBoneDeltaImpl") => (Pointer, &[Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::sim_builder::bones::query(_arg0, _arg1, _arg2, _arg3, _arg4) }"),
             ("ScriptCore.CASUtils", "CASUtils_SetModelInGameObjectImpl") => (Void, &[Scalar("u32"), Scalar("u64")], "crate::saved_native_reader::component_queries::outfit::set_model(_arg0, _arg1, None);"),

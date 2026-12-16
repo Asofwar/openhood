@@ -34,6 +34,8 @@ pub(super) struct Pipeline {
     lod: u8,
     work: Option<Work>,
     active: Option<Arc<Model>>,
+    owner: u32,
+    send_to_scene: bool,
     handle: u32,
 }
 
@@ -243,6 +245,45 @@ fn begin(handle: u32, lod: u8, server: Arc<AssetServer>) -> Result<()> {
     .unwrap_or(Ok(()))
 }
 
+pub(crate) fn attach(handle: u32, guid: u64) {
+    if !super::is_live(handle) {
+        return;
+    }
+    let Some(owner) = crate::saved_native_reader::cas_scene::attach(guid) else {
+        return;
+    };
+    with(handle, |b| {
+        b.object_id = guid;
+        b.model.owner = owner;
+    });
+    apply_deltas(handle);
+}
+
+pub(crate) fn apply_deltas(handle: u32) {
+    let Some((owner, guid)) = with(handle, |b| {
+        (b.object_id != 0).then_some((b.model.owner, b.object_id))
+    }) else {
+        return;
+    };
+    if let Some(pose) = super::bones::get(handle) {
+        crate::saved_native_reader::cas_scene::present(owner, guid, None, Some(pose));
+    }
+}
+
+fn publish_attached(handle: u32) {
+    let ready = with(handle, |b| {
+        if !std::mem::take(&mut b.model.send_to_scene) || b.object_id == 0 {
+            return None;
+        }
+        let model = b.model.active.clone()?;
+        Some((b.model.owner, b.object_id, model))
+    });
+    if let Some((owner, guid, model)) = ready {
+        let pose = model.pose.clone();
+        crate::saved_native_reader::cas_scene::present(owner, guid, Some(model), pose);
+    }
+}
+
 fn step(b: &mut Builder) -> bool {
     let Some(work) = b.model.work.as_mut() else {
         return false;
@@ -259,6 +300,7 @@ fn step(b: &mut Builder) -> bool {
     if model.is_some() && changes & RIG != 0 {
         b.rig_dirty = true;
     }
+    b.model.send_to_scene = b.object_id != 0 && model.is_some();
     b.model.publish(model, changes);
     b.dirty != 0
 }
@@ -285,6 +327,7 @@ fn advance(handle: u32, lod: Option<u8>) -> Result<bool> {
     // should call it again, and advances only one stage per invocation.
     for _ in 0..if lod.is_some() { 100 } else { 1 } {
         if !with(handle, step) {
+            publish_attached(handle);
             return Ok(false);
         }
         std::thread::yield_now();
