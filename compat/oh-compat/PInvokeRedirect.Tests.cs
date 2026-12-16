@@ -97,6 +97,7 @@ internal static class PInvokeRedirectTests
         CheckHairInjection();
         CheckRoomIdAliases();
         CheckPlacementOutputs();
+        CheckStreamBuffers();
         CheckFloatArrayArgument();
         CheckCameraShake();
         CheckRouteGoalArguments();
@@ -346,6 +347,31 @@ internal static class PInvokeRedirectTests
         var bad = Marshal.AllocCoTaskMem(sizeof(int));
         Marshal.WriteInt32(bad, -1);
         Require(Throws<MarshalDirectiveException>(() => marshaler.MarshalNativeToManaged(bad)), "invalid byte count");
+    }
+
+    private static void CheckStreamBuffers()
+    {
+        var bytes = StreamBufferMarshaler.GetInstance("bytes");
+        Require(bytes.MarshalManagedToNative(null) == IntPtr.Zero, "null stream buffer");
+        var data = new byte[] { 1, 2, 3, 4 };
+        var block = bytes.MarshalManagedToNative(data);
+        try
+        {
+            Require(Marshal.ReadIntPtr(block, IntPtr.Size).ToInt32() == 4, "stream buffer count");
+            Marshal.WriteByte(Marshal.ReadIntPtr(block), 2, 42);
+            Require(data[2] == 42, "stream writes target the original array");
+        }
+        finally { bytes.CleanUpNativeData(block); }
+        var chars = StreamBufferMarshaler.GetInstance("chars");
+        Require(Throws<MarshalDirectiveException>(() => chars.MarshalManagedToNative(data)), "stream buffer type");
+        char[] units = new[] { 'A', '\u03a9' };
+        block = chars.MarshalManagedToNative(units);
+        try
+        {
+            Require(Marshal.ReadIntPtr(block, IntPtr.Size).ToInt32() == 2
+                && Marshal.ReadInt16(Marshal.ReadIntPtr(block), 2) == units[1], "UTF16 storage");
+        }
+        finally { chars.CleanUpNativeData(block); }
     }
 
     private static void CheckPlacementOutputs()

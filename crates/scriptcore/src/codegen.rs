@@ -175,6 +175,13 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | ("ScriptCore.CASUtils", "CASUtils_GetColorInfoBytesImpl")
                     | (
+                        "ScriptCore.StreamHost",
+                        "StreamHost_CreateFromBuffer"
+                            | "StreamHost_ToArray"
+                            | "StreamHost_ReadByteArray"
+                            | "StreamHost_WriteByteArray"
+                    )
+                    | (
                         "ScriptCore.World",
                         "World_GetDoorRoomsImpl"
                             | "World_GetConnectedRoomsImpl"
@@ -258,6 +265,18 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.StreamHost", "StreamHost_Create") => (Scalar("u32"), &[], "crate::save_stream::memory::create(None)"),
+            ("ScriptCore.StreamHost", "StreamHost_CreateFromBuffer") => (Scalar("u32"), &[Pointer], "unsafe { crate::save_stream_bridge::buffers::create(_arg0) }"),
+            ("ScriptCore.StreamHost", "StreamHost_CopyStream") => (Scalar("i32"), &[Scalar("u32"), Scalar("u32")], "crate::save_stream::memory::copy(_arg0, _arg1)"),
+            ("ScriptCore.StreamHost", "StreamHost_ToArray") => (Pointer, &[Scalar("u32")], "crate::save_stream_bridge::buffers::to_array(_arg0)"),
+            ("ScriptCore.StreamHost", "StreamHost_ReadByteArray") => (Scalar("i32"), &[Scalar("u32"), Pointer, Scalar("i32"), Scalar("i32")], "unsafe { crate::save_stream_bridge::buffers::read_bytes(_arg0, _arg1, _arg2, _arg3) }"),
+            ("ScriptCore.StreamHost", "StreamHost_WriteByteArray") => (Scalar("i32"), &[Scalar("u32"), Pointer, Scalar("i32"), Scalar("i32")], "unsafe { crate::save_stream_bridge::buffers::write_bytes(_arg0, _arg1, _arg2, _arg3) }"),
+            ("ScriptCore.StreamHost", "StreamHost_WriteInt") => (Scalar("i32"), &[Scalar("u32"), Scalar("i32"), Scalar("i32")], "crate::save_stream::memory::write_int(_arg0, _arg1, _arg2)"),
+            ("ScriptCore.StreamHost", "StreamHost_WriteInt64") => (Scalar("i32"), &[Scalar("u32"), Scalar("i64")], "crate::save_stream::memory::write(_arg0, &_arg1.to_le_bytes())"),
+            ("ScriptCore.StreamHost", "StreamHost_WriteFloat") => (Scalar("i32"), &[Scalar("u32"), Scalar("f32")], "crate::save_stream::memory::write(_arg0, &_arg1.to_le_bytes())"),
+            ("ScriptCore.StreamHost", "StreamHost_WriteDouble") => (Scalar("i32"), &[Scalar("u32"), Scalar("f64")], "crate::save_stream::memory::write(_arg0, &_arg1.to_le_bytes())"),
+            ("ScriptCore.StreamHost", "StreamHost_WriteDecimal") => (Scalar("i32"), &[Scalar("u32"), AbiKind::Aggregate(16)], "crate::save_stream::memory::write_decimal(_arg0, _arg1.0)"),
+            ("ScriptCore.StreamHost", "StreamHost_ReadDecimal") => (Scalar("i32"), &[Scalar("u32"), Pointer], "crate::save_stream_bridge::buffers::read_decimal(_arg0, _arg1)"),
             // Placement errors and obstruction IDs are returned in separate 64-bit arrays.
             ("ScriptCore.World", "World_TestObjectPlacementPE") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::saved_native_reader::placement_pqi::diagnose(\"World_TestObjectPlacementPE\", _arg0, _arg1, std::ptr::null(), _arg2, std::ptr::null(), crate::saved_native_reader::placement_pqi::errors::Outputs::new(_arg3, _arg4, _arg5, _arg6, true)) }"),
             ("ScriptCore.World", "World_TestObjectPlacementPQE") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Pointer, Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::saved_native_reader::placement_pqi::diagnose(\"World_TestObjectPlacementPQE\", _arg0, _arg1, std::ptr::null(), _arg2, _arg3, crate::saved_native_reader::placement_pqi::errors::Outputs::new(_arg4, _arg5, _arg6, _arg7, false)) }"),

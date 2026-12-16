@@ -43,7 +43,7 @@ $sources = @(
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
     'SavedProfileFrameDriver.cs',
     'RouteLockBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs', 'RoadPlacesBridge.cs', 'AudioCallbackBridge.cs', 'AudioModifierBridge.cs', 'SoundArrayBridge.cs',
-    'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
+    'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'StreamBufferMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
     'TaskPassBudget.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',
     'SavedTaskStack.cs', 'SavedTaskLayout.cs', 'MethodReplacement.cs', 'ReplacementGate.cs',
     'ReplacementValues.cs', 'ReplacementCatalog.cs', 'ReplacementBench.cs', 'ParserReplacements.cs',

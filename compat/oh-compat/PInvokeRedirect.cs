@@ -169,6 +169,7 @@ namespace OpenHood.Compat
                         AdjustSlotArrayReturn(method, import);
                         AdjustWorldArrayReturn(method, import);
                         AdjustWorldArrayOutputs(method, import);
+                        AdjustStreamBuffer(method, import);
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
@@ -234,6 +235,56 @@ namespace OpenHood.Compat
                 Cookie = string.Empty
             };
             result.HasFieldMarshal = true;
+        }
+
+        private static void AdjustStreamBuffer(MethodDefinition method, PInvokeInfo import)
+        {
+            var module = method.Module;
+            if (module.Assembly.Name.Name != "ScriptCore" || method.DeclaringType.FullName != "ScriptCore.StreamHost"
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            var name = import.EntryPoint;
+            if (name == "StreamHost_ToArray")
+            {
+                var result = method.MethodReturnType;
+                var type = result.MarshalInfo as SafeArrayMarshalInfo;
+                if (method.Parameters.Count != 1 || method.Parameters[0].ParameterType.MetadataType != MetadataType.UInt32
+                    || method.ReturnType.FullName != "System.Byte[]" || type == null || type.ElementType != VariantType.None)
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                result.MarshalInfo = new CustomMarshalInfo
+                {
+                    UnmanagedType = string.Empty,
+                    ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
+                    Cookie = "stream-result"
+                };
+                result.HasFieldMarshal = true;
+                return;
+            }
+            bool create = name == "StreamHost_CreateFromBuffer";
+            bool wide = name == "StreamHost_ReadCharArrayUTF8" || name == "StreamHost_WriteCharArrayUTF8";
+            if (!create && !wide && name != "StreamHost_ReadByteArray" && name != "StreamHost_WriteByteArray")
+                return;
+            if (method.Parameters.Count != (create ? 1 : 4)
+                || (!create && (method.Parameters[0].ParameterType.MetadataType != MetadataType.UInt32
+                    || method.Parameters[2].ParameterType.MetadataType != MetadataType.Int32
+                    || method.Parameters[3].ParameterType.MetadataType != MetadataType.Int32)))
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+            var data = method.Parameters[create ? 0 : 1];
+            var array = data.MarshalInfo as SafeArrayMarshalInfo;
+            if (data.ParameterType.FullName != (wide ? "System.Char[]" : "System.Byte[]")
+                || array == null || array.ElementType != VariantType.None)
+                throw new InvalidOperationException("Unexpected array for " + method.FullName + ".");
+            // Mono must marshal the original array even for a read. Native
+            // writes are immediately visible in the pinned storage.
+            data.IsIn = true;
+            data.IsOut = false;
+            data.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = module.ImportReference(typeof(StreamBufferMarshaler)),
+                Cookie = wide ? "chars" : "bytes"
+            };
+            data.HasFieldMarshal = true;
         }
 
         private static void AdjustSlotArrayReturn(MethodDefinition method, PInvokeInfo import)

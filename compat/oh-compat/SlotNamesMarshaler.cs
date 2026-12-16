@@ -26,7 +26,7 @@ namespace OpenHood.Compat
         {
             if (cookie == "footprint-names")
                 return footprintNames;
-            if (cookie == "color-bytes")
+            if (cookie == "color-bytes" || cookie == "stream-result")
                 return bytes;
             if (cookie == "object-ids")
                 return objects;

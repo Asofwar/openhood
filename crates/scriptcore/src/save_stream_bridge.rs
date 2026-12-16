@@ -1,4 +1,6 @@
-//! Windows x64 marshaling for the original managed save reader.
+//! Windows x64 marshaling for saved objects and ScriptCore streams.
+
+pub(crate) mod buffers;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -223,7 +225,7 @@ fn write_value<T>(out: *mut c_void, read: impl FnOnce() -> Result<T, i32>) -> i3
     match read() {
         Ok(value) => {
             // The matching P/Invoke declaration supplies a writable out slot of type T.
-            unsafe { out.cast::<T>().write(value) };
+            unsafe { out.cast::<T>().write_unaligned(value) };
             0
         }
         Err(status) => status,

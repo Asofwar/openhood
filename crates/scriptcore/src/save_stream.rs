@@ -1,5 +1,9 @@
-//! Scoped read-only byte stream for the persisted script graph.
+//! Scoped save graph reader and managed memory streams.
 
+pub(crate) mod memory;
+
+use memory::{Kind, Stream};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::str;
 use std::sync::{Mutex, PoisonError};
@@ -14,12 +18,14 @@ const MAX_UTF8_BYTES: usize = 0x10000;
 
 struct Streams {
     last_id: u32,
-    active: Option<(u32, Cursor<Vec<u8>>)>,
+    graph: Option<u32>,
+    handles: BTreeMap<u32, Stream>,
 }
 
 static STREAMS: Mutex<Streams> = Mutex::new(Streams {
     last_id: 0,
-    active: None,
+    graph: None,
+    handles: BTreeMap::new(),
 });
 
 /// Owns a temporary stream handle and closes it even if the reader returns early.
@@ -30,14 +36,12 @@ pub(crate) struct SaveStream {
 impl SaveStream {
     /// Makes owned graph bytes available to a reader at position zero.
     pub(crate) fn open(bytes: Vec<u8>) -> Result<Self, i32> {
-        i32::try_from(bytes.len()).map_err(|_| OUT_OF_RANGE)?;
         let mut streams = STREAMS.lock().map_err(|_| IO_ERROR)?;
-        if streams.active.is_some() {
+        if streams.graph.is_some() {
             return Err(IO_ERROR);
         }
-        let id = streams.last_id.checked_add(1).ok_or(IO_ERROR)?;
-        streams.last_id = id;
-        streams.active = Some((id, Cursor::new(bytes)));
+        let id = streams.insert(bytes, Kind::Graph)?;
+        streams.graph = Some(id);
         Ok(Self { id })
     }
 
@@ -58,24 +62,17 @@ fn with_cursor<T>(
     read: impl FnOnce(&mut Cursor<Vec<u8>>) -> Result<T, i32>,
 ) -> Result<T, i32> {
     let mut streams = STREAMS.lock().map_err(|_| IO_ERROR)?;
-    let (_, cursor) = streams
-        .active
-        .as_mut()
-        .filter(|(active_id, _)| *active_id == id)
-        .ok_or(CLOSED)?;
-    read(cursor)
+    let stream = streams.handles.get_mut(&id).ok_or(CLOSED)?;
+    read(&mut stream.cursor)
 }
 
 /// Closes the indicated stream without affecting any newer handle.
 pub(crate) fn close(id: u32) {
     let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
-    if streams
-        .active
-        .as_ref()
-        .is_some_and(|(active_id, _)| *active_id == id)
-    {
-        streams.active = None;
+    if streams.graph == Some(id) {
+        streams.graph = None;
     }
+    streams.handles.remove(&id);
 }
 
 /// Reads a fixed-width value as its serialized bytes.
@@ -137,7 +134,7 @@ pub(crate) fn read_char_utf8(id: u32) -> Result<u16, i32> {
 fn read_value<T>(id: u32, decode: impl FnOnce(&[u8]) -> Result<(usize, T), i32>) -> Result<T, i32> {
     with_cursor(id, |cursor| {
         let start = cursor.position() as usize;
-        let (length, value) = decode(&cursor.get_ref()[start..])?;
+        let (length, value) = decode(cursor.get_ref().get(start..).unwrap_or_default())?;
         cursor.set_position((start + length) as u64);
         Ok(value)
     })
@@ -155,21 +152,13 @@ pub(crate) fn position(id: u32) -> Result<i32, i32> {
 
 /// Sets an offset relative to the beginning, current offset or end.
 pub(crate) fn seek(id: u32, offset: i32, origin: i32) -> Result<i32, i32> {
-    with_cursor(id, |cursor| {
-        let len = cursor.get_ref().len() as i64;
-        let base = match origin {
-            0 => 0,
-            1 => cursor.position() as i64,
-            2 => len,
-            _ => return Err(OUT_OF_RANGE),
-        };
-        let target = base + i64::from(offset);
-        if !(0..=len).contains(&target) {
-            return Err(OUT_OF_RANGE);
-        }
-        cursor.set_position(target as u64);
-        Ok(target as i32)
-    })
+    STREAMS
+        .lock()
+        .map_err(|_| IO_ERROR)?
+        .handles
+        .get_mut(&id)
+        .ok_or(CLOSED)?
+        .seek(offset, origin)
 }
 
 #[cfg(test)]
