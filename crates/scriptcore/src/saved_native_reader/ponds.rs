@@ -220,7 +220,7 @@ pub(crate) fn pond_ids(lot: u64) -> Option<Vec<u32>> {
     if lot == 0 {
         return with_water(|water| (1..=water.ponds().len() as u32).collect());
     }
-    lot_ponds(lot).map(|ponds| ponds.iter().map(|pond| pond.id).collect())
+    lot_ponds(lot).map(|ponds| ponds.iter().map(|pond| positive_id(pond.id)).collect())
 }
 
 /// Representative positions for `World_FindPondRepresentativePositions`:
@@ -232,6 +232,42 @@ pub(crate) fn pond_positions(lot: u64) -> Option<Vec<f32>> {
     }
     let ponds = lot_ponds(lot)?;
     (!ponds.is_empty()).then(|| ponds.iter().flat_map(|pond| pond.position).collect())
+}
+
+fn positive_id(stored: u32) -> u32 {
+    (stored as i32).max(0) as u32
+}
+
+/// A rewritten ref array points to one temporary native pointer. A miss
+/// leaves the managed reference alone. A successful call transfers a
+/// CoTaskMem buffer to the corresponding array consumer.
+///
+/// # Safety
+/// A non-null output must be the writable pointer slot created by the bridge.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn publish_array(
+    lot: u64,
+    output: *mut c_void,
+    read: extern "system" fn(u64) -> *mut c_void,
+) -> i8 {
+    if output.is_null() {
+        return 0;
+    }
+    let block = read(lot);
+    if block.is_null() {
+        return 0;
+    }
+    unsafe { output.cast::<*mut c_void>().write_unaligned(block) };
+    1
+}
+
+#[cfg(test)]
+#[test]
+fn lot_ids_use_signed_nonnegative_values() {
+    assert_eq!(
+        [0, 7, 0x7fff_ffff, 0x8000_0000, u32::MAX].map(positive_id),
+        [0, 7, 0x7fff_ffff, 0, 0]
+    );
 }
 
 /// Bridge for the managed `World_GetAllPondIds` wrapper: a buffer of words

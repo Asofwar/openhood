@@ -44,6 +44,18 @@ namespace OpenHood.Compat
                 indices = (int[])roomIds.MarshalNativeToManaged(data);
         }
 
+        public static void AdoptPondIds(ref uint[] ids, IntPtr data)
+        {
+            if (data != IntPtr.Zero && !PondBridge.TakeIds(data, ref ids))
+                throw new MarshalDirectiveException("Invalid pond ID block.");
+        }
+
+        public static void AdoptPositions(ref float[] positions, IntPtr data)
+        {
+            if (data != IntPtr.Zero && !PuddleBridge.Take(data, ref positions))
+                throw new MarshalDirectiveException("Invalid position block.");
+        }
+
         public static void AdoptPlacementValues(ref ulong[] values, IntPtr data)
         {
             if (data != IntPtr.Zero)

@@ -396,6 +396,21 @@ namespace OpenHood.Compat
             if (module.Assembly.Name.Name != "ScriptCore" || method.DeclaringType.FullName != "ScriptCore.World"
                 || !IsEngineImportModule(import.Module.Name))
                 return;
+            bool ids = import.EntryPoint == "World_GetAllPondIds";
+            if (ids || import.EntryPoint == "World_FindPondRepresentativePositions"
+                || import.EntryPoint == "World_GetRainPuddlesOnLotImpl")
+            {
+                if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.Boolean
+                    || method.Parameters.Count != 2 || method.Parameters[0].ParameterType.MetadataType != MetadataType.UInt64)
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                var result = method.Parameters[1];
+                var shape = result.MarshalInfo as SafeArrayMarshalInfo;
+                if (result.ParameterType.FullName != (ids ? "System.UInt32[]&" : "System.Single[]&")
+                    || shape == null || shape.ElementType != (ids ? VariantType.UI4 : VariantType.R4))
+                    throw new InvalidOperationException("Unexpected result for " + method.FullName + ".");
+                AdoptArrayOutputs(method, new[] { result }, ids ? "AdoptPondIds" : "AdoptPositions");
+                return;
+            }
             int expected;
             switch (import.EntryPoint)
             {
@@ -424,8 +439,14 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("Unexpected array for " + method.FullName + ".");
             }
 
-            var adopt = module.ImportReference(typeof(SlotNamesMarshaler).GetMethod(
-                indices ? "AdoptIndices" : "AdoptPlacementValues"));
+            AdoptArrayOutputs(method, outputs, indices ? "AdoptIndices" : "AdoptPlacementValues");
+        }
+
+        private static void AdoptArrayOutputs(MethodDefinition method, ParameterDefinition[] outputs, string consumer)
+        {
+            var module = method.Module;
+            int length = outputs.Length;
+            var adopt = module.ImportReference(typeof(SlotNamesMarshaler).GetMethod(consumer));
             foreach (var wrapper in method.DeclaringType.Methods.Where(m => m.HasBody))
             {
                 var code = wrapper.Body;
