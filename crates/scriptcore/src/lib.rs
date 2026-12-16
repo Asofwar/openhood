@@ -78,6 +78,8 @@ mod clip_ids;
 mod clouds;
 #[cfg(native_stubs)]
 mod compound_blend;
+#[cfg(native_stubs)]
+mod csv_reader;
 #[cfg(any(native_stubs, test))]
 mod device_config;
 #[cfg(any(native_stubs, test))]

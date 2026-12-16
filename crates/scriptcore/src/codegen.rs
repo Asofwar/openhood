@@ -319,6 +319,17 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.GameUtils", "GameUtils_CSVFileGetLabelsImpl") => (Pointer, &[Scalar("u32")], "crate::csv_reader::get(_arg0,true)"),
+            ("ScriptCore.GameUtils", "GameUtils_CreateCSVFileImpl") => (Scalar("u32"), &[AbiKind::WideString], "crate::csv_reader::create(unsafe { crate::wide_path(_arg0) },false)"),
+            ("ScriptCore.GameUtils", "GameUtils_CSVFileMoveNextImpl")
+            | ("ScriptCore.GameUtils", "GameUtils_CSVFileMoveNext_ListImpl") => (Scalar("i8"), &[Scalar("u32")], "crate::csv_reader::step(_arg0,false)"),
+            ("ScriptCore.GameUtils", "GameUtils_CSVFileSetToBeginImpl")
+            | ("ScriptCore.GameUtils", "GameUtils_CSVFileSetToBegin_ListImpl") => (Scalar("i8"), &[Scalar("u32")], "crate::csv_reader::step(_arg0,true)"),
+            ("ScriptCore.GameUtils", "GameUtils_CSVFileGetCurrentImpl")
+            | ("ScriptCore.GameUtils", "GameUtils_CSVFileGetCurrent_ListImpl") => (Pointer, &[Scalar("u32")], "crate::csv_reader::get(_arg0,false)"),
+            ("ScriptCore.GameUtils", "GameUtils_DeleteCSVFileImpl")
+            | ("ScriptCore.GameUtils", "GameUtils_DeleteCSVFile_ListImpl") => (Void, &[Scalar("u32")], "crate::csv_reader::delete(_arg0)"),
+            ("ScriptCore.GameUtils", "GameUtils_CreateCSVFile_ListImpl") => (Scalar("u32"), &[AbiKind::WideString], "crate::csv_reader::create(unsafe { crate::wide_path(_arg0) },true)"),
             ("ScriptCore.Audio", "Audio_EnableGroupImpl") => (Void, &[Scalar("u32"), Scalar("i32")], "crate::saved_native_reader::enable_sound_group(_arg0,(_arg1 as u8)!=0)"),
             ("ScriptCore.Audio", "Audio_PlayObjectGetSoundImpl") => (Scalar("u32"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::start_target_sound(_arg0,Some(_arg1),\"obj_get\",0,\"Audio_PlayObjectGetSoundImpl\")"),
             ("ScriptCore.Audio", "Audio_PlayObjectPutSoundImpl") => (Scalar("u32"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::start_target_sound(_arg0,Some(_arg1),\"obj_put\",0,\"Audio_PlayObjectPutSoundImpl\")"),
