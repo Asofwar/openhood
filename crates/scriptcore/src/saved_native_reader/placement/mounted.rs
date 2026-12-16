@@ -1,10 +1,14 @@
 //! Placement probes over the mounted world's routing and physics indexes.
 
 use super::super::{
-    ground_height, index_node, manager_of_object, offscreen_road::slope, rounding_margin, sight,
+    ground_height, index_node, manager_of_object, offscreen_road::slope,
+    rooms::terrain_surface::Filter, rounding_margin, route_candidates::PlacementBodies, sight,
     with_query_cache, NativeObjectState, RangeCache, RangeRecord, Reader, READERS,
 };
-use super::{lot_mounted, slope_facing, Candidate, Pose, Search, Unsupported, ROUTABLE};
+use super::{
+    depth, lot_mounted, slope_facing, Candidate, Pose, Search, Unsupported, ROUTABLE, SIDEWALKS,
+    STREETS,
+};
 use crate::route_search::{
     candidate::CandidateWorld,
     planner::job::JobRandom,
@@ -13,7 +17,7 @@ use crate::route_search::{
     SearchWorld,
 };
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex},
 };
@@ -29,6 +33,8 @@ pub(super) struct LotOptions {
     pub(super) room: i32,
     pub(super) platform: i32,
     pub(super) has_ignored: bool,
+    pub(super) ignored: Vec<u64>,
+    pub(super) depth: [f32; 2],
     pub(super) scale: i32,
 }
 
@@ -40,6 +46,8 @@ impl Default for LotOptions {
             room: -1,
             platform: -1,
             has_ignored: false,
+            ignored: Vec::new(),
+            depth: [0.; 2],
             scale: 1,
         }
     }
@@ -161,6 +169,7 @@ fn occupied(reader: &Reader, extra: &ExtraBodies, center: [f32; 3]) -> Result<bo
 #[derive(Default)]
 struct ProbeCache {
     extra: ExtraBodies,
+    bodies: OnceCell<PlacementBodies>,
     bounds: OnceCell<Result<Option<slope::Bounds>, Unsupported>>,
     limit: OnceCell<Result<Option<f32>, Unsupported>>,
 }
@@ -186,10 +195,15 @@ pub(in crate::saved_native_reader) fn model_bounds(
     }
 }
 
-fn rotation(facing: u32) -> [f32; 4] {
+pub(super) fn rotation(facing: u32) -> [f32; 4] {
     let angle = facing as f32 * angle_step();
     let (s, c) = f64::from(angle * 0.5).sin_cos();
     [0., s as f32, 0., c as f32]
+}
+
+struct WorldPose {
+    pose: Pose,
+    ocean: Option<f32>,
 }
 
 fn candidate(
@@ -200,16 +214,16 @@ fn candidate(
     request: &Request,
     initial: u32,
     [x, y, z]: [f32; 3],
-) -> Result<Option<Pose>, Unsupported> {
-    let flags = request.flags;
-    // Custom depth, pond and ocean-facing searches have separate placement rules.
-    if flags & (0x100_0000 | 0x80_0000 | 0x40_0000) != 0 {
-        return Err(Unsupported);
+) -> Result<Option<WorldPose>, Unsupported> {
+    let mut flags = request.flags;
+    let custom = flags & depth::CUSTOM != 0;
+    if flags & (depth::POND | 0x1800) != 0 {
+        flags &= !(STREETS | SIDEWALKS);
     }
     let mut point = Candidate {
         position: [x, y, z],
         routable: world.world_point_routable(
-            0x7c,
+            if custom { 0x58 } else { 0x7c },
             x,
             z,
             std::f32::consts::FRAC_1_SQRT_2,
@@ -223,50 +237,103 @@ fn candidate(
     )?;
     let roads = reader.routing.as_ref().ok_or(Unsupported)?.roads.as_ref();
     let bounds = || *cache.bounds.get_or_init(|| model_bounds(reader, subject));
-    let mut facing = initial;
+    let chosen = Cell::new((initial, point.position));
+    let mut ocean = None;
     let open = point.available(
         flags,
         || {
-            let Some(limit) = (*cache
+            if flags & depth::POND != 0
+                && !depth::on_pond(world, request.start, [x, z], bounds()?, initial)?
+            {
+                return Ok(false);
+            }
+            if flags & depth::OCEAN != 0 {
+                ocean = depth::ocean_angle(reader, world, point.position, bounds()?, false)?;
+            }
+            let mut facing = initial;
+            if let Some(limit) = (*cache
                 .limit
                 .get_or_init(|| slope::limit(reader, world, subject)))?
-            else {
-                return Ok(true);
-            };
-            let bounds = bounds()?;
-            let valid = slope_facing(initial, |slot| {
-                slope::flat(point.position, rotation(slot), bounds, limit, |xz| {
-                    world.ground_sample(xz, 0, true, false, false)
-                })
-            })?;
-            if let Some(slot) = valid {
+            {
+                let bounds = bounds()?;
+                let Some(slot) = slope_facing(initial, |slot| {
+                    slope::flat(point.position, rotation(slot), bounds, limit, |xz| {
+                        world.ground_sample(xz, 0, true, false, false)
+                    })
+                })?
+                else {
+                    return Ok(false);
+                };
                 facing = slot;
             }
-            Ok(valid.is_some())
+            let mut position = point.position;
+            if custom {
+                let Some(sample) =
+                    depth::Depth::probe(world, [x, z], false, bounds()?, request.lot.depth)?
+                else {
+                    return Ok(false);
+                };
+                let Some(slot) = depth::orientation(facing, request.lot.facings, |slot| {
+                    sample.fits(world, slot)
+                })?
+                else {
+                    return Ok(false);
+                };
+                facing = slot;
+                position[1] = sample.water;
+            }
+            chosen.set((facing, position));
+            Ok(true)
         },
         || world.bridge_at(x, z),
         || roads.is_some_and(|data| data.on_road([x, z])),
         || roads.is_some_and(|data| data.on_sidewalk([x, z], true)),
-        |at| {
+        |_| {
+            let (facing, at) = chosen.get();
             if let Some([low, high]) = bounds()? {
-                if (high[0] - low[0]).max(high[2] - low[2]) > CLEARANCE {
-                    // Larger bounds require a rotated box test against each nearby shape.
-                    return Err(Unsupported);
+                if custom || (high[0] - low[0]).max(high[2] - low[2]) > CLEARANCE {
+                    return cache
+                        .bodies
+                        .get_or_init(|| {
+                            PlacementBodies::new(reader, subject.guid, &request.lot.ignored)
+                        })
+                        .occupied(at, [low, high], rotation(facing));
                 }
             }
             occupied(reader, &cache.extra, at)
         },
     )?;
-    if open && flags & (0x800 | 0x1000 | 0x2_0000) != 0 {
-        // Grass, soil and carpet constraints use a distinct surface query.
-        return Err(Unsupported);
-    }
-    Ok(open.then_some((point.position, facing as f32 * angle_step())))
+    let (facing, position) = chosen.get();
+    Ok(open.then_some(WorldPose {
+        pose: (position, facing as f32 * angle_step()),
+        ocean,
+    }))
 }
 
 struct WorldProbe {
-    pose: Option<Pose>,
+    pose: Option<WorldPose>,
     crossing: Option<(u64, [f32; 3])>,
+}
+
+pub(super) fn material(
+    handle: u32,
+    package: &oh_dbpf::Package,
+    flags: u32,
+    position: [f32; 3],
+    lot: bool,
+) -> Result<bool, Unsupported> {
+    let Some(filter) = Filter::from_options(flags) else {
+        return Ok(true);
+    };
+    let mut readers = READERS.lock().map_err(|_| Unsupported)?;
+    let reader = readers
+        .active
+        .as_mut()
+        .filter(|r| r.handle == handle)
+        .ok_or(Unsupported)?;
+    filter
+        .allows(reader, package, position, lot)
+        .map_err(|_| Unsupported)
 }
 
 /// Reacquire the current subject and lot after any rejected managed probe.
@@ -397,7 +464,8 @@ pub(super) fn find(
                 let y = world.ground_sample([x, z], 0, true, true, false)?;
                 let anchor = [x, y, z];
                 let pose = candidate(reader, &cache, subject, &world, &request, initial, anchor)?;
-                let crossing = if request.world_only {
+                // A crossing invokes plain lot placement with zero depth limits.
+                let crossing = if request.world_only || request.flags & depth::CUSTOM != 0 {
                     None
                 } else {
                     world
@@ -412,16 +480,31 @@ pub(super) fn find(
             Ok(None)
         },
         |probe| {
-            if let Some((position, angle)) = probe.pose {
-                if validate(position, angle)? {
-                    return Ok(probe.pose);
+            if let Some(WorldPose {
+                pose: (position, angle),
+                ocean,
+            }) = probe.pose
+            {
+                if material(handle, package, request.flags, position, false)?
+                    && validate(position, angle)?
+                {
+                    return Ok(Some((position, ocean.unwrap_or(angle))));
                 }
             }
             // Exhaust a lot at most once, then resume at the next world offset.
             // Its tile anchor uses the sampled ground, even for floating objects.
             if let Some((id, anchor)) = probe.crossing {
-                if let Some(search) = crossed_lot(&request, package, handle, id, anchor)? {
-                    return search.find(&request, package, handle, &mut validate);
+                let crossed = Request {
+                    lot: LotOptions {
+                        ignored: Vec::new(),
+                        has_ignored: false,
+                        depth: [0.; 2],
+                        ..request.lot
+                    },
+                    ..request
+                };
+                if let Some(search) = crossed_lot(&crossed, package, handle, id, anchor)? {
+                    return search.find(&crossed, package, handle, &mut validate);
                 }
             }
             Ok(None)

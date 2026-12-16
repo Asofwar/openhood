@@ -3,6 +3,8 @@
 use crate::route_plan::Unsupported;
 
 #[cfg(native_stubs)]
+mod depth;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod interop;
 mod lot;
@@ -14,7 +16,7 @@ mod platform;
 #[cfg(native_stubs)]
 mod subject;
 #[cfg(native_stubs)]
-pub(crate) use interop::find_good_location;
+pub(crate) use interop::{find_at_depth, find_good_location};
 #[cfg(native_stubs)]
 pub(crate) use platform::is_on_platform;
 #[cfg(native_stubs)]

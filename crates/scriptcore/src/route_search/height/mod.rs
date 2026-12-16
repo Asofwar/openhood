@@ -306,7 +306,7 @@ impl SavedSearchWorld<'_> {
     }
 
     /// Retain the first matching pond's identity for shoreline queries.
-    pub(super) fn pond_at(
+    pub(crate) fn pond_at(
         &self,
         x: f32,
         z: f32,

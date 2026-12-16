@@ -1,5 +1,6 @@
 //! Physical records queried by route goals while the reader is already borrowed.
 
+pub(super) mod placement;
 pub(super) mod visibility;
 
 use std::{cell::RefCell, cmp::Reverse, collections::HashMap};
@@ -124,7 +125,7 @@ struct Building {
 pub(crate) struct RouteScene {
     mask: u32,
     records: Vec<Record>,
-    unknown: Vec<(u64, i32, Point, f32)>,
+    unknown: Vec<(u64, u64, i32, Point, f32)>,
     lots: RefCell<HashMap<u64, Option<Building>>>,
     modes: RefCell<HashMap<Tgi, Option<u32>>>,
     levels: RefCell<HashMap<u64, i32>>,
@@ -332,11 +333,13 @@ impl Reader {
                     .get(&owner)
                     .and_then(|group| group.reach)
                     .unwrap_or(sight::UNSHAPED_REACH);
-                scene.unknown.push((lot, level, pose.position, reach));
+                scene
+                    .unknown
+                    .push((owner, lot, level, pose.position, reach));
             } else if let Some(transform) = object.transform {
                 scene
                     .unknown
-                    .push((lot, level, transform.position, sight::UNSHAPED_REACH));
+                    .push((owner, lot, level, transform.position, sight::UNSHAPED_REACH));
             }
         }
         indexed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
@@ -465,7 +468,7 @@ impl RouteScene {
             return Err(Unsupported);
         }
         let reached = best.as_ref().map_or(end, |hit| hit.point);
-        for &(lot, floor, at, reach) in &self.unknown {
+        for &(_, lot, floor, at, reach) in &self.unknown {
             if sight::segment_distance_squared([eye, reached], at) <= reach * reach
                 && (floor == i32::MAX || floor <= level(lot)?)
             {

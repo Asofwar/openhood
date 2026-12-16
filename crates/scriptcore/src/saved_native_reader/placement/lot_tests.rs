@@ -687,6 +687,32 @@ fn mismatched_anchor_and_unsupported_queries_have_different_outcomes() {
 }
 
 #[test]
+fn custom_depth_on_a_lot_tests_the_floor_and_keeps_its_height() {
+    with_lot(|package| {
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .routing
+            .as_mut()
+            .unwrap()
+            .sea_level = Some(6.);
+        let place = |range| {
+            let mut query = request();
+            query.start = [1., 5., 1.];
+            query.radius = 0.;
+            query.flags = super::depth::CUSTOM;
+            query.lot.depth = range;
+            mounted::find(query, Some(package), |_, _| Ok(true))
+        };
+        assert_eq!(place([0., 1.]), Ok(None));
+        assert_eq!(place([1., 2.]), Ok(Some(([1.5, 5., 1.5], 0.))));
+    });
+}
+
+#[test]
 fn a_traversable_centre_can_still_block_the_placement_outline() {
     with_lot(|package| {
         let search = |flags| {

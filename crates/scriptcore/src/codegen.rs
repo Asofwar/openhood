@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_FindGoodLocationAtCustomDepth")
                     | ("ScriptCore.World", "World_FindPointsOnRoofs")
                     | ("ScriptCore.World", "World_FindPointsOnRoofsAbove")
                     | ("ScriptCore.TaskControl", "TaskControl_GetTaskContext")
@@ -755,6 +756,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_FindGoodLocationAtCustomDepth") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), Scalar("i32"), Scalar("u32"), Scalar("u32"), Scalar("i32"), Scalar("i32"), Pointer, Pointer, Scalar("f32"), Scalar("f32"), Pointer, Pointer, Scalar("i8"), Scalar("i32"), Scalar("f32")], "unsafe { crate::saved_native_reader::placement::find_at_depth(_arg0, crate::native::read_vector3(_arg1.0), _arg2, _arg3, _arg4, _arg5, _arg6, _arg7, _arg8, _arg9, Some([_arg10, _arg11]), _arg12, _arg13, _arg14 != 0, _arg15, _arg16) }"),
             ("ScriptCore.CASUtils", "CASUtils_CASCameraModeImpl") => (Void, &[Scalar("i8")], "crate::saved_native_reader::camera::cas::mode(_arg0 != 0);"),
             ("ScriptCore.CASUtils", "CASUtils_SetCameraOffsetImpl") => (Void, &[Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::camera::cas::offset([_arg0, _arg1, _arg2]);"),
             ("ScriptCore.CASUtils", "CASUtils_SetCameraPoseImpl") => (Scalar("f32"), &[Scalar("u32"), Scalar("u32"), Scalar("f32"), Scalar("f32"), Scalar("u32")], "crate::saved_native_reader::camera::cas::pose([_arg0, _arg1], _arg2, _arg3, _arg4)"),

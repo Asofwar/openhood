@@ -160,6 +160,51 @@ fn mounted_rider_exits_the_occupied_capsule_before_validation() {
 
 #[cfg(native_stubs)]
 #[test]
+fn custom_depth_uses_the_water_plane_and_excludes_only_the_requested_bodies() {
+    use crate::saved_native_reader::READERS;
+    with_rider(true, |package| {
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .routing
+            .as_mut()
+            .unwrap()
+            .sea_level = Some(2.);
+        let place = |range, ignored: &[u64]| {
+            let request = mounted::Request {
+                object: 7,
+                start: [5., -80., 5.],
+                direction: -1,
+                initial: -1,
+                flags: depth::CUSTOM | STREETS | SIDEWALKS,
+                lot: mounted::LotOptions {
+                    ignored: ignored.to_vec(),
+                    depth: range,
+                    ..Default::default()
+                },
+                world_only: true,
+                radius: 0.,
+            };
+            mounted::find(request, Some(package), |point, _| {
+                assert!(READERS.try_lock().is_ok());
+                assert_eq!(point, [5., 2., 5.]);
+                Ok(true)
+            })
+            .map(|hit| hit.map(|p| p.0))
+        };
+        // The rider's own capsule overlaps the proposed box. Owner 9 is
+        // a separate effect, invisible to sight queries but still physical.
+        assert_eq!(place([1., 1.25], &[8, (1u64 << 40) | 9]), Ok(None));
+        assert_eq!(place([0., 1.], &[8, 9]), Ok(None));
+        assert_eq!(place([1., 1.25], &[8, 9]), Ok(Some([5., 2., 5.])));
+    });
+}
+
+#[cfg(native_stubs)]
+#[test]
 fn placement_sees_unscripted_models_and_the_centres_of_effect_cubes() {
     assert_eq!(mounted_probes(true), [[4., 1., 6.], [6., 1., 6.]]);
 }

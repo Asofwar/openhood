@@ -9,10 +9,8 @@ use crate::{
     estimates::reciprocal,
     route_search::world_candidate::contours,
     saved_native_reader::{
-        index_node,
-        line_of_sight::{IndexItem, Shape},
-        record_within, rounding_margin, sight, sim_shape, IndexNode, QueryCandidates, RangeMatch,
-        Reader, INDEX_SIZE, QUERY_LOOKUP,
+        index_node, line_of_sight::IndexItem, sight, sim_shape, IndexNode, QueryCandidates,
+        RangeMatch, Reader, INDEX_SIZE, QUERY_LOOKUP,
     },
 };
 
@@ -174,7 +172,7 @@ impl<'a> Area<'a> {
                 None,
             ));
         };
-        let near = Self::touches_at(&body, exact, center, radius);
+        let near = body.touches_range(exact, center, radius);
         if near == Some(false) {
             return None;
         }
@@ -184,24 +182,7 @@ impl<'a> Area<'a> {
 
     #[cfg(test)]
     fn touches(&self, body: &IndexItem, exact: bool) -> Option<bool> {
-        Self::touches_at(body, exact, self.center, self.radius)
-    }
-
-    fn touches_at(body: &IndexItem, exact: bool, center: [f32; 3], radius: f32) -> Option<bool> {
-        let drop = match body.shape {
-            Shape::Capsule { half_height, .. } => -half_height,
-            Shape::Box { .. } => 0.,
-        };
-        let squared = radius * radius;
-        // Preserve the separately rounded cross term at a sphere tangency.
-        let cross = (f64::from(body.bound_squared * squared).sqrt() * 2.) as f32;
-        let limit = cross + (body.bound_squared + squared);
-        let margin = if exact {
-            0.
-        } else {
-            rounding_margin(body.center)
-        };
-        record_within(body.center, drop, center, limit, limit.sqrt(), margin)
+        body.touches_range(exact, self.center, self.radius)
     }
 
     fn includes(&self, reader: &Reader, guid: u64, expansion: f32) -> Option<bool> {

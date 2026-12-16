@@ -54,6 +54,50 @@ pub(crate) unsafe fn find_good_location(
     scale: i32,
     radius: f32,
 ) -> i8 {
+    unsafe {
+        find_at_depth(
+            object, start, direction, initial, facings, flags, room, platform, check, ignored,
+            None, point, angle, world_only, scale, radius,
+        )
+    }
+}
+
+/// The custom import additionally adapts the SAFEARRAY of ignored owners.
+/// The plain import retains its original unadapted array representation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn find_at_depth(
+    object: u64,
+    start: [f32; 3],
+    direction: i32,
+    initial: i32,
+    facings: u32,
+    flags: u32,
+    room: i32,
+    platform: i32,
+    check: *mut c_void,
+    ignored: *mut c_void,
+    depth: Option<[f32; 2]>,
+    point: *mut c_void,
+    angle: *mut c_void,
+    world_only: bool,
+    scale: i32,
+    radius: f32,
+) -> i8 {
+    let entry = if depth.is_some() {
+        "World_FindGoodLocationAtCustomDepth"
+    } else {
+        "World_FindGoodLocation"
+    };
+    let ids = if depth.is_some() {
+        // SAFETY: SlotNamesMarshaler provides a count and packed u64 owners.
+        let Some(ids) = (unsafe { crate::native::object_ids(ignored) }) else {
+            super::super::record_unimplemented(entry);
+            return 0;
+        };
+        ids.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let request = mounted::Request {
         object,
         start,
@@ -66,7 +110,9 @@ pub(crate) unsafe fn find_good_location(
             facings,
             room,
             platform,
-            has_ignored: !ignored.is_null(),
+            has_ignored: depth.is_none() && !ignored.is_null(),
+            ignored: ids,
+            depth: depth.unwrap_or_default(),
             scale,
         },
     };
@@ -84,7 +130,7 @@ pub(crate) unsafe fn find_good_location(
     match result {
         Ok(place) => unsafe { publish(place, point, angle) },
         Err(Unsupported) => {
-            super::super::record_unimplemented("World_FindGoodLocation");
+            super::super::record_unimplemented(entry);
             0
         }
     }

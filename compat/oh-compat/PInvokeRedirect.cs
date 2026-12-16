@@ -333,6 +333,8 @@ namespace OpenHood.Compat
                 AdjustArrayParameter(module, "ScriptCore.World", "World_CapturePhoto", 3, 1,
                     "Sims3.SimIFace.ObjectGuid[]", VariantType.None, typeof(PhotoBridge));
                 AdjustWeatherSettings(module);
+                AdjustArrayParameter(module, "ScriptCore.World", "World_FindGoodLocationAtCustomDepth", 17, 9,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustPlacementValidator(module);
                 foreach (var entry in aliases)
                 {
@@ -1604,10 +1606,12 @@ namespace OpenHood.Compat
             foreach (var method in world.Methods)
             {
                 var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
-                if (import == null || import.EntryPoint != "World_FindGoodLocation"
+                if (import == null || (import.EntryPoint != "World_FindGoodLocation"
+                    && import.EntryPoint != "World_FindGoodLocationAtCustomDepth")
                     || import.Module == null || !IsEngineImportModule(import.Module.Name))
                     continue;
-                var check = method.Parameters.Count == 15 ? method.Parameters[8] : null;
+                int count = import.EntryPoint == "World_FindGoodLocation" ? 15 : 17;
+                var check = method.Parameters.Count == count ? method.Parameters[8] : null;
                 if (check == null || check.ParameterType.FullName != "System.Delegate"
                     || check.MarshalInfo == null || check.MarshalInfo.NativeType != NativeType.IntF)
                     throw new InvalidOperationException("Unexpected placement validator ABI for " + method.FullName + ".");
