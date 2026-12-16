@@ -38,7 +38,7 @@ pub(super) fn header(out: &mut impl Write, format: &Format, frames: u32) -> Resu
     field("framerate", format.fps);
     field("videocodecid", if format.encoding.vp6() { 4. } else { 3. });
     if sound {
-        field("audiocodecid", 3.);
+        field("audiocodecid", if format.adpcm { 1. } else { 3. });
     }
     script.extend([0, 0, 9]);
     tag(out, 18, 0, &script)
@@ -74,16 +74,16 @@ pub(super) fn picture(size: [u32; 2], rgba: &[u8]) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub(super) fn append(out: &mut impl Write, ms: u32, picture: &[u8], pcm: &[u8]) -> Result<()> {
-    tag(out, 9, ms, picture)?;
-    if !pcm.is_empty() {
-        // Format 3 is little-endian stereo PCM, 16 bits at 44.1 kHz.
-        let mut audio = Vec::with_capacity(pcm.len() + 1);
-        audio.push(0x3f);
-        audio.extend(pcm);
-        tag(out, 8, ms, &audio)?;
-    }
-    Ok(())
+pub(super) fn append(out: &mut impl Write, ms: u32, picture: &[u8]) -> Result<()> {
+    tag(out, 9, ms, picture)
+}
+
+pub(super) fn sound(out: &mut impl Write, ms: u32, data: &[u8], adpcm: bool) -> Result<()> {
+    // 44.1 kHz stereo, 16 bits. Format 1 is Flash ADPCM and 3 is PCM LE.
+    let mut audio = Vec::with_capacity(data.len() + 1);
+    audio.push(if adpcm { 0x1f } else { 0x3f });
+    audio.extend(data);
+    tag(out, 8, ms, &audio)
 }
 
 fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {

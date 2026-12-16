@@ -1,5 +1,6 @@
 //! Streaming writers for the two containers accepted by the recording facade.
 //! Only a single compressed picture and the small AVI index survive each call.
+mod adpcm;
 mod avi;
 mod flv;
 mod vp6;
@@ -44,6 +45,7 @@ struct Format {
     encoding: Encoding,
     handler: [u8; 4],
     sample_rate: u32,
+    adpcm: bool,
 }
 
 impl Format {
@@ -83,6 +85,7 @@ impl Format {
 pub(super) struct Writer {
     format: Format,
     vp6: Option<vp6::Encoder>,
+    sound: adpcm::Encoder,
     index: Option<avi::Index>,
     frames: u32,
     previous: Vec<u8>,
@@ -97,6 +100,7 @@ impl Writer {
             size: profile.dimensions(source)?,
             fps: profile.fps,
             encoding: profile.encoding,
+            adpcm: profile.adpcm,
             handler: if profile.encoding == Encoding::Mjpeg {
                 *b"MJPG"
             } else {
@@ -124,6 +128,7 @@ impl Writer {
         Ok(Self {
             format,
             vp6,
+            sound: adpcm::Encoder::default(),
             index,
             frames: 0,
             previous: Vec::new(),
@@ -178,15 +183,17 @@ impl Writer {
                 Vec::new()
             };
             ensure!(pcm.len() == samples * 4, "incomplete stereo audio packet");
+            let timestamp = self.format.milliseconds(self.frames) as u32;
             if let Some(index) = &mut self.index {
-                index.append(out, self.format.encoding, sample, &pcm)?;
+                index.append(out, self.format.encoding, sample)?;
             } else {
-                flv::append(
-                    out,
-                    self.format.milliseconds(self.frames) as u32,
-                    sample,
-                    &pcm,
-                )?;
+                flv::append(out, timestamp, sample)?;
+            }
+            if self.format.adpcm {
+                self.sound.push(&pcm);
+                self.flush_blocks(out, false)?;
+            } else if !pcm.is_empty() {
+                self.audio_packet(out, timestamp, &pcm)?;
             }
             self.frames += 1;
         }
@@ -194,8 +201,25 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn finish(self, out: &mut (impl Write + Seek)) -> Result<()> {
+    fn audio_packet(&mut self, out: &mut impl Write, ms: u32, data: &[u8]) -> Result<()> {
+        if let Some(index) = &mut self.index {
+            index.sound(out, data)
+        } else {
+            flv::sound(out, ms, data, self.format.adpcm)
+        }
+    }
+
+    fn flush_blocks(&mut self, out: &mut impl Write, flush: bool) -> Result<()> {
+        while let Some((first, data)) = self.sound.next(self.format.encoding.flv(), flush) {
+            let ms = u32::try_from(first * 1000 / u64::from(self.format.sample_rate))?;
+            self.audio_packet(out, ms, &data)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, out: &mut (impl Write + Seek)) -> Result<()> {
         ensure!(self.frames > 0, "no video frames");
+        self.flush_blocks(out, true)?;
         if let Some(encoder) = self.vp6 {
             encoder.finish()?;
         }
@@ -233,13 +257,14 @@ mod tests {
             encoding: Encoding::Vp6Avi,
             handler: *b"VP62",
             sample_rate: 0,
+            adpcm: false,
         };
         let mut out = Cursor::new(Vec::new());
         // Minimal synthetic picture headers. These do not require an installed driver.
         let packet = [0, 2, 3, 4, 3, 4];
         let mut index = avi::Index::begin(&mut out, &format)?;
         for _ in 0..2 {
-            index.append(&mut out, format.encoding, &packet, &[])?;
+            index.append(&mut out, format.encoding, &packet)?;
         }
         index.finish(&mut out, &format, 2)?;
         assert_eq!(stream_info(out.get_ref()), Some(("avi", 64, 48, 25., 80)));
@@ -249,7 +274,7 @@ mod tests {
         let mut flash = Vec::new();
         flv::header(&mut flash, &format, 2)?;
         for ms in [0, 40] {
-            flv::append(&mut flash, ms, &[&[0x14, 0x12][..], &packet].concat(), &[])?;
+            flv::append(&mut flash, ms, &[&[0x14, 0x12][..], &packet].concat())?;
         }
         assert_eq!(stream_info(&flash), Some(("flv", 63, 46, 25., 80)));
         assert!(decode_video(&flash, 0).is_none());
@@ -264,12 +289,13 @@ mod tests {
             Encoding::Rgb32,
             Encoding::ScreenVideo,
         ] {
-            for audio in [true, false] {
+            for (audio, adpcm) in [(true, true), (true, false), (false, false)] {
                 let profile = Profile {
                     encoding,
                     size: [73, 69],
                     fps: 25.,
                     audio,
+                    adpcm,
                     bitrate: 0,
                 };
                 let mut out = Cursor::new(Vec::new());

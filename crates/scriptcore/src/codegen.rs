@@ -9160,6 +9160,44 @@ mod tests {
     }
 
     #[test]
+    fn recording_strings_wrap_only_original_results_in_native_variants() {
+        for (class, entry, method) in [
+            (
+                "ScriptCore.VideoRecorder",
+                "VideoRecorder_GetLastPath",
+                "crate::recording::path(false)",
+            ),
+            (
+                "ScriptCore.VideoRecorder",
+                "VideoRecorder_GetLastSnapshotPath",
+                "crate::recording::path(true)",
+            ),
+            (
+                "ScriptCore.AutomationUtils",
+                "Automation_GetNextScript",
+                "crate::automation::next_script()",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "ptr");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!(class);
+            declaration["arguments"] = json!([]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert_eq!(generated.aliases.len(), 1);
+            let (original, alias) = generated
+                .rust_source
+                .split_once(&format!(
+                    "#[export_name = {:?}]",
+                    generated.aliases[0].symbol
+                ))
+                .unwrap();
+            assert!(original.contains(&format!("crate::native::variant::take_wide({method})")));
+            assert!(alias.contains(method));
+            assert!(!alias.contains("crate::native::variant::take_wide"));
+        }
+    }
+
+    #[test]
     fn video_settings_use_separate_arrays_for_the_original_and_managed_alias() {
         let mut declaration = import(
             0x0600_0001,

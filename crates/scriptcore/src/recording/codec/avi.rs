@@ -1,5 +1,8 @@
-//! RIFF AVI 1.0 with a single indexed video stream and optional PCM stereo.
-use super::{Encoding, Format, Frame};
+//! RIFF AVI 1.0 with one indexed video stream and optional PCM/DVI stereo.
+use super::{
+    adpcm::{DVI_BYTES, DVI_SAMPLES},
+    Encoding, Format, Frame,
+};
 use anyhow::{ensure, Context, Result};
 use image::{
     codecs::jpeg::{JpegDecoder, JpegEncoder},
@@ -24,6 +27,12 @@ fn header(format: &Format, frames: u32, movi_len: u32, riff_len: u32) -> Result<
     let [width, height] = format.size;
     let rate = (format.fps * 1000.).round() as u32;
     let audio = format.sample_rate;
+    let (block, samples) = if format.adpcm {
+        (DVI_BYTES, DVI_SAMPLES)
+    } else {
+        (4, 1)
+    };
+    let bytes_per_second = audio * block / samples;
     let compressed = matches!(format.encoding, Encoding::Mjpeg | Encoding::Vp6Avi);
     let depth = if format.encoding == Encoding::Rgb32 {
         32
@@ -37,7 +46,7 @@ fn header(format: &Format, frames: u32, movi_len: u32, riff_len: u32) -> Result<
         &mut avih,
         &[
             (1_000_000. / format.fps).round() as u32,
-            (f64::from(buffer) * format.fps + f64::from(audio * 4)) as u32,
+            (f64::from(buffer) * format.fps + f64::from(bytes_per_second)) as u32,
             0,
             if audio == 0 { 0x10 } else { 0x110 },
             frames,
@@ -108,23 +117,33 @@ fn header(format: &Format, frames: u32, movi_len: u32, riff_len: u32) -> Result<
                 0,
                 0,
                 0,
-                4,
-                audio * 4,
+                block,
+                bytes_per_second,
                 0,
-                u32::try_from(format.samples(frames))?,
-                ((f64::from(audio) / format.fps).ceil() as u32) * 4,
+                u32::try_from(format.samples(frames).div_ceil(u64::from(samples)))?,
+                ((f64::from(audio) / format.fps).ceil() as u32).div_ceil(samples) * block,
                 u32::MAX,
-                4,
+                block,
                 0,
                 0,
             ],
         );
         chunk(&mut sound, b"strh", &info);
         let mut wave = Vec::new();
+        let (tag, bits) = if format.adpcm { (0x11, 4) } else { (1, 16) };
         words(
             &mut wave,
-            &[1 | (2 << 16), audio, audio * 4, 4 | (16 << 16)],
+            &[
+                tag | (2 << 16),
+                audio,
+                bytes_per_second,
+                block | (bits << 16),
+            ],
         );
+        if format.adpcm {
+            // WAVEFORMATEX.cbSize followed by IMAADPCMWAVEFORMAT.wSamplesPerBlock.
+            words(&mut wave, &[2 | DVI_SAMPLES << 16]);
+        }
         chunk(&mut sound, b"strf", &wave);
         chunk(&mut hdrl, b"LIST", &sound);
     }
@@ -187,7 +206,6 @@ impl Index {
         out: &mut impl Write,
         encoding: Encoding,
         picture: &[u8],
-        pcm: &[u8],
     ) -> Result<()> {
         self.packet(
             out,
@@ -197,11 +215,11 @@ impl Index {
                 b"00db"
             },
             picture,
-        )?;
-        if !pcm.is_empty() {
-            self.packet(out, b"01wb", pcm)?;
-        }
-        Ok(())
+        )
+    }
+
+    pub(super) fn sound(&mut self, out: &mut impl Write, data: &[u8]) -> Result<()> {
+        self.packet(out, b"01wb", data)
     }
 
     pub(super) fn finish(

@@ -84,19 +84,32 @@ pub(crate) fn enable() -> i8 {
         return 0;
     };
     if state.is_none() {
-        *state = Channel::open().ok();
+        match Channel::open() {
+            Ok(channel) => *state = Some(channel),
+            Err(error) => {
+                eprintln!("Cannot open local automation listener: {error}");
+                return 0;
+            }
+        }
     }
     let Some(channel) = state.as_mut() else {
         return 0;
     };
+    i8::from(wait_for_client(|| channel.connected(), std::thread::sleep))
+}
+
+fn wait_for_client(
+    mut accept: impl FnMut() -> io::Result<bool>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> bool {
     for attempt in 0..=10 {
-        match channel.connected() {
-            Ok(true) => return 1,
-            Ok(false) if attempt < 10 => std::thread::sleep(std::time::Duration::from_millis(10)),
+        match accept() {
+            Ok(true) => return true,
+            Ok(false) if attempt < 10 => wait(std::time::Duration::from_secs(1)),
             _ => break,
         }
     }
-    0
+    false
 }
 
 #[cfg(native_stubs)]
@@ -111,7 +124,8 @@ pub(crate) fn next_script() -> *mut std::ffi::c_void {
 fn receive(reader: &mut impl Read, pending: &mut Vec<u8>) -> io::Result<Option<String>> {
     if !pending.contains(&0) {
         let mut block = [0; 1024];
-        match reader.read(&mut block) {
+        let remaining = block.len().saturating_sub(pending.len());
+        match reader.read(&mut block[..remaining]) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => pending.extend_from_slice(&block[..n]),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
@@ -135,6 +149,15 @@ fn receive(reader: &mut impl Read, pending: &mut Vec<u8>) -> io::Result<Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabling_waits_at_most_ten_seconds_without_delaying_an_existing_connection() {
+        let mut elapsed = std::time::Duration::ZERO;
+        assert!(wait_for_client(|| Ok(true), |d| elapsed += d));
+        assert!(elapsed.is_zero());
+        assert!(!wait_for_client(|| Ok(false), |d| elapsed += d));
+        assert_eq!(elapsed, std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn script_reader_retains_split_utf8_and_separates_terminated_commands() {

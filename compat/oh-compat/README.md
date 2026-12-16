@@ -53,6 +53,11 @@ $sources = @(
 rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -target:library "-r:$cecil" "-out:$shim" @sources
 if ($LASTEXITCODE -ne 0) { throw 'oh-compat build failed' }
 
+$encoder = Join-Path $shimOut 'oh-vp6.exe'
+$encoderSource = (Resolve-Path -LiteralPath 'compat\oh-vp6\VideoEncoder.cs').Path
+rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -platform:x86 -target:exe "-out:$encoder" $encoderSource
+if ($LASTEXITCODE -ne 0) { throw 'oh-vp6 build failed' }
+
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
 foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PlacementValidator.Tests.cs', 'BootTrace.Tests.cs', 'UiEventBridge.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'TaskPassBudget.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'RouteLockBridge.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path

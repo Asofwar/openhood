@@ -78,6 +78,7 @@ pub(super) struct Profile {
     pub(super) fps: f64,
     pub(super) encoding: Encoding,
     pub(super) audio: bool,
+    pub(super) adpcm: bool,
     pub(super) bitrate: u32,
 }
 
@@ -163,8 +164,13 @@ impl Profile {
                 _ => anyhow::bail!("unknown video compression profile"),
             }
         };
-        let audio =
-            settings.0[5] != 0 && !field("audio").is_some_and(|s| s.eq_ignore_ascii_case("none"));
+        let audio_codec = field("audio").unwrap_or("pcm").to_ascii_lowercase();
+        let audio = settings.0[5] != 0 && audio_codec != "none";
+        let adpcm = audio && audio_codec == "adpcm";
+        ensure!(
+            !audio || adpcm || audio_codec == "pcm",
+            "unknown recording audio profile"
+        );
         let size = if settings.database() {
             [256, 256]
         } else {
@@ -183,6 +189,7 @@ impl Profile {
             fps,
             encoding,
             audio,
+            adpcm,
             bitrate,
         })
     }

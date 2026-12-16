@@ -162,17 +162,25 @@ pub(crate) fn settings() -> *mut std::ffi::c_void {
 #[cfg(native_stubs)]
 pub(crate) fn raw_settings() -> *mut std::ffi::c_void {
     let words = recorder().settings().0.map(|value| value as i32);
-    crate::native::safearray::allocate(&words).unwrap_or(std::ptr::null_mut())
+    crate::native::safearray::allocate(&words).unwrap_or_else(|error| {
+        eprintln!("Cannot allocate video settings: {error:#}");
+        std::ptr::null_mut()
+    })
+}
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+unsafe fn read_raw_settings(data: *mut std::ffi::c_void) -> Option<[u32; 8]> {
+    // SAFETY: the original export accepts a one-dimensional ULONG SAFEARRAY.
+    let words = (unsafe { crate::native::safearray::read::<u32>(data) })??;
+    words.try_into().ok()
 }
 
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn set_raw_settings(data: *mut std::ffi::c_void) {
-    // SAFETY: the original export accepts a one-dimensional ULONG SAFEARRAY.
-    let Some(Some(words)) = (unsafe { crate::native::safearray::read::<u32>(data) }) else {
-        return;
-    };
-    if let Ok(words) = words.try_into() {
+    // SAFETY: the caller retains ownership of the SAFEARRAY until return.
+    if let Some(words) = unsafe { read_raw_settings(data) } {
         apply_settings(words);
     }
 }
@@ -272,6 +280,29 @@ fn capture(paths: Vec<PathBuf>, sample: Option<movie::Sample>, frame: Option<Arc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(native_stubs)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn original_settings_use_signed_output_and_borrow_unsigned_input() {
+        use crate::native::safearray::{allocate, destroy, read};
+        let expected = recorder().settings().0.map(|v| v as i32);
+        let result = raw_settings();
+        let input = [2u32, 0, 1, 0, 30, 1, 0, 1];
+        let valid = allocate(&input).unwrap();
+        let short = allocate(&input[..7]).unwrap();
+        // SAFETY: the three separate arrays are live until explicitly released below.
+        unsafe {
+            assert_eq!(read::<i32>(result).unwrap().unwrap(), expected);
+            assert_eq!(read_raw_settings(result), None);
+            assert_eq!(read_raw_settings(short), None);
+            assert_eq!(read_raw_settings(valid), Some(input));
+            assert_eq!(read_raw_settings(valid), Some(input));
+            destroy(valid);
+            destroy(short);
+            destroy(result);
+        }
+    }
 
     #[test]
     fn window_requests_have_separate_frames_and_cannot_reuse_a_ticket() {
