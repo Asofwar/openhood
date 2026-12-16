@@ -107,6 +107,7 @@ pub(super) struct DrawableObject {
     pub(super) children: Vec<Option<Box<DrawableObject>>>,
     pub(super) glow: Option<u32>,
     pub(super) style: super::image_frame::DrawStyle,
+    pub(super) frame: Option<Box<super::frame_border::Border>>,
 }
 
 impl DrawableObject {
@@ -118,6 +119,7 @@ impl DrawableObject {
             children: Vec::new(),
             glow: None,
             style: super::image_frame::DrawStyle::default(),
+            frame: (class == super::frame_border::CLASS).then(Box::default),
         }
     }
 

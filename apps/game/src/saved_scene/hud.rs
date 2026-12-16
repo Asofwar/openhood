@@ -23,6 +23,7 @@ use oh_scriptcore::{
 mod bitmap;
 mod cursor;
 mod drawable;
+mod frame_border;
 mod geometry;
 mod heads;
 mod mouse;
@@ -407,6 +408,11 @@ impl Frame<'_> {
             };
             if key != Key::default() || layer.thumbnail_state == 3 {
                 self.draw_image(&painter, &plane, window.color, &layer, key, false)?;
+            } else if layer.class_id == frame_border::CLASS {
+                if let Some(mesh) = frame_border::draw(&plane, &layer, window.color) {
+                    painter.add(mesh);
+                    self.counts.fills += 1;
+                }
             } else if layer.class_id == drawable::DIALOG && layer.index == 0 {
                 let color = tint(layer.background_color, window.color);
                 if color.a() != 0 {

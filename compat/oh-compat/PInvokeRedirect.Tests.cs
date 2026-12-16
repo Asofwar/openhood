@@ -88,6 +88,7 @@ internal static class PInvokeRedirectTests
         CheckWideStringResult("UIManager", "UIManager_ComboBoxGetValueImpl", 2);
         CheckWideStringResult("UserToolUtils", "UserToolUtils_FeaturedItemGenericImpl", 9);
         CheckStorefrontArrays();
+        CheckWideStringResult("UIManager", "UIManager_GridGetCellTextValueImpl", 3);
         CheckWideStringResult("CASUtils", "CASUtils_FacialBlendGetNameImpl", 1);
         CheckWideStringResult("CASUtils", "CASUtils_SimOutfitGetPartPresetImpl", 2);
         CheckWideStringResult("DownloadContent", "DownloadContent_GetExportBinPackageNamesImpl", 0);

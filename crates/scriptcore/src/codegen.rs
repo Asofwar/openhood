@@ -750,6 +750,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UIManager", "UIManager_ToggleDebugLayoutNamesVisibleImpl") => (Void, &[], "crate::windows::debug_layout::toggle();"),
+            ("ScriptCore.UIManager", "UIManager_FrameDrawableGenericImpl") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::windows::frame_border::access(_arg0, _arg1, _arg2, _arg3)"),
             ("ScriptCore.CASUtils", "CASUtils_BuildSimForTCCImpl") => (Void, &[Scalar("u32")], "crate::resources::tcc::build(_arg0);"),
             ("ScriptCore.CASUtils", "CASUtils_GenerateLowResTexturesFromTCCImpl") => (Void, &[Pointer], "crate::resources::tcc::generate(_arg0);"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderResetAnimationImpl") => (Scalar("i8"), &[Scalar("u32")], "i8::from(crate::sim_builder::animation::reset(_arg0))"),

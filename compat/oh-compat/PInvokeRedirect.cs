@@ -1348,6 +1348,7 @@ namespace OpenHood.Compat
                 "EAText_GetTimeString");
             AdjustStringReturns(module, "ScriptCore.UIManager", 2,
                 "UIManager_GetStringPropertyImpl", "UIManager_ComboBoxGetValueImpl");
+            AdjustStringReturns(module, "ScriptCore.UIManager", 3, "UIManager_GridGetCellTextValueImpl");
             AdjustStringReturns(module, "ScriptCore.UIManager", 3, "UIManager_GetSaveGameMetadataImpl");
             AdjustStringReturns(module, "ScriptCore.UIManager", 6, "UIManager_GetWorldMetadataImpl");
             AdjustStringReturns(module, "ScriptCore.UIManager", 1, "UIManager_GetWorldNameMetadataImpl",

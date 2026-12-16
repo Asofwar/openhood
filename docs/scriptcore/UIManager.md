@@ -1,5 +1,7 @@
 # ScriptCore.UIManager
 
+См. также [управление окнами, модальность, текст сетки и отрисовка](UIManagerWindows.md).
+
 | Метод | Сигнатура |
 | --- | --- |
 | UIManager_InitUIHierarchyImpl | void() |

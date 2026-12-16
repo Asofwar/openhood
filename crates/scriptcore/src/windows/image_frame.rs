@@ -285,6 +285,28 @@ impl WindowRegistry {
                 object = child;
             }
             let class = object.class;
+            if let Some(frame) = object.frame.as_ref() {
+                let style = candidates(state)
+                    .iter()
+                    .map(|&i| frame.states[i])
+                    .find(|s| s.style != 0)
+                    .unwrap_or(frame.states[0]);
+                parts.push((
+                    component,
+                    UiImageV1 {
+                        drawable: object.handle.unwrap_or_default(),
+                        class_id: class,
+                        property: super::frame_border::STATES,
+                        index: style.style,
+                        state,
+                        color: style.color,
+                        background_color: frame.outline,
+                        scale_area: frame.width,
+                        ..UiImageV1::default()
+                    },
+                ));
+                continue;
+            }
             let style = &object.style;
             let field = |property, indices: &[usize]| self.field(object, property, indices, exists);
             let key = |property, indices: &[usize]| {
@@ -403,6 +425,10 @@ impl WindowRegistry {
                 Some((control, object))
             }
         }
+    }
+
+    pub(super) fn frame_border(&self, handle: u32) -> Option<&super::frame_border::Border> {
+        self.view(handle)?.1.frame.as_deref()
     }
 
     fn snapshot(&self, handle: u32, exists: &dyn Fn(&Tgi) -> bool) -> Option<Snapshot> {

@@ -5,7 +5,9 @@ pub(crate) mod combo;
 mod cursor;
 mod custom;
 pub(crate) mod cycling;
+pub(crate) mod debug_layout;
 mod effects;
+pub(crate) mod frame_border;
 pub(crate) mod grid;
 mod hud;
 mod image_frame;
@@ -699,6 +701,7 @@ struct WindowRegistry {
     /// Shared by every grid in this UI manager, including reentrant calls.
     grid_layout_depth: u8,
     grid_text: grid::cell_text::Tables,
+    debug_names: debug_layout::Names,
     cursor: cursor::Manager,
     input: input::Input,
     /// Active modal last. This is a routing stack, not window ownership.
@@ -737,6 +740,7 @@ impl WindowRegistry {
             factories: BTreeSet::new(),
             grid_layout_depth: 0,
             grid_text: BTreeMap::new(),
+            debug_names: debug_layout::Names::default(),
             cursor: cursor::Manager::default(),
             input: input::Input::default(),
             modals: Vec::new(),
@@ -914,6 +918,9 @@ impl WindowRegistry {
     }
 
     fn rect_field(&self, handle: u32, property: u32) -> Option<[f32; 4]> {
+        if property == frame_border::WIDTH {
+            return Some(self.frame_border(handle)?.width);
+        }
         if let Some(PropertyValue::Rect(rect)) = self.effects.read(handle, property) {
             return Some(rect);
         }
@@ -1169,6 +1176,7 @@ impl WindowRegistry {
             if let Some(mut window) = self.windows.remove(&handle) {
                 self.modals.retain(|&h| h != handle);
                 self.grid_text.remove(&handle);
+                self.debug_names.forget(handle);
                 self.ticks.remove(&window);
                 self.release_anchor(handle);
                 self.release_window_effects(handle, &window);
@@ -1400,6 +1408,7 @@ enum LayoutStep {
 
 #[derive(Debug, Default)]
 struct LayoutGraph {
+    source: debug_layout::Source,
     steps: Vec<LayoutStep>,
     nodes: usize,
     /// Objects directly under the graph, in document order.
@@ -1453,6 +1462,8 @@ enum Frame {
     Drawable(Box<DrawableObject>),
     DrawableChildren(Vec<Option<Box<DrawableObject>>>),
     DrawableColors(Vec<String>),
+    FrameStyles(Vec<frame_border::State>),
+    FrameStyle(frame_border::State),
     /// An image array of a drawable object and the elements read so far.
     DrawableImages {
         property: u32,
@@ -1515,6 +1526,9 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                             "expected a layout graph"
                         );
                         found_graph = true;
+                        graph.source.name = attribute(tag, b"name")?
+                            .and_then(|v| String::from_utf8(v).ok())
+                            .filter(|name| !name.trim().is_empty());
                         Frame::Graph
                     }
                     Some(Frame::Graph) if object => {
@@ -1553,6 +1567,21 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                             }
                             _ => Frame::Skip,
                         }
+                    }
+                    Some(Frame::FrameStyles(states)) if tag.name().as_ref() == b"struct" => {
+                        ensure!(states.len() < 8, "too many border states");
+                        Frame::FrameStyle(frame_border::State::default())
+                    }
+                    Some(Frame::FrameStyle(state)) if tag.name().as_ref() == b"prop" => {
+                        let id = attribute(tag, b"propid")?.as_deref().and_then(number);
+                        if let Some(value) = attribute(tag, b"value")?.as_deref().and_then(number) {
+                            match id {
+                                Some(1) => state.style = value,
+                                Some(2) => state.color = value,
+                                _ => {}
+                            }
+                        }
+                        Frame::Skip
                     }
                     Some(Frame::Borders { .. } | Frame::ProcedureValues { .. })
                         if tag.name().as_ref() == b"struct" =>
@@ -1608,13 +1637,28 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                         let property = attribute(tag, b"propid")?.as_deref().and_then(number);
                         let kind = attribute(tag, b"type")?;
                         match (property, kind.as_deref()) {
-                            (Some(property @ image_frame::SCALE_AREA), Some(b"struct")) if open => {
-                                Frame::Borders {
-                                    node: None,
-                                    property,
-                                    sides: [None; 4],
-                                }
+                            (Some(frame_border::STATES), Some(b"struct"))
+                                if open && drawable.frame.is_some() =>
+                            {
+                                Frame::FrameStyles(Vec::new())
                             }
+                            (Some(frame_border::OUTLINE), _) if drawable.frame.is_some() => {
+                                if let (Some(frame), Some(value)) = (
+                                    drawable.frame.as_mut(),
+                                    attribute(tag, b"value")?.as_deref().and_then(number),
+                                ) {
+                                    frame.outline = value;
+                                }
+                                Frame::Skip
+                            }
+                            (
+                                Some(property @ (image_frame::SCALE_AREA | frame_border::WIDTH)),
+                                Some(b"struct"),
+                            ) if open => Frame::Borders {
+                                node: None,
+                                property,
+                                sides: [None; 4],
+                            },
                             (Some(image_frame::STATE_COLORS), Some(b"uint32"))
                                 if drawable.class == image_frame::ICON && open =>
                             {
@@ -1816,6 +1860,18 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                         drawable.images.insert(property, slots);
                     }
                 }
+                Some(Frame::FrameStyle(state)) => {
+                    if let Some(Frame::FrameStyles(states)) = frames.last_mut() {
+                        states.push(state);
+                    }
+                }
+                Some(Frame::FrameStyles(states)) => {
+                    if let Some(Frame::Drawable(object)) = frames.last_mut() {
+                        if let Some(frame) = object.frame.as_mut() {
+                            frame.states[..states.len()].copy_from_slice(&states);
+                        }
+                    }
+                }
                 Some(Frame::DrawableColors(values)) => {
                     if let Some(Frame::Drawable(drawable)) = frames.last_mut() {
                         ensure!(values.len() <= 8, "too many icon state colors");
@@ -1839,11 +1895,20 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                     value: PropertyValue::Rect([left, top, right, bottom]),
                 }),
                 Some(Frame::Borders {
-                    node: None, sides, ..
+                    node: None,
+                    property,
+                    sides,
                 }) => {
                     if let Some(Frame::Drawable(drawable)) = frames.last_mut() {
-                        drawable.style.area =
-                            sides.map(|n| n.filter(|v| v.is_finite()).unwrap_or_default());
+                        if property == frame_border::WIDTH {
+                            if let Some(frame) = drawable.frame.as_mut() {
+                                frame.width =
+                                    sides.map(|v| v.filter(|n| n.is_finite()).unwrap_or(1.));
+                            }
+                        } else {
+                            drawable.style.area =
+                                sides.map(|n| n.filter(|v| v.is_finite()).unwrap_or_default());
+                        }
                     }
                 }
                 Some(_) => {}
@@ -2134,6 +2199,14 @@ fn build_layout(
         top,
         parent,
     })?;
+    if graph.source.name.is_some() || graph.source.key.is_some() {
+        let mut r = lock(windows);
+        for &node in &graph.top {
+            r.debug_names
+                .sources
+                .insert(handles[node], graph.source.clone());
+        }
+    }
     for &node in &graph.top {
         if lock(windows).proxy(handles[node]) {
             events(load_event(LOAD_EVENT, handles[node]));
@@ -2936,6 +3009,9 @@ pub(crate) fn uint32_property(handle: u32, property: u32) -> Option<u32> {
 }
 
 fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option<u32> {
+    if property == frame_border::OUTLINE {
+        return Some(registry.frame_border(handle)?.outline);
+    }
     if registry.effects.class_id(handle).is_some() {
         return match registry.effects.read(handle, property) {
             Some(field) => field.word(),
@@ -3235,6 +3311,16 @@ fn set_uint32_with(
         return false;
     }
     let mut registry = lock(windows);
+    if property == frame_border::OUTLINE {
+        let Some(frame) = registry
+            .drawable_object(handle)
+            .and_then(|d| d.frame.as_mut())
+        else {
+            return false;
+        };
+        frame.outline = value;
+        return true;
+    }
     let Some(window) = registry.windows.get_mut(&handle) else {
         return registry
             .effects
@@ -3348,6 +3434,17 @@ fn set_rect_float_with(
 ) -> bool {
     if handle == MAIN_WINDOW {
         return false;
+    }
+    if property == frame_border::WIDTH {
+        let mut r = lock(windows);
+        let Some(frame) = r.drawable_object(handle).and_then(|d| d.frame.as_mut()) else {
+            return false;
+        };
+        if !rect.iter().all(|n| n.is_finite()) {
+            return false;
+        }
+        frame.width = rect;
+        return true;
     }
     if property != AREA_PROPERTY {
         if let Some(result) =
@@ -3651,7 +3748,9 @@ fn installed_layout(instance: u64, group: u32, type_id: u32) -> Option<LayoutGra
         instance,
     };
     let bytes = crate::resources::installed_bytes(key).ok()??;
-    parse_layout(&bytes).ok()
+    let mut graph = parse_layout(&bytes).ok()?;
+    graph.source.key = Some(key);
+    Some(graph)
 }
 
 fn load_layout(instance: u64, group: u32, type_id: u32, parent: Option<u32>) -> u32 {

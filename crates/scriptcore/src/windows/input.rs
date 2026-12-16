@@ -196,6 +196,17 @@ impl Router<'_> {
                 third: input.modifiers,
                 area: [x, y, 0., 0.],
             };
+            if input.kind == UP && lock(self.windows).debug_names.is_label(window) {
+                grid::change_flag(
+                    self.windows,
+                    &|e| {
+                        self.script(e);
+                    },
+                    window,
+                    1,
+                    false,
+                );
+            }
             if self.handled(event) || self.button(window, input.kind) || self.combo_control(event) {
                 return;
             }
