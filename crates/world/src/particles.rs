@@ -16,6 +16,8 @@ pub struct RibbonQuad {
 
 /// One resolved particle instance and its original draw descriptor.
 pub struct ParticleDrawable<'a> {
+    /// Native sprite batch discriminator (integer parameter 6). The default is -1.
+    pub batch_id: i32,
     /// Parameter set on the emitter. Trails carry no override selector.
     pub override_set: Option<u8>,
     /// The emitter's world-space bounds centre, shared by every sprite in its draw.
@@ -41,6 +43,7 @@ pub struct ParticleDrawable<'a> {
 }
 
 /// Scene-wide Swarm random stream. Zero requests the platform seed at first use.
+#[derive(Clone)]
 pub struct ParticleRandom(u32);
 
 impl ParticleRandom {
@@ -59,6 +62,13 @@ impl ParticleRandom {
     /// One draw in `[0, 1)` from the shared stream.
     pub fn unit(&mut self) -> f64 {
         self.next()
+    }
+
+    /// Beam vertex noise reads a signed sample before advancing its private stream.
+    pub fn signed(&mut self) -> f32 {
+        let value = (self.0 as i32) as f32 / 2_147_483_648.;
+        self.next();
+        value
     }
 
     /// TS3W 1.67.2 draws a value between the bounds in double precision

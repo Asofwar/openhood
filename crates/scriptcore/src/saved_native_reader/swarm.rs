@@ -10,15 +10,18 @@ use oh_world::{
     particles::{ParticlePose, ParticleRandom},
 };
 pub(super) mod attachment;
+mod beam;
 mod emitter;
 mod graph;
 #[cfg(test)]
 mod installed_slots;
 mod meta;
+mod model;
 pub(crate) mod parameters;
 mod ribbon;
 mod sequence;
 mod surface;
+pub(crate) mod target;
 pub(crate) mod textures;
 mod trace;
 
@@ -308,6 +311,7 @@ pub(super) struct Scene {
     instances: BTreeMap<u64, Instance>,
     textures: BTreeMap<u64, textures::Overrides>,
     parameters: BTreeMap<u64, parameters::Block>,
+    targets: BTreeMap<u64, target::Target>,
     failed_starts: HashMap<u64, String>,
     sources: Sources,
     buildings: HashMap<u64, Option<Arc<surface::Building>>>,
@@ -424,6 +428,9 @@ impl Scene {
                     if let Some(block) = self.parameters.get(&guid) {
                         block.apply(&mut runtime);
                     }
+                    if let Some(frame) = self.targets.get(&guid).and_then(|target| target.frame) {
+                        runtime.set_target(frame);
+                    }
                     slot.insert(Instance {
                         runtime,
                         attachment: None,
@@ -500,6 +507,7 @@ impl Scene {
         self.failed_starts.remove(&guid);
         self.textures.remove(&guid);
         self.parameters.remove(&guid);
+        self.targets.remove(&guid);
     }
 
     pub(super) fn advance(
@@ -545,6 +553,7 @@ impl Scene {
             if !keep {
                 self.textures.remove(&guid);
                 self.parameters.remove(&guid);
+                self.targets.remove(&guid);
             }
             keep
         });
@@ -600,7 +609,7 @@ pub extern "C" fn openhood_visit_particle_frame_v5(
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(sprite) = sprite else { return -1 };
-    visit_combined(|packet, _| sprite(context, packet), model, context)
+    visit_combined(|packet, _, _| sprite(context, packet), model, context)
 }
 
 #[allow(unsafe_code)]
@@ -612,23 +621,33 @@ pub extern "C" fn openhood_visit_particle_frame_v6(
 ) -> isize {
     let Some(sprite) = sprite else { return -1 };
     visit_combined(
-        |packet, image| {
-            let descriptor = image.map(textures::Image::packet);
-            sprite(
-                context,
-                packet,
-                descriptor
-                    .as_ref()
-                    .map_or(std::ptr::null(), std::ptr::from_ref),
-            );
-        },
+        |packet, image, _| sprite(context, packet, image),
+        model,
+        context,
+    )
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v7(
+    sprite: Option<crate::particle_frame::ParticleVisitorV6>,
+    model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(sprite) = sprite else { return -1 };
+    visit_combined(
+        |packet, image, batch| sprite(context, packet, image, batch),
         model,
         context,
     )
 }
 
 fn visit_combined(
-    sprite: impl Fn(&crate::particle_frame::ParticlePacketV4, Option<&textures::Image>),
+    sprite: impl Fn(
+        &crate::particle_frame::ParticlePacketV4,
+        *const crate::particle_frame::ParticleImageV1,
+        i32,
+    ),
     model: Option<crate::particle_frame::TimedModelVisitorV1>,
     context: *mut std::ffi::c_void,
 ) -> isize {
@@ -640,8 +659,12 @@ fn visit_combined(
     for packet in &models {
         model(context, packet, seconds);
     }
-    for (packet, _, _, image) in &sprites {
-        sprite(packet, image.as_deref());
+    for (packet, _, _, image, batch) in &sprites {
+        let descriptor = image.as_deref().map(textures::Image::packet);
+        let image = descriptor
+            .as_ref()
+            .map_or(std::ptr::null(), std::ptr::from_ref);
+        sprite(packet, image, *batch);
     }
     if incomplete {
         -2
@@ -712,6 +735,7 @@ type SpritePackets = Vec<(
     Arc<oh_assets::swarm::LoadedParticleEffect>,
     DrawOrder,
     Option<Arc<textures::Image>>,
+    i32,
 )>;
 
 /// A stable copy of the current frame's sprites and model particles, and
@@ -843,7 +867,16 @@ fn particle_frame() -> Option<(
                         particle.sort_center,
                         reader.particle_scene.view?.eye,
                     ),
-                    overrides.and_then(|state| state.lookup(particle.override_set?)),
+                    overrides.and_then(|state| {
+                        let set = particle.override_set?;
+                        // Of the strip components, only beams have a selector.
+                        if particle.ribbon.is_some() {
+                            state.lookup_beam(set)
+                        } else {
+                            state.lookup(set)
+                        }
+                    }),
+                    particle.batch_id,
                 ));
             }
         }
@@ -858,7 +891,7 @@ fn particle_frame() -> Option<(
     if let Some(groups) = groups {
         trace::report(groups);
     }
-    snapshot.sort_by_key(|(_, _, order, _)| *order);
+    snapshot.sort_by_key(|(_, _, order, ..)| *order);
     Some((snapshot, models, incomplete))
 }
 
@@ -1134,6 +1167,22 @@ mod tests {
         }
         ensure!(
             openhood_visit_particle_frame_v6(Some(sprite_v6), Some(no_models), ctx) == count && ok
+        );
+        ensure!(parameters::integers(guid, 6, Some(Some(vec![-27]))) == 1);
+        #[allow(unsafe_code)]
+        extern "C" fn sprite_v7(
+            context: *mut std::ffi::c_void,
+            packet: *const crate::particle_frame::ParticlePacketV4,
+            image: *const crate::particle_frame::ParticleImageV1,
+            batch_id: i32,
+        ) {
+            sprite_v6(context, packet, image);
+            // SAFETY: the synchronous visitor still owns the test flag.
+            let ok = unsafe { &mut *context.cast::<bool>() };
+            *ok &= batch_id == -27;
+        }
+        ensure!(
+            openhood_visit_particle_frame_v7(Some(sprite_v7), Some(no_models), ctx) == count && ok
         );
         ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == count && ok);
         ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);

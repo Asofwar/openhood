@@ -50,8 +50,12 @@ pub struct ParticleEffect {
     pub metaparticles: Vec<Metaparticle>,
     /// Graph-wide sequence records, addressed by `CommandTarget::Sequence`.
     pub sequences: Vec<Sequence>,
+    /// Model instances attached to the visual transform, independent of emitters.
+    pub models: Vec<Model>,
     /// Trail descriptors referenced by this visual and its nested commands.
     pub ribbons: Vec<Ribbon>,
+    /// Kind 15 strips between the source and a separately positioned target.
+    pub beams: Vec<Sprite>,
 }
 
 /// An authored instance of a particle emitter.
@@ -106,7 +110,9 @@ pub enum CommandTarget {
     Visual(usize),
     Metaparticle(usize),
     Sequence(usize),
+    Model(usize),
     Ribbon(usize),
+    Beam(usize),
 }
 
 /// A complete child visual with independent LOD and clock inputs.
@@ -203,7 +209,9 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
     let mut sounds = Vec::new();
     let mut metaparticles = Vec::new();
     let mut sequences = Vec::new();
+    let mut models = Vec::new();
     let mut ribbons = Vec::new();
+    let mut beams = Vec::new();
     let mut particle_version = None;
     let mut sound_version = None;
     loop {
@@ -247,8 +255,14 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
             if kind == 4 {
                 sequences.push(&input[start..reader.offset]);
             }
+            if kind == 8 {
+                models.push(&input[start..reader.offset]);
+            }
             if kind == 14 {
                 ribbons.push(&input[start..reader.offset]);
+            }
+            if kind == 15 {
+                beams.push(&input[start..reader.offset]);
             }
         }
     }
@@ -299,18 +313,24 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
         visual_rows: &visuals,
         meta_rows: &metaparticles,
         sequence_rows: &sequences,
+        model_rows: &models,
         ribbon_rows: &ribbons,
+        beam_rows: &beams,
         emitters: Vec::new(),
         sounds: Vec::new(),
         subvisuals: Vec::new(),
         metaparticles: Vec::new(),
         sequences: Vec::new(),
+        models: Vec::new(),
         ribbons: Vec::new(),
+        beams: Vec::new(),
         particle_indices: HashMap::new(),
         sound_indices: HashMap::new(),
         meta_indices: HashMap::new(),
         sequence_indices: HashMap::new(),
+        model_indices: HashMap::new(),
         ribbon_indices: HashMap::new(),
+        beam_indices: HashMap::new(),
         visual_indices: HashMap::new(),
         visiting: HashSet::new(),
     }
@@ -555,18 +575,24 @@ struct VisualGraphReader<'a> {
     visual_rows: &'a [&'a [u8]],
     meta_rows: &'a [&'a [u8]],
     sequence_rows: &'a [&'a [u8]],
+    model_rows: &'a [&'a [u8]],
     ribbon_rows: &'a [&'a [u8]],
+    beam_rows: &'a [&'a [u8]],
     emitters: Vec<ParticleRecord>,
     sounds: Vec<SoundEffect>,
     subvisuals: Vec<VisualNode>,
     metaparticles: Vec<Metaparticle>,
     sequences: Vec<Sequence>,
+    models: Vec<Model>,
     ribbons: Vec<Ribbon>,
+    beams: Vec<Sprite>,
     particle_indices: HashMap<usize, usize>,
     sound_indices: HashMap<usize, usize>,
     meta_indices: HashMap<usize, usize>,
     sequence_indices: HashMap<usize, usize>,
+    model_indices: HashMap<usize, usize>,
     ribbon_indices: HashMap<usize, usize>,
+    beam_indices: HashMap<usize, usize>,
     visual_indices: HashMap<usize, usize>,
     visiting: HashSet<usize>,
 }
@@ -601,7 +627,9 @@ impl VisualGraphReader<'_> {
             subvisuals: self.subvisuals,
             metaparticles: self.metaparticles,
             sequences: self.sequences,
+            models: self.models,
             ribbons: self.ribbons,
+            beams: self.beams,
         })
     }
 
@@ -768,6 +796,24 @@ impl VisualGraphReader<'_> {
                 };
                 Ok(CommandTarget::Sequence(id))
             }
+            8 => {
+                let id = match self.model_indices.entry(index) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let data = self
+                            .model_rows
+                            .get(index)
+                            .ok_or(Error::Invalid("model index"))?;
+                        let Component::Model(row) = read_component(8, 1, data)? else {
+                            return Err(Error::Invalid("model row"));
+                        };
+                        let id = self.models.len();
+                        self.models.push(row);
+                        *entry.insert(id)
+                    }
+                };
+                Ok(CommandTarget::Model(id))
+            }
             14 => {
                 let id = match self.ribbon_indices.entry(index) {
                     Entry::Occupied(entry) => *entry.get(),
@@ -785,6 +831,24 @@ impl VisualGraphReader<'_> {
                     }
                 };
                 Ok(CommandTarget::Ribbon(id))
+            }
+            15 => {
+                let id = match self.beam_indices.entry(index) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let data = self
+                            .beam_rows
+                            .get(index)
+                            .ok_or(Error::Invalid("beam index"))?;
+                        let Component::Sprite(row) = read_component(15, 2, data)? else {
+                            return Err(Error::Invalid("beam row"));
+                        };
+                        let id = self.beams.len();
+                        self.beams.push(*row);
+                        *entry.insert(id)
+                    }
+                };
+                Ok(CommandTarget::Beam(id))
             }
             _ => Err(Error::Unsupported("selected visual component")),
         }

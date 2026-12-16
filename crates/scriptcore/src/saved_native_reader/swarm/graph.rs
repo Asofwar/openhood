@@ -6,7 +6,7 @@ use oh_audio::ObjectSounds;
 use oh_formats::swarm::{CommandTarget, ComponentPlacement, ParticleEffect, VisualCommand};
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
-use super::{emitter, meta, ribbon, sequence};
+use super::{beam, emitter, meta, model, ribbon, sequence};
 use crate::object_audio::{prepare_swarm_sound, PreparedSwarmSound, SwarmSoundInstance};
 
 /// What a visual graph needs from the scene that owns it.
@@ -59,7 +59,9 @@ enum Child {
         voice: Option<SwarmSoundInstance>,
     },
     Meta(Box<meta::Meta>),
+    Model(Box<model::Instance>),
     Ribbon(Box<ribbon::Trail>),
+    Beam(Box<beam::Beam>),
     Sequence(Box<sequence::Sequence>),
 }
 
@@ -99,6 +101,8 @@ struct Gate {
     distances: Arc<[f32]>,
     range: [u8; 2],
     scales: Vec<[f32; 3]>,
+    /// Parameter 257 supplies the two endpoints of the active distance band.
+    band: Option<[[f32; 3]; 2]>,
 }
 
 impl Gate {
@@ -122,15 +126,15 @@ impl Gate {
         let weight = ((distance - self.distances[lod - 1])
             / (self.distances[lod] - self.distances[lod - 1]))
             .clamp(0., 1.);
-        match self.scales.as_slice() {
-            [] => Some([1.; 3]),
-            [one] => Some(*one),
-            table => {
-                let a = table[lod - lo];
-                let b = table[lod - lo + 1];
-                Some(std::array::from_fn(|i| a[i] + weight * (b[i] - a[i])))
-            }
-        }
+        let [a, b] = match self.band {
+            Some(band) => band,
+            None => match self.scales.as_slice() {
+                [] => return Some([1.; 3]),
+                [one] => return Some(*one),
+                table => [table[lod - lo], table[lod - lo + 1]],
+            },
+        };
+        Some(std::array::from_fn(|i| a[i] + weight * (b[i] - a[i])))
     }
 }
 
@@ -232,6 +236,15 @@ impl Graph {
                             == std::mem::discriminant(&command.target),
                         "mixed command types in a Swarm state group"
                     );
+                    match command.target {
+                        CommandTarget::Particle(i) => {
+                            emitter::validate(&effect.emitters[i], placement)?
+                        }
+                        CommandTarget::Metaparticle(i) => {
+                            meta::validate(&effect.metaparticles[i], placement)?
+                        }
+                        _ => {}
+                    }
                     slots.push(command.target);
                     if last {
                         state_group = None;
@@ -255,6 +268,7 @@ impl Graph {
                 distances: distances.clone(),
                 range: placement.lod,
                 scales: placement.lod_scales.clone(),
+                band: None,
             });
             let frame;
             let child = match command.target {
@@ -327,11 +341,25 @@ impl Graph {
                             .with_context(|| format!("Swarm metaparticle {index}"))?,
                     ))
                 }
+                CommandTarget::Model(index) => {
+                    frame = compose(parent, local_frame(placement));
+                    Child::Model(Box::new(
+                        model::Instance::new(&effect.models[index], placement)
+                            .with_context(|| format!("Swarm model {index}"))?,
+                    ))
+                }
                 CommandTarget::Ribbon(index) => {
                     frame = compose(parent, local_frame(placement));
                     Child::Ribbon(Box::new(
                         ribbon::Trail::new(effect.clone(), index, placement)
                             .with_context(|| format!("Swarm ribbon {index}"))?,
+                    ))
+                }
+                CommandTarget::Beam(index) => {
+                    frame = compose(parent, local_frame(placement));
+                    Child::Beam(Box::new(
+                        beam::Beam::new(effect.clone(), index, placement)
+                            .with_context(|| format!("Swarm beam {index}"))?,
                     ))
                 }
                 CommandTarget::Sequence(index) => {
@@ -433,10 +461,22 @@ impl Graph {
             if !occurrence.accepts_parameters {
                 continue;
             }
+            if id == 257 {
+                if !matches!(occurrence.child, Child::Sound { .. } | Child::Sequence(_)) {
+                    if let (Some(gate), &[a, b, c, d, e, f, ..]) =
+                        (occurrence.gates.last_mut(), values)
+                    {
+                        gate.band = Some([[a, b, c], [d, e, f]]);
+                    }
+                }
+                continue;
+            }
             match &mut occurrence.child {
                 Child::Particles(e) => e.floats(id, values),
                 Child::Meta(m) => m.floats(id, values),
+                Child::Model(model) => model.floats(id, values),
                 Child::Ribbon(trail) => trail.floats(id, values),
+                Child::Beam(beam) => beam.floats(id, values),
                 Child::Sound { .. } | Child::Sequence(_) => {}
             }
         }
@@ -467,6 +507,7 @@ impl Graph {
                 match &mut occurrence.child {
                     Child::Particles(e) => e.integers(id, values),
                     Child::Meta(m) => m.integers(id, values),
+                    Child::Model(model) => model.integers(id, values),
                     _ => {}
                 }
             }
@@ -479,7 +520,9 @@ impl Graph {
             Child::Particles(emitter) => emitter.is_active(),
             Child::Sound { voice, .. } => voice.is_some(),
             Child::Meta(meta) => meta.is_active(),
+            Child::Model(model) => model.is_active(),
             Child::Ribbon(trail) => trail.is_active(),
+            Child::Beam(beam) => beam.is_active(),
             Child::Sequence(sequence) => sequence.is_active(),
         })
     }
@@ -498,6 +541,16 @@ impl Graph {
 
     pub(super) fn set_tint(&mut self, tint: [f32; 4]) {
         self.tint = tint;
+    }
+
+    /// The target follows the same hierarchy of visual placements as the
+    /// primary endpoint. Only beams read this additional transform.
+    pub(super) fn set_target(&mut self, frame: ParticlePose) {
+        for occurrence in &mut self.occurrences {
+            if let Child::Beam(beam) = &mut occurrence.child {
+                beam.set_target(compose(frame, occurrence.parent).map(|row| row[3]));
+            }
+        }
     }
 
     pub(super) fn set_particle_pose(&mut self, owner: ParticlePose, local: ParticlePose) {
@@ -570,6 +623,15 @@ impl Graph {
                 Child::Sequence(sequence) => {
                     sequence.advance(seconds, world, view, random, mixer, host)?;
                 }
+                Child::Model(model) => model.advance(world, occurrence.scales),
+                Child::Beam(beam) => beam.advance(
+                    seconds,
+                    pose,
+                    occurrence.parent,
+                    view,
+                    occurrence.scales,
+                    random,
+                ),
             }
             self.pass_on(index, Some(random));
         }
@@ -585,11 +647,20 @@ impl Graph {
     ) {
         let tint: [f32; 4] = std::array::from_fn(|i| tint[i] * self.tint[i]);
         for occurrence in &self.occurrences {
+            let visit = &mut |source: &'a Arc<LoadedParticleEffect>,
+                              mut particle: ParticleDrawable<'a>| {
+                if !occurrence.accepts_parameters {
+                    particle.override_set = None;
+                }
+                visit(source, particle);
+            };
             match &occurrence.child {
                 Child::Particles(emitter) => emitter.visit(&self.source, tint, visit),
                 Child::Sound { .. } => {}
                 Child::Meta(meta) => meta.visit(tint, visit),
+                Child::Model(model) => model.visit(&self.source, tint, visit),
                 Child::Ribbon(trail) => trail.visit(&self.source, tint, visit),
+                Child::Beam(beam) => beam.visit(&self.source, tint, visit),
                 Child::Sequence(sequence) => sequence.visit(tint, visit),
             }
         }
@@ -606,7 +677,9 @@ impl Occurrence {
         match &mut self.child {
             Child::Particles(emitter) => emitter.start(rng),
             Child::Meta(meta) => meta.start(rng),
+            Child::Model(model) => model.start(),
             Child::Ribbon(trail) => trail.start(rng),
+            Child::Beam(beam) => beam.start(),
             Child::Sequence(sequence) => sequence.start(),
             Child::Sound { prepared, voice } if voice.is_none() => {
                 let world = compose(pose.context("unresolved Swarm sound pose")?, self.parent);
@@ -636,7 +709,9 @@ impl Occurrence {
                 }
             }
             Child::Meta(meta) => meta.stop(mode, mixer),
+            Child::Model(model) => model.stop(),
             Child::Ribbon(trail) => trail.stop(),
+            Child::Beam(beam) => beam.stop(mode),
             Child::Sequence(sequence) => sequence.stop(mode, mixer),
         }
     }
@@ -815,6 +890,7 @@ pub(super) mod tests {
             distances: Arc::from([10., 40., 120., 200.]),
             range: [1, 3],
             scales: vec![[1.; 3], [0.5, 1., 1.5], [0., 1., 2.]],
+            band: None,
         };
         assert_eq!(gate.sample(IDENTITY, [25., 0., 0.]), Some([0.75, 1., 1.25]));
         assert_eq!(gate.sample(IDENTITY, [40., 0., 0.]), Some([0.5, 1., 1.5]));
@@ -830,6 +906,7 @@ pub(super) mod tests {
             distances: Arc::from(MANAGER_LOD_DISTANCES),
             range: [1, 2],
             scales: vec![[1.; 3], [0.; 3]],
+            band: None,
         };
         assert_eq!(gate.sample(IDENTITY, [50., 0., 0.]), Some([0.5; 3]));
         assert!(gate.sample(IDENTITY, [99.9, 0., 0.]).is_some());
@@ -1165,7 +1242,10 @@ pub(super) mod tests {
         let mut placement = super::super::meta::tests::placement();
         placement.flags = PLACEMENT_UNREAD;
         assert!(ensure_neutral_modifiers(&placement).is_ok());
-        for flags in [1 << 1, 1 << 3, 1 << 5] {
+        // Bit five suppresses the forwarding of parameters independently of transforms.
+        placement.flags = 1 << 5;
+        assert!(ensure_neutral_modifiers(&placement).is_ok());
+        for flags in [1 << 1, 1 << 3] {
             placement.flags = flags;
             assert!(ensure_neutral_modifiers(&placement).is_err(), "{flags:#x}");
         }

@@ -286,6 +286,7 @@ fn check_pick_masks(
     };
     let mask = |key, height, alpha, uv| ParticleSprite {
         key,
+        batch_id: -1,
         position: [2., height, 2.],
         size: [0.5; 2],
         rotation: 0.25,

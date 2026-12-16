@@ -56,6 +56,22 @@ fn source(ribbon: Ribbon) -> Arc<LoadedParticleEffect> {
 }
 
 #[test]
+fn explicit_world_points_replace_the_path_in_the_owner_frame() {
+    let mut history = History::default();
+    let mut owner = IDENTITY;
+    owner[0][3] = -3.;
+    let mut row = row();
+    row.flags |= EXPLICIT_POINTS;
+    history.replace(&row, &owner, &[3., 0., 0., 4., 2., 3.]);
+    assert_eq!(history.head, [0.; 3]);
+    assert_eq!(history.marks.len(), 2);
+    assert_eq!(history.sample(1).center, [-1., 3., 2.]);
+    assert!(history.full);
+    history.replace(&row, &owner, &[]);
+    assert!(history.marks.is_empty());
+}
+
+#[test]
 fn a_jump_inserts_one_sample_and_the_tail_is_bounded() {
     let mut history = History::default();
     let mut row = row();

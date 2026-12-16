@@ -137,6 +137,7 @@ impl Binding {
 pub(in crate::saved_native_reader) fn refresh(reader: &mut Reader) {
     if reader.particle_scene.view.is_some() {
         update(reader, None);
+        super::target::refresh(reader);
     }
 }
 
@@ -144,7 +145,34 @@ pub(in crate::saved_native_reader) fn refresh(reader: &mut Reader) {
 /// update. Supply the same pose to the graph (including its sound children)
 /// and transfer a new binding to the instance after the graph is built.
 pub(super) fn starting(reader: &mut Reader, guid: u64) -> Option<Box<Binding>> {
+    super::target::refresh_one(reader, guid);
     update(reader, Some(guid))
+}
+
+/// The second endpoint of a beam can be attached to a different Sim.
+/// Sample the same final pose, including outfit and LookAt adjustments.
+pub(super) fn target_joint(
+    reader: &Reader,
+    parent: u64,
+    rig: Tgi,
+    bone: u32,
+    cache: &mut Option<Box<Binding>>,
+) -> Option<ParticlePose> {
+    let tracks = reader.components.get(&parent)?.samples()?;
+    let model = sim_models::built_model(reader.handle, parent)?;
+    if !cache
+        .as_ref()
+        .is_some_and(|binding| binding.matches(parent, rig, &model))
+    {
+        *cache = Some(Box::new(Binding::load(parent, rig, &model).ok()?));
+    }
+    cache.as_mut()?.sample(
+        bone,
+        tracks,
+        reader.look_at.rotations(parent, model.frame_handle),
+        reader.look_at.translations(parent, model.frame_handle),
+        read,
+    )
 }
 
 fn update(reader: &mut Reader, starting: Option<u64>) -> Option<Box<Binding>> {

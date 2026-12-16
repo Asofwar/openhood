@@ -777,6 +777,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.VisualEffect", "Swarm_SetTargetObjectAndSlotOrBone") => (Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(12), Scalar("i32")], "crate::saved_native_reader::swarm::target::set(_arg0, _arg1, _arg2, crate::native::read_vector3(_arg3.0), _arg4 as u8 != 0)"),
             ("ScriptCore.World", "World_ObjectPlayVideo") => (Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("i8"), Scalar("u32")], "crate::saved_native_reader::scene_media::play_named(_arg0, unsafe { crate::native::effect_name(_arg1) }, _arg2 != 0, _arg3)"),
             ("ScriptCore.World", "World_ObjectPlayVideoFromKey") => (Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(16), Scalar("i8")], "crate::saved_native_reader::scene_media::play(_arg0, crate::resources::managed_key(_arg1.0), _arg2 != 0)"),
             ("ScriptCore.World", "World_ObjectStopVideo") => (Void, &[Scalar("u64")], "crate::saved_native_reader::scene_media::stop(_arg0)"),

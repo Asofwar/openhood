@@ -44,10 +44,14 @@ impl Image {
 
 #[derive(Default)]
 pub(super) struct Overrides {
-    // The first integer-parameter write fixes the number of four-word records.
+    // The first write fixes the width in words, including an incomplete tail.
     width: Option<usize>,
     textures: BTreeMap<u8, Arc<Image>>,
     thumbnails: BTreeMap<u8, Arc<Image>>,
+    // The beam reads a signed instance and an optional selector from the
+    // first two words of the same parameter. It does not read thumbnail slots.
+    beam: Option<(Option<u8>, Arc<Image>)>,
+    live_beams: BTreeMap<Option<u8>, Arc<Image>>,
     // A live emitter keeps its current binding when a write addresses only
     // other sets. New emitters instead read the latest parameter block.
     active: Option<BTreeMap<u8, Arc<Image>>>,
@@ -61,6 +65,13 @@ impl Overrides {
     }
 
     pub(super) fn set_words(&mut self, words: &[i32]) {
+        if words.is_empty()
+            || words.len() > usize::from(u16::MAX)
+            || *self.width.get_or_insert(words.len()) != words.len()
+        {
+            return;
+        }
+        self.bind_beam(words[0], words.get(1).copied());
         let refs: Vec<_> = words
             .chunks_exact(4)
             .map(|record| {
@@ -68,12 +79,14 @@ impl Overrides {
                 (key, record[2], record[3] as u32)
             })
             .collect();
-        if !refs.is_empty() {
-            self.update(&refs);
-        }
+        self.bind(&refs);
     }
 
     pub(super) fn start(&mut self) {
+        self.live_beams.clear();
+        if let Some((set, image)) = &self.beam {
+            self.live_beams.insert(*set, Arc::clone(image));
+        }
         let mut active = self.textures.clone();
         active.extend(
             self.thumbnails
@@ -84,9 +97,44 @@ impl Overrides {
     }
 
     fn update(&mut self, values: &[Reference]) {
-        if *self.width.get_or_insert(values.len()) != values.len() {
+        let width = 4 * values.len();
+        if *self.width.get_or_insert(width) != width {
             return;
         }
+        if let Some(&(instance, _, _)) = values.first() {
+            self.bind_beam(instance as i32, Some((instance >> 32) as i32));
+        }
+        self.bind(values);
+    }
+
+    fn bind_beam(&mut self, instance: i32, set: Option<i32>) {
+        let Ok(set) = set.map(u8::try_from).transpose() else {
+            self.beam = None;
+            return;
+        };
+        let image = Arc::new(Image::texture(i64::from(instance) as u64, 0));
+        if self.is_active() {
+            self.live_beams.insert(set, Arc::clone(&image));
+        }
+        self.beam = Some((set, image));
+    }
+
+    pub(super) fn lookup_beam(&self, set: u8) -> Option<Arc<Image>> {
+        let image = if self.is_active() {
+            self.live_beams
+                .get(&Some(set))
+                .or_else(|| self.live_beams.get(&None))?
+        } else {
+            let (selector, image) = self.beam.as_ref()?;
+            if selector.is_some_and(|s| s != set) {
+                return None;
+            }
+            image
+        };
+        (image.layer.key.instance != u64::MAX).then(|| Arc::clone(image))
+    }
+
+    fn bind(&mut self, values: &[Reference]) {
         let mut next = BTreeMap::new();
         for &(instance, set, group) in values {
             let Ok(set) = u8::try_from(set) else { continue };
@@ -178,9 +226,10 @@ pub(crate) fn headline(guid: u64, text: Option<Vec<u16>>) -> i8 {
     };
     // Font loading must not hold the active reader while it enters the VFS.
     let Some(bytes) = crate::windows::effect_headline(&String::from_utf16_lossy(&text)) else {
-        crate::saved_native_reader::record_initialization_stub(ENTRY);
         eprintln!("Swarm headline for {guid:#018X}: could not render the installed font");
-        return 1;
+        // The native result reports delivery even when the font manager
+        // cannot make a new image. Leave the prior binding in place.
+        return change(guid, ENTRY, |current, _| current == owner);
     };
     change(guid, ENTRY, |current, state| {
         if current != owner {
@@ -246,6 +295,16 @@ mod tests {
     }
 
     #[test]
+    fn generic_and_typed_texture_calls_share_one_word_width() {
+        let mut state = Overrides::default();
+        state.set_words(&[19, 0, 4, 8, 7]);
+        state.update(&[(23, 4, 9)]);
+        assert_eq!(key(&state, 4), Some((19, 8)));
+        state.set_words(&[21, 0, 4, 5, 1]);
+        assert_eq!(key(&state, 4), Some((21, 5)));
+    }
+
+    #[test]
     fn slot_numbers_are_signed_words_and_updates_keep_their_first_width() {
         let mut state = Overrides::default();
         state.update(&[(11, 258, 1)]);
@@ -262,6 +321,28 @@ mod tests {
         assert_eq!(key(&state, 2), Some((12, 3)));
         state.start();
         assert_eq!(key(&state, 2), None);
+    }
+
+    #[test]
+    fn beam_uses_one_signed_instance_and_the_second_word_as_selector() {
+        let mut all = Overrides::default();
+        all.set_words(&[-2]);
+        assert_eq!(all.lookup_beam(4).unwrap().layer.key.instance, u64::MAX - 1);
+        assert!(all.lookup(4).is_none());
+        all.start();
+        all.set_words(&[-1]);
+        assert!(all.lookup_beam(4).is_none());
+        let mut selected = Overrides::default();
+        selected.set_words(&[51, 4, 2, 9]);
+        assert_eq!(key(&selected, 2), Some(((4_u64 << 32) | 51, 9)));
+        assert_eq!(selected.lookup_beam(4).unwrap().layer.key.instance, 51);
+        assert!(selected.lookup_beam(2).is_none());
+        selected.start();
+        selected.update(&[((2_u64 << 32) | 65, 4, 6)]);
+        assert_eq!(selected.lookup_beam(4).unwrap().layer.key.instance, 51);
+        assert_eq!(selected.lookup_beam(2).unwrap().layer.key.instance, 65);
+        selected.start();
+        assert!(selected.lookup_beam(4).is_none());
     }
 
     #[test]

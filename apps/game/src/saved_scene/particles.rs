@@ -14,8 +14,9 @@ use oh_render::preview::{
 use oh_scriptcore::particle_frame::{
     ParticleImageV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, ParticlePacketV4,
     SetParticleViewV1, VisitParticleFrameV1, VisitParticleFrameV2, VisitParticleFrameV3,
-    VisitParticleFrameV4, VisitParticleFrameV5, VisitParticleFrameV6, SET_VIEW_SYMBOL_V1,
-    SYMBOL_V1, SYMBOL_V2, SYMBOL_V3, SYMBOL_V4, SYMBOL_V5, SYMBOL_V6,
+    VisitParticleFrameV4, VisitParticleFrameV5, VisitParticleFrameV6, VisitParticleFrameV7,
+    SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2, SYMBOL_V3, SYMBOL_V4, SYMBOL_V5, SYMBOL_V6,
+    SYMBOL_V7,
 };
 use oh_ui::lot_data::viewer::OpenLot;
 use oh_world::particles::RibbonQuad;
@@ -39,13 +40,16 @@ enum Reader {
     V4(VisitParticleFrameV4),
     V5(VisitParticleFrameV5),
     V6(VisitParticleFrameV6),
+    V7(VisitParticleFrameV7),
 }
 
 impl Source {
     pub(super) fn load(library: &libloading::Library) -> Result<Self> {
         // SAFETY: the ScriptCore DLL defines these versioned function signatures.
         unsafe {
-            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV6>(SYMBOL_V6) {
+            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV7>(SYMBOL_V7) {
+                Reader::V7(*visitor)
+            } else if let Ok(visitor) = library.get::<VisitParticleFrameV6>(SYMBOL_V6) {
                 Reader::V6(*visitor)
             } else if let Ok(visitor) = library.get::<VisitParticleFrameV5>(SYMBOL_V5) {
                 Reader::V5(*visitor)
@@ -249,6 +253,7 @@ impl Frame {
             Reader::V4(read) => read(Some(visit_v4), context),
             Reader::V5(read) => read(Some(visit_v4), Some(models::visit), context),
             Reader::V6(read) => read(Some(visit_v5), Some(models::visit), context),
+            Reader::V7(read) => read(Some(visit_v6), Some(models::visit), context),
         };
         if let Some(error) = collector.error {
             return Err(error);
@@ -272,7 +277,7 @@ extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V1 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(packet, None, 0, None, None)
+        state.push(packet, None, 0, None, None, -1)
     });
 }
 
@@ -280,7 +285,7 @@ extern "C" fn visit_v2(context: *mut c_void, packet: *const ParticlePacketV2) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V2 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(&packet.base, Some(packet), 0, None, None)
+        state.push(&packet.base, Some(packet), 0, None, None, -1)
     });
 }
 
@@ -294,6 +299,7 @@ extern "C" fn visit_v3(context: *mut c_void, packet: *const ParticlePacketV3) {
             packet.attached_to,
             None,
             None,
+            -1,
         )
     });
 }
@@ -307,6 +313,15 @@ extern "C" fn visit_v5(
     packet: *const ParticlePacketV4,
     image: *const ParticleImageV1,
 ) {
+    visit_v6(context, packet, image, -1)
+}
+
+extern "C" fn visit_v6(
+    context: *mut c_void,
+    packet: *const ParticlePacketV4,
+    image: *const ParticleImageV1,
+    batch_id: i32,
+) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V4 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
@@ -317,8 +332,9 @@ extern "C" fn visit_v5(
             Some(&v3.base),
             v3.attached_to,
             (packet.ribbon == 1).then_some(&packet.quad),
-            // SAFETY: V6 borrows a descriptor for this call or passes null.
+            // SAFETY: V6 and V7 borrow a descriptor for this call or pass null.
             unsafe { image.as_ref() },
+            batch_id,
         )
     });
 }
@@ -345,6 +361,7 @@ impl Collector<'_> {
         parent: u64,
         quad: Option<&RibbonQuad>,
         image: Option<&ParticleImageV1>,
+        batch_id: i32,
     ) -> Result<()> {
         if packet.lot_id != 0 && self.lot_id != packet.lot_id {
             return Ok(());
@@ -424,6 +441,7 @@ impl Collector<'_> {
         };
         let sprite = ParticleSprite {
             key,
+            batch_id,
             additive: packet.mode == 0xc4,
             ribbon,
             position,
@@ -654,6 +672,48 @@ mod tests {
     }
 
     #[test]
+    fn v7_discerns_batch_ids_without_changing_texture_or_owner() -> Result<()> {
+        extern "C" fn mixed(
+            visitor: Option<oh_scriptcore::particle_frame::ParticleVisitorV6>,
+            _: Option<oh_scriptcore::particle_frame::TimedModelVisitorV1>,
+            context: *mut c_void,
+        ) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [255; 4];
+            let mut packet = ParticlePacketV4 {
+                base: ParticlePacketV3 {
+                    base: ParticlePacketV2 {
+                        base: sprite(&pixels),
+                        velocity: [0.; 3],
+                        velocity_stretch: 0.,
+                        align_mode: 0,
+                        emitter_axes: [[0.; 3]; 2],
+                    },
+                    attached_to: 15,
+                },
+                ribbon: 0,
+                quad: RibbonQuad::default(),
+            };
+            for batch in [7, -5] {
+                visit(context, &packet, std::ptr::null(), batch);
+            }
+            packet.base.base.base.flags = 0x80;
+            visit(context, &packet, std::ptr::null(), 17);
+            3
+        }
+        let frame =
+            Frame::read(Reader::V7(mixed), 1, false, projection(), &|p, _| Some(p))?.unwrap();
+        assert_eq!(frame.sprites.len(), 2);
+        assert_eq!(frame.sprites[0].key, frame.sprites[1].key);
+        assert_eq!(
+            [frame.sprites[0].batch_id, frame.sprites[1].batch_id],
+            [7, -5]
+        );
+        assert_eq!((frame.masks[0].0, frame.masks[0].1.batch_id), (9, 17));
+        Ok(())
+    }
+
+    #[test]
     fn v6_keeps_the_authored_draw_and_copies_overridden_images_during_the_visit() -> Result<()> {
         use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
         use oh_scriptcore::ui_image_frame::{UiImageKeyV1, UiImageV1};
@@ -718,6 +778,7 @@ mod tests {
         }
         let mut frame =
             Frame::read(Reader::V6(mixed), 1, false, projection(), &|p, _| Some(p))?.unwrap();
+        assert!(frame.sprites.iter().all(|sprite| sprite.batch_id == -1));
         assert_eq!(frame.sprites.len(), 2);
         assert_eq!(frame.images[&frame.sprites[0].key].data, [255; 4]);
         assert_eq!(frame.sprites[1].key, (1, 2, 3));

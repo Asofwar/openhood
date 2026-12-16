@@ -14,7 +14,7 @@ use anyhow::{ensure, Result};
 use oh_assets::swarm::{particle_model, LoadedParticleEffect, MODEL_PARTICLES};
 use oh_dbpf::Tgi;
 use oh_formats::{
-    swarm::{ComponentPlacement, ParticleEffect, ParticleRecord},
+    swarm::{ComponentPlacement, ParticleEffect, ParticleRecord, PathPoint},
     types,
 };
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
@@ -98,7 +98,7 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
         "particle path births without path motion"
     );
     ensure!(
-        e.physics_type != 2 || !e.path.is_empty(),
+        e.physics_type != 2 || e.flags & PATH_BIRTH != 0 || !e.path.is_empty(),
         "particle path motion without a path"
     );
     ensure!(
@@ -187,6 +187,7 @@ pub(super) struct Emitter {
     pending_state: Option<usize>,
     /// One-shot per-particle writes are consumed when the frame and RNG are available.
     edits: Vec<(i32, Box<[f32]>)>,
+    path: Option<Vec<PathPoint>>,
     /// The placement's emit, size and alpha multipliers.
     scales: [f32; 3],
     active: bool,
@@ -200,6 +201,7 @@ pub(super) struct Emitter {
     /// The component origin at the previous update.
     previous: Option<[f32; 3]>,
     particles: Vec<Particle>,
+    batch_id: i32,
     walk: Walk,
     /// The frame of the last update, used to draw.
     frame: Option<Frame>,
@@ -256,6 +258,7 @@ impl Emitter {
             controls: Default::default(),
             pending_state: None,
             edits: Vec::new(),
+            path: None,
             active: false,
             stopping: false,
             phase: 0.,
@@ -265,6 +268,7 @@ impl Emitter {
             clock: 0.,
             previous: None,
             particles: Vec::new(),
+            batch_id: -1,
             walk: Walk::default(),
             frame: None,
             surfaces: None,
@@ -304,6 +308,10 @@ impl Emitter {
     }
 
     pub(super) fn integers(&mut self, id: i32, values: &[i32]) {
+        if let (6, [batch, ..]) = (id, values) {
+            self.batch_id = *batch;
+            return;
+        }
         let set = self.desc().override_set;
         self.controls.integers(id, values, set);
     }
@@ -314,14 +322,27 @@ impl Emitter {
 
     fn apply_edits(&mut self, frame: &Frame, view: View, rng: &mut ParticleRandom) -> Result<()> {
         for (id, values) in std::mem::take(&mut self.edits) {
+            if id == 14 && self.desc().flags & PATH_BIRTH != 0 {
+                self.path = Some(super::parameters::path(
+                    &values,
+                    frame,
+                    self.desc().emit_speed[0],
+                ));
+                continue;
+            }
             let count = values.len() / 3;
-            let excess = self.particles.len().saturating_sub(count);
-            self.particles.drain(..excess);
+            // New particles join the tail. Shrinking a parameter block removes
+            // the oldest entries through the ordinary linked-emitter path.
+            if let Some(excess) = self.particles.len().checked_sub(count).filter(|n| *n != 0) {
+                let kept = self.particles.split_off(excess);
+                for particle in std::mem::replace(&mut self.particles, kept) {
+                    self.retire(particle);
+                }
+            }
             while self.particles.len() < count {
                 self.particles.push(self.spawn(frame, view, rng)?);
             }
-            // Swarm's list starts at the newest particle.
-            for (p, xyz) in self.particles.iter_mut().rev().zip(values.chunks_exact(3)) {
+            for (p, xyz) in self.particles.iter_mut().zip(values.chunks_exact(3)) {
                 if id == 7 {
                     p.color.copy_from_slice(xyz);
                 } else {
@@ -411,7 +432,6 @@ impl Emitter {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
-        self.frame = Some(*frame);
         if let Some(index) = self.pending_state.take().filter(|&i| i != self.index) {
             let row = self
                 .effect
@@ -426,7 +446,16 @@ impl Emitter {
                 .collect::<Result<_>>()?;
             self.surfaces = None;
             self.index = index;
+            self.path = None;
         }
+        let row = &self.effect.emitters[self.index];
+        let frame = &self.controls.motion_frame(
+            *frame,
+            row.directional_force,
+            row.lifetime,
+            row.emit_speed,
+        );
+        self.frame = Some(*frame);
         if self.active {
             self.update(dt, frame, view, rng, host)?;
         }
@@ -587,7 +616,13 @@ impl Emitter {
             struck: &mut self.struck,
         };
         match e.physics_type {
-            2 => Ok(path_step(e, particle, dt, &frame.local)),
+            2 => Ok(path_step(
+                e,
+                self.path.as_deref().unwrap_or(&e.path),
+                particle,
+                dt,
+                &frame.local,
+            )),
             1 => detailed(e, particle, dt, motion, frame),
             _ if e.drag * dt > 0.05 => detailed(e, particle, dt, motion, frame),
             _ => {
@@ -836,7 +871,8 @@ impl Emitter {
             axis: [0.; 3],
             heading: NO_HEADING,
         };
-        let on_path = e.flags & PATH_BIRTH != 0 && path_birth(e, &mut particle);
+        let on_path = e.flags & PATH_BIRTH != 0
+            && path_birth(self.path.as_deref().unwrap_or(&e.path), &mut particle);
         let mut speed = 0.;
         if !on_path {
             let [lo, hi] = e.emit_volume;
@@ -954,6 +990,7 @@ impl Emitter {
             visit(
                 source,
                 ParticleDrawable {
+                    batch_id: self.batch_id,
                     override_set: Some(e.override_set),
                     sort_center,
                     position,
@@ -1189,8 +1226,8 @@ fn detailed(
 
 /// A path starting at time zero places the newborn particle at its first
 /// point. A timed last point sets its lifetime.
-fn path_birth(e: &ParticleRecord, particle: &mut Particle) -> bool {
-    let (Some(first), Some(last)) = (e.path.first(), e.path.last()) else {
+fn path_birth(path: &[PathPoint], particle: &mut Particle) -> bool {
+    let (Some(first), Some(last)) = (path.first(), path.last()) else {
         return false;
     };
     if first.time != 0. {
@@ -1206,13 +1243,41 @@ fn path_birth(e: &ParticleRecord, particle: &mut Particle) -> bool {
 
 /// Interpolates the path points around the particle's age with a Hermite
 /// curve and maps the result through the component placement.
-fn path_step(e: &ParticleRecord, particle: &mut Particle, dt: f32, local: &ParticlePose) -> bool {
+fn path_step(
+    e: &ParticleRecord,
+    path: &[PathPoint],
+    particle: &mut Particle,
+    dt: f32,
+    local: &ParticlePose,
+) -> bool {
     particle.age += dt;
-    let age = particle.age;
-    if age >= particle.lifetime {
+    sample_path(
+        path,
+        (particle.age, particle.lifetime),
+        (&mut particle.position, &mut particle.velocity),
+        local,
+        e.emit_volume,
+        e.emit_direction,
+        e.emit_speed[0],
+    )
+}
+
+/// Both particle kinds interpolate the same path records.
+pub(super) fn sample_path(
+    path: &[PathPoint],
+    (age, lifetime): (f32, f32),
+    (point, motion): (&mut [f32; 3], &mut [f32; 3]),
+    local: &ParticlePose,
+    volume: [[f32; 3]; 2],
+    direction: [[f32; 3]; 2],
+    speed: f32,
+) -> bool {
+    if age >= lifetime {
         return false;
     }
-    let path = &e.path;
+    if path.is_empty() {
+        return false;
+    }
     let k = path
         .iter()
         .position(|p| age < p.time)
@@ -1224,7 +1289,7 @@ fn path_step(e: &ParticleRecord, particle: &mut Particle, dt: f32, local: &Parti
         }
         next.time
     } else {
-        particle.lifetime
+        lifetime
     };
     let (p0, v0, t0) = if k > 0 {
         let p = &path[k - 1];
@@ -1232,17 +1297,29 @@ fn path_step(e: &ParticleRecord, particle: &mut Particle, dt: f32, local: &Parti
     } else {
         // The start is the volume centre moving along the mean
         // direction at the slowest speed.
-        let centre = std::array::from_fn(|i| (e.emit_volume[0][i] + e.emit_volume[1][i]) * 0.5);
-        let velocity = std::array::from_fn(|i| {
-            (e.emit_direction[0][i] + e.emit_direction[1][i]) * 0.5 * e.emit_speed[0]
-        });
+        let centre = std::array::from_fn(|i| (volume[0][i] + volume[1][i]) * 0.5);
+        let velocity = std::array::from_fn(|i| (direction[0][i] + direction[1][i]) * 0.5 * speed);
         (centre, velocity, 0.)
     };
     let span = end - t0;
     if span <= 1e-6 {
         return true;
     }
-    let s = (age - t0) / span;
+    let (position, velocity) =
+        path_segment((p0, v0), (next.position, next.velocity), age - t0, span);
+    *point = transform_point(local, position);
+    *motion = std::array::from_fn(|r| (0..3).map(|c| local[r][c] * velocity[c]).sum());
+    true
+}
+
+/// Hermite position and derivative, with endpoint velocities in units per second.
+pub(super) fn path_segment(
+    (p0, v0): ([f32; 3], [f32; 3]),
+    (p1, v1): ([f32; 3], [f32; 3]),
+    elapsed: f32,
+    span: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let s = elapsed / span;
     let (s2, s3) = (s * s, s * s * s);
     let h01 = 3. * s2 - 2. * s3;
     let h00 = 1. - h01;
@@ -1251,15 +1328,11 @@ fn path_step(e: &ParticleRecord, particle: &mut Particle, dt: f32, local: &Parti
     let d01 = (6. * s - 6. * s2) / span;
     let d10 = 3. * s2 - 4. * s + 1.;
     let d11 = 3. * s2 - 2. * s;
-    let position: [f32; 3] = std::array::from_fn(|i| {
-        h00 * p0[i] + h01 * next.position[i] + h10 * v0[i] + h11 * next.velocity[i]
-    });
-    let velocity: [f32; 3] = std::array::from_fn(|i| {
-        -d01 * p0[i] + d01 * next.position[i] + d10 * v0[i] + d11 * next.velocity[i]
-    });
-    particle.position = transform_point(local, position);
-    particle.velocity = std::array::from_fn(|r| (0..3).map(|c| local[r][c] * velocity[c]).sum());
-    true
+    let position: [f32; 3] =
+        std::array::from_fn(|i| h00 * p0[i] + h01 * p1[i] + h10 * v0[i] + h11 * v1[i]);
+    let velocity: [f32; 3] =
+        std::array::from_fn(|i| -d01 * p0[i] + d01 * p1[i] + d10 * v0[i] + d11 * v1[i]);
+    (position, velocity)
 }
 
 /// The world image of an effect-space point.
@@ -1665,7 +1738,14 @@ mod tests {
         assert_eq!(e.particles.len(), 2);
         assert_eq!(e.particles[0].lifetime, 5.);
         assert_eq!(e.particles[1].lifetime, 20.);
-        assert_eq!(e.particles[1].color, [1., 0., 0.]);
+        assert_eq!(e.particles[0].color, [1., 0., 0.]);
+        assert_eq!(e.particles[1].color, [0., 1., 0.]);
+        e.floats(14, &[3., 4., 5.]);
+        run(&mut e, &[0.])?;
+        assert_eq!(e.particles.len(), 1);
+        assert_eq!(e.particles[0].lifetime, 20.);
+        assert_eq!(e.particles[0].color, [0., 1., 0.]);
+        assert_eq!(e.particles[0].position, [3., 4., 5.]);
         Ok(())
     }
 

@@ -67,7 +67,8 @@ pub fn load_particle_effect(vfs: &Vfs, name: &str) -> Result<Option<LoadedPartic
         .iter()
         .map(|e| (&e.draw, e.flags & MODEL_PARTICLES != 0));
     let ribbons = effect.ribbons.iter().map(|r| (&r.draw, false));
-    for (draw, model) in particles.chain(ribbons) {
+    let beams = effect.beams.iter().map(|r| (&r.draw, false));
+    for (draw, model) in particles.chain(ribbons).chain(beams) {
         ensure!(draw.format == 0, "unsupported Swarm draw resource format");
         let primary = draw.primary;
         if model || textures.contains_key(&primary) {

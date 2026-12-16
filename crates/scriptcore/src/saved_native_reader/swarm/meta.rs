@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 use oh_assets::swarm::LoadedParticleEffect;
 use oh_audio::ObjectSounds;
-use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, RandomWalk};
+use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, PathPoint, RandomWalk};
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use super::graph::{compose, Graph, Host, View};
@@ -31,6 +31,8 @@ const PARTICLE_WALKS: u64 = 1 << 20;
 const RANDOM_WALK_START: u64 = 1 << 21;
 const ATTRACTOR: u64 = 1 << 23;
 const ATTRACTOR_ORIGIN: u64 = 1 << 24;
+const TRACTOR: u64 = 1 << 25;
+const FOLLOW_PATH: u64 = 1 << 26;
 const KILL_ON_CYCLE: u64 = 1 << 30;
 const CLAMP_TO_CYCLE: u64 = 1 << 31;
 const SUPPORTED: u64 = BURST
@@ -46,10 +48,12 @@ const SUPPORTED: u64 = BURST
     | RANDOM_WALK_START
     | ATTRACTOR
     | ATTRACTOR_ORIGIN
+    | TRACTOR
+    | FOLLOW_PATH
     | KILL_ON_CYCLE
     | CLAMP_TO_CYCLE;
 /// Flags that select the substepped integrator.
-const DETAILED_MOTION: u64 = (1 << 12) | (1 << 13) | (1 << 20) | (1 << 23) | (1 << 25);
+const DETAILED_MOTION: u64 = SURFACES | (1 << 13) | PARTICLE_WALKS | ATTRACTOR | TRACTOR;
 
 /// Rejects authored features that this runtime does not reproduce.
 pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Result<()> {
@@ -79,7 +83,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
             && m.screw_rate == 0.
             && m.bank == 0.
             && m.align_damping <= 0.
-            && m.path.is_empty()
+            && (m.path.is_empty() || m.flags & (FOLLOW_PATH | TRACTOR) != 0)
             && env.wiggles.is_empty()
             && env.bloom[0] == 0
             && env.bloom[2] == 0
@@ -248,6 +252,8 @@ impl Walk {
 }
 
 struct Particle {
+    /// Queued state changes select the path for the next birth only.
+    born_in: usize,
     age: f32,
     lifetime: f32,
     /// Turns about the local up axis; `None` when the frame follows velocity.
@@ -304,6 +310,9 @@ pub(super) struct Meta {
     controls: super::parameters::Controls,
     states: std::collections::VecDeque<usize>,
     state_now: Option<usize>,
+    path_edit: Option<Box<[f32]>>,
+    path: Vec<PathPoint>,
+    path_local: ParticlePose,
     /// The placement's emit, size and alpha multipliers.
     scales: [f32; 3],
     component: Option<Arc<LoadedParticleEffect>>,
@@ -360,6 +369,9 @@ impl Meta {
             controls: Default::default(),
             states: Default::default(),
             state_now: None,
+            path_edit: None,
+            path: Vec::new(),
+            path_local: super::graph::IDENTITY,
             component,
             death,
             surface_deaths,
@@ -386,8 +398,10 @@ impl Meta {
     }
 
     pub(super) fn floats(&mut self, id: i32, values: &[f32]) {
-        if matches!(id, 0 | 2..=6 | 10 | 11) {
+        if matches!(id, 0 | 2..=6 | 8 | 10..=12) {
             self.controls.floats(id, values, 0);
+        } else if id == 14 {
+            self.path_edit = Some(values.into());
         } else {
             for child in self.particles.iter_mut().filter_map(|p| p.child.as_mut()) {
                 child.graph.float_parameter(id, values);
@@ -402,6 +416,9 @@ impl Meta {
                 .integers(id, &values[..values.len().min(1)], 0);
         } else {
             self.controls.integers(id, values, 0);
+            if id == 2 {
+                return;
+            }
         }
         for child in self.particles.iter_mut().filter_map(|p| p.child.as_mut()) {
             child.graph.integer_parameter(id, values);
@@ -416,11 +433,10 @@ impl Meta {
         }
     }
 
-    fn select_state(&mut self, host: &mut dyn Host) -> Result<()> {
-        let next = self.state_now.take().or_else(|| self.states.pop_front());
-        let Some(index) = next.filter(|&i| i != self.index) else {
+    fn select_state(&mut self, host: &mut dyn Host, index: usize) -> Result<()> {
+        if index == self.index {
             return Ok(());
-        };
+        }
         let row = self
             .effect
             .metaparticles
@@ -496,12 +512,22 @@ impl Meta {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
-        self.select_state(host)?;
+        if let Some(index) = self.state_now.take() {
+            self.select_state(host, index)?;
+        }
         if !self.active {
             return Ok(());
         }
         let effect = self.effect.clone();
         let m = &effect.metaparticles[self.index];
+        let frame =
+            &self
+                .controls
+                .motion_frame(*frame, m.directional_force, m.emit.lifetime, m.emit.speed);
+        self.path_local = frame.local;
+        if let Some(values) = self.path_edit.take() {
+            self.path = super::parameters::path(&values, frame, m.emit.speed[0]);
+        }
         if m.flags & CLAMP_TO_CYCLE != 0 && !self.stopping {
             let left = ((1. - self.phase) * f64::from(m.rate_period)) as f32 - 0.01;
             if left <= 0. {
@@ -576,6 +602,23 @@ impl Meta {
         let force = self.force;
         let attractor = self.attractor;
         let particle = &mut self.particles[index];
+        let path = if self.path.is_empty() {
+            &effect.metaparticles[particle.born_in].path
+        } else {
+            &self.path
+        };
+        if m.flags & FOLLOW_PATH != 0 {
+            particle.age += dt;
+            return Ok(super::emitter::sample_path(
+                path,
+                (particle.age, particle.lifetime),
+                (&mut particle.position, &mut particle.velocity),
+                &self.path_local,
+                m.emit.volume,
+                m.emit.direction,
+                m.emit.speed[0],
+            ));
+        }
         if m.flags & DETAILED_MOTION == 0 && m.drag * dt <= 0.05 {
             // Use one trapezoidal step for simple motion.
             particle.age += dt;
@@ -600,8 +643,12 @@ impl Meta {
         loop {
             let h = remaining.min(STEP);
             let before = particle.position;
-            for axis in 0..3 {
-                particle.position[axis] += particle.velocity[axis] * h;
+            if m.flags & TRACTOR == 0
+                || !steer_to_path(particle, path, &self.path_local, h, m.tractor_reset_speed)
+            {
+                for axis in 0..3 {
+                    particle.position[axis] += particle.velocity[axis] * h;
+                }
             }
             let mut f = force;
             if m.flags & PARTICLE_WALKS != 0 {
@@ -671,34 +718,53 @@ impl Meta {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<Particle> {
+        if let Some(index) = self.states.pop_front() {
+            self.select_state(host, index)?;
+        }
         let effect = self.effect.clone();
         let m = &effect.metaparticles[self.index];
-        let lifetime = rng.uniform(m.emit.lifetime) * self.controls.life;
-        let [lo, hi] = m.emit.volume;
-        let mut position = match m.emit.torus_width {
-            Some(width) if width >= 0. => torus(lo, hi, width, rng),
-            _ if m.flags & ELLIPSOID_VOLUME != 0 => ellipsoid(lo, hi, rng),
-            _ => box_sample(lo, hi, rng),
-        };
-        let direction = box_sample(m.emit.direction[0], m.emit.direction[1], rng);
-        let speed = rng.uniform(m.emit.speed) * self.controls.speed;
-        let squared = direction.iter().map(|v| v * v).sum::<f32>();
-        let mut velocity = if squared > 0. {
-            direction.map(|v| v * (speed / squared.sqrt()))
+        let mut lifetime = rng.uniform(m.emit.lifetime) * self.controls.life;
+        let path = if self.path.is_empty() {
+            &m.path
         } else {
-            direction
+            &self.path
         };
-        if m.radial_force != 0. {
-            let offset: [f32; 3] =
-                std::array::from_fn(|i| position[i] - m.radial_force_location[i]);
-            let squared = offset.iter().map(|v| v * v).sum::<f32>();
-            if squared > 1e-6 {
-                let scale = m.radial_force / squared.sqrt();
-                for axis in 0..3 {
-                    velocity[axis] += offset[axis] * scale;
+        let first = path
+            .first()
+            .filter(|point| m.flags & FOLLOW_PATH != 0 && point.time == 0.);
+        let (mut position, mut velocity, direction) = if let Some(point) = first {
+            if let Some(last) = path.last().filter(|p| p.time > 0.) {
+                lifetime = last.time;
+            }
+            (point.position, point.velocity, point.velocity)
+        } else {
+            let [lo, hi] = m.emit.volume;
+            let position = match m.emit.torus_width {
+                Some(width) if width >= 0. => torus(lo, hi, width, rng),
+                _ if m.flags & ELLIPSOID_VOLUME != 0 => ellipsoid(lo, hi, rng),
+                _ => box_sample(lo, hi, rng),
+            };
+            let direction = box_sample(m.emit.direction[0], m.emit.direction[1], rng);
+            let speed = rng.uniform(m.emit.speed) * self.controls.speed;
+            let squared = direction.iter().map(|v| v * v).sum::<f32>();
+            let mut velocity = if squared > 0. {
+                direction.map(|v| v * (speed / squared.sqrt()))
+            } else {
+                direction
+            };
+            if m.radial_force != 0. {
+                let offset: [f32; 3] =
+                    std::array::from_fn(|i| position[i] - m.radial_force_location[i]);
+                let squared = offset.iter().map(|v| v * v).sum::<f32>();
+                if squared > 1e-6 {
+                    let scale = m.radial_force / squared.sqrt();
+                    for axis in 0..3 {
+                        velocity[axis] += offset[axis] * scale;
+                    }
                 }
             }
-        }
+            (position, velocity, direction)
+        };
         let vary = |v: f32, rng: &mut ParticleRandom| rng.uniform([1. - v, 1. + v]);
         let mut size = vary(m.size_variation, rng);
         let alpha = vary(m.alpha_variation, rng);
@@ -740,6 +806,7 @@ impl Meta {
             [Walk::default(); 2]
         };
         Ok(Particle {
+            born_in: self.index,
             age: 0.,
             lifetime,
             heading,
@@ -1148,6 +1215,57 @@ pub(super) fn rotate(r: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| r[i][0] * v[0] + r[i][1] * v[1] + r[i][2] * v[2])
 }
 
+/// A tractor starts each step at the particle's current position and velocity.
+/// Forces and collisions therefore change the arc to the next path point.
+/// After the last timed point the ordinary integrator takes over.
+fn steer_to_path(
+    particle: &mut Particle,
+    path: &[PathPoint],
+    local: &ParticlePose,
+    step: f32,
+    reset_speed: f32,
+) -> bool {
+    let Some(last) = path.len().checked_sub(1) else {
+        return false;
+    };
+    let index = path
+        .iter()
+        .position(|p| particle.age < p.time)
+        .unwrap_or(last);
+    let point = &path[index];
+    let end = if point.time == 0. {
+        particle.lifetime
+    } else if point.time < particle.age {
+        return false;
+    } else {
+        point.time
+    };
+    let target = transform_point(local, point.position);
+    let tangent = std::array::from_fn(|r| (0..3).map(|c| local[r][c] * point.velocity[c]).sum());
+    let mut span = end - particle.age + step;
+    if reset_speed != 0. {
+        let distance = (0..3)
+            .map(|i| (target[i] - particle.position[i]).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        if distance > reset_speed * span {
+            let previous = index.checked_sub(1).map_or(0., |i| path[i].time);
+            span += particle.age - previous;
+            particle.age = previous;
+        }
+    }
+    if span <= 0. {
+        return false;
+    }
+    (particle.position, particle.velocity) = super::emitter::path_segment(
+        (particle.position, particle.velocity),
+        (target, tangent),
+        step,
+        span,
+    );
+    true
+}
+
 /// A child placed at a particle position with no rotation and unit scale.
 fn placed(position: [f32; 3]) -> ParticlePose {
     std::array::from_fn(|i| {
@@ -1255,7 +1373,9 @@ pub(super) mod tests {
             subvisuals: Vec::new(),
             metaparticles,
             sequences,
+            models: Vec::new(),
             ribbons: Vec::new(),
+            beams: Vec::new(),
         }
     }
 
@@ -1389,6 +1509,78 @@ pub(super) mod tests {
         host.effects.insert("child".into(), empty_visual());
         host.effects.insert("puff".into(), empty_visual());
         host
+    }
+
+    #[test]
+    fn queued_states_are_consumed_by_births_and_keep_their_own_paths() -> Result<()> {
+        let mut host = host();
+        let path = |y| {
+            let mut m = row(FOLLOW_PATH | BURST, "child");
+            m.path = [0., 1.]
+                .map(|time| PathPoint {
+                    position: [time, y, 0.],
+                    velocity: [1., 0., 0.],
+                    time,
+                })
+                .to_vec();
+            m
+        };
+        let effect = Arc::new(effect_with(vec![path(0.), path(2.)], Vec::new()));
+        let mut meta = Meta::new(effect, 0, &placement(), &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.set_state(1, false);
+        meta.set_state(0, false);
+        meta.start(&mut rng);
+        meta.advance(0., &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(
+            meta.particles.iter().map(|p| p.born_in).collect::<Vec<_>>(),
+            [1, 0, 0]
+        );
+        meta.advance(0.25, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(meta.particles[0].position, [0.25, 2., 0.]);
+        assert_eq!(meta.particles[1].position, [0.25, 0., 0.]);
+        Ok(())
+    }
+
+    #[test]
+    fn tractor_steers_from_live_velocity_and_rewinds_when_too_far() -> Result<()> {
+        let mut host = host();
+        let mut meta = meta(row(BURST | TRACTOR, "child"), &mut host)?;
+        let mut rng = ParticleRandom::new(9);
+        let mut mixer = ObjectSounds::default();
+        let mut p = meta.spawn(&FRAME, &mut rng, &mut mixer, &mut host)?;
+        p.age = 0.75;
+        p.lifetime = 2.;
+        p.velocity = [0., 4., 0.];
+        let path = [0.5, 1.].map(|time| PathPoint {
+            position: [2., 0., 0.],
+            velocity: [0.; 3],
+            time,
+        });
+        assert!(steer_to_path(&mut p, &path, &IDENTITY, 0.25, 0.));
+        assert_eq!(p.position, [1., 0.25, 0.]);
+        assert_eq!(p.velocity, [6., -1., 0.]);
+        assert!(steer_to_path(&mut p, &path, &IDENTITY, 0.25, 0.25));
+        assert_eq!(p.age, 0.5);
+        p.age = 1.25;
+        assert!(!steer_to_path(&mut p, &path, &IDENTITY, 0.25, 0.25));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_path_drives_metaparticle_positions_and_lifetimes() -> Result<()> {
+        let mut host = host();
+        let mut m = row(BURST | FOLLOW_PATH, "child");
+        m.emit.speed = [2.; 2];
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.floats(14, &[0., 0., 0., 0., 4., 0.]);
+        meta.start(&mut rng);
+        meta.advance(0.25, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        meta.advance(0.25, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(meta.particles[0].lifetime, 2.);
+        assert_eq!(meta.particles[0].position, [0., 1., 0.]);
+        Ok(())
     }
 
     #[test]

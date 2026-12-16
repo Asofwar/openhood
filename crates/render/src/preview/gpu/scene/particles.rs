@@ -11,10 +11,13 @@ pub use models::{ParticleModel, ParticleModelDraw};
 
 type TextureKey = (u32, u32, u64);
 type StripVertex = ([f32; 3], [f32; 4]);
+type Batch<T> = (TextureKey, (T, i32), Range<u32>);
 
 /// One live Swarm sprite in the coordinate frame of the lot camera.
 pub struct ParticleSprite {
     pub key: (u32, u32, u64),
+    /// Adjacent sprites with different Swarm batch IDs require separate draws.
+    pub batch_id: i32,
     pub position: [f32; 3],
     pub size: [f32; 2],
     pub rotation: f32,
@@ -120,14 +123,14 @@ pub struct ParticlePass {
     sampler: Sampler,
     images: BTreeMap<TextureKey, BindGroup>,
     vertices: Option<Buffer>,
-    batches: Vec<(TextureKey, bool, Range<u32>)>,
-    masks: Vec<(TextureKey, u64, Range<u32>)>,
+    batches: Vec<Batch<bool>>,
+    masks: Vec<Batch<u64>>,
 }
 
 fn append_batch<T: Eq>(
-    batches: &mut Vec<(TextureKey, T, Range<u32>)>,
+    batches: &mut Vec<Batch<T>>,
     texture: TextureKey,
-    state: T,
+    state: (T, i32),
     vertices: Range<u32>,
 ) {
     match batches.last_mut() {
@@ -323,9 +326,19 @@ impl ParticlePass {
             vertices.extend(sprite.vertices(transform, &camera_basis));
             let end = u32::try_from(vertices.len())?;
             if let Some(owner) = owner {
-                append_batch(&mut self.masks, sprite.key, owner, first..end);
+                append_batch(
+                    &mut self.masks,
+                    sprite.key,
+                    (owner, sprite.batch_id),
+                    first..end,
+                );
             } else {
-                append_batch(&mut self.batches, sprite.key, sprite.additive, first..end);
+                append_batch(
+                    &mut self.batches,
+                    sprite.key,
+                    (sprite.additive, sprite.batch_id),
+                    first..end,
+                );
             }
         }
         let bytes = bytemuck::cast_slice(&vertices);
@@ -362,7 +375,7 @@ impl ParticlePass {
                 .context("missing particle masks")?
                 .slice(..),
         );
-        for (key, owner, range) in &self.masks {
+        for (key, (owner, _), range) in &self.masks {
             pass.set_bind_group(1, &self.images[key], &[]);
             pass.draw(range.clone(), register(*owner)?);
         }
@@ -378,7 +391,7 @@ impl ParticlePass {
             0,
             self.vertices.as_ref().expect("prepared vertices").slice(..),
         );
-        for (key, additive, range) in &self.batches {
+        for (key, (additive, _), range) in &self.batches {
             pass.set_pipeline(if *additive {
                 &self.additive
             } else {
@@ -394,6 +407,24 @@ impl ParticlePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sprite_batches_require_the_same_discriminator_and_draw_state() {
+        let mut batches = Vec::new();
+        let texture = (0, 0, 7);
+        for (i, state) in [(false, 2), (false, 2), (false, 3), (true, 3), (false, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let start = i as u32 * 6;
+            append_batch(&mut batches, texture, state, start..start + 6);
+        }
+        assert_eq!(batches.len(), 4);
+        assert_eq!(batches[0], (texture, (false, 2), 0..12));
+        assert_eq!(batches[1], (texture, (false, 3), 12..18));
+        assert_eq!(batches[2], (texture, (true, 3), 18..24));
+        assert_eq!(batches[3], (texture, (false, 2), 24..30));
+    }
 
     #[test]
     fn particle_camera_axes_do_not_rotate_with_projection_offset() -> Result<()> {
@@ -419,6 +450,7 @@ mod tests {
         ];
         let sprite = ParticleSprite {
             key: (0, 0, 1),
+            batch_id: -1,
             position: [0.; 3],
             size: [0.; 2],
             rotation: 0.,
