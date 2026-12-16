@@ -244,13 +244,16 @@ fn effect_list_with(
     if op > 5 {
         return Some(0);
     }
-    if matches!(op, 2 | 3 | 5)
-        && (handle == MAIN_WINDOW || window.layouts.contains(&LayoutProc::Other))
-    {
+    if matches!(op, 2 | 5) && window.layouts.contains(&LayoutProc::Other) {
+        // Counting and clearing require a complete list. Never partially
+        // clear an unclassified procedure list.
         return None;
     }
     let id = registry.effects.handles.get(&effect).copied();
-    let listed = |id: &EffectId| registry.effects.objects[id].fields.class != STATIC_ROTATE;
+    // StaticRotate implements the procedure interface, but neither of the
+    // two effect interfaces queried by Count, Clear, Contains and Item.
+    let listed =
+        |id: EffectId| Some(registry.effects.objects.get(&id)?.fields.class != STATIC_ROTATE);
     match op {
         0 => {
             let Some(id) = id else { return Some(1) };
@@ -266,11 +269,15 @@ fn effect_list_with(
             Some(1)
         }
         1 | 2 => {
-            let removed: Vec<_> = window
-                .effect_ids()
-                .filter(listed)
-                .filter(|&key| op == 2 || Some(key) == id)
-                .collect();
+            let mut removed = BTreeSet::new();
+            for key in window.effect_ids() {
+                if (op == 1 && Some(key) == id) || (op == 2 && listed(key)?) {
+                    removed.insert(key);
+                }
+            }
+            if removed.is_empty() {
+                return Some(1);
+            }
             window
                 .layouts
                 .retain(|proc| !matches!(proc, LayoutProc::Effect(key) if removed.contains(key)));
@@ -281,18 +288,37 @@ fn effect_list_with(
             Some(1)
         }
         3 => {
-            let found = usize::try_from(index)
-                .ok()
-                .and_then(|n| window.effect_ids().filter(listed).nth(n));
+            let Ok(mut remaining) = usize::try_from(index) else {
+                return Some(0);
+            };
+            let mut found = None;
+            for layout in &window.layouts {
+                match *layout {
+                    LayoutProc::Other => return None,
+                    LayoutProc::Effect(key) if listed(key)? => {
+                        if remaining == 0 {
+                            found = Some(key);
+                            break;
+                        }
+                        remaining -= 1;
+                    }
+                    _ => {}
+                }
+            }
             match found {
                 Some(key) => Some(registry.register_effect(key)? as i32),
                 None => Some(0),
             }
         }
-        4 => Some(i32::from(id.is_some_and(|id| {
-            window.layouts.contains(&LayoutProc::Effect(id))
-        }))),
-        _ => i32::try_from(window.effect_ids().filter(listed).count()).ok(),
+        4 => {
+            let Some(key) = id else { return Some(0) };
+            Some(i32::from(
+                listed(key)? && window.layouts.contains(&LayoutProc::Effect(key)),
+            ))
+        }
+        _ => window.effect_ids().try_fold(0i32, |count, key| {
+            count.checked_add(i32::from(listed(key)?))
+        }),
     }
 }
 

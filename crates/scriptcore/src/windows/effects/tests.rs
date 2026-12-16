@@ -41,6 +41,69 @@ fn an_effect_list_counts_listed_effects_and_hands_them_out_once() {
         .layouts
         .push(LayoutProc::Other);
     assert_eq!(effect_list_with(&mut registry, window, 5, 0, 0), None);
+    assert_eq!(
+        effect_list_with(&mut registry, window, 3, 1, 0),
+        Some(second)
+    );
+    assert_eq!(effect_list_with(&mut registry, window, 3, 2, 0), None);
+    assert_eq!(effect_list_with(&mut registry, window, 3, -1, 0), Some(0));
+    assert_eq!(effect_list_with(&mut registry, window, 2, 0, 0), None);
+    assert_eq!(
+        effect_list_with(&mut registry, window, 4, 0, first as u32),
+        Some(1)
+    );
+}
+
+#[test]
+fn root_lists_keep_non_effect_procedures_and_independent_registrations() {
+    let mut registry = WindowRegistry::new();
+    let control = registry.new_effect(6).unwrap();
+    let rotation = registry
+        .effects
+        .create(EffectFields::new(STATIC_ROTATE).unwrap(), 0);
+    let rotation = registry.register_effect(rotation).unwrap();
+    let effect = registry.new_effect(0).unwrap();
+    for handle in [rotation, control, effect] {
+        assert_eq!(
+            effect_list_with(&mut registry, MAIN_WINDOW, 0, 0, handle),
+            Some(1)
+        );
+    }
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 5, 0, 0),
+        Some(2)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 3, 0, 0),
+        Some(effect as i32)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 3, 1, 0),
+        Some(control as i32)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 4, 0, rotation),
+        Some(0)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 2, 0, 0),
+        Some(1)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 5, 0, 0),
+        Some(0)
+    );
+    assert_eq!(registry.windows[&MAIN_WINDOW].layouts.len(), 1);
+    assert_eq!(registry.effects.class_id(control), Some(CONTROLLER));
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 1, 0, rotation),
+        Some(1)
+    );
+    assert!(registry.windows[&MAIN_WINDOW].layouts.is_empty());
+    for handle in [effect, effect, control, control, rotation] {
+        registry.destroy_effect(handle);
+    }
+    assert!(registry.effects.objects.is_empty());
 }
 
 #[test]
