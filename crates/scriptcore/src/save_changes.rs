@@ -372,17 +372,21 @@ pub(crate) fn ep1(name: Option<OsString>, repair: bool) -> i8 {
 
 /// Only the private current-game directory is replaced. Keep a previous
 /// nonempty folder as a recovery copy, and restore it if creation fails.
-pub(crate) fn reset_current(guid: u64) -> Result<()> {
+pub(crate) fn reset_current(guid: u64) -> Result<Option<(PathBuf, PathBuf)>> {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = Slots::load()?.root;
-    fs::create_dir_all(&root)?;
-    let current = root.join("CurrentGame.sims3");
-    let previous = root.join(format!("old-{guid:016x}"));
+    reset_working_directory(&root, guid)
+}
+
+fn reset_working_directory(root: &Path, guid: u64) -> Result<Option<(PathBuf, PathBuf)>> {
+    fs::create_dir_all(root)?;
+    let current = root.join(CURRENT);
+    let previous = root.join(format!("old-{guid:016x}.sims3"));
     let mut moved = false;
     if let Some(is_dir) = kind(&current)? {
         ensure!(is_dir, "unexpected current game file");
         if fs::read_dir(&current)?.next().is_none() {
-            return Ok(());
+            return Ok(None);
         }
         ensure!(kind(&previous)?.is_none(), "backup already exists");
         fs::rename(&current, &previous)?;
@@ -394,7 +398,7 @@ pub(crate) fn reset_current(guid: u64) -> Result<()> {
         }
         return Err(error.into());
     }
-    Ok(())
+    Ok(moved.then_some((current, previous)))
 }
 
 pub(crate) fn merge(names: &mut Vec<OsString>) {
@@ -584,6 +588,11 @@ mod tests {
         assert_eq!(fs::read(source.join("local.nhd"))?, b"original");
         assert_eq!(fs::read(travel.join("local.nhd"))?, b"current");
         assert_eq!(fs::read(travel.join("away.nhd"))?, b"travel");
+        let (active, previous) = reset_working_directory(&slots.root, 9)?.unwrap();
+        assert_eq!(active, travel);
+        assert_eq!(fs::read(previous.join("away.nhd"))?, b"travel");
+        assert!(fs::read_dir(&active)?.next().is_none());
+        assert_eq!(reset_working_directory(&slots.root, 10)?, None);
         Ok(())
     }
 

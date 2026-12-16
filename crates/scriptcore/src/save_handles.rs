@@ -96,13 +96,23 @@ pub(crate) fn game_guid() -> u64 {
 
 pub(crate) fn reset_location() {
     let guid = crate::download_content::generate_guid();
+    let mut prepared = PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
     {
         let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
         saves.current = None;
         saves.guid = guid;
         saves.generation = saves.generation.wrapping_add(1);
     }
-    if let Err(e) = crate::save_changes::reset_current(guid) {
+    let result = crate::save_changes::reset_current(guid);
+    if let (Some(world), Ok(Some((current, previous)))) = (prepared.as_mut(), &result) {
+        // The active NHD may still be mounted from a travel revision. Keep
+        // its input directory available to Save As after clearing the name.
+        if &world.source == current {
+            world.source = previous.clone();
+        }
+    }
+    drop(prepared);
+    if let Err(e) = result {
         crate::saved_native_reader::record_unimplemented("LoadSaveManager_ResetSaveLocation_Impl");
         eprintln!("Cannot reset current save location: {e:#}");
     }

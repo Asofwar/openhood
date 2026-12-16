@@ -189,6 +189,9 @@ impl Active {
         let changes = self.serialize(&mut phase)?;
         let name = save_metadata::parse_world_file_name(&changes.resources[&WORLD_FILE_KEY])?;
         let bytes = encode_world(&self.package, Some(base), &changes)?;
+        // A second World Builder save can be reading its first output. Its
+        // immutable Windows mapping must close before atomic replacement.
+        drop(source);
         let prepared = PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
         ensure!(
             prepared

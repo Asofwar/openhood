@@ -98,6 +98,18 @@ impl IndexedSaveSlot {
         let mut companions = Vec::new();
         let mut marker = None;
         let mut metadata = None;
+        let open_package = |file: &Path| {
+            // A live CurrentGame loader must not hold a FILE_SHARE_READ
+            // mapping on the directory that the next travel save rotates.
+            #[cfg(native_stubs)]
+            if path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(crate::save_changes::CURRENT))
+            {
+                return Package::from_bytes(fs::read(file)?);
+            }
+            Package::open(file)
+        };
         for entry in fs::read_dir(path).context("open save directory")? {
             let entry = entry.context("list save directory")?;
             let file_type = entry.file_type().context("inspect save directory entry")?;
@@ -124,14 +136,14 @@ impl IndexedSaveSlot {
                 continue;
             };
             if extension.eq_ignore_ascii_case("nhd") {
-                let world = Package::open(&file).context("open save world container")?;
+                let world = open_package(&file).context("open save world container")?;
                 ensure!(!world.entries().is_empty(), "save world container is empty");
                 worlds.push(SlotPackage {
                     path: file,
                     package: Arc::new(world),
                 });
             } else if extension.eq_ignore_ascii_case("package") {
-                let package = Package::open(&file).context("open save companion container")?;
+                let package = open_package(&file).context("open save companion container")?;
                 companions.push(SlotPackage {
                     path: file,
                     package: Arc::new(package),
