@@ -3560,7 +3560,7 @@ fn advance_sound_clock(reader: &mut Reader) {
     let nanos = reader.sound_epoch.elapsed().as_nanos();
     let frame = u64::try_from(nanos * u128::from(oh_audio::SAMPLE_RATE) / 1_000_000_000)
         .unwrap_or(u64::MAX);
-    reader.sounds.advance_frames(frame - reader.sound_frame);
+    crate::recording::audio::advance(&mut reader.sounds, frame - reader.sound_frame);
     reader.sound_frame = frame;
     music::poll(reader);
     continue_playlists(reader);
@@ -3603,6 +3603,7 @@ pub(crate) fn loading_audio() {
 
 #[cfg(native_stubs)]
 pub(crate) fn process_sound_completions() {
+    crate::recording::dispatch_status();
     let pointer_delta = crate::windows::take_camera_delta();
     let mut finished = Vec::new();
     let mut target_lost = false;

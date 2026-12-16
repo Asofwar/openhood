@@ -405,6 +405,7 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.AutomationUtils");
             Construct(scriptCore, "ScriptCore.DebugDraw");
             Construct(scriptCore, "ScriptCore.VideoRecorder");
+            VideoSettingsMarshaler.EnableNotifications(scriptCore);
             Construct(scriptCore, "ScriptCore.UserToolUtils");
             Construct(scriptCore, "ScriptCore.Slots");
             Construct(scriptCore, "ScriptCore.Animation");

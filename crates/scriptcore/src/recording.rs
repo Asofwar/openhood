@@ -1,8 +1,16 @@
 //! ScriptCore's shared scene image, explicitly requested stills and video recorder.
+pub(crate) mod audio;
+mod codec;
+mod movie;
 mod output;
 mod profile;
+#[cfg(native_stubs)]
+mod session;
 #[allow(unsafe_code)]
 mod source;
+
+#[cfg(native_stubs)]
+pub(crate) use session::{dispatch_status, key, pause, start, status, stop};
 
 #[cfg(native_stubs)]
 use std::ffi::OsString;
@@ -14,6 +22,11 @@ use std::{
 /// Return the most recent completed scene without any interface elements.
 pub(crate) fn scene_frame() -> Option<Arc<Frame>> {
     source::scene_frame()
+}
+
+/// Select the most recent image at the requested timestamp and the movie duration in ms.
+pub(crate) fn decode_video(bytes: &[u8], time_ms: u64) -> Option<(Frame, u64)> {
+    codec::decode_video(bytes, time_ms)
 }
 
 /// Tightly packed top-down RGBA8 without row padding.
@@ -45,7 +58,7 @@ struct Requests {
     scene: Vec<PathBuf>,
     ui: Vec<PathBuf>,
     skip_flash: bool,
-    viewport: Option<(u64, Vec<PathBuf>)>,
+    viewport: Option<(u64, Vec<PathBuf>, Option<movie::Sample>)>,
     next: u64,
 }
 
@@ -68,20 +81,20 @@ impl Requests {
         paths
     }
 
-    fn request_viewport(&mut self) -> u64 {
+    fn request_viewport(&mut self, sample: Option<movie::Sample>) -> u64 {
         self.skip_flash = false;
-        if self.viewport.is_some() || self.ui.is_empty() {
+        if self.viewport.is_some() || (self.ui.is_empty() && sample.is_none()) {
             return 0;
         }
         self.next = self.next.wrapping_add(1).max(1);
-        self.viewport = Some((self.next, std::mem::take(&mut self.ui)));
+        self.viewport = Some((self.next, std::mem::take(&mut self.ui), sample));
         self.next
     }
 
-    fn complete(&mut self, ticket: u64) -> Option<Vec<PathBuf>> {
+    fn complete(&mut self, ticket: u64) -> Option<(Vec<PathBuf>, Option<movie::Sample>)> {
         self.viewport
-            .take_if(|(id, _)| *id == ticket)
-            .map(|(_, paths)| paths)
+            .take_if(|(id, _, _)| *id == ticket)
+            .map(|(_, paths, sample)| (paths, sample))
     }
 }
 
@@ -91,6 +104,8 @@ struct Recorder {
     names: [Option<String>; 2],
     last: [Option<PathBuf>; 2],
     settings: Option<profile::Settings>,
+    #[cfg(native_stubs)]
+    session: session::Session,
 }
 
 fn recorder() -> MutexGuard<'static, Recorder> {
@@ -142,6 +157,7 @@ pub(crate) unsafe fn set_settings(data: *const std::ffi::c_void) {
     };
     let mut state = recorder();
     state.settings = Some(profile::Settings::from_words(words));
+    state.reconfigure();
 }
 
 #[cfg(native_stubs)]
@@ -196,7 +212,11 @@ pub(crate) fn camera_flash() -> bool {
     std::mem::take(&mut recorder().requests.skip_flash)
 }
 
-fn capture(paths: Vec<PathBuf>, frame: Option<Arc<Frame>>) {
+#[cfg(native_stubs)]
+fn capture(paths: Vec<PathBuf>, sample: Option<movie::Sample>, frame: Option<Arc<Frame>>) {
+    if let Some(sample) = sample {
+        recorder().encode(sample, frame.as_deref());
+    }
     let Some(image) = frame else {
         eprintln!("Recording readback unavailable");
         return;
@@ -219,11 +239,11 @@ mod tests {
         queue.push("hud".into(), true);
         queue.push("scene".into(), false);
         assert_eq!(queue.scene(true), [PathBuf::from("scene")]);
-        let ticket = queue.request_viewport();
+        let ticket = queue.request_viewport(None);
         assert_ne!(ticket, 0);
-        assert_eq!(queue.request_viewport(), 0);
+        assert_eq!(queue.request_viewport(None), 0);
         assert!(queue.complete(ticket + 1).is_none());
-        assert_eq!(queue.complete(ticket).unwrap(), [PathBuf::from("hud")]);
+        assert_eq!(queue.complete(ticket).unwrap().0, [PathBuf::from("hud")]);
         assert!(queue.complete(ticket).is_none());
         queue.push("without_window".into(), true);
         assert_eq!(queue.scene(false), [PathBuf::from("without_window")]);

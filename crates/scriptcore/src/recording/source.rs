@@ -73,6 +73,7 @@ pub extern "system" fn oh_set_scene_reader_v1(reader: Option<ReadSceneV1>) -> i3
     *source = reader;
     PIXELS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut state = recorder();
+    state.attach(reader.is_some());
     let next = state.requests.next;
     state.requests = super::Requests {
         next,
@@ -86,16 +87,24 @@ pub extern "system" fn oh_set_scene_reader_v1(reader: Option<ReadSceneV1>) -> i3
 #[no_mangle]
 pub extern "system" fn oh_present_recording_scene_v1(has_ui: u8) {
     PIXELS.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let paths = recorder().requests.scene(has_ui != 0);
-    if !paths.is_empty() {
-        capture(paths, scene_frame());
+    let (paths, sample) = {
+        let mut state = recorder();
+        (
+            state.requests.scene(has_ui != 0),
+            state.sample(false, has_ui != 0),
+        )
+    };
+    if !paths.is_empty() || sample.is_some() {
+        capture(paths, sample, scene_frame());
     }
 }
 
 #[cfg(native_stubs)]
 #[no_mangle]
 pub extern "system" fn oh_request_recording_viewport_v1() -> u64 {
-    recorder().requests.request_viewport()
+    let mut state = recorder();
+    let sample = state.sample(true, true);
+    state.requests.request_viewport(sample)
 }
 
 #[cfg(native_stubs)]
@@ -108,9 +117,9 @@ pub unsafe extern "system" fn oh_submit_recording_viewport_v1(
     len: usize,
 ) {
     let pending = recorder().requests.complete(ticket);
-    if let Some(paths) = pending {
+    if let Some((paths, sample)) = pending {
         // SAFETY: the view is pinned by the window for the duration of this callback.
-        capture(paths, unsafe { copy(width, height, data, len) });
+        capture(paths, sample, unsafe { copy(width, height, data, len) });
     }
 }
 

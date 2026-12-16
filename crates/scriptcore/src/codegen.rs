@@ -755,6 +755,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastVideoKey") => (AbiKind::Aggregate(16), &[], "NativeAggregate16(crate::recording::key())"),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_Pause") => (Void, &[], "crate::recording::pause()"),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_Start") => (Void, &[], "crate::recording::start()"),
+            ("ScriptCore.VideoRecorder", "VideoRecorder_Stop") => (Void, &[], "crate::recording::stop()"),
             ("ScriptCore.World", "World_FindPointsOnRoofs") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer], "unsafe { crate::saved_native_reader::roofs::points::random(_arg0, _arg1, _arg2) }"),
             ("ScriptCore.World", "World_FindPointsOnRoofsAbove") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer], "unsafe { crate::saved_native_reader::roofs::points::above(_arg0, _arg1, _arg2) }"),
             ("ScriptCore.World", "World_GetPagodaRoofCurveChoiceImpl") => (Scalar("u32"), &[], "crate::saved_native_reader::roofs::edit::curve()"),

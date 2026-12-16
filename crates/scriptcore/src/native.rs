@@ -59,6 +59,9 @@ impl Services {
     }
 
     pub(super) fn recording_status(&self) -> u32 {
+        if let Some(status) = crate::recording::status() {
+            return status;
+        }
         match self.status().recorder_state {
             state @ 1..=4 => state,
             _ => 0,
