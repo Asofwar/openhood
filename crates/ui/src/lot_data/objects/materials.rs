@@ -83,13 +83,14 @@ impl Surface {
 pub(super) struct Bindings {
     owners: Vec<u64>,
     suppressed: std::collections::BTreeSet<u64>,
+    hide_unbound: bool,
     selected: BTreeMap<(u64, Tgi), DiffuseMaps>,
     overlays: BTreeMap<u64, Arc<Overlays>>,
 }
 
 impl Bindings {
     pub(super) fn suppressed(&self, owner: Option<u64>) -> bool {
-        owner.is_some_and(|id| self.suppressed.contains(&id))
+        owner.map_or(self.hide_unbound, |id| self.suppressed.contains(&id))
     }
 
     pub(super) fn surface(&self, placement: &Placement, lod: Tgi) -> Surface {
@@ -118,6 +119,11 @@ impl Bindings {
 }
 
 impl LotObjects {
+    /// Placements without a native owner cannot belong to a CAS channel.
+    pub(in crate::lot_data) fn hide_unbound(&mut self, hide: bool) {
+        self.materials.hide_unbound = hide;
+    }
+
     pub(in crate::lot_data) fn set_suppressed_models(&mut self, ids: &[u64]) {
         self.materials.suppressed.clear();
         self.materials.suppressed.extend(ids.iter().copied());
@@ -152,3 +158,17 @@ impl LotObjects {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn temporary_room_channel_excludes_only_unbound_or_suppressed_models() {
+    let mut selection = Bindings::default();
+    selection.suppressed.insert(1);
+    assert!(!selection.suppressed(None));
+    selection.hide_unbound = true;
+    assert!(selection.suppressed(None));
+    assert!(selection.suppressed(Some(1)));
+    assert!(!selection.suppressed(Some(2)));
+    selection.hide_unbound = false;
+    assert!(!selection.suppressed(None));
+}

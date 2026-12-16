@@ -2924,6 +2924,7 @@ impl OpenLot {
             });
         let shadow_frustum =
             world_shadow.and_then(|shadow| ViewFrustum::from_projection(shadow.projection));
+        self.objects.hide_unbound(cas);
         let (casters, mut frame) = if options.view == BuildingView::SavedExterior {
             (
                 shadow_frustum
