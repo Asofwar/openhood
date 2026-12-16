@@ -42,7 +42,7 @@ const AREAS: [u32; 2] = [0xc6a6_2be3 ^ WORDS, 0xfd36_b161 ^ WORDS];
 type Resources = BTreeMap<Tgi, Vec<u8>>;
 type Export = (Vec<u8>, Vec<Tgi>, Resources);
 
-fn local_key(key: &Tgi) -> bool {
+pub(super) fn local_key(key: &Tgi) -> bool {
     let group = key.group & 0xff_ffff;
     match key.type_id {
         SIMO | TXTF | TXTC | 0xb4dd_716b | 0x044a_e110 | 0xdea2_951c => true,

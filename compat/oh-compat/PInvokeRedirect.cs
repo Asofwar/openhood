@@ -128,6 +128,12 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_StoreHouseholdContentsImpl", 4, 1,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_StoreHouseholdContentsImpl", 4, 2,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_StoreHouseholdContentsImpl", 4, 3,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
                 AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_StoreInventoryImpl", 3, 0,
                     "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
                 AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_StoreInventoryImpl", 3, 1,
@@ -285,6 +291,8 @@ namespace OpenHood.Compat
                         {
                             if (import.EntryPoint == "DownloadContent_GetImportedSimResourceKeys")
                                 AdjustContentOutputs(method, 2, 0);
+                            else if (import.EntryPoint == "DownloadContent_ImportHouseholdContentsImpl")
+                                AdjustContentOutputs(method, 4, 1, 2, 3);
                             else if (import.EntryPoint == "DownloadContent_ImportInventoryImpl")
                                 AdjustContentOutputs(method, 4, 1, 2, 3);
                             else if (import.EntryPoint == "DownloadContent_ImportSimDescriptionImpl")

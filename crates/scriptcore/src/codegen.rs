@@ -175,6 +175,14 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.DownloadContent",
+                        "DownloadContent_ImportHouseholdContentsImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
+                        "DownloadContent_StoreHouseholdContentsImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
                         "DownloadContent_ImportInventoryImpl"
                     )
                     | (
@@ -601,6 +609,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_StoreHouseholdContentsImpl") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer, Pointer], "unsafe { crate::download_content::household::store(_arg0,_arg1,_arg2,_arg3) }"),
+            ("ScriptCore.DownloadContent", "DownloadContent_ImportHouseholdContentsImpl") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer, Pointer], "unsafe { crate::download_content::household::import(_arg0,_arg1,_arg2,_arg3) }"),
+            ("ScriptCore.DownloadContent", "DownloadContent_DeleteHouseholdContentsImpl") => (Scalar("i8"), &[Scalar("u64")], "crate::download_content::household::delete(_arg0)"),
             ("ScriptCore.DownloadContent", "DownloadContent_StoreInventoryImpl") => (Scalar("u64"), &[Pointer, Pointer, Pointer], "unsafe { crate::download_content::inventory::store(_arg0,_arg1,_arg2) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_ImportInventoryImpl") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer, Pointer], "unsafe { crate::download_content::inventory::import(_arg0,_arg1,_arg2,_arg3) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_DeleteInventoryImpl") => (Scalar("i8"), &[Scalar("u64")], "crate::download_content::inventory::delete(_arg0)"),
