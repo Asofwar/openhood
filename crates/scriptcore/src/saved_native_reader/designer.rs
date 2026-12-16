@@ -114,6 +114,7 @@ pub(crate) fn install(
         .or_default()
         .transfer
         .get_or_insert_with(|| Box::new(Extras::default()));
+    extras.design_dirty = true;
     if let Some(old) = extras.design.take() {
         extras.inline.remove(&old);
     }

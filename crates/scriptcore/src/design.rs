@@ -22,6 +22,8 @@ use crate::{
 mod images;
 mod materials;
 mod programs;
+#[allow(unsafe_code)]
+pub(crate) mod raw;
 pub(crate) mod swap;
 
 pub(crate) use crate::windows::retain_image;

@@ -16,7 +16,7 @@ use super::{fresh_key, images, materials::Texture, read_data};
 #[derive(Clone)]
 pub(super) struct Program {
     pub(super) key: Tgi,
-    recipe: Arc<Recipe>,
+    pub(super) recipe: Arc<Recipe>,
     pub(super) bytes: Option<Arc<[u8]>>,
 }
 
@@ -62,7 +62,6 @@ impl Programs {
         if bytes.is_empty() {
             return false;
         }
-        self.channels.remove(&id);
         let Some(program) = fresh_key(types::TXTC).and_then(|k| Program::parse(k, bytes)) else {
             return false;
         };
