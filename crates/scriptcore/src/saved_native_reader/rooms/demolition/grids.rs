@@ -34,7 +34,7 @@ fn filled<const N: usize>(header: [u32; N], size: usize, value: u8) -> Vec<u8> {
     data
 }
 
-fn flat_layers(id: u64, [width, depth]: [u32; 2]) -> Edits {
+pub(super) fn flat_layers(id: u64, [width, depth]: [u32; 2]) -> Edits {
     let tiles = width as usize * depth as usize;
     let vertices = (width + 1) as usize * (depth + 1) as usize;
     let grid = [1, width, depth, 1];

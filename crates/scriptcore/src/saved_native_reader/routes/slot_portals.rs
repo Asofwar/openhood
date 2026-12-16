@@ -12,7 +12,6 @@ use oh_formats::{
     lot_routing::{PortalCost, PortalEndpoint as End},
     types,
 };
-use oh_world::native_objects::NativeTransform;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -190,13 +189,7 @@ fn generate(
         let view = world.lot(lot).ok_or(Unsupported)?;
         let end = |i: usize| -> Result<End, Unsupported> {
             let [x, y, z, _] = local_matrix(&slots[i])[3];
-            let position = pose
-                .compose_child(NativeTransform {
-                    position: [x, y, z],
-                    rotation: [0., 0., 0., 1.],
-                    parent: None,
-                })
-                .position;
+            let position = pose.transform_point([x, y, z]);
             let p = view.local(position);
             Ok(End {
                 x: p.x,

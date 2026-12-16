@@ -119,7 +119,7 @@ impl SavedSearchWorld<'_> {
                         return Ok(false);
                     }
                     let hit = flooded(lot, p)?;
-                    if hit && animal {
+                    if hit && !oh_formats::species_definitions::is_human(flags) {
                         let start = at(scale - step);
                         let mut surface = p;
                         if let Some(t) = boundary(lot, start, sample)? {
