@@ -175,6 +175,14 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.DownloadContent",
+                        "DownloadContent_CreateHostMySimInvite"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
+                        "DownloadContent_AcceptSendMeYourSimInvite"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
                         "DownloadContent_ExportContentImpl"
                     )
                     | (
@@ -633,6 +641,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_CreateHostMySimInvite") => (Scalar("i8"), &[Scalar("i64"), Scalar("i32"), Scalar("u32"), Scalar("i64"), Scalar("i64"), Scalar("i32"), AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, Pointer, Pointer, Pointer, Pointer], "unsafe { crate::download_content::publish::items::invite(crate::social::passport::Destination::Send{user:_arg0,details:[crate::native::read_string(_arg7,usize::MAX),crate::native::read_string(_arg8,usize::MAX),crate::native::read_string(_arg9,usize::MAX)]},_arg1,_arg2,_arg3,_arg4,_arg5,crate::native::read_string(_arg6,usize::MAX),[_arg10,_arg11,_arg12,_arg13]) }"),
+            ("ScriptCore.DownloadContent", "DownloadContent_AcceptSendMeYourSimInvite") => (Scalar("i8"), &[Scalar("u32"), Scalar("i32"), Scalar("u32"), Scalar("i64"), Scalar("i64"), Scalar("i32"), AbiKind::WideString, Pointer, Pointer, Pointer, Pointer], "unsafe { crate::download_content::publish::items::invite(crate::social::passport::Destination::Reply{post:_arg0},_arg1,_arg2,_arg3,_arg4,_arg5,crate::native::read_string(_arg6,usize::MAX),[_arg7,_arg8,_arg9,_arg10]) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_ExportContentImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u64"), AbiKind::WideString, Pointer, Pointer, Pointer, Pointer, Scalar("i64")], "unsafe { crate::download_content::publish::items::export(_arg0,_arg1,crate::native::read_string(_arg2,usize::MAX),[_arg3,_arg4,_arg5,_arg6],_arg7) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_ExportResourceImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16), AbiKind::WideString, AbiKind::WideString], "crate::download_content::publish::items::resource(_arg0.0,unsafe { crate::native::read_string(_arg1, usize::MAX) },unsafe { crate::native::read_string(_arg2, usize::MAX) })"),
             ("ScriptCore.DownloadContent", "DownloadContent_ExportHouseholdImpl") => (Scalar("i8"), &[AbiKind::WideString, Pointer], "unsafe { crate::download_content::publish::share(crate::wide_path(_arg0),_arg1,false) }"),

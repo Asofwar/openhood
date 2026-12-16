@@ -499,8 +499,120 @@ pub(crate) fn reject(id: i64) {
     );
 }
 
+/// Reserve a departure only after the transfer was encoded. A replying
+/// Sim inherits the author of the post as owner, with no assigned host.
+pub(crate) enum Destination {
+    Send {
+        user: i64,
+        details: [Option<Vec<u16>>; 3],
+    },
+    Reply {
+        post: u32,
+    },
+}
+
+pub(crate) struct Departure {
+    pub passport: i32,
+    pub index: u32,
+    pub guid: i64,
+    pub career: i64,
+    pub level: i32,
+    pub sim: String,
+}
+
+fn reserve(m: &mut Manager, d: &Departure, owner: i64, host: i64, post: i64) -> bool {
+    if m.uploading != NONE {
+        return false;
+    }
+    let Some(slot) = m.slots.get_mut(d.index as usize) else {
+        return false;
+    };
+    m.uploading = d.index as i32;
+    *slot = Slot {
+        id: d.passport,
+        owner,
+        host,
+        post,
+        state: 0,
+        server_slot: NONE,
+        guid: d.guid,
+        career: d.career,
+        level: d.level,
+        gift: -1,
+        name: Some(d.sim.clone()),
+        image: None,
+    };
+    true
+}
+
+pub(crate) fn upload(destination: Destination, d: Departure, package: Vec<u8>) -> i8 {
+    let (op, owner, host, post, details) = match destination {
+        Destination::Send { user, details } => {
+            let details = details.map(decode);
+            if details.iter().any(Option::is_none) {
+                return 0;
+            }
+            ("create_host_my_sim", user, user, -1, details)
+        }
+        Destination::Reply { post } => {
+            let post = i64::from(post);
+            let owner = lock().invitation(post).map_or(-1, |i| i.author);
+            (
+                "accept_send_me_your_sim",
+                owner,
+                -1,
+                post,
+                [None, None, None],
+            )
+        }
+    };
+    let accepted = lock()
+        .passport
+        .as_mut()
+        .is_some_and(|m| reserve(m, &d, owner, host, post));
+    if !accepted {
+        return 0;
+    }
+    // The package belongs to this request, independent of the travel bin.
+    // Keep the dispatch lock-free, as the provider may publish a new snapshot.
+    let args = json!([host, post, d.passport, d.index, d.guid, d.career, d.level, d.sim, details]);
+    let result = crate::online::with_payload(package, |handle, length| {
+        request(op, json!([args, handle, length]))
+    });
+    if result == 0 {
+        return 1;
+    }
+    if let Some(m) = lock().passport.as_mut().filter(|m| {
+        m.uploading == d.index as i32
+            && m.slot(m.uploading)
+                .is_some_and(|r| r.id == d.passport && r.guid == d.guid)
+    }) {
+        m.fail(result);
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reserve_departure_preserves_owner_and_rejects_second_upload() {
+        let mut m: Manager = serde_json::from_str(r#"{"slots":[{},{},{},{},{},{}]}"#).unwrap();
+        let d = Departure {
+            passport: 7,
+            index: 2,
+            guid: 21,
+            career: 8,
+            level: 5,
+            sim: "A".into(),
+        };
+        assert!(reserve(&mut m, &d, 18, -1, 99));
+        assert!(!reserve(&mut m, &d, 19, 19, -1));
+        let s = &m.slots[2];
+        assert_eq!(
+            (s.id, s.owner, s.host, s.post, s.server_slot, s.gift),
+            (7, 18, -1, 99, NONE, -1)
+        );
+    }
     use super::*;
     #[test]
     fn travel_slots_exclude_hosts_and_busy_transfers() {

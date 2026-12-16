@@ -128,6 +128,22 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_CreateHostMySimInvite", 14, 10,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_CreateHostMySimInvite", 14, 11,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_CreateHostMySimInvite", 14, 12,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_CreateHostMySimInvite", 14, 13,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_AcceptSendMeYourSimInvite", 11, 7,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_AcceptSendMeYourSimInvite", 11, 8,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_AcceptSendMeYourSimInvite", 11, 9,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_AcceptSendMeYourSimInvite", 11, 10,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
                 AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_ExportContentImpl", 8, 3,
                     "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
                 AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_ExportContentImpl", 8, 4,

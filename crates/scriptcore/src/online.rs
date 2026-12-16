@@ -303,8 +303,79 @@ pub(crate) fn check_url(url: Option<Vec<u16>>) -> i8 {
     1
 }
 
+/// The provider can read a borrowed package during synchronous dispatch.
+/// Tokens are independent for nested requests and expire on every exit.
+static PAYLOADS: LazyLock<Mutex<BTreeMap<u64, std::sync::Arc<[u8]>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+pub(super) fn with_payload<T>(data: Vec<u8>, send: impl FnOnce(u64, usize) -> T) -> T {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    struct Borrowed(u64);
+    impl Drop for Borrowed {
+        fn drop(&mut self) {
+            PAYLOADS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+    let length = data.len();
+    let token = Borrowed(NEXT.fetch_add(1, Ordering::Relaxed));
+    PAYLOADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(token.0, data.into());
+    send(token.0, length)
+}
+
+/// # Safety
+/// The application supplies capacity writable bytes. A null buffer reports
+/// the required length. An expired token always reports zero.
+#[no_mangle]
+pub unsafe extern "system" fn oh_service_payload_v1(
+    token: u64,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    let data = PAYLOADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&token)
+        .cloned();
+    let Some(data) = data else {
+        return 0;
+    };
+    if !out.is_null() && capacity >= data.len() {
+        // SAFETY: The application owns the supplied output and the source
+        // remains alive through this copy even on concurrent cancellation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+        }
+    }
+    data.len()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn request_payload_cannot_be_adopted_after_dispatch() {
+        let id = super::with_payload(vec![1, 7, 9], |id, n| {
+            let mut buf = [0u8; 3];
+            // SAFETY: buf has room for the whole payload.
+            assert_eq!(
+                unsafe { super::oh_service_payload_v1(id, buf.as_mut_ptr(), buf.len()) },
+                n
+            );
+            assert_eq!(buf, [1, 7, 9]);
+            id
+        });
+        // SAFETY: A null target only queries the size.
+        assert_eq!(
+            unsafe { super::oh_service_payload_v1(id, std::ptr::null_mut(), 0) },
+            0
+        );
+    }
     use super::*;
     #[test]
     fn anonymous_access_sees_status_and_keeps_entitlements_private() {

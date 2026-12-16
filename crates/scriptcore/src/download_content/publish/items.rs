@@ -175,6 +175,63 @@ pub(crate) unsafe fn export(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// The input arrays are pinned by the content adapter. No managed pointer
+/// is retained in the transfer request or across the service callback.
+pub(crate) unsafe fn invite(
+    destination: crate::social::passport::Destination,
+    passport: i32,
+    index: u32,
+    guid: i64,
+    career: i64,
+    level: i32,
+    name: Option<Vec<u16>>,
+    inputs: [*const c_void; 4],
+) -> i8 {
+    use crate::social::passport::{self, Departure};
+    let [keys, ids, script, tags] = inputs;
+    if keys.is_null() || ids.is_null() || script.is_null() || index >= 6 {
+        return 0;
+    }
+    // SAFETY: All four descriptors are live for the duration of this call.
+    let (data, metadata) = unsafe {
+        (
+            Transfer::input(keys, ids, script),
+            streams::copy_bytes(tags),
+        )
+    };
+    let Some((data, tags)) = data.zip(metadata) else {
+        return 0;
+    };
+    let Some(mut meta) = Meta::read(&tags) else {
+        return 0;
+    };
+    let name = name
+        .map(|n| String::from_utf16_lossy(&n))
+        .unwrap_or_default();
+    if meta.title.is_empty() {
+        meta.title = name.clone();
+    }
+    let Some(bytes) =
+        sim(data, 0, -1, true).and_then(|entries| super::encode("sim", entries, &meta))
+    else {
+        return 0;
+    };
+    passport::upload(
+        destination,
+        Departure {
+            passport,
+            index,
+            guid,
+            career,
+            level,
+            sim: name,
+        },
+        bytes,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
