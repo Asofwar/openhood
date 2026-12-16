@@ -12,7 +12,7 @@ pub(in crate::windows) struct Label {
 }
 
 impl GridState {
-    fn invalidate_cell_size(&mut self, (column, row): Position) {
+    pub(super) fn invalidate_cell_size(&mut self, (column, row): Position) {
         if let Some(track) = self.rows.get_mut(&row) {
             track.cached = UNSET;
         }
@@ -64,7 +64,11 @@ impl WindowRegistry {
     }
 
     pub(super) fn layout_text_cells(&mut self, grid: u32) {
-        if !self.grid_text.contains_key(&grid) {
+        if !self.grid_text.contains_key(&grid)
+            && !self
+                .grid_window(grid)
+                .is_some_and(|w| w.grid.cells.values().any(Cell::paints))
+        {
             return;
         }
         let bounds = self.client_area(grid).and_then(|client| {
@@ -73,15 +77,24 @@ impl WindowRegistry {
             let rows = self.visible_tracks(grid, 1, client[1])?;
             Some((first, columns, rows))
         });
-        let Some(cells) = self.grid_text.get_mut(&grid) else {
-            return;
-        };
-        for (&(column, row), label) in cells {
-            label.area = bounds.as_ref().and_then(|(first, columns, rows)| {
+        let rect = |(column, row): Position| {
+            bounds.as_ref().and_then(|(first, columns, rows)| {
                 let &[x, right] = columns.get(column.checked_sub(first[0])? as usize)?;
                 let &[y, bottom] = rows.get(row.checked_sub(first[1])? as usize)?;
                 Some([x, y, right, bottom])
-            });
+            })
+        };
+        if let Some(cells) = self.grid_text.get_mut(&grid) {
+            for (&key, label) in cells {
+                label.area = rect(key);
+            }
+        }
+        if let Some(state) = self.grid_mut(grid) {
+            for (&key, cell) in &mut state.cells {
+                if cell.paints() {
+                    cell.area = rect(key);
+                }
+            }
         }
     }
 }
@@ -89,12 +102,15 @@ impl WindowRegistry {
 pub(in crate::windows) fn refresh_dirty(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent)) {
     let dirty: Vec<_> = {
         let r = lock(windows);
-        r.grid_text
-            .keys()
-            .copied()
-            .filter(|&h| {
-                r.grid_window(h)
-                    .is_some_and(|w| w.attached && w.loaded_state)
+        r.windows
+            .iter()
+            .filter_map(|(&h, w)| {
+                (w.class == GRID_CLASS
+                    && !w.factory
+                    && w.attached
+                    && w.loaded_state
+                    && (r.grid_text.contains_key(&h) || w.grid.cells.values().any(Cell::paints)))
+                .then_some(h)
             })
             .collect()
     };
@@ -127,7 +143,7 @@ pub(crate) fn set(grid: u32, column: i32, row: i32, value: Option<Vec<u16>>) {
     }
 }
 
-fn set_with(
+pub(super) fn set_with(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     grid: u32,
@@ -159,16 +175,18 @@ fn set_with(
     {
         let mut r = lock(windows);
         let state = r.grid_mut(grid)?;
-        let cell = state.cells.entry(key).or_insert(Cell {
-            window: None,
-            stretch: [false; 2],
-            data: 0,
-        });
+        let cell = state.cells.entry(key).or_default();
         // A detach callback may have placed a new window at this position.
         if cell.window.is_some() {
             return None;
         }
+        let image = cell.image.take();
+        cell.bitmap_size = None;
+        cell.area = None;
         state.invalidate_cell_size(key);
+        if let Some(image) = image {
+            r.release_image(image);
+        }
         r.grid_text
             .entry(grid)
             .or_default()

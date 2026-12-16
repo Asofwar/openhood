@@ -254,6 +254,11 @@ impl WindowRegistry {
     /// Move any retained subtree into its handle entry without moving or
     /// duplicating individual images. Its children still belong to it.
     pub(super) fn release_window_drawables(&mut self, window: &mut super::Window) {
+        for cell in window.grid.cells.values_mut() {
+            if let Some(image) = cell.image.take() {
+                self.release_image(image);
+            }
+        }
         let roots = std::mem::take(&mut window.properties)
             .into_values()
             .filter_map(|value| match value {
