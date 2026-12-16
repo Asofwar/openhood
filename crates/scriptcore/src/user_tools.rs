@@ -24,6 +24,7 @@ struct Manager {
     prices: PriceScales,
     active: Option<input::Tool>,
     settings: input::Settings,
+    previewing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -129,7 +130,20 @@ pub(crate) fn active_lot_changed() {
     if input::current_id().is_some_and(|id| !matches!(id, 28 | 29)) {
         close(true);
     }
+    preview(false);
     events::notify(4, 0, 0);
+}
+
+fn preview(enabled: bool) -> bool {
+    let Ok(mut holder) = MANAGER.lock() else {
+        return false;
+    };
+    let Some(manager) = holder.as_mut() else {
+        return false;
+    };
+    let changed = enabled != manager.previewing;
+    manager.previewing = enabled;
+    changed
 }
 
 pub(crate) fn flush() {
@@ -192,6 +206,16 @@ pub(crate) fn generic_with_product(
             }
         }
         102 => tool_edit::flush(true),
+        103 => {
+            if let Some(lot) = tool_edit::lot() {
+                if preview(true) && !tool_edit::realize(lot) {
+                    preview(false);
+                }
+            }
+        }
+        104 => {
+            preview(false);
+        }
         502 => tool_edit::report(),
         0..=31 | 50 | 51 => {
             input::product(
@@ -219,7 +243,22 @@ pub(crate) fn generic(operation: u32) {
         return;
     }
     match tool_switch(operation) {
-        Some(Switch::Mode(mode)) => crate::saved_native_reader::set_play_mode(mode),
+        Some(Switch::Mode(mode)) => {
+            let previous = tool_edit::play_mode();
+            crate::saved_native_reader::set_play_mode(mode);
+            if previous.is_some_and(|old| old.editor() != mode.editor())
+                && tool_edit::play_mode() == Some(mode)
+            {
+                preview(false);
+                if !mode.editor() {
+                    close(false);
+                }
+                tool_edit::flush(false);
+                if mode.editor() {
+                    events::notify(4, 0, 0);
+                }
+            }
+        }
         Some(Switch::Tool(tool)) => crate::saved_native_reader::set_world_tool(tool),
         Some(Switch::View(mode)) => {
             if crate::saved_native_reader::world_mounted() {

@@ -10,11 +10,19 @@ use oh_dbpf::Tgi;
 use oh_world::native_objects::NativeTransform;
 use std::{ffi::c_void, ptr};
 
+mod blueprint;
+mod gesture;
 mod history;
+mod structure;
 pub(crate) use super::lot_terrain::tools::Stroke;
+pub(crate) use gesture::{build, finish_area, Gesture};
 pub(crate) use history::terrain;
 pub(super) use history::History;
 pub(crate) use history::{change_history, flush, replace, report, submit_finish};
+
+pub(crate) fn play_mode() -> Option<user_tools::PlayMode> {
+    Some(READERS.lock().ok()?.active.as_ref()?.play_mode)
+}
 
 pub(crate) fn lot() -> Option<u64> {
     let id = display_levels::active()?;
@@ -135,7 +143,7 @@ fn blueprint_candidates(lot: u64) -> Vec<Subject> {
         .collect()
 }
 
-fn blueprint(object: &Subject) -> bool {
+fn is_blueprint(object: &Subject) -> bool {
     object
         .key
         .and_then(catalog_products::object_entry)
@@ -143,7 +151,17 @@ fn blueprint(object: &Subject) -> bool {
 }
 
 pub(crate) fn has_blueprint() -> bool {
-    lot().is_some_and(|id| blueprint_candidates(id).iter().any(blueprint))
+    lot().is_some_and(|id| blueprint_candidates(id).iter().any(is_blueprint))
+}
+
+pub(crate) fn realize(lot: u64) -> bool {
+    match blueprint::realize(lot) {
+        Ok(changed) => changed,
+        Err(error) => {
+            eprintln!("Could not realize room plan on lot {lot:016X}. {error:#}");
+            false
+        }
+    }
 }
 
 pub(crate) fn delete_blueprints() {
@@ -153,7 +171,7 @@ pub(crate) fn delete_blueprints() {
     let held = super::lot_state::hand::hand_object();
     let objects = blueprint_candidates(id)
         .into_iter()
-        .filter(blueprint)
+        .filter(is_blueprint)
         .filter(|&s| denied(s, s.id == held, false).is_none())
         .map(|s| s.id)
         .collect::<Vec<_>>();

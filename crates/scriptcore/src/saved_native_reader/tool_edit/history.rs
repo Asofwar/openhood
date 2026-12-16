@@ -30,6 +30,8 @@ enum Command {
     },
     Finish(Box<FinishChange>),
     Terrain(Box<TerrainChange>),
+    Structure(Box<super::structure::Change>),
+    Batch(Vec<Command>),
 }
 
 struct Member {
@@ -150,18 +152,31 @@ impl Command {
                 }
             }
             Self::Finish(change) => change.replace_object(old, new),
-            Self::Terrain(_) => {}
+            Self::Terrain(_) | Self::Structure(_) => {}
+            Self::Batch(commands) => {
+                for command in commands {
+                    command.replace_object(old, new);
+                }
+            }
         }
     }
 
     fn discard(self, effects: &mut Effects) {
-        if let Self::Objects { objects, .. } = self {
-            effects.retire.extend(
-                objects
-                    .into_iter()
-                    .filter(|s| s.suspended.is_some())
-                    .map(|s| s.id),
-            );
+        match self {
+            Self::Objects { objects, .. } => {
+                effects.retire.extend(
+                    objects
+                        .into_iter()
+                        .filter(|s| s.suspended.is_some())
+                        .map(|s| s.id),
+                );
+            }
+            Self::Batch(commands) => {
+                for command in commands {
+                    command.discard(effects);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -218,6 +233,33 @@ impl Command {
                 true
             }
             Self::Finish(change) => change.apply(reader, redo),
+            Self::Structure(change) => {
+                if change.apply(reader, redo).is_err() {
+                    return false;
+                }
+                effects.dirty.push(change.lot);
+                true
+            }
+            Self::Batch(commands) => {
+                // Apply in transaction order on redo and in reverse on undo.
+                // Do not publish notifications for a partially applied room.
+                let mut pending = Effects::default();
+                let len = commands.len();
+                let index = |n| if redo { n } else { len - 1 - n };
+                for n in 0..len {
+                    if !commands[index(n)].apply(reader, redo, &mut pending) {
+                        for done in (0..n).rev() {
+                            commands[index(done)].apply(reader, !redo, &mut pending);
+                        }
+                        return false;
+                    }
+                }
+                effects.sounds.extend(pending.sounds);
+                effects.events.extend(pending.events);
+                effects.dirty.extend(pending.dirty);
+                effects.retire.extend(pending.retire);
+                true
+            }
             Self::Terrain(change) => {
                 if change.apply(reader, redo).is_err() {
                     return false;
@@ -379,6 +421,89 @@ pub(crate) fn terrain(lot: u64, stroke: Stroke<'_>) -> bool {
             return false;
         }
         reader.tool_history.push(command, effects);
+        true
+    })
+}
+
+pub(super) fn structure(change: super::structure::Change) -> bool {
+    update(|reader, effects| {
+        let mut command = Command::Structure(Box::new(change));
+        if !command.apply(reader, true, effects) {
+            return false;
+        }
+        reader.tool_history.push(command, effects);
+        true
+    })
+}
+
+pub(super) fn surfaces(
+    geometry: Option<super::structure::Change>,
+    materials: FinishChange,
+) -> bool {
+    update(|reader, effects| {
+        let finish = Command::Finish(Box::new(materials));
+        let command = if let Some(change) = geometry {
+            effects.dirty.push(change.lot);
+            Command::Batch(vec![Command::Structure(Box::new(change)), finish])
+        } else {
+            finish
+        };
+        reader.tool_history.push(command, effects);
+        true
+    })
+}
+
+/// Construction resources and material overrides have already been
+/// published. The caller keeps them for rollback until all managers agree.
+pub(super) fn realized(
+    lot: u64,
+    sources: &[u64],
+    created: &[u64],
+    geometry: &mut Option<super::structure::Change>,
+    materials: &mut Option<FinishChange>,
+) -> bool {
+    update(|reader, effects| {
+        if sources.is_empty()
+            || sources
+                .iter()
+                .chain(created)
+                .any(|&id| manager_of_object(reader, id) != Some(lot))
+        {
+            return false;
+        }
+        let mut originals = Vec::with_capacity(sources.len());
+        for &id in sources {
+            let mut member = Member::new(id);
+            member.leave(reader);
+            originals.push(member);
+            effects.events.push((19, id, lot));
+        }
+        let mut batch = vec![Command::Objects {
+            lot,
+            objects: originals,
+            creation: false,
+            blueprint: false,
+        }];
+        if let Some(change) = geometry.take() {
+            batch.push(Command::Structure(Box::new(change)));
+        }
+        if let Some(change) = materials.take() {
+            batch.push(Command::Finish(Box::new(change)));
+        }
+        if !created.is_empty() {
+            let objects = created.iter().rev().map(|&id| Member::new(id)).collect();
+            batch.push(Command::Objects {
+                lot,
+                objects,
+                creation: true,
+                blueprint: false,
+            });
+            for &id in created {
+                effects.events.push((18, id, lot));
+            }
+        }
+        effects.dirty.push(lot);
+        reader.tool_history.push(Command::Batch(batch), effects);
         true
     })
 }

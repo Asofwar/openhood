@@ -102,6 +102,40 @@ pub struct BuildFields {
     pub fireplace_object: Option<oh_dbpf::Tgi>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PoolCurve {
+    pub interior: bool,
+    pub wall: oh_dbpf::Tgi,
+    pub foundation: oh_dbpf::Tgi,
+    pub cutout: oh_dbpf::Tgi,
+    pub size: [u32; 2],
+}
+
+pub fn pool_curve(data: &[u8]) -> Result<PoolCurve, Error> {
+    let mut src = Reader(data);
+    if src.word()? != 1 {
+        return Err(Error::Invalid("pool curve version"));
+    }
+    let (mut body, keys) = key_section(src, false)?;
+    common_product(&mut body, String::new())?;
+    let interior = body.word()? != 0;
+    let wall = lookup(&keys, body.count()?)?.ok_or(Error::Invalid("pool wall key"))?;
+    body.skip(8)?;
+    let foundation = lookup(&keys, body.count()?)?.ok_or(Error::Invalid("pool foundation key"))?;
+    let cutout = lookup(&keys, body.count()?)?.ok_or(Error::Invalid("pool cutout key"))?;
+    let size = [body.word()?, body.word()?];
+    if size.contains(&0) || !body.0.is_empty() {
+        return Err(Error::Invalid("pool curve shape"));
+    }
+    Ok(PoolCurve {
+        interior,
+        wall,
+        foundation,
+        cutout,
+        size,
+    })
+}
+
 pub fn preset_section(kind: u32) -> Option<u32> {
     Some(match kind {
         types::OBJD => 1,

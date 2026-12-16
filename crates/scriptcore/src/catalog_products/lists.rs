@@ -385,6 +385,12 @@ pub(crate) fn blueprint_key(key: Tgi) -> Option<Tgi> {
 
 pub(crate) fn tool_default(id: u32) -> Option<Tgi> {
     let item = match id {
+        0 => structural(0)?.iter().find(|p| {
+            resources::read_installed_resource(p.key)
+                .ok()
+                .and_then(|data| oh_formats::catalog_wall::parse(&data).ok())
+                .is_some_and(|wall| wall.kind == 1)
+        })?,
         1 | 2 => surfaces()?
             .iter()
             .find(|p| p.object.finish.as_ref().is_some_and(|f| f.kind == 3 - id))?,
@@ -399,6 +405,13 @@ pub(crate) fn tool_default(id: u32) -> Option<Tgi> {
         }
     };
     Some(item.key)
+}
+
+pub(crate) fn foundation_product(kind: u32) -> Option<Tgi> {
+    structural(3)?
+        .iter()
+        .find(|p| p.object.build.is_some_and(|b| b.kind == kind))
+        .map(|p| p.key)
 }
 
 pub(crate) fn fireplace_object(key: Tgi) -> Option<Tgi> {

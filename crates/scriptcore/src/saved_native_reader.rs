@@ -1045,7 +1045,13 @@ pub(super) fn set_play_mode(mode: crate::user_tools::PlayMode) {
     reader
         .portal_edits
         .mode(mode.editor(), crate::display_levels::active().unwrap_or(0));
-    if !reader.play_mode.select(mode, has_view) {
+    let editor_transition = reader.play_mode.editor() || mode.editor();
+    if editor_transition
+        && (reader.play_mode.editor()
+            || crate::display_levels::active().is_some_and(|id| reader.lot_ids.contains(&id)))
+    {
+        reader.play_mode = mode;
+    } else if !reader.play_mode.select(mode, has_view) {
         record_unimplemented_in(reader, crate::user_tools::GENERIC);
     }
     drop(readers);

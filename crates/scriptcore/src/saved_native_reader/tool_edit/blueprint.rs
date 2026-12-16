@@ -1,0 +1,318 @@
+//! Realization replaces placed room previews with a single reversible edit.
+//! Leave the source previews in the manager until every new object and
+//! material is ready, including scripted construction and slot attachment.
+
+mod read;
+
+use self::read::{Plan, Style};
+use super::{blueprint_candidates, history, is_blueprint, structure::Workspace, READERS};
+use crate::{catalog_products::lists, design, object_factory, saved_native_reader};
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::Tgi;
+use oh_world::native_objects::NativeWorldPose;
+
+type Face = (u32, [f32; 3], [Tgi; 3], Option<Vec<u16>>);
+const EMPTY: Tgi = Tgi {
+    type_id: 0,
+    group: 0,
+    instance: 0,
+};
+
+struct Frame {
+    anchor: [f32; 2],
+    quarter: u32,
+    level: i32,
+    pose: NativeWorldPose,
+}
+
+impl Frame {
+    fn read(work: &Workspace, id: u64) -> Result<Self> {
+        let pose = READERS
+            .lock()
+            .ok()
+            .and_then(|readers| readers.active.as_ref()?.world.world_pose(id))
+            .context("missing blueprint transform")?;
+        let [x, _, z] = work.plot.world_to_local(pose.position);
+        let [rx, _, rz] = work.plot.world_to_local(pose.transform_point([1., 0., 0.]));
+        let turn = (rz - z).atan2(rx - x) / std::f32::consts::FRAC_PI_2;
+        ensure!(
+            turn.is_finite() && (turn - turn.round()).abs() < 0.001,
+            "non-cardinal blueprint"
+        );
+        let quarter = (turn.round() as i32).rem_euclid(4) as u32;
+        let level = work.level_at(pose.position)?;
+        // Avoid dropping a cell when the rotated lot frame round-trips an
+        // integral anchor a few floating-point units below its original value.
+        let anchor = [x, z].map(|value| {
+            if (value - value.round()).abs() < 0.0001 {
+                value.round()
+            } else {
+                value.floor()
+            }
+        });
+        Ok(Self {
+            anchor,
+            quarter,
+            level,
+            pose,
+        })
+    }
+
+    fn point(&self, [x, z]: [f32; 2]) -> [f32; 2] {
+        let [u, v] = match self.quarter {
+            0 => [x, z],
+            1 => [-z, x],
+            2 => [-x, -z],
+            _ => [z, -x],
+        };
+        [self.anchor[0] + u, self.anchor[1] + v]
+    }
+
+    fn tile(&self, at: [f32; 2], size: [u32; 2]) -> Result<[u32; 2]> {
+        let [x, z] = self.point(at.map(|v| v + 0.5));
+        ensure!(
+            (0. ..size[0] as f32).contains(&x) && (0. ..size[1] as f32).contains(&z),
+            "blueprint floor outside lot"
+        );
+        Ok([x.floor() as u32, z.floor() as u32])
+    }
+
+    fn mask(&self, mask: u8) -> u8 {
+        ((mask << self.quarter) | (mask >> (4 - self.quarter))) & 15
+    }
+
+    fn facing(&self, angle: f32) -> [f32; 3] {
+        let (sin, cos) = angle.sin_cos();
+        let x = self.pose.x_axis();
+        let z = self.pose.z_axis();
+        std::array::from_fn(|i| sin * x[i] + cos * z[i])
+    }
+}
+
+struct Object {
+    key: Tgi,
+    point: [f32; 3],
+    facing: [f32; 3],
+    parent: Option<(usize, u32)>,
+    xml: Option<Vec<u16>>,
+}
+
+#[derive(Default)]
+struct Contents {
+    sources: Vec<u64>,
+    items: Vec<Object>,
+    faces: Vec<Face>,
+}
+
+fn text(plan: &Plan, style: Style) -> Option<Vec<u16>> {
+    if let Some(index) = style.custom {
+        return plan.presets.get(index).cloned();
+    }
+    if style.preset == 0 {
+        return None;
+    }
+    crate::design_presets::xml_for(style.product, style.preset)
+}
+
+impl Contents {
+    fn face(&mut self, plan: &Plan, kind: u32, point: [f32; 3], style: Style) {
+        if style.product == EMPTY {
+            return;
+        }
+        let (keys, xml) = if style.custom.is_some() {
+            ([style.product, EMPTY, EMPTY], text(plan, style))
+        } else {
+            design::swap::preset(kind, style.product, style.preset)
+                .unwrap_or(([style.product, EMPTY, EMPTY], None))
+        };
+        self.faces.push((kind, point, keys, xml));
+    }
+
+    fn stage(&mut self, work: &mut Workspace, id: u64, plan: &Plan) -> Result<()> {
+        let frame = Frame::read(work, id)?;
+        let base = self.items.len();
+        let standard = lists::tool_default(0);
+        for part in &plan.partitions {
+            let floor = frame
+                .level
+                .checked_add(part.level)
+                .context("blueprint level overflow")?;
+            let [start, end] =
+                [part.start, part.end].map(|p| frame.point(p).map(|x| x.round() as i32));
+            let product = part
+                .style
+                .map(|s| s.product)
+                .or(standard)
+                .context("missing wall product")?;
+            if part.post {
+                work.post(start, floor, product)?;
+                continue;
+            }
+            work.wall(start, end, floor, Some(product))?;
+            let [dx, dz] = [(end[0] - start[0]) as f32, (end[1] - start[1]) as f32];
+            let length = dx.hypot(dz);
+            if length == 0. {
+                continue;
+            }
+            for (side, style) in part.sides.iter().enumerate() {
+                let Some(style) = *style else {
+                    continue;
+                };
+                let normal = if side == 0 { 0.125 } else { -0.125 };
+                let at = [
+                    start[0] as f32 + dx * 0.5 - dz * normal / length,
+                    start[1] as f32 + dz * 0.5 + dx * normal / length,
+                ];
+                let mut point = work.point(at, floor)?;
+                point[1] += 0.5;
+                self.face(plan, 3, point, style);
+            }
+        }
+        for floor in &plan.floors {
+            let level = frame
+                .level
+                .checked_add(floor.level)
+                .context("blueprint floor level")?;
+            let tile = frame.tile(floor.at, work.size)?;
+            let mask = frame.mask(floor.quadrant);
+            if let Some(style) = floor.style {
+                work.floor(tile, level, mask, Some(style.product))?;
+                let offsets = [[0.5, 0.25], [0.75, 0.5], [0.5, 0.75], [0.25, 0.5]];
+                for (sector, offset) in offsets.into_iter().enumerate() {
+                    if mask & (1 << sector) == 0 {
+                        continue;
+                    }
+                    let at = [tile[0] as f32 + offset[0], tile[1] as f32 + offset[1]];
+                    self.face(plan, 2, work.point(at, level)?, style);
+                }
+            } else {
+                let product = lists::foundation_product(3).context("missing pool product")?;
+                work.deck(tile, level, mask, Some(product))?;
+                if floor.cutout {
+                    work.floor(tile, level, mask, None)?;
+                }
+            }
+        }
+        for curve in &plan.curves {
+            let anchor = frame.point(curve.at);
+            let angle = (u32::from(curve.rotation) + 2 * frame.quarter) % 8;
+            let floor = frame
+                .level
+                .checked_add(curve.level)
+                .context("blueprint pool level")?;
+            work.curve(anchor, curve.size, floor, angle, curve.key, curve.convex)?;
+        }
+        for object in &plan.objects {
+            let level = frame
+                .level
+                .checked_add(object.level)
+                .context("blueprint object level")?;
+            let [x, y, z] = object.position;
+            let parent = object.parent.map(|(n, slot)| (base + n, slot));
+            let point = if let Some((owner, _)) = parent {
+                self.items
+                    .get(owner)
+                    .context("invalid blueprint parent")?
+                    .point
+            } else {
+                let mut p = work.point(frame.point([x, z]), level)?;
+                p[1] += y;
+                p
+            };
+            self.items.push(Object {
+                key: object.style.product,
+                point,
+                facing: frame.facing(object.facing),
+                parent,
+                xml: text(plan, object.style),
+            });
+        }
+        ensure!(
+            !plan.partitions.is_empty()
+                || !plan.floors.is_empty()
+                || !plan.objects.is_empty()
+                || !plan.curves.is_empty(),
+            "empty blueprint"
+        );
+        self.sources.push(id);
+        Ok(())
+    }
+
+    fn spawn(&self, lot: u64, created: &mut Vec<u64>) -> Result<()> {
+        for item in &self.items {
+            let id = object_factory::create_pinned(item.key, &[]);
+            ensure!(id != 0, "missing blueprint object");
+            created.push(id);
+            if let Some(xml) = item.xml.as_ref().filter(|xml| !xml.is_empty()) {
+                design::set_object_preset(id, Some(xml.clone()));
+                design::reset_object_texture(id);
+            }
+            ensure!(
+                saved_native_reader::add_object_to_managers(id, lot, item.point, item.facing) != 0,
+                "blueprint placement refused"
+            );
+            if let Some((index, slot)) = item.parent {
+                let parent = *created.get(index).context("missing blueprint parent")?;
+                let status =
+                    saved_native_reader::slot_links::attach_to_slot(id, parent, slot, 1, 0);
+                ensure!(matches!(status, 0 | 1), "blueprint slot unavailable");
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn realize(lot: u64) -> Result<bool> {
+    let mut work = Workspace::open(lot)?;
+    let mut room = Contents::default();
+    for source in blueprint_candidates(lot).into_iter().filter(is_blueprint) {
+        let xml_key = source
+            .key
+            .and_then(lists::blueprint_key)
+            .context("blueprint product has no room XML")?;
+        let xml = crate::resources::read_installed_resource(xml_key)?;
+        room.stage(&mut work, source.id, &Plan::parse(&xml)?)?;
+    }
+    if room.sources.is_empty() {
+        return Ok(false);
+    }
+    let mut structure = work.finish()?;
+    if let Some(edit) = &structure {
+        edit.publish(true)?;
+    }
+    let mut created = Vec::new();
+    let mut materials = None;
+    let result = (|| -> Result<()> {
+        room.spawn(lot, &mut created)?;
+        if !room.faces.is_empty() {
+            materials = Some(
+                design::swap::apply_blueprint(std::mem::take(&mut room.faces))
+                    .context("blueprint material assignment refused")?,
+            );
+        }
+        ensure!(
+            super::lot() == Some(lot)
+                && super::user_tools::running()
+                && history::realized(lot, &room.sources, &created, &mut structure, &mut materials),
+            "blueprint lot changed during construction"
+        );
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if let Some(change) = materials {
+            if let Ok(mut readers) = READERS.lock() {
+                if let Some(reader) = readers.active.as_mut() {
+                    change.apply(reader, false);
+                }
+            }
+        }
+        for id in created.into_iter().rev() {
+            object_factory::destroy(id);
+        }
+        if let Some(edit) = &structure {
+            edit.publish(false)?;
+        }
+        return Err(error);
+    }
+    Ok(true)
+}

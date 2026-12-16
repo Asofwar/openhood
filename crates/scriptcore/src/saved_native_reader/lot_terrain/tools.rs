@@ -113,7 +113,7 @@ impl TerrainChange {
                 };
                 let coverage = rasterize(&brush, &stroke, ground.size, scale, points)?;
                 let alternate =
-                    (stroke.modifiers & 2 != 0) ^ (stroke.tool == 18 && stroke.mode != 0);
+                    (stroke.modifiers & 1 != 0) ^ (stroke.tool == 18 && stroke.mode != 0);
                 let operation = brush.operations[usize::from(alternate)];
                 if let Some(texture) = brush.texture {
                     let Some(edit) =
@@ -150,7 +150,10 @@ impl TerrainChange {
         let package = save_resource_scope::active_package()?.context("missing lot package")?;
         match &self.change {
             Edit::Height(change) => change.apply(reader, &package, self.lot, redo)?,
-            Edit::Paint(change) => change.apply(&package, redo)?,
+            Edit::Paint(change) => {
+                change.apply(&package, redo)?;
+                reader.terrain_surfaces = Default::default();
+            }
         }
         reader.query_revision = reader.query_revision.wrapping_add(1);
         Ok(())

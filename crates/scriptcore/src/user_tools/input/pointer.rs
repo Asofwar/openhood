@@ -44,6 +44,7 @@ struct Action {
     elapsed_ms: f32,
     brush: Brush,
     turn: i32,
+    dimensions: Option<[i32; 2]>,
     inventory: i32,
     created: Option<u64>,
 }
@@ -106,6 +107,7 @@ impl Tool {
             path,
             brush,
             turn: self.turn,
+            dimensions: self.dimensions,
             inventory: self.inventory,
             created: self.created,
             elapsed_ms: capture
@@ -145,6 +147,13 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
         (1, 12 | 50) => {
             if let Some(item) = action.hit.and_then(Hit::object) {
                 tool_edit::delete(item.id, false);
+            } else if let Some(gesture) = action.gesture() {
+                tool_edit::build(gesture);
+            }
+        }
+        (1, 0 | 3 | 8 | 25 | 26 | 30 | 31) => {
+            if let Some(gesture) = action.gesture() {
+                tool_edit::build(gesture);
             }
         }
         (1, 22) => action.eyedropper(),
@@ -307,6 +316,22 @@ impl Action {
         }
     }
 
+    fn gesture(&self) -> Option<tool_edit::Gesture> {
+        let hit = self.hit?;
+        Some(tool_edit::Gesture {
+            tool: self.choice.id,
+            keys: self.choice.keys,
+            xml: self.choice.xml.clone(),
+            mode: self.mode,
+            modifiers: self.modifiers,
+            start: self.start.unwrap_or(hit).point,
+            end: hit.point,
+            target: hit.kind,
+            turn: self.turn,
+            dimensions: self.dimensions,
+        })
+    }
+
     fn finish(&self) {
         let Some(hit) = self.hit else {
             return;
@@ -316,12 +341,19 @@ impl Action {
             (2, kind::FLOOR | kind::TERRAIN) => 2,
             _ => return,
         };
-        let flood = self.mode != 0 || self.modifiers & 1 != 0;
+        let flood = (self.mode & 2 != 0) ^ (self.modifiers & 2 != 0);
+        if !flood && kind == 2 {
+            if let Some(gesture) = self.gesture() {
+                tool_edit::finish_area(gesture);
+            }
+            return;
+        }
+        let erase = (self.mode & 1 != 0) ^ (self.modifiers & 1 != 0);
         crate::design::swap::paint(
             kind,
             hit.point,
-            self.choice.keys,
-            self.choice.xml.clone(),
+            if erase { [EMPTY; 3] } else { self.choice.keys },
+            if erase { None } else { self.choice.xml.clone() },
             flood,
         );
     }
