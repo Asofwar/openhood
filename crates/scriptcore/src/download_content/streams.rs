@@ -90,10 +90,14 @@ impl Transfer {
                 copy_bytes(script)?,
             )
         };
+        Self::decode(&keys, ids, script)
+    }
+
+    pub(super) fn decode(keys: &[u8], ids: Vec<u64>, script: Vec<u8>) -> Option<Self> {
         let keys = if keys.is_empty() {
             Vec::new()
         } else {
-            Reader(&keys).table()?
+            Reader(keys).table()?
         };
         Some(Self { keys, ids, script })
     }

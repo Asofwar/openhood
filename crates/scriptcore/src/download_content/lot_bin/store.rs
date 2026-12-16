@@ -39,7 +39,7 @@ fn identifiers(ids: &[u64]) -> Option<Vec<u8>> {
     Some(body)
 }
 
-fn save(lot: u64, mut script: Transfer, date: i64) -> Option<u64> {
+pub(in crate::download_content) fn save(lot: u64, mut script: Transfer, date: i64) -> Option<u64> {
     let owner = scope::active_package().ok()??;
     let id = relocate::fresh_id()?;
     let mut entries = BTreeMap::new();

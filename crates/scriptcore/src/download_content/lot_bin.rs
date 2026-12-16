@@ -18,12 +18,14 @@ use super::{
 pub(super) use block::{key, Block, HEADER, KEYS, OBJECTS, SCRIPT};
 use oh_dbpf::{PackageWriter, Tgi};
 pub(crate) use place::place;
+pub(super) use place::restore;
 use std::{
     collections::BTreeSet,
     ffi::{c_void, OsStr, OsString},
     sync::PoisonError,
 };
 pub(crate) use store::layer as lot_layer;
+pub(super) use store::save;
 pub(crate) use store::store;
 
 fn dependent(records: &Entries, id: u64) -> BTreeSet<Tgi> {

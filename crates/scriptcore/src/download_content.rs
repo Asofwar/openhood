@@ -40,6 +40,9 @@ pub(crate) mod launcher;
 pub(crate) mod lot_bin;
 #[cfg(native_stubs)]
 mod objects;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod original;
 mod package_info;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

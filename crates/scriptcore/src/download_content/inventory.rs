@@ -133,9 +133,13 @@ fn decode(data: &[u8]) -> Option<Envelope<'_>> {
 /// The input parameters are borrowed for the call as described by Transfer::input.
 pub(crate) unsafe fn store(keys: *const c_void, ids: *const c_void, script: *const c_void) -> u64 {
     // SAFETY: The managed alias pins the two byte arrays and passes a counted ID list.
-    let Some(mut transfer) = (unsafe { Transfer::input(keys, ids, script) }) else {
+    let Some(transfer) = (unsafe { Transfer::input(keys, ids, script) }) else {
         return 0;
     };
+    store_data(transfer)
+}
+
+pub(super) fn store_data(mut transfer: Transfer) -> u64 {
     let Some((tree, mut local, mut dependencies)) = objects::capture(&mut transfer) else {
         return 0;
     };
@@ -166,6 +170,11 @@ pub(crate) unsafe fn import(
     if keys.is_null() || ids.is_null() || script.is_null() {
         return 0;
     }
+    // SAFETY: all three destinations are distinct pinned pointer slots.
+    import_to(id, |data| unsafe { data.publish(keys, ids, script) })
+}
+
+pub(super) fn import_to(id: u64, publish: impl FnOnce(&Transfer) -> Option<()>) -> i8 {
     let Some(owner) = scope::active_package().ok().flatten() else {
         return 0;
     };
@@ -186,9 +195,7 @@ pub(crate) unsafe fn import(
     if created.is_empty() {
         return 0;
     }
-    // SAFETY: All output addresses were validated above. Transfer allocates
-    // each result before publishing any of them.
-    if unsafe { record.transfer.publish(keys, ids, script) }.is_none() {
+    if publish(&record.transfer).is_none() {
         objects::cancel(created);
         return 0;
     }

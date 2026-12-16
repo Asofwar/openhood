@@ -222,6 +222,10 @@ fn library(name: OsString, lot: bool, meta: Meta) -> Option<()> {
 pub(crate) unsafe fn share(name: Option<OsString>, tags: *const c_void, lot: bool) -> i8 {
     // SAFETY: The metadata pointer is the pinned descriptor above.
     let input = unsafe { streams::copy_bytes(tags) };
+    share_data(name, input, lot)
+}
+
+pub(super) fn share_data(name: Option<OsString>, input: Option<Vec<u8>>, lot: bool) -> i8 {
     let result = name.and_then(|name| library(name, lot, Meta::read(input.as_deref()?)?));
     i8::from(result.is_some())
 }

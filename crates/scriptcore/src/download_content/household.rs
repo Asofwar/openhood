@@ -76,7 +76,7 @@ fn payload(data: &[u8]) -> Option<Vec<u8>> {
     (1..=2).contains(&reader.u32()?).then(|| reader.0.to_vec())
 }
 
-fn save(id: u64, transfer: Transfer) -> Option<()> {
+pub(super) fn save(id: u64, transfer: Transfer) -> Option<()> {
     let mut keys = transfer.keys;
     let mut entries = std::collections::BTreeMap::new();
     let mut local = keys
@@ -127,6 +127,11 @@ pub(crate) unsafe fn import(
     if keys.is_null() || ids.is_null() || script.is_null() {
         return 0;
     }
+    // SAFETY: all three destinations are distinct pinned pointer slots.
+    import_to(id, |data| unsafe { data.publish(keys, ids, script) })
+}
+
+pub(super) fn import_to(id: u64, publish: impl FnOnce(&Transfer) -> Option<()>) -> i8 {
     let Some(owner) = scope::active_package().ok().flatten() else {
         return 0;
     };
@@ -156,8 +161,7 @@ pub(crate) unsafe fn import(
         ids: Vec::new(),
         script: data,
     };
-    // SAFETY: All output slots are initialized together after allocation.
-    if unsafe { transfer.publish(keys, ids, script) }.is_none() {
+    if publish(&transfer).is_none() {
         return 0;
     }
     let mut bin = bins::scratch();

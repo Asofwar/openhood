@@ -163,6 +163,17 @@ pub(crate) unsafe fn export(
             streams::copy_bytes(tags),
         )
     };
+    export_data(ty, id, name, transfer, tags, shader)
+}
+
+pub(in crate::download_content) fn export_data(
+    ty: u32,
+    id: u64,
+    name: Vec<u16>,
+    transfer: Option<Transfer>,
+    tags: Option<Vec<u8>>,
+    shader: i64,
+) -> i8 {
     i8::from(
         transfer
             .and_then(|data| {
@@ -193,7 +204,6 @@ pub(crate) unsafe fn invite(
     name: Option<Vec<u16>>,
     inputs: [*const c_void; 4],
 ) -> i8 {
-    use crate::social::passport::{self, Departure};
     let [keys, ids, script, tags] = inputs;
     if keys.is_null() || ids.is_null() || script.is_null() || index >= 6 {
         return 0;
@@ -208,6 +218,32 @@ pub(crate) unsafe fn invite(
     let Some((data, tags)) = data.zip(metadata) else {
         return 0;
     };
+    invite_data(
+        destination,
+        passport,
+        index,
+        guid,
+        career,
+        level,
+        name,
+        data,
+        tags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::download_content) fn invite_data(
+    destination: crate::social::passport::Destination,
+    passport: i32,
+    index: u32,
+    guid: i64,
+    career: i64,
+    level: i32,
+    name: Option<Vec<u16>>,
+    data: Transfer,
+    tags: Vec<u8>,
+) -> i8 {
+    use crate::social::passport::{self, Departure};
     let Some(mut meta) = Meta::read(&tags) else {
         return 0;
     };

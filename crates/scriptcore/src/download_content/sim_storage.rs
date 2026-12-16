@@ -29,6 +29,16 @@ pub(crate) unsafe fn custom(
     let Some(data) = (unsafe { Transfer::input(keys, ids, script) }) else {
         return 0;
     };
+    custom_data(data, name, outfit, trait_index, age_gender)
+}
+
+pub(super) fn custom_data(
+    data: Transfer,
+    name: Option<std::ffi::OsString>,
+    outfit: [u8; 16],
+    trait_index: i32,
+    age_gender: u32,
+) -> i8 {
     i8::from(
         custom::submit(
             data,
@@ -298,6 +308,16 @@ pub(crate) unsafe fn travel(
     let Some(data) = (unsafe { Transfer::input(keys, ids, script) }) else {
         return 0;
     };
+    // SAFETY: the caller owns a writable, initialized ResourceKey.
+    unsafe { travel_data(data, outfit, output) }
+}
+
+/// # Safety
+/// Output is an initialized, writable ResourceKey, held across the callback.
+pub(super) unsafe fn travel_data(data: Transfer, outfit: [u8; 16], output: *mut c_void) -> i8 {
+    if output.is_null() {
+        return 0;
+    }
     let current = unsafe { output.cast::<[u8; 16]>().read_unaligned() };
     let guard = EDIT.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(key) = save_trip(
@@ -347,6 +367,11 @@ pub(crate) unsafe fn description(
     ids: *mut c_void,
     script: *mut c_void,
 ) -> i8 {
+    // SAFETY: all three outputs are pointer slots supplied by the alias.
+    description_to(raw, |data| unsafe { data.publish(keys, ids, script) })
+}
+
+pub(super) fn description_to(raw: [u8; 16], publish: impl FnOnce(&Transfer) -> Option<()>) -> i8 {
     let key = resources::managed_key(raw);
     let Some(mut item) = lookup(key) else {
         return 0;
@@ -363,8 +388,7 @@ pub(crate) unsafe fn description(
             }
         }
     }
-    // SAFETY: all three outputs were replaced by IntPtr slots by the alias.
-    i8::from(unsafe { item.transfer.publish(keys, ids, script) }.is_some())
+    i8::from(publish(&item.transfer).is_some())
 }
 
 pub(super) fn key_table(keys: &[Tgi]) -> Option<Vec<u8>> {
@@ -390,15 +414,7 @@ pub(crate) unsafe fn imported(out: *mut c_void, travel: i32) -> i32 {
     if out.is_null() {
         return 0;
     }
-    let mut keys = save_resource_scope::keys_of_type(SIME);
-    if let Ok(vfs) = resources::player_vfs() {
-        keys.extend(vfs.iter_type(SIME).map(|r| r.tgi()));
-    }
-    keys.extend(source::saved_sims().into_keys());
-    if travel as u8 != 0 {
-        keys.extend(super::travel::sim_keys())
-    }
-    let keys = select(keys, travel as u8 != 0);
+    let keys = imported_keys(travel);
     let Ok(count) = i32::try_from(keys.len()) else {
         return 0;
     };
@@ -408,6 +424,18 @@ pub(crate) unsafe fn imported(out: *mut c_void, travel: i32) -> i32 {
     // SAFETY: the wrapper installs a single native pointer slot, then adopts it.
     unsafe { out.cast::<*mut c_void>().write_unaligned(block) };
     count
+}
+
+pub(super) fn imported_keys(travel: i32) -> Vec<Tgi> {
+    let mut keys = save_resource_scope::keys_of_type(SIME);
+    if let Ok(vfs) = resources::player_vfs() {
+        keys.extend(vfs.iter_type(SIME).map(|r| r.tgi()));
+    }
+    keys.extend(source::saved_sims().into_keys());
+    if travel as u8 != 0 {
+        keys.extend(super::travel::sim_keys())
+    }
+    select(keys, travel as u8 != 0)
 }
 
 fn encode_index(records: &[source::SimIndex]) -> Option<Vec<u8>> {

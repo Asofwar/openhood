@@ -21,7 +21,7 @@ fn read(package: &Package, key: Tgi) -> Option<Vec<u8>> {
     Some(package.read(entry).ok()?.into_owned())
 }
 
-fn restore(
+pub(in crate::download_content) fn restore(
     id: u64,
     lot: u64,
     turn: u16,
