@@ -19,7 +19,9 @@ struct Frame<'a> {
 }
 
 fn frame(bytes: &[u8]) -> Option<(Frame<'_>, &[u8])> {
-    let &[0xff, sync, flags, opts] = bytes.first_chunk::<4>()?;
+    let &[0xff, sync, flags, opts] = bytes.first_chunk::<4>()? else {
+        return None;
+    };
     if sync & 0xfe != 0xfa {
         return None;
     }
@@ -219,6 +221,18 @@ mod tests {
         assert!(track.samples.iter().all(|&s| s == 0.));
         assert!(decode(&bytes, 2303, || false).is_none());
         assert!(decode(&bytes, 2304, || true).is_none());
+    }
+
+    #[test]
+    fn requires_both_sync_bytes_before_decoding_a_frame() {
+        let mut bytes = [0; 417];
+        bytes[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0xc0]);
+        assert!(frame(&bytes).is_some());
+        bytes[0] = 0xfe;
+        assert!(frame(&bytes).is_none());
+        bytes[..2].copy_from_slice(&[0xff, 0xf9]);
+        assert!(frame(&bytes).is_none());
+        assert!(frame(&bytes[..3]).is_none());
     }
 
     #[test]

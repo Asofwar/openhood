@@ -169,7 +169,7 @@ pub fn product(kind: u32, data: &[u8]) -> Result<Object, Error> {
 
 /// The catalog's stilted foundation variants each use one visual proxy.
 /// Other entries in the table belong to presets, walls and floor finishes.
-pub fn stilt_proxy(data: &[u8]) -> Result<Tgi, Error> {
+pub fn stilt_proxy(data: &[u8]) -> Result<oh_dbpf::Tgi, Error> {
     let (version, mut body, keys) = super::keyed(data, false)?;
     if version < 4 || !matches!(body.word()?, 7..=9) {
         return Err(Error::Invalid("stilted foundation catalog kind"));
