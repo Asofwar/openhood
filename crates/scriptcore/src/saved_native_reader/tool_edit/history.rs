@@ -237,7 +237,7 @@ impl Command {
                 if change.apply(reader, redo).is_err() {
                     return false;
                 }
-                effects.dirty.push(change.lot);
+                effects.structure(change);
                 true
             }
             Self::Batch(commands) => {
@@ -257,6 +257,7 @@ impl Command {
                 effects.sounds.extend(pending.sounds);
                 effects.events.extend(pending.events);
                 effects.dirty.extend(pending.dirty);
+                effects.rebuild.extend(pending.rebuild);
                 effects.retire.extend(pending.retire);
                 true
             }
@@ -265,6 +266,7 @@ impl Command {
                     return false;
                 }
                 effects.dirty.push(change.lot);
+                effects.rebuild.insert(change.lot);
                 true
             }
         }
@@ -272,6 +274,24 @@ impl Command {
 }
 
 impl History {
+    fn can_redo(&self, mode: user_tools::PlayMode) -> bool {
+        !self.redo.is_empty()
+            && (mode == user_tools::PlayMode::Blueprint
+                || self.redo.iter().any(|entry| !entry.blueprint()))
+    }
+
+    fn visible_counts(&self, mode: user_tools::PlayMode, busy: bool) -> (u64, u64) {
+        let (undo, redo) = self.counts();
+        (
+            undo,
+            if !busy && self.can_redo(mode) {
+                redo
+            } else {
+                0
+            },
+        )
+    }
+
     fn counts(&self) -> (u64, u64) {
         (self.undo.len() as u64, self.redo.len() as u64)
     }
@@ -300,6 +320,7 @@ impl History {
 
 #[derive(Default)]
 struct Effects {
+    rebuild: std::collections::BTreeSet<u64>,
     sounds: Vec<(u64, Vec<(u32, String)>)>,
     retire: Vec<u64>,
     events: Vec<(u32, u64, u64)>,
@@ -313,9 +334,30 @@ fn active_world(handle: u32) -> bool {
 }
 
 impl Effects {
+    fn structure(&mut self, change: &super::structure::Change) {
+        use oh_formats::types;
+        self.dirty.push(change.lot);
+        self.rebuild.insert(change.lot);
+        if change.touches(types::LOT_WALL) {
+            self.events.push((47, change.lot, 0));
+        }
+        if change.touches(types::LOT_ROOF) {
+            self.events.push((71, 0, 0));
+        }
+        if change.touches(types::LDES) || change.touches(types::LOT_ROOF) {
+            self.events.push((68, change.lot, 0));
+        }
+    }
+
     // Destruction, managed callbacks and sound submissions can all reenter the
     // reader. No references into the borrowed world survive this boundary.
     fn publish(self, world: u32) {
+        for id in self.rebuild {
+            if !active_world(world) {
+                return;
+            }
+            crate::saved_native_reader::scene_media::rebuild(id);
+        }
         for id in self.dirty {
             if !active_world(world) {
                 return;
@@ -346,6 +388,7 @@ impl Effects {
 
 fn update(f: impl FnOnce(&mut Reader, &mut Effects) -> bool) -> bool {
     let mut effects = Effects::default();
+    let busy = user_tools::input::busy();
     let (world, before, result) = {
         let Ok(mut readers) = READERS.lock() else {
             return false;
@@ -353,7 +396,7 @@ fn update(f: impl FnOnce(&mut Reader, &mut Effects) -> bool) -> bool {
         let Some(reader) = readers.active.as_mut() else {
             return false;
         };
-        let before = reader.tool_history.counts();
+        let before = reader.tool_history.visible_counts(reader.play_mode, busy);
         (reader.handle, before, f(reader, &mut effects))
     };
     effects.publish(world);
@@ -364,10 +407,15 @@ fn update(f: impl FnOnce(&mut Reader, &mut Effects) -> bool) -> bool {
 }
 
 fn notify_counts(previous: Option<(u64, u64)>) {
+    let busy = user_tools::input::busy();
     let counts = READERS
         .lock()
         .ok()
-        .and_then(|r| r.active.as_ref().map(|a| a.tool_history.counts()))
+        .and_then(|r| {
+            r.active
+                .as_ref()
+                .map(|a| a.tool_history.visible_counts(a.play_mode, busy))
+        })
         .unwrap_or_default();
     if previous != Some(counts) {
         events::world(66, counts.0, counts.1);
@@ -443,7 +491,7 @@ pub(super) fn surfaces(
     update(|reader, effects| {
         let finish = Command::Finish(Box::new(materials));
         let command = if let Some(change) = geometry {
-            effects.dirty.push(change.lot);
+            effects.structure(&change);
             Command::Batch(vec![Command::Structure(Box::new(change)), finish])
         } else {
             finish
@@ -485,6 +533,7 @@ pub(super) fn realized(
             blueprint: false,
         }];
         if let Some(change) = geometry.take() {
+            effects.structure(&change);
             batch.push(Command::Structure(Box::new(change)));
         }
         if let Some(change) = materials.take() {
@@ -569,6 +618,9 @@ pub(super) fn placed(lot: u64, id: u64, from: NativeTransform, to: NativeTransfo
 
 pub(crate) fn change_history(redo: bool) {
     update(|reader, effects| {
+        if redo && !reader.tool_history.can_redo(reader.play_mode) {
+            return false;
+        }
         let mut moved = false;
         loop {
             let history = &mut reader.tool_history;
@@ -631,6 +683,22 @@ mod tests {
             creation: false,
             blueprint: false,
         }
+    }
+
+    #[test]
+    fn blueprint_redo_is_hidden_until_a_room_is_in_the_queue() {
+        use user_tools::PlayMode::*;
+        let mut history = History::default();
+        let mut pending = object(1, false);
+        if let Command::Objects { blueprint, .. } = &mut pending {
+            *blueprint = true;
+        }
+        history.redo.push(pending);
+        assert_eq!(history.visible_counts(Build, false), (0, 0));
+        assert_eq!(history.visible_counts(Blueprint, false), (0, 1));
+        history.redo.push(Command::Batch(vec![object(2, false)]));
+        assert_eq!(history.visible_counts(Build, false), (0, 2));
+        assert_eq!(history.visible_counts(Build, true), (0, 0));
     }
 
     #[test]

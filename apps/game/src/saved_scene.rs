@@ -34,7 +34,7 @@ use oh_scriptcore::{
 };
 use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
-    viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, LotParticles, OpenLot},
+    viewer::{open_lot_with_edits, LotFrameOptions, LotFrameStatus, LotParticles, OpenLot},
 };
 use oh_world::lot_detail::{
     Components, Poll, Registry as LotDetails, Request as DetailRequest, Status, OBJECT, SIM,
@@ -50,6 +50,7 @@ mod export_portrait;
 mod floor_marks;
 mod hud;
 mod lot_build;
+mod lot_edits;
 mod lot_thumbnail;
 mod materials;
 mod media;
@@ -117,6 +118,7 @@ struct LiveSceneSources {
     particles: particles::Source,
     pick: pick::Source,
     focus: GetLotFocusV1,
+    lot_edits: oh_scriptcore::lot_terrain::VisitLotEditsV1,
     dark_lot: GetDarkLotV1,
     draw_roof: DrawLotRoofV1,
     roof_rises: CopyRoofRisesV1,
@@ -227,6 +229,9 @@ impl LiveSceneSources {
             particles,
             pick: pick::Source::load(library)?,
             focus,
+            // SAFETY: this versioned export visits borrowed lot resources synchronously.
+            lot_edits: *unsafe { library.get(oh_scriptcore::lot_terrain::VISIT_LOT_EDITS_V1) }
+                .context("find the live lot resource visitor")?,
             terrain,
             // SAFETY: the synchronous callback copies the versioned opening rows.
             build: *unsafe {
@@ -1048,10 +1053,14 @@ impl SavedSceneRenderer {
                 .to_str()
                 .context("saved world path is not Unicode")?;
             let preset = format!("world:{path}#{}", selection.key);
+            let edits = match live {
+                Some((sources, _)) => lot_edits::read(sources.lot_edits, lot_id)?,
+                None => Vec::new(),
+            };
             let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let loaded = open_lot_with_install(
+            let loaded = open_lot_with_edits(
                 &preset,
-                &[],
+                (&[], edits),
                 (Some(game), None),
                 0,
                 ASSET_BUDGET,

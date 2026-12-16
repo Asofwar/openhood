@@ -38,6 +38,10 @@ pub(super) struct Change {
 }
 
 impl Change {
+    pub(super) fn touches(&self, type_id: u32) -> bool {
+        self.streams.iter().any(|item| item.key.type_id == type_id)
+    }
+
     pub(super) fn apply(&self, reader: &mut Reader, redo: bool) -> Result<()> {
         ensure!(
             reader.lot_ids.contains(&self.lot),
@@ -46,6 +50,7 @@ impl Change {
         let package = save_resource_scope::active_package()?.context("missing lot package")?;
         let mut edited = BTreeSet::new();
         let mut data = Vec::with_capacity(self.streams.len());
+        let mut roof = None;
         for item in &self.streams {
             let expected = if redo {
                 item.before.as_deref()
@@ -57,6 +62,17 @@ impl Change {
                 "stale lot structure"
             );
             edited.insert(item.key);
+            if item.key.type_id == types::LOT_ROOF {
+                let previous = item.before.as_deref().map(lot::parse_roof).transpose()?;
+                let previous_count = previous.map_or(0, |roof| roof.pieces.len());
+                let next_count = lot::parse_roof(&item.after)?.pieces.len();
+                let (from, to) = if redo {
+                    (previous_count, next_count)
+                } else {
+                    (next_count, previous_count)
+                };
+                roof = Some(from != 0 && to == 0);
+            }
             data.push((
                 item.key,
                 if redo {
@@ -69,6 +85,9 @@ impl Change {
         let next = package.with_overlay(data)?;
         save_resource_scope::install_lot(&package, next, &edited, || Some(()))
             .context("concurrent lot edit")?;
+        if let Some(removed) = roof {
+            crate::saved_native_reader::roofs::invalidate(reader, self.lot, removed);
+        }
         reader.routes.cache = Default::default();
         reader.terrain_surfaces = Default::default();
         for &room in &self.rooms {
@@ -84,6 +103,34 @@ impl Change {
             .map_err(|_| anyhow::anyhow!("reader unavailable"))?;
         self.apply(readers.active.as_mut().context("missing reader")?, redo)
     }
+}
+
+pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Vec<u8>)>) -> bool {
+    if !crate::user_tools::running()
+        || super::lot() != Some(lot)
+        || !super::play_mode().is_some_and(crate::user_tools::PlayMode::editor)
+    {
+        return false;
+    }
+    let mut changed = BTreeSet::new();
+    let mut streams = Vec::new();
+    for (key, after) in edits {
+        if key.instance != lot || !changed.insert(key) {
+            return false;
+        }
+        let Ok(before) = bytes(previous, key) else {
+            return false;
+        };
+        if before.as_ref() != Some(&after) {
+            streams.push(Stream { key, before, after });
+        }
+    }
+    !streams.is_empty()
+        && super::history::structure(Change {
+            lot,
+            streams,
+            rooms: BTreeSet::new(),
+        })
 }
 
 pub(super) struct Workspace {
@@ -175,7 +222,9 @@ impl Workspace {
             return Ok(id);
         }
         let occupied = lot::parse_key_table(&self.key_data)?.keys;
-        let next = (0..u16::MAX)
+        // Zero is the absence sentinel for several style fields. Keep any
+        // authored mapping intact, but never allocate zero for a new product.
+        let next = (1..u16::MAX)
             .find(|n| !occupied.contains_key(n) && !self.key_additions.iter().any(|(_, i)| i == n))
             .context("lot key table full")?;
         self.key_additions.push((key, next));

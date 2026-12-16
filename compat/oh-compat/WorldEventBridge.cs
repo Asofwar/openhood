@@ -129,6 +129,16 @@ namespace OpenHood.Compat
                 {
                     case 18: case 19:
                         args = new object[] { target, argument }; break;
+                    case 21: case 22: case 71:
+                        args = new object[0]; break;
+                    case 23:
+                        var pattern = method.GetParameters();
+                        if (keys == IntPtr.Zero || pattern.Length != 2) return 0;
+                        Type resource = pattern[0].ParameterType;
+                        if (resource != pattern[1].ParameterType ||
+                            resource.FullName != "Sims3.SimIFace.ResourceKey" || Marshal.SizeOf(resource) != 16) return 0;
+                        args = new object[] { Marshal.PtrToStructure(keys, resource),
+                            Marshal.PtrToStructure(IntPtr.Add(keys, 16), resource) }; break;
                     case 32: case 65:
                         var parameters = method.GetParameters();
                         if (keys == IntPtr.Zero || parameters.Length != (id == 32 ? 3 : 5)) return 0;
@@ -148,14 +158,15 @@ namespace OpenHood.Compat
                         args = new object[] { (uint)target, (uint)argument }; break;
                     case 67:
                         args = new object[] { target, unchecked((int)argument) }; break;
-                    case 25: case 26: case 28: case 37: case 38: case 39: case 40: case 53:
+                    case 25: case 26: case 28: case 37: case 38: case 39: case 40: case 43:
+                    case 44: case 47: case 53: case 68:
                         args = new object[] { target }; break;
                     default: return 0;
                 }
                 object result = handler == null ? method.Invoke(null, args) : handler.DynamicInvoke(args);
                 // HandToolAllowPlacement signals refusal by returning an error string.
                 if (id == 26) return result == null ? 1 : 0;
-                if (id == 25 || id == 28 || id == 53)
+                if (id == 25 || id == 28 || id == 43 || id == 53)
                     return result is bool && (bool)result ? 1 : 0;
                 return 1;
             }

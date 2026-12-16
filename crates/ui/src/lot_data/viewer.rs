@@ -500,6 +500,27 @@ pub fn open_lot(
 pub fn open_lot_with_install(
     preset: &str,
     sources: &[PathBuf],
+    roots: (Option<&Path>, Option<&Path>),
+    locale: u8,
+    budget: usize,
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<OpenLot> {
+    open_lot_with_edits(
+        preset,
+        (sources, Vec::new()),
+        roots,
+        locale,
+        budget,
+        gpu,
+        preview,
+    )
+}
+
+/// The live world supplies decoded lot resources that supersede the on-disk save.
+pub fn open_lot_with_edits(
+    preset: &str,
+    (sources, edits): (&[PathBuf], Vec<(Tgi, Option<Vec<u8>>)>),
     (game_dir, user_dir): (Option<&Path>, Option<&Path>),
     locale: u8,
     budget: usize,
@@ -537,7 +558,7 @@ pub fn open_lot_with_install(
         let installed_paths: Vec<_> = mounts.iter().map(|s| s.path().to_owned()).collect();
         let (base_world, explicit_index) = select_base_world(world, sources, &installed_paths);
         base_world_index = explicit_index;
-        let imported = installed::read_lot_with_ground_context(world, key.parse()?, base_world)?;
+        let imported = installed::read_lot_edit(world, key.parse()?, base_world, edits)?;
         scene.replace(imported.spec)?;
         issues.extend(imported.issues);
         installed_parts = Some(imported.catalog);

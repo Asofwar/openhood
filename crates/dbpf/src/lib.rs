@@ -299,6 +299,13 @@ impl Package {
         &self.entries
     }
 
+    /// True for an entry in this snapshot whose decoded stream or presence
+    /// has been edited in memory. Includes keyed removals and additions.
+    pub fn is_edited(&self, entry: &IndexEntry) -> bool {
+        (entry.offset == u32::MAX && (!entry.has_stream() || self.overlay.contains_key(&entry.tgi)))
+            || self.replacements.contains_key(&(entry.offset, entry.tgi))
+    }
+
     /// Returns the byte range identified by an entry without decompressing it.
     ///
     /// Pass an entry from this package to read its resource.
@@ -456,6 +463,10 @@ mod overlay_tests {
         writer.add(key(1), &[2, 5], false).unwrap();
         writer.add(key(2), &[7], false).unwrap();
         let base = Package::from_bytes(writer.finish().unwrap()).unwrap();
+        assert!(!base.is_edited(&base.entries()[0]));
+        let replaced = base.with_replacements([(0, vec![0; 2])]).unwrap();
+        assert!(replaced.is_edited(&replaced.entries()[0]));
+        assert!(!replaced.is_edited(&replaced.entries()[1]));
         let modified = base
             .with_overlay([
                 (key(1), Some(vec![1, 2, 3])),
@@ -465,6 +476,7 @@ mod overlay_tests {
             .unwrap();
         assert!(modified.shares_backing(&base));
         let e = modified.entries();
+        assert!(e.iter().all(|entry| modified.is_edited(entry)));
         assert_eq!(modified.raw(&e[0]).unwrap(), &[1, 2, 3]);
         assert!(!e[1].has_stream());
         assert!(matches!(

@@ -123,6 +123,10 @@ pub(super) struct Tool {
 }
 
 impl Tool {
+    fn busy(&self) -> bool {
+        self.capture.active && matches!(self.choice.id, 0 | 3 | 8 | 19 | 25 | 26 | 30)
+    }
+
     fn new(choice: Arc<Choice>) -> Self {
         Self {
             choice,
@@ -164,6 +168,9 @@ impl Tool {
             }
         }
         if cancelled {
+            if self.choice.id == 11 {
+                events::world(22, 0, 0);
+            }
             events::notify(1, self.choice.id, 0);
         }
     }
@@ -199,14 +206,7 @@ pub(super) fn replace(old: u64, new: u64) {
 }
 
 pub(crate) fn busy() -> bool {
-    with_current(|tool| {
-        tool.capture.active
-            && matches!(
-                tool.choice.id,
-                0 | 3 | 6 | 8 | 12 | 13 | 16 | 19 | 21 | 25..=31 | 50
-            )
-    })
-    .unwrap_or(false)
+    with_current(|tool| tool.busy()).unwrap_or(false)
 }
 
 pub(crate) fn paint_active() -> bool {
@@ -462,6 +462,18 @@ mod tests {
         paint.capture.active = true;
         paint.set_mode(1);
         assert!(paint.capture.active);
+    }
+
+    #[test]
+    fn drag_and_brush_activity_have_different_command_guards() {
+        for id in [
+            0, 2, 3, 4, 6, 8, 12, 15, 16, 18, 19, 20, 23, 25, 26, 30, 31, 50,
+        ] {
+            let mut tool = Tool::new(Arc::new(choice(id)));
+            assert!(!tool.busy());
+            tool.capture.active = true;
+            assert_eq!(tool.busy(), matches!(id, 0 | 3 | 8 | 19 | 25 | 26 | 30));
+        }
     }
 
     #[test]

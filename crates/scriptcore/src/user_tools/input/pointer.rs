@@ -65,7 +65,7 @@ impl Tool {
         let capture = &mut self.capture;
         match event {
             0 => {
-                capture.down = true;
+                capture.down = hit.is_some();
                 capture.began = Some(std::time::Instant::now());
                 capture.origin = hit;
                 capture.active = hit.is_some();
@@ -121,8 +121,22 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
     if event > 3 || (event < 2 && button != 1000) {
         return;
     }
+    let Some(choice) = super::with_current(|tool| tool.choice.clone()) else {
+        return;
+    };
     let hit = if event == 3 { None } else { Hit::read(x, y) };
-    let drop = event == 1 && hand::drop_on_mouse_up();
+    let hit = if event == 0 && !matches!(choice.id, 28 | 29) {
+        hit.filter(|h| {
+            tool_edit::lot()
+                .and_then(|lot| tool_edit::local(lot, h.point))
+                .is_some()
+                && (brush_index(choice.id).is_none()
+                    || tool_edit::brush_ready(choice.id, choice.keys[0]))
+        })
+    } else {
+        hit
+    };
+    let drop = event == 1 && choice.id == 4 && hand::drop_on_mouse_up();
     let action = {
         let Ok(mut holder) = MANAGER.lock() else {
             return;
@@ -133,6 +147,9 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
         let Some(tool) = manager.active.as_mut() else {
             return;
         };
+        if !Arc::ptr_eq(&choice, &tool.choice) {
+            return;
+        }
         let brush = brush_index(tool.choice.id)
             .map(|i| manager.settings.brushes[i])
             .unwrap_or_default();
@@ -142,6 +159,7 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
         return;
     };
     match (event, action.choice.id) {
+        (0, 11) => action.design(),
         (2, 4 | 19 | 20) => action.preview(),
         (1, 4 | 19 | 20) => action.hand(drop),
         (1, 12 | 50) => {
@@ -200,6 +218,12 @@ pub(super) fn delete_held(choice: &Arc<Choice>) {
 }
 
 pub(super) fn turn(choice: &Arc<Choice>, direction: i32) {
+    if matches!(choice.id, 16 | 31) {
+        same(choice, |tool| {
+            tool.turn = (tool.turn + direction * 2).rem_euclid(8)
+        });
+        return;
+    }
     let Some(id) = held(choice) else {
         return;
     };
@@ -213,6 +237,31 @@ pub(super) fn turn(choice: &Arc<Choice>, direction: i32) {
 }
 
 impl Action {
+    fn design(&self) {
+        let Some(hit) = self.hit else {
+            return;
+        };
+        let kind = match hit.kind {
+            kind::WALL => 3,
+            kind::FLOOR => 2,
+            kind::OBJECT => 1,
+            _ => return,
+        };
+        if self.choice.flags & 1 == 0 {
+            // BBCompositorManager schedules a second pick and creates the
+            // temporary compositor model on the simulator thread.
+            events::world(21, 0, 0);
+        } else if kind != 1 {
+            if let Some((key, preset, _)) = crate::design::swap::pick(kind, hit.point) {
+                events::pattern(key, preset);
+            }
+        } else if let Some(item) = hit.object() {
+            if let (Some(key), Some(preset)) = (item.key, item.preset) {
+                events::pattern(key, preset);
+            }
+        }
+    }
+
     fn preview(&self) {
         let Some(id) = held(&self.choice) else {
             return;
@@ -244,7 +293,14 @@ impl Action {
             let Some(object) = self.hit.and_then(Hit::object) else {
                 return;
             };
-            if self.choice.id != 4 || !tool_edit::can_pick_up(object) {
+            if self.choice.id != 4 {
+                return;
+            }
+            if object.script && self.modifiers & 3 == 3 && events::world(43, object.id, 0) {
+                events::world(44, object.id, 0);
+                return;
+            }
+            if !tool_edit::can_pick_up(object) {
                 return;
             }
             if same(&self.choice, |_| ()).is_none() {
@@ -256,6 +312,9 @@ impl Action {
             return;
         };
         if self.choice.id == 4 && !hand::hand_visible() {
+            if drop && hand::hand_object() == id && hand::hand_attach(id, false) {
+                hand::show(false);
+            }
             return;
         }
         let created = self.created == Some(id);

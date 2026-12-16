@@ -176,8 +176,28 @@ pub(super) fn read_lot_with_ground_context(
     key: Tgi,
     base_world: Option<&Path>,
 ) -> Result<InstalledLot> {
+    read_lot_edit(world, key, base_world, Vec::new())
+}
+
+pub(super) fn read_lot_edit(
+    world: &Path,
+    key: Tgi,
+    base_world: Option<&Path>,
+    edits: Vec<(Tgi, Option<Vec<u8>>)>,
+) -> Result<InstalledLot> {
     ensure!(key.type_id == types::LDES, "expected an LDES key");
     let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    let package = if edits.is_empty() {
+        package
+    } else {
+        ensure!(
+            edits
+                .iter()
+                .all(|(asset, _)| asset.instance == key.instance),
+            "mixed lot snapshot"
+        );
+        package.with_overlay(edits)?
+    };
     let descriptor = resource(&package, key)?;
     let descriptor = lot::parse_description(&descriptor)?;
     ensure!(descriptor.class == 0, "expected a residential lot ({key})");

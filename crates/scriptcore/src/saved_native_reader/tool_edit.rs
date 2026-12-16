@@ -13,12 +13,14 @@ use std::{ffi::c_void, ptr};
 mod blueprint;
 mod gesture;
 mod history;
+mod scene;
 mod structure;
-pub(crate) use super::lot_terrain::tools::Stroke;
+pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
 pub(crate) use gesture::{build, finish_area, Gesture};
 pub(crate) use history::terrain;
 pub(super) use history::History;
 pub(crate) use history::{change_history, flush, replace, report, submit_finish};
+pub(crate) use structure::submit_roof;
 
 pub(crate) fn play_mode() -> Option<user_tools::PlayMode> {
     Some(READERS.lock().ok()?.active.as_ref()?.play_mode)

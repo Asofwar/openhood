@@ -66,6 +66,15 @@ pub(super) fn pickup(id: u64, created: bool, key: Tgi) {
     }
 }
 
+pub(super) fn pattern(product: Tgi, preset: Tgi) {
+    if let Some((_, _, callback)) = SINKS.get() {
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(&crate::resources::managed_key_bytes(Some(product)));
+        bytes[16..].copy_from_slice(&crate::resources::managed_key_bytes(Some(preset)));
+        callback(23, 0, 0, bytes.as_ptr());
+    }
+}
+
 pub(super) fn eyedropper(tool: u32, keys: [Tgi; 3], xml: Option<&[u16]>) {
     if let Some((_, _, callback)) = SINKS.get() {
         let mut bytes = Vec::with_capacity(52);

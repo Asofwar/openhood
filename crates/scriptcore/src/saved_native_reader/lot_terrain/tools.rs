@@ -49,6 +49,22 @@ fn key(id: u64, type_id: u32) -> Tgi {
     }
 }
 
+fn brush(tool: u32, key: Tgi) -> Result<TerrainBrush> {
+    let expected = match tool {
+        15 => build::SCULPT,
+        18 => build::PAINT,
+        23 => build::WATER,
+        _ => anyhow::bail!("tool does not use a terrain brush"),
+    };
+    ensure!(key.type_id == expected, "wrong terrain product");
+    let data = crate::resources::read_installed_resource(key)?;
+    Ok(build::terrain_brush(expected, &data)?)
+}
+
+pub(crate) fn brush_ready(tool: u32, key: Tgi) -> bool {
+    brush(tool, key).is_ok()
+}
+
 impl TerrainChange {
     pub(in crate::saved_native_reader) fn prepare(
         reader: &Reader,
@@ -96,14 +112,7 @@ impl TerrainChange {
                 Edit::Height(edit)
             }
             15 | 18 | 23 => {
-                let expected = match stroke.tool {
-                    15 => build::SCULPT,
-                    18 => build::PAINT,
-                    _ => build::WATER,
-                };
-                ensure!(stroke.key.type_id == expected, "wrong terrain product");
-                let data = crate::resources::read_installed_resource(stroke.key)?;
-                let brush = build::terrain_brush(expected, &data)?;
+                let brush = brush(stroke.tool, stroke.key)?;
                 let scale = if stroke.tool == 18 { 4 } else { 1 };
                 let ticks: Vec<_> = stroke.trail.iter().copied().filter_map(local).collect();
                 let points = if ticks.is_empty() {

@@ -5,7 +5,7 @@
 pub(crate) mod events;
 pub(crate) mod input;
 use crate::saved_native_reader::tool_edit;
-pub(crate) use crate::saved_native_reader::tool_edit::submit_finish;
+pub(crate) use crate::saved_native_reader::tool_edit::{submit_finish, submit_roof};
 use oh_dbpf::Tgi;
 
 use std::sync::atomic::{AtomicU32, Ordering};
