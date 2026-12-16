@@ -388,6 +388,7 @@ pub(crate) use routes::{
         route_sim_obstruction, set_route_profile, slot_obstruction,
     },
     route_start_argument,
+    slot_portals::refresh as refresh_slot_portals,
 };
 #[cfg(any(native_stubs, test))]
 mod sight;
@@ -4422,33 +4423,7 @@ pub(crate) fn detach_from_parent(guid: u64) -> u8 {
 
 #[cfg(native_stubs)]
 pub(crate) fn add_stair_portals(guid: u64) -> i8 {
-    let Ok(mut readers) = READERS.lock() else {
-        return 0;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return 0;
-    };
-    let Some(object) = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|h| reader.world.get(h))
-    else {
-        return 0;
-    };
-    let lot = object.group;
-    if lot != reader.global_object_group
-        && !reader
-            .routing
-            .as_ref()
-            .is_some_and(|routing| routing.stair_portals_unchanged(lot, guid))
-    {
-        *reader
-            .unimplemented
-            .entry("RouteManager_AddStairPortals")
-            .or_default() += 1;
-    }
-    // The native result counts successful additions and removals.
-    0
+    refresh_slot_portals(guid, 3)
 }
 
 /// `RouteManager_AddPortal` finds the lot under the start and converts both

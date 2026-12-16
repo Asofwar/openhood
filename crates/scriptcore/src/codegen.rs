@@ -662,6 +662,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteManager", "RouteManager_AddPoolPortals") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::refresh_slot_portals(_arg0,0)"),
+            ("ScriptCore.RouteManager", "RouteManager_AddPlatformPortals") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::refresh_slot_portals(_arg0,4)"),
+            ("ScriptCore.RouteManager", "RouteManager_AddDivingBoardPortals") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::refresh_slot_portals(_arg0,5)"),
+            ("ScriptCore.RouteManager", "RouteManager_AddWaterSlidePortals") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::refresh_slot_portals(_arg0,6)"),
             ("ScriptCore.RouteManager", "RouteManager_MarkRoomForUpdate") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::mark_routing_room(_arg0,_arg1)"),
             ("ScriptCore.RouteManager", "RouteManager_OnExitBuildBuy") => (Void, &[], "crate::saved_native_reader::finish_editor_routing()"),
             ("ScriptCore.RouteManager", "RouteManager_ForcePlayWeatherEffectForTerrainType") => (Void, &[Scalar("u64"), Scalar("u16")], "crate::saved_native_reader::force_weather(_arg0, _arg1)"),

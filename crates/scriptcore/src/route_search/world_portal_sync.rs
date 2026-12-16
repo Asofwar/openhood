@@ -140,10 +140,23 @@ fn invalidate(lot: &mut LotConnectivity, sides: [u16; 2]) {
     }
 }
 
-fn remove(lot: &mut LotConnectivity, owner: u64) {
+fn remove(
+    lot: &mut LotConnectivity,
+    owner: u64,
+    pair: Option<oh_formats::lot_routing::PortalCost>,
+) {
     let mut index = 0;
     while index < lot.portal_list.len() {
-        if lot.portal_list[index].owner != owner {
+        let portal = &lot.portal_list[index];
+        if portal.owner != owner
+            || pair.is_some_and(|p| {
+                portal
+                    .ends
+                    .iter()
+                    .zip([p.start, p.end])
+                    .any(|(a, b)| a.level != b.level || a.x != b.x || a.z != b.z)
+            })
+        {
             index += 1;
             continue;
         }
@@ -158,6 +171,9 @@ fn remove(lot: &mut LotConnectivity, owner: u64) {
             let ids = [TUNNEL, LOCK].map(|kind| footprint_id(removed.number, kind));
             lot.footprints.retain(|f| !ids.contains(&f.id));
             lot.removed_footprints.extend(ids);
+        }
+        if pair.is_some() {
+            break;
         }
     }
 }
@@ -178,7 +194,8 @@ fn replay(
     }
     for &change in &changes.changes {
         match change {
-            Change::Remove(owner) => remove(lot, owner),
+            Change::Remove(owner) => remove(lot, owner, None),
+            Change::RemovePair(pair) => remove(lot, pair.owner, Some(pair)),
             Change::Add(index) => {
                 let source = edits.added.get(index).ok_or(Unsupported)?;
                 let portal = instantiate(source, index, lot.shared_area, &locate)?;

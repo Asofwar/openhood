@@ -598,7 +598,7 @@ impl LotView {
         self.deck.material(tile, level)
     }
 
-    pub(super) fn fountain(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+    pub(crate) fn fountain(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
         self.deck.fountain([point.x, point.z], level)
     }
 

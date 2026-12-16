@@ -28,10 +28,11 @@ pub(super) struct LotEdits {
     pub(super) permissions: BTreeMap<u64, u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Change {
     Add(usize),
     Remove(u64),
+    RemovePair(PortalCost),
 }
 
 pub(super) struct AddedPortal {
@@ -115,6 +116,12 @@ impl PortalEdits {
             .ok()
             .filter(|index| *index <= INDEX_MASK)
             .map_or(0, |index| HANDLE_TYPE | index)
+    }
+
+    pub(crate) fn remove_pair(&mut self, lot: u64, pair: PortalCost) {
+        let edits = self.lots.entry(lot).or_default();
+        edits.rebuilt = None;
+        edits.changes.push(Change::RemovePair(pair));
     }
 
     pub(crate) fn remove(&mut self, lot: u64, owner: u64) {

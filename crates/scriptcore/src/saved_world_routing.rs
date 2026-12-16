@@ -322,6 +322,17 @@ impl SavedWorldRouting {
         changed
     }
 
+    pub(super) fn remove_portal_pair(&mut self, lot: u64, pair: lot_routing::PortalCost) -> bool {
+        let Some(portals) = self.portals.get_mut(&lot) else {
+            return false;
+        };
+        let Some(index) = portals.iter().position(|p| *p == pair) else {
+            return false;
+        };
+        portals.swap_remove(index);
+        true
+    }
+
     pub(super) fn remove_portals(&mut self, lot: u64, owner: u64) -> bool {
         let Some(portals) = self.portals.get_mut(&lot) else {
             return false;

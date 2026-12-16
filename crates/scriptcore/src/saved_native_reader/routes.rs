@@ -30,6 +30,7 @@ pub(crate) mod display;
 pub(crate) mod events;
 pub(super) mod follow;
 pub(super) mod obstruction;
+pub(super) mod slot_portals;
 
 /// Tracing must never wait for a reader while recording a native call.
 /// With route tracing enabled include the live animation graph identities.
