@@ -157,9 +157,12 @@ pub(super) fn probe(
         "Mono resolved {bindings} native import declarations"
     )?;
     ensure!(
-        host.invoke_static("OpenHood.Compat.NativeProbe", "ScalarDefault", &[])?
-            == ManagedValue::Bool(true),
-        "native status probe did not return the stub default"
+        host.invoke_static(
+            "OpenHood.Compat.NativeProbe",
+            "LightRigUpdatesWithoutScene",
+            &[]
+        )? == ManagedValue::Bool(true),
+        "light rig updates should stay enabled without a mounted scene"
     );
     ensure!(
         host.invoke_static("OpenHood.Compat.NativeProbe", "ReferenceDefaults", &[])?
@@ -184,6 +187,7 @@ pub(super) fn probe(
         .collect::<Result<Vec<_>>>()?;
     for (class, function) in [
         ("ScriptCore.World", "World_GetUpdateLightRigsImpl"),
+        ("ScriptCore.World", "World_SetUpdateLightRigsImpl"),
         ("ScriptCore.Queries", "Query_CountObjects"),
         ("ScriptCore.Queries", "Query_GetObjects"),
     ] {
@@ -223,7 +227,7 @@ pub(super) fn probe(
             "expected {count} calls to {function} in the native trace"
         );
     }
-    writeln!(output, "Installed ScriptCore scalar, opaque-reference and BSTR probes returned stub defaults and appeared in the trace. UTFConnector was silent.")?;
+    writeln!(output, "Installed ScriptCore light rig, opaque-reference and BSTR probes passed and appeared in the trace. UTFConnector was silent.")?;
     writeln!(
         output,
         "Installed VideoRecorder_GetSettings returned independent settings arrays and the managed facade reported a stopped recorder."
