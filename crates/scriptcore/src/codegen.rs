@@ -275,6 +275,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Route", "Route_Replace") => (Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::route_lists::replace(_arg0, _arg1, _arg2);"),
             ("ScriptCore.Route", "Route_Append") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::route_lists::append(_arg0, _arg1, _arg2 != 0) as u32"),
             ("ScriptCore.Route", "Route_SelfIntersectionTest") => (Scalar("i32"), &[Scalar("u32")], "crate::saved_native_reader::with_route(_arg0, |route| route.self_intersects()).unwrap_or_default() as i32"),
             ("ScriptCore.Route", "Route_SubdividePathsWithSelfIntersections") => (Void, &[Scalar("u32")], "crate::saved_native_reader::route_lists::subdivide(_arg0);"),

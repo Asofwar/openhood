@@ -84,6 +84,41 @@ fn append_at_the_same_tip_skips_the_duplicate_node() {
 }
 
 #[test]
+fn replacement_preserves_group_flags_and_uses_the_goal_only_at_the_end() {
+    let mut receiver = route();
+    let path = &mut Arc::make_mut(&mut receiver.plan.subpaths)[0];
+    path.nodes[0].flags = 0x24;
+    path.nodes[2].flags = 0x48;
+    let mut src = route();
+    let part = &mut Arc::make_mut(&mut src.plan.subpaths)[0];
+    part.nodes.truncate(2);
+    part.nodes[0].flags = 0x80;
+    part.rotation = [0., 1., 0., 0.];
+    part.finalize();
+    let goal = crate::route_plan::RouteEnd {
+        position: [7., 0., 7.],
+        forward: Some([0., 0., 1.]),
+    };
+    src.plan.end = Some(goal);
+    let (middle, new_goal) = src.replacement(0, path.clone()).unwrap();
+    assert_eq!(new_goal, None);
+    assert_eq!(middle.nodes.len(), 3);
+    assert_eq!(middle.nodes[0].flags, 0x24);
+    assert_eq!(middle.nodes[1].flags, 0x24);
+    assert_eq!(middle.nodes[2].flags, 0x48);
+    assert_eq!(middle.rotation, [0.; 4]);
+    let (terminal, new_goal) = src.replacement(1, path.clone()).unwrap();
+    assert_eq!(new_goal, Some(goal));
+    assert_eq!(terminal.rotation, [0., 1., 0., 0.]);
+    assert_eq!(terminal.nodes.len(), 3);
+    assert_eq!(terminal.nodes[2].flags, 0x48);
+    assert_eq!(terminal.nodes[2].segment, 1);
+    receiver.install_current(terminal);
+    assert_eq!(receiver.num_paths(), 3);
+    assert_eq!(receiver.path_length(1), 6.);
+}
+
+#[test]
 fn editing_segment_groups_keeps_other_legs_and_existing_vertices() {
     let mut r = route();
     assert_eq!(r.edit_segment(Edit::Split(1)), 1);

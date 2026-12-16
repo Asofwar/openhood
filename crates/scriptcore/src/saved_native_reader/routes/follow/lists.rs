@@ -72,6 +72,54 @@ fn splice(
     Ok(())
 }
 
+pub(crate) fn replace(handle: u32, group: u32, other: u32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(&slot) = reader.object_handles.get(&handle) else {
+        return;
+    };
+    let Some(route) = at(reader, slot) else {
+        return;
+    };
+    let plan = route.plan_state();
+    let Some(index) = plan.current_index() else {
+        return;
+    };
+    let path = plan.subpaths[index].clone();
+    let old_end = path.end_point().unwrap_or_default();
+    let Some((mut path, goal)) =
+        super::update_path(reader, other, |src| src.replacement(group, path)).flatten()
+    else {
+        return;
+    };
+    if !path.nodes.is_empty() {
+        let rotation = path.rotation;
+        let previous = crate::route_plan::RouteEnd {
+            position: old_end,
+            forward: None,
+        };
+        if super::align_end(&mut path, previous, |at| super::ground_height(reader, at)).is_err() {
+            record_unimplemented_in(reader, "Route_Replace");
+            return;
+        }
+        path.rotation = rotation;
+        if let Some(goal) = goal {
+            if super::align_end(&mut path, goal, |at| super::ground_height(reader, at)).is_err() {
+                record_unimplemented_in(reader, "Route_Replace");
+                return;
+            }
+            if goal.forward.is_none() {
+                path.rotation = rotation;
+            }
+        }
+    }
+    super::update_path(reader, handle, |dst| dst.install_current(path));
+}
+
 pub(crate) fn append(handle: u32, other: u32, preserve: bool) -> bool {
     let Ok(mut readers) = READERS.lock() else {
         return false;
