@@ -55,7 +55,7 @@ pub(super) fn present(
         let mut source = SCENE.lock().unwrap_or_else(|e| e.into_inner());
         if source
             .as_ref()
-            .is_none_or(|scene| scene.target.color != target.color)
+            .map_or(true, |scene| scene.target.color != target.color)
         {
             *source = Some(Arc::new(Scene {
                 device: device.clone(),

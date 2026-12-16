@@ -104,7 +104,7 @@ impl Sample {
             if chain
                 .info
                 .get(goal.index as usize)
-                .is_none_or(Option::is_none)
+                .map_or(true, Option::is_none)
             {
                 continue;
             }

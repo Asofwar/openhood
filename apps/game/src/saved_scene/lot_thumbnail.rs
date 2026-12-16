@@ -306,7 +306,7 @@ impl Snapshot {
                 || self
                     .0
                     .as_ref()
-                    .is_none_or(|resident| resident.id != frame.lot)
+                    .map_or(true, |resident| resident.id != frame.lot)
             {
                 self.0.take();
                 self.0 = Some(Resident::load(renderer, game, selection, sources)?);
