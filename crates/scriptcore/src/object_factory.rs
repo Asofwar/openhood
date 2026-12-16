@@ -54,22 +54,58 @@ pub unsafe extern "system" fn oh_object_create(
     overrides: *const u8,
     length: usize,
 ) -> u64 {
-    let result = catch_unwind(|| {
-        ensure!(
-            !overrides.is_null() && (4..=1024 * 1024).contains(&length),
-            "invalid object override buffer"
-        );
-        let bytes = unsafe { std::slice::from_raw_parts(overrides, length) };
-        create_object(
-            Tgi {
-                instance,
-                group,
-                type_id,
-            },
-            bytes,
-        )
+    let key = Tgi {
+        instance,
+        group,
+        type_id,
+    };
+    let guid = if length == 0 {
+        create_pinned(key, &[])
+    } else if overrides.is_null() || length > i32::MAX as usize {
+        reader::record_unimplemented(ENTRY_POINT);
+        0
+    } else {
+        // SAFETY: The bridge pins the managed array for this call.
+        create_pinned(key, unsafe {
+            std::slice::from_raw_parts(overrides, length)
+        })
+    };
+    crate::record_native_call("ScriptCore.Simulator", ENTRY_POINT, || {
+        vec![
+            instance.into(),
+            group.into(),
+            type_id.into(),
+            length.into(),
+            guid.into(),
+        ]
     });
-    let guid = match result {
+    guid
+}
+
+/// # Safety
+/// The alias supplies a nullable StreamBufferMarshaler byte descriptor.
+pub(crate) unsafe fn create_from_buffer(
+    instance: u64,
+    group: u32,
+    type_id: u32,
+    raw: *const std::ffi::c_void,
+) -> u64 {
+    let key = Tgi {
+        instance,
+        group,
+        type_id,
+    };
+    if raw.is_null() {
+        return create_pinned(key, &[]);
+    }
+    // SAFETY: the marshaler holds the pin through proxy construction.
+    unsafe {
+        crate::save_stream_bridge::buffers::with_bytes(raw, |bytes| create_pinned(key, bytes))
+    }
+}
+
+fn create_pinned(key: Tgi, bytes: &[u8]) -> u64 {
+    match catch_unwind(|| create_object(key, bytes)) {
         Ok(Ok(guid)) => guid.unwrap_or(0),
         Ok(Err(error)) => {
             reader::record_unimplemented(ENTRY_POINT);
@@ -83,17 +119,7 @@ pub unsafe extern "system" fn oh_object_create(
             reader::record_unimplemented(ENTRY_POINT);
             0
         }
-    };
-    crate::record_native_call("ScriptCore.Simulator", ENTRY_POINT, || {
-        vec![
-            instance.into(),
-            group.into(),
-            type_id.into(),
-            length.into(),
-            guid.into(),
-        ]
-    });
-    guid
+    }
 }
 
 pub(crate) fn disable_script(guid: u64) {
@@ -172,6 +198,10 @@ fn override_id(name: &str) -> u32 {
 
 impl<'a> CatalogOverrides<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self> {
+        // An omitted array and an empty array both skip the property reader.
+        if bytes.is_empty() {
+            return Ok(Self::default());
+        }
         const SCRIPT_CLASS: u32 = 0xbe0e_9060;
         const SCRIPT_UNREFRESHABLE: u32 = 0x4a7d_8096;
         const RUNS_IN_REALTIME: u32 = 0xf084_b899;
@@ -493,6 +523,20 @@ fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_creation_data_uses_catalog_defaults_but_rejects_truncated_counts() {
+        for data in [&[][..], &[0, 0, 0, 0]] {
+            let args = CatalogOverrides::parse(data).unwrap();
+            let script = args.script(Some("Catalog.Class")).unwrap();
+            assert_eq!(&*script.class_name, "Catalog.Class");
+            assert!(script.allow_catalog_class_update);
+            assert!(args.rig.is_none() && args.outfit.is_none());
+        }
+        for len in 1..4 {
+            assert!(CatalogOverrides::parse(&[0; 3][..len]).is_err());
+        }
+    }
 
     fn entry(bytes: &mut Vec<u8>, name: &[u8], value: Tgi) {
         bytes.extend([1, name.len() as u8]);

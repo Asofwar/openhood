@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.Simulator", "Simulator_CreateObjectImpl")
                     | ("ScriptCore.CacheManager", "CacheManager_ReadCachedData")
                     | ("ScriptCore.CacheManager", "CacheManager_WriteCachedData")
                     | (
@@ -329,6 +330,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Simulator", "Simulator_CreateObjectImpl") => (Scalar("u64"), &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Pointer], "unsafe { crate::object_factory::create_from_buffer(_arg0,_arg1,_arg2,_arg3) }"),
             ("ScriptCore.DataFactory", "DataFactory_GetPrototypeResourceImpl") => (Pointer, &[Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::data_factory::prototype(_arg0,_arg1,_arg2)"),
             ("ScriptCore.DataFactory", "DataFactory_GetDataClassResourceImpl") => (Pointer, &[Pointer], "crate::data_factory::data_class(_arg0)"),
             ("ScriptCore.DataFactory", "DataFactory_ReleasePrototypeResourceImpl") => (Void, &[Pointer], "crate::data_factory::release(_arg0,true);"),
