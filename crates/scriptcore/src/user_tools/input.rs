@@ -10,7 +10,7 @@ use crate::saved_native_reader::lot_state::hand;
 use oh_dbpf::Tgi;
 use std::{sync::Arc, time::Instant};
 
-pub(crate) use pointer::mouse;
+pub(crate) use pointer::{mouse, preview_target};
 
 const EMPTY: Tgi = Tgi {
     type_id: 0,
@@ -107,6 +107,7 @@ struct Capture {
     path: Vec<[f32; 3]>,
     began: Option<Instant>,
     validity: Option<(u64, bool, bool)>,
+    snap: Option<(u64, oh_world::native_objects::NativeTransform)>,
     active: bool,
     modifiers: u32,
 }

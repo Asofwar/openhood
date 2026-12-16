@@ -200,6 +200,8 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
             .copied()
             .filter(|&guid| {
                 !reader.cas_scene.world(guid)
+                    || reader.hand.hides(guid)
+                    || reader.tool_history.removed.contains(&guid)
                     || reader
                         .world
                         .model_draw_state(guid)
@@ -271,25 +273,77 @@ pub(crate) fn object_overlays(
 pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
     use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
+    let preview = crate::user_tools::input::preview_target().filter(|(owner, ..)| *owner == lot);
     let readers = READERS.lock().ok()?;
     let Some(reader) = &readers.active else {
         return Some(Vec::new());
     };
+    let preview = preview.filter(|_| !reader.cas_scene.camera());
     let mut nodes = reader
         .dynamic
-        .iter()
-        .filter_map(|(&guid, dynamic)| {
-            let (level, room) = draw_floor(reader, guid, lot)?;
+        .keys()
+        .chain(
+            reader
+                .tool_history
+                .relocated
+                .iter()
+                .filter(|id| !reader.dynamic.contains_key(*id)),
+        )
+        .copied()
+        .chain(preview.map(|(_, id, ..)| id).filter(|id| {
+            !reader.dynamic.contains_key(id) && !reader.tool_history.relocated.contains(id)
+        }))
+        .filter_map(|guid| {
             let handle = reader.world.handle_for_guid(guid)?;
             let object = reader.world.get(handle)?;
-            if object.spatial.sim || !object.spatial.model || !model_visible(reader, guid) {
+            if object.spatial.sim
+                || !object.spatial.model
+                || reader.tool_history.removed.contains(&guid)
+            {
                 return None;
             }
             let key = reader.world.saved_model_source(guid)?;
-            let pose = reader.world.world_pose(guid)?;
+            let dynamic = reader.dynamic.get(&guid);
+            let (world, level, room) =
+                if let Some((_, _, pose)) = preview.filter(|(_, id, ..)| *id == guid) {
+                    // A newly bought model is already published but has not entered
+                    // the lot manager. Render it without registering a footprint.
+                    if dynamic.is_some_and(|d| !d.published) || reader.hand.hides(guid) {
+                        return None;
+                    }
+                    let axis = |v| oh_world::native_objects::rotate_vector(pose.rotation, v);
+                    let world = [
+                        axis([1., 0., 0.]),
+                        axis([0., 1., 0.]),
+                        axis([0., 0., 1.]),
+                        pose.position,
+                    ];
+                    let (level, room) = pose
+                        .parent
+                        .and_then(|parent| location(reader, parent.guid))
+                        .map(|l| (l.level, l.room))
+                        .or_else(|| {
+                            crate::save_handles::dynamic_floor_location(lot, pose.position)
+                                .map(|(_, l)| (l.level, l.room))
+                        })
+                        .or_else(|| location(reader, guid).map(|l| (l.level, l.room)))
+                        .unwrap_or((0, None));
+                    (world, level, i32::from(room.unwrap_or(-1)))
+                } else {
+                    let (level, room) = draw_floor(reader, guid, lot)?;
+                    if !model_visible(reader, guid) {
+                        return None;
+                    }
+                    let pose = reader.world.world_pose(guid)?;
+                    (
+                        [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+                        level,
+                        room,
+                    )
+                };
             // Location event 0x11 copies Location bit 0 to VisualState bit 2.
-            let allow_hiding =
-                !dynamic.disallow_hiding && object.location.is_some_and(|v| v.flags & 1 != 0);
+            let allow_hiding = !dynamic.is_some_and(|d| d.disallow_hiding)
+                && object.location.is_some_and(|v| v.flags & 1 != 0);
             let model = CreatedModelV1 {
                 guid,
                 handle,
@@ -299,7 +353,7 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
                 level,
                 room,
                 allow_hiding: u32::from(allow_hiding),
-                world: [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+                world,
             };
             let shadow = reader
                 .world

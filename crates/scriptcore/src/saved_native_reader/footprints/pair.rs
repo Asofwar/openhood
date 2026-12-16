@@ -295,6 +295,140 @@ impl Pair<'_> {
     }
 }
 
+/// Compare every active footprint of a proposed placement in the same lot
+/// view. The live transform and the spatial indices remain untouched until
+/// all native and scripted constraints accept the pose.
+pub(in crate::saved_native_reader) fn clear_at(
+    id: u64,
+    first: u64,
+    pose: oh_world::native_objects::NativeTransform,
+) -> bool {
+    use super::super::placement::support_failure;
+    let Some(package) = crate::save_resource_scope::active_package().ok().flatten() else {
+        return false;
+    };
+    let Ok((frame, _)) = crate::save_handles::lot_frame(&package, id) else {
+        return false;
+    };
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(r) = readers.active.as_ref() else {
+        return false;
+    };
+    let Some(a) = r.world.handle_for_guid(first).and_then(|h| r.world.get(h)) else {
+        return false;
+    };
+    let handle = r.handle;
+    let revision = r.query_revision;
+    let Ok(Some(callbacks)) = lot_queries::with_world(r, Some(&package), |world| {
+        let lot = world.lot(id).ok_or(Unsupported)?;
+        let point = lot.local(pose.position);
+        if !lot.contains(point) {
+            return Ok(None);
+        }
+        let base = lot.nearest_level(point, true)?;
+        if lot.layer(base).is_none() {
+            return Ok(None);
+        }
+        let Some(areas) = state(r, first)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let source = world.catalog(first)?.unwrap_or_default();
+        let [x, _, z] = rotate_vector(pose.rotation, [0., 0., 1.]);
+        let test = PlacementTest {
+            lot: id,
+            local: [point.x, point.z],
+            angle: x.atan2(z) - frame.heading,
+            routable: false,
+            ignored: &[],
+        };
+        let mut hits = Vec::new();
+        for delta in areas.placement_levels(5) {
+            let level = base.checked_add(i32::from(delta)).ok_or(Unsupported)?;
+            for (points, mask) in areas.placement_outlines(i32::from(delta), 5) {
+                for instance in instances(r, first, points) {
+                    let polygon = world.hypothetical_outline(
+                        first,
+                        &instance,
+                        test.local,
+                        test.angle,
+                        a.location.map_or(0, |p| p.flags),
+                    )?;
+                    if delta == 0
+                        && !shifted(a, &source)
+                        && !wall_only(&source)
+                        && support_failure(lot, level, &polygon, first)?.is_some()
+                    {
+                        return Ok(None);
+                    }
+                    if mask & 4 != 0 || lot.layer(level).is_none() {
+                        continue;
+                    }
+                    if let Some(limits) = bounds(&polygon) {
+                        super::neighbours::tile_sims(r, lot, level, limits, &mut hits)?;
+                        hits.extend(world.lot_placement_ids(id, &polygon, level)?);
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut callbacks = Vec::new();
+        for second in hits {
+            if !seen.insert(second)
+                || related(r, first, second)
+                || r.unmanaged.contains_key(&second)
+            {
+                continue;
+            }
+            let Some(b) = r.world.handle_for_guid(second).and_then(|h| r.world.get(h)) else {
+                continue;
+            };
+            let target = if b.spatial.sim {
+                None
+            } else {
+                world.catalog(second)?
+            };
+            let pair = Pair {
+                r,
+                lot,
+                a,
+                b,
+                source,
+                target,
+                test,
+                base,
+                heading: frame.heading,
+                y: pose.position[1],
+            };
+            match pair.query(world)? {
+                Decision::Clear => {}
+                Decision::Block => return Ok(None),
+                Decision::Script(matrix) => callbacks.push((second, matrix)),
+            }
+        }
+        Ok(Some(callbacks))
+    }) else {
+        return false;
+    };
+    if callbacks.is_empty() {
+        return true;
+    }
+    drop(readers);
+    for (second, matrix) in callbacks {
+        if !crate::script_events::allows_intersection(first, second, &matrix)
+            || !READERS.lock().is_ok_and(|r| {
+                r.active
+                    .as_ref()
+                    .is_some_and(|r| r.handle == handle && r.query_revision == revision)
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn inspect(first: u64, second: u64, m: [f32; 16]) -> Option<Decision> {
     if !m.into_iter().all(f32::is_finite) {
         return None;

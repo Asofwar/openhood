@@ -136,7 +136,7 @@ impl PlacementSubject {
 
 /// Tile centres cover a full tile mask. Free positions, including those
 /// straddling a tile edge, test only the triangles the polygon touches.
-fn support_failure(
+pub(in crate::saved_native_reader) fn support_failure(
     lot: &LotView,
     level: i32,
     shape: &[[f32; 2]],

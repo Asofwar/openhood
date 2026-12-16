@@ -404,6 +404,8 @@ pub struct LotObjects {
     placements: Vec<Placement>,
     /// The trailing placements are the latest published catalog models.
     created_count: usize,
+    authored_indices: BTreeMap<u64, usize>,
+    authored_poses: BTreeMap<usize, (Vec3, f32, u32, bool)>,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
     /// Requested replacements survive culling while the previous LOD remains bound.
     switching_lods: BTreeMap<u32, usize>,
@@ -438,6 +440,8 @@ impl LotObjects {
             placements: Vec::new(),
             media: media::Bindings::default(),
             created_count: 0,
+            authored_indices: BTreeMap::new(),
+            authored_poses: BTreeMap::new(),
             clock_bindings: ClockBindings::default(),
             materials: materials::Bindings::default(),
             models: BTreeMap::new(),
@@ -482,8 +486,12 @@ impl LotObjects {
     }
 
     pub(super) fn bind_native_ids(&mut self, ids: &BTreeMap<u32, u64>, hideable: &BTreeSet<u32>) {
-        for placement in &mut self.placements {
+        self.authored_indices.clear();
+        for (index, placement) in self.placements.iter_mut().enumerate() {
             placement.native_id = ids.get(&placement.id).copied();
+            if let Some(guid) = placement.native_id {
+                self.authored_indices.insert(guid, index);
+            }
             placement.allow_hiding = hideable.contains(&placement.id);
         }
         self.materials
@@ -493,6 +501,19 @@ impl LotObjects {
     pub(super) fn pick_owner(&self, index: usize) -> Option<(u64, u32)> {
         let placement = self.placements.get(index)?;
         Some((placement.native_id.unwrap_or_default(), placement.level))
+    }
+
+    pub(super) fn index_of_guid(&self, guid: u64) -> Option<usize> {
+        if guid == 0 {
+            return None;
+        }
+        self.authored_indices.get(&guid).copied().or_else(|| {
+            let first = self.placements.len() - self.created_count;
+            self.placements[first..]
+                .iter()
+                .position(|p| p.native_id == Some(guid))
+                .map(|i| first + i)
+        })
     }
 
     /// Inspect resident models without culling against the last camera or
@@ -714,6 +735,8 @@ impl LotObjects {
     ) {
         self.placements.clear();
         self.created_count = 0;
+        self.authored_indices.clear();
+        self.authored_poses.clear();
         let mut ids = 1..;
         for (lot, origin) in lots {
             self.extend_lot(lot, origin, |_| ids.next().unwrap());

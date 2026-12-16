@@ -70,6 +70,60 @@ impl Candidate {
     }
 }
 
+/// Sort free containment slots by the distance of their live anchor to
+/// the hit. A skinned owner can move its slot relative to the model root.
+pub(in crate::saved_native_reader) fn tool_slots(
+    reader: &Reader,
+    owner: u64,
+    child: u64,
+    point: Point,
+) -> Option<Vec<NativeTransform>> {
+    let world = &reader.world;
+    let object = world.get(world.handle_for_guid(owner)?)?;
+    if object.spatial.sim || child == owner {
+        return None;
+    }
+    let table = crate::slots::find_slot_resource(object.slot_resource?, |bytes| {
+        Ok(oh_formats::lot::parse_slot_table(bytes)?)
+    })
+    .ok()??;
+    let mut slots = Vec::new();
+    for row in &table.containment {
+        let hash = row.name_hash;
+        if !world.slot_enabled(owner, hash)
+            || world
+                .slot_occupant(owner, hash)
+                .is_some_and(|id| id != child)
+        {
+            continue;
+        }
+        let link = NativeParent {
+            guid: owner,
+            slot_hash: hash,
+            flags: [1, 0],
+        };
+        let Ok(frame) = Candidate::new(reader, link, None, &table) else {
+            continue;
+        };
+        let position = frame.point([0.; 3]);
+        let distance = position
+            .iter()
+            .zip(point)
+            .map(|(&a, b)| (a - b).powi(2))
+            .sum::<f32>();
+        slots.push((
+            distance,
+            NativeTransform {
+                position,
+                rotation: slot_rotation(frame.axis(0), frame.axis(1), frame.axis(2)),
+                parent: Some(link),
+            },
+        ));
+    }
+    slots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(slots.into_iter().map(|(_, pose)| pose).collect())
+}
+
 // A sibling may itself be in an animated/scaled hierarchy.
 fn relative(pose: NativeWorldPose, world: Point) -> Result<[f32; 2]> {
     let cross = |[x, y, z]: Point, [a, b, c]: Point| [y * c - z * b, z * a - x * c, x * b - y * a];

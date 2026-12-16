@@ -28,7 +28,7 @@ pub(super) fn scripted(r: &Reader, id: u64) -> bool {
         || r.dynamic.get(&id).is_some_and(|d| d.script.is_some())
 }
 
-fn tile_sims(
+pub(super) fn tile_sims(
     reader: &Reader,
     lot: &LotView,
     level: i32,

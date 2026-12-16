@@ -1,7 +1,9 @@
 //! Native state shared by the hand, eyedropper, demolition and blueprint tools.
 //! The reader lock is always released before consulting the script handlers.
 
-use super::{lot_roster, manager_for_position, manager_of_object, motion, Reader, READERS};
+use super::{
+    lot_roster, manager_for_position, manager_of_object, motion, slot_links, Reader, READERS,
+};
 use crate::{
     catalog_products, display_levels, game_locale,
     user_tools::{self, events},
@@ -251,6 +253,137 @@ pub(crate) fn delete(id: u64, held: bool) -> bool {
     history::delete(lot, vec![id], false, true)
 }
 
+pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTransform> {
+    let lot = lot()?;
+    let (handle, slots) = {
+        let readers = READERS.lock().ok()?;
+        let reader = readers.active.as_ref()?;
+        if manager_of_object(reader, owner) != Some(lot) {
+            return None;
+        }
+        (
+            reader.handle,
+            slot_links::tool_slots(reader, owner, id, point)?,
+        )
+    };
+    for candidate in slots {
+        let parent = candidate.parent?;
+        let allowed = slot_links::can_attach(id, owner, parent.slot_hash, None) == 0;
+        let readers = READERS.lock().ok()?;
+        let reader = readers.active.as_ref().filter(|r| r.handle == handle)?;
+        if allowed && manager_of_object(reader, owner) == Some(lot) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> bool {
+    let Some(parent) = target.parent else {
+        return false;
+    };
+    let Some(lot) = lot() else { return false };
+    let Some(item) = subject(id) else {
+        return false;
+    };
+    if item.sim || (item.script && !events::world(26, id, 0)) {
+        return false;
+    }
+    if slot_links::can_attach(id, parent.guid, parent.slot_hash, None) != 0 {
+        return false;
+    }
+    let Ok(mut readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return false;
+    };
+    if manager_of_object(reader, parent.guid) != Some(lot) {
+        return false;
+    }
+    let Some(handle) = reader.world.handle_for_guid(id) else {
+        return false;
+    };
+    let join = created && manager_of_object(reader, id) == Some(0);
+    let from = if join {
+        let pose = NativeTransform {
+            parent: None,
+            ..target
+        };
+        if super::register_created_object(reader, handle, id, lot, Some(pose)).is_none() {
+            return false;
+        }
+        pose
+    } else {
+        if manager_of_object(reader, id) != Some(lot) {
+            return false;
+        }
+        let Some(pose) = edit_pose(reader, id) else {
+            return false;
+        };
+        pose
+    };
+    let to = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(parent),
+    };
+    if apply_pose(reader, id, to).is_none() {
+        if join && reader.world.place_dynamic(handle, 0, None) {
+            if let Some(object) = reader.dynamic.get_mut(&id) {
+                object.manager = None;
+            }
+            reader.spatial_guids.retain(|&guid| guid != id);
+        }
+        return false;
+    }
+    let sounds = join.then(|| {
+        super::scene_entry::enter(reader, id, "UserToolUtils_ForwardUserToolMouseEventImpl")
+    });
+    let handle = reader.handle;
+    drop(readers);
+    if let Some(sounds) = sounds {
+        super::resume_object_sounds(handle, id, sounds);
+    }
+    history::placed(lot, id, from, to, created);
+    true
+}
+
+pub(crate) fn can_place(id: u64, target: [f32; 3], created: bool, turn: i32, world: bool) -> bool {
+    let Some(lot) = (if world { world_target(target) } else { lot() }) else {
+        return false;
+    };
+    let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
+    let Some(pose) = READERS.lock().ok().and_then(|r| {
+        let reader = r.active.as_ref()?;
+        let owner = manager_of_object(reader, id)?;
+        if owner != lot && !(created && owner == 0) {
+            return None;
+        }
+        placement_pose(reader, id, target, angle, created)
+    }) else {
+        return false;
+    };
+    if world {
+        let Some(package) = crate::save_resource_scope::active_package().ok().flatten() else {
+            return false;
+        };
+        return READERS.lock().is_ok_and(|r| {
+            r.active.as_ref().is_some_and(|r| {
+                let Some(object) = r.world.handle_for_guid(id).and_then(|h| r.world.get(h)) else {
+                    return false;
+                };
+                let road = crate::road_network::RoadPlace {
+                    position: target,
+                    rotation: pose.rotation,
+                };
+                super::placement_pqi::place(r, &package, object, 0, &[id], road).unwrap_or(false)
+            })
+        });
+    }
+    super::footprints::pair::clear_at(lot, id, pose)
+}
+
 pub(crate) fn place(id: u64, target: [f32; 3], created: bool, turn: i32, world: bool) -> bool {
     let Some(lot) = (if world { world_target(target) } else { lot() }) else {
         return false;
@@ -265,6 +398,9 @@ pub(crate) fn place(id: u64, target: [f32; 3], created: bool, turn: i32, world: 
         return false;
     }
     if !world && s.script && !events::world(26, id, 0) {
+        return false;
+    }
+    if !can_place(id, target, created, turn, world) {
         return false;
     }
     let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
@@ -290,6 +426,46 @@ pub(crate) fn place(id: u64, target: [f32; 3], created: bool, turn: i32, world: 
     true
 }
 
+pub(crate) fn preview_pose(
+    id: u64,
+    position: [f32; 3],
+    turn: i32,
+    created: bool,
+) -> Option<NativeTransform> {
+    let readers = READERS.lock().ok()?;
+    placement_pose(
+        readers.active.as_ref()?,
+        id,
+        position,
+        turn as f32 * std::f32::consts::FRAC_PI_4,
+        created,
+    )
+}
+
+fn placement_pose(
+    reader: &Reader,
+    id: u64,
+    position: [f32; 3],
+    angle: f32,
+    created: bool,
+) -> Option<NativeTransform> {
+    let pose = NativeTransform {
+        position,
+        rotation: super::y_rotation(angle),
+        parent: None,
+    };
+    if created {
+        return Some(pose);
+    }
+    let before = reader.world.current_rigid_transform(id)?;
+    let rotation = if angle == 0. {
+        before.rotation
+    } else {
+        pose.compose_child(before).rotation
+    };
+    Some(NativeTransform { rotation, ..pose })
+}
+
 fn move_to(
     lot: u64,
     id: u64,
@@ -310,36 +486,50 @@ fn move_to(
     }
     let handle = reader.world.handle_for_guid(id)?;
     let object = reader.world.get(handle)?;
-    if object.spatial.sim || object.transform?.parent.is_some() {
+    if object.spatial.sim {
         return None;
     }
-    let before = object.world_transform()?;
-    let turn = NativeTransform {
-        position: [0.; 3],
-        rotation: super::y_rotation(angle),
-        parent: None,
-    };
-    let rotation = if angle == 0. {
-        before.rotation
-    } else {
-        turn.compose_child(before).rotation
-    };
-    apply_pose(
-        reader,
-        id,
-        NativeTransform {
-            position: target,
-            rotation,
-            parent: None,
-        },
-    )?;
+    let before = edit_pose(reader, id)?;
+    let after = placement_pose(reader, id, target, angle, false)?;
+    apply_pose(reader, id, after)?;
     let after = reader.world.get(handle)?.world_transform()?;
     Some((before, after))
 }
 
+// A containing slot saves a local offset. Free objects save their world pose.
+fn edit_pose(reader: &Reader, id: u64) -> Option<NativeTransform> {
+    let local = reader
+        .world
+        .get(reader.world.handle_for_guid(id)?)?
+        .transform?;
+    if let Some(parent) = local.parent {
+        return (parent.flags[1] == 0).then_some(local);
+    }
+    reader.world.current_rigid_transform(id)
+}
+
 fn apply_pose(reader: &mut Reader, id: u64, pose: NativeTransform) -> Option<()> {
+    let from = edit_pose(reader, id)?;
+    if let Some(parent) = pose.parent {
+        if from.parent == Some(parent) {
+            return Some(());
+        }
+        let outcome = slot_links::restore_attachment(reader, id, pose).ok()?;
+        return (outcome == 0).then_some(());
+    }
+    if from.parent.is_some() && !slot_links::detach(reader, id)? {
+        return None;
+    }
+    let result = set_detached_pose(reader, id, pose);
+    if result.is_none() && from.parent.is_some() {
+        slot_links::restore_attachment(reader, id, from).ok()?;
+    }
+    result
+}
+
+fn set_detached_pose(reader: &mut Reader, id: u64, pose: NativeTransform) -> Option<()> {
     let handle = reader.world.handle_for_guid(id)?;
-    let old = reader.world.get(handle)?.world_transform()?;
+    let old = reader.world.current_rigid_transform(id)?;
     if old.parent.is_some() {
         return None;
     }

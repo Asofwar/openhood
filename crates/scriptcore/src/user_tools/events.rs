@@ -66,6 +66,20 @@ pub(super) fn pickup(id: u64, created: bool, key: Tgi) {
     }
 }
 
+pub(crate) fn slot(id: u64, link: oh_world::native_objects::NativeParent, placed: Option<bool>) {
+    if let Some((_, _, callback)) = SINKS.get() {
+        let mut data = [0; 5];
+        data[..4].copy_from_slice(&link.slot_hash.to_le_bytes());
+        data[4] = u8::from(placed == Some(true));
+        callback(
+            if placed.is_some() { 36 } else { 34 },
+            id,
+            link.guid,
+            data.as_ptr(),
+        );
+    }
+}
+
 pub(super) fn pattern(product: Tgi, preset: Tgi) {
     if let Some((_, _, callback)) = SINKS.get() {
         let mut bytes = [0; 32];

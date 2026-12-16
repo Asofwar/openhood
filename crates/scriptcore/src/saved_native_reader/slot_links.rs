@@ -9,6 +9,8 @@ mod attach;
 #[cfg(native_stubs)]
 mod clearance;
 #[cfg(native_stubs)]
+pub(super) use clearance::tool_slots;
+#[cfg(native_stubs)]
 mod placement;
 #[cfg(native_stubs)]
 pub(super) use attach::{advance, refresh_owner, restore_attachment, Joint};

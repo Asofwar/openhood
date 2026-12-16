@@ -152,6 +152,12 @@ namespace OpenHood.Compat
                                 Marshal.PtrToStructure(IntPtr.Add(keys, 32), key),
                                 units < 0 ? null : Marshal.PtrToStringUni(IntPtr.Add(keys, 52), units) };
                         break;
+                    case 34: case 36:
+                        if (keys == IntPtr.Zero) return 0;
+                        uint slotName = unchecked((uint)Marshal.ReadInt32(keys));
+                        args = id == 34 ? new object[] { target, argument, slotName } :
+                            new object[] { target, argument, slotName, Marshal.ReadByte(keys, 4) != 0 };
+                        break;
                     case 35: case 41: case 42:
                         args = new object[] { target, (uint)argument }; break;
                     case 66:

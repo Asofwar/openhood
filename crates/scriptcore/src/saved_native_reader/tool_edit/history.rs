@@ -4,8 +4,9 @@
 use super::{apply_pose, events, manager_of_object, user_tools, NativeTransform, Reader, READERS};
 use crate::design::swap::FinishChange;
 use crate::saved_native_reader::lot_terrain::tools::{Stroke, TerrainChange};
-use crate::saved_native_reader::{footprints, lot_state, resume_object_sounds};
-use std::collections::VecDeque;
+use crate::saved_native_reader::{footprints, lot_state, resume_object_sounds, slot_links};
+use oh_world::native_objects::NativeParent;
+use std::collections::{BTreeSet, VecDeque};
 
 const CAPACITY: usize = 512;
 
@@ -13,6 +14,10 @@ const CAPACITY: usize = 512;
 pub(in crate::saved_native_reader) struct History {
     undo: VecDeque<Command>,
     redo: Vec<Command>,
+    // The source lot still holds the original positions. These sets describe
+    // the live scene and deliberately survive flushing either command queue.
+    pub(in crate::saved_native_reader) relocated: BTreeSet<u64>,
+    pub(in crate::saved_native_reader) removed: BTreeSet<u64>,
 }
 
 enum Command {
@@ -40,6 +45,7 @@ struct Member {
 }
 
 struct Suspended {
+    attachment: Option<NativeTransform>,
     position_in_index: Option<usize>,
     visible: bool,
     registered: bool,
@@ -55,8 +61,13 @@ impl Member {
         }
     }
 
-    fn leave(&mut self, reader: &mut Reader) {
+    fn leave(&mut self, reader: &mut Reader, effects: &mut Effects) {
         let id = self.id;
+        let attachment = super::edit_pose(reader, id)
+            .filter(|pose| pose.parent.is_some() && slot_links::detach(reader, id) == Some(true));
+        if let Some(parent) = attachment.and_then(|pose| pose.parent) {
+            effects.slots.push((id, parent, false));
+        }
         let position_in_index = reader.spatial_guids.iter().position(|&guid| guid == id);
         if let Some(index) = position_in_index {
             reader.spatial_guids.remove(index);
@@ -82,9 +93,13 @@ impl Member {
         reader.sounds.deactivate(id);
         reader.world.queue_model_scene_exit(id);
         reader.world.set_object_visible(id, false);
+        if !reader.dynamic.contains_key(&id) {
+            reader.tool_history.removed.insert(id);
+        }
         reader.unmanaged.insert(id, true);
         reader.query_revision = reader.query_revision.wrapping_add(1);
         self.suspended = Some(Suspended {
+            attachment,
             position_in_index,
             visible,
             registered,
@@ -99,6 +114,10 @@ impl Member {
             return;
         };
         reader.unmanaged.remove(&id);
+        reader.tool_history.removed.remove(&id);
+        if let Some(parent) = state.attachment.and_then(|pose| pose.parent) {
+            effects.slots.push((id, parent, true));
+        }
         if let Some(index) = state.position_in_index {
             if !reader.spatial_guids.contains(&id) {
                 let index = index.min(reader.spatial_guids.len());
@@ -140,16 +159,29 @@ impl Command {
     }
 
     fn replace_object(&mut self, old: u64, new: u64) {
+        let replace_parent = |pose: &mut NativeTransform| {
+            if let Some(parent) = pose.parent.as_mut().filter(|link| link.guid == old) {
+                parent.guid = new;
+            }
+        };
         match self {
             Self::Objects { objects, .. } => {
-                for item in objects.iter_mut().filter(|s| s.id == old) {
-                    item.id = new;
+                for item in objects {
+                    if item.id == old {
+                        item.id = new;
+                    }
+                    if let Some(pose) = item.suspended.as_mut().and_then(|s| s.attachment.as_mut())
+                    {
+                        replace_parent(pose);
+                    }
                 }
             }
-            Self::Move { id, .. } => {
+            Self::Move { id, from, to, .. } => {
                 if *id == old {
                     *id = new;
                 }
+                replace_parent(from);
+                replace_parent(to);
             }
             Self::Finish(change) => change.replace_object(old, new),
             Self::Terrain(_) | Self::Structure(_) => {}
@@ -205,6 +237,21 @@ impl Command {
                     return false;
                 }
                 if restore {
+                    // Reconnect from the parent outward before making any
+                    // member visible. Reject an occupied slot as one group.
+                    let mut attached = Vec::new();
+                    for item in objects.iter().rev() {
+                        if let Some(pose) = item.suspended.as_ref().and_then(|s| s.attachment) {
+                            if slot_links::restore_attachment(reader, item.id, pose).ok() != Some(0)
+                            {
+                                for id in attached.into_iter().rev() {
+                                    slot_links::detach(reader, id);
+                                }
+                                return false;
+                            }
+                            attached.push(item.id);
+                        }
+                    }
                     // Removal shifts following indices down. Reverse insertion
                     // recovers their exact order even for adjacent members.
                     for item in objects.iter_mut().rev() {
@@ -216,7 +263,7 @@ impl Command {
                     }
                 } else {
                     for item in objects {
-                        item.leave(reader);
+                        item.leave(reader, effects);
                         if *lot != reader.global_object_group {
                             effects.events.push((19, item.id, *lot));
                             effects.events.push((35, item.id, edit));
@@ -235,6 +282,8 @@ impl Command {
                     return false;
                 }
                 if *lot != reader.global_object_group {
+                    let (previous, next) = if redo { (*from, *to) } else { (*to, *from) };
+                    effects.transition(*id, previous, next);
                     effects.dirty.push(*lot);
                     effects.events.push((35, *id, edit));
                 }
@@ -264,6 +313,7 @@ impl Command {
                 }
                 effects.sounds.extend(pending.sounds);
                 effects.events.extend(pending.events);
+                effects.slots.extend(pending.slots);
                 effects.dirty.extend(pending.dirty);
                 effects.rebuild.extend(pending.rebuild);
                 effects.retire.extend(pending.retire);
@@ -328,6 +378,7 @@ impl History {
 
 #[derive(Default)]
 struct Effects {
+    slots: Vec<(u64, NativeParent, bool)>,
     rebuild: std::collections::BTreeSet<u64>,
     sounds: Vec<(u64, Vec<(u32, String)>)>,
     retire: Vec<u64>,
@@ -342,6 +393,18 @@ fn active_world(handle: u32) -> bool {
 }
 
 impl Effects {
+    fn transition(&mut self, id: u64, from: NativeTransform, to: NativeTransform) {
+        if from.parent == to.parent {
+            return;
+        }
+        if let Some(link) = from.parent {
+            self.slots.push((id, link, false));
+        }
+        if let Some(link) = to.parent {
+            self.slots.push((id, link, true));
+        }
+    }
+
     fn structure(&mut self, change: &super::structure::Change) {
         use oh_formats::types;
         self.dirty.push(change.lot);
@@ -374,6 +437,12 @@ impl Effects {
         }
         for (id, sounds) in self.sounds {
             resume_object_sounds(world, id, sounds);
+        }
+        for (id, link, placed) in self.slots {
+            if !active_world(world) {
+                return;
+            }
+            events::slot(id, link, placed.then_some(true));
         }
         for (event, id, value) in self.events {
             if !active_world(world) {
@@ -452,6 +521,13 @@ pub(crate) fn replace(old: u64, new: u64) {
         return;
     };
     let history = &mut reader.tool_history;
+    if history.relocated.remove(&old) {
+        history.relocated.insert(new);
+        history.removed.insert(old);
+    }
+    if history.removed.contains(&old) && reader.unmanaged.contains_key(&new) {
+        history.removed.insert(new);
+    }
     for command in history.undo.iter_mut().chain(&mut history.redo) {
         command.replace_object(old, new);
     }
@@ -511,7 +587,7 @@ pub(super) fn flight(
         effects.structure(&change);
         let mut member = Member::new(owner);
         if !created {
-            member.leave(reader);
+            member.leave(reader, effects);
         }
         effects
             .events
@@ -569,7 +645,7 @@ pub(super) fn realized(
         let mut originals = Vec::with_capacity(sources.len());
         for &id in sources {
             let mut member = Member::new(id);
-            member.leave(reader);
+            member.leave(reader, effects);
             originals.push(member);
             effects.events.push((19, id, lot));
         }
@@ -615,7 +691,7 @@ pub(super) fn delete(lot: u64, ids: Vec<u64>, blueprint: bool, record: bool) -> 
             return false;
         }
         for object in &mut objects {
-            object.leave(reader);
+            object.leave(reader, effects);
             if lot == reader.global_object_group {
                 continue;
             }
@@ -649,6 +725,7 @@ pub(super) fn placed(lot: u64, id: u64, from: NativeTransform, to: NativeTransfo
             return false;
         }
         if created || from != to {
+            effects.transition(id, from, to);
             let command = if created {
                 Command::Objects {
                     lot,
@@ -658,6 +735,16 @@ pub(super) fn placed(lot: u64, id: u64, from: NativeTransform, to: NativeTransfo
                         && reader.play_mode == user_tools::PlayMode::Blueprint,
                 }
             } else {
+                let mut stack = vec![id];
+                let mut seen = BTreeSet::new();
+                while let Some(owner) = stack.pop() {
+                    if seen.insert(owner) {
+                        if !reader.dynamic.contains_key(&owner) {
+                            reader.tool_history.relocated.insert(owner);
+                        }
+                        stack.extend(reader.world.children(owner).map(|c| c.guid));
+                    }
+                }
                 Command::Move { lot, id, from, to }
             };
             reader.tool_history.push(command, effects);
@@ -728,6 +815,7 @@ mod tests {
 
     fn object(id: u64, suspended: bool) -> Command {
         let suspended = suspended.then_some(Suspended {
+            attachment: None,
             position_in_index: None,
             visible: true,
             registered: false,
@@ -740,6 +828,41 @@ mod tests {
             creation: false,
             blueprint: false,
         }
+    }
+
+    #[test]
+    fn reassigning_a_holder_retargets_undo_and_redo_without_changing_the_child() {
+        let mut pose = NativeTransform {
+            position: [1., 2., 3.],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid: 4,
+                slot_hash: 55,
+                flags: [1, 0],
+            }),
+        };
+        let mut command = Command::Move {
+            lot: 1,
+            id: 3,
+            from: pose,
+            to: NativeTransform {
+                parent: None,
+                ..pose
+            },
+        };
+        command.replace_object(4, 77);
+        let Command::Move { id, from, to, .. } = command else {
+            unreachable!()
+        };
+        pose.parent.as_mut().unwrap().guid = 77;
+        assert_eq!(id, 3);
+        assert_eq!(from, pose);
+        assert_eq!(to.parent, None);
+        let mut effects = Effects::default();
+        effects.transition(id, from, to);
+        effects.transition(id, to, from);
+        let parent = pose.parent.unwrap();
+        assert_eq!(effects.slots, vec![(id, parent, false), (id, parent, true)]);
     }
 
     #[test]

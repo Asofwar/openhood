@@ -20,7 +20,7 @@ pub(crate) use interop::{find_at_depth, find_good_location, PlacementCall};
 #[cfg(native_stubs)]
 pub(crate) use platform::is_on_platform;
 #[cfg(native_stubs)]
-pub(super) use subject::{PlacementSubject, PlacementTest, Refusal};
+pub(super) use subject::{support_failure, PlacementSubject, PlacementTest, Refusal};
 #[cfg(test)]
 mod tests;
 

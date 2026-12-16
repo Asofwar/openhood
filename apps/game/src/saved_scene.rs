@@ -115,6 +115,7 @@ struct LiveSceneSources {
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
+    tool_model: extern "system" fn() -> u64,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
     floor_marks: VisitFloorMarksV1,
@@ -231,6 +232,9 @@ impl LiveSceneSources {
             // SAFETY: both versioned exports belong to the loaded world runtime.
             media: *unsafe { library.get(b"oh_saved_visit_scene_media_v1\0") }?,
             compositor_revision: *unsafe { library.get(b"oh_saved_lot_compositor_revision_v1\0") }?,
+            // SAFETY: the synchronous query returns the held model's GUID or zero.
+            tool_model: *unsafe { library.get(b"oh_saved_tool_model_v1") }
+                .context("find the held object query")?,
             slot_models: created_models::load_slots(library)?,
             particle_jet,
             floor_marks,
@@ -1221,6 +1225,7 @@ impl SavedSceneRenderer {
         if let Some((sources, _)) = live {
             media::publish(sources.media, lot, &created)?;
         }
+        lot.set_tool_model(live.map_or(0, |(sources, _)| (sources.tool_model)()));
         let (bound, overlays) = live
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?

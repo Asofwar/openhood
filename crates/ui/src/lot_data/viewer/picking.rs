@@ -75,6 +75,7 @@ pub(super) struct ScenePicking {
     submitted_eye: Option<[f32; 3]>,
     surfaces: Vec<Surface>,
     placements: Vec<usize>,
+    held: Option<usize>,
     picker: Option<ScenePicker>,
     coverage: Option<ScenePicker>,
     collect_coverage: bool,
@@ -144,6 +145,45 @@ impl ScenePicking {
         let picker = self
             .picker
             .get_or_insert_with(|| ScenePicker::new(gpu.0, preview));
+        let mut draws = Vec::new();
+        let visible;
+        let batches = if let (Some(held), Some(objects)) = (self.held, batches.objects.as_ref()) {
+            use oh_render::preview::{InstanceBatch, SceneInstances};
+            // Split affected draws without compacting the transform stream.
+            // All remaining instance keys still index the original placements.
+            for batch in objects.batches {
+                let mut start = batch.instances.start;
+                for index in batch.instances.clone() {
+                    if self.placements.get(index as usize) == Some(&held) {
+                        if start < index {
+                            draws.push(InstanceBatch {
+                                mesh: batch.mesh,
+                                instances: start..index,
+                            });
+                        }
+                        start = index + 1;
+                    }
+                }
+                if start < batch.instances.end {
+                    draws.push(InstanceBatch {
+                        mesh: batch.mesh,
+                        instances: start..batch.instances.end,
+                    });
+                }
+            }
+            visible = SceneBatches {
+                surfaces: batches.surfaces,
+                objects: Some(SceneInstances {
+                    buffer: objects.buffer,
+                    transforms: objects.transforms,
+                    batches: &draws,
+                    individual_draws: objects.individual_draws,
+                }),
+            };
+            &visible
+        } else {
+            batches
+        };
         picker.submit_with_particles(gpu, preview, view, batches, cursor, particles)?;
         self.submitted_eye = Some(view.0.eye());
         Ok(())
@@ -192,6 +232,11 @@ impl OpenLot {
                 [id, u64::from(packed)]
             })
             .collect())
+    }
+
+    /// The hand preview draws in the main view but never occludes its drop target.
+    pub fn set_tool_model(&mut self, guid: u64) {
+        self.picking.held = self.objects.index_of_guid(guid);
     }
 
     /// Arm the next visible view. Coordinates start at the upper left.
