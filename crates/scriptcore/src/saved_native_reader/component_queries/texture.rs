@@ -32,6 +32,7 @@ fn detach(reader: &mut Reader, guid: u64, all: bool) -> Vec<u64> {
             .and_then(|c| c.transfer.as_mut())
         {
             extra.auxiliary = [None; 2];
+            extra.design_dirty = true;
         }
     }
     ids

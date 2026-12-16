@@ -57,6 +57,41 @@ pub(crate) fn modifiers(tokens: [usize; 4]) {
     }
 }
 
+/// The two original imports lend COM delegate interfaces. Each managed
+/// registration copies the delegate synchronously, before the leases drop.
+///
+/// # Safety
+/// Every non-null pointer belongs to a live managed delegate for this call.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn register_original(sound: Option<u32>, interfaces: [*mut std::ffi::c_void; 4]) {
+    use crate::native::delegate::Token;
+    let entry = if let Some(id) = sound {
+        if id == 0 || interfaces[0].is_null() {
+            return;
+        }
+        "Audio_SoundFinishedCallbackImpl"
+    } else {
+        if interfaces.iter().all(|p| p.is_null()) {
+            return;
+        }
+        "Audio_SetEventModifiersImpl"
+    };
+    if REGISTER.get().is_none() {
+        return crate::saved_native_reader::record_unimplemented(entry);
+    }
+    // SAFETY: The original import and caller retain the four borrowed interfaces.
+    let [Some(a), Some(b), Some(c), Some(d)] = interfaces.map(|p| unsafe { Token::borrow(p) })
+    else {
+        return crate::saved_native_reader::record_unimplemented(entry);
+    };
+    if let Some(id) = sound {
+        finished(id, a.get());
+    } else {
+        modifiers([a.get(), b.get(), c.get(), d.get()]);
+    }
+}
+
 /// Reports completed sounds, with their owners, to the managed sink.
 pub(crate) fn deliver(finished: &[(u32, Option<u64>)]) {
     if let Some(sink) = FINISHED.get() {

@@ -4,6 +4,71 @@ using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
+    /// <summary>
+    /// Resolves only the borrowed COM interfaces of Delegate arguments. The
+    /// temporary root belongs to this bridge. The interface belongs to the caller.
+    /// </summary>
+    internal static class DelegateLeaseBridge
+    {
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr AcquireSink(uint kind, IntPtr borrowed);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void ReleaseSink(uint kind, IntPtr token);
+
+        private static readonly AcquireSink acquire = Acquire;
+        private static readonly ReleaseSink release = Release;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_enable_delegate_tokens_v1", ExactSpelling = true)]
+        private static extern int EnableNative(IntPtr acquireSink, IntPtr releaseSink);
+
+        internal static void Enable()
+        {
+            if (EnableNative(Marshal.GetFunctionPointerForDelegate(acquire),
+                Marshal.GetFunctionPointerForDelegate(release)) != 1)
+                throw new InvalidOperationException("Unable to initialize the delegate lease bridge.");
+        }
+
+        private static ICustomMarshaler Select(uint kind)
+        {
+            switch (kind)
+            {
+                case 0: return OpaqueReferenceMarshaler.GetInstance(string.Empty);
+                case 1: return PlacementValidator.GetInstance(string.Empty);
+                default: throw new ArgumentOutOfRangeException("kind");
+            }
+        }
+
+        private static IntPtr Acquire(uint kind, IntPtr borrowed)
+        {
+            if (borrowed == IntPtr.Zero)
+                return IntPtr.Zero;
+            try
+            {
+                var callback = Marshal.GetObjectForIUnknown(borrowed) as Delegate;
+                if (callback == null)
+                    throw new MarshalDirectiveException("Expected a managed delegate interface.");
+                return Select(kind).MarshalManagedToNative(callback);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Could not borrow managed callback. " + error);
+                return IntPtr.Zero;
+            }
+        }
+
+        private static void Release(uint kind, IntPtr token)
+        {
+            try
+            {
+                Select(kind).CleanUpNativeData(token);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Could not release managed callback. " + error);
+            }
+        }
+    }
+
     /// <summary>Passes bare managed references to local native stubs as opaque handles.</summary>
     public sealed class OpaqueReferenceMarshaler : ICustomMarshaler
     {

@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::{TraceFilter, TraceWriter};
 
+pub(crate) mod delegate;
 pub(crate) mod safearray;
 pub(crate) mod variant;
 

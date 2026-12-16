@@ -70,6 +70,51 @@ internal static class PlacementValidatorTests
         }
     }
 
+    private static void CheckOriginalInterfaces(Check listener)
+    {
+        var bridge = typeof(OpaqueReferenceMarshaler).Assembly.GetType(
+            "OpenHood.Compat.DelegateLeaseBridge", true);
+        const System.Reflection.BindingFlags flags =
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+        var acquire = bridge.GetMethod("Acquire", flags);
+        var release = bridge.GetMethod("Release", flags);
+        var handles = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+        IntPtr original = Marshal.GetIUnknownForObject(listener);
+        try
+        {
+            IntPtr token = (IntPtr)acquire.Invoke(null, new object[] { 0u, original });
+            Require(token != IntPtr.Zero, "missing original delegate token");
+            try
+            {
+                Require(object.ReferenceEquals(listener, handles.MarshalNativeToManaged(token)),
+                    "unexpected callback identity");
+            }
+            finally
+            {
+                release.Invoke(null, new object[] { 0u, token });
+            }
+            Require(handles.MarshalNativeToManaged(token) == null, "leaked temporary delegate");
+            IntPtr state = (IntPtr)acquire.Invoke(null, new object[] { 1u, original });
+            Require(state != IntPtr.Zero, "missing original placement descriptor");
+            try
+            {
+                var address = Marshal.ReadIntPtr(state, IntPtr.Size);
+                var check = Marshal.GetDelegateForFunctionPointer(address, typeof(Test));
+                Require((int)check.DynamicInvoke(2f, 3f, 5f, 7f) == 1, "wrong original placement arguments");
+            }
+            finally
+            {
+                release.Invoke(null, new object[] { 1u, state });
+            }
+            Require(object.ReferenceEquals(listener, Marshal.GetObjectForIUnknown(original)),
+                "original caller lost its delegate");
+        }
+        finally
+        {
+            Marshal.Release(original);
+        }
+    }
+
     public static int Main()
     {
         CheckBinding(false);
@@ -82,6 +127,7 @@ internal static class PlacementValidatorTests
                 throw new InvalidOperationException("synthetic rejection");
             return x == 2 && y == 3 && z == 5 && angle == 7;
         };
+        CheckOriginalInterfaces(listener);
         IntPtr state = marshal.MarshalManagedToNative(listener);
         try
         {

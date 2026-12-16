@@ -355,6 +355,7 @@ namespace OpenHood.Compat
         private static byte[] RunStartup()
         {
             Stage("mount installed resources for managed lookups");
+            DelegateLeaseBridge.Enable();
             ResourceBridge.Enable();
             SerializerBridge.Enable();
             WorldEventBridge.Enable();
