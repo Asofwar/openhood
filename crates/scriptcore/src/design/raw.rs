@@ -20,8 +20,7 @@ pub(crate) unsafe fn program(handle: Option<u32>, id: u32, array: Array, fabric:
     if let Some(handle) = handle {
         super::swap::set_program(handle, id, &bytes, fabric)
     } else {
-        super::set_program(id, &bytes, fabric);
-        true
+        super::set_program(id, &bytes, fabric)
     }
 }
 
@@ -33,8 +32,35 @@ pub(crate) unsafe fn program(handle: Option<u32>, id: u32, array: Array, fabric:
 pub(crate) unsafe fn recipe(array: Array) -> Option<Option<Recipe>> {
     match unsafe { safearray::read::<u8>(array) }? {
         None => Some(None),
-        Some(data) if data.is_empty() => Some(None),
-        Some(data) => super::recipe(&data).map(Some),
+        Some(data) => decode(&data),
+    }
+}
+
+fn decode(data: &[u8]) -> Option<Option<Recipe>> {
+    if data.is_empty() {
+        Some(None)
+    } else {
+        super::recipe(data).map(Some)
+    }
+}
+
+/// # Safety
+/// A non-null argument is a borrowed StreamBufferMarshaler descriptor.
+/// The pin stays live for the duration of this call only.
+pub(crate) unsafe fn managed_recipe(array: *const c_void) -> Option<Option<Recipe>> {
+    if array.is_null() {
+        return Some(None);
+    }
+    // SAFETY: the managed alias borrows a pinned byte array.
+    unsafe { crate::save_stream_bridge::buffers::with_bytes(array, decode) }
+}
+
+/// # Safety
+/// Each non-null pointer must satisfy the contract of `managed_recipe`.
+pub(crate) unsafe fn managed_thumbnails(id: u64, small: *const c_void, large: *const c_void) {
+    // SAFETY: neither pointer escapes the managed import.
+    if let Some((small, large)) = unsafe { managed_recipe(small).zip(managed_recipe(large)) } {
+        super::set_thumbnail(id, small, large);
     }
 }
 
@@ -52,6 +78,19 @@ pub(crate) unsafe fn thumbnails(id: u64, small: Array, large: Array) {
 mod tests {
     use super::*;
     use core::ptr;
+
+    #[test]
+    fn managed_buffers_distinguish_missing_and_damaged_programs() {
+        // SAFETY: null explicitly requests a cache lookup or reset.
+        assert!(matches!(unsafe { managed_recipe(ptr::null()) }, Some(None)));
+        assert!(matches!(decode(&[]), Some(None)));
+        assert!(decode(&[1, 2]).is_none());
+        let bytes: Vec<_> = [1u32, 1, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert!(matches!(decode(&bytes), Some(Some(_))));
+    }
 
     #[test]
     fn nullable_and_invalid_arrays_are_distinct_and_remain_caller_owned() {

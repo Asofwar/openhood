@@ -283,17 +283,17 @@ pub(crate) fn pattern_key(id: u32) -> [u8; 16] {
     managed_key_bytes(editor().programs.reserve(id))
 }
 
-pub(crate) fn set_program(id: u32, data: &[u8], fabric: bool) {
+pub(crate) fn set_program(id: u32, data: &[u8], fabric: bool) -> bool {
     if data.is_empty() {
-        return;
+        return false;
     }
     let mut state = editor();
     if fabric {
         if state.programs.reserve(id).is_none() {
-            return;
+            return false;
         }
         if !state.programs.pattern(id, data) {
-            return;
+            return false;
         }
         // A pattern may be a dependency of several channels. Retain the
         // visible preview until the new frame is complete, but never attach
@@ -301,10 +301,14 @@ pub(crate) fn set_program(id: u32, data: &[u8], fabric: bool) {
         state.built.clear();
     } else {
         state.built.remove(&id);
-        state.programs.channel(id, data);
+        if !state.programs.channel(id, data) {
+            state.exports.clear();
+            return false;
+        }
     }
     state.exports.clear();
     state.processing = true;
+    true
 }
 
 pub(crate) fn update_texture(id: u32) {
