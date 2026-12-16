@@ -377,12 +377,12 @@ struct LoadedOutfit {
     source: Option<(Tgi, save_resource_scope::OutfitOrigin)>,
     rig: Option<Tgi>,
     data: Arc<sim_presets::Outfit>,
-    weights: Option<[f32; 4]>,
+    edits: sim_presets::OutfitEdits,
 }
 
 impl LoadedOutfit {
     fn morphs(&self) -> [f32; 4] {
-        self.weights.unwrap_or_else(|| {
+        self.edits.weights.unwrap_or_else(|| {
             let appearance = &self.data.appearance;
             let [a, b, c] = appearance.body_weights.unwrap_or_default();
             [a, b, c, appearance.morph_d.unwrap_or_default()]
@@ -412,14 +412,15 @@ pub(crate) fn sim_outfit_rig_key(handle: u32) -> [u8; 16] {
 pub(super) fn with_outfit<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Result<R> {
     with_outfit_source(key, |bytes, origin| {
         let source = (key, origin);
-        let weights = SIM_OUTFITS
+        let edits = SIM_OUTFITS
             .lock()
             .map_err(|_| anyhow!("outfit handle lock is poisoned"))?
             .iter()
             .find(|entry| entry.source.as_ref() == Some(&source))
-            .and_then(|entry| entry.weights);
-        match weights {
-            Some(weights) => read(&sim_presets::copy_simo_with_morph_weights(bytes, weights)?),
+            .filter(|entry| !entry.edits.is_empty())
+            .map(|entry| entry.edits.clone());
+        match edits {
+            Some(edits) => read(&edits.snapshot(bytes)?),
             None => read(bytes),
         }
     })
@@ -530,7 +531,7 @@ fn register_outfit_source(
         source,
         rig,
         data: Arc::new(data),
-        weights: None,
+        edits: sim_presets::OutfitEdits::default(),
     });
     handle
 }

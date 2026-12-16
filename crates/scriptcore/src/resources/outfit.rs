@@ -35,16 +35,60 @@ fn appearance<T: Default>(handle: u32, read: impl FnOnce(&Appearance) -> Option<
         .unwrap_or_default()
 }
 
+fn edit(handle: u32, apply: impl FnOnce(&mut super::LoadedOutfit)) {
+    let Ok(mut outfits) = super::SIM_OUTFITS.lock() else {
+        return;
+    };
+    if let Some(loaded) = outfits
+        .iter_mut()
+        .find(|entry| entry.handles.contains(&handle))
+    {
+        apply(loaded);
+    }
+}
+
 pub(crate) fn curls(handle: u32) -> f32 {
-    appearance(handle, |a| a.num_curls)
+    with_sim_outfit(handle, |loaded| {
+        loaded.edits.num_curls.or(loaded.data.appearance.num_curls)
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+pub(crate) fn set_curls(handle: u32, value: f32) {
+    edit(handle, |loaded| loaded.edits.num_curls = Some(value));
 }
 
 pub(crate) fn curl_radius(handle: u32) -> f32 {
-    appearance(handle, |a| a.curl_pixel_radius)
+    with_sim_outfit(handle, |loaded| {
+        loaded
+            .edits
+            .curl_pixel_radius
+            .or(loaded.data.appearance.curl_pixel_radius)
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+pub(crate) fn set_curl_radius(handle: u32, value: f32) {
+    edit(handle, |loaded| {
+        loaded.edits.curl_pixel_radius = Some(value)
+    });
 }
 
 pub(crate) fn fur_map(handle: u32) -> [u8; 16] {
-    appearance(handle, |a| Some(managed_key_bytes(a.fur_map)))
+    managed_key_bytes(
+        with_sim_outfit(handle, |loaded| {
+            loaded.edits.fur_map.or(loaded.data.appearance.fur_map)
+        })
+        .flatten(),
+    )
+}
+
+pub(crate) fn set_fur_map(handle: u32, value: [u8; 16]) {
+    edit(handle, |loaded| {
+        loaded.edits.fur_map = Some(managed_key(value))
+    });
 }
 
 pub(crate) fn skin_tone(handle: u32) -> [u8; 16] {
@@ -72,20 +116,13 @@ pub(crate) fn morph(handle: u32, index: usize) -> f32 {
 /// One raw scalar write to the live resource. The SimBuilder and source
 /// stream have separate lifetimes and are not mutated through this handle.
 pub(crate) fn set_morph(handle: u32, index: usize, value: f32) {
-    let Ok(mut outfits) = super::SIM_OUTFITS.lock() else {
-        return;
-    };
-    let Some(loaded) = outfits
-        .iter_mut()
-        .find(|entry| entry.handles.contains(&handle))
-    else {
-        return;
-    };
-    let mut weights = loaded.morphs();
-    if let Some(channel) = weights.get_mut(index) {
-        *channel = value;
-        loaded.weights = Some(weights);
-    }
+    edit(handle, |loaded| {
+        let mut weights = loaded.morphs();
+        if let Some(channel) = weights.get_mut(index) {
+            *channel = value;
+            loaded.edits.weights = Some(weights);
+        }
+    });
 }
 
 pub(crate) fn color(handle: u32, index: usize) -> [f32; 3] {

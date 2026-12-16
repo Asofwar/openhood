@@ -281,20 +281,72 @@ pub fn parse_simo(data: &[u8]) -> Result<Outfit, Error> {
 /// Snapshot the live body weights for a model request. The stream layout,
 /// including legacy outfits without a fourth weight, stays unchanged.
 pub fn copy_simo_with_morph_weights(data: &[u8], weights: [f32; 4]) -> Result<Vec<u8>, Error> {
-    let (parsed, offset) = read_simo(data)?;
-    let count = if parsed.version >= 10 { 4 } else { 3 };
-    let mut bytes = data.to_vec();
-    for (field, weight) in bytes[offset..].chunks_exact_mut(4).take(count).zip(weights) {
-        field.copy_from_slice(&weight.to_le_bytes());
+    OutfitEdits {
+        weights: Some(weights),
+        ..Default::default()
     }
-    Ok(bytes)
+    .snapshot(data)
 }
 
-fn read_simo(data: &[u8]) -> Result<(Outfit, usize), Error> {
+/// Mutable channels of a loaded SIMO. An explicit zero key clears the map.
+#[derive(Clone, Default)]
+pub struct OutfitEdits {
+    pub weights: Option<[f32; 4]>,
+    pub num_curls: Option<f32>,
+    pub curl_pixel_radius: Option<f32>,
+    pub fur_map: Option<Tgi>,
+}
+
+impl OutfitEdits {
+    pub fn is_empty(&self) -> bool {
+        self.weights.is_none()
+            && self.num_curls.is_none()
+            && self.curl_pixel_radius.is_none()
+            && self.fur_map.is_none()
+    }
+
+    /// Apply the live channels present in this stream version. Older records
+    /// retain their layout, including their key index width and legacy tones.
+    pub fn snapshot(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        let (parsed, range) = read_simo(data)?;
+        let mut bytes = data.to_vec();
+        let appearance = &mut bytes[range];
+        if let Some(weights) = self.weights {
+            let count = if parsed.version >= 10 { 4 } else { 3 };
+            for (field, weight) in appearance.chunks_exact_mut(4).take(count).zip(weights) {
+                field.copy_from_slice(&weight.to_le_bytes());
+            }
+        }
+        if parsed.version >= 19 {
+            // The optional inline TGI follows the two curl fields at the
+            // end of the parsed appearance. It is never a table index.
+            let end = appearance.len();
+            let end = if parsed.version >= 20 {
+                if let Some(key) = self.fur_map {
+                    appearance[end - 16..end - 12].copy_from_slice(&key.type_id.to_le_bytes());
+                    appearance[end - 12..end - 8].copy_from_slice(&key.group.to_le_bytes());
+                    appearance[end - 8..].copy_from_slice(&key.instance.to_le_bytes());
+                }
+                end - 16
+            } else {
+                end
+            };
+            if let Some(value) = self.num_curls {
+                appearance[end - 8..end - 4].copy_from_slice(&value.to_le_bytes());
+            }
+            if let Some(value) = self.curl_pixel_radius {
+                appearance[end - 4..end].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+fn read_simo(data: &[u8]) -> Result<(Outfit, std::ops::Range<usize>), Error> {
     let mut reader = Reader(data, "SIMO header");
     let version = reader.word()?;
     match version {
-        7 => Ok((parse_inline_outfit(reader)?, 4)),
+        7 => Ok((parse_inline_outfit(reader)?, 4..16)),
         8..=21 => parse_indexed_outfit(reader, version),
         _ => Err(Error::Version {
             format: "SIMO",
@@ -366,7 +418,10 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
     })
 }
 
-fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<(Outfit, usize), Error> {
+fn parse_indexed_outfit(
+    mut reader: Reader<'_>,
+    version: u32,
+) -> Result<(Outfit, std::ops::Range<usize>), Error> {
     let offset = reader.count()?;
     let (body, table) = reader
         .0
@@ -398,6 +453,7 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<(Outfit,
     // The table offset counts from the end of the two-word header.
     let weight_offset = 8 + (offset - body.0.len());
     let appearance = read_appearance(&mut body, version, &keys)?;
+    let appearance_end = 8 + (offset - body.0.len());
     dependencies.extend(appearance.fur_map);
 
     let mut parts = Vec::new();
@@ -439,7 +495,7 @@ fn parse_indexed_outfit(mut reader: Reader<'_>, version: u32) -> Result<(Outfit,
         binary_presets,
         dependencies,
     };
-    Ok((outfit, weight_offset))
+    Ok((outfit, weight_offset..appearance_end))
 }
 
 fn read_blends(
