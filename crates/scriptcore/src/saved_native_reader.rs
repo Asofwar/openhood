@@ -6181,6 +6181,8 @@ struct QueryCache {
     key: Option<(u64, u64)>,
     range: Option<RangeCache>,
     lots: Option<LotCache>,
+    // Point and sky probes have different physics admission rules.
+    sight: [Option<route_candidates::RouteScene>; 2],
 }
 
 #[cfg(native_stubs)]

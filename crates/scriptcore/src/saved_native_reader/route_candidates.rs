@@ -4,6 +4,7 @@ use super::{with_query_cache, QueryCandidates, RangeMatch, RangeRecord, Reader};
 use crate::route_plan::Unsupported;
 
 mod ray;
+pub(crate) use ray::visibility::{can_see_point, can_see_sky};
 pub(crate) use ray::RouteScene;
 pub(super) use ray::Tree;
 

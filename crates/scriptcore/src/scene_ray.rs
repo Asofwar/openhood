@@ -161,6 +161,15 @@ pub(crate) fn terrain_hit(ray: Ray, terrain: &impl Terrain) -> Option<f32> {
 /// meeting at its centre; a triangle counts only where the lot has a floor
 /// on that part and level.
 pub(crate) fn lot_hit(ray: Ray, lot: &impl FloorLot) -> Option<f32> {
+    lot_intersection(ray, lot, true)
+}
+
+/// A physical sight ray starting on a floor can still meet a higher floor.
+pub(crate) fn lot_hit_ahead(ray: Ray, lot: &impl FloorLot) -> Option<f32> {
+    lot_intersection(ray, lot, false)
+}
+
+fn lot_intersection(ray: Ray, lot: &impl FloorLot, include_origin: bool) -> Option<f32> {
     let local = ray.in_frame(lot.frame());
     let [width, depth] = lot.dimensions();
     let [low, high] = lot.levels();
@@ -187,7 +196,10 @@ pub(crate) fn lot_hit(ray: Ray, lot: &impl FloorLot) -> Option<f32> {
                 let Some(t) = triangle_hit(local, [m, edge[0], edge[1]]) else {
                     continue;
                 };
-                if nearest.is_none_or_greater(t) && lot.has_floor(level, [x, z], sector) {
+                if (include_origin || t > 0.)
+                    && nearest.is_none_or_greater(t)
+                    && lot.has_floor(level, [x, z], sector)
+                {
                     nearest = Some(t);
                 }
             }
@@ -451,6 +463,19 @@ mod tests {
 
     fn down_at(x: f32, z: f32) -> Ray {
         Ray::view([x, 50., z], [x, 0., z]).unwrap()
+    }
+
+    #[test]
+    fn standing_on_a_floor_does_not_hide_a_ceiling_from_a_sight_ray() {
+        let lot = Lot {
+            origin: [0.; 3],
+            heading: 0.,
+            floors: vec![0., 3.],
+            parts: vec![(1, [0, 0], 1)],
+        };
+        let ray = Ray::view([0.5, 0., 0.25], [0.5, 30., 0.25]).unwrap();
+        assert_eq!(lot_hit(ray, &lot), Some(0.));
+        assert_eq!(lot_hit_ahead(ray, &lot), Some(3.));
     }
 
     #[test]

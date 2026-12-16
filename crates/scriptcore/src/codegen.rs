@@ -667,6 +667,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_CanSeePointImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("u64")], "i8::from(crate::saved_native_reader::route_candidates::can_see_point(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0), _arg2))"),
+            ("ScriptCore.World", "World_CanSeeSkyFromPosImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::route_candidates::can_see_sky(crate::native::read_vector3(_arg0.0)))"),
             ("ScriptCore.Simulator", "Simulator_GetSimulationObjectNameImpl") => (Pointer, &[AbiKind::Aggregate(16)], "crate::resources::name_map::simulation_name(_arg0.0)"),
             ("ScriptCore.VisualEffect", "Swarm_SetNeverHide") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::swarm::set_never_hide(_arg0, _arg1 as u8 != 0);"),
             ("ScriptCore.CASUtils", "CASUtils_SetBodyShapeInGameObjectImpl") => (Void, &[Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("u64"), Pointer], "crate::saved_native_reader::component_queries::outfit::shape(_arg4, [_arg0, _arg1, _arg2, _arg3]);"),

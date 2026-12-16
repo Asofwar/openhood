@@ -1,5 +1,7 @@
 //! Physical records queried by route goals while the reader is already borrowed.
 
+pub(super) mod visibility;
+
 use std::{cell::RefCell, cmp::Reverse, collections::HashMap};
 
 use oh_dbpf::Tgi;
@@ -31,6 +33,7 @@ use crate::{
 type Point = [f32; 3];
 type Hit = Result<Option<SightHit>, Unsupported>;
 type Lift = Option<(u64, i32)>;
+const SIGHT: u32 = LINE_OF_SIGHT_MASK | ENABLED;
 
 /// The spatial index has one group for a tree placement, but a separate
 /// collision volume for each plant. Retain the local translations and scale.
@@ -119,6 +122,7 @@ struct Building {
 /// object volumes once, and open a building only when a ray can reach it.
 #[derive(Default)]
 pub(crate) struct RouteScene {
+    mask: u32,
     records: Vec<Record>,
     unknown: Vec<(u64, i32, Point, f32)>,
     lots: RefCell<HashMap<u64, Option<Building>>>,
@@ -142,9 +146,9 @@ fn first_object(
     records: &[Record],
     eye: Point,
     end: Point,
+    mask: u32,
     mut level: impl FnMut(u64) -> Result<i32, Unsupported>,
 ) -> Hit {
-    let mask = LINE_OF_SIGHT_MASK | ENABLED;
     let mut result = None;
     let mut best = f32::INFINITY;
     for r in records {
@@ -257,12 +261,24 @@ impl Reader {
     }
 
     pub(crate) fn route_scene(&self) -> RouteScene {
-        let mut scene = RouteScene::default();
+        self.scene_for(SIGHT)
+    }
+
+    fn scene_for(&self, mask: u32) -> RouteScene {
+        let mut scene = RouteScene {
+            mask,
+            ..RouteScene::default()
+        };
         let mut indexed = Vec::new();
         let mut plants = HashMap::new();
         for (order, object) in self.world.iter().enumerate() {
             let owner = object.guid;
-            if !self.world.visible_for_los(owner) || !object.spatial.query_visible {
+            if !object.spatial.query_visible
+                || object.spatial.physics_visible_for_los.is_none()
+                || (mask == SIGHT && !self.world.visible_for_los(owner))
+                || (mask & 0x40 == 0
+                    && (object.spatial.sim || self.spatial_shapes.contains_key(&owner)))
+            {
                 continue;
             }
             let Some(lot) = self.ray_lot(owner) else {
@@ -363,7 +379,7 @@ impl RouteScene {
         };
         let routing = reader.routing.as_ref().ok_or(Unsupported)?;
         let level = |lot| self.top(reader, lot, raised);
-        let mut best = first_object(&self.records, eye, end, level)?;
+        let mut best = first_object(&self.records, eye, end, self.mask, level)?;
         ray.length = distance2(eye, best.as_ref().map_or(end, |hit| hit.point)).sqrt();
         let mut limit = ray.length;
         let mut uncertain = f32::INFINITY;
@@ -378,8 +394,10 @@ impl RouteScene {
                 limit = distance;
             }
         };
-        if let Some(t) = scene_ray::terrain_hit(ray, &routing.heightmap) {
-            consider(t, 1, 0);
+        if self.mask & 1 != 0 {
+            if let Some(t) = scene_ray::terrain_hit(ray, &routing.heightmap) {
+                consider(t, 1, 0);
+            }
         }
         for lot in &routing.lots {
             let local = [eye, end].map(|point| lot.world_to_local(point));
@@ -418,8 +436,10 @@ impl RouteScene {
                 floors: &building.floors,
                 top,
             };
-            if let Some(t) = scene_ray::lot_hit(ray, &shown) {
-                consider(t, 2, 0);
+            if self.mask & 2 != 0 {
+                if let Some(t) = scene_ray::lot_hit_ahead(ray, &shown) {
+                    consider(t, 2, 0);
+                }
             }
             let walls = WallLot {
                 frame: shown.frame(),
@@ -586,24 +606,41 @@ mod tests {
         let records = [sample(2, 0, 4.), sample(1, 1, 2.), hidden];
         let eye = [0., 2., 3.];
         let end = [7., 2., 3.];
-        let hit = first_object(&records, eye, end, |_| Ok(0))
+        let hit = first_object(&records, eye, end, SIGHT, |_| Ok(0))
             .unwrap()
             .unwrap();
         assert_eq!((hit.guid, hit.point), (2, [3.5, 2., 3.]));
-        let hit = first_object(&records, eye, end, |_| Ok(1))
+        let hit = first_object(&records, eye, end, SIGHT, |_| Ok(1))
             .unwrap()
             .unwrap();
         assert_eq!((hit.guid, hit.point), (1, [1.5, 2., 3.]));
         assert_eq!(
-            first_object(&records, eye, [1.5, 2., 3.], |_| Ok(1)).unwrap(),
+            first_object(&records, eye, [1.5, 2., 3.], SIGHT, |_| Ok(1)).unwrap(),
             None
         );
     }
 
     #[test]
+    fn a_point_ray_accepts_shown_models_without_los_but_skips_sim_bodies() {
+        let mut model = sample(1, 0, 4.);
+        model.item.flags = ENABLED | 0x10;
+        let mut sim = sample(2, 0, 2.);
+        sim.item.flags = ENABLED | 0x8_0040;
+        let records = [model, sim];
+        let first = |mask| {
+            first_object(&records, [0., 2., 3.], [5., 2., 3.], mask, |_| Ok(0))
+                .unwrap()
+                .unwrap()
+                .guid
+        };
+        assert_eq!(first(visibility::POINT), 1);
+        assert_eq!(first(SIGHT), 2);
+    }
+
+    #[test]
     fn a_segment_may_hit_the_same_lot_twice_after_skipping_an_object() {
         let records = [sample(20, 1, 2.), sample(5, 0, 6.)];
-        let mut trace = |eye, end| first_object(&records, eye, end, |_| Ok(1));
+        let mut trace = |eye, end| first_object(&records, eye, end, SIGHT, |_| Ok(1));
         assert_eq!(
             to_object(&mut trace, [0., 2., 3.], 5, [6., 2., 3.], &[]),
             Ok((false, 20))
