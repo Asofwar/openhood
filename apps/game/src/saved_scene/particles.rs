@@ -726,6 +726,8 @@ mod tests {
             for batch in [7, -5] {
                 visit(context, &packet, std::ptr::null(), batch);
             }
+            // PickParticle uses the alpha draw mode, unlike the additive sprites.
+            packet.base.base.base.mode = 0xc0;
             packet.base.base.base.flags = 0x80;
             visit(context, &packet, std::ptr::null(), 17);
             mosaic.unwrap()(context, 0x8765_4321_fedc_ba98);
@@ -737,13 +739,20 @@ mod tests {
             frame.mosaic_targets,
             BTreeSet::from([0x8765_4321_fedc_ba98])
         );
+        assert_eq!(frame.unsupported, 0);
+        assert_eq!(frame.images.len(), 1);
         assert_eq!(frame.sprites.len(), 2);
+        assert!(frame.sprites.iter().all(|sprite| sprite.additive));
         assert_eq!(frame.sprites[0].key, frame.sprites[1].key);
         assert_eq!(
             [frame.sprites[0].batch_id, frame.sprites[1].batch_id],
             [7, -5]
         );
-        assert_eq!((frame.masks[0].0, frame.masks[0].1.batch_id), (9, 17));
+        assert_eq!(frame.masks.len(), 1);
+        let (owner, mask) = &frame.masks[0];
+        assert_eq!((*owner, mask.batch_id), (9, 17));
+        assert_eq!(mask.key, frame.sprites[0].key);
+        assert!(!mask.additive);
         Ok(())
     }
 
