@@ -43,6 +43,10 @@ pub(in crate::saved_native_reader) struct Tree {
 }
 
 impl Tree {
+    pub(in crate::saved_native_reader) fn count(&self) -> u32 {
+        self.instances.len() as u32
+    }
+
     pub(in crate::saved_native_reader) fn from_group(group: &PlantGroup) -> Self {
         let key = Tgi {
             type_id: types::SPT2,

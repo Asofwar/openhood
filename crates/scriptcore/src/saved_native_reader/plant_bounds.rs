@@ -147,6 +147,33 @@ impl Cluster {
     }
 }
 
+/// Missing owners count as zero. A non-tree owner counts as one, even
+/// when it has no renderable mesh. No bounds or SPT2 payload are needed.
+#[cfg(native_stubs)]
+pub(crate) fn tree_count(owner: u64) -> u32 {
+    let Ok(readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return 0;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(owner)
+        .and_then(|h| reader.world.get(h))
+    else {
+        return 0;
+    };
+    if !object.spatial.tree {
+        return 1;
+    }
+    reader
+        .components
+        .get(&owner)
+        .and_then(|c| c.tree.as_ref())
+        .map_or(0, |t| t.count())
+}
+
 /// Count the plants of one Tree component inside a horizontal open circle.
 #[cfg(native_stubs)]
 pub(crate) fn trees_in_radius(owner: u64, point: [f32; 3], radius: f32) -> u32 {
@@ -341,6 +368,7 @@ mod tests {
                 .as_ref()
                 .context("missing tree placements")?
                 .instances;
+            assert_eq!(tree_count(owner.guid) as usize, plants.len());
             for centre in plants {
                 let [x, y, z, _] = centre.columns[3];
                 for r in [0.125, 10.] {

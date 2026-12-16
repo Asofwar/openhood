@@ -1026,6 +1026,18 @@ mod tests {
     }
 
     #[test]
+    fn speedtree_count_distinguishes_unknown_and_non_tree_owners() -> anyhow::Result<()> {
+        use crate::saved_native_reader::plant_bounds::tree_count;
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = mount([31])?;
+        assert_eq!(tree_count(30), 0);
+        assert_eq!(tree_count(31), 1);
+        Ok(())
+    }
+
+    #[test]
     fn unknown_lots_have_no_vista_text_or_frame_but_allow_build_buy() -> anyhow::Result<()> {
         let _serial = TEST_WORLD
             .lock()
