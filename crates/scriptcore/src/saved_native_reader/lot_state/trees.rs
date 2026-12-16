@@ -5,6 +5,7 @@ use super::super::{
     destroy_dynamic_in, destroy_saved_in, lot_roster, manager_of_object, object_clone,
     plant_bounds, route_candidates::Tree, transform_rows, Reader, SavedPlacedLocation, READERS,
 };
+use crate::save_handles::LotRooms;
 use oh_dbpf::Tgi;
 use oh_formats::{
     lot::{PlantGroup, PlantInstance},
@@ -200,38 +201,30 @@ fn join(reader: &mut Reader, lot: u64, owners: Vec<Owner>) -> Vec<u64> {
     removals
 }
 
-fn place(reader: &mut Reader, lot: u64, owner: &Owner) -> Option<()> {
+fn place(reader: &mut Reader, lot: u64, owner: &Owner, rooms: &LotRooms) -> Option<()> {
     let guid = owner.guid;
     let pose = transform(owner.instances.first()?.0);
     let handle = reader.world.handle_for_guid(guid)?;
     if !reader.world.place_dynamic(handle, lot, Some(pose)) {
         return None;
     }
-    if let Some(placement) = reader
-        .routing
-        .as_ref()
-        .and_then(|r| r.lots.iter().find(|p| p.id() == lot))
+    // Cloning copied the original owner's room. Each plant may instead
+    // belong to a different sector, even if its level is unchanged.
+    let level = owner.bucket.1;
+    let (local, room) = rooms.locate(pose.position, level);
+    if reader.world.get(handle)?.location.is_some()
+        && !reader.world.set_dynamic_location(handle, local, level)
     {
-        let [x, _, z] = placement.world_to_local(pose.position);
-        reader
-            .world
-            .set_dynamic_location(handle, [x, z], owner.bucket.1);
+        return None;
     }
-    let object = reader.world.get(handle)?;
-    let location = object
-        .location
-        .and_then(|l| reader.location_fields(object, l))
-        .unwrap_or(SavedPlacedLocation {
-            lot,
-            level: owner.bucket.1,
-            room: None,
-        });
-    reader.locations.insert(guid, location);
+    reader
+        .locations
+        .insert(guid, SavedPlacedLocation { lot, level, room });
     update(reader, owner);
     Some(())
 }
 
-fn expand(world: u32, lot: u64, owner: Owner) {
+fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
     let mut created = Vec::with_capacity(owner.instances.len());
     // The catalog proxy constructor can re-enter the simulation.
     for &row in &owner.instances {
@@ -262,7 +255,7 @@ fn expand(world: u32, lot: u64, owner: Owner) {
             return None;
         }
         for single in &created {
-            place(reader, lot, single)?
+            place(reader, lot, single, rooms)?
         }
         let proxy = retire(reader, owner.guid)?;
         super::worth::invalidate(reader, lot);
@@ -301,10 +294,23 @@ pub(crate) fn cluster(lot: u64, enabled: bool) {
         }
         (reader.handle, owners)
     };
-    for owner in owners {
-        if owner.instances.len() > 1 {
-            expand(world, lot, owner)
-        }
+    let mut groups = owners
+        .into_iter()
+        .filter(|o| o.instances.len() > 1)
+        .peekable();
+    if groups.peek().is_none() {
+        return;
+    }
+    let Some(rooms) = crate::save_resource_scope::active_package()
+        .ok()
+        .flatten()
+        .and_then(|package| LotRooms::read(&package, lot))
+    else {
+        super::super::record_unimplemented(ENTRY);
+        return;
+    };
+    for owner in groups {
+        expand(world, lot, owner, &rooms);
     }
 }
 

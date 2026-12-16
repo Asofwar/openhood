@@ -25,6 +25,25 @@ pub(crate) fn has_building(reader: &Reader, id: u64) -> bool {
             .any(|guid| super::worth::shell(reader, guid))
 }
 
+/// In a residential building the editor admits only private space. Clearing
+/// a roof also requires permission to alter the building itself, so even a
+/// private sector cannot be removed while this restriction is active.
+/// Callers already hold the reader and supply their package snapshot.
+pub(in crate::saved_native_reader) fn floor_removal_restricted(
+    reader: &Reader,
+    package: &oh_dbpf::Package,
+    id: u64,
+) -> anyhow::Result<bool> {
+    if !is_restricted() || !reader.play_mode.editor() {
+        return Ok(false);
+    }
+    let class = match reader.lot_state.get(&id).and_then(|lot| lot.kind.as_ref()) {
+        Some(kind) => kind.class,
+        None => crate::save_handles::lot_kind(package, id)?.class,
+    };
+    Ok(class == 0 && has_building(reader, id))
+}
+
 pub(crate) fn restrict(value: i32) {
     if RESTRICT.swap(value as u8, Relaxed) != value as u8 {
         if let Some(lot) = crate::display_levels::active() {

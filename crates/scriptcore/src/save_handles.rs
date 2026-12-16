@@ -2228,6 +2228,50 @@ fn saved_room_bytes(world: &oh_dbpf::Package, id: u64) -> Option<std::borrow::Co
     world.read(entry).ok()
 }
 
+/// A read-only snapshot for locating many placements on a known level.
+/// The package can be released before entering any script callback.
+#[cfg(native_stubs)]
+pub(super) struct LotRooms {
+    footprint: SavedLotFootprint,
+    bytes: Option<Vec<u8>>,
+}
+
+#[cfg(native_stubs)]
+impl LotRooms {
+    pub(super) fn read(world: &oh_dbpf::Package, id: u64) -> Option<Self> {
+        let data = read_lot_resource(
+            world,
+            Tgi {
+                type_id: types::LDES,
+                group: 0,
+                instance: id,
+            },
+        )
+        .ok()?;
+        let desc = lot::parse_description(&data).ok()?;
+        Some(Self {
+            footprint: SavedLotFootprint {
+                frame: NativeGroupFrame {
+                    origin: desc.origin,
+                    heading: desc.heading,
+                },
+                dimensions: desc.dimensions,
+                level_range: desc.level_range,
+            },
+            bytes: saved_room_bytes(world, id).map(|v| v.into_owned()),
+        })
+    }
+
+    pub(super) fn locate(&self, position: [f32; 3], level: i32) -> ([f32; 2], Option<i16>) {
+        let local = self.footprint.local_position(position);
+        let room = self
+            .bytes
+            .as_deref()
+            .and_then(|b| self.footprint.room(b, local, level));
+        (local, room)
+    }
+}
+
 fn saved_lot_at_position(
     footprints: &HashMap<u64, SavedLotFootprint>,
     position: [f32; 3],

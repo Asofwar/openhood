@@ -171,7 +171,8 @@ mod tests {
         let mut data = deck.routing();
         let end = 16 + u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
         let mut portals = words([10, 2]);
-        for (owner, count) in [(0x0003_1205u64, 1u32), (0x0001_0002, 0)] {
+        data[40..44].copy_from_slice(&3i32.to_le_bytes());
+        for (owner, count) in [(0x0001_0002u64, 0u32), (0x0003_1205, 1)] {
             let mut portal = vec![0; 102 + 56 * count as usize];
             portal[4..12].copy_from_slice(&owner.to_le_bytes());
             portal[98..102].copy_from_slice(&count.to_le_bytes());
@@ -182,6 +183,7 @@ mod tests {
         let cleaned = super::super::super::deck::clear_geometry(&data).unwrap();
         let routing = oh_formats::lot_routing::parse(&cleaned)?;
         assert_eq!(routing.placement().id(), 9);
+        assert_eq!(routing.placement().main_entrance(), 3);
         assert_eq!(routing.placement().local_to_world([0.; 3]), deck.origin);
         let costs = routing.portal_costs()?;
         assert_eq!(costs.len(), 1);
