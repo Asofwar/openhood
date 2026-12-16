@@ -1253,7 +1253,8 @@ namespace OpenHood.Compat
             AdjustStringReturns(module, "ScriptCore.SACS", 3, "SACS_GetActiveClipInfoImpl");
             AdjustStringReturns(module, "ScriptCore.GameUtils", 1, "GameUtils_GetGenericString",
                 "GameUtils_GetNativePath", "GameUtils_GetModFilesName");
-            AdjustStringReturns(module, "ScriptCore.LoadSaveManager", 1, "LoadSaveManager_GetLoadSaveFileInfoID_Impl");
+            AdjustStringReturns(module, "ScriptCore.LoadSaveManager", 1, "LoadSaveManager_GetLoadSaveFileInfoID_Impl",
+                "LoadSaveManager_LoadChallengeData", "LoadSaveManager_LoadPassportData");
             AdjustStringReturns(module, "ScriptCore.GameUtils", 1, "GameUtils_CSVFileGetCurrentImpl",
                 "GameUtils_CSVFileGetCurrent_ListImpl", "GameUtils_CSVFileGetLabelsImpl");
             AdjustStringReturns(module, "ScriptCore.World", 1,

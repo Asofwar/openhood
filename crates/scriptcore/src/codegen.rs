@@ -675,6 +675,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_LoadChallengeData") => (Pointer, &[AbiKind::WideString], "crate::download_content::profile_data::Kind::Challenge.load(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_LoadPassportData") => (Pointer, &[AbiKind::WideString], "crate::download_content::profile_data::Kind::Passport.load(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_SaveChallengeData") => (Scalar("u32"), &[AbiKind::WideString, Scalar("u32"), AbiKind::WideString], "crate::download_content::profile_data::Kind::Challenge.save(unsafe { crate::native::read_string(_arg0, usize::MAX) }, _arg1, unsafe { crate::native::read_string(_arg2, usize::MAX) })"),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_SavePassportData") => (Scalar("u32"), &[AbiKind::WideString, Scalar("u32"), AbiKind::WideString], "crate::download_content::profile_data::Kind::Passport.save(unsafe { crate::native::read_string(_arg0, usize::MAX) }, _arg1, unsafe { crate::native::read_string(_arg2, usize::MAX) })"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetMoodletEffectTextIdsImpl") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32")], "crate::catalog_products::moodlets::text(_arg0, _arg1, _arg2, false)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetMoodletEffectTextValuesImpl") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32")], "crate::catalog_products::moodlets::text(_arg0, _arg1, _arg2, true)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetMoodletIconInfoImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Pointer, Pointer], "unsafe { crate::catalog_products::moodlets::icon(_arg0, _arg1, _arg2, _arg3, _arg4) }"),

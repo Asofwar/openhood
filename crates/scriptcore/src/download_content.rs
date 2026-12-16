@@ -41,6 +41,8 @@ mod package_info;
 #[allow(unsafe_code)]
 pub(crate) mod packages;
 #[cfg(native_stubs)]
+pub(crate) mod profile_data;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod publish;
 #[cfg(native_stubs)]
