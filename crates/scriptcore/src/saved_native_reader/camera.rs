@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 pub(crate) mod controller;
 pub(crate) mod map;
 pub(crate) mod motion;
+pub(crate) mod photo;
 pub(crate) mod shake;
 pub(crate) mod tether;
 pub(super) mod transition;
@@ -544,6 +545,36 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v2(out: *mut SavedCameraFrame
         projection_offset: reader.camera_shake.offset,
     };
     unsafe { out.write_unaligned(frame) };
+    1
+}
+
+/// Reads a pose, displacement and controller field of view in one lock.
+///
+/// # Safety
+/// A non-null output is writable for one SavedCameraOptics.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_get_saved_camera_v3(
+    out: *mut crate::saved_camera::SavedCameraOptics,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(r) = readers.active.as_ref() else {
+        return 0;
+    };
+    let Some(pose) = r.applied_camera else {
+        return 0;
+    };
+    let frame = crate::saved_camera::SavedCameraOptics {
+        pose,
+        projection_offset: r.camera_shake.offset,
+        horizontal_fov: photo::lens(r).unwrap_or(0.),
+    };
+    unsafe { out.write_unaligned(frame) }
     1
 }
 

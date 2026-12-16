@@ -23,8 +23,8 @@ use oh_scriptcore::{
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
     saved_camera::{
-        GetSavedCameraV2, GetWallCutawayFocusV1, SavedCameraFrame, SavedCameraView,
-        GET_SAVED_CAMERA_SYMBOL_V2, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
+        GetSavedCameraV3, GetWallCutawayFocusV1, SavedCameraOptics, SavedCameraView,
+        GET_SAVED_CAMERA_SYMBOL_V3, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
     SavedLotSelection,
@@ -105,7 +105,7 @@ struct LiveSceneSources {
     terrain: CopyLotTerrainV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     materials: materials::Source,
-    camera: GetSavedCameraV2,
+    camera: GetSavedCameraV3,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
     submission: Option<SubmissionMarker>,
@@ -139,8 +139,8 @@ impl LiveSceneSources {
             )
         }
         .context("find the live clock frame visitor")?;
-        // SAFETY: the DLL's versioned camera export writes one SavedCameraFrame.
-        let camera = *unsafe { library.get::<GetSavedCameraV2>(GET_SAVED_CAMERA_SYMBOL_V2) }
+        // SAFETY: the DLL's versioned camera export writes one SavedCameraOptics.
+        let camera = *unsafe { library.get::<GetSavedCameraV3>(GET_SAVED_CAMERA_SYMBOL_V3) }
             .context("find the active world camera")?;
         // SAFETY: the versioned export traces a borrowed batch in the active reader.
         let photo_trace = *unsafe {
@@ -196,8 +196,8 @@ impl LiveSceneSources {
         }
     }
 
-    fn applied_camera(self) -> Result<Option<SavedCameraFrame>> {
-        let mut frame = SavedCameraFrame::default();
+    fn applied_camera(self) -> Result<Option<SavedCameraOptics>> {
+        let mut frame = SavedCameraOptics::default();
         // SAFETY: the output lives through this synchronous call and the worker
         // is joined before the library containing the export can be released.
         match unsafe { (self.camera)(&mut frame) } {
@@ -1028,7 +1028,12 @@ impl SavedSceneRenderer {
         } else {
             let camera = match frame {
                 Some(frame) => lot
-                    .view_from_world_pose(frame.pose.eye, frame.pose.target, self.target.size)?
+                    .view_from_world_lens(
+                        frame.pose.eye,
+                        frame.pose.target,
+                        self.target.size,
+                        frame.lens(),
+                    )?
                     .with_projection_offset(frame.projection_offset)?,
                 None => lot.start.view(self.target.size)?,
             };

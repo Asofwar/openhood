@@ -47,11 +47,21 @@ impl Projection {
         })
     }
 
+    #[cfg(test)]
     fn frustum(
         self,
         camera: SavedCameraView,
         map: bool,
         [x, y]: [f32; 2],
+    ) -> Option<ScreenCameraPlanes> {
+        self.frustum_lens(camera, map, [x, y], WORLD_FOV)
+    }
+    fn frustum_lens(
+        self,
+        camera: SavedCameraView,
+        map: bool,
+        [x, y]: [f32; 2],
+        fov: f32,
     ) -> Option<ScreenCameraPlanes> {
         let direction = difference(camera.target, camera.eye);
         let focus = length(direction);
@@ -68,7 +78,7 @@ impl Projection {
         };
         let right = unit(cross(forward, vertical));
         let up = cross(right, forward);
-        let horizontal = (WORLD_FOV * 0.5).tan();
+        let horizontal = (fov * 0.5).tan();
         let vertical = horizontal / self.aspect;
         let plane =
             |[x, y, z]: Point, distance: f32| [x, y, z, -(dot([x, y, z], camera.eye) + distance)];
@@ -151,7 +161,12 @@ impl Visibility {
     ) -> Result<ScreenCameraPlanes, Unsupported> {
         self.projection
             .and_then(|projection| {
-                projection.frustum(camera, reader.camera_map, reader.camera_shake.offset)
+                projection.frustum_lens(
+                    camera,
+                    reader.camera_map,
+                    reader.camera_shake.offset,
+                    super::photo::lens(reader).unwrap_or(WORLD_FOV),
+                )
             })
             .ok_or(Unsupported)
     }

@@ -18,7 +18,7 @@ use oh_ui::{
 };
 
 use super::{
-    hud, sims::Focus, CompletedSavedFrame, SavedCameraFrame, SavedCameraView, SavedSceneRenderer,
+    hud, sims::Focus, CompletedSavedFrame, SavedCameraOptics, SavedCameraView, SavedSceneRenderer,
     Status, WgpuSetupExisting,
 };
 
@@ -140,7 +140,7 @@ impl Viewport {
     pub(super) fn prepare(
         &mut self,
         lot: &OpenLot,
-        frame: Option<SavedCameraFrame>,
+        frame: Option<SavedCameraOptics>,
         focus: Option<Focus>,
     ) -> Result<(&RenderTarget, CameraView, BuildingView)> {
         // An optical displacement alone must not reset a user's free camera.
@@ -209,7 +209,12 @@ impl Viewport {
         let camera = match (pose, self.free_camera) {
             // Preserve the game's complete view, including near-vertical poses
             // outside the range of the interactive free camera.
-            (Some(pose), false) => lot.view_from_world_pose(pose.eye, pose.target, target.size)?,
+            (Some(pose), false) => lot.view_from_world_lens(
+                pose.eye,
+                pose.target,
+                target.size,
+                frame.and_then(SavedCameraOptics::lens),
+            )?,
             _ => self
                 .camera
                 .context("active lot has no camera")?

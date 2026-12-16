@@ -2553,6 +2553,17 @@ impl OpenLot {
         target: [f32; 3],
         size: [u32; 2],
     ) -> Result<CameraView> {
+        self.view_from_world_lens(eye, target, size, None)
+    }
+
+    /// A live scripted camera may override the usual horizontal field of view.
+    pub fn view_from_world_lens(
+        &self,
+        eye: [f32; 3],
+        target: [f32; 3],
+        size: [u32; 2],
+        lens: Option<f32>,
+    ) -> Result<CameraView> {
         let local = |world| {
             self.particle_position(world, false)
                 .map(Vec3::from_array)
@@ -2560,7 +2571,8 @@ impl OpenLot {
         };
         let eye = local(eye)?;
         let target = local(target)?;
-        self.start.view_at(eye, target, eye.distance(target), size)
+        self.start
+            .project(eye, target, eye.distance(target), size, lens)
     }
 
     /// Converts the displayed lot camera's planes into the saved world's coordinates.

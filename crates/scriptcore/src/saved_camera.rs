@@ -25,6 +25,22 @@ pub type GetSavedCameraV2 = unsafe extern "C" fn(*mut SavedCameraFrame) -> i32;
 
 pub const GET_SAVED_CAMERA_SYMBOL_V2: &[u8] = b"openhood_get_saved_camera_v2\0";
 
+/// Horizontal angle is in radians. Zero selects the normal world profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct SavedCameraOptics {
+    pub pose: SavedCameraView,
+    pub projection_offset: [f32; 2],
+    pub horizontal_fov: f32,
+}
+impl SavedCameraOptics {
+    pub fn lens(self) -> Option<f32> {
+        (self.horizontal_fov > 0.).then_some(self.horizontal_fov)
+    }
+}
+pub type GetSavedCameraV3 = unsafe extern "C" fn(*mut SavedCameraOptics) -> i32;
+pub const GET_SAVED_CAMERA_SYMBOL_V3: &[u8] = b"openhood_get_saved_camera_v3\0";
+
 /// Inward-facing unit planes in world coordinates. A point is inside a plane
 /// when the dot product with its first three entries plus the fourth is nonnegative.
 #[derive(Clone, Copy, Debug, PartialEq)]

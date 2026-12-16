@@ -4,7 +4,7 @@ use super::{apply_pose, inverted, Reader, READERS};
 
 #[derive(Default)]
 pub(super) struct Motion {
-    flags: u32,
+    pub(super) flags: u32,
     rate: [f32; 3],
     braking: Option<f32>,
 }

@@ -7,6 +7,8 @@ use super::{apply_pose, map, Reader, SavedCameraView, READERS};
 pub(in crate::saved_native_reader) struct State {
     before_cas: Option<SavedCameraView>,
     before_debug: Option<SavedCameraView>,
+    before_photo: Option<SavedCameraView>,
+    pub(super) photo: Option<super::photo::Photo>,
     pub(super) plop: bool,
     pub(super) stairs: bool,
     pub(super) locked: bool,
@@ -25,6 +27,10 @@ impl State {
         current: Option<SavedCameraView>,
     ) -> Option<SavedCameraView> {
         let mut view = current;
+        if from == 5 && to != 5 {
+            view = self.before_photo.take().or(view);
+            self.photo = None;
+        }
         if from == 4 {
             view = self.before_cas.take().or(view);
         }
@@ -36,6 +42,9 @@ impl State {
         }
         if to == 3 {
             self.before_debug = view;
+        }
+        if to == 5 && from != 5 {
+            self.before_photo = view;
         }
         view
     }
@@ -106,6 +115,10 @@ pub(in crate::saved_native_reader) fn advance(
     seconds: f32,
     delta: [f32; 2],
 ) -> (bool, Option<bool>) {
+    if reader.camera_controller_type == 5 {
+        super::photo::advance(reader, seconds, delta);
+        return (false, None);
+    }
     if reader.camera_controller_type != super::MAIN_CONTROLLER {
         return (false, None);
     }

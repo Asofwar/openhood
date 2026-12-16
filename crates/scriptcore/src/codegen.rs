@@ -653,6 +653,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CameraController", "Camera_ActivatePhotographMode") => (Void, &[Scalar("u64"), Scalar("i8"), Scalar("f32"), Scalar("f32"), Scalar("u32")], "crate::saved_native_reader::camera::photo::activate(_arg0,_arg1!=0,[_arg2,_arg3],_arg4);"),
             ("ScriptCore.World", "World_ParentLotToHouseboatImpl") => (Void, &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::lot_state::houseboat::bind(_arg0,_arg1);"),
             ("ScriptCore.World", "World_GetHouseboatParentImpl") => (AbiKind::Aggregate(8), &[Scalar("u64")], "NativeAggregate8(crate::saved_native_reader::lot_state::houseboat::parent(_arg0).to_le_bytes())"),
             ("ScriptCore.World", "World_GetHouseboatDisplayToWorldPositionImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), Pointer], "unsafe { crate::saved_native_reader::lot_state::houseboat::transform(_arg0,crate::native::read_vector3(_arg1.0),None,_arg2,core::ptr::null_mut(),true) }"),
