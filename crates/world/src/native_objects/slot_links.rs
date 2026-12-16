@@ -100,8 +100,8 @@ impl NativeObjects {
             .map(|child| child.guid)
     }
 
-    /// Check a known slot before resolving a possibly animated frame.
-    /// `Attached` means a new placement would be accepted.
+    /// Check an ordinary slot or a joint before resolving the animated frame.
+    /// A direct bone binding never reserves a containment slot.
     pub fn slot_attachment_status(
         &self,
         guid: u64,
@@ -113,19 +113,20 @@ impl NativeObjects {
         let child = self.handle_for_guid(guid)?;
         let old = self.get(child)?.transform?.parent;
         let owner = self.handle_for_guid(parent.guid)?;
-        if !self.has_named_slots(parent.guid, parent.slot_hash) || parent.flags[1] != 0 {
+        let bone = parent.flags[1] != 0;
+        if !self.get(owner)?.has_slots() || parent.slot_hash == 0 {
             return None;
         }
         if old.is_some_and(|p| {
-            p.guid == parent.guid && p.slot_hash == parent.slot_hash && p.flags[1] == 0
+            p.guid == parent.guid && p.slot_hash == parent.slot_hash && (p.flags[1] != 0) == bone
         }) {
             return Some(Unchanged);
         }
-        if !self.slot_enabled(parent.guid, parent.slot_hash) {
+        if !bone && !self.slot_enabled(parent.guid, parent.slot_hash) {
             return Some(Disabled);
         }
         if parent.flags[0] != 0 {
-            if !containment {
+            if bone || !containment {
                 return Some(NotContainment);
             }
             if self.slot_occupant(parent.guid, parent.slot_hash).is_some() {
@@ -152,24 +153,68 @@ impl NativeObjects {
         guid: u64,
         parent: NativeParent,
         frame: super::Affine,
+    ) -> Option<SlotAttachment> {
+        if parent.flags[1] != 0 {
+            return None;
+        }
+        self.attach_local(
+            guid,
+            NativeTransform {
+                position: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+                parent: Some(parent),
+            },
+            frame,
+            containment,
+            false,
+        )
+    }
+
+    /// Bind a child at a local offset. Writing another offset to the same
+    /// attachment updates its pose without changing the holder or list order.
+    pub fn attach_with_offset(
+        &mut self,
+        guid: u64,
+        local: NativeTransform,
+        frame: super::Affine,
         containment: bool,
     ) -> Option<SlotAttachment> {
-        use SlotAttachment::*;
+        self.attach_local(guid, local, frame, containment, true)
+    }
 
+    fn attach_local(
+        &mut self,
+        guid: u64,
+        mut local: NativeTransform,
+        frame: super::Affine,
+        containment: bool,
+        replace_offset: bool,
+    ) -> Option<SlotAttachment> {
+        use SlotAttachment::*;
+        let parent = local.parent?;
         let status = self.slot_attachment_status(guid, parent, containment)?;
-        if status != Attached {
+        if status != Attached && !(replace_offset && status == Unchanged) {
             return Some(status);
         }
         let child = self.handle_for_guid(guid)?;
         let entity = self.entity_for_handle(child)?;
         let old = self.get(child)?.transform?.parent;
         let owner = self.handle_for_guid(parent.guid)?;
-
-        let local = NativeTransform {
-            position: [0.; 3],
-            rotation: [0., 0., 0., 1.],
-            parent: Some(parent),
-        };
+        if status == Unchanged {
+            local.parent = old;
+            let index = self
+                .saved_children
+                .get(&owner)?
+                .iter()
+                .position(|&(handle, _)| handle == child)?;
+            let pose = self.pose_for_handle(owner)?.child(&frame, local);
+            self.replace_subtree(child, local, pose)?;
+            self.saved_children
+                .get_mut(&owner)
+                .expect("validated attachment")[index]
+                .1 = frame;
+            return Some(status);
+        }
         let pose = self.pose_for_handle(owner)?.child(&frame, local);
         self.replace_subtree(child, local, pose)?;
         if let Some(old) = old {

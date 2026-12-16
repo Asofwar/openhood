@@ -450,6 +450,37 @@ mod tests {
                 .components
                 .insert(11, SavedComponents::created_object(true));
         }
+        let bind = |name, dy, occupy| {
+            crate::saved_native_reader::slot_links::attach_bone(
+                12,
+                oh_world::native_objects::NativeTransform {
+                    position: [0., dy, 0.],
+                    rotation: [0., 0., 0., 1.],
+                    parent: Some(oh_world::native_objects::NativeParent {
+                        guid: 11,
+                        slot_hash: name,
+                        flags: [occupy, 1],
+                    }),
+                },
+                false,
+            )
+        };
+        assert_eq!(bind(999, 0., 0), 8);
+        assert_eq!(bind(3, 0., 1), 5);
+        assert_eq!(bind(3, 2., 0), 0);
+        assert_eq!(
+            crate::saved_native_reader::object_display_position(12),
+            [9., 7.5, 30.]
+        );
+        assert_eq!(bind(3, 0.5, 0), 1);
+        assert_eq!(
+            crate::saved_native_reader::object_display_position(12),
+            [9., 6., 30.]
+        );
+        let link = crate::saved_native_reader::parent_attachment(12)
+            .flatten()
+            .unwrap();
+        assert_eq!((link.guid, link.slot_hash, link.flags), (11, 3, [0, 1]));
         assert_eq!(crate::slots::attach_to_slot(12, 11, 10, 1, 0), 0);
         let point = || crate::saved_native_reader::object_display_position(12);
         assert_eq!(point(), [9., 5.5, 30.]);

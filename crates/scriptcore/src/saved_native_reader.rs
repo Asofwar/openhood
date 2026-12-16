@@ -4106,14 +4106,20 @@ pub(crate) fn change_stair_state(lot: u64, stair: u64, enabled: i8) {
     *count = count.saturating_add(1);
 }
 
+/// Outer None means an unknown child. An unparented object returns Some(None).
+#[cfg(any(native_stubs, test))]
+pub(super) fn parent_attachment(
+    guid: u64,
+) -> Option<Option<oh_world::native_objects::NativeParent>> {
+    with_object(guid, |object| object.transform.and_then(|t| t.parent))
+}
+
 /// Returns the immediate Transform parent's GUID, including before a script proxy is published.
 #[cfg(any(native_stubs, test))]
 pub(crate) fn parent_id(guid: u64) -> u64 {
-    with_object(guid, |object| {
-        object.transform?.parent.map(|parent| parent.guid)
-    })
-    .flatten()
-    .unwrap_or(0)
+    parent_attachment(guid)
+        .flatten()
+        .map_or(0, |parent| parent.guid)
 }
 
 /// Detaches a slot child while preserving its world transform.

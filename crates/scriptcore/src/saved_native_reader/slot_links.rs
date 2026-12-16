@@ -7,9 +7,9 @@ use super::{Reader, SavedPlacedLocation};
 #[cfg(native_stubs)]
 mod attach;
 #[cfg(native_stubs)]
-pub(crate) use attach::attach_to_slot;
-#[cfg(native_stubs)]
 pub(super) use attach::{advance, Joint};
+#[cfg(native_stubs)]
+pub(crate) use attach::{attach_bone, attach_to_slot};
 
 #[cfg(native_stubs)]
 fn child_words(world: &NativeObjects, owner: u64, name: u32) -> Vec<u32> {

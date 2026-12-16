@@ -19,6 +19,67 @@ use crate::{resources, save_resource_scope, saved_native_reader};
 
 pub(super) use saved_native_reader::slot_links::attach_to_slot;
 
+/// The host stores the direct-bone discriminator in a single byte. A
+/// missing child does not write through the caller's pointer.
+pub(super) unsafe fn parent_slot(child: u64, bone: *mut c_void) -> u32 {
+    let Some(parent) = saved_native_reader::parent_attachment(child) else {
+        return 0;
+    };
+    if !bone.is_null() {
+        // SAFETY: the caller passes a writable by-reference Boolean.
+        unsafe {
+            bone.cast::<u8>()
+                .write(u8::from(parent.is_some_and(|p| p.flags[1] != 0)))
+        };
+    }
+    parent.map_or(0, |p| p.slot_hash)
+}
+
+unsafe fn read_offset(
+    [translation, axis]: [*const c_void; 2],
+    radians: f32,
+    parent: NativeParent,
+) -> Result<NativeTransform> {
+    // SAFETY: both by-reference vectors are readable for twelve bytes.
+    // Reading byte arrays avoids an alignment requirement on the Mono side.
+    let position = unsafe { translation.cast::<[u8; 12]>().as_ref() }
+        .context("missing attachment translation")?;
+    let axis = unsafe { axis.cast::<[u8; 12]>().as_ref() }.context("missing attachment axis")?;
+    let position = crate::native::read_vector3(*position);
+    ensure!(
+        position.iter().all(|v| v.is_finite()),
+        "invalid attachment translation"
+    );
+    let rotation = attachment_rotation(crate::native::read_vector3(*axis), radians)?;
+    Ok(NativeTransform {
+        position,
+        rotation,
+        parent: Some(parent),
+    })
+}
+
+/// Direct joints use the rig's name hash, independently of the RSLT table.
+pub(super) unsafe fn attach_to_bone_with_offset(
+    child: u64,
+    parent: u64,
+    bone: u32,
+    [occupy, force]: [u8; 2],
+    offset: [*const c_void; 2],
+    radians: f32,
+) -> i32 {
+    let link = NativeParent {
+        guid: parent,
+        slot_hash: bone,
+        flags: [u8::from(occupy != 0), 1],
+    };
+    // SAFETY: these are the two Vector3 references from the native entry.
+    let Ok(local) = (unsafe { read_offset(offset, radians, link) }) else {
+        saved_native_reader::record_unimplemented("Slots_AttachToBoneWithOffsetImpl");
+        return 2;
+    };
+    saved_native_reader::slot_links::attach_bone(child, local, force != 0)
+}
+
 pub(super) enum SlotCategory {
     Routing,
     Containment,
@@ -216,35 +277,18 @@ pub(super) unsafe fn attach_to_slot_with_offset(
             occupy_slot == 0 && force_bind_pose <= 1,
             "unsupported attachment flags"
         );
-        let translation = unsafe { translation.cast::<[u8; 12]>().as_ref() }
-            .context("missing attachment translation")?;
-        let axis =
-            unsafe { axis.cast::<[u8; 12]>().as_ref() }.context("missing attachment axis")?;
-        let position = crate::native::read_vector3(*translation);
-        let axis = crate::native::read_vector3(*axis);
-        ensure!(
-            position.iter().all(|v| v.is_finite()),
-            "invalid attachment translation"
-        );
-        let rotation = attachment_rotation(axis, radians)?;
+        let link = NativeParent {
+            guid: parent,
+            slot_hash: name,
+            flags: [occupy_slot, 0],
+        };
+        // SAFETY: the caller supplied both by-reference vectors.
+        let local = unsafe { read_offset([translation, axis], radians, link) }?;
         let Some(mut slot) = read_slot_resource(key, |bytes| attachment_frame(bytes, name))? else {
             return Ok(false);
         };
         slot.resting_bone_frame = resolve_resting_slot_bone(parent, slot.bone_hash);
-        saved_native_reader::attach_effect_to_slot(
-            child,
-            key,
-            NativeTransform {
-                position,
-                rotation,
-                parent: Some(NativeParent {
-                    guid: parent,
-                    slot_hash: name,
-                    flags: [occupy_slot, 0],
-                }),
-            },
-            slot,
-        )
+        saved_native_reader::attach_effect_to_slot(child, key, local, slot)
     };
     match attach() {
         Ok(attached) => i32::from(attached),
@@ -458,12 +502,20 @@ mod tests {
         assert_eq!(attach_to_slot(rider, 0, 7, 1, 0), 1002);
         assert_eq!(attach_to_slot(rider, other, 7, 1, 0), 3);
         assert_eq!(attach_to_slot(rider, empty, 7, 1, 0), 4);
+        let mut output = [255u8; 2];
+        // SAFETY: the first byte is the by-reference output, the second a guard.
+        assert_eq!(unsafe { parent_slot(0, output.as_mut_ptr().cast()) }, 0);
+        assert_eq!(output, [255, 255]);
+        assert_eq!(unsafe { parent_slot(rider, output.as_mut_ptr().cast()) }, 0);
+        assert_eq!(output, [0, 255]);
         assert_eq!(attach_to_slot(rider, owner, 8, 1, 0), 4);
         assert_eq!(enable_slot(owner, 7, 0), 1);
         assert_eq!(attach_to_slot(rider, owner, 7, 1, 0), 4);
         assert_eq!(enable_slot(owner, 7, 1), 1);
         assert_eq!(attach_to_slot(rider, owner, 7, 1, 0), 0);
         assert_eq!(parent_id(rider), owner);
+        assert_eq!(unsafe { parent_slot(rider, output.as_mut_ptr().cast()) }, 7);
+        assert_eq!(output, [0, 255]);
         assert_eq!(object_display_position(rider), [4., 8.5, 2.]);
         assert_eq!(attach_to_slot(rider, owner, 7, 0, 0), 1);
         assert_eq!(attach_to_slot(other, owner, 7, 1, 0), 6);

@@ -4,7 +4,7 @@ use std::io::{self, Write};
 
 use anyhow::{ensure, Context, Result};
 use oh_formats::lot::parse_slot_table;
-use oh_world::native_objects::{NativeParent, SlotAttachment};
+use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
 
 use super::super::{look_target, record_unimplemented_in, Reader, SavedPlacedLocation, READERS};
 
@@ -22,7 +22,26 @@ pub(in crate::saved_native_reader) struct Joint {
 }
 
 impl Joint {
+    fn new(reader: &Reader, parent: NativeParent, bone: u32) -> Option<Self> {
+        let &(rig, _) = reader.animation_rigs.get(&parent.guid)?;
+        let samples = reader
+            .components
+            .get(&parent.guid)
+            .and_then(|item| item.samples())
+            .map_or_else(Vec::new, |data| data.to_vec());
+        Some(Self {
+            parent,
+            bone,
+            rig,
+            samples,
+        })
+    }
+
     fn frame(&self, reader: &Reader) -> Result<[[f32; 4]; 3]> {
+        self.resolve(reader)?.context("unresolved slot bone")
+    }
+
+    fn resolve(&self, reader: &Reader) -> Result<Option<[[f32; 4]; 3]>> {
         let parent = self.parent.guid;
         let owner = reader
             .world
@@ -30,11 +49,10 @@ impl Joint {
             .and_then(|h| reader.world.get(h))
             .context("missing joint owner")?;
         if owner.spatial.sim {
-            look_target::sim_joint(reader, parent, self.bone)?.context("unresolved Sim pose")?
+            look_target::sim_joint(reader, parent, self.bone)?.context("unresolved Sim pose")
         } else {
-            look_target::object_joint(reader, parent, self.rig, self.bone)?
+            look_target::object_joint(reader, parent, self.rig, self.bone)
         }
-        .context("unresolved slot bone")
     }
 
     fn update(&mut self, reader: &mut Reader, child: u64) -> Result<bool> {
@@ -84,7 +102,12 @@ pub(in crate::saved_native_reader) fn advance(reader: &mut Reader) {
     joints.retain(|&child, binding| match binding.update(reader, child) {
         Ok(active) => active,
         Err(error) => {
-            record_unimplemented_in(reader, "Slots_AttachToSlotImpl");
+            let entry = if binding.parent.flags[1] != 0 {
+                "Slots_AttachToBoneWithOffsetImpl"
+            } else {
+                "Slots_AttachToSlotImpl"
+            };
+            record_unimplemented_in(reader, entry);
             let _ = writeln!(
                 io::stderr().lock(),
                 "Cannot update slot of {child:016X}: {error:#}"
@@ -93,6 +116,74 @@ pub(in crate::saved_native_reader) fn advance(reader: &mut Reader) {
         }
     });
     reader.slot_joints = joints;
+}
+
+pub(crate) fn attach_bone(child: u64, local: NativeTransform, force: bool) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return BAD_CHILD;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return BAD_CHILD;
+    };
+    match attach_bone_in(reader, child, local, force) {
+        Ok(code) => code,
+        Err(error) => {
+            record_unimplemented_in(reader, "Slots_AttachToBoneWithOffsetImpl");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot resolve bone on behalf of {child:016X}: {error:#}"
+            );
+            2
+        }
+    }
+}
+
+fn attach_bone_in(
+    reader: &mut Reader,
+    child: u64,
+    local: NativeTransform,
+    force: bool,
+) -> Result<i32> {
+    const NO_BONE: i32 = 8;
+    let link = local.parent.context("missing bone owner")?;
+    let world = &reader.world;
+    if world
+        .handle_for_guid(child)
+        .and_then(|h| world.get(h)?.transform)
+        .is_none()
+    {
+        return Ok(BAD_CHILD);
+    }
+    let Some(owner) = world.handle_for_guid(link.guid).and_then(|h| world.get(h)) else {
+        return Ok(BAD_PARENT);
+    };
+    if force {
+        if let Some(actor) = reader.components.get_mut(&child) {
+            actor.reset_bind_pose();
+        }
+    }
+    if !owner.has_slots() {
+        return Ok(NO_COMPONENT);
+    }
+    if link.slot_hash == 0 {
+        return Ok(NO_BONE);
+    }
+    let Some(joint) = Joint::new(reader, link, link.slot_hash) else {
+        return Ok(NO_BONE);
+    };
+    let Some(frame) = joint.resolve(reader)? else {
+        return Ok(NO_BONE);
+    };
+    let status = reader
+        .world
+        .attach_with_offset(child, local, frame, false)
+        .context("unresolved bone attachment")?;
+    if status == SlotAttachment::Attached {
+        attached(reader, child, link.guid, Some(joint));
+    } else if status == SlotAttachment::Unchanged {
+        reader.query_revision = reader.query_revision.wrapping_add(1);
+    }
+    Ok(status_code(status))
 }
 
 pub(crate) fn attach_to_slot(
@@ -172,20 +263,7 @@ fn attach(reader: &mut Reader, child: u64, link: NativeParent, force_bind: bool)
     let joint = if routing || slot.bone_hash == 0 {
         None
     } else {
-        let &(rig, _) = reader
-            .animation_rigs
-            .get(&parent)
-            .context("missing slot rig")?;
-        Some(Joint {
-            parent: link,
-            bone: slot.bone_hash,
-            rig,
-            samples: reader
-                .components
-                .get(&parent)
-                .and_then(|item| item.samples())
-                .map_or_else(Vec::new, |data| data.to_vec()),
-        })
+        Some(Joint::new(reader, link, slot.bone_hash).context("missing slot rig")?)
     };
     let frame = match &joint {
         Some(joint) => joint.frame(reader)?,
@@ -200,17 +278,21 @@ fn attach(reader: &mut Reader, child: u64, link: NativeParent, force_bind: bool)
         .attach_to_slot(child, link, frame, containment)
         .context("unresolved attachment hierarchy")?;
     if status == SlotAttachment::Attached {
-        let placed = reader
-            .locations
-            .get(&parent)
-            .map(|p| SavedPlacedLocation { ..*p });
-        let blocked = reader.world.snow_blocked(parent).unwrap_or(false);
-        super::propagate(reader, child, placed, blocked);
-        if let Some(joint) = joint {
-            reader.slot_joints.insert(child, joint);
-        }
+        attached(reader, child, parent, joint);
     }
     Ok(status_code(status))
+}
+
+fn attached(reader: &mut Reader, child: u64, parent: u64, joint: Option<Joint>) {
+    let placed = reader
+        .locations
+        .get(&parent)
+        .map(|p| SavedPlacedLocation { ..*p });
+    let blocked = reader.world.snow_blocked(parent).unwrap_or(false);
+    super::propagate(reader, child, placed, blocked);
+    if let Some(joint) = joint {
+        reader.slot_joints.insert(child, joint);
+    }
 }
 
 fn status_code(status: SlotAttachment) -> i32 {
