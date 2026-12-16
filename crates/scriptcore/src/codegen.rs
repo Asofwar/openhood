@@ -653,6 +653,12 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CameraController", "Camera_GetPitchDegrees") => (Scalar("f32"), &[], "crate::saved_native_reader::camera::orientation()[0]"),
+            ("ScriptCore.CameraController", "Camera_GetYawDegrees") => (Scalar("f32"), &[], "crate::saved_native_reader::camera::orientation()[1]"),
+            ("ScriptCore.CameraController", "Camera_GetRegularZoomLimits") => (Void, &[Pointer, Pointer], "unsafe { crate::saved_native_reader::camera::regular_limits(_arg0, _arg1) };"),
+            ("ScriptCore.CameraController", "Camera_GetDistanceFromTargetToObject") => (Scalar("f32"), &[Scalar("u64")], "crate::saved_native_reader::camera::distance_to_object(_arg0)"),
+            ("ScriptCore.CameraController", "Camera_IsHorizontalRotationInverted") => (Scalar("i8"), &[], "crate::saved_native_reader::camera::inverted(\"InvertHorizontalRotation\")"),
+            ("ScriptCore.CameraController", "Camera_IsVerticalRotationInverted") => (Scalar("i8"), &[], "crate::saved_native_reader::camera::inverted(\"InvertVerticalRotation\")"),
             ("ScriptCore.CameraController", "Camera_RegisterCallbackMethod") => (Void, &[Scalar("u32"), AbiKind::WideString, AbiKind::WideString], "crate::script_events::camera_method(_arg0, _arg1, _arg2);"),
             ("ScriptCore.World", "World_RegisterCallbackMethodImpl") => (Void, &[Scalar("u32"), AbiKind::WideString, AbiKind::WideString], "crate::script_events::method(_arg0, _arg1, _arg2);"),
             ("ScriptCore.World", "World_RegisterCallbackDelegateImpl") => (Void, &[Scalar("u32"), Pointer], "crate::script_events::delegate(_arg0, _arg1);"),

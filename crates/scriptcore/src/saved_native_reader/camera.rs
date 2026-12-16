@@ -320,6 +320,88 @@ fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Opti
     Some(read(pose, reader.camera_transition.centre(pose)))
 }
 
+pub(crate) fn orientation() -> [f32; 2] {
+    with_controller(transition::orientation)
+        .flatten()
+        .unwrap_or_default()
+}
+
+pub(crate) fn inverted(key: &str) -> i8 {
+    i8::from(crate::device_config::get_property(Some(key.into()), 0) != 0)
+}
+
+/// # Safety
+/// The script supplies two writable float outputs. Leave them unchanged
+/// before the main controller has received its limits.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn regular_limits(low: *mut std::ffi::c_void, high: *mut std::ffi::c_void) {
+    let Ok(readers) = READERS.lock() else {
+        return;
+    };
+    let Some(values) = readers
+        .active
+        .as_ref()
+        .and_then(|r| r.camera_tuning.get(&0))
+        .and_then(|t| t.values.get(49..=51))
+    else {
+        return;
+    };
+    for (out, value) in [(low, values[0]), (high, values[2])] {
+        if !out.is_null() {
+            // SAFETY: the caller supplies one writable float at each address.
+            unsafe { out.cast::<f32>().write_unaligned(value) };
+        }
+    }
+}
+
+/// Project the sight line onto the horizontal plane at the object's
+/// elevation. A sky-facing camera mirrors its vertical component. For
+/// a level camera the plane intersection is undefined.
+fn projected_distance(view: SavedCameraView, point: [f32; 3]) -> f32 {
+    let [x, y, z]: [f32; 3] = std::array::from_fn(|i| view.target[i] - view.eye[i]);
+    if y == 0. {
+        return f32::MAX;
+    }
+    let scale = (point[1] - view.eye[1]) / -y.abs();
+    let dx = point[0] - (view.eye[0] + x * scale);
+    let dz = point[2] - (view.eye[2] + z * scale);
+    (dz * dz + dx * dx).sqrt()
+}
+
+pub(crate) fn distance_to_object(guid: u64) -> f32 {
+    let Ok(readers) = READERS.lock() else {
+        return 0.;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return 0.;
+    };
+    let Some(view) = reader
+        .camera_visibility
+        .manual_pose()
+        .or(reader.applied_camera)
+    else {
+        return 0.;
+    };
+    reader.world.world_pose(guid).map_or(f32::MAX, |pose| {
+        projected_distance(view, pose.transform_point([0.; 3]))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn object_plane_changes_camera_distance_even_with_the_same_horizontal_point() {
+    let mut view = SavedCameraView {
+        eye: [1., 12., 14.],
+        target: [1., 2., 4.],
+    };
+    assert_eq!(projected_distance(view, [4., 2., 8.]), 5.);
+    assert_eq!(projected_distance(view, [4., 6., 8.]), 3.);
+    view.target[1] = 22.;
+    assert_eq!(projected_distance(view, [4., 6., 8.]), 3.);
+    view.target[1] = 12.;
+    assert_eq!(projected_distance(view, [4., 6., 8.]), f32::MAX);
+}
+
 /// Position of the active controller's eye in world space.
 pub(crate) fn position() -> [f32; 3] {
     with_controller(|view, _| view.eye).unwrap_or_default()

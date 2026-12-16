@@ -90,6 +90,11 @@ pub(super) fn separation(eye: [f32; 3], point: [f32; 3]) -> f32 {
     (z * z + y * y + x * x).sqrt()
 }
 
+pub(super) fn orientation(view: SavedCameraView, centre: [f32; 3]) -> Option<[f32; 2]> {
+    let orbit = Orbit::from_view(view, centre)?;
+    Some([orbit.pitch.to_degrees(), orbit.yaw.to_degrees()])
+}
+
 impl Orbit {
     fn from_view(view: SavedCameraView, centre: [f32; 3]) -> Option<Self> {
         let [x, y, z]: [f32; 3] = std::array::from_fn(|i| view.target[i] - view.eye[i]);
