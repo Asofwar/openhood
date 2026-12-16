@@ -4,10 +4,12 @@ use crate::rcol::{self, reader::Reader};
 
 mod comp;
 mod complate;
+mod encode;
 mod pattern;
 mod pelt;
 pub use comp::{parse_comp, CompNode};
 pub use complate::{parse_complate, Complate, Pattern, PatternSlot};
+pub use encode::encode_recipe;
 pub use pattern::{parse_pattern_paint, PatternColor, PatternPaint};
 pub use pelt::{MarkingPlacement, PeltPaint};
 
@@ -176,6 +178,17 @@ fn read_legacy_names(body: &mut Reader<'_>) -> Result<(), Error> {
     }
 }
 
+fn scalar_size(property: u32, encoding: u8) -> Result<usize, Error> {
+    Ok(match encoding {
+        0 | 1 | 5 => 1,
+        2 | 6 => 2,
+        3 | 7 | 9 => 4,
+        4 | 8 => 8,
+        10 | 11 => 16,
+        _ => return Err(Error::Property { property, encoding }),
+    })
+}
+
 pub(crate) fn read_step(
     body: &mut Reader<'_>,
     mut read_key: impl FnMut(&mut Reader<'_>) -> Result<Option<Tgi>, Error>,
@@ -196,11 +209,6 @@ pub(crate) fn read_step(
         }
         let encoding = byte(body)?;
         let length = match encoding {
-            0 | 1 | 5 => 1,
-            2 | 6 => 2,
-            3 | 7 | 9 => 4,
-            4 | 8 => 8,
-            10 | 11 => 16,
             12 => {
                 result.references.push(PropertyReference {
                     property,
@@ -209,7 +217,7 @@ pub(crate) fn read_step(
                 continue;
             }
             13 => usize::from(u16::from_le_bytes(body.array()?)),
-            _ => return Err(Error::Property { property, encoding }),
+            _ => scalar_size(property, encoding)?,
         };
         let value = body.take(length)?;
         if encoding == 7 && property == 0x6877_20a6 {

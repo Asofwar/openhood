@@ -40,11 +40,15 @@ fn save_detaches_bytes_and_unsupported_operations_do_not_modify_the_directory() 
     for i in 1..=3 {
         assert!(parts::add(h, resources::managed_key_bytes(Some(part(i)))));
     }
-    let mut snapshot = with(h, |b| Some(Snapshot::capture(b, 1 << 2))).unwrap()?;
+    let mut snapshot = with(h, |b| Some(Snapshot::capture(b, u64::MAX))).unwrap()?;
     snapshot.select_parts(|k| Some(k.group));
+    let complete = snapshot.outfit().encode()?;
+    assert_eq!(parse_simo(&complete)?.parts.len(), 3);
+    snapshot.restrict(1 << 2);
     let bytes = snapshot.outfit().encode()?;
     builder::free(h);
     assert_eq!(save(h, 0), [0; 16]);
+    assert!(!share(h, Some(vec![87]), None, 0));
     let key = base_key(1 << 2, 0x2410, 2);
     let mut db = Database::default();
     let mut stored = Vec::new();

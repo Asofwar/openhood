@@ -15,6 +15,7 @@ use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetL
 pub(crate) mod design;
 pub(crate) mod items;
 mod meta;
+pub(crate) mod outfit;
 use meta::{escape, Meta};
 
 use crate::crc64::crc;
@@ -85,6 +86,7 @@ fn encode(
         .filter(|(k, data)| {
             (kind == "sim"
                 || preset.is_some_and(|d| d.thumbnails.contains(k))
+                || outfit::cover(kind, k.type_id)
                 || matches!(k.type_id,0xd84e_7fc4..=0xd84e_7fc7|0x6b6d_837c..=0x6b6d_837f))
                 && data.starts_with(b"\x89PNG")
         })
@@ -124,7 +126,7 @@ fn encode(
         r#"<?xml version="1.0" encoding="UTF-8"?><manifest version="3" packagetype="{kind}" packagesubtype="0x{subtype:08x}" paidcontent="false"><gameversion>0.0.0.32</gameversion><packagedate>{date}</packagedate><packageid>{id}</packageid><packagetitle>{title}</packagetitle><packagedesc>{description}</packagedesc><assetversion>1</assetversion><mingamever>{min}</mingamever><epFlags>0x00000000</epFlags><thumbnail>{thumbnail}</thumbnail><localizednames/><localizeddescriptions/>{handler}<dependencylist>{nested}</dependencylist><keylist>{links}</keylist><metatags>{tags}</metatags></manifest>"#
     );
     records.insert(MANIFEST, manifest.into_bytes().into());
-    let age_gender = preset.map_or(0, |d| d.age_gender);
+    let age_gender = preset.map_or_else(|| outfit::flags(kind, &records), |d| d.age_gender);
     let mut data = lot_bin::package(records)?;
     let mut xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><Sims3Package Type="{kind}" SubType="0x{subtype:08x}" AGSFlags="0x{age_gender:08x}"><ArchiveVersion>1.5</ArchiveVersion><CodeVersion>0.0.0.32</CodeVersion><GameVersion>{game}</GameVersion><DisplayName>{title}</DisplayName><Description>{description}</Description><PackageId>{id}</PackageId><Date>{date}</Date><AssetVersion>1</AssetVersion><MinReqVersion>{min}</MinReqVersion><Dependencies>{outer}</Dependencies><LocalizedNames/><LocalizedDescriptions/>"#

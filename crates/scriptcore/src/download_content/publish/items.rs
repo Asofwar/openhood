@@ -12,7 +12,7 @@ use oh_dbpf::Tgi;
 use oh_formats::types::{SIME, SIMO};
 use std::{collections::BTreeMap, ffi::c_void};
 
-fn kind(ty: u32) -> Option<&'static str> {
+pub(super) fn kind(ty: u32) -> Option<&'static str> {
     Some(match ty {
         0x04f8_8964 => "sim",
         0x0b3a_415e => "household",

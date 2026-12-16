@@ -17,7 +17,7 @@ use super::{
     next_random, with,
 };
 use crate::{
-    download_content::{disk, source},
+    download_content::{disk, publish::outfit, source},
     game_locale::string_key,
     resources,
 };
@@ -242,6 +242,68 @@ pub(crate) fn save(handle: u32, mask: u64) -> [u8; 16] {
         eprintln!("Cannot save user outfit: {error:#}");
         None
     }))
+}
+
+fn export(handle: u32, title: &[u16], description: &[u16], mask: u64) -> Result<Option<()>> {
+    // The full portrait and subset must see exactly the same editor state.
+    // Keep the compositor programs alive across subsequent edits and callbacks.
+    let Some((full, recipes)) = with(handle, |b| {
+        let recipes = b
+            .parts
+            .iter()
+            .flat_map(|part| {
+                part.channels
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .chain(part.bindings.values())
+            })
+            .filter_map(|m| Some((m.key, m.recipe.clone()?)))
+            .collect::<BTreeMap<_, _>>();
+        Some((Snapshot::capture(b, u64::MAX), recipes))
+    }) else {
+        return Ok(None);
+    };
+    let mut full = full?;
+    full.select_parts(catalog_category);
+    let Some(preview) = store(&full)? else {
+        return Ok(None);
+    };
+    full.restrict(mask);
+    let selected = full.outfit();
+    let key = Tgi {
+        instance: string_key(title),
+        ..base_key(mask, selected.age_gender_species, 0)
+    };
+    Ok(outfit::submit(
+        key,
+        selected,
+        recipes,
+        preview,
+        String::from_utf16_lossy(title),
+        String::from_utf16_lossy(description),
+    ))
+}
+
+pub(crate) fn share(
+    handle: u32,
+    title: Option<Vec<u16>>,
+    description: Option<Vec<u16>>,
+    mask: u64,
+) -> bool {
+    let Some(title) = title else { return false };
+    match export(
+        handle,
+        &title,
+        description.as_deref().unwrap_or_default(),
+        mask,
+    ) {
+        Ok(accepted) => accepted.is_some(),
+        Err(error) => {
+            eprintln!("Cannot prepare outfit export: {error:#}");
+            false
+        }
+    }
 }
 
 #[cfg(test)]

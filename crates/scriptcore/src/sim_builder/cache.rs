@@ -12,6 +12,10 @@ use crate::{
 
 const FACE_COMPONENT: u64 = 1 << 60;
 
+fn include_blend(mask: u64, key: Tgi) -> bool {
+    mask & FACE_COMPONENT != 0 || key.instance == crate::clip_ids::name_hash(b"bodyTeen")
+}
+
 pub(crate) fn save(
     handle: u32,
     name: Option<Vec<u16>>,
@@ -66,14 +70,10 @@ impl Snapshot {
                 materials: part.materials(),
             })
             .collect::<Vec<_>>();
-        let teen = crate::clip_ids::name_hash(b"bodyTeen");
         let blends = b
             .facial_blends
             .iter()
-            .filter(|w| {
-                w.amount != 0.
-                    && (uniform_components & FACE_COMPONENT != 0 || w.key.instance == teen)
-            })
+            .filter(|w| w.amount != 0. && include_blend(uniform_components, w.key))
             .map(|w| (w.key, w.amount))
             .collect::<Vec<_>>();
         Ok(Self {
@@ -100,6 +100,15 @@ impl Snapshot {
             face_blends: &self.face_blends,
             ..self.surface
         }
+    }
+
+    /// Narrow an already resolved full portrait to its exported subset.
+    pub(super) fn restrict(&mut self, mask: u64) {
+        self.surface.uniform_components &= mask;
+        self.parts
+            .retain(|p| mask.checked_shr(p.category).unwrap_or(0) & 1 != 0);
+        self.face_blends
+            .retain(|(key, _)| include_blend(mask, *key));
     }
 }
 
