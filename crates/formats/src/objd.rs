@@ -2,6 +2,8 @@ use oh_dbpf::Tgi;
 
 use crate::{rcol, types};
 pub mod build;
+mod design_resource;
+pub use design_resource::{design_resource, encode_design_resource};
 
 /// A malformed object catalog record or model link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -308,7 +310,7 @@ pub fn sound_types(data: &[u8]) -> Result<SoundTypes, Error> {
 
 /// Template references in a standalone object design.
 pub fn design_inputs(data: &[u8]) -> Result<Material, Error> {
-    parse_material(Reader(data))
+    parse_material(Reader(design_resource::payload(data)?))
 }
 
 fn placement_tail(data: &[u8]) -> Result<(u32, Reader<'_>), Error> {
@@ -1007,6 +1009,7 @@ pub fn object_presets_xml(bytes: &[u8]) -> Result<Vec<PresetXml>, Error> {
 /// Expand either a standalone binary design or the text form stored in
 /// older object resources.
 pub fn design_xml(bytes: &[u8]) -> Result<Vec<u16>, Error> {
+    let bytes = design_resource::payload(bytes)?;
     if bytes.len() >= 2 && bytes.first() == Some(&b'B') {
         let (block, keys) = key_section(Reader(&bytes[2..]), false)?;
         let keys = keys
