@@ -3268,7 +3268,6 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 "serde_json::json!(unsafe {{ crate::saved_native_reader::placement_pqi::vector::<{n}>(_arg{index}) }})"
                             );
                         }
-                            return format!("serde_json::json!(unsafe {{ crate::saved_native_reader::placement_pqi::vector::<{n}>(_arg{index}) }})");}
                     }
                     if index == 1
                         && *kind == AbiKind::Aggregate(12)
