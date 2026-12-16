@@ -175,6 +175,22 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_FriendsGetCrossroadsDesc"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_FriendsGetCrossroadsName"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_FriendsGetPersona"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_FriendsGetSearchResultCrossroadsName"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
                         "SocialFeaturesHost_GetEntitlementName"
                     )
                     | (
@@ -423,6 +439,31 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetCrossroadsDesc") => (Pointer, &[Scalar("i64"), Scalar("u32"), Scalar("u32")], "crate::social::friends::label(_arg0,_arg1,_arg2,true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetCrossroadsName")
+            | ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetPersona") => (Pointer, &[Scalar("i64"), Scalar("u32"), Scalar("u32")], "crate::social::friends::label(_arg0,_arg1,_arg2,false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetFriendImage") => (AbiKind::Aggregate(16), &[Scalar("i64"), Scalar("u32"), Scalar("u32")], "NativeAggregate16(crate::social::friends::portrait(_arg0,_arg1,_arg2))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetFriendStatus") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32")], "crate::social::friends::status_at(_arg0,_arg1)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetFriendStatusID") => (Scalar("u32"), &[Scalar("i64")], "crate::social::friends::status(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetNucleusID") => (Scalar("i64"), &[Scalar("i64"), Scalar("u32"), Scalar("u32")], "crate::social::friends::account(_arg0,_arg1,_arg2)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetSearchResultCrossroadsName") => (Pointer, &[Scalar("u32")], "crate::social::friends::result_name(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetSearchResultImageKey") => (AbiKind::Aggregate(16), &[Scalar("u32")], "NativeAggregate16(crate::social::friends::result_image(_arg0))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsGetSearchResultNucleusID") => (Scalar("i64"), &[Scalar("u32")], "crate::social::friends::result_account(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FriendsHaveFriendsChanged") => (Scalar("i8"), &[Scalar("i64")], "crate::social::friends::changed(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetFriendCount") => (Scalar("u32"), &[Scalar("u32")], "crate::social::friends::request_count(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetFriends") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::social::friends::fetch(_arg0,_arg1,_arg2,_arg3,_arg4,_arg5)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfFriends") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32")], "crate::social::friends::count(_arg0,_arg1)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfSearchResults") => (Scalar("u32"), &[], "crate::social::friends::results()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_HasFriends") => (Scalar("i8"), &[], "crate::social::friends::has()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_IsSubscribed") => (Scalar("i8"), &[Scalar("i64")], "crate::social::friends::subscribed(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SetFriendSubscription") => (Void, &[Scalar("i64"), Scalar("i32")], "crate::social::friends::subscribe(_arg0,_arg1);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SearchForFriend") => (Scalar("u32"), &[Scalar("i64"), AbiKind::WideString, Scalar("u32"), Scalar("i32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::social::friends::find(_arg0,unsafe { crate::native::read_string(_arg1, usize::MAX) },[i64::from(_arg2),i64::from(_arg3),i64::from(_arg4),i64::from(_arg5),i64::from(_arg6),i64::from(_arg7),i64::from(_arg8)])"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_InviteToBeFriend") => (Void, &[Scalar("i64")], "crate::social::friends::change(_arg0,crate::social::friends::Action::Invite);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_AcceptFriendInvite") => (Void, &[Scalar("i64")], "crate::social::friends::change(_arg0,crate::social::friends::Action::Accept);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_RejectFriendInvite") => (Void, &[Scalar("i64")], "crate::social::friends::change(_arg0,crate::social::friends::Action::Reject);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_BlockFriend") => (Void, &[Scalar("i64")], "crate::social::friends::change(_arg0,crate::social::friends::Action::Block);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_UnblockFriend") => (Void, &[Scalar("i64")], "crate::social::friends::change(_arg0,crate::social::friends::Action::Unblock);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_RemoveFriend") => (Void, &[Scalar("i64")], "crate::social::friends::change(_arg0,crate::social::friends::Action::Remove);"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetProfile") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32"), Scalar("u32")], "crate::social::profile(_arg0,_arg1,_arg2,false)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_RefreshProfile") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32"), Scalar("u32")], "crate::social::profile(_arg0,_arg1,_arg2,true)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetCrossroadsTime") => (Scalar("u32"), &[], "crate::social::time()"),

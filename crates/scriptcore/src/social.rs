@@ -1,5 +1,6 @@
 //! Per-session social records. Identity and data come from the application.
 //! No endpoint, credentials or account data are kept on disk by this module.
+pub(crate) mod friends;
 use crate::online::{self, events};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -72,6 +73,16 @@ struct Privacy {
 struct Friend {
     id: i64,
     status: u32,
+
+    #[serde(default = "enabled")]
+    active: bool,
+    #[serde(default = "enabled")]
+    subscribed: bool,
+    #[serde(default)]
+    interaction: [u32; 5],
+}
+fn enabled() -> bool {
+    true
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -87,6 +98,11 @@ struct Profile {
     badges: Vec<Badge>,
     privacy: Privacy,
     friends: Vec<Friend>,
+    friends_changed: bool,
+    friends_known: bool,
+    friends_loaded: bool,
+    fetching_friends: bool,
+    friend_order: Option<friends::Order>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -95,6 +111,10 @@ struct Snapshot {
     profiles: BTreeMap<i64, Profile>,
     products: BTreeMap<u32, Product>,
     server_time: [u32; 5],
+    search: Vec<friends::ResultRow>,
+    search_count: Option<u32>,
+    #[serde(skip)]
+    revision: std::sync::Arc<()>,
 }
 
 impl Snapshot {
@@ -349,11 +369,13 @@ mod tests {
             ..Default::default()
         };
         s.profiles.entry(-12).or_default().privacy.wall = 5;
-        s.profiles
-            .entry(8)
-            .or_default()
-            .friends
-            .push(Friend { id: -12, status: 1 });
+        s.profiles.entry(8).or_default().friends.push(Friend {
+            id: -12,
+            status: 1,
+            active: true,
+            subscribed: true,
+            interaction: [0; 5],
+        });
         assert!(s.visible(8, |p| p.wall));
         assert!(!s.visible(-12, |p| p.wall));
         s.profiles.get_mut(&8).unwrap().friends[0].status = 0;

@@ -128,6 +128,11 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustStringReturns(module, "ScriptCore.SocialFeatures", 3,
+                    "SocialFeaturesHost_FriendsGetCrossroadsDesc",
+                    "SocialFeaturesHost_FriendsGetCrossroadsName",
+                    "SocialFeaturesHost_FriendsGetPersona",
+                    "SocialFeaturesHost_FriendsGetSearchResultCrossroadsName");
                 AdjustStringReturns(module, "ScriptCore.SocialFeatures", 2,
                     "SocialFeaturesHost_GetEntitlementName",
                     "SocialFeaturesHost_GetProfileName",
