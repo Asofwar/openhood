@@ -15,6 +15,8 @@ fn reads_localization_and_model_link_from_catalog_entry() {
     let bytes = keyed_resource(0x21, body, &[OBJK]);
     let object = objd::parse(&bytes).unwrap();
     assert_eq!(object.name_key, 0x1234);
+    assert_eq!(object.description_key, 0x5678);
+    assert_eq!(object.catalog_status, 1);
     assert_eq!(object.internal_name, "Fixture");
     assert_eq!(object.price, 42.5);
     assert_eq!(object.function_categories, 0x800);
@@ -58,6 +60,8 @@ fn reads_the_fire_type_between_environment_score_and_theft_flags() {
         let bytes = keyed_resource(version, body, &[OBJK]);
         let object = objd::parse(&bytes).unwrap();
         assert_eq!(object.fire_type, fire_type);
+        assert_eq!(object.environment_score, 9.5);
+        assert!(object.stealable && object.repossessable);
         assert_eq!(object.model_link, Some(OBJK));
     }
 }

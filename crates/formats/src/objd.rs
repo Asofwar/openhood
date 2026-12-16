@@ -20,9 +20,12 @@ pub struct Material {
 }
 
 /// Catalog properties read from an OBJD record.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Object {
     pub name_key: u64,
+    pub description_key: u64,
+    /// Inline UTF-16 description used by products without a localized key.
+    pub description: Vec<u16>,
     pub internal_name: String,
     /// The version 0x16 instance name, read before the common block; empty
     /// in older records. TS3W keeps it apart from the internal name.
@@ -30,6 +33,11 @@ pub struct Object {
     pub price: f32,
     /// Full BuildBuyProduct fire type from the common catalog block.
     pub fire_type: u32,
+    pub environment_score: f32,
+    pub catalog_status: u8,
+    pub stealable: bool,
+    pub repossessable: bool,
+    pub product_set: u32,
     pub show_in_catalog: bool,
     /// Instance of the catalog thumbnail override, if the record specifies one.
     pub thumbnail_instance: Option<u64>,
@@ -41,6 +49,8 @@ pub struct Object {
     pub room_categories: u32,
     /// First 64-bit mask after the room and function categories.
     pub first_subcategories: u64,
+    /// The second function mask is absent before OBJD version 0x1c.
+    pub second_subcategories: u64,
     pub build_categories: u32,
     pub model_link: Option<Tgi>,
     /// Building surface affected when the object leaves or reaches a spatial configuration.
@@ -246,22 +256,30 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
     };
     let common_version = body.word()?;
     let name_key = body.long()?;
-    body.skip(8)?; // Description key.
+    let description_key = body.long()?;
     let mut internal_name = body.catalog_string()?;
     if internal_name.is_empty() {
         internal_name = instance_name.clone();
     }
-    body.catalog_bytes()?; // Description.
+    let description = body
+        .catalog_bytes()?
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
     let price = f32::from_bits(body.word()?);
     if !price.is_finite() {
         return Err(Error::Invalid("catalog price"));
     }
     body.skip(8)?; // Niceness and crap scores.
-    let show_in_catalog = body.byte()? & 1 != 0;
+    let catalog_status = body.byte()?;
+    let show_in_catalog = catalog_status & 1 != 0;
     let thumbnail_instance = body.long()?;
-    body.skip(1 + 4)?; // Reserved byte and environment score.
+    body.skip(1)?; // Reserved.
+    let environment_score = f32::from_bits(body.word()?);
     let fire_type = body.word()?;
-    body.skip(2 + 4)?; // Theft and repossession flags, then the next product word.
+    let stealable = body.byte()? != 0;
+    let repossessable = body.byte()? != 0;
+    let product_set = body.word()?;
     body.skip(usize::from(common_version >= 0x0d) + usize::from(common_version >= 0x0e))?;
     if common_version >= 0x0f {
         body.skip(4)?;
@@ -307,9 +325,7 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
     let room_categories = body.word()?;
     let function_categories = body.word()?;
     let first_subcategories = body.long()?;
-    if version >= 0x1c {
-        body.skip(8)?;
-    }
+    let second_subcategories = if version >= 0x1c { body.long()? } else { 0 };
     let placement_masks = u64::from(body.word()?) | u64::from(body.word()?) << 32;
     let build_categories = body.word()?;
     let mut plants = keys
@@ -320,6 +336,14 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
         .filter(|first| plants.all(|key| key == *first));
     let object = Object {
         name_key,
+        description_key,
+        description,
+        environment_score,
+        catalog_status,
+        stealable,
+        repossessable,
+        product_set,
+        second_subcategories,
         internal_name,
         instance_name,
         price,

@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     ffi::c_void,
     ptr,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use anyhow::Result;
@@ -33,23 +33,17 @@ const PRODUCT_TAG: u32 = 0x4500_0000;
 
 /// Keep the words from the winning OBJD. The mounted OBJK index can see
 /// a different override for the same key than the base installation.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Product {
     key: Tgi,
-    flags: objd::Routing,
-    fire_type: u32,
-    price: f32,
-    functions: u32,
+    object: Arc<objd::Object>,
 }
 
 impl Product {
-    fn new(key: Tgi, object: &objd::Object) -> Self {
+    fn new(key: Tgi, object: objd::Object) -> Self {
         Self {
             key,
-            flags: object.routing(),
-            fire_type: object.fire_type,
-            price: object.price,
-            functions: object.function_categories,
+            object: Arc::new(object),
         }
     }
 }
@@ -118,7 +112,7 @@ fn index_object_links(vfs: &Vfs) -> BTreeMap<Tgi, Product> {
         if key.type_id != types::OBJK {
             continue;
         }
-        let product = Product::new(resource.tgi(), &object);
+        let product = Product::new(resource.tgi(), object);
         if product.key.group & 0x0100_0000 != 0 && vfs.get(&key).is_none() {
             continue;
         }
@@ -127,7 +121,7 @@ fn index_object_links(vfs: &Vfs) -> BTreeMap<Tgi, Product> {
             .entry(key)
             .and_modify(|current| {
                 if catalog_order(current.key) < catalog_order(product.key) {
-                    *current = product;
+                    *current = product.clone();
                 }
             })
             .or_insert(product);
@@ -168,12 +162,12 @@ pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32
             let Some(data) = resources::find_installed_resource(key)? else {
                 return Ok(None);
             };
-            Ok(Some(Product::new(key, &objd::parse(&data)?)))
+            Ok(Some(Product::new(key, objd::catalog_entry(&data)?)))
         }),
         types::OBJK => resources::player_vfs().and_then(|vfs| {
             static LINKS: OnceLock<BTreeMap<Tgi, Product>> = OnceLock::new();
             let links = LINKS.get_or_init(|| index_object_links(vfs));
-            find_product(key, |key| Ok(links.get(&key).copied()))
+            find_product(key, |key| Ok(links.get(&key).cloned()))
         }),
         _ => return 0,
     };
@@ -204,8 +198,8 @@ pub(crate) fn check_object_placement(handle: u32, surface: u32) -> i8 {
         return 0;
     };
     i8::from(match surface {
-        WALL_PRODUCT => product.flags.wall_placement & 0x4000 != 0,
-        CEILING_PRODUCT => product.flags.object_flags & 0x0400 != 0,
+        WALL_PRODUCT => product.object.wall_placement & 0x4000 != 0,
+        CEILING_PRODUCT => product.object.object_flags & 0x0400 != 0,
         _ => false,
     })
 }
@@ -225,16 +219,10 @@ pub(crate) unsafe fn generic(
         record_unimplemented(GENERIC);
         return ptr::null_mut();
     };
-    let Some(Product {
-        key,
-        flags,
-        fire_type,
-        price,
-        functions,
-    }) = products.live.get(&handle).copied()
-    else {
+    let Some(Product { key, object }) = products.live.get(&handle).cloned() else {
         return ptr::null_mut();
     };
+    let flags = object.routing();
     match operation {
         0 if !instance.is_null() && !group.is_null() && !type_id.is_null() => unsafe {
             instance.cast::<u64>().write_unaligned(key.instance);
@@ -244,9 +232,9 @@ pub(crate) unsafe fn generic(
         4 => {
             products.live.remove(&handle);
         }
-        INSTANCE_NAME => {
+        1 | 2 | INSTANCE_NAME => {
             drop(products);
-            return instance_name(key).unwrap_or_else(|| {
+            return product_text(&object, operation).unwrap_or_else(|| {
                 record_unimplemented(GENERIC);
                 ptr::null_mut()
             });
@@ -254,21 +242,51 @@ pub(crate) unsafe fn generic(
         PRICE if !value.is_null() => {
             drop(products);
             let price = charged_price(
-                price,
+                object.price,
                 flags.build_categories,
-                functions,
+                object.function_categories,
                 crate::user_tools::price_scales(),
             );
             unsafe { value.cast::<f32>().write_unaligned(price) };
         }
-        FIRE_TYPE if !word.is_null() => unsafe { word.cast::<u32>().write_unaligned(fire_type) },
-        _ if !word.is_null() => match object_word(operation, flags) {
+        6 if !value.is_null() => unsafe {
+            value
+                .cast::<f32>()
+                .write_unaligned(object.environment_score)
+        },
+        13 | 14 | 36 | 39 if !instance.is_null() => {
+            let mask = match operation {
+                13 => object.first_subcategories,
+                14 => object.placement_masks,
+                36 => object.second_subcategories,
+                _ => object.name_key,
+            };
+            unsafe { instance.cast::<u64>().write_unaligned(mask) };
+        }
+        // Pattern-only getters leave output arguments intact on objects.
+        15 | 16 => {}
+        _ if !word.is_null() => match product_word(operation, &object) {
             Some(bits) => unsafe { word.cast::<u32>().write_unaligned(bits) },
             None => record_unimplemented(GENERIC),
         },
         _ => record_unimplemented(GENERIC),
     }
     ptr::null_mut()
+}
+
+fn product_word(operation: u32, object: &objd::Object) -> Option<u32> {
+    Some(match operation {
+        3 => u32::from(object.catalog_status),
+        FIRE_TYPE => object.fire_type,
+        8 => u32::from(object.stealable),
+        9 => u32::from(object.repossessable),
+        10 => object.room_categories,
+        11 => object.function_categories,
+        12 => object.build_categories,
+        22 | 25 | 27 => 0,
+        28 => object.product_set,
+        _ => return object_word(operation, object.routing()),
+    })
 }
 
 fn object_word(operation: u32, flags: objd::Routing) -> Option<u32> {
@@ -305,15 +323,30 @@ fn charged_price(
     (f64::from(amount) + 0.5).floor() as f32
 }
 
-/// The OBJD instance name of a product as a Mono-owned wide string. TS3W
-/// copies an empty name for records older than version 0x16.
-fn instance_name(key: Tgi) -> Option<*mut c_void> {
-    if key.type_id != types::OBJD {
-        return None;
-    }
-    let data = resources::find_installed_resource(key).ok()??;
-    let object = objd::parse(&data).ok()?;
-    let units: Vec<u16> = object.instance_name.encode_utf16().collect();
+/// The empty FNV seed selects the embedded string. A missing translation
+/// for a real key leaves the variant's initially empty string unchanged.
+fn product_text(object: &objd::Object, operation: u32) -> Option<*mut c_void> {
+    let units = if operation == INSTANCE_NAME {
+        object.instance_name.encode_utf16().collect::<Vec<_>>()
+    } else {
+        let id = if operation == 1 {
+            object.name_key
+        } else {
+            object.description_key
+        };
+        if id == 0xcbf2_9ce4_8422_2325 {
+            if operation == 1 {
+                object.internal_name.encode_utf16().collect()
+            } else {
+                object.description.clone()
+            }
+        } else {
+            crate::saved_native_reader::component_queries::localized(id)?
+                .unwrap_or_default()
+                .encode_utf16()
+                .collect()
+        }
+    };
     resources::task_string(&units, 0u16).ok().map(|p| p.cast())
 }
 
@@ -368,16 +401,13 @@ mod tests {
                     group: 0,
                     instance: 42,
                 },
-                flags: objd::Routing {
+                object: Arc::new(objd::Object {
                     object_flags,
                     wall_placement,
                     secondary_flags: u32::MAX,
                     movement_flags: u32::MAX,
                     ..Default::default()
-                },
-                fire_type: 0,
-                price: 0.,
-                functions: 0,
+                }),
             };
             let handle = PRODUCTS.lock().unwrap().retain(product).unwrap();
             assert_eq!(check_object_placement(handle, 21), ceiling);
@@ -390,6 +420,60 @@ mod tests {
             assert_eq!(check_object_placement(handle, 21), 0);
             assert_eq!(check_object_placement(handle, 0), 0);
         }
+    }
+
+    #[test]
+    fn catalog_byrefs_keep_the_other_outputs_intact() {
+        let product = Product::new(
+            Tgi {
+                type_id: types::OBJD,
+                group: 0,
+                instance: 17,
+            },
+            objd::Object {
+                room_categories: 4,
+                function_categories: 16,
+                build_categories: 3,
+                stealable: true,
+                environment_score: -2.5,
+                first_subcategories: 0x1_0000_0020,
+                second_subcategories: 0x2_0000_0400,
+                placement_masks: 0x5_0000_0001,
+                name_key: 0x3_0000_0000,
+                ..Default::default()
+            },
+        );
+        let handle = PRODUCTS.lock().unwrap().retain(product).unwrap();
+        let query = |op| {
+            let mut word = u32::MAX;
+            let mut id = u64::MAX;
+            let mut value = 7f32;
+            unsafe {
+                generic(
+                    handle,
+                    op,
+                    ptr::from_mut(&mut word).cast(),
+                    ptr::from_mut(&mut id).cast(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::from_mut(&mut value).cast(),
+                )
+            };
+            (word, id, value)
+        };
+        assert_eq!(query(6), (u32::MAX, u64::MAX, -2.5));
+        for (op, expected) in [(8, 1), (9, 0), (10, 4), (11, 16), (12, 3)] {
+            assert_eq!(query(op), (expected, u64::MAX, 7.));
+        }
+        for (op, expected) in [
+            (13, 0x1_0000_0020),
+            (14, 0x5_0000_0001),
+            (36, 0x2_0000_0400),
+            (39, 0x3_0000_0000),
+        ] {
+            assert_eq!(query(op), (u32::MAX, expected, 7.));
+        }
+        query(4);
     }
 
     #[test]
@@ -450,15 +534,9 @@ mod tests {
         };
         let (first, second) = {
             let mut products = PRODUCTS.lock().unwrap();
-            let product = Product {
-                key,
-                flags: objd::Routing::default(),
-                fire_type: 0,
-                price: 0.,
-                functions: 0,
-            };
+            let product = Product::new(key, objd::Object::default());
             (
-                products.retain(product).unwrap(),
+                products.retain(product.clone()).unwrap(),
                 products.retain(product).unwrap(),
             )
         };
@@ -593,7 +671,7 @@ mod tests {
             vec![oh_vfs::Source::new(path, 0)],
             &temp.path().join("index"),
         )?;
-        let product = index_object_links(&vfs)[&objk];
+        let product = index_object_links(&vfs)[&objk].clone();
         assert_eq!(product.key, catalog);
         let handle = PRODUCTS.lock().unwrap().retain(product).unwrap();
         let mut word = u32::MAX;

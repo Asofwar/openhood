@@ -931,7 +931,7 @@ pub(crate) fn lot_save_file_name(lot: u64) -> *const u16 {
 }
 
 /// Looks a key up in the game's locale; `None` when the tables cannot be loaded.
-fn localized(key: u64) -> Option<Option<String>> {
+pub(crate) fn localized(key: u64) -> Option<Option<String>> {
     static STRINGS: OnceLock<Option<oh_assets::catalog::Localization>> = OnceLock::new();
     let strings = STRINGS.get_or_init(|| {
         let locale = oh_formats::stbl::locale_id(&crate::game_locale::configured())?;
