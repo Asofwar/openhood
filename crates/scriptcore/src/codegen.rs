@@ -319,6 +319,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.GameUtils", "GameUtils_GetNativePath") => (Pointer, &[AbiKind::WideString], "crate::resources::game_paths::native_path(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
+            ("ScriptCore.GameUtils", "GameUtils_GetModFilesCount") => (Scalar("u32"), &[], "crate::resources::game_paths::mod_count()"),
+            ("ScriptCore.GameUtils", "GameUtils_GetModFilesName") => (Pointer, &[Scalar("u32")], "crate::resources::game_paths::mod_name(_arg0)"),
             ("ScriptCore.GameUtils", "GameUtils_GetCurrentFps") => (Scalar("f32"), &[], "crate::game_time::fps()"),
             ("ScriptCore.GameUtils", "GameUtils_SetMemoryTrackingMode") => (Void, &[Scalar("u32")], "crate::runtime_stats::set_mode(_arg0)"),
             ("ScriptCore.GameUtils", "GameUtils_GetCurrentMemoryUsage") => (Scalar("f32"), &[], "crate::runtime_stats::usage()"),

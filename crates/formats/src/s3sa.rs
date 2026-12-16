@@ -30,8 +30,21 @@ pub struct ScriptAssembly {
     pub metadata: Metadata,
 }
 
-/// Decodes an S3SA block stream and validates the managed PE headers and Module name.
-pub fn parse(mut data: &[u8]) -> Result<ScriptAssembly, Error> {
+/// The mod list is populated when the directory has been read, before PE decoding.
+pub fn has_mod_directory(bytes: &[u8]) -> bool {
+    matches!(directory(bytes), Ok(Directory { version: 1 | 2, .. }))
+}
+
+struct Directory<'a> {
+    version: u8,
+    game_version: Option<String>,
+    reserved: u32,
+    checksum: [u8; 64],
+    table: &'a [u8],
+    payload: &'a [u8],
+}
+
+fn directory(mut data: &[u8]) -> Result<Directory<'_>, Error> {
     let [version] = *take::<1>(&mut data, "S3SA version")?;
     let game_version = if version > 1 {
         let units = u32::from_le_bytes(*take::<4>(&mut data, "game version length")?) as usize;
@@ -65,6 +78,27 @@ pub fn parse(mut data: &[u8]) -> Result<ScriptAssembly, Error> {
     let (table, payload) = data
         .split_at_checked(count * 8)
         .ok_or(Error::Truncated("S3SA block table"))?;
+    Ok(Directory {
+        version,
+        game_version,
+        reserved,
+        checksum,
+        table,
+        payload,
+    })
+}
+
+/// Decodes an S3SA block stream and validates the managed PE headers and Module name.
+pub fn parse(data: &[u8]) -> Result<ScriptAssembly, Error> {
+    let Directory {
+        version,
+        game_version,
+        reserved,
+        checksum,
+        table,
+        payload,
+    } = directory(data)?;
+    let count = table.len() / 8;
     let mut descriptors = table;
     let blocks = (0..count)
         .map(|_| {

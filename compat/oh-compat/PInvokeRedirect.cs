@@ -808,7 +808,8 @@ namespace OpenHood.Compat
             AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 3, "UserToolUtils_GetPresetStringImpl");
             AdjustStringReturns(module, "ScriptCore.GameUtils", 2, "GameUtils_GetConfigStringValue");
-            AdjustStringReturns(module, "ScriptCore.GameUtils", 1, "GameUtils_GetGenericString");
+            AdjustStringReturns(module, "ScriptCore.GameUtils", 1, "GameUtils_GetGenericString",
+                "GameUtils_GetNativePath", "GameUtils_GetModFilesName");
             AdjustStringReturns(module, "ScriptCore.LoadSaveManager", 1, "LoadSaveManager_GetLoadSaveFileInfoID_Impl");
             AdjustStringReturns(module, "ScriptCore.GameUtils", 1, "GameUtils_CSVFileGetCurrentImpl",
                 "GameUtils_CSVFileGetCurrent_ListImpl", "GameUtils_CSVFileGetLabelsImpl");

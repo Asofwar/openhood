@@ -37,6 +37,8 @@ pub(super) const PRODUCT_PACKS: [&str; 20] = [
 
 type XmlParser = extern "system" fn(*const u8, usize) -> *mut c_void;
 
+pub(crate) mod game_paths;
+
 struct XmlResources {
     vfs: Vfs,
     name_guids: OnceLock<NameGuidLookup>,
