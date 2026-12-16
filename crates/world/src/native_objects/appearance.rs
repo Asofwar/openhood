@@ -873,15 +873,20 @@ impl NativeObjects {
     /// Re-register an existing model with the default scene at the next frame.
     /// A queued message belongs to this entity only, even if its GUID is reused.
     pub fn queue_model_scene_entry(&mut self, owner: u64) -> bool {
-        self.queue_registration(owner, true)
+        self.queue_model_action(owner, SceneAction::Register(true))
     }
 
     /// Post the null-scene registration without destroying the model or its pose.
     pub fn queue_model_scene_exit(&mut self, owner: u64) -> bool {
-        self.queue_registration(owner, false)
+        self.queue_model_action(owner, SceneAction::Register(false))
     }
 
-    fn queue_registration(&mut self, owner: u64, active: bool) -> bool {
+    /// Modulate the live model without overwriting its VisualState target.
+    pub fn queue_model_opacity(&mut self, owner: u64, opacity: OpacityMessage) -> bool {
+        self.queue_model_action(owner, SceneAction::Opacity(opacity))
+    }
+
+    fn queue_model_action(&mut self, owner: u64, action: SceneAction) -> bool {
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -889,10 +894,8 @@ impl NativeObjects {
         else {
             return false;
         };
-        self.material_messages.push_back(SceneMessage {
-            entity,
-            action: SceneAction::Register(active),
-        });
+        self.material_messages
+            .push_back(SceneMessage { entity, action });
         true
     }
 

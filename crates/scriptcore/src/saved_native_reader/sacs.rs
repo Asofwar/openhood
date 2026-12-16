@@ -10,6 +10,8 @@ use crate::saved_sacs::{Bridge, Frame, SavedDriver};
 #[cfg(any(native_stubs, test))]
 pub(crate) mod acquire;
 #[cfg(native_stubs)]
+pub(crate) mod cas_reset;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod clips;
 #[cfg_attr(native_stubs, allow(unsafe_code))]
@@ -234,6 +236,33 @@ fn advance_now(reader: &mut Reader, handle: u32, frame: &mut Frame) {
         .pending_sacs_entries
         .retain(|previous| *previous != handle);
     advance_driver(reader, handle, frame);
+}
+
+/// Components enumerate their existing drivers in acquisition order.
+#[cfg(native_stubs)]
+pub(super) fn first_driver(reader: &Reader, guid: u64, key: oh_dbpf::Tgi) -> Option<u32> {
+    for &index in reader.sacs_drivers.get(&guid).into_iter().flatten() {
+        let Ok(index) = usize::try_from(index) else {
+            continue;
+        };
+        if let Some(Some(super::SavedPayload::Driver(item))) = reader.payloads.get(index) {
+            if item.definition().0 == key {
+                return reader
+                    .object_handles
+                    .iter()
+                    .find_map(|(&handle, &slot)| (slot == index).then_some(handle));
+            }
+        }
+    }
+    // Runtime slots are allocated in order. Priority is not part of the key.
+    reader
+        .runtime_driver_hosts
+        .iter()
+        .filter_map(|(&handle, &host)| {
+            (host == guid && reader.runtime_drivers.get(&handle)?.definition().0 == key)
+                .then_some(handle)
+        })
+        .min()
 }
 
 /// A private head scene requests the first matching graph's already queued

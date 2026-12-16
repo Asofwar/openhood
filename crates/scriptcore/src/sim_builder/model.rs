@@ -62,6 +62,14 @@ impl Drop for Pipeline {
 }
 
 impl Pipeline {
+    pub(super) fn animation_target(&self) -> (u32, Option<u32>) {
+        let flags = self
+            .active
+            .as_ref()
+            .map(|model| model.character.outfit.appearance.age_gender_species());
+        (self.owner, flags)
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.work.is_some()
     }
@@ -262,6 +270,9 @@ pub(crate) fn attach(handle: u32, guid: u64) {
         return;
     };
     with(handle, |b| {
+        if (b.model.owner, b.object_id) != (owner, guid) {
+            b.animation.detach();
+        }
         b.object_id = guid;
         b.model.owner = owner;
     });
@@ -311,7 +322,7 @@ fn step(b: &mut Builder) -> bool {
         .finish(&mut b.picking, changes & GEOMETRY != 0);
     b.model.work = None;
     if model.is_some() && changes & RIG != 0 {
-        b.rig_dirty = true;
+        b.animation = super::animation::Phase::Pending;
     }
     b.model.send_to_scene = b.object_id != 0 && model.is_some();
     b.model.publish(model, changes);

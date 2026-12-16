@@ -130,6 +130,7 @@ fn reset(handle: u32, clear_object_id: bool) {
         b.dirty = 0x3_ffff;
         b.dirty_atlases = [super::ALL_ATLASES; 2];
         if clear_object_id {
+            b.animation.detach();
             b.object_id = 0;
         }
     });

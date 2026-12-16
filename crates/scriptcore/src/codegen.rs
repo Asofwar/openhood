@@ -750,6 +750,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderResetAnimationImpl") => (Scalar("i8"), &[Scalar("u32")], "i8::from(crate::sim_builder::animation::reset(_arg0))"),
             ("ScriptCore.World", "World_PickFloorAtWindowPoint") => (Scalar("i8"), &[Scalar("i32"), Scalar("i32"), Pointer], "unsafe { crate::saved_native_reader::rooms::build::picking::pick(_arg0, _arg1, &[_arg2]) }"),
             ("ScriptCore.World", "World_PickWallAtWindowPoint") => (Scalar("i8"), &[Scalar("i32"), Scalar("i32"), Pointer, Pointer, Pointer], "unsafe { crate::saved_native_reader::rooms::build::picking::pick(_arg0, _arg1, &[_arg2, _arg3, _arg4]) }"),
             ("ScriptCore.World", "World_GetPercentageOfWallsCoveredImpl") => (Scalar("f32"), &[Scalar("u64"), Scalar("i32"), Scalar("i32")], "crate::saved_native_reader::rooms::build::coverage::ratio(_arg0, _arg1, _arg2)"),

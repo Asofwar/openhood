@@ -342,6 +342,28 @@ impl SavedDriver {
         self.graph.actors.contains(&name)
     }
 
+    /// Discard an optimized initial entry as well as the actor's ordinary
+    /// playback. A delayed pre-reset pose must not reclaim the same actor.
+    #[cfg(native_stubs)]
+    pub(crate) fn unbind_for_reset(&mut self, name: u32) -> Option<u64> {
+        if let DriverSource::Runtime {
+            pending,
+            active,
+            clips,
+            ..
+        } = &mut self.source
+        {
+            if pending.is_some_and(|entry| entry.actor == name) {
+                *pending = None;
+            }
+            if active.is_some_and(|entry| entry.actor == name) {
+                *active = None;
+                clips.clear();
+            }
+        }
+        self.set_actor(name, 0)
+    }
+
     /// Records the resolved object associated with a declared actor.
     pub(crate) fn set_actor(&mut self, name: u32, object: u64) -> Option<u64> {
         let mut retired = None;
