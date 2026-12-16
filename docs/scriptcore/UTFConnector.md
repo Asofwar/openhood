@@ -1,4 +1,4 @@
-# Альтернативные импорты интерфейса и симулятора
+# Альтернативные импорты интерфейса, симулятора и диагностики
 
 В локальной Steam-сборке 1.67.2 у классов [UTFConnectorUIManager](UTFConnectorUIManager.md)
 и [UTFConnectorSimulator](UTFConnectorSimulator.md) свои объявления P/Invoke.
@@ -8,6 +8,7 @@
 | Объявляющий класс в ScriptCore | Модуль импорта | Методов |
 | --- | --- | ---: |
 | UTFConnectorUIManager | UTFConnector.dll | 110 |
+| UTFConnectorEATrace | UTFConnector.dll | 8 |
 | UTFConnectorSimulator | UTFConnector.dll | 26 |
 | UTFConnectorSimulator | Sims3Common.dll | 2 |
 
@@ -21,9 +22,10 @@
 `PInvokeManifest` сохраняет класс, имя исходного модуля, точку входа,
 токен MethodDef и типы. В `crates/scriptcore/src/codegen.rs` метод
 `Import::binding_class` выбирает основной класс для поиска тела и правил
-маршалинга. Допустимы только две указанные пары в сборке `ScriptCore` и
-соответствующие им модули. Объявления других сборок и `UTFConnectorEATrace`
-под эти правила не попадают.
+маршалинга. Для классов в таблице проверяются исходный модуль и префикс
+имени. Для [UTFConnectorEATrace](UTFConnectorEATrace.md) используется
+контракт диагностики обычной сборки. Объявления других сборок под эти
+правила не попадают.
 
 Генератор сверяет тип результата и всю последовательность типов аргументов
 с основным обработчиком. При несовместимой сигнатуре генерация завершается

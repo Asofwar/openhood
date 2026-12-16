@@ -226,6 +226,9 @@ impl Import {
             return None;
         }
         match self.class.as_str() {
+            "ScriptCore.UTFConnectorEATrace" => (!common
+                && self.entry_point.starts_with("EATrace_"))
+            .then_some("ScriptCore.EATrace"),
             "ScriptCore.UTFConnectorUIManager" => (!common
                 && self.entry_point.starts_with("UIManager_"))
             .then_some("ScriptCore.UIManager"),
@@ -8638,6 +8641,46 @@ mod tests {
             .map(|kind| { json!({"name": "value", "kind": kind}) })
             .collect::<Vec<_>>());
         row
+    }
+
+    #[test]
+    fn diagnostic_connector_uses_the_retail_abi_without_tracing_the_strings() {
+        for method in [
+            "ShouldLog",
+            "Log",
+            "Trace",
+            "Fail",
+            "Assert",
+            "Notify",
+            "Verify",
+            "Warn",
+        ] {
+            let entry = format!("EATrace_{method}Impl");
+            let args: &[&str] = match method {
+                "ShouldLog" => &["i32", "wstr"],
+                "Log" => &["i32", "wstr", "wstr", "wstr", "i32", "wstr"],
+                "Trace" | "Fail" => &["wstr", "wstr", "i32", "wstr"],
+                _ => &["i32", "wstr", "wstr", "i32", "wstr"],
+            };
+            let result = if method == "ShouldLog" { "i8" } else { "i32" };
+            let row = connector_import("EATrace", &entry, result, args);
+            let emit = |r: &Value| generate_stubs(&json!([r]).to_string());
+            let source = emit(&row).unwrap().rust_source;
+            assert!(source.contains(&format!("0_{result}")), "{entry}");
+            assert!(!source.contains("record_initialization_stub"), "{entry}");
+            assert!(!source.contains("record_native_call("), "{entry}");
+            let mut wrong = row.clone();
+            wrong["arguments"][0]["kind"] = json!("u64");
+            assert!(emit(&wrong).is_err(), "{entry}");
+            for (field, v) in [("module", "Sims3Common.dll"), ("assembly", "Other")] {
+                let mut foreign = row.clone();
+                foreign[field] = json!(v);
+                assert!(emit(&foreign)
+                    .unwrap()
+                    .rust_source
+                    .contains("record_initialization_stub"));
+            }
+        }
     }
 
     #[test]
