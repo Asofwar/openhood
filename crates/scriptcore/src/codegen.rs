@@ -663,6 +663,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.VisualEffect", "Swarm_SetNeverHide") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::swarm::set_never_hide(_arg0, _arg1 as u8 != 0);"),
             ("ScriptCore.CASUtils", "CASUtils_SetBodyShapeInGameObjectImpl") => (Void, &[Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("u64"), Pointer], "crate::saved_native_reader::component_queries::outfit::shape(_arg4, [_arg0, _arg1, _arg2, _arg3]);"),
             ("ScriptCore.World", "World_FindPlacesToDisembarkOnShoreline") => (Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Pointer, Pointer], "unsafe { crate::saved_native_reader::shore_places::arrays(_arg0, _arg1, _arg2, _arg3, _arg4) }"),
             ("ScriptCore.World", "World_IsSimNearShoreline") => (Scalar("i8"), &[Scalar("u64"), Pointer], "unsafe { crate::native::near_shore(_arg0, _arg1) }"),

@@ -174,6 +174,22 @@ pub(crate) fn set_auto_destroy(guid: u64, enabled: bool) {
     }
 }
 
+pub(crate) fn set_never_hide(guid: u64, enabled: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(effect) = reader.world.set_effect_never_hide(guid, enabled) else {
+        mark_unrestored(reader, guid, "Swarm_SetNeverHide");
+        return;
+    };
+    if let Some(instance) = reader.particle_scene.instances.get_mut(&guid) {
+        instance.apply_visibility(effect, &mut reader.sounds);
+    }
+}
+
 pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
