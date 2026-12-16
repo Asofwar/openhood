@@ -9191,6 +9191,8 @@ mod tests {
             ))
             .unwrap();
         assert!(!original.contains("crate::resources::color_info"));
+        assert!(original.contains("crate::resources::raw_color_info(_arg0.0)"));
+        assert!(!alias.contains("crate::resources::raw_color_info"));
         assert!(alias.contains("crate::resources::color_info(_arg0.0)"));
     }
 
@@ -9222,7 +9224,7 @@ mod tests {
     }
 
     #[test]
-    fn hair_colors_read_a_full_wide_string_only_in_the_managed_array_alias() {
+    fn hair_colors_read_the_full_string_and_return_distinct_array_representations() {
         let mut row = import(
             0x0600_0001,
             "Sims3Common.dll",
@@ -9242,6 +9244,10 @@ mod tests {
             ))
             .unwrap();
         assert!(!original.contains("crate::hair_color::extract"));
+        assert!(original.contains(
+            "crate::hair_color::raw_extract(unsafe { crate::native::read_string(_arg0, usize::MAX) })"
+        ));
+        assert!(!alias.contains("crate::hair_color::raw_extract"));
         assert!(alias.contains(
             "crate::hair_color::extract(unsafe { crate::native::read_string(_arg0, usize::MAX) })"
         ));

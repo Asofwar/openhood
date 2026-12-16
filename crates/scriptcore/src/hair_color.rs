@@ -69,10 +69,24 @@ fn words(units: &[u16]) -> [u32; 4] {
 
 #[cfg(native_stubs)]
 pub(crate) fn extract(preset: Option<Vec<u16>>) -> *mut std::ffi::c_void {
+    extract_with(preset, crate::slots::allocate_words)
+}
+
+/// The original export returns four unsigned words owned by Automation.
+#[cfg(native_stubs)]
+pub(crate) fn raw_extract(preset: Option<Vec<u16>>) -> *mut std::ffi::c_void {
+    extract_with(preset, crate::native::safearray::allocate)
+}
+
+#[cfg(native_stubs)]
+fn extract_with(
+    preset: Option<Vec<u16>>,
+    allocate: impl FnOnce(&[u32]) -> anyhow::Result<*mut std::ffi::c_void>,
+) -> *mut std::ffi::c_void {
     let Some(preset) = preset else {
         return std::ptr::null_mut();
     };
-    crate::slots::allocate_words(&words(&preset)).unwrap_or_else(|_| {
+    allocate(&words(&preset)).unwrap_or_else(|_| {
         crate::saved_native_reader::record_unimplemented("CASUtils_ExtractHairColorImpl");
         std::ptr::null_mut()
     })
@@ -260,19 +274,27 @@ mod tests {
     #[allow(unsafe_code)]
     #[test]
     fn the_array_marshaler_receives_a_count_and_four_words_or_null() {
+        use crate::native::safearray;
         extern "system" {
             fn CoTaskMemFree(block: *mut std::ffi::c_void);
         }
         assert!(extract(None).is_null());
+        assert!(raw_extract(None).is_null());
         let preset = r#"<preset><complate name="Test">
             <value key="Root Color" value="1,1,1,1"/>
             </complate></preset>"#;
         let block = extract(Some(preset.encode_utf16().collect()));
+        let array = raw_extract(Some(preset.encode_utf16().collect()));
+        assert!(!array.is_null());
+        // SAFETY: the original export hands ownership of this array to the test.
+        let native_words = unsafe { safearray::read::<u32>(array) };
+        unsafe { safearray::destroy(array) };
         assert!(!block.is_null());
         // The fresh result is allocated by allocate_words and owned by this test.
         let words = unsafe { block.cast::<[u32; 5]>().read() };
         unsafe { CoTaskMemFree(block) };
         assert_eq!(words, [4, 0, 0, 0xffff_ffff, 0]);
+        assert_eq!(native_words, Some(Some(words[1..].to_vec())));
     }
 
     #[test]

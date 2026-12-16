@@ -502,6 +502,15 @@ pub(crate) fn color_info(resource_key: [u8; 16]) -> *mut c_void {
     with_cas_resource(managed_key(resource_key), counted_bytes).unwrap_or(null_mut())
 }
 
+/// Native callers own a VT_UI1 SAFEARRAY, including for empty streams.
+pub(crate) fn raw_color_info(resource_key: [u8; 16]) -> *mut c_void {
+    with_cas_resource(
+        managed_key(resource_key),
+        crate::native::safearray::allocate_allow_empty,
+    )
+    .unwrap_or(null_mut())
+}
+
 pub(crate) fn counted_bytes(data: &[u8]) -> Result<*mut c_void> {
     let length = data
         .len()
@@ -1258,6 +1267,7 @@ mod tests {
 
     #[test]
     fn color_info_copies_the_exact_saved_stream_into_an_owned_byte_array() -> anyhow::Result<()> {
+        use crate::native::safearray;
         use oh_dbpf::{Package, PackageWriter};
         use std::sync::Arc;
         extern "system" {
@@ -1279,8 +1289,15 @@ mod tests {
         let package = Arc::new(Package::from_bytes(writer.finish()?)?);
         let world = crate::save_resource_scope::mount_saved_world(package, None, None)?;
         let block = super::color_info(super::managed_key_bytes(Some(key)));
+        let raw = super::raw_color_info(super::managed_key_bytes(Some(key)));
         drop(world);
         assert!(!block.is_null());
+        assert!(!raw.is_null());
+        // SAFETY: only the test owns the newly returned array, which is
+        // independent of the DBPF mapping that has just been released.
+        let copy = unsafe { safearray::read::<u8>(raw) };
+        unsafe { safearray::destroy(raw) };
+        assert_eq!(copy, Some(Some(bytes.to_vec())));
         let empty = super::counted_bytes(&[])?;
         // Both calls transfer ownership of one allocation, independent of the mount.
         unsafe {
