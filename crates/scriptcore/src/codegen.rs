@@ -5,6 +5,8 @@ use std::fmt::{self, Write};
 
 use serde::Deserialize;
 
+mod original;
+
 /// The stubs and the metadata substitutions required for ambiguous imports.
 #[derive(Debug)]
 pub struct GeneratedStubs {
@@ -346,603 +348,16 @@ struct ValidatedImport {
 }
 
 impl ValidatedImport {
-    /// The original Windows entry and the Mono alias have identical pointer
-    /// widths but distinct buffer formats. Only dispatch validated signatures.
-    fn original_array_body(&self) -> Option<&'static str> {
+    // Use one table for symbol selection and the body so that adding a native
+    // result cannot leave the Mono import using the original allocator.
+    fn original_abi_body(&self) -> Option<&'static str> {
         self.native_body?;
-        match (self.row.class.as_str(), self.row.entry_point.as_str()) {
-            ("ScriptCore.World", "World_FindGoodLocationAtCustomDepth") => Some(
-                "unsafe { crate::saved_native_reader::placement::find_at_depth(_arg0, crate::native::read_vector3(_arg1.0), _arg2, _arg3, _arg4, _arg5, _arg6, _arg7, _arg8, _arg9, crate::saved_native_reader::placement::PlacementCall::Automation([_arg10, _arg11]), _arg12, _arg13, _arg14 != 0, _arg15, _arg16) }",
-            ),
-            ("ScriptCore.World", "World_GetDoorRoomsImpl") => Some(
-                "crate::saved_native_reader::door_rooms_to(_arg0, _arg1, crate::saved_native_reader::rooms::arrays::ids)",
-            ),
-            ("ScriptCore.World", "World_GetConnectedRoomsImpl") => Some(
-                "crate::saved_native_reader::rooms::connected_to(_arg0, _arg1, _arg2, crate::saved_native_reader::rooms::arrays::ids)",
-            ),
-            ("ScriptCore.World", "World_GetInsideRoomsAtLevelImpl") => Some(
-                "crate::saved_native_reader::rooms::inside_to(_arg0, _arg1, _arg2, crate::saved_native_reader::rooms::arrays::ids)",
-            ),
-            ("ScriptCore.World", "World_GetTilesWithFloorFeaturesImpl") => Some(
-                "crate::saved_native_reader::rooms::features::tiles_to(_arg0, _arg1, _arg2, _arg3, crate::saved_native_reader::rooms::arrays::tiles)",
-            ),
-            _ => None,
-        }
+        let class = self.row.binding_class(self.trace)?;
+        original::body(class, &self.row.entry_point)
     }
 
     fn requires_abi_alias(&self) -> bool {
-        if self.row.ui_localization(self.trace) {
-            return true;
-        }
-        if self.variant_string_result {
-            return true;
-        }
-        self.row.binding_class(self.trace).is_some_and(|class| {
-            matches!(
-                (class, self.row.entry_point.as_str()),
-                ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_CheckDeleteObjectImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_SetBuildBuyGenericCallbackImpl"
-                    )
-                    | (
-                        "ScriptCore.World",
-                        "World_DesignModeSwap_SetNewCompositorImpl"
-                    )
-                    | ("ScriptCore.World", "World_DesignModeSwap_SetNewPatternImpl")
-                    | (
-                        "ScriptCore.World",
-                        "World_ObjectDesigner_CreateLargePatternThumbnailImpl"
-                    )
-                    | (
-                        "ScriptCore.World",
-                        "World_ObjectDesigner_GetPatternThumbnailImpl"
-                    )
-                    | (
-                        "ScriptCore.World",
-                        "World_ObjectDesigner_SetHairSwatchCompositorImpl"
-                    )
-                    | (
-                        "ScriptCore.World",
-                        "World_ObjectDesigner_SetNewCompositorImpl"
-                    )
-                    | ("ScriptCore.World", "World_ObjectDesigner_SetNewPatternImpl")
-                    | (
-                        "ScriptCore.World",
-                        "World_ObjectDesigner_SetThumbnailCompositorImpl"
-                    )
-                    | ("ScriptCore.World", "World_FindGoodLocationAtCustomDepth")
-                    | ("ScriptCore.World", "World_FindPointsOnRoofs")
-                    | ("ScriptCore.World", "World_FindPointsOnRoofsAbove")
-                    | ("ScriptCore.TaskControl", "TaskControl_GetTaskContext")
-                    | ("ScriptCore.TaskControl", "TaskControl_SetTaskContext")
-                    | ("ScriptCore.TaskControl", "TaskControl_GetMethodChecksum")
-                    | ("ScriptCore.World", "World_FindPlacesOnShoreline")
-                    | ("ScriptCore.VisualEffect", "Swarm_SetFloatParams")
-                    | ("ScriptCore.VisualEffect", "Swarm_SetIntParams")
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetFeaturedCASItemsListFilteredImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetFeaturedItemsListFilteredImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetFeaturedItemsListImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetFeaturedMainMenuItemsListImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetTNSFeatureItemImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetTNSListFeatureItemsImpl"
-                    )
-                    | ("ScriptCore.UIManager", "UIManager_PickPixelImpl")
-                    | (
-                        "ScriptCore.UIManager",
-                        "UIManager_GetColorPickerSwatchesImpl"
-                    )
-                    | ("ScriptCore.World", "World_GetPoolRoomsImpl")
-                    | ("ScriptCore.VideoRecorder", "VideoRecorder_SetSettings")
-                    | ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastPath")
-                    | (
-                        "ScriptCore.VideoRecorder",
-                        "VideoRecorder_GetLastSnapshotPath"
-                    )
-                    | ("ScriptCore.AutomationUtils", "Automation_GetNextScript")
-                    | ("ScriptCore.World", "World_GetObjectScreenCoverageData")
-                    | (
-                        "ScriptCore.ThumbnailManager",
-                        "ThumbnailManager_LookupBBPreviewBound"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetCollectionListImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetCollectionPresetListImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_SetCollectionOrderImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_SetItemOrderInCollectionImpl"
-                    )
-                    | (
-                        "ScriptCore.World",
-                        "World_ObjectDesigner_AddColorInfoPresetImpl"
-                    )
-                    | (
-                        "ScriptCore.World",
-                        "World_ObjectDesigner_CreateDesignPresetThumbnailImpl"
-                    )
-                    | (
-                        "ScriptCore.World",
-                        "World_ObjectDesigner_SetDesignPresetCompositorImpl"
-                    )
-                    | ("ScriptCore.World", "World_GetGameObjTuningDataImpl")
-                    | ("ScriptCore.World", "World_SetGameObjTuningDataImpl")
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetMoodletEffectTextIdsImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetMoodletEffectTextValuesImpl"
-                    )
-                    | (
-                        "ScriptCore.Simulator",
-                        "Simulator_GetSimulationObjectNameImpl"
-                    )
-                    | ("ScriptCore.World", "World_FindPlacesToDisembarkOnShoreline")
-                    | (
-                        "ScriptCore.LocalizedStringService",
-                        "LocalizedStringService_GetLocalizedStringByUInt64"
-                    )
-                    | (
-                        "ScriptCore.LocalizedStringService",
-                        "LocalizedStringService_GetLocalizedStringByString"
-                    )
-                    | (
-                        "ScriptCore.RouteManager",
-                        "RouteManager_PlaceGroupSocialImpl"
-                    )
-                    | (
-                        "ScriptCore.Animation",
-                        "Animation_StartRandomClipController"
-                    )
-                    | ("ScriptCore.World", "World_GetObjectsImpl")
-                    | ("ScriptCore.World", "World_RegisterCallbackDelegateImpl")
-                    | (
-                        "ScriptCore.PersistImports",
-                        "Serializer_GetAssemblyHashCode"
-                    )
-                    | ("ScriptCore.PersistImports", "Serializer_LookupFieldOffsets")
-                    | ("ScriptCore.PersistImports", "Serializer_ReadFastFields")
-                    | ("ScriptCore.PersistImports", "Serializer_WriteFastFields")
-                    | ("ScriptCore.Audio", "Audio_StartSoundArrayImpl")
-                    | ("ScriptCore.Audio", "Audio_UpdateSoundArrayImpl")
-                    | ("ScriptCore.Audio", "Audio_SoundFinishedCallbackImpl")
-                    | ("ScriptCore.Audio", "Audio_SetEventModifiersImpl")
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_CreateHostMySimInvite"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_AcceptSendMeYourSimInvite"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_ExportContentImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_ExportLotImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_ExportHouseholdImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_ImportLotContentsImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_StoreLotContentsImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_ExportLotContentsToExportBinImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_ImportHouseholdContentsImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_StoreHouseholdContentsImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_ImportInventoryImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_StoreInventoryImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_SaveCustomSim"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_SaveTravelSim"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_ImportSimDescriptionImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_GetImportedSimResourceKeys"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_GetPackageNameImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_GetImportsFolderImpl"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_GetFirstFilename"
-                    )
-                    | (
-                        "ScriptCore.DownloadContent",
-                        "DownloadContent_GetNextFilename"
-                    )
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_ShareHolidayGreetingCard"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetBlazeLoginToken"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetLoginToken"
-                    )
-                    | ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetRegCode")
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetPassportInviteeName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetPassportMessageText"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetPassportSimName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetGiftPostGiftHALId"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetGiftPostGiftName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetGiftPostImageKey"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetGiftPostObjectParams"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetWallPostAuthor"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetWallPostText"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetSystemWallPostAuthor"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetSystemWallPostText"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetCommentAuthor"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetCommentText"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetRankMessageKey"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetRankDescription"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetEarnedBadgeName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetEarnedBadgeDescription"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetEarnedBadgeStartDate"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetEarnedBadgeEndDate"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetEarnedBadgeCategories"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetEarnedBadgeID"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetBadgeName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetBadgeDescription"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetBadgeStartDate"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetBadgeEndDate"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetBadgeCategories"
-                    )
-                    | ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetBadgeID")
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetBadgeStoreID"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_FriendsGetCrossroadsDesc"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_FriendsGetCrossroadsName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_FriendsGetPersona"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_FriendsGetSearchResultCrossroadsName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetEntitlementName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfileName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfilePersona"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfileMyStatus"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfileCrossroadsDesc"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetLatestStatusUpdateText"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfileBadgeName"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfileBadgeDesc"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfileBadgeStartDate"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfileBadgeNameIndex"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfileBadgeDescIndex"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_GetProfileBadgeStartDateIndex"
-                    )
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_RegisterPromptForCredentialsCallback"
-                    )
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_RegisterPromptForShareCredentialsCallback"
-                    )
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_RegisterMemoryUploadStatusChangedCallback"
-                    )
-                    | (
-                        "ScriptCore.SocialFeatures",
-                        "SocialFeaturesHost_RegisterSocialFeaturesCallback"
-                    )
-                    | ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetUserID")
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_GetPersonaName"
-                    )
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_GetBlazeServerURL"
-                    )
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_GetCrossroadsServerURL"
-                    )
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_GetSims3ServiceUnreachableTitle"
-                    )
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_GetSims3ServiceUnreachableMsg"
-                    )
-                    | (
-                        "ScriptCore.OnlineFeatures",
-                        "OnlineFeaturesHost_GetCookieValueByKey"
-                    )
-                    | ("ScriptCore.CommandSystem", "Command_RegisterCommandImpl")
-                    | ("ScriptCore.CommandSystem", "Command_GetCommandListImpl")
-                    | ("ScriptCore.CommandSystem", "Command_GetCommandHelpImpl")
-                    | ("ScriptCore.Simulator", "Simulator_EnableYieldAnalysis")
-                    | ("ScriptCore.Simulator", "Simulator_CreateObjectImpl")
-                    | ("ScriptCore.CacheManager", "CacheManager_ReadCachedData")
-                    | ("ScriptCore.CacheManager", "CacheManager_WriteCachedData")
-                    | (
-                        "ScriptCore.Simulator",
-                        "Simulator_GetAllSimulationObjectKeysImpl"
-                    )
-                    | (
-                        "ScriptCore.Simulator",
-                        "Simulator_AppendToScriptErrorFileImpl"
-                    )
-                    | ("ScriptCore.CASUtils", "CASUtils_GetColorInfoBytesImpl")
-                    | ("ScriptCore.DeviceConfig", "DeviceConfig_GetResolutionList")
-                    | (
-                        "ScriptCore.CTProductModularObject",
-                        "CTProductModularObject_GetResourceKeysImpl"
-                    )
-                    | (
-                        "ScriptCore.UserToolUtils",
-                        "UserToolUtils_GetObjectProductPresetIdListImpl"
-                            | "UserToolUtils_GetProductListImpl"
-                            | "UserToolUtils_GetProductSetImpl"
-                            | "UserToolUtils_GetDeckProductListByTypeImpl"
-                            | "UserToolUtils_GetRoofProductListImpl"
-                            | "UserToolUtils_GetTerrainProductListByCategoryImpl"
-                            | "UserToolUtils_GetWallPatternPresetListByTypeImpl"
-                            | "UserToolUtils_GetFloorPatternPresetListByTypeImpl"
-                            | "UserToolUtils_GetWallPatternProductListByTypeImpl"
-                            | "UserToolUtils_GetFloorPatternProductListByTypeImpl"
-                            | "UserToolUtils_GetObjectProductListFilteredImpl"
-                    )
-                    | (
-                        "ScriptCore.Route",
-                        "Route_GetObjectsToIgnoreForRoute"
-                            | "Route_GetObjectsToIgnoreForRouteEndTurn"
-                            | "Route_BeginFollowingRouteAnimationSpecMult"
-                            | "Route_UpdateRouteAnimationSpecMult"
-                            | "Route_InsertCustomPathAtIndex"
-                            | "Route_SetLockKeys"
-                            | "Route_FindObstaclesForSimAlongRoute"
-                    )
-                    | (
-                        "ScriptCore.StreamHost",
-                        "StreamHost_CreateFromBuffer"
-                            | "StreamHost_ToArray"
-                            | "StreamHost_ReadByteArray"
-                            | "StreamHost_WriteByteArray"
-                            | "StreamHost_ReadCharArrayUTF8"
-                            | "StreamHost_WriteCharArrayUTF8"
-                    )
-                    | (
-                        "ScriptCore.World",
-                        "World_GetDoorRoomsImpl"
-                            | "World_GetConnectedRoomsImpl"
-                            | "World_GetInsideRoomsAtLevelImpl"
-                            | "World_GetTilesWithFloorFeaturesImpl"
-                            | "World_GetAllPondIds"
-                            | "World_FindPlacesOnRoad"
-                            | "World_FindPondRepresentativePositions"
-                            | "World_GetRainPuddlesOnLotImpl"
-                            | "World_ObjectGetFootprintNameHashes"
-                            | "World_ObjectFootprintContainsPoints"
-                            | "World_TestObjectPlacementPE"
-                            | "World_TestObjectPlacementPQE"
-                            | "World_TestObjectPlacementPQEI"
-                    )
-                    | (
-                        "ScriptCore.Slots",
-                        "Slots_GetRoutingSlotNamesImpl"
-                            | "Slots_GetContainmentSlotNamesImpl"
-                            | "Slots_GetChildrenImpl"
-                    )
-                    | ("ScriptCore.CASUtils", "CASUtils_ExtractHairColorImpl")
-                    | ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetBoneDeltaImpl")
-                    | (
-                        "ScriptCore.CASUtils",
-                        "CASUtils_SimBuilderSetPartCompositorImpl"
-                    )
-                    | ("ScriptCore.CASUtils", "CASUtils_ExtractTattooDimensions")
-                    | ("ScriptCore.CASUtils", "CASUtils_InjectTattooDimensions")
-                    | ("ScriptCore.CASUtils", "CASUtils_ExtractTattooColors")
-                    | ("ScriptCore.CASUtils", "CASUtils_InjectTattooColors")
-                    | ("ScriptCore.CASUtils", "CASUtils_ExtractEnabledLayerIndices")
-                    | ("ScriptCore.CASUtils", "CASUtils_ExtractEyebrowColorImpl")
-                    | (
-                        "ScriptCore.CASUtils",
-                        "CASUtils_DesignPresetReplaceHairColorsImpl"
-                    )
-                    | (
-                        "ScriptCore.RouteManager",
-                        "RouteManager_FootprintSetLockKeys"
-                    )
-            )
-        })
+        self.variant_string_result || self.original_abi_body().is_some()
     }
 
     fn new(row: Import, trace: bool) -> Result<Self, String> {
@@ -5035,7 +4450,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         .collect::<Vec<_>>()
         .join(", ");
     let body = if import.requires_abi_alias() && symbol == import.row.entry_point {
-        import.original_array_body()
+        import.original_abi_body()
     } else {
         import.native_body
     };
@@ -5289,6 +4704,37 @@ mod tests {
             ],
             "error": null
         })
+    }
+
+    #[test]
+    fn object_creation_uses_the_allocator_of_each_caller_only_after_validation() {
+        let entry = "Simulator_CreateObjectImpl";
+        let mut row = import(0x0600_0001, "Sims3Common.dll", entry, "u64");
+        row["assembly"] = json!("ScriptCore");
+        row["class"] = json!("ScriptCore.Simulator");
+        row["arguments"] = json!([
+            {"name": "instance", "kind": "u64"},
+            {"name": "group", "kind": "u32"},
+            {"name": "type", "kind": "u32"},
+            {"name": "data", "kind": "ptr"}
+        ]);
+        let emit = |row: &Value| generate_stubs(&json!([row]).to_string());
+        let generated = emit(&row).unwrap();
+        assert_eq!(generated.aliases.len(), 1);
+        let alias = format!("#[export_name = {:?}]", generated.aliases[0].symbol);
+        let (original, managed) = generated.rust_source.split_once(&alias).unwrap();
+        assert!(original.contains("object_factory::create_from_array("));
+        assert!(!original.contains("object_factory::create_from_buffer("));
+        assert!(managed.contains("object_factory::create_from_buffer("));
+        assert!(!managed.contains("object_factory::create_from_array("));
+
+        row["arguments"][3]["kind"] = json!("u32");
+        assert!(emit(&row).is_err());
+        row["arguments"][3]["kind"] = json!("ptr");
+        row["assembly"] = json!("Fixture");
+        let foreign = emit(&row).unwrap();
+        assert!(foreign.aliases.is_empty());
+        assert!(!foreign.rust_source.contains("object_factory::"));
     }
 
     #[test]
