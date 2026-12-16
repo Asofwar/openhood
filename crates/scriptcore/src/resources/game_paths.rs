@@ -79,7 +79,7 @@ mod tests {
         let packages = mods.join("Packages");
         fs::create_dir_all(&packages)?;
         fs::create_dir_all(game.join("GameData"))?;
-        let mut block = vec![0u8; 79];
+        let mut block = [0u8; 79];
         block[0] = 1;
         block[69] = 1;
         for (name, kind, len) in [

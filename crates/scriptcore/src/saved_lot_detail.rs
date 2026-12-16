@@ -114,6 +114,20 @@ fn apply_priority(lot_id: u64, priority: u32) {
     }
 }
 
+pub(crate) fn status(lot_id: u64, flags: u32, after: u64) -> Poll {
+    match MONITOR.read() {
+        Ok(current) => match current.as_ref() {
+            Some(Handler::Basic(query)) => Poll {
+                status: query(lot_id, flags),
+                after: 0,
+            },
+            Some(Handler::Scene(query)) => query(lot_id, flags, after),
+            None => Poll::base(Status::Absent),
+        },
+        Err(_) => Poll::base(Status::Failed),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,19 +144,5 @@ mod tests {
         assert_eq!(pending.set(false), BTreeMap::from([(5, 4), (17, 0)]));
         assert!(pending.set(false).is_empty());
         assert!(!pending.defer(17, 3));
-    }
-}
-
-pub(crate) fn status(lot_id: u64, flags: u32, after: u64) -> Poll {
-    match MONITOR.read() {
-        Ok(current) => match current.as_ref() {
-            Some(Handler::Basic(query)) => Poll {
-                status: query(lot_id, flags),
-                after: 0,
-            },
-            Some(Handler::Scene(query)) => query(lot_id, flags, after),
-            None => Poll::base(Status::Absent),
-        },
-        Err(_) => Poll::base(Status::Failed),
     }
 }

@@ -128,7 +128,7 @@ mod tests {
     use super::*;
     #[test]
     fn frame_copy_rejects_invalid_dimensions_and_owns_the_pixel_data() {
-        let mut source = vec![7; 24];
+        let mut source = [7; 24];
         // SAFETY: the source holds the claimed length and remains live here.
         let frame = unsafe { copy(3, 2, source.as_ptr(), source.len()) }.unwrap();
         source.fill(0);
