@@ -6,6 +6,11 @@ use super::{
     READERS,
 };
 
+#[cfg(native_stubs)]
+mod edit;
+#[cfg(native_stubs)]
+pub(crate) use edit::set_object_transform;
+
 fn facing([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
     use crate::route_search::radial::normalize;
     use oh_world::native_objects::slot_rotation;
@@ -43,42 +48,13 @@ fn pose_changed(reader: &mut Reader, guid: u64) {
 
 #[cfg(native_stubs)]
 pub(crate) fn set_object_forward(guid: u64, direction: [f32; 3]) {
-    let Ok(mut readers) = READERS.lock() else {
-        return;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return;
-    };
-    let Some(handle) = reader.world.handle_for_guid(guid) else {
-        return;
-    };
-    let Some(state) = reader.world.get(handle) else {
-        return;
-    };
-    if state.transform.is_none() {
-        return;
-    }
-    let has_location = state.location.is_some();
-    let applied = facing(direction).and_then(|rotation| {
-        if reader.dynamic.contains_key(&guid) {
-            let changed = reader.world.set_dynamic_rotation(handle, rotation)?;
-            if has_location {
-                reader.world.set_dynamic_location_flags(handle, 0x10);
-            }
-            return Some(changed);
-        }
-        reader.world.set_saved_rotation(guid, rotation)
-    });
-    match applied {
-        Some(true) => {
-            reindex(reader, guid);
-            pose_changed(reader, guid);
-        }
-        Some(false) => {}
-        None => record_unimplemented_in(reader, "Objects_SetForward"),
-    }
+    edit::rotate(guid, facing(direction), "Objects_SetForward")
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn set_object_rotation(guid: u64, angle: f32) {
+    edit::rotate(guid, Some(super::y_rotation(angle)), "Objects_SetRotation")
+}
 #[cfg(native_stubs)]
 pub(super) fn set_position(
     reader: &mut Reader,
@@ -92,6 +68,9 @@ pub(super) fn set_position(
     }
     if !requested.into_iter().all(f32::is_finite) {
         return None;
+    }
+    if state.transform?.parent.is_some() {
+        return edit::position(reader, guid, requested);
     }
     let current = state.world_transform()?;
     let position = current.translated_position(requested);
@@ -331,6 +310,68 @@ mod tests {
         assert!(facing([0.; 3]).is_none());
         assert!(facing([0., 1., 0.]).is_none());
         assert!(facing([f32::NAN, 0., 1.]).is_none());
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn matrix_edits_are_atomic_and_keep_the_existing_slot() -> anyhow::Result<()> {
+        use super::super::*;
+        use oh_world::native_objects::NativeParent;
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let link = NativeParent {
+            guid: 1,
+            slot_hash: 4,
+            flags: [1, 0],
+        };
+        let mut root = body(1, [5., 1., 9.]);
+        root.spatial.slots = true;
+        let mut child = body(2, [0.; 3]);
+        child.transform.as_mut().unwrap().parent = Some(link);
+        let frame = [[1., 0., 0., 0.], [0., 1., 0., 2.], [0., 0., 1., 0.]];
+        let world = NativeObjects::from_saved_with_slots([root, child], [((1, 4), frame)])?;
+        let mounted =
+            SavedNativeReader::mount(world, [], Vec::new(), 23, Vec::new(), HashMap::new(), None)?;
+        let pack = |x: f32, y: f32, z: f32| {
+            let rows = [
+                [-1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., -1., 0.],
+                [x, y, z, 1.],
+            ];
+            let bytes = rows
+                .into_iter()
+                .flatten()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>();
+            <[u8; 64]>::try_from(bytes).unwrap()
+        };
+        let close = |a: [f32; 3], b: [f32; 3]| {
+            for (x, y) in a.into_iter().zip(b) {
+                assert!((x - y).abs() < 1.0e-5, "{a:?} != {b:?}")
+            }
+        };
+        set_object_transform(2, pack(9., 6., 12.));
+        close(object_position(2), [9., 6., 12.]);
+        close(object_forward(2), [0., 0., -1.]);
+        assert_eq!(parent_id(2), 1);
+        assert_eq!(with_object(2, |o| o.location.unwrap().flags), Some(0));
+        set_object_transform(1, pack(10., 1., 9.));
+        close(object_position(2), [6., 6., 6.]);
+        set_object_rotation(2, 0.);
+        close(object_forward(2), [0., 0., 1.]);
+        close(object_position(2), [6., 6., 6.]);
+        set_object_position(2, [3., 4., 5.]);
+        close(object_position(2), [3., 4., 5.]);
+        close(object_forward(2), [0., 0., 1.]);
+        assert_eq!(
+            with_object(2, |o| o.transform.unwrap().parent),
+            Some(Some(link))
+        );
+        assert_eq!(with_object(2, |o| o.location.unwrap().flags), Some(0x10));
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
     }
 
     #[cfg(native_stubs)]

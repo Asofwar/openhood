@@ -317,7 +317,7 @@ pub(crate) mod map_tag;
 #[cfg(any(native_stubs, test))]
 mod motion;
 #[cfg(native_stubs)]
-pub(crate) use motion::set_object_forward;
+pub(crate) use motion::{set_object_forward, set_object_rotation, set_object_transform};
 #[cfg(any(native_stubs, test))]
 pub(crate) mod outside_lot;
 #[cfg(native_stubs)]
@@ -4776,39 +4776,6 @@ pub(crate) fn set_object_position(guid: u64, position: [f32; 3]) {
     };
     if motion::set_position(reader, guid, handle, position).is_none() {
         record_unimplemented_in(reader, "Objects_SetPosition");
-    }
-}
-
-/// `Objects_SetRotation`: the Location flag `0x10` is set and the Transform
-/// turns to the Y rotation by `angle`, unless within its tolerance. The
-/// Location update that follows rewrites only the stored angle for an
-/// object whose position did not change, and a lot re-files the object's
-/// cells, which OpenHood derives when asked. Saved objects and objects with
-/// a parent are not supported.
-#[cfg(native_stubs)]
-pub(crate) fn set_object_rotation(guid: u64, angle: f32) {
-    let Ok(mut readers) = READERS.lock() else {
-        return;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return;
-    };
-    let Some(handle) = reader.world.handle_for_guid(guid) else {
-        return;
-    };
-    let rotation = y_rotation(angle);
-    let supported = reader
-        .dynamic
-        .get(&guid)
-        .is_some_and(|dynamic| dynamic.has_transform)
-        && reader.world.set_dynamic_location_flags(handle, 0x10);
-    match supported
-        .then(|| reader.world.set_dynamic_rotation(handle, rotation))
-        .flatten()
-    {
-        Some(true) => motion::reindex(reader, guid),
-        Some(false) => {}
-        None => record_unimplemented_in(reader, "Objects_SetRotation"),
     }
 }
 

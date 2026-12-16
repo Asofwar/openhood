@@ -11,6 +11,7 @@ use oh_dbpf::Tgi;
 
 pub mod appearance;
 pub mod attachment;
+mod edit;
 pub mod effect;
 mod motion;
 mod rigid;
