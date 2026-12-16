@@ -5,6 +5,7 @@ use crate::saved_camera::{
 use super::{record_initialization_stub, record_unimplemented_in, Reader, READERS};
 use std::sync::OnceLock;
 
+pub(crate) mod controller;
 pub(crate) mod map;
 pub(crate) mod shake;
 pub(super) mod transition;
@@ -161,6 +162,11 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
         return false;
     }
     let eye = std::array::from_fn(|axis| target[axis] + (camera.eye[axis] - camera.target[axis]));
+    if reader.camera_controls.stairs
+        && travel::step_follow(reader, camera, SavedCameraView { eye, target })
+    {
+        return false;
+    }
     if !apply_pose(reader, eye, target) {
         record_unimplemented_in(reader, "Camera_EnableObjectFollow");
         return true;

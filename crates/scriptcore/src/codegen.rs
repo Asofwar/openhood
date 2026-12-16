@@ -653,6 +653,12 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CameraController", "Camera_SetControllerType") => (Scalar("i8"), &[Scalar("u32")], "crate::saved_native_reader::camera::controller::select(_arg0)"),
+            ("ScriptCore.CameraController", "Camera_SetGameEntryMode") => (Scalar("i8"), &[Scalar("i8")], "crate::saved_native_reader::camera::controller::entry(_arg0)"),
+            ("ScriptCore.CameraController", "Camera_SetTutorialMode") => (Scalar("i8"), &[Scalar("i8")], "crate::saved_native_reader::camera::controller::tutorial(_arg0)"),
+            ("ScriptCore.CameraController", "Camera_SetOnStairs") => (Void, &[Scalar("i8")], "crate::saved_native_reader::camera::controller::stairs(_arg0);"),
+            ("ScriptCore.CameraController", "Camera_EnableNHoodPlopMode") => (Void, &[], "crate::saved_native_reader::camera::controller::plop(true);"),
+            ("ScriptCore.CameraController", "Camera_DisableNHoodPlopMode") => (Void, &[], "crate::saved_native_reader::camera::controller::plop(false);"),
             ("ScriptCore.CameraController", "Camera_RequestLerpToPositionAndTarget") => (Void, &[AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("f32"), Scalar("i8")], "crate::saved_native_reader::camera::travel::request(Some(crate::native::read_vector3(_arg0.0)), crate::native::read_vector3(_arg1.0), _arg2, _arg3 != 0);"),
             ("ScriptCore.CameraController", "Camera_RequestLerpToTarget") => (Void, &[AbiKind::Aggregate(12), Scalar("f32"), Scalar("i8")], "crate::saved_native_reader::camera::travel::request(None, crate::native::read_vector3(_arg0.0), _arg1, _arg2 != 0);"),
             ("ScriptCore.CameraController", "Camera_FinishTimeLerp") => (Void, &[], "crate::saved_native_reader::camera::travel::finish();"),

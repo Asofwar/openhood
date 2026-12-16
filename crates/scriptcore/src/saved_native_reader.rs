@@ -160,6 +160,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     camera_controller_type: u32,
     #[cfg(native_stubs)]
+    camera_controls: camera::controller::State,
+    #[cfg(native_stubs)]
     camera_follow: Option<camera::ObjectFollow>,
     /// Last distinct world point sent to the cutaway controller.
     #[cfg(native_stubs)]
@@ -668,6 +670,8 @@ impl SavedNativeReader {
             camera_visibility: camera::Visibility::load(),
             #[cfg(native_stubs)]
             camera_controller_type: camera::MAIN_CONTROLLER,
+            #[cfg(native_stubs)]
+            camera_controls: camera::controller::State::default(),
             #[cfg(native_stubs)]
             camera_follow: None,
             #[cfg(native_stubs)]
@@ -3486,10 +3490,7 @@ pub(crate) fn process_sound_completions() {
             for grid in reader.floor_features.values_mut() {
                 grid.advance_marks(seconds);
             }
-            target_lost = camera::update_follow(reader);
-            let moved = camera::travel::advance(reader, seconds);
-            zoom_event = camera::map::advance(reader, seconds).or(moved);
-            camera::shake::advance(reader, seconds);
+            (target_lost, zoom_event) = camera::controller::advance(reader, seconds);
             swarm::attachment::refresh(reader);
             let global = reader.global_object_group;
             let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());

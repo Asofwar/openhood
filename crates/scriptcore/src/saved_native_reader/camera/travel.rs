@@ -123,7 +123,13 @@ fn clamp_view(
         return None;
     }
     let map = distance + 2. > t[52];
-    let zoom = if map { t[52] } else { distance.min(t[51]) };
+    let zoom = if reader.camera_controls.plop {
+        distance.min(t[52])
+    } else if map {
+        t[52]
+    } else {
+        distance.min(t[51])
+    };
     for i in 0..3 {
         view.eye[i] = view.target[i] - (view.target[i] - view.eye[i]) * (zoom / distance);
     }
@@ -145,6 +151,30 @@ fn clamp_view(
         view.target[1] += correction;
     }
     Some(map)
+}
+
+pub(super) fn step_follow(reader: &mut Reader, from: SavedCameraView, to: SavedCameraView) -> bool {
+    let Some(&duration) = reader.camera_tuning.get(&0).and_then(|t| t.values.get(93)) else {
+        return false;
+    };
+    if !duration.is_finite() || duration <= 0. {
+        return false;
+    }
+    if reader.camera_travel.is_some_and(|p| {
+        [0, 2]
+            .into_iter()
+            .all(|i| (p.to.target[i] - to.target[i]).abs() <= 1. / 65536.)
+    }) {
+        return true;
+    }
+    reader.camera_travel = Some(Travel {
+        from,
+        to,
+        duration,
+        elapsed: 0.,
+        lift: None,
+    });
+    true
 }
 
 pub(crate) fn request(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool) {
