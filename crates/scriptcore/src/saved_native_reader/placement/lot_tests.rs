@@ -821,6 +821,65 @@ fn placement_pqi_tests_the_supplied_pose_and_only_skips_matching_guids() {
 
 #[test]
 #[allow(unsafe_code)]
+fn automation_placement_borrows_exclusions_and_keeps_success_outputs() {
+    use crate::native::safearray;
+    use crate::saved_native_reader::{footprints::ObjectFootprint, placement_pqi};
+    use std::{
+        ffi::c_void,
+        ptr::{addr_of_mut, null_mut},
+    };
+
+    with_lot(|_| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let Some(ObjectFootprint::Loaded(obstacle)) = reader.footprints.get_mut(&8) else {
+                unreachable!()
+            };
+            assert!(obstacle.enable(3, true));
+        }
+        let point = [1.5_f32, 5., 0.5];
+        let rotation = [0_f32, 0., 0., 1.];
+        let mut count = u32::MAX;
+        let mut kinds = null_mut::<c_void>();
+        let mut owners = null_mut::<c_void>();
+        let n = addr_of_mut!(count).cast();
+        let k = addr_of_mut!(kinds).cast();
+        let o = addr_of_mut!(owners).cast();
+        // SAFETY: all three output slots stay initialized and live until the
+        // final call, and the caller releases each surviving descriptor.
+        let test = |ignored| unsafe {
+            placement_pqi::diagnose_automation(
+                "World_TestObjectPlacementPQEI",
+                7,
+                0,
+                ignored,
+                point.as_ptr().cast(),
+                rotation.as_ptr().cast(),
+                placement_pqi::errors::Outputs::new(1, n, k, o, false),
+            )
+        };
+        assert_eq!(test(null_mut()), 0);
+        assert_eq!(count, 1);
+        let previous = (kinds, owners);
+        let ignored = safearray::allocate(&[8_u64]).unwrap();
+        count = 42;
+        assert_eq!(test(ignored), 1);
+        assert_eq!(count, 42);
+        assert_eq!((kinds, owners), previous);
+        unsafe {
+            assert_eq!(safearray::read::<u64>(kinds), Some(Some(vec![0x11])));
+            assert_eq!(safearray::read::<u64>(owners), Some(Some(vec![8])));
+            assert_eq!(safearray::read::<u64>(ignored), Some(Some(vec![8])));
+            for descriptor in [kinds, owners, ignored] {
+                safearray::destroy(descriptor);
+            }
+        }
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
 fn placement_pqi_checks_the_supplied_outline_without_searching_for_a_clear_tile() {
     use crate::saved_native_reader::placement_pqi;
     use std::ptr::null;
