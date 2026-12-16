@@ -128,6 +128,22 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustStringReturns(module, "ScriptCore.SocialFeatures", 2,
+                    "SocialFeaturesHost_GetRankMessageKey",
+                    "SocialFeaturesHost_GetRankDescription",
+                    "SocialFeaturesHost_GetEarnedBadgeName",
+                    "SocialFeaturesHost_GetEarnedBadgeDescription",
+                    "SocialFeaturesHost_GetEarnedBadgeStartDate",
+                    "SocialFeaturesHost_GetEarnedBadgeEndDate",
+                    "SocialFeaturesHost_GetEarnedBadgeCategories",
+                    "SocialFeaturesHost_GetEarnedBadgeID",
+                    "SocialFeaturesHost_GetBadgeName",
+                    "SocialFeaturesHost_GetBadgeDescription",
+                    "SocialFeaturesHost_GetBadgeStartDate",
+                    "SocialFeaturesHost_GetBadgeEndDate",
+                    "SocialFeaturesHost_GetBadgeCategories",
+                    "SocialFeaturesHost_GetBadgeID",
+                    "SocialFeaturesHost_GetBadgeStoreID");
                 AdjustStringReturns(module, "ScriptCore.SocialFeatures", 3,
                     "SocialFeaturesHost_FriendsGetCrossroadsDesc",
                     "SocialFeaturesHost_FriendsGetCrossroadsName",

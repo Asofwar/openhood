@@ -1,5 +1,6 @@
 //! Per-session social records. Identity and data come from the application.
 //! No endpoint, credentials or account data are kept on disk by this module.
+pub(crate) mod badges;
 pub(crate) mod friends;
 use crate::online::{self, events};
 use serde::Deserialize;
@@ -56,6 +57,13 @@ struct Badge {
     description: Option<String>,
     image: Key,
     start: [i32; 6],
+    end: [i32; 6],
+    gray: Key,
+    store: Option<String>,
+    categories: Option<String>,
+    points: u32,
+    medal: u32,
+    earned_at: [u32; 5],
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -96,6 +104,10 @@ struct Profile {
     latest: Option<String>,
     image: Option<Key>,
     badges: Vec<Badge>,
+    rank: badges::Rank,
+    earned: Vec<Badge>,
+    earned_start: Option<u32>,
+    earned_total: u32,
     privacy: Privacy,
     friends: Vec<Friend>,
     friends_changed: bool,
@@ -111,6 +123,7 @@ struct Snapshot {
     profiles: BTreeMap<i64, Profile>,
     products: BTreeMap<u32, Product>,
     server_time: [u32; 5],
+    listings: badges::Listings,
     search: Vec<friends::ResultRow>,
     search_count: Option<u32>,
     #[serde(skip)]
