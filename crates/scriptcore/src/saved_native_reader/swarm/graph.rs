@@ -72,6 +72,9 @@ struct Occurrence {
     scales: [f32; 3],
     /// The emitter that continues this emitter's dead particles.
     link: Option<usize>,
+    /// Descriptor alternatives in a state group, including state zero.
+    states: Vec<CommandTarget>,
+    accepts_parameters: bool,
     child: Child,
 }
 
@@ -183,6 +186,7 @@ impl Graph {
             effect.flags & 0x40 != 0,
             &[],
             &effect.lod_distances,
+            result.accepts_parameters(),
         )?;
         Ok(result)
     }
@@ -197,6 +201,7 @@ impl Graph {
         force_hard_stop: bool,
         parents: &[Gate],
         distances: &[f32],
+        accepts_parameters: bool,
     ) -> Result<()> {
         let distances = lod_distances(distances);
         ensure!(
@@ -208,6 +213,7 @@ impl Graph {
         let distances: Arc<[f32]> = distances.into();
         // The emitter whose deaths the next linked emitter receives.
         let mut chain: Option<usize> = None;
+        let mut state_group: Option<usize> = None;
         for command in commands {
             let placement = &command.placement;
             let [min, max] = placement.options;
@@ -216,6 +222,25 @@ impl Graph {
                 None if min > 1 || max < 3 => anyhow::bail!("unresolved Swarm graphics quality"),
                 _ => {}
             }
+            let state = placement.flags & 8 != 0;
+            let last = placement.flags & 16 != 0;
+            if let Some(first) = state_group {
+                if state {
+                    let slots = &mut self.occurrences[first].states;
+                    ensure!(
+                        std::mem::discriminant(&slots[0])
+                            == std::mem::discriminant(&command.target),
+                        "mixed command types in a Swarm state group"
+                    );
+                    slots.push(command.target);
+                    if last {
+                        state_group = None;
+                    }
+                    continue;
+                }
+                state_group = None;
+            }
+            let receives = accepts_parameters && placement.flags & 32 == 0;
             if !matches!(command.target, CommandTarget::Particle(_)) {
                 chain = None;
             }
@@ -270,6 +295,7 @@ impl Graph {
                         force_hard_stop || node.flags & 0x40 != 0,
                         &gates,
                         &node.lod_distances,
+                        receives && node.flags & (1 << 8) == 0,
                     )?;
                     continue;
                 }
@@ -323,6 +349,9 @@ impl Graph {
                     ))
                 }
             };
+            if state && !last {
+                state_group = Some(self.occurrences.len());
+            }
             self.occurrences.push(Occurrence {
                 parent: frame,
                 force_hard_stop,
@@ -330,6 +359,12 @@ impl Graph {
                 selected: false,
                 scales: [1.; 3],
                 link: None,
+                states: if state {
+                    vec![command.target]
+                } else {
+                    Vec::new()
+                },
+                accepts_parameters: receives,
                 child,
             });
         }
@@ -391,6 +426,51 @@ impl Graph {
 
     pub(super) fn accepts_parameters(&self) -> bool {
         self.source.effect.flags & (1 << 8) == 0
+    }
+
+    pub(super) fn float_parameter(&mut self, id: i32, values: &[f32]) {
+        for occurrence in &mut self.occurrences {
+            if !occurrence.accepts_parameters {
+                continue;
+            }
+            match &mut occurrence.child {
+                Child::Particles(e) => e.floats(id, values),
+                Child::Meta(m) => m.floats(id, values),
+                Child::Ribbon(trail) => trail.floats(id, values),
+                Child::Sound { .. } | Child::Sequence(_) => {}
+            }
+        }
+    }
+
+    pub(super) fn integer_parameter(&mut self, id: i32, values: &[i32]) {
+        for occurrence in &mut self.occurrences {
+            if !occurrence.accepts_parameters {
+                continue;
+            }
+            if id == 3 {
+                let Some(state) = values
+                    .first()
+                    .and_then(|v| usize::try_from(*v).ok())
+                    .and_then(|v| occurrence.states.get(v))
+                else {
+                    continue;
+                };
+                let hard = values.get(1).is_some_and(|v| *v != 0);
+                match (&mut occurrence.child, state) {
+                    (Child::Particles(e), CommandTarget::Particle(index)) => e.set_state(*index),
+                    (Child::Meta(m), CommandTarget::Metaparticle(index)) => {
+                        m.set_state(*index, hard)
+                    }
+                    _ => {}
+                }
+            } else {
+                match &mut occurrence.child {
+                    Child::Particles(e) => e.integers(id, values),
+                    Child::Meta(m) => m.integers(id, values),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Whether any occurrence still emits, plays or shows something.
@@ -569,7 +649,7 @@ const PLACEMENT_UNREAD: u32 = 1;
 
 fn ensure_neutral_modifiers(p: &ComponentPlacement) -> Result<()> {
     ensure!(
-        p.flags & !PLACEMENT_UNREAD == 0
+        p.flags & !(PLACEMENT_UNREAD | 32) == 0
             && p.app_flags_mask == 0
             && p.selection_group == 0
             && p.time_scale == 1.

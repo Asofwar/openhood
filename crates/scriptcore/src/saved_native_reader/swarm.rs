@@ -15,6 +15,7 @@ mod graph;
 #[cfg(test)]
 mod installed_slots;
 mod meta;
+pub(crate) mod parameters;
 mod ribbon;
 mod sequence;
 mod surface;
@@ -115,17 +116,7 @@ pub(crate) fn set_frame(guid: u64, position: [f32; 3], forward: [f32; 3], up: [f
 }
 
 pub(crate) fn set_color_scale(guid: u64, scale: [f32; 3]) -> i8 {
-    let Ok(mut readers) = READERS.lock() else {
-        return 0;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return 0;
-    };
-    if reader.world.set_effect_color_scale(guid, scale).is_some() {
-        return 1;
-    }
-    mark_unrestored(reader, guid, "Swarm_SetEffectColorScale");
-    0
+    parameters::color_scale(guid, scale)
 }
 
 pub(crate) fn set_pick_overrider(guid: u64, target: u64) -> i8 {
@@ -169,6 +160,9 @@ pub(crate) fn set_auto_destroy(guid: u64, enabled: bool) {
         mark_unrestored(reader, guid, "Swarm_SetAutoDestroy");
         return;
     };
+    if let Some(block) = reader.particle_scene.parameters.get_mut(&guid) {
+        block.stop_on_hide = enabled;
+    }
     if let Some(instance) = reader.particle_scene.instances.get_mut(&guid) {
         instance.sync_auto_destroy(effect, &mut reader.sounds);
     }
@@ -235,7 +229,13 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
                     if pending.is_some() {
                         instance.attachment = pending;
                     }
-                    instance.sync_auto_destroy(effect, &mut reader.sounds);
+                    let stop_on_hide = effect.auto_destroy
+                        || reader
+                            .particle_scene
+                            .parameters
+                            .get(&guid)
+                            .is_some_and(|p| p.stop_on_hide);
+                    instance.sync_hide_latch(effect, stop_on_hide, &mut reader.sounds);
                 }
             }
             if let Err(error) = result {
@@ -267,8 +267,17 @@ struct Instance {
 
 impl Instance {
     fn sync_auto_destroy(&mut self, effect: &Effect, mixer: &mut oh_audio::ObjectSounds) {
+        self.sync_hide_latch(effect, effect.auto_destroy, mixer);
+    }
+
+    fn sync_hide_latch(
+        &mut self,
+        effect: &Effect,
+        latch: bool,
+        mixer: &mut oh_audio::ObjectSounds,
+    ) {
         self.apply_visibility(effect, mixer);
-        if effect.auto_destroy && self.runtime.accepts_parameters() {
+        if latch && self.runtime.accepts_parameters() {
             // Parameter 5 latches on the visual even if the component is later reset.
             self.stop_on_hide = Some(effect.hide_events());
             if effect.hidden {
@@ -298,6 +307,7 @@ pub(super) struct Scene {
     view: Option<graph::View>,
     instances: BTreeMap<u64, Instance>,
     textures: BTreeMap<u64, textures::Overrides>,
+    parameters: BTreeMap<u64, parameters::Block>,
     failed_starts: HashMap<u64, String>,
     sources: Sources,
     buildings: HashMap<u64, Option<Arc<surface::Building>>>,
@@ -410,7 +420,10 @@ impl Scene {
                 {
                     use graph::Host;
                     let source = host.effect(name)?.context("missing Swarm effect")?;
-                    let runtime = graph::Graph::new(source, &mut host)?;
+                    let mut runtime = graph::Graph::new(source, &mut host)?;
+                    if let Some(block) = self.parameters.get(&guid) {
+                        block.apply(&mut runtime);
+                    }
                     slot.insert(Instance {
                         runtime,
                         attachment: None,
@@ -486,6 +499,7 @@ impl Scene {
         }
         self.failed_starts.remove(&guid);
         self.textures.remove(&guid);
+        self.parameters.remove(&guid);
     }
 
     pub(super) fn advance(
@@ -530,6 +544,7 @@ impl Scene {
             let keep = instance.detached.is_none() || instance.runtime.is_live();
             if !keep {
                 self.textures.remove(&guid);
+                self.parameters.remove(&guid);
             }
             keep
         });

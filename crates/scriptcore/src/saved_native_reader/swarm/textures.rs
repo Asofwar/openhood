@@ -56,6 +56,23 @@ pub(super) struct Overrides {
 type Reference = (u64, i32, u32);
 
 impl Overrides {
+    pub(super) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(super) fn set_words(&mut self, words: &[i32]) {
+        let refs: Vec<_> = words
+            .chunks_exact(4)
+            .map(|record| {
+                let key = u64::from(record[0] as u32) | (u64::from(record[1] as u32) << 32);
+                (key, record[2], record[3] as u32)
+            })
+            .collect();
+        if !refs.is_empty() {
+            self.update(&refs);
+        }
+    }
+
     pub(super) fn start(&mut self) {
         let mut active = self.textures.clone();
         active.extend(
@@ -218,6 +235,14 @@ mod tests {
     fn key(state: &Overrides, set: u8) -> Option<(u64, u32)> {
         let image = state.lookup(set)?;
         Some((image.layer.key.instance, image.layer.key.group))
+    }
+
+    #[test]
+    fn signed_texture_words_reassemble_two_complete_resource_keys() {
+        let mut state = Overrides::default();
+        state.set_words(&[-2, -3, 2, -4, 9, 2, 4, 3]);
+        assert_eq!(key(&state, 2), Some((0xffff_fffd_ffff_fffe, 0xffff_fffc)));
+        assert_eq!(key(&state, 4), Some((0x2_0000_0009, 3)));
     }
 
     #[test]

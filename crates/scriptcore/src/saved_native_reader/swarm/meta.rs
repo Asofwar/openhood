@@ -59,10 +59,6 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
         m.flags & !SUPPORTED
     );
     ensure!(
-        m.flags & ATTRACTOR == 0 || m.flags & ATTRACTOR_ORIGIN != 0,
-        "unsupported metaparticle attractor without an origin"
-    );
-    ensure!(
         m.align_mode != 1 && m.align_mode <= 4,
         "unsupported metaparticle alignment {}",
         m.align_mode
@@ -115,7 +111,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
         "invalid metaparticle rate"
     );
     ensure!(
-        placement.flags == 0
+        placement.flags & !(8 | 16 | 32) == 0
             && placement.app_flags_mask == 0
             && placement.selection_group == 0
             && placement.time_scale == 1.
@@ -305,6 +301,9 @@ impl Child {
 pub(super) struct Meta {
     effect: Arc<ParticleEffect>,
     index: usize,
+    controls: super::parameters::Controls,
+    states: std::collections::VecDeque<usize>,
+    state_now: Option<usize>,
     /// The placement's emit, size and alpha multipliers.
     scales: [f32; 3],
     component: Option<Arc<LoadedParticleEffect>>,
@@ -358,6 +357,9 @@ impl Meta {
             ],
             effect,
             index,
+            controls: Default::default(),
+            states: Default::default(),
+            state_now: None,
             component,
             death,
             surface_deaths,
@@ -381,6 +383,63 @@ impl Meta {
 
     fn desc(&self) -> &Metaparticle {
         &self.effect.metaparticles[self.index]
+    }
+
+    pub(super) fn floats(&mut self, id: i32, values: &[f32]) {
+        if matches!(id, 0 | 2..=6 | 10 | 11) {
+            self.controls.floats(id, values, 0);
+        } else {
+            for child in self.particles.iter_mut().filter_map(|p| p.child.as_mut()) {
+                child.graph.float_parameter(id, values);
+            }
+        }
+    }
+
+    pub(super) fn integers(&mut self, id: i32, values: &[i32]) {
+        // The metaparticle carries the model ID, independent of the child's selector.
+        if id == 0 {
+            self.controls
+                .integers(id, &values[..values.len().min(1)], 0);
+        } else {
+            self.controls.integers(id, values, 0);
+        }
+        for child in self.particles.iter_mut().filter_map(|p| p.child.as_mut()) {
+            child.graph.integer_parameter(id, values);
+        }
+    }
+
+    pub(super) fn set_state(&mut self, index: usize, hard: bool) {
+        if hard {
+            self.state_now = Some(index);
+        } else {
+            self.states.push_back(index);
+        }
+    }
+
+    fn select_state(&mut self, host: &mut dyn Host) -> Result<()> {
+        let next = self.state_now.take().or_else(|| self.states.pop_front());
+        let Some(index) = next.filter(|&i| i != self.index) else {
+            return Ok(());
+        };
+        let row = self
+            .effect
+            .metaparticles
+            .get(index)
+            .context("invalid metaparticle state")?;
+        let component = super::graph::resolve(host, &row.component)?;
+        let death = super::graph::resolve(host, &row.death_component)?;
+        let surface_deaths = row
+            .environment
+            .surfaces
+            .iter()
+            .map(|s| super::graph::resolve(host, &s.death_effect))
+            .collect::<Result<_>>()?;
+        self.index = index;
+        self.component = component;
+        self.death = death;
+        self.surface_deaths = surface_deaths;
+        self.surfaces = None;
+        Ok(())
     }
 
     /// Starts a fresh emission cycle with the zero argument used by scripts.
@@ -437,6 +496,7 @@ impl Meta {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
+        self.select_state(host)?;
         if !self.active {
             return Ok(());
         }
@@ -451,11 +511,14 @@ impl Meta {
             }
         }
         let [lod_emit, lod_size, lod_alpha] = frame.lod;
-        self.emit = self.scales[0] * lod_emit;
-        self.size = self.scales[1] * lod_size;
-        self.alpha = self.scales[2] * lod_alpha;
+        self.emit = self.scales[0] * lod_emit * self.controls.emit;
+        self.size = self.scales[1] * lod_size * self.controls.size;
+        self.alpha = self.scales[2] * lod_alpha * self.controls.alpha;
         if m.flags & ATTRACTOR_ORIGIN != 0 {
             self.attractor = transform_point(&frame.local, m.attractor_origin);
+        } else if let Some([x, y, z]) = self.controls.attractor {
+            let [ox, oy, oz] = frame.pose.map(|row| row[3]);
+            self.attractor = [x + ox, y - oz, z - oy];
         }
         // Gravity and wind are zero in every accepted row.
         self.force = m.directional_force;
@@ -565,7 +628,12 @@ impl Meta {
                         return Ok(false);
                     }
                     let t = (distance / m.attractor.range).min(1.);
-                    let strength = sample(&m.attractor.strength, t, 0.);
+                    let weight = if m.flags & ATTRACTOR_ORIGIN != 0 {
+                        1.
+                    } else {
+                        self.controls.weight.unwrap_or_default()
+                    };
+                    let strength = sample(&m.attractor.strength, t, 0.) * weight;
                     for axis in 0..3 {
                         f[axis] += delta[axis] / distance * strength;
                     }
@@ -605,7 +673,7 @@ impl Meta {
     ) -> Result<Particle> {
         let effect = self.effect.clone();
         let m = &effect.metaparticles[self.index];
-        let lifetime = rng.uniform(m.emit.lifetime);
+        let lifetime = rng.uniform(m.emit.lifetime) * self.controls.life;
         let [lo, hi] = m.emit.volume;
         let mut position = match m.emit.torus_width {
             Some(width) if width >= 0. => torus(lo, hi, width, rng),
@@ -613,7 +681,7 @@ impl Meta {
             _ => box_sample(lo, hi, rng),
         };
         let direction = box_sample(m.emit.direction[0], m.emit.direction[1], rng);
-        let speed = rng.uniform(m.emit.speed);
+        let speed = rng.uniform(m.emit.speed) * self.controls.speed;
         let squared = direction.iter().map(|v| v * v).sum::<f32>();
         let mut velocity = if squared > 0. {
             direction.map(|v| v * (speed / squared.sqrt()))
@@ -650,6 +718,12 @@ impl Meta {
         let child = match &self.component {
             Some(source) => {
                 let mut graph = Graph::new(source.clone(), host)?;
+                if let Some(model) = self.controls.model {
+                    graph.integer_parameter(0, &[model as i32]);
+                }
+                if let Some(first) = self.controls.first_frame {
+                    graph.integer_parameter(2, &[i32::from(first)]);
+                }
                 let pose = child_pose(frame.pose, &placed(position));
                 graph.start(mixer, Some(pose), rng)?;
                 Some(Child { graph, pose })
@@ -858,7 +932,7 @@ impl Meta {
                 self.kill_all(frame, rng, mixer, host)?;
             }
             let age = ((self.phase - f64::from(self.cycle)) * period) as f32;
-            if m.emit.lifetime[1] > age {
+            if m.emit.lifetime[1] * self.controls.life > age {
                 for _ in 0..count {
                     self.birth(age, frame, rng, mixer, host)?;
                 }
@@ -944,8 +1018,9 @@ impl Meta {
                 child.graph.set_particle_pose(frame.pose, transform);
                 let alpha = sample(&m.alpha, phase, 1.) * self.alpha * particle.alpha;
                 let color = sample_color(&m.color, phase);
-                let rgb: [f32; 3] =
-                    std::array::from_fn(|i| (color[i] * particle.color[i]).clamp(0., 1.));
+                let rgb: [f32; 3] = std::array::from_fn(|i| {
+                    (color[i] * particle.color[i] * self.controls.color[i]).clamp(0., 1.)
+                });
                 child.graph.set_tint([rgb[0], rgb[1], rgb[2], alpha]);
             }
             child.advance(dt, view, rng, mixer, host)?;

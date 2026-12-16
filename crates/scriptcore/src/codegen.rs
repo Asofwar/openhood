@@ -173,6 +173,8 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.VisualEffect", "Swarm_SetFloatParams")
+                    | ("ScriptCore.VisualEffect", "Swarm_SetIntParams")
                     | (
                         "ScriptCore.UserToolUtils",
                         "UserToolUtils_GetFeaturedCASItemsListFilteredImpl"
@@ -747,6 +749,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.VisualEffect", "Swarm_SetEffectColor") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)], "crate::saved_native_reader::swarm::parameters::color(_arg0, crate::native::read_vector3(_arg1.0))"),
+            ("ScriptCore.VisualEffect", "Swarm_SetEffectLifeScale") => (Scalar("i8"), &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::swarm::parameters::life(_arg0, _arg1)"),
+            ("ScriptCore.VisualEffect", "Swarm_SetEffectModelOverride") => (Scalar("i8"), &[Scalar("u64"), Scalar("i32"), Scalar("i32")], "crate::saved_native_reader::swarm::parameters::model(_arg0, _arg1, _arg2)"),
+            ("ScriptCore.VisualEffect", "Swarm_SetFloatParams") => (Scalar("i8"), &[Scalar("u64"), Scalar("i32"), Pointer], "crate::saved_native_reader::swarm::parameters::floats(_arg0, _arg1, unsafe { crate::native::float_array(_arg2) })"),
+            ("ScriptCore.VisualEffect", "Swarm_SetIntParams") => (Scalar("i8"), &[Scalar("u64"), Scalar("i32"), Pointer], "crate::saved_native_reader::swarm::parameters::integers(_arg0, _arg1, unsafe { crate::native::route_rooms(_arg2) })"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_FeaturedItemGenericImpl") => (Pointer, &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer, Pointer, Pointer], "unsafe { crate::online::storefront::generic(_arg0, _arg1, _arg2, [_arg3, _arg4, _arg5, _arg6, _arg8]) }"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetFeaturedCASItemsListFilteredImpl") => (Pointer, &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i32")], "crate::online::storefront::list(crate::storefront::List::Cas { part: _arg0, outfits: _arg1, age_gender: _arg2, limit: _arg3, hat: _arg4 as u8 != 0 })"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetFeaturedItemsListFilteredImpl") => (Pointer, &[Scalar("u32"), Scalar("u32"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::online::storefront::list(crate::storefront::List::Filtered { include: crate::storefront::Categories { buy: _arg0, build: _arg1, functions: [_arg2, _arg3], room_types: _arg4, rooms: _arg6 }, excluded_types: _arg5, excluded_rooms: _arg7 })"),

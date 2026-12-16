@@ -79,7 +79,7 @@ pub(super) const LINK: u32 = 1 << 1;
 pub(super) const LINK_END: u32 = 1 << 2;
 /// Placement bits this runtime accepts. Bit 3 is authored on many emitters
 /// and has no effect on the emitter itself.
-const PLACEMENT_FLAGS: u32 = LINK | LINK_END | (1 << 3);
+const PLACEMENT_FLAGS: u32 = LINK | LINK_END | (1 << 3) | (1 << 4) | (1 << 5);
 
 /// Rejects authored features that this runtime does not reproduce.
 pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Result<()> {
@@ -183,6 +183,10 @@ pub(super) struct Particle {
 pub(super) struct Emitter {
     effect: Arc<ParticleEffect>,
     index: usize,
+    controls: super::parameters::Controls,
+    pending_state: Option<usize>,
+    /// One-shot per-particle writes are consumed when the frame and RNG are available.
+    edits: Vec<(i32, Box<[f32]>)>,
     /// The placement's emit, size and alpha multipliers.
     scales: [f32; 3],
     active: bool,
@@ -249,6 +253,9 @@ impl Emitter {
             ],
             effect,
             index,
+            controls: Default::default(),
+            pending_state: None,
+            edits: Vec::new(),
             active: false,
             stopping: false,
             phase: 0.,
@@ -284,6 +291,45 @@ impl Emitter {
 
     fn desc(&self) -> &ParticleRecord {
         &self.effect.emitters[self.index]
+    }
+
+    pub(super) fn floats(&mut self, id: i32, values: &[f32]) {
+        let set = self.desc().override_set;
+        if matches!(id, 7 | 14) && values.len() >= 3 {
+            self.edits.retain(|(kind, _)| *kind != id);
+            self.edits.push((id, values.into()));
+        } else {
+            self.controls.floats(id, values, set);
+        }
+    }
+
+    pub(super) fn integers(&mut self, id: i32, values: &[i32]) {
+        let set = self.desc().override_set;
+        self.controls.integers(id, values, set);
+    }
+
+    pub(super) fn set_state(&mut self, index: usize) {
+        self.pending_state = Some(index);
+    }
+
+    fn apply_edits(&mut self, frame: &Frame, view: View, rng: &mut ParticleRandom) -> Result<()> {
+        for (id, values) in std::mem::take(&mut self.edits) {
+            let count = values.len() / 3;
+            let excess = self.particles.len().saturating_sub(count);
+            self.particles.drain(..excess);
+            while self.particles.len() < count {
+                self.particles.push(self.spawn(frame, view, rng)?);
+            }
+            // Swarm's list starts at the newest particle.
+            for (p, xyz) in self.particles.iter_mut().rev().zip(values.chunks_exact(3)) {
+                if id == 7 {
+                    p.color.copy_from_slice(xyz);
+                } else {
+                    p.position.copy_from_slice(xyz);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Script starts pass a zero argument, resetting the cycle and choosing the initial delay.
@@ -347,7 +393,7 @@ impl Emitter {
     pub(super) fn receive(&mut self, particles: Vec<Particle>, rng: &mut ParticleRandom) {
         for mut particle in particles {
             particle.age = 0.;
-            particle.lifetime = rng.uniform(self.desc().lifetime);
+            particle.lifetime = rng.uniform(self.desc().lifetime) * self.controls.life;
             if !self.active {
                 self.start(rng);
             }
@@ -366,6 +412,21 @@ impl Emitter {
         host: &mut dyn Host,
     ) -> Result<()> {
         self.frame = Some(*frame);
+        if let Some(index) = self.pending_state.take().filter(|&i| i != self.index) {
+            let row = self
+                .effect
+                .emitters
+                .get(index)
+                .ok_or_else(|| anyhow::anyhow!("invalid Swarm particle state"))?;
+            self.surface_deaths = row
+                .environment
+                .surfaces
+                .iter()
+                .map(|s| resolve(host, &s.death_effect))
+                .collect::<Result<_>>()?;
+            self.surfaces = None;
+            self.index = index;
+        }
         if self.active {
             self.update(dt, frame, view, rng, host)?;
         }
@@ -409,9 +470,9 @@ impl Emitter {
         };
         let (_, scale) = split(&frame.local);
         let [lod_emit, lod_size, lod_alpha] = frame.lod;
-        self.emit = self.scales[0] * lod_emit;
-        let size = self.scales[1] * lod_size;
-        self.alpha = self.scales[2] * lod_alpha;
+        self.emit = self.scales[0] * lod_emit * self.controls.emit;
+        let size = self.scales[1] * lod_size * self.controls.size;
+        self.alpha = self.scales[2] * lod_alpha * self.controls.alpha;
         (self.birth_size, self.draw_size) = if e.flags & LIVE_SIZE != 0 {
             (1., size)
         } else {
@@ -423,6 +484,13 @@ impl Emitter {
         if e.flags & ATTRACTOR_ORIGIN != 0 {
             self.attractor = transform_point(&frame.local, e.attractor_origin);
             self.attractor_weight = 1.;
+        } else {
+            if let Some(location) = self.controls.attractor {
+                self.attractor = location;
+            }
+            if let Some(weight) = self.controls.weight {
+                self.attractor_weight = weight;
+            }
         }
         self.clock += f64::from(dt);
         // World gravity and wind are zero in every accepted row.
@@ -433,6 +501,7 @@ impl Emitter {
         if e.flags & SURFACES != 0 && self.surfaces.is_none() {
             self.surfaces = Some(Surfaces::resolve(frame, &e.environment.surfaces, host)?);
         }
+        self.apply_edits(frame, view, rng)?;
         let mut index = self.particles.len();
         while index > 0 {
             index -= 1;
@@ -695,7 +764,7 @@ impl Emitter {
                 self.kill_all();
             }
             let age = ((self.phase - f64::from(self.cycle)) * period) as f32;
-            if e.lifetime[1] > age {
+            if e.lifetime[1] * self.controls.life > age {
                 for _ in 0..count {
                     self.birth(age, [0.; 3], frame, view, rng)?;
                 }
@@ -742,8 +811,8 @@ impl Emitter {
     /// Samples the initial state of a newly emitted particle.
     fn spawn(&self, frame: &Frame, view: View, rng: &mut ParticleRandom) -> Result<Particle> {
         let e = self.desc();
-        let lifetime = rng.uniform(e.lifetime);
-        let mut frame_index = e.first_frame;
+        let lifetime = rng.uniform(e.lifetime) * self.controls.life;
+        let mut frame_index = self.controls.first_frame.unwrap_or(e.first_frame);
         if e.frame_random > 0 {
             let pick = (rng.unit() * f64::from(e.frame_random)) as u32;
             let step = if e.frame_count > 0 {
@@ -779,7 +848,7 @@ impl Emitter {
                 box_sample(lo, hi, rng)
             };
             let direction = box_sample(e.emit_direction[0], e.emit_direction[1], rng);
-            speed = rng.uniform(e.emit_speed);
+            speed = rng.uniform(e.emit_speed) * self.controls.speed;
             let squared = direction.iter().map(|v| v * v).sum::<f32>();
             particle.velocity = if squared > 0. {
                 direction.map(|v| v * (speed / squared.sqrt()))
@@ -847,7 +916,7 @@ impl Emitter {
         let e = &self.effect.emitters[self.index];
         let model = e.flags & MODEL_PARTICLES != 0;
         let texture = if model {
-            particle_model(e.draw.primary)
+            particle_model(self.controls.model.unwrap_or(e.draw.primary))
         } else {
             source
                 .textures
@@ -867,9 +936,9 @@ impl Emitter {
             let color = sample_color(&e.color, t);
             let alpha = sample(&e.alpha, t, 1.) * particle.alpha * self.alpha;
             let rgba = [
-                color[0] * particle.color[0] * tint[0],
-                color[1] * particle.color[1] * tint[1],
-                color[2] * particle.color[2] * tint[2],
+                color[0] * particle.color[0] * tint[0] * self.controls.color[0],
+                color[1] * particle.color[1] * tint[1] * self.controls.color[1],
+                color[2] * particle.color[2] * tint[2] * self.controls.color[2],
                 (alpha * tint[3]).clamp(0., 1.),
             ];
             let turns = e.rotation_offset + particle.rotation * sample(&e.rotation, t, 0.);
@@ -1553,6 +1622,89 @@ mod tests {
             out.push((e.particles.len(), e.is_active()));
         }
         Ok(out)
+    }
+
+    #[test]
+    fn visual_parameters_are_per_emitter_and_reach_model_draws() -> Result<()> {
+        let mut r = row(MAINTAIN | MODEL_PARTICLES);
+        r.emitter.rate = vec![0.];
+        r.emitter.override_set = 4;
+        let shared = effect(vec![r]);
+        let mut e = Emitter::new(shared.clone(), 0, &placement(), &mut TestHost::default())?;
+        let source = Arc::new(LoadedParticleEffect {
+            effect: shared.clone(),
+            textures: Default::default(),
+        });
+        e.floats(3, &[0.5]);
+        e.floats(2, &[9., 2., 2., 4.]);
+        e.floats(5, &[0.75]);
+        e.floats(6, &[0.5, 1., 0.25]);
+        e.floats(7, &[0.5, 0.25, 1.]);
+        e.integers(0, &[-2, 4]);
+        e.integers(0, &[99, 2]);
+        e.start(&mut ParticleRandom::new(1));
+        run(&mut e, &[0.1])?;
+        assert_eq!(e.particles.len(), 1);
+        assert_eq!(e.particles[0].lifetime, 5.);
+        let mut draws = Vec::new();
+        e.visit(&source, [1.; 4], &mut |_, p| {
+            draws.push((p.texture, p.size, p.rgba))
+        });
+        assert_eq!(
+            draws,
+            [(
+                particle_model(u64::MAX - 1),
+                [2.; 2],
+                [0.25, 0.25, 0.25, 0.75]
+            )]
+        );
+        assert_eq!(shared.emitters[0].draw.primary, 7);
+        e.floats(3, &[2.]);
+        e.floats(7, &[1., 0., 0., 0., 1., 0.]);
+        run(&mut e, &[0.1])?;
+        assert_eq!(e.particles.len(), 2);
+        assert_eq!(e.particles[0].lifetime, 5.);
+        assert_eq!(e.particles[1].lifetime, 20.);
+        assert_eq!(e.particles[1].color, [1., 0., 0.]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_state_group_changes_one_emitter_in_place() -> Result<()> {
+        let mut effect = effect_with(Vec::new(), Vec::new());
+        let mut alternate = row(MAINTAIN);
+        alternate.emitter.rate = vec![2.];
+        effect.emitters = vec![row(MAINTAIN), alternate];
+        effect.commands = [8, 8 | 16]
+            .into_iter()
+            .enumerate()
+            .map(|(index, flags)| VisualCommand {
+                placement: ComponentPlacement {
+                    flags,
+                    lod: [1, 2],
+                    options: [1, 3],
+                    ..placement()
+                },
+                target: CommandTarget::Particle(index),
+            })
+            .collect();
+        let mut host = TestHost::default();
+        let mut graph = Graph::new(
+            Arc::new(LoadedParticleEffect {
+                effect: Arc::new(effect),
+                textures: Default::default(),
+            }),
+            &mut host,
+        )?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        graph.integer_parameter(3, &[1, 1]);
+        graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+        graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(graph.particle_counts(), [2]);
+        graph.integer_parameter(3, &[0, 1]);
+        graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(graph.particle_counts(), [10]);
+        Ok(())
     }
 
     #[test]

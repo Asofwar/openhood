@@ -297,6 +297,9 @@ namespace OpenHood.Compat
                 for (int i = 1; i <= 2; ++i)
                     AdjustArrayParameter(module, "ScriptCore.World", "World_ObjectDesigner_CreateDesignPresetThumbnailImpl", 3, i,
                         "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
+                AdjustFloatArrayParameter(module, "ScriptCore.VisualEffect", "Swarm_SetFloatParams", 3, 2);
+                AdjustArrayParameter(module, "ScriptCore.VisualEffect", "Swarm_SetIntParams", 3, 2,
+                    "System.Int32[]", VariantType.None, typeof(RouteRoomMarshaler));
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
                 for (int i = 1; i <= 4; ++i)
                     AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_Shake", 5, i);

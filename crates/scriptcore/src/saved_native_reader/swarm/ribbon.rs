@@ -88,6 +88,7 @@ impl History {
 pub(super) struct Trail {
     effect: Arc<ParticleEffect>,
     index: usize,
+    controls: super::parameters::Controls,
     history: History,
     active: bool,
     lifetime: Option<f32>,
@@ -124,7 +125,7 @@ impl Trail {
             "invalid ribbon length or lifetime"
         );
         ensure!(
-            placement.flags == 0
+            placement.flags & !(8 | 16 | 32) == 0
                 && placement.app_flags_mask == 0
                 && placement.selection_group == 0
                 && placement.time_scale == 1.
@@ -135,6 +136,7 @@ impl Trail {
         Ok(Self {
             effect,
             index,
+            controls: Default::default(),
             history: History::default(),
             active: false,
             lifetime: None,
@@ -146,6 +148,14 @@ impl Trail {
             forward: [0.; 3],
             lod: [1.; 3],
         })
+    }
+
+    pub(super) fn floats(&mut self, id: i32, values: &[f32]) {
+        match (id, values) {
+            (2, [scale, ..]) => self.controls.size = *scale,
+            (5 | 6, _) => self.controls.floats(id, values, 0),
+            _ => {}
+        }
     }
 
     pub(super) fn start(&mut self, rng: &mut ParticleRandom) {
@@ -207,8 +217,12 @@ impl Trail {
         let row = &self.effect.ribbons[self.index];
         let phase = self.age / lifetime;
         let color = sample_color(&row.color, phase);
-        let alpha = self.alpha * self.lod[2] * tint[3] * sample(&row.alpha, phase, 1.);
-        let scale = split(&self.owner).1 * self.size * self.lod[1];
+        let alpha = self.alpha
+            * self.lod[2]
+            * tint[3]
+            * sample(&row.alpha, phase, 1.)
+            * self.controls.alpha;
+        let scale = split(&self.owner).1 * self.size * self.lod[1] * self.controls.size;
         let center = |i| transform_point(&self.owner, self.history.sample(i).center);
         let points = self
             .history
@@ -244,7 +258,10 @@ impl Trail {
             let length_color = sample_color(&row.length_color, t);
             let mut rgba = [0.; 4];
             for channel in 0..3 {
-                rgba[channel] = tint[channel] * color[channel] * length_color[channel];
+                rgba[channel] = tint[channel]
+                    * color[channel]
+                    * length_color[channel]
+                    * self.controls.color[channel];
             }
             rgba[3] = alpha
                 * self.history.sample(i).alpha
