@@ -16,6 +16,9 @@ use crate::design::{
     native, read_data, world, EMPTY,
 };
 
+mod floor;
+pub(crate) use floor::apply_floor;
+
 #[derive(Clone)]
 struct Finish {
     product: Tgi,
@@ -422,11 +425,19 @@ pub(crate) fn apply_blueprint(faces: Vec<BlueprintFace>) -> Option<FinishChange>
                 entry.insert(material)
             }
         };
-        for target in source.targets {
-            painted.insert(target, material.clone());
+        if kind == 2 {
+            // The blueprint supplies each triangular sector explicitly.
+            painted.insert(source.target, material.clone());
+        } else {
+            for target in source.targets {
+                painted.insert(target, material.clone());
+            }
         }
     }
-    let lot = owner?;
+    install(owner?, painted)
+}
+
+fn install(lot: u64, painted: Map) -> Option<FinishChange> {
     if painted.is_empty() {
         return None;
     }
