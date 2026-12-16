@@ -1,18 +1,18 @@
 # Aurora Skies на другом ПК
 
-**[Срез нативной части от 16 декабря](native-20261216.md)**. Ветка `wip/aurora/197-native-handoff` включает задачи 01–18 и 25–196. Инструментальные изменения 19 и ветки 20–24 в неё не входят. В [контрольной ветке 15 декабря](https://github.com/Asofwar/openhood/tree/wip/aurora/resume-20261215) сохранены счётчики окна 19 и код до 35.
+**[Срез нативной части от 16 декабря](native-20261216.md)**. Ветка `wip/aurora/217-native-handoff` включает задачи 01–18 и 25–216. Инструментальные изменения 19 и ветки 20–24 в неё не входят. В [контрольной ветке 15 декабря](https://github.com/Asofwar/openhood/tree/wip/aurora/resume-20261215) сохранены счётчики окна 19 и код до 35.
 
 ## Как забрать исходники
 
 Windows x64, PowerShell 7, Git. Выберите свободное имя каталога. В среде с RTK добавьте `rtk proxy` перед каждым вызовом Git.
 
 ```powershell
-git clone --branch wip/aurora/197-native-handoff https://github.com/Asofwar/openhood.git OpenHood-Resume
+git clone --branch wip/aurora/217-native-handoff https://github.com/Asofwar/openhood.git OpenHood-Resume
 if ($LASTEXITCODE) { throw 'Клонирование прервано' }
 Set-Location -LiteralPath ./OpenHood-Resume
 git status --short --branch
 git branch --remotes --list 'origin/wip/aurora/*'
-git merge-base --is-ancestor 97f85c3b4b4810f2fffa948833d1538042534ec1 HEAD
+git merge-base --is-ancestor 3e500693deaa582eb11d6be20e2821fb4e2aed7a HEAD
 if ($LASTEXITCODE) { throw 'Проверьте ветку и историю загрузки' }
 ```
 
