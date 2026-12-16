@@ -255,6 +255,10 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     lot_state: HashMap<u64, lot_state::Lot>,
     #[cfg(native_stubs)]
+    hand: lot_state::hand::Hand,
+    #[cfg(native_stubs)]
+    object_tuning: lot_state::tuning::Data,
+    #[cfg(native_stubs)]
     discovery: crate::route_search::swim::Discovery,
     #[cfg(native_stubs)]
     map_tag_lots: HashMap<u64, map_tag::Bounds>,
@@ -756,6 +760,10 @@ impl SavedNativeReader {
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
             #[cfg(native_stubs)]
             lot_state: HashMap::new(),
+            #[cfg(native_stubs)]
+            hand: Default::default(),
+            #[cfg(native_stubs)]
+            object_tuning: Default::default(),
             #[cfg(native_stubs)]
             discovery: Default::default(),
             #[cfg(native_stubs)]
@@ -2540,6 +2548,8 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     if !reader.world.remove_dynamic(handle) {
         return None;
     }
+    reader.object_tuning.forget(guid);
+    reader.hand.forget(guid);
     queue_removal(reader, guid);
     reader.routes.followers.remove(&guid);
     reader.routes.intervals.remove(&guid);
@@ -2654,6 +2664,8 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
         reader.world.remove_saved_leaf(handle),
         "saved object has attached children"
     );
+    reader.object_tuning.forget(guid);
+    reader.hand.forget(guid);
     queue_removal(reader, guid);
     if sacs {
         release_sacs_drivers(reader, guid);
@@ -3683,6 +3695,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     }
     reader.world.queue_model_scene_exit(guid);
     reader.spatial_guids.retain(|&candidate| candidate != guid);
+    reader.object_tuning.forget(guid);
     reader.unmanaged.insert(guid, false);
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }

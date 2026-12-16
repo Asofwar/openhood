@@ -173,6 +173,8 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_GetGameObjTuningDataImpl")
+                    | ("ScriptCore.World", "World_SetGameObjTuningDataImpl")
                     | (
                         "ScriptCore.UserToolUtils",
                         "UserToolUtils_GetMoodletEffectTextIdsImpl"
@@ -675,6 +677,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_GetGameObjTuningDataImpl") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::lot_state::tuning::get(_arg0)"),
+            ("ScriptCore.World", "World_SetGameObjTuningDataImpl") => (Void, &[Scalar("u64"), Pointer], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg1, |bytes| crate::saved_native_reader::lot_state::tuning::set(_arg0, bytes)) }"),
+            ("ScriptCore.World", "World_HandToolAttach") => (Scalar("i8"), &[Scalar("u64"), Scalar("i8")], "i8::from(crate::saved_native_reader::lot_state::hand::hand_attach(_arg0, _arg1 != 0))"),
+            ("ScriptCore.World", "World_HandToolDetach") => (Scalar("u64"), &[], "crate::saved_native_reader::lot_state::hand::hand_detach()"),
+            ("ScriptCore.World", "World_HandToolShow") => (Scalar("i8"), &[], "i8::from(crate::saved_native_reader::lot_state::hand::show(true))"),
+            ("ScriptCore.World", "World_HandToolHide") => (Scalar("i8"), &[], "i8::from(crate::saved_native_reader::lot_state::hand::show(false))"),
+            ("ScriptCore.World", "World_ReplaceUndoableObjectImpl") => (Void, &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::lot_state::hand::replace(_arg0, _arg1)"),
             ("ScriptCore.World", "World_HasObjectSnowImpl") => (Scalar("i32"), &[Scalar("u64"), Scalar("i8")], "i32::from(crate::saved_native_reader::snow::object_allowed(_arg0, _arg1 != 0))"),
             ("ScriptCore.CASUtils", "CASUtils_PartDataAddDesignPresetImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16), AbiKind::WideString], "crate::resources::part_data::add(_arg0.0, unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
             ("ScriptCore.CASUtils", "CASUtils_PartDataRemoveDesignPresetImpl") => (Void, &[AbiKind::Aggregate(16), Scalar("u32")], "crate::resources::part_data::remove(_arg0.0, _arg1);"),
@@ -2877,8 +2886,7 @@ fn native_forwarder(
                 "crate::saved_native_reader::add_portal_location_variation(_arg1, [_arg2.0, _arg3.0, _arg4.0, _arg5.0].map(crate::native::read_vector3), _arg6)",
             ),
             ("ScriptCore.World", "World_HandToolGetObjectHeld") => (
-                // Only the build and buy hand tool (game mode 4) holds objects.
-                Scalar("u64"), &[], "0",
+                Scalar("u64"), &[], "crate::saved_native_reader::lot_state::hand::hand_object()",
             ),
             ("ScriptCore.RouteManager", "RouteManager_RemovePortals") => (
                 Scalar("i8"), &[Scalar("u64")],

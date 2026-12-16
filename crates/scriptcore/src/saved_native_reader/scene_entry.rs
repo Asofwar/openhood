@@ -162,6 +162,7 @@ pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
 
 pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
     visible(reader, guid)
+        && !reader.hand.hides(guid)
         && reader.cas_scene.world(guid)
         && !reader
             .world

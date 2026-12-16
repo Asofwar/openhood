@@ -2,8 +2,10 @@
 use super::READERS;
 use crate::save_handles::LotKind;
 
+pub(crate) mod hand;
 pub(crate) mod houseboat;
 pub(crate) mod land;
+pub(crate) mod tuning;
 
 #[derive(Default)]
 pub(super) struct Lot {

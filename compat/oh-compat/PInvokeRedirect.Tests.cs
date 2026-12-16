@@ -471,6 +471,25 @@ internal static class PInvokeRedirectTests
                 method.MethodReturnType.HasFieldMarshal = true;
                 world.Methods.Add(method);
             }
+            foreach (bool set in new[] { false, true })
+            {
+                var name = set ? "SetGameObjTuningData" : "GetGameObjTuningData";
+                var method = new MethodDefinition(name, Mono.Cecil.MethodAttributes.Static
+                    | Mono.Cecil.MethodAttributes.PInvokeImpl,
+                    set ? module.TypeSystem.Void : new ArrayType(module.TypeSystem.Byte));
+                method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "World_" + name + "Impl", native);
+                method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt64));
+                var shape = new SafeArrayMarshalInfo { ElementType = VariantType.UI1 };
+                if (set)
+                    method.Parameters.Add(new ParameterDefinition(new ArrayType(module.TypeSystem.Byte))
+                        { MarshalInfo = shape, HasFieldMarshal = true });
+                else
+                {
+                    method.MethodReturnType.MarshalInfo = shape;
+                    method.MethodReturnType.HasFieldMarshal = true;
+                }
+                world.Methods.Add(method);
+            }
             fixture.Write(image);
             var aliases = new StringBuilder();
             foreach (var method in world.Methods)
@@ -483,8 +502,17 @@ internal static class PInvokeRedirectTests
             {
                 foreach (var method in output.MainModule.GetType("ScriptCore.World").Methods)
                 {
+                    if (method.Name == "SetGameObjTuningData")
+                    {
+                        var input = method.Parameters[1].MarshalInfo as CustomMarshalInfo;
+                        Require(input != null && input.Cookie == "bytes"
+                            && input.ManagedType.FullName == typeof(StreamBufferMarshaler).FullName, method.Name);
+                        continue;
+                    }
                     var info = method.MethodReturnType.MarshalInfo as CustomMarshalInfo;
-                    Require(info != null && info.Cookie == (method.Name == "GetTilesWithFloorFeatures" ? "floor-tiles" : "room-ids")
+                    string cookie = method.Name == "GetGameObjTuningData" ? "stream-result"
+                        : method.Name == "GetTilesWithFloorFeatures" ? "floor-tiles" : "room-ids";
+                    Require(info != null && info.Cookie == cookie
                         && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName, method.Name);
                 }
             }

@@ -28,6 +28,7 @@ pub(super) fn lot_query_candidates(
 /// Keep a join order even when an item rejoins its saved group. Dropping
 /// the override would put it back at its original position in the list.
 pub(super) fn transfer_saved(reader: &mut Reader, guid: u64, destination: u64) {
+    reader.object_tuning.forget(guid);
     reader.manager_adds += 1;
     reader
         .joined_managers
