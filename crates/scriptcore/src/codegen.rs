@@ -253,6 +253,32 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            // Steam 1.67.2 terminates these calls at the entry point. The signature still matters.
+            ("ScriptCore.Animation", "Animation_SetMissingAnimationCallback") => (Void, &[Pointer], "{}"),
+            ("ScriptCore.ProfilerUtils", "ProfilerUtils_BeginEventImpl") => (Void, &[AbiKind::AnsiString], "{}"),
+            ("ScriptCore.ProfilerUtils", "ProfilerUtils_EndEventImpl")
+            | ("ScriptCore.DownloadContent", "DownloadContent_ShutdownImpl")
+            | ("ScriptCore.GameUtils", "GameUtils_DumpProfilerScopeAverages")
+            | ("ScriptCore.GameUtils", "GameUtils_ResetProfilerPeaks")
+            | ("ScriptCore.GameUtils", "GameUtils_ResetLoadEvents") => (Void, &[], "{}"),
+            ("ScriptCore.ProfilerUtils", "ProfilerUtils_MarkerImpl") => (Void, &[AbiKind::WideString], "{}"),
+            ("ScriptCore.ProfilerUtils", "ProfilerUtils_CounterImpl")
+            | ("ScriptCore.ProfilerUtils", "ProfilerUtils_DeltaImpl") => (Void, &[AbiKind::WideString, Scalar("i32")], "{}"),
+            ("ScriptCore.StreamHost", "StreamHost_Flush") => (Void, &[Scalar("u32")], "{}"),
+            ("ScriptCore.EATrace", "EATrace_ShouldLogImpl") => (Scalar("i8"), &[Scalar("i32"), AbiKind::WideString], "0_i8"),
+            ("ScriptCore.World", "World_ObjectDesigner_SaveCurrentPresetAsXmlImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "0_i8"),
+            ("ScriptCore.GameUtils", "GameUtils_IsCallstackProfilingEnabled") => (Scalar("i8"), &[], "0_i8"),
+            ("ScriptCore.EATrace", "EATrace_LogImpl") => (Scalar("i32"), &[Scalar("i32"), AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, Scalar("i32"), AbiKind::WideString], "0_i32"),
+            ("ScriptCore.EATrace", "EATrace_TraceImpl")
+            | ("ScriptCore.EATrace", "EATrace_FailImpl") => (Scalar("i32"), &[AbiKind::WideString, AbiKind::WideString, Scalar("i32"), AbiKind::WideString], "0_i32"),
+            ("ScriptCore.EATrace", "EATrace_WarnImpl")
+            | ("ScriptCore.EATrace", "EATrace_NotifyImpl")
+            | ("ScriptCore.EATrace", "EATrace_AssertImpl")
+            | ("ScriptCore.EATrace", "EATrace_VerifyImpl") => (Scalar("i32"), &[Scalar("i32"), AbiKind::WideString, AbiKind::WideString, Scalar("i32"), AbiKind::WideString], "0_i32"),
+            ("ScriptCore.GameUtils", "GameUtils_GetFrameNumber") => (Scalar("u32"), &[], "0_u32"),
+            ("ScriptCore.RouteManager", "RouteManager_GetSteeringObjectRadius") => (Scalar("f32"), &[Scalar("u64")], "0.0_f32"),
+            ("ScriptCore.GameUtils", "GameUtils_AddOrConfigureProfiler")
+            | ("ScriptCore.GameUtils", "GameUtils_AddOrConfigureLogReporter") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "1_i8"),
             ("ScriptCore.Slots", "Slots_AttachToSlotImpl") => (
                 Scalar("i32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u8"), Scalar("u8")],
                 "crate::slots::attach_to_slot(_arg0, _arg1, _arg2, _arg3, _arg4)",
@@ -3349,6 +3375,67 @@ mod tests {
             ],
             "error": null
         })
+    }
+
+    #[test]
+    fn retail_diagnostics_accept_only_their_verified_widths() {
+        for (class, entry, result, arguments, answer) in [
+            (
+                "EATrace",
+                "EATrace_ShouldLogImpl",
+                "i8",
+                &["i32", "wstr"][..],
+                "0_i8",
+            ),
+            (
+                "EATrace",
+                "EATrace_FailImpl",
+                "i32",
+                &["wstr", "wstr", "i32", "wstr"],
+                "0_i32",
+            ),
+            ("GameUtils", "GameUtils_GetFrameNumber", "u32", &[], "0_u32"),
+            (
+                "GameUtils",
+                "GameUtils_AddOrConfigureProfiler",
+                "i8",
+                &["wstr", "wstr"],
+                "1_i8",
+            ),
+            (
+                "ProfilerUtils",
+                "ProfilerUtils_BeginEventImpl",
+                "void",
+                &["cstr"],
+                "{}",
+            ),
+            (
+                "RouteManager",
+                "RouteManager_GetSteeringObjectRadius",
+                "f32",
+                &["u64"],
+                "0.0_f32",
+            ),
+        ] {
+            let mut row = import(0x0600_0001, "Sims3Common", entry, result);
+            row["class"] = json!(format!("ScriptCore.{class}"));
+            row["assembly"] = json!("ScriptCore");
+            row["arguments"] = Value::Array(
+                arguments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, kind)| json!({"name":format!("v{i}"),"kind":kind}))
+                    .collect(),
+            );
+            let output = generate_stubs(&json!([row.clone()]).to_string())
+                .unwrap()
+                .rust_source;
+            assert!(!output.contains("record_initialization_stub"), "{entry}");
+            assert!(!output.contains("record_unimplemented"), "{entry}");
+            assert!(output.contains(answer), "{entry}");
+            row["result"] = json!("f64");
+            assert!(generate_stubs(&json!([row]).to_string()).is_err());
+        }
     }
 
     #[test]
