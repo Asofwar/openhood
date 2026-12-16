@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod grid_text;
 #[cfg(test)]
 mod tests;
 
@@ -397,6 +398,9 @@ fn collect_windows(
             if let Some(output) = &mut items {
                 if let Some(item) = window.hud_item(registry, handle, layer, ancestors, screen) {
                     output.push(item);
+                }
+                if window.class == GRID_CLASS && !window.factory {
+                    grid_text::append(registry, handle, layer, ancestors, screen, output);
                 }
             }
         },

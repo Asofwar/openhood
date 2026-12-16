@@ -270,7 +270,7 @@ impl Control {
     }
 }
 
-fn dimensions(key: UiImageKeyV1) -> Option<Size> {
+pub(super) fn dimensions(key: UiImageKeyV1) -> Option<Size> {
     // The archive view is immutable after startup. Only installed resource
     // dimensions belong here; a saved portrait has its own request extent.
     static SIZES: Mutex<BTreeMap<Tgi, Size>> = Mutex::new(BTreeMap::new());

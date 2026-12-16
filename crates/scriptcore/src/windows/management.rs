@@ -104,6 +104,7 @@ fn destroy_children_with(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEven
             r.release_window_drawables(&mut w);
             w.properties = fields;
             r.modals.retain(|&h| h != child);
+            r.grid_text.remove(&child);
             w.layouts.clear();
             w.procedures = false;
             w.events.clear();

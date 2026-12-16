@@ -463,6 +463,27 @@ pub(crate) fn image_layers(handle: u32) -> Option<Vec<UiImageV1>> {
     Some(snapshot.position())
 }
 
+/// Measure the first component in its normal state, before stretching or
+/// tiling. An atlas contributes one frame, not the width of the entire strip.
+pub(super) fn button_size(handle: u32) -> Option<[f32; 2]> {
+    let image = {
+        let registry = lock(&WINDOWS);
+        let window = registry.windows.get(&handle)?;
+        let PropertyValue::Drawable(root) = window.properties.get(&DRAWABLE_PROPERTY)? else {
+            return None;
+        };
+        let mut control = Control::read(window);
+        control.state = 0;
+        let snapshot = registry.drawable_layers(control, root, Some(0), &|key| {
+            crate::resources::image_resource_exists(key) == Some(true)
+        });
+        snapshot.parts.into_iter().next()?.1
+    };
+    let [w, h] = controls::dimensions(image.key)?;
+    let [l, t, r, b] = image.uv;
+    Some([w * (r - l), h * (b - t)])
+}
+
 /// Hit testing must use the same atlas dimensions as the painter. Read
 /// resource dimensions only after releasing the window registry.
 pub(super) fn scrollbar_regions(

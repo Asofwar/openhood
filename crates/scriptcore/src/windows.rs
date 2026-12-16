@@ -1,10 +1,11 @@
 //! Window identity for the headless managed bootstrap.
 
+pub(crate) mod button_size;
 pub(crate) mod combo;
 mod cursor;
 mod custom;
 mod effects;
-mod grid;
+pub(crate) mod grid;
 mod hud;
 mod image_frame;
 mod images;
@@ -187,6 +188,7 @@ static SCRIPT_EVENTS: OnceLock<ScriptEventSink> = OnceLock::new();
 pub(crate) fn advance_ui_frame() {
     input::process();
     tick::process();
+    grid::cell_text::refresh_dirty(&WINDOWS, &send_to_script);
     effects::advance_ui_frame();
 }
 
@@ -689,6 +691,7 @@ struct WindowRegistry {
     factories: BTreeSet<u32>,
     /// Shared by every grid in this UI manager, including reentrant calls.
     grid_layout_depth: u8,
+    grid_text: grid::cell_text::Tables,
     cursor: cursor::Manager,
     input: input::Input,
     /// Active modal last. This is a routing stack, not window ownership.
@@ -726,6 +729,7 @@ impl WindowRegistry {
             windows: BTreeMap::from([(MAIN_WINDOW, main)]),
             factories: BTreeSet::new(),
             grid_layout_depth: 0,
+            grid_text: BTreeMap::new(),
             cursor: cursor::Manager::default(),
             input: input::Input::default(),
             modals: Vec::new(),
@@ -1157,6 +1161,7 @@ impl WindowRegistry {
             }
             if let Some(mut window) = self.windows.remove(&handle) {
                 self.modals.retain(|&h| h != handle);
+                self.grid_text.remove(&handle);
                 self.ticks.remove(&window);
                 self.release_anchor(handle);
                 self.release_window_effects(handle, &window);
@@ -1742,11 +1747,14 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                 }
                 Some(Frame::CellColors(values)) => {
                     if let Some(Frame::CellFormat { format, .. }) = frames.last_mut() {
-                        for (color, index) in format.colors.iter_mut().zip([1, 7, 5, 3]) {
-                            if let Some(value) =
-                                values.get(index).and_then(|v| number(v.trim().as_bytes()))
-                            {
-                                *color = value;
+                        for (slot, index) in [0, 6, 4, 2].into_iter().enumerate() {
+                            let color =
+                                |i: usize| values.get(i).and_then(|v| number(v.trim().as_bytes()));
+                            if let Some(value) = color(index) {
+                                format.text_colors[slot] = value;
+                            }
+                            if let Some(value) = color(index + 1) {
+                                format.colors[slot] = value;
                             }
                         }
                     }

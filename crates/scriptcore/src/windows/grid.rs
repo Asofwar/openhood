@@ -13,6 +13,8 @@ use super::{
 };
 use super::{hud::FILL_COLOR, PropertyValue};
 
+pub(crate) mod cell_text;
+
 pub(super) const GRID_FLAGS_PROPERTY: u32 = 0xeec2_b000;
 pub(super) const GRID_GUTTERS_PROPERTY: u32 = 0xeec2_b001;
 /// `CellGutter` (`+0x280`), 1 on each side from the constructor.
@@ -124,6 +126,7 @@ pub(super) struct CellFormat {
     pub(super) alignment: [i8; 2],
     /// Plain, selected, highlighted and disabled backgrounds.
     pub(super) colors: [u32; 4],
+    pub(super) text_colors: [u32; 4],
 }
 
 impl Default for CellFormat {
@@ -131,6 +134,7 @@ impl Default for CellFormat {
         Self {
             alignment: [2, 6],
             colors: [0; 4],
+            text_colors: [u32::MAX; 4],
         }
     }
 }
@@ -353,7 +357,7 @@ impl WindowRegistry {
 
     /// Slot `0x20` excludes the header row (flag 8), header column (flag
     /// `0x10`) and the grid's own bars from the cell area.
-    fn client_area(&self, grid: u32) -> Option<[f32; 4]> {
+    pub(super) fn client_area(&self, grid: u32) -> Option<[f32; 4]> {
         let window = self.grid_window(grid)?;
         let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
         let mut area = self.cell_area(grid)?;
@@ -697,6 +701,7 @@ fn clear_cell(
     select_cell(windows, events, grid, column, row, false)?;
     let (cell, inner) = {
         let mut registry = lock(windows);
+        registry.remove_cell_text(grid, (column, row));
         let state = registry.grid_mut(grid)?;
         (state.cells.remove(&(column, row)), state.inner)
     };
@@ -751,6 +756,7 @@ fn set_cell_window(
         if !registry.windows.contains_key(&window) {
             return None;
         }
+        registry.remove_cell_text(grid, (column, row));
         let state = registry.grid_mut(grid)?;
         let old = state.cells.get(&(column, row)).copied();
         if old.is_none() {
@@ -1127,6 +1133,7 @@ fn refresh_inner(
     }
     let mut placed = Some(());
     if outermost {
+        lock(windows).layout_text_cells(grid);
         // Native layout visits cell windows in object address order. OpenHood
         // uses handle order.
         let mut cells: Vec<(u32, (i32, i32))> = lock(windows)
@@ -1152,7 +1159,7 @@ fn refresh_inner(
 
 /// Slot `0xE4` matches a selected column (rule 0), row (1) or exact cell (2).
 /// Other rules select nothing.
-fn is_selected(state: &GridState, column: i32, row: i32) -> bool {
+pub(super) fn is_selected(state: &GridState, column: i32, row: i32) -> bool {
     let matches = |&(c, r): &(i32, i32)| match state.selection[0] {
         0 => c == column,
         1 => r == row,

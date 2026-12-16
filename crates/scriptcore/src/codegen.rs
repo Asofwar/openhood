@@ -718,6 +718,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UIManager", "UIManager_GridGetCellTextValueImpl") => (Pointer, &[Scalar("u32"), Scalar("i32"), Scalar("i32")], "crate::windows::grid::cell_text::get(_arg0, _arg1, _arg2)"),
+            ("ScriptCore.UIManager", "UIManager_GridSetCellTextValueImpl") => (Void, &[Scalar("u32"), Scalar("i32"), Scalar("i32"), AbiKind::WideString], "crate::windows::grid::cell_text::set(_arg0, _arg1, _arg2, unsafe { crate::native::read_string(_arg3, usize::MAX) });"),
+            ("ScriptCore.UIManager", "UIManager_ButtonAutoSizeImpl") => (Void, &[Scalar("u32")], "crate::windows::button_size::auto_size(_arg0);"),
             ("ScriptCore.World", "World_ChimneyCapObjectFromFireplaceObjectImpl") => (Scalar("u64"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::rooms::owners::chimney_cap(_arg0,_arg1)"),
             ("ScriptCore.World", "World_FireplaceObjectFromChimneyObjectImpl") => (Scalar("u64"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::rooms::owners::fireplace(_arg0,_arg1)"),
             ("ScriptCore.World", "World_GetPoolObjectIdForPoolBelowPositionImpl") => (Scalar("u64"), &[AbiKind::Aggregate(12)], "crate::saved_native_reader::rooms::owners::pool_below(crate::native::read_vector3(_arg0.0))"),
