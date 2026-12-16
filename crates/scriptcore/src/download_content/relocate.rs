@@ -52,6 +52,23 @@ pub(super) fn relocate(
     keys: impl IntoIterator<Item = Tgi>,
     out: &mut Entries,
 ) -> Option<BTreeMap<Tgi, Tgi>> {
+    relocate_inner(source, keys, out, false)
+}
+
+pub(super) fn script_keys(
+    source: &Source<'_>,
+    keys: impl IntoIterator<Item = Tgi>,
+    out: &mut Entries,
+) -> Option<BTreeMap<Tgi, Tgi>> {
+    relocate_inner(source, keys, out, true)
+}
+
+fn relocate_inner(
+    source: &Source<'_>,
+    keys: impl IntoIterator<Item = Tgi>,
+    out: &mut Entries,
+    preserve: bool,
+) -> Option<BTreeMap<Tgi, Tgi>> {
     let mut reserved = bins::scratch()
         .records
         .keys()
@@ -65,7 +82,15 @@ pub(super) fn relocate(
         if old.type_id == 0 || remapped.contains_key(&old) {
             continue;
         }
-        let key = remap::fresh(old, |key| reserved.contains(key))?;
+        let key = if preserve
+            && !reserved.contains(&old)
+            && !crate::save_resource_scope::contains(&old)
+            && !crate::resources::player_vfs().is_ok_and(|v| v.get(&old).is_some())
+        {
+            old
+        } else {
+            remap::fresh(old, |key| reserved.contains(key))?
+        };
         remapped.insert(old, key);
         reserved.insert(key);
         if let Some(bytes) = source.get(old) {

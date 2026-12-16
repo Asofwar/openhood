@@ -25,6 +25,9 @@ pub(crate) mod inventory;
 #[allow(unsafe_code)]
 pub(crate) mod launcher;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod lot_bin;
+#[cfg(native_stubs)]
 mod objects;
 mod package_info;
 #[cfg(native_stubs)]
