@@ -1,5 +1,6 @@
 //! Wall snapshots keep the server ID and the provisional ID for each record.
 //! Indices enumerate visible records. Direct IDs also resolve hidden records.
+pub(crate) mod gifts;
 use super::*;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -28,6 +29,7 @@ struct Entry {
     hidden: bool,
     broadcast: Option<bool>,
     system_gift: bool,
+    gift: Option<gifts::Gift>,
     comment_count: Option<u32>,
     comments: Vec<Entry>,
 }

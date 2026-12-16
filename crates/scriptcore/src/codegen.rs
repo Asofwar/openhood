@@ -175,6 +175,22 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetGiftPostGiftHALId"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetGiftPostGiftName"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetGiftPostImageKey"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetGiftPostObjectParams"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
                         "SocialFeaturesHost_GetWallPostAuthor"
                     )
                     | (
@@ -520,6 +536,26 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftTimeLimitElapseTimeMinutes") => (Scalar("i32"), &[], "crate::social::wall::gifts::elapsed()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumGiftsSentInTimeLimit")
+            | ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetTotalNumberGiftsSent") => (Scalar("i32"), &[], "crate::social::wall::gifts::sent()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfGiftPosts") => (Scalar("u32"), &[Scalar("i64")], "crate::social::wall::gifts::count(_arg0)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetPendingDevGiftType") => (Scalar("i32"), &[], "crate::social::wall::gifts::pending()"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_MarkGiftPostAsAccepted") => (Void, &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::accept(_arg0,_arg1);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_ResetAllGiftingValues") => (Void, &[], "crate::social::wall::gifts::reset(true);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_ResetGiftTimeLimit") => (Void, &[], "crate::social::wall::gifts::reset(false);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SetDevGiftToAccepted") => (Void, &[Scalar("i32")], "crate::social::wall::gifts::accept_pending(_arg0);"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostGiftParam") => (Scalar("i32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::parameter(_arg0,_arg1,false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostGiftType") => (Scalar("i32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::parameter(_arg0,_arg1,true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostGiftRequiredEP") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::required(_arg0,_arg1)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SendGiftPost") => (Scalar("u32"), &[Scalar("i64"), AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, Scalar("u32"), Scalar("i32"), Scalar("i32"), Scalar("i32")], "crate::social::wall::gifts::send(_arg0,[unsafe { crate::native::read_string(_arg1, usize::MAX) },unsafe { crate::native::read_string(_arg2, usize::MAX) },unsafe { crate::native::read_string(_arg3, usize::MAX) },unsafe { crate::native::read_string(_arg4, usize::MAX) },unsafe { crate::native::read_string(_arg5, usize::MAX) }],_arg6,_arg7,_arg8,_arg9)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostGiftHALId") => (Pointer, &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::text(_arg0,_arg1,crate::social::wall::gifts::Text::Hal)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostGiftName") => (Pointer, &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::text(_arg0,_arg1,crate::social::wall::gifts::Text::Name)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostImageKey") => (Pointer, &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::text(_arg0,_arg1,crate::social::wall::gifts::Text::Image)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostObjectParams") => (Pointer, &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::text(_arg0,_arg1,crate::social::wall::gifts::Text::Params)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostDefaultText") => (Scalar("i8"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::flag(_arg0,_arg1,crate::social::wall::gifts::Flag::DefaultText)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostGiftAccepted") => (Scalar("i8"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::flag(_arg0,_arg1,crate::social::wall::gifts::Flag::Accepted)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetGiftPostIsSystemGift") => (Scalar("i8"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::gifts::flag(_arg0,_arg1,crate::social::wall::gifts::Flag::System)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfWallPosts") => (Scalar("u32"), &[Scalar("i64")], "crate::social::wall::count(_arg0,false)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfSystemWallPosts") => (Scalar("u32"), &[Scalar("i64")], "crate::social::wall::count(_arg0,true)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostXroadsID") => (Scalar("i64"), &[Scalar("i64"), Scalar("u32")], "crate::social::wall::at(_arg0,_arg1,false)"),

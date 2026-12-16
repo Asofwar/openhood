@@ -127,6 +127,7 @@ struct Snapshot {
     products: BTreeMap<u32, Product>,
     server_time: [u32; 5],
     invite_minutes: Option<i64>,
+    gifting: wall::gifts::Counters,
     listings: badges::Listings,
     search: Vec<friends::ResultRow>,
     search_count: Option<u32>,
