@@ -2,6 +2,37 @@
 //! world and packs first, then the installation's loose INI directory.
 use oh_world::lot_weather::Lighting;
 
+/// The lamp may register its seed before setting a speed. Resolve the
+/// installed lamp's tuning for the interval between those two calls.
+pub(super) fn strobe_default() -> Option<f32> {
+    use quick_xml::{events::Event, Reader};
+    let name = "Sims3.Gameplay.Objects.Electronics.StrobeLight";
+    let key = oh_dbpf::Tgi {
+        type_id: oh_formats::types::XML,
+        group: 0,
+        instance: super::super::component_queries::localization_hash(
+            &name.encode_utf16().collect::<Vec<_>>(),
+        ),
+    };
+    let bytes = crate::resources::find_installed_resource(key).ok()??;
+    let mut xml = Reader::from_reader(bytes.as_ref());
+    loop {
+        match xml.read_event().ok()? {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"kDefaultDelay" => {
+                let attr = e.try_get_attribute("value").ok()??;
+                let delay = std::str::from_utf8(&attr.value)
+                    .ok()?
+                    .trim()
+                    .parse::<f32>()
+                    .ok()?;
+                return (delay.is_finite() && delay > 0.).then_some(delay);
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Transition {
     previous: Lighting,
@@ -17,9 +48,9 @@ impl Transition {
             -2 => self.target = self.saved,
             -1 => {
                 self.saved = self.previous;
-                self.target = profile.unwrap_or_default();
+                self.target = profile.unwrap_or(self.target);
             }
-            _ => self.target = profile.unwrap_or_default(),
+            _ => self.target = profile.unwrap_or(self.target),
         }
         self.progress = 0.;
     }
@@ -56,16 +87,33 @@ impl Transition {
     }
 }
 
-pub(super) fn load(index: i32) -> Option<Lighting> {
-    if index == -2 {
-        return None;
+#[derive(Default)]
+pub(super) struct Profiles([Option<String>; 3]);
+
+impl Profiles {
+    pub(super) fn load(slot: &crate::save_slot::IndexedSaveSlot) -> Self {
+        Self(
+            [
+                "LightingCommon",
+                "LightingCommon_Dumpster",
+                "LightingCommon_Rainbow",
+            ]
+            .map(|name| read_ini(slot, name)),
+        )
     }
-    let name = match crate::weather::with(|w| w.world_mode()) {
-        crate::weather::DYSTOPIA => "LightingCommon_Dumpster",
-        crate::weather::UTOPIA => "LightingCommon_Rainbow",
-        4 => "LightingCommon",
-        _ => return None,
-    };
+
+    pub(super) fn get(&self, mode: u32, index: i32) -> Option<Lighting> {
+        let source = match mode {
+            crate::weather::DYSTOPIA => 1,
+            crate::weather::UTOPIA => 2,
+            4 => 0,
+            _ => return None,
+        };
+        parse(self.0[source].as_deref()?, index)
+    }
+}
+
+fn read_ini(slot: &crate::save_slot::IndexedSaveSlot, name: &str) -> Option<String> {
     let instance = super::super::component_queries::localization_hash(
         &name.encode_utf16().collect::<Vec<_>>(),
     );
@@ -74,14 +122,22 @@ pub(super) fn load(index: i32) -> Option<Lighting> {
         group: 0,
         instance,
     };
-    let bytes = crate::object_factory::saved_or_catalog(key)
-        .ok()
-        .flatten()
+    let read = |package: &oh_dbpf::Package| {
+        let entry = package.entries().iter().find(|e| e.tgi == key)?;
+        Some(package.read(entry).ok()?.into_owned())
+    };
+    let bytes = read(slot.active_world())
+        .or_else(|| read(slot.installed_base().ok()?))
+        .or_else(|| {
+            crate::resources::find_installed_resource(key)
+                .ok()
+                .flatten()
+                .map(|v| v.into_owned())
+        })
         .or_else(|| {
             crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
-                .map(std::borrow::Cow::Owned)
         })?;
-    parse(std::str::from_utf8(&bytes).ok()?, index)
+    String::from_utf8(bytes).ok()
 }
 
 fn parse(text: &str, index: i32) -> Option<Lighting> {
@@ -128,6 +184,33 @@ fn parse(text: &str, index: i32) -> Option<Lighting> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_mode_selects_its_own_mounted_profile() {
+        let profiles =
+            Profiles([1, 2, 3].map(|value| Some(format!("[Lighting]\nAmbientProbeScale={value}"))));
+        assert!(profiles.get(0, 0).is_none());
+        assert_eq!(profiles.get(1, 0).unwrap().ambient, 2.);
+        assert_eq!(profiles.get(2, 0).unwrap().ambient, 3.);
+        assert_eq!(profiles.get(4, 0).unwrap().ambient, 1.);
+        assert!(profiles.get(4, 1).is_none());
+    }
+
+    #[test]
+    fn an_ordinary_world_keeps_its_target_when_no_variant_was_selected() {
+        let mut state = Transition::default();
+        state.set(
+            1,
+            Some(Lighting {
+                ambient: 3.,
+                ..Lighting::default()
+            }),
+        );
+        state.advance(2.5);
+        state.set(0, None);
+        state.advance(5.);
+        assert_eq!(state.current().ambient, 3.);
+    }
 
     #[test]
     fn lighting_sections_and_one_saved_interpolated_value() {

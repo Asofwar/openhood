@@ -59,6 +59,7 @@ pub struct SceneProbe {
     diffuse: Option<ExteriorDiffuse>,
     sky: Option<ExteriorSky>,
     raw_capture_color: bool,
+    diffuse_filter: [f32; 2],
 }
 
 impl SceneProbe {
@@ -144,6 +145,7 @@ impl SceneProbe {
             diffuse: None,
             sky: None,
             raw_capture_color: false,
+            diffuse_filter: diffuse_probe::STOCK_FILTER,
         })
     }
 
@@ -211,6 +213,20 @@ impl SceneProbe {
     /// Selects the unencoded color used by the native probe before presentation.
     pub fn set_raw_capture_color(&mut self, raw: bool) {
         self.raw_capture_color = raw;
+    }
+
+    /// Select saturation and grayscale intensity before quantization.
+    /// Returns true when a configured probe needs a fresh capture.
+    pub fn set_diffuse_filter(&mut self, filter: [f32; 2]) -> bool {
+        let mut next = diffuse_probe::STOCK_FILTER;
+        for (component, value) in next.iter_mut().zip(filter) {
+            if value.is_finite() && value >= 0. {
+                *component = value;
+            }
+        }
+        let changed = self.diffuse_filter != next;
+        self.diffuse_filter = next;
+        changed && self.diffuse.is_some()
     }
 
     fn capture_sky_bytes(&self) -> u64 {
@@ -305,7 +321,7 @@ impl SceneProbe {
         let pixels = pixels?;
         let diffuse = self.diffuse.as_ref().map(|state| {
             let [top, bottom] = state.dome;
-            diffuse_probe::prepare(&pixels, self.resolution, top, bottom)
+            diffuse_probe::prepare(&pixels, self.resolution, top, bottom, self.diffuse_filter)
         });
         let prepared = probe_mips::prepare(pixels, self.resolution)?;
         self.cube = Some(preview.upload_cube(device, queue, &prepared)?);
@@ -398,6 +414,9 @@ impl SceneRenderer {
             diffuse_probe: [0.; 4],
             raw_color: [u8::from(probe.raw_capture_color) as f32, 0., 0., 0.],
             sun_color: [1.; 4],
+            probe_light: [1., 0., 0., 0.],
+            lot_tint: [1., 1., 1., 0.],
+            black_light: [[0.; 4]; 2],
         };
         queue.write_buffer(
             &self.resources.lighting_buffer,

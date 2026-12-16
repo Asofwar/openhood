@@ -355,6 +355,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
     }
     if let Some(staged) = &native_reader {
         crate::saved_native_reader::camera::flight::load(staged.reader.handle(), slot);
+        crate::saved_native_reader::world_weather::load_profiles(staged.reader.handle(), slot);
         if let Err(error) = staged
             .reader
             .initialize_grid(slot.active_world(), world_identity)

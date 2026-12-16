@@ -489,6 +489,7 @@ pub(super) fn upload(
             .unwrap_or(DEFAULT_AMBIENT);
         parts.push(Some(InteriorLightmapPart {
             lightmap,
+            room: placed.room,
             ambient,
             uv_scale: placed.uv_scale,
         }));

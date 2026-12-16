@@ -481,10 +481,17 @@ impl SceneRenderer {
             raw_color: [
                 u8::from(gamma.is_some()) as f32,
                 u8::from(bloom.is_some()) as f32,
-                0.,
-                0.,
+                camera.bloom_ramp[0],
+                camera.bloom_ramp[1],
             ],
-            sun_color: Vec3::from_array(camera.sun_color()).extend(1.).to_array(),
+            sun_color: Vec3::from_array(camera.sun_color())
+                .extend(camera.fallback_sun)
+                .to_array(),
+            probe_light: Vec3::from_array(camera.probe_light)
+                .extend(u8::from(camera.area_fog) as f32)
+                .to_array(),
+            lot_tint: camera.lot_tint,
+            black_light: camera.black_light,
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),

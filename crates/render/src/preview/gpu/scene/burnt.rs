@@ -14,11 +14,14 @@ pub struct BurntVertex {
     pub position: [f32; 3],
     pub light_uv: [f32; 2],
     /// Linear ambient RGB, followed by 1 for room lighting or 0 for sunlight.
+    /// Seasonal overlays use -1 for leaves, -2 for snow, -3 for multicolor
+    /// and -4 for solid roof lights. Editor grid sectors use -5.
     pub room: [f32; 4],
 }
 
 pub struct BurntMaterial {
     stain: TextureView,
+    layers: Option<[TextureView; 2]>,
     noise: TextureView,
     detail: Sampler,
     mask: Sampler,
@@ -27,10 +30,25 @@ pub struct BurntMaterial {
 impl BurntMaterial {
     /// Both detail samplers read the stored channels directly, including the
     /// authored mip chain. In particular the noise texture is a luminance DDS.
-    pub fn from_dds(
+    pub fn from_dds(gpu: (&Device, &Queue), stain: &[u8], noise: &[u8]) -> Result<Self> {
+        Self::upload(gpu, stain, noise, None)
+    }
+
+    /// Falling leaves have three authored coverage stages, sampled with a
+    /// shared mask. Keep a single set of the textures across density updates.
+    pub fn from_leaves(
+        gpu: (&Device, &Queue),
+        [thin, middle, dense]: [&[u8]; 3],
+        noise: &[u8],
+    ) -> Result<Self> {
+        Self::upload(gpu, thin, noise, Some([middle, dense]))
+    }
+
+    fn upload(
         (device, queue): (&Device, &Queue),
         stain: &[u8],
         noise: &[u8],
+        layers: Option<[&[u8]; 2]>,
     ) -> Result<Self> {
         let texture = |data: &[u8]| -> Result<TextureView> {
             let image = oh_formats::texture::parse(data)?;
@@ -72,6 +90,10 @@ impl BurntMaterial {
         };
         Ok(Self {
             stain: texture(stain)?,
+            layers: match layers {
+                Some([a, b]) => Some([texture(a)?, texture(b)?]),
+                None => None,
+            },
             noise: texture(noise)?,
             mask: device.create_sampler(&linear),
             detail: device.create_sampler(&SamplerDescriptor {
@@ -117,7 +139,7 @@ impl SceneRenderer {
             "invalid floor triangles"
         );
         ensure!(
-            lightmap.is_some() || vertices.iter().all(|v| v.room[3] == 0.),
+            lightmap.is_some() || vertices.iter().all(|v| v.room[3] <= 0.),
             "missing interior floor light map"
         );
         let mask = array_texture(device, "Burn mask", [64, 64], 1, 1, TextureFormat::R8Unorm);
@@ -136,6 +158,24 @@ impl SceneRenderer {
                 ),
                 entry(8, BindingResource::TextureView(&material.noise)),
                 entry(9, BindingResource::TextureView(&mask_view)),
+                entry(
+                    10,
+                    BindingResource::TextureView(
+                        material
+                            .layers
+                            .as_ref()
+                            .map_or(&material.stain, |maps| &maps[0]),
+                    ),
+                ),
+                entry(
+                    11,
+                    BindingResource::TextureView(
+                        material
+                            .layers
+                            .as_ref()
+                            .map_or(&material.stain, |maps| &maps[1]),
+                    ),
+                ),
             ],
         });
         let vertices_buffer = device.create_buffer_init(&util::BufferInitDescriptor {
@@ -160,7 +200,7 @@ pub(super) fn pipeline(
 ) -> RenderPipeline {
     let material = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("Burnt floor material"),
-        entries: &[0, 1, 5, 6, 8, 9].map(|binding| BindGroupLayoutEntry {
+        entries: &[0, 1, 5, 6, 8, 9, 10, 11].map(|binding| BindGroupLayoutEntry {
             binding,
             visibility: ShaderStages::FRAGMENT,
             ty: if matches!(binding, 1 | 5) {

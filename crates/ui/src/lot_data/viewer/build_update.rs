@@ -109,6 +109,7 @@ impl OpenLot {
                 probe.requested_at = None;
             }
             self.structures = None;
+            self.weather.changed_structure();
             self.saved_exterior = None;
             self.visible_parts.clear();
             self.lot_lighting = None;
@@ -154,6 +155,7 @@ impl OpenLot {
             };
             self.scene.update_wall_openings(&lot.walls);
             self.structures = uploaded;
+            self.weather.changed_structure();
             self.interior_lightmaps.invalidate();
             self.structure_issues.extend(cuts.issues);
             build.doors = cuts.doors;

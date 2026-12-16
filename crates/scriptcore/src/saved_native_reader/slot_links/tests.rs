@@ -54,6 +54,31 @@ fn rig_change_distinguishes_a_missing_object_component_and_resource() -> anyhow:
 
 #[cfg(native_stubs)]
 #[test]
+fn highlight_changes_only_its_visual_flag_and_only_on_transitions() -> anyhow::Result<()> {
+    let mut world = NativeObjects::from_saved([object(1, None)])?;
+    world.restore_appearance(1, Appearance::from_catalog(true, true));
+    let flags = |world: &NativeObjects| {
+        world
+            .inventory_appearance(1)
+            .unwrap()
+            .visual
+            .unwrap()
+            .inventory_flags()
+    };
+    let initial = flags(&world);
+    assert!(!world.set_object_highlight(2, true));
+    assert!(world.set_object_highlight(1, true));
+    assert_eq!(flags(&world), initial | 2);
+    let revision = world.revision();
+    assert!(!world.set_object_highlight(1, true));
+    assert_eq!(world.revision(), revision);
+    assert!(world.set_object_highlight(1, false));
+    assert_eq!(flags(&world), initial);
+    Ok(())
+}
+
+#[cfg(native_stubs)]
+#[test]
 fn object_snow_distinguishes_parent_catalog_and_script_exclusions() -> anyhow::Result<()> {
     use super::super::snow::allows;
     let mut parent = object(1, None);

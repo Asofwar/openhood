@@ -448,6 +448,7 @@ pub struct OpenLot {
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     minspec_shaders: bool,
+    profile_bloom: Option<bool>,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
@@ -467,6 +468,7 @@ pub struct OpenLot {
     object_gpu: LotObjectGpu,
     indicators: indicators::Indicators,
     floor_marks: floor_marks::FloorMarks,
+    weather: weather::Weather,
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
@@ -1418,6 +1420,7 @@ fn prepare_open_lot(
         streets,
         clear_noon_lighting: false,
         minspec_shaders,
+        profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
         neighborhood_lods,
         saved_exterior,
         world_terrain_selection,
@@ -1448,6 +1451,7 @@ fn prepare_open_lot(
         object_gpu,
         indicators: indicators::Indicators::default(),
         floor_marks: floor_marks::FloorMarks::default(),
+        weather: weather::Weather::default(),
         individual_object_draws: false,
         probe_yaw: world_heading.unwrap_or_default(),
         houseboat,
@@ -1945,6 +1949,7 @@ mod indicators;
 mod photo;
 mod picking;
 mod terrain_update;
+mod weather;
 pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay};
 pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
@@ -2474,6 +2479,11 @@ impl OpenLot {
                 }
             }
         }
+        if !self.minspec_shaders {
+            if let (Some(job), Some((_, mesh))) = (&self.lot_lighting, &mut self.structures) {
+                preview.set_mesh_room_effects(queue, mesh, |room| job.room_shading(room));
+            }
+        }
         Ok(())
     }
 
@@ -2701,6 +2711,7 @@ impl OpenLot {
         (options, pass): (&LotFrameOptions, ScenePass<'_>),
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         self.picking.begin_frame();
+        let ground_level = self.level_id(0);
         let live = matches!(pass, ScenePass::Live(_));
         let cas = matches!(pass, ScenePass::Cas);
         let LotParticles {
@@ -2761,11 +2772,13 @@ impl OpenLot {
                 .saved_exterior
                 .as_ref()
                 .context("missing saved exterior model")?;
-            surfaces.push(StaticBatch {
-                mesh: &shell.mesh,
-                parts: None,
-            });
-            self.picking.surface(Surface::Shell);
+            if self.weather.exterior() {
+                surfaces.push(StaticBatch {
+                    mesh: &shell.mesh,
+                    parts: None,
+                });
+                self.picking.surface(Surface::Shell);
+            }
         } else if let Some((structures, mesh)) = self.structures.as_ref().filter(|_| !cas) {
             structures.visible_parts_with_focus(
                 camera.eye(),
@@ -2774,6 +2787,7 @@ impl OpenLot {
                 self.wall_cutaway_focus,
                 &mut self.visible_parts,
             )?;
+            self.weather.filter(structures, &mut self.visible_parts);
             surfaces.push(StaticBatch {
                 mesh,
                 parts: Some(&self.visible_parts),
@@ -2804,6 +2818,9 @@ impl OpenLot {
         for (&id, (mesh, visible)) in &self.characters {
             if options.view != BuildingView::SavedExterior
                 && *visible
+                && self
+                    .weather
+                    .actor(self.scene.character(id), &self.interior_lightmaps.rooms)
                 && selected
                     .zip(self.scene.character(id))
                     .is_none_or(|(levels, frame)| levels.contains(&frame.level))
@@ -2853,6 +2870,7 @@ impl OpenLot {
                         source,
                     );
                 }
+                probe.objects.apply_weather(&mut frame, &self.weather.state);
                 if let Some(read) = jet_rate {
                     probe.objects.apply_particle_jet_rates(&mut frame, read);
                 }
@@ -2884,14 +2902,21 @@ impl OpenLot {
                         RoofVisibility::Always,
                         &mut visible_parts,
                     )?;
+                    self.weather.filter(structures, &mut visible_parts);
                     capture_surfaces.push(StaticBatch {
                         mesh,
                         parts: Some(&visible_parts),
                     });
                 }
-                capture_surfaces.extend(self.characters.values().filter_map(|(mesh, visible)| {
-                    visible.then_some(StaticBatch { mesh, parts: None })
-                }));
+                capture_surfaces.extend(self.characters.iter().filter_map(
+                    |(&id, (mesh, visible))| {
+                        (*visible
+                            && self
+                                .weather
+                                .actor(self.scene.character(id), &self.interior_lightmaps.rooms))
+                        .then_some(StaticBatch { mesh, parts: None })
+                    },
+                ));
                 let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
                 let submitted =
                     renderer.capture_probe(
@@ -2966,6 +2991,7 @@ impl OpenLot {
             self.objects
                 .apply_interior_light(&mut frame, &self.interior_lightmaps.rooms, source);
         }
+        self.objects.apply_weather(&mut frame, &self.weather.state);
         if let Some(read) = jet_rate {
             self.objects.apply_particle_jet_rates(&mut frame, read);
         }
@@ -2988,7 +3014,9 @@ impl OpenLot {
             Vec::new()
         };
         indicators.retain(|draw| draw.visible(camera));
-        let burnt = if cas {
+        let ground_visible =
+            selected.is_none_or(|levels| ground_level.is_some_and(|level| levels.contains(&level)));
+        let mut burnt = if cas {
             Vec::new()
         } else {
             self.floor_marks.draws(
@@ -3005,6 +3033,21 @@ impl OpenLot {
                 selected,
             )?
         };
+        if !cas {
+            burnt.extend(self.weather.draws(weather::Pass {
+                gpu,
+                renderer,
+                vfs: self.assets.vfs(),
+                structures: self.structures.as_ref().map(|(structures, _)| structures),
+                ground_visible,
+                roof_visible: match options.roofs {
+                    RoofVisibility::Always => true,
+                    RoofVisibility::ExteriorOnly => options.view.opened_level().is_none(),
+                    RoofVisibility::Hidden => false,
+                },
+                issues: &mut self.structure_issues,
+            }));
+        }
         let (prepared, prepared_casters) = self.object_gpu.prepare_with_terrain_shadow(
             gpu,
             preview,

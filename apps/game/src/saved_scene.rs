@@ -23,6 +23,7 @@ use oh_scriptcore::{
         GET_LOT_FOCUS_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
+    lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
     saved_camera::{
         GetSavedCameraV4, GetWallCutawayFocusV1, SavedCameraProjection, SavedCameraView,
@@ -58,6 +59,7 @@ mod photo_queue;
 mod pick;
 mod recording;
 mod sims;
+mod weather;
 mod window;
 
 pub(super) use window::{LiveWindow, WindowDriver};
@@ -118,6 +120,7 @@ struct LiveSceneSources {
     dark_lot: GetDarkLotV1,
     draw_roof: DrawLotRoofV1,
     roof_rises: CopyRoofRisesV1,
+    weather: VisitLotWeatherV1,
     terrain: CopyLotTerrainV1,
     build: oh_scriptcore::lot_build::VisitBuildV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
@@ -211,6 +214,9 @@ impl LiveSceneSources {
                 .context("find the lot roof visibility switch")?,
             roof_rises: *unsafe { library.get::<CopyRoofRisesV1>(COPY_ROOF_RISES_SYMBOL_V1) }
                 .context("find the live roof pitch getter")?,
+            // SAFETY: the weather visitor borrows plain records only during the callback.
+            weather: *unsafe { library.get::<VisitLotWeatherV1>(VISIT_LOT_WEATHER_V1) }
+                .context("find the live lot weather visitor")?,
             created_models: created_models::load(library)?,
             // SAFETY: both versioned exports belong to the loaded world runtime.
             media: *unsafe { library.get(b"oh_saved_visit_scene_media_v1\0") }?,
@@ -1026,11 +1032,16 @@ impl SavedSceneRenderer {
         live: Option<(LiveSceneSources, Option<f32>)>,
     ) -> Result<CompletedSavedFrame> {
         let lot_id = selection.key.instance;
+        let weather = live
+            .map(|(sources, _)| weather::read(sources.weather, lot_id))
+            .transpose()?
+            .unwrap_or_default();
+        let environment = weather.environment;
         // Finishes and object recipes share this lot's asset server. Rebind
         // them together, leaving unrelated lots and their caches untouched.
         let generation = live.map_or(0, |(sources, _)| (sources.compositor_revision)(lot_id));
         if self.compositor_revisions.get(&lot_id) != Some(&generation)
-            || !matches!(self.lots.get(&lot_id), Some((current, ..)) if *current == revision)
+            || !matches!(self.lots.get(&lot_id), Some((current, lot, _)) if *current == revision && lot.shell_revision() == environment.shell_revision)
         {
             let path = selection
                 .world
@@ -1082,9 +1093,13 @@ impl SavedSceneRenderer {
             clocks::positions(sources.positions, lot_id, &mut poses)?;
         }
         lot.set_clock_poses(&poses);
-        lot.set_focus_visibility(focus.map_or(true, |state| {
-            state.visible(lot_id, lot.houseboat, focused_houseboat)
-        }));
+        lot.set_weather(weather);
+        lot.set_focus_visibility(
+            environment.force_visibility != 0
+                || focus.map_or(true, |state| {
+                    state.visible(lot_id, lot.houseboat, focused_houseboat)
+                }),
+        );
         if let Some((sources, _)) = live {
             lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
             lot.refresh_build(&self.device, &self.queue, &self.preview, |previous| {
@@ -1217,6 +1232,8 @@ impl SavedSceneRenderer {
             };
             (target, camera, BuildingView::Exterior)
         };
+        let camera = lot.weather_camera(camera)?;
+        let view = lot.weather_view(view);
         let wall_focus = live.and_then(|(sources, _)| {
             cutaway_point(
                 view,

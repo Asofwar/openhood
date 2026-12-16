@@ -135,6 +135,7 @@ struct FullBrightMesh {
 struct InteriorLightmapMesh {
     uvs: Buffer,
     parts: Vec<Option<BindGroup>>,
+    effects: Vec<(u32, Buffer, [f32; 2])>,
 }
 
 /// Light-map binding of one room floor or wall draw range.
@@ -142,6 +143,8 @@ struct InteriorLightmapMesh {
 pub struct InteriorLightmapPart {
     /// Index into the light maps passed with the parts.
     pub lightmap: usize,
+    /// Resolved room for this draw range, absent outside a room.
+    pub room: Option<u32>,
     /// `InteriorBuildingAmbientColor` of the room the surface belongs to, linear RGB.
     pub ambient: [f32; 3],
     /// Factor that turns the stored second UV set into light-map coordinates:
@@ -1196,6 +1199,7 @@ impl PreviewRenderer {
                 }),
             "invalid interior light-map parts"
         );
+        let mut effects = Vec::new();
         let parts: Vec<_> = parts
             .iter()
             .zip(&mesh.part_images)
@@ -1205,9 +1209,9 @@ impl PreviewRenderer {
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("Preview interior light-map material"),
                     contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 1., part.uv_scale]]),
-                    usage: BufferUsages::UNIFORM,
+                    usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 });
-                Some(material_binding(
+                let binding = material_binding(
                     device,
                     &self.material_layout,
                     (&self.sampler, &self.bloom_sampler),
@@ -1216,7 +1220,11 @@ impl PreviewRenderer {
                         &lightmaps[part.lightmap].view,
                     ),
                     &params,
-                ))
+                );
+                if let Some(room) = part.room {
+                    effects.push((room, params, [0.; 2]));
+                }
+                Some(binding)
             })
             .collect();
         if parts.iter().all(Option::is_none) {
@@ -1228,8 +1236,33 @@ impl PreviewRenderer {
             contents: bytemuck::cast_slice(uvs),
             usage: BufferUsages::VERTEX,
         });
-        mesh.interior_lightmaps = Some(InteriorLightmapMesh { uvs, parts });
+        mesh.interior_lightmaps = Some(InteriorLightmapMesh {
+            uvs,
+            parts,
+            effects,
+        });
         Ok(())
+    }
+
+    /// Update only the two per-room material channels that changed. The
+    /// atlas, draw ranges and all the ordinary light values stay resident.
+    pub fn set_mesh_room_effects(
+        &self,
+        queue: &Queue,
+        mesh: &mut GpuMesh,
+        mut shading: impl FnMut(u32) -> (bool, f32),
+    ) {
+        let Some(maps) = &mut mesh.interior_lightmaps else {
+            return;
+        };
+        for (room, buffer, last) in &mut maps.effects {
+            let (black, flash) = shading(*room);
+            let next = [f32::from(u8::from(black)), flash.clamp(0., 1.)];
+            if *last != next {
+                queue.write_buffer(buffer, 16, bytemuck::bytes_of(&next));
+                *last = next;
+            }
+        }
     }
 
     /// Attaches unlit FullBright materials to the selected draw ordinals.

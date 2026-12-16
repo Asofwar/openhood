@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
+mod weather;
+
 use crate::lot_detail::Status;
 use crate::lot_lighting::marker_rect;
 use crate::lot_lighting::{
@@ -70,6 +72,7 @@ enum Phase {
 #[derive(Clone, Debug)]
 struct RoomLighting {
     detail: usize,
+    gain: f32,
     ambient: Option<V3>,
     lights: Vec<RoomLight>,
     occluders: Vec<WallOccluder>,
@@ -117,6 +120,7 @@ pub struct LotLightingJob {
     no_light: Vec<RigLight>,
     /// Rooms under fog of exploration.
     foggy: BTreeSet<u32>,
+    effects: BTreeMap<u32, weather::Effect>,
     /// Dark lot rendering is on.
     dark_lot: bool,
     levels: Vec<LevelJob>,
@@ -147,6 +151,7 @@ impl LotLightingJob {
             daylight: None,
             no_light: Vec::new(),
             foggy: BTreeSet::new(),
+            effects: BTreeMap::new(),
             dark_lot: false,
             levels,
             messages: Vec::new(),
@@ -308,6 +313,10 @@ impl LotLightingJob {
                 let detail = self.levels[l].rooms[r].detail;
                 let state = AmbientState {
                     foggy: self.foggy.contains(&self.levels[l].rooms[r].id),
+                    gain: self
+                        .effects
+                        .get(&self.levels[l].rooms[r].id)
+                        .map_or(1., |effect| effect.gain),
                     dark_lot: self.dark_lot,
                 };
                 let result = self.levels[l].solve(r, detail, self.active, state);
@@ -490,13 +499,16 @@ impl LotLightingJob {
         let level = self.levels.get(level)?;
         let job = level.rooms.iter().find(|r| r.id == room && !r.sunny)?;
         let result = job.applied.as_ref()?;
-        Some(object_lighting(
+        let mut object = object_lighting(
             &result.lights,
             &result.occluders,
             center,
             owner,
             &self.no_light,
-        ))
+        );
+        object.direct = object.direct.map(|v| v * result.gain);
+        object.ambient = object.ambient.map(|v| v * result.gain);
+        Some(object)
     }
 }
 
@@ -505,6 +517,7 @@ impl LotLightingJob {
 struct AmbientState {
     foggy: bool,
     dark_lot: bool,
+    gain: f32,
 }
 
 impl LevelJob {
@@ -697,7 +710,7 @@ impl LevelJob {
                 })
             });
             let a = room_ambient(ambient_room, lights, RoomLight::color, samples, &parts, m);
-            (a.color, a.scale)
+            (a.color.map(|v| v * state.gain), a.scale * state.gain)
         };
         if !sunny && active {
             self.rooms[r].basis = true;
@@ -813,6 +826,7 @@ impl LevelJob {
         }
         RoomLighting {
             detail,
+            gain: state.gain,
             ambient: (!sunny).then_some(color),
             lights: if sunny { Vec::new() } else { lights.to_vec() },
             occluders: walls,
@@ -895,6 +909,34 @@ mod tests {
             occluders: Vec::new(),
             clusters: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn live_room_markers_relight_their_room_and_clear_without_a_reload() {
+        let mut job = LotLightingJob::new(vec![level(0, [3; 4])], &BTreeSet::new(), 0, false, 0);
+        for _ in 0..=START_POLLS + 4 {
+            job.frame(Duration::MAX);
+        }
+        let ambient = job.room_ambient(0, 3).unwrap();
+        let marker = crate::lot_weather::Room {
+            id: 3,
+            fog: 1,
+            ..Default::default()
+        };
+        job.set_room_effects(&[marker], 0., 0);
+        assert!(!job.settled());
+        job.frame(Duration::MAX);
+        job.frame(Duration::MAX);
+        assert_eq!(
+            job.room_ambient(0, 3),
+            Some(ambient.map(|v| v * crate::lot_lighting_ambient::FOG_BRIGHTNESS))
+        );
+        job.set_room_effects(&[marker], 1., 0);
+        assert!(job.settled());
+        job.set_room_effects(&[], 2., 0);
+        job.frame(Duration::MAX);
+        job.frame(Duration::MAX);
+        assert_eq!(job.room_ambient(0, 3), Some(ambient));
     }
 
     #[test]
@@ -999,6 +1041,7 @@ mod tests {
             true,
             AmbientState {
                 foggy: false,
+                gain: 1.,
                 dark_lot: false,
             },
         );

@@ -1,6 +1,6 @@
 //! A transient weather snapshot visits the scene after releasing the save
 //! lock. No Rust-owned allocation crosses the shared-library boundary.
-use oh_world::lot_weather::{AreaFog, Cover, Environment, Model, Room};
+use oh_world::lot_weather::{AreaFog, Cover, Environment, GridCell, Model, Room};
 use std::ffi::c_void;
 
 /// Pointers are valid for exactly one synchronous sink invocation.
@@ -9,6 +9,8 @@ pub struct WeatherFrameV1 {
     pub environment: Environment,
     pub rooms: *const Room,
     pub room_count: usize,
+    pub grid: *const GridCell,
+    pub grid_count: usize,
     pub areas: *const AreaFog,
     pub area_count: usize,
     pub cover: *const Cover,
@@ -40,6 +42,8 @@ pub extern "system" fn oh_saved_visit_lot_weather_v1(
         environment: snapshot.environment,
         rooms: snapshot.rooms.as_ptr(),
         room_count: snapshot.rooms.len(),
+        grid: snapshot.grid.as_ptr(),
+        grid_count: snapshot.grid.len(),
         areas: snapshot.areas.as_ptr(),
         area_count: snapshot.areas.len(),
         cover: snapshot.cover.as_ptr(),

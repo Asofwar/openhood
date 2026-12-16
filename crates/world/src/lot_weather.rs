@@ -68,7 +68,7 @@ impl Default for Environment {
             show_exterior: 1,
             force_visibility: 0,
             use_shell: 0,
-            highlight: [0.; 3],
+            highlight: [1.; 3],
             lights: HouseLights::default(),
             lighting: Lighting::default(),
             fog_fade_ms: 0,
@@ -140,7 +140,18 @@ pub struct Room {
     pub id: u16,
     pub fog: u8,
     pub strobe: u8,
+    pub black_light: u8,
     pub delay: f32,
+}
+
+/// Visible sectors of the active build grid. Bits run clockwise from
+/// the north edge of a tile. Heights follow the same order as Cover.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GridCell {
+    pub cell: [u8; 2],
+    pub sectors: u8,
+    pub heights: [f32; 4],
 }
 
 /// One sparse floor coverage entry. Vertices run around the tile in
@@ -168,6 +179,7 @@ pub struct Model {
 pub struct Snapshot {
     pub environment: Environment,
     pub rooms: Vec<Room>,
+    pub grid: Vec<GridCell>,
     pub areas: Vec<AreaFog>,
     pub cover: Vec<Cover>,
     pub models: Vec<Model>,

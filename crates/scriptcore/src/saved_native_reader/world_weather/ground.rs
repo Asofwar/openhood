@@ -1,11 +1,7 @@
 //! Geometry is shared by snow and leaf cover. Only changes to the terrain,
 //! shelter or explicit snow update require a new lot traversal.
 use super::super::{lot_roster, snow, Reader};
-use crate::{
-    rain_puddles::Part,
-    route_search::world_lot::LotView,
-    weather::{index, SETTINGS},
-};
+use crate::{rain_puddles::Part, route_search::world_lot::LotView};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
 use oh_world::lot_weather::{Cover, Model};
@@ -21,20 +17,6 @@ pub(super) struct Cache {
 impl Cache {
     pub(super) fn invalidate(&mut self) {
         self.snow_ready = false;
-    }
-}
-
-pub(super) fn snow_amount(values: &[f32; SETTINGS]) -> f32 {
-    if !matches!(values[index::WEATHER_TERRAIN] as u16, 1 | 2) {
-        return 0.;
-    }
-    let snow = values[index::SNOW].abs();
-    let frost = values[index::FROST];
-    let amount = if frost > 0.5 { snow.max(frost) } else { snow };
-    if amount > 1.2e-7 {
-        amount.min(1.)
-    } else {
-        0.
     }
 }
 
@@ -166,7 +148,8 @@ fn surface(reader: &Reader, package: &Arc<Package>, id: u64, snowy: bool) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::snow::snow_amount;
+    use crate::weather::index;
 
     #[test]
     fn frost_and_snow_require_ground_weather() {

@@ -62,12 +62,29 @@ const SNOW_EPSILON: f32 = 1.2e-7;
 /// Frost above this counts as snow cover.
 const FROST_THRESHOLD: f32 = 0.5;
 
+/// One gate for point queries, object surfaces and the ground mask.
+pub(super) fn snow_amount(values: &[f32; crate::weather::SETTINGS]) -> f32 {
+    let terrain = values[index::WEATHER_TERRAIN] as u16;
+    if !matches!(terrain, 1 | 2) {
+        return 0.;
+    }
+    let frost = values[index::FROST];
+    let snow = values[index::SNOW].abs();
+    let amount = if frost > FROST_THRESHOLD {
+        snow.max(frost)
+    } else {
+        snow
+    };
+    if amount > SNOW_EPSILON {
+        amount.min(1.)
+    } else {
+        0.
+    }
+}
+
 /// The weather leaves snow or frost on the ground at all.
 fn snowy() -> bool {
-    let values = crate::weather::with(|settings| settings.values());
-    let terrain = values[index::WEATHER_TERRAIN] as u16;
-    matches!(terrain, 1 | 2)
-        && (values[index::SNOW].abs() > SNOW_EPSILON || values[index::FROST] > FROST_THRESHOLD)
+    crate::weather::with(|settings| snow_amount(&settings.values()) > 0.)
 }
 
 /// The lot's greenhouse centre in world space. A lot keeps one circle,

@@ -2676,10 +2676,6 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
             .is_some_and(|routing| routing.has_owner(guid)),
         "saved routing shapes need their native teardown"
     );
-    ensure!(
-        !reader.room_markers.needs_teardown(guid),
-        "saved room marker needs its native teardown"
-    );
     let remove_proxy = object.managed_record.is_some();
     let sacs = object.sacs;
     slot_links::release_children(reader, guid)?;
@@ -4877,13 +4873,13 @@ fn unplaced_location(location: NativeLocation) -> bool {
         && location.level == i32::MAX
 }
 
-/// Updates the room-marker seed map using a detached object's resolved Location.
+/// Updates the room-marker seed map using the owner's resolved location.
 #[cfg(native_stubs)]
 pub(crate) fn set_room_marker_seed(guid: u64, kind: u32) {
     update_room_marker(guid, kind, true);
 }
 
-/// Removes the room-marker seed belonging to the object on its current lot.
+/// Removes the room-marker seed even if the source has moved or detached.
 #[cfg(native_stubs)]
 pub(crate) fn clear_room_marker_seed(guid: u64, kind: u32) {
     update_room_marker(guid, kind, false);
@@ -4897,76 +4893,15 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    if matches!(kind, 0 | 1 | 4) {
+    if crate::room_markers::MODELLED_KINDS.contains(&kind) {
         world_weather::marker(reader, guid, kind, set);
-        return;
-    }
-    let Some(object) = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle))
-    else {
-        return;
-    };
-    let Some(location) = object.location else {
-        return;
-    };
-    if reader.dynamic.contains_key(&guid) || unplaced_location(location) {
-        return;
-    }
-
-    // Public-room seeds select apartment valuation and building restrictions.
-    let public_lot = if kind == 3 {
-        reader.locations.get(&guid).map(|p| p.lot)
-    } else {
-        None
-    };
-    let changed_entry = (kind == 2).then_some("World_RoomMarkerRoomsChanged");
-    let unsupported = if !crate::room_markers::MODELLED_KINDS.contains(&kind) {
-        Some(if set {
+    } else if reader.world.handle_for_guid(guid).is_some() {
+        let entry = if set {
             "World_SetRoomMarkerSeed"
         } else {
             "World_ClearRoomMarkerSeed"
-        })
-    } else if set {
-        let detached = object
-            .transform
-            .is_some_and(|transform| transform.parent.is_none());
-        match reader
-            .locations
-            .get(&guid)
-            .filter(|_| detached)
-            .and_then(|placed| Some((placed.lot, placed.room?)))
-        {
-            Some((lot, room)) => reader
-                .room_markers
-                .set(kind, lot, guid, room)
-                .and(changed_entry),
-            None => {
-                reader.room_markers.record_unresolved(kind, guid);
-                Some("World_SetRoomMarkerSeed")
-            }
-        }
-    } else {
-        let lot = reader.locations.get(&guid).map(|placed| placed.lot);
-        let unresolved = reader
-            .room_markers
-            .clear_needs_location(kind, guid, lot.is_some());
-        if let Some(entry) = lot
-            .and_then(|lot| reader.room_markers.clear(kind, lot, guid))
-            .and(changed_entry)
-        {
-            let count = reader.unimplemented.entry(entry).or_default();
-            *count = count.saturating_add(1);
-        }
-        unresolved.then_some("World_ClearRoomMarkerSeed")
-    };
-    if let Some(lot) = public_lot {
-        lot_state::worth::invalidate(reader, lot);
-    }
-    if let Some(entry_point) = unsupported {
-        let count = reader.unimplemented.entry(entry_point).or_default();
-        *count = count.saturating_add(1);
+        };
+        record_unimplemented_in(reader, entry);
     }
 }
 

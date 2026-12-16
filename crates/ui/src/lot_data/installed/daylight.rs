@@ -60,12 +60,14 @@ pub(in crate::lot_data) fn clear_noon_water_color(root: &Path) -> Result<[f32; 3
     noon_water_color(&source).with_context(|| format!("parse {}", path.display()))
 }
 
+/// Per-channel gamma before applying any world or numbered profile.
+pub(in crate::lot_data) const DEFAULT_GAMMA: [f32; 3] = [0.4; 3];
+
 /// Returns the per-channel gamma exponent for the default lighting profile.
 /// Call after checking the active world for embedded INI overrides.
 pub(in crate::lot_data) fn clear_noon_gamma(root: &Path) -> Result<Option<[f32; 3]>> {
     let ini = root.join("GameData/Shared/NonPackaged/Ini");
-    // The default lighting profile initializes all three gamma channels to 0.4.
-    Ok((!has_lighting_override(&ini)?).then_some([0.4; 3]))
+    Ok((!has_lighting_override(&ini)?).then_some(DEFAULT_GAMMA))
 }
 
 /// Reads normalized RGB in sky top, sky bottom order for the default lighting profile.

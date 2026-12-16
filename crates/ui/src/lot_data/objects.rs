@@ -408,6 +408,8 @@ pub struct LotObjects {
     hidden_doors: BTreeSet<u32>,
     hide_wall_objects: bool,
     focus_visible: bool,
+    lot_visible: [bool; 2],
+    exterior_lod: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -440,6 +442,8 @@ impl LotObjects {
             hidden_doors: BTreeSet::new(),
             hide_wall_objects: false,
             focus_visible: true,
+            lot_visible: [true; 2],
+            exterior_lod: false,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -497,6 +501,61 @@ impl LotObjects {
 
     pub(super) fn set_focus_visibility(&mut self, visible: bool) {
         self.focus_visible = visible;
+    }
+
+    pub(super) fn set_lot_visibility(&mut self, inside: bool, outside: bool) {
+        self.lot_visible = [inside, outside];
+    }
+
+    pub(super) fn set_exterior_lod(&mut self, shell: bool) {
+        self.exterior_lod = shell;
+    }
+
+    /// Keep the original placement transform intact so clearing a highlight
+    /// or the entire season restores the previous object on the next frame.
+    pub(super) fn apply_weather(
+        &self,
+        frame: &mut ObjectFrame,
+        weather: &oh_world::lot_weather::Snapshot,
+    ) {
+        let env = weather.environment;
+        if weather.models.is_empty()
+            && env.snow == 0.
+            && env.foliage_color == 0.
+            && env.leaf_loss == 0.
+        {
+            return;
+        }
+        for instance in frame
+            .groups
+            .iter_mut()
+            .flat_map(|group| &mut group.instances)
+        {
+            let placement = &self.placements[instance.placement_index];
+            let model = placement.native_id.and_then(|guid| {
+                let index = weather
+                    .models
+                    .binary_search_by_key(&guid, |model| model.guid)
+                    .ok()?;
+                weather.models.get(index)
+            });
+            let color = if model.is_some_and(|m| m.highlight != 0) {
+                [1.; 3]
+            } else {
+                [0.; 3]
+            };
+            let snow = if placement.in_room || model.is_some_and(|m| m.exclude_snow != 0) {
+                0.
+            } else {
+                env.snow
+            };
+            let weights = if instance.transform.uses_billboard_frames() {
+                [snow, env.leaf_loss, env.foliage_color]
+            } else {
+                [snow, 0., 0.]
+            };
+            instance.transform = instance.transform.with_weather(color, weights);
+        }
     }
 
     /// An attached particle group uses the same light anchor across all
@@ -822,6 +881,7 @@ impl LotObjects {
                 || (self.hide_wall_objects && self.wall_objects.contains(&placement.id))
                 || self.hidden_doors.contains(&placement.id)
                 || (!self.focus_visible && placement.allow_hiding)
+                || !self.lot_visible[usize::from(!placement.in_room)]
                 || self.materials.suppressed(placement.native_id)
             {
                 ObjectStatus::Hidden
@@ -846,12 +906,16 @@ impl LotObjects {
                 // Probe captures have no dynamic shadow map of their own.
                 let meteor = placement.transform.is_meteor_shadow();
                 if (meteor && world_direction.is_some()) || (!meteor && visible(volume)) {
-                    let lod = select_lod(
-                        placement.lod,
-                        model.lods.len(),
-                        distance / placement.scale,
-                        self.lod_distance,
-                    );
+                    let lod = if self.exterior_lod {
+                        model.lods.len() - 1
+                    } else {
+                        select_lod(
+                            placement.lod,
+                            model.lods.len(),
+                            distance / placement.scale,
+                            self.lod_distance,
+                        )
+                    };
                     let transform = if let Some(atlas) = model.lods[lod]
                         .vertical_billboard
                         .as_ref()
@@ -1499,6 +1563,17 @@ mod tests {
         let restored = frame(&mut objects);
         assert!(!matches!(restored.objects[&id], ObjectStatus::Hidden));
         assert!(matches!(restored.objects[&u32::MAX], ObjectStatus::Hidden));
+        objects.hide_wall_objects(false);
+        objects.set_lot_visibility(false, false);
+        assert!(matches!(
+            frame(&mut objects).objects[&id],
+            ObjectStatus::Hidden
+        ));
+        objects.set_lot_visibility(true, true);
+        assert!(!matches!(
+            frame(&mut objects).objects[&id],
+            ObjectStatus::Hidden
+        ));
         Ok(())
     }
 

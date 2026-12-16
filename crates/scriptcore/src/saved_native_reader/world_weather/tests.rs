@@ -6,6 +6,20 @@ use crate::{
 use oh_world::native_objects::NativeObjects;
 
 #[test]
+fn only_the_active_lot_can_keep_high_detail_in_imposter_mode() {
+    let mut state = State {
+        imposter: true,
+        ..Default::default()
+    };
+    assert!(state.use_shell(10, Some(10), false));
+    state.high_map_detail = true;
+    assert!(!state.use_shell(10, Some(10), false));
+    assert!(state.use_shell(11, Some(10), false));
+    assert!(!state.use_shell(11, Some(10), true));
+    assert!(state.use_shell(10, None, false));
+}
+
+#[test]
 fn roof_lights_visibility_and_mode_are_scoped_to_the_world() -> Result<()> {
     let _serial = TEST_WORLD
         .lock()
@@ -32,9 +46,22 @@ fn roof_lights_visibility_and_mode_are_scoped_to_the_world() -> Result<()> {
     assert_eq!(lights.style, 2);
     assert_eq!(lights.rgb, [255, 128, 0]);
     visibility(id, false, true);
-    assert_eq!(lot_state::read(id, |l| l.weather.hidden), [false, true]);
+    assert_eq!(
+        lot_state::read(id, |l| l.weather.outside_override),
+        Some(false)
+    );
     refresh_visibility(id);
-    assert_eq!(lot_state::read(id, |l| l.weather.hidden), [false, false]);
+    assert_eq!(lot_state::read(id, |l| l.weather.outside_override), None);
+    visibility(id, true, true);
+    visibility(id, false, false);
+    assert!(lot_state::read(id, |l| l.weather.hide_levels));
+    assert_eq!(lot_state::read(id, |l| l.weather.outside_override), None);
+    refresh_visibility(id);
+    assert!(lot_state::read(id, |l| l.weather.hide_levels));
+    highlight_color(id, [0.7; 3]);
+    assert_eq!(lot_state::read(id, |l| l.weather.highlight), Some([0.7; 3]));
+    highlight_color(id, [1., 1., 0.999]);
+    assert_eq!(lot_state::read(id, |l| l.weather.highlight), None);
     regenerate(3);
     update(|r| assert!(r.presentation.imposter));
     regenerate(id);
@@ -82,18 +109,25 @@ fn strobe_rooms_do_not_inherit_fog_or_black_light_delays() -> Result<()> {
                 Room {
                     id: 3,
                     fog: 1,
-                    strobe: 0,
-                    delay: 0.
+                    ..Default::default()
+                },
+                Room {
+                    id: 5,
+                    black_light: 1,
+                    ..Default::default()
                 },
                 Room {
                     id: 9,
-                    fog: 0,
                     strobe: 1,
-                    delay: 0.3
+                    delay: 0.3,
+                    ..Default::default()
                 },
             ]
         );
+        reader.room_markers.set(4, id, 4, 9);
         marker(reader, 3, 4, false);
+        assert_eq!(reader.lot_state[&id].weather.strobes.get(&9), Some(&0.3));
+        marker(reader, 4, 4, false);
         assert!(reader.lot_state[&id].weather.strobes.is_empty());
     });
     Ok(())

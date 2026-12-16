@@ -30,6 +30,9 @@ pub(super) struct LightParameters {
     pub diffuse_probe: [f32; 4],
     pub raw_color: [f32; 4],
     pub sun_color: [f32; 4],
+    pub probe_light: [f32; 4],
+    pub lot_tint: [f32; 4],
+    pub black_light: [[f32; 4]; 2],
 }
 
 pub(super) struct ShadowView {
