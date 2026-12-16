@@ -156,6 +156,7 @@ pub struct Package {
     backing: Arc<Backing>,
     entries: Arc<[IndexEntry]>,
     replacements: BTreeMap<(u32, Tgi), Arc<[u8]>>,
+    overlay: BTreeMap<Tgi, Arc<[u8]>>,
 }
 
 impl Package {
@@ -197,6 +198,7 @@ impl Package {
             backing: Arc::new(backing),
             entries: entries.into(),
             replacements: BTreeMap::new(),
+            overlay: BTreeMap::new(),
         }
     }
 
@@ -234,10 +236,65 @@ impl Package {
             backing: self.backing.clone(),
             entries: self.entries.clone(),
             replacements,
+            overlay: self.overlay.clone(),
         })
     }
 
-    /// Returns the entries in their on-disk index order.
+    /// Produces an independent package snapshot with decoded additions,
+    /// replacements of arbitrary length and explicit stream removals.
+    /// Existing ordinals remain stable. Removed keys keep a no-stream entry.
+    /// The original file is never rewritten. Duplicate keys in the base index
+    /// are ambiguous for a keyed edit and are rejected.
+    pub fn with_overlay(
+        &self,
+        edits: impl IntoIterator<Item = (Tgi, Option<Vec<u8>>)>,
+    ) -> Result<Self> {
+        let mut entries = self.entries.to_vec();
+        let mut by_key = BTreeMap::new();
+        for (ordinal, entry) in entries.iter().enumerate() {
+            if by_key.insert(entry.tgi, ordinal).is_some() {
+                return Err(DbpfError::InvalidIndex("duplicate overlay base key"));
+            }
+        }
+        let mut overlay = self.overlay.clone();
+        let mut replacements = self.replacements.clone();
+        for (key, value) in edits {
+            let (file_size, mem_size) = match value {
+                Some(bytes) => {
+                    let n = u32::try_from(bytes.len())
+                        .map_err(|_| DbpfError::OutOfBounds("overlay stream"))?;
+                    overlay.insert(key, bytes.into());
+                    (n, n)
+                }
+                None => {
+                    overlay.remove(&key);
+                    (1, u32::MAX)
+                }
+            };
+            let stream = IndexEntry {
+                tgi: key,
+                offset: u32::MAX,
+                file_size,
+                mem_size,
+                compressed: false,
+            };
+            if let Some(&ordinal) = by_key.get(&key) {
+                replacements.remove(&(entries[ordinal].offset, key));
+                entries[ordinal] = stream;
+            } else {
+                by_key.insert(key, entries.len());
+                entries.push(stream);
+            }
+        }
+        Ok(Self {
+            backing: self.backing.clone(),
+            entries: entries.into(),
+            overlay,
+            replacements,
+        })
+    }
+
+    /// Returns original index ordinals followed by added in-memory entries.
     pub fn entries(&self) -> &[IndexEntry] {
         &self.entries
     }
@@ -246,6 +303,14 @@ impl Package {
     ///
     /// Pass an entry from this package to read its resource.
     pub fn raw(&self, entry: &IndexEntry) -> Result<&[u8]> {
+        if entry.offset == u32::MAX {
+            if let Some(bytes) = self.overlay.get(&entry.tgi) {
+                return Ok(bytes);
+            }
+            if !entry.has_stream() {
+                return Err(DbpfError::NoResourceStream(entry.tgi));
+            }
+        }
         byte_range(self.backing.as_slice(), entry.offset, entry.file_size)
             .ok_or(DbpfError::OutOfBounds("resource"))
     }
@@ -374,4 +439,45 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<IndexEntry>> {
     }
 
     Ok(entries)
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn resized_removed_and_new_streams_share_only_the_original_backing() {
+        let key = |instance| Tgi {
+            type_id: 11,
+            group: 7,
+            instance,
+        };
+        let mut writer = PackageWriter::new();
+        writer.add(key(1), &[2, 5], false).unwrap();
+        writer.add(key(2), &[7], false).unwrap();
+        let base = Package::from_bytes(writer.finish().unwrap()).unwrap();
+        let modified = base
+            .with_overlay([
+                (key(1), Some(vec![1, 2, 3])),
+                (key(2), None),
+                (key(3), Some(vec![4, 5])),
+            ])
+            .unwrap();
+        assert!(modified.shares_backing(&base));
+        let e = modified.entries();
+        assert_eq!(modified.raw(&e[0]).unwrap(), &[1, 2, 3]);
+        assert!(!e[1].has_stream());
+        assert!(matches!(
+            modified.read(&e[1]),
+            Err(DbpfError::NoResourceStream(_))
+        ));
+        assert_eq!(modified.read(&e[2]).unwrap().as_ref(), &[4, 5]);
+        let next = modified.with_replacements([(0, vec![8; 3])]).unwrap();
+        assert_eq!(next.raw(&e[0]).unwrap(), &[1, 2, 3]);
+        assert_eq!(next.read(&e[0]).unwrap().as_ref(), &[8; 3]);
+        let revived = next.with_overlay([(key(2), Some(vec![9]))]).unwrap();
+        assert_eq!(revived.entries().len(), 3);
+        assert_eq!(revived.read(&revived.entries()[1]).unwrap().as_ref(), &[9]);
+        assert_eq!(base.read(&base.entries()[0]).unwrap().as_ref(), &[2, 5]);
+    }
 }
