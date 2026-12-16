@@ -68,6 +68,8 @@ pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
 mod ambient_probes;
 #[cfg(any(native_stubs, test))]
 mod ambient_world;
+#[cfg(any(native_stubs, test))]
+mod automation;
 #[cfg(native_stubs)]
 mod blend_unit;
 #[cfg(native_stubs)]

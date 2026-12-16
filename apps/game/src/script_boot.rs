@@ -94,14 +94,15 @@ pub(crate) fn run() -> Result<()> {
             .as_ref()
             .context("live simulation requires OPENHOOD_BOOT_SAVE")?;
         boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
-        return run_saved_session(
+        run_saved_session(
             &mut host,
             &library,
             scene,
             live,
             saved_profile.as_deref(),
             profile_path.as_deref(),
-        );
+        )?;
+        return crate::automation_exit::finish(&library);
     }
     if profile_path.is_some() {
         if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1") {
@@ -137,7 +138,8 @@ pub(crate) fn run() -> Result<()> {
     if let Some((path, memory)) = memory? {
         write_profile(&path, &memory)?;
     }
-    boot_result(result?)
+    boot_result(result?)?;
+    crate::automation_exit::finish(&library)
 }
 
 fn run_saved_session(
@@ -268,7 +270,7 @@ fn write_profile(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn stage(name: &str) -> Result<()> {
+pub(crate) fn stage(name: &str) -> Result<()> {
     let mut output = io::stdout().lock();
     writeln!(output, "BOOT_STAGE\t{name}")?;
     output.flush().context("flush boot stage")

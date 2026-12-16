@@ -1,6 +1,7 @@
 //! Native game executable and isolated host for installed game assemblies.
 
 mod app;
+mod automation_exit;
 mod city;
 mod process_memory;
 #[allow(unsafe_code)]
@@ -91,6 +92,20 @@ impl Args {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    if let Some(code) = result
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<automation_exit::Code>())
+    {
+        // The session and supervisor have both unwound. ExitCode::from(u8)
+        // cannot represent the signed 32-bit code of the Windows host.
+        std::process::exit(code.0);
+    }
+    result
+}
+
+fn run() -> Result<()> {
     let args = Args::parse();
     if args.script_boot_trace {
         if let Some(world) = args.script_boot_world.as_deref() {

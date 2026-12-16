@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.AutomationUtils", "Automation_GetNextScript")
                     | ("ScriptCore.World", "World_GetObjectScreenCoverageData")
                     | (
                         "ScriptCore.ThumbnailManager",
@@ -710,6 +711,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.AutomationUtils", "Automation_EnableNetworkListening") => (Scalar("i8"), &[], "crate::automation::enable()"),
+            ("ScriptCore.AutomationUtils", "Automation_GetNextScript") => (Pointer, &[], "crate::automation::next_script()"),
+            ("ScriptCore.AutomationUtils", "Automation_SetFailureExitCode") => (Void, &[Scalar("i32")], "crate::automation::failure(_arg0)"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_CreateNativeWriter") => (Scalar("u32"), &[], "crate::native_writer::create()"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_DestroyNativeWriter") => (Void, &[Scalar("u32")], "crate::native_writer::destroy(_arg0)"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_SaveNativeObject") => (Scalar("i32"), &[Scalar("u32"), Scalar("u32")], "crate::native_writer::save_object(_arg0, _arg1)"),

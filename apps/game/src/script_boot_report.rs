@@ -212,6 +212,11 @@ pub(crate) fn run(
         println!("Native trace: {}", trace_path.display());
     }
     summary?;
+    if let Stop::Exited(status) = stop {
+        if let Some(code) = crate::automation_exit::requested(stage.as_deref(), status.code()) {
+            return Err(code.into());
+        }
+    }
     if (capture.saved || capture.live) && !stop.succeeded() {
         let detail = diagnostic
             .lines()

@@ -395,6 +395,8 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.CASUtils");
             Construct(scriptCore, "ScriptCore.DeviceConfig");
             Construct(scriptCore, "ScriptCore.Audio");
+            Construct(scriptCore, "ScriptCore.AutomationUtils");
+            Construct(scriptCore, "ScriptCore.DebugDraw");
             Construct(scriptCore, "ScriptCore.VideoRecorder");
             Construct(scriptCore, "ScriptCore.UserToolUtils");
             Construct(scriptCore, "ScriptCore.Slots");
