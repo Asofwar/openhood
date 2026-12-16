@@ -319,6 +319,12 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.GameUtils", "GameUtils_GetCurrentFps") => (Scalar("f32"), &[], "crate::game_time::fps()"),
+            ("ScriptCore.GameUtils", "GameUtils_SetMemoryTrackingMode") => (Void, &[Scalar("u32")], "crate::runtime_stats::set_mode(_arg0)"),
+            ("ScriptCore.GameUtils", "GameUtils_GetCurrentMemoryUsage") => (Scalar("f32"), &[], "crate::runtime_stats::usage()"),
+            ("ScriptCore.GameUtils", "GameUtils_IsSingleThreadedMode") => (Scalar("i8"), &[], "crate::runtime_stats::single_threaded()"),
+            ("ScriptCore.GameUtils", "GameUtils_IsPreExistingInstallation") => (Scalar("i8"), &[], "0"),
+            ("ScriptCore.GameUtils", "GameUtils_IsValidInstallation") => (Scalar("i8"), &[], "crate::game_locale::valid_installation()"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_GetCurrentGameGuid_Impl") => (Scalar("u64"), &[], "crate::save_handles::game_guid()"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_ResetSaveLocation_Impl") => (Void, &[], "crate::save_handles::reset_location()"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_GetCurrentSaveGameInfo_Impl") => (Scalar("u32"), &[], "crate::save_handles::current()"),

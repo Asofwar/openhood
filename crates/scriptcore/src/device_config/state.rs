@@ -198,6 +198,17 @@ pub(crate) fn card_level() -> i32 {
 pub(crate) fn recognized() -> i8 {
     i8::from(state().defs.number("isCardMatched") == Some(1))
 }
+pub(crate) fn config_flag(name: &str, default: bool) -> bool {
+    let inner = state();
+    match inner.lookup("Config", name) {
+        Some("" | "1") => true,
+        Some("0") => false,
+        Some(s) if s.eq_ignore_ascii_case("true") => true,
+        Some(s) if s.eq_ignore_ascii_case("false") => false,
+        _ => default,
+    }
+}
+
 pub(crate) fn config(name: &str, default: i32) -> i32 {
     state().lookup("Config", name).map_or(default, decimal)
 }

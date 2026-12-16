@@ -309,6 +309,8 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
     native(ERROR, || {
         let pass = tasks().runtime.begin_pass();
         if pass.is_ok() {
+            #[cfg(native_stubs)]
+            crate::runtime_stats::simulation_pass();
             crate::saved_native_reader::process_sound_completions();
             #[cfg(native_stubs)]
             crate::sim_models::swap::advance();

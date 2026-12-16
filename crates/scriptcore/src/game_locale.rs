@@ -9,6 +9,14 @@ const RRF_SUBKEY_WOW6432KEY: u32 = 0x0002_0000;
 
 #[link(name = "advapi32")]
 extern "system" {
+    fn RegOpenKeyExW(
+        key: isize,
+        path: *const u16,
+        options: u32,
+        access: u32,
+        result: *mut isize,
+    ) -> i32;
+    fn RegCloseKey(key: isize) -> i32;
     fn RegGetValueW(
         key: isize,
         subkey: *const u16,
@@ -25,6 +33,24 @@ fn wide(text: &str) -> Vec<u16> {
         .encode_wide()
         .chain([0])
         .collect()
+}
+
+/// Steam 1.67 checks the existence of the 32-bit registration subkey.
+/// The registration value itself is never queried.
+#[allow(unsafe_code)]
+pub(crate) fn valid_installation() -> i8 {
+    if !crate::device_config::state::config_flag("InstallationRequired", true) {
+        return 1;
+    }
+    let key = wide(r"SOFTWARE\Electronic Arts\Sims(Steam)\The Sims 3\ergc");
+    let mut opened = 0;
+    const READ_32: u32 = 0x20019 | 0x200;
+    // SAFETY: Key is terminated, output is writable, only close successful opens.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, READ_32, &mut opened) } != 0 {
+        return 0;
+    }
+    unsafe { RegCloseKey(opened) };
+    1
 }
 
 /// Reads one machine preference as stored by a 32-bit installer.
