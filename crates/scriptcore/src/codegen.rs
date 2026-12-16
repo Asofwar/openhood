@@ -174,6 +174,7 @@ impl ValidatedImport {
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | ("ScriptCore.CASUtils", "CASUtils_GetColorInfoBytesImpl")
+                    | ("ScriptCore.DeviceConfig", "DeviceConfig_GetResolutionList")
                     | (
                         "ScriptCore.CTProductModularObject",
                         "CTProductModularObject_GetResourceKeysImpl"
@@ -318,6 +319,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetResolutionList") => (Pointer, &[], "crate::device_config::video::resolutions()"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_IsCardSupported") => (Scalar("i8"), &[], "crate::device_config::video::supported()"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_IsMac") => (Scalar("i8"), &[], "i8::from(cfg!(target_os = \"macos\"))"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_IsNewConfiguration") => (Scalar("i8"), &[], "crate::device_config::video::is_new()"),
             ("ScriptCore.CTProductModularObject", "CTProductModularObject_LoadImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16)], "crate::catalog_products::modular::load(_arg0.0)"),
             ("ScriptCore.CTProductModularObject", "CTProductModularObject_FreeImpl") => (Void, &[Scalar("u32")], "crate::catalog_products::modular::free(_arg0)"),
             ("ScriptCore.CTProductModularObject", "CTProductModularObject_GetModularObjectTypeImpl") => (Scalar("u16"), &[Scalar("u32")], "crate::catalog_products::modular::kind(_arg0)"),

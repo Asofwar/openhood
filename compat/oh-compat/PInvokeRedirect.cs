@@ -186,6 +186,23 @@ namespace OpenHood.Compat
                         AdjustTattooDimensionsReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustProductArrayReturn(method, import);
+                        if (method.DeclaringType.FullName == "ScriptCore.DeviceConfig"
+                            && import.EntryPoint == "DeviceConfig_GetResolutionList"
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            var result = method.MethodReturnType;
+                            var array = result.MarshalInfo as SafeArrayMarshalInfo;
+                            if (method.ReturnType.FullName != "System.UInt64[]" || method.Parameters.Count != 0
+                                || array == null || array.ElementType != VariantType.UI8)
+                                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                            result.MarshalInfo = new CustomMarshalInfo
+                            {
+                                UnmanagedType = string.Empty,
+                                ManagedType = method.Module.ImportReference(typeof(SlotNamesMarshaler)),
+                                Cookie = "resolution-list"
+                            };
+                            result.HasFieldMarshal = true;
+                        }
                         if (method.DeclaringType.FullName == "ScriptCore.CTProductModularObject"
                             && import.EntryPoint == "CTProductModularObject_GetResourceKeysImpl"
                             && IsEngineImportModule(import.Module.Name))

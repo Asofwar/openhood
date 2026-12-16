@@ -17,6 +17,10 @@ struct DisplayMode {
 #[cfg(native_stubs)]
 static DISPLAY: Mutex<Option<DisplayMode>> = Mutex::new(None);
 
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod video;
+
 /// The live 3D render target can have a different aspect from the UI layout.
 #[cfg(native_stubs)]
 pub(crate) fn render_size() -> Option<[u32; 2]> {
