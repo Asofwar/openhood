@@ -34,7 +34,7 @@ namespace OpenHood.Compat
                 return objects;
             if (cookie == "slot-input" || cookie == "color-input")
                 return input;
-            if (cookie == "resolution-list" || cookie == "slot-children" || cookie == "floor-tiles" || cookie == "route-owners")
+            if (cookie == "screen-coverage" || cookie == "resolution-list" || cookie == "slot-children" || cookie == "floor-tiles" || cookie == "route-owners")
                 return pairs;
             return cookie == "room-ids" ? roomIds : instance;
         }

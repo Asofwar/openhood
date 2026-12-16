@@ -150,10 +150,9 @@ pub(super) fn forget(reader: &mut Reader, guid: u64) {
 /// A created model only becomes visible once the scene pump consumes its
 /// registration and the managed constructor has committed the reservation.
 pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
-    let visible = reader
-        .world
-        .model_draw_state(guid)
-        .map(|node| node.in_default_scene && !node.hidden);
+    let visible = reader.world.model_draw_state(guid).map(|node| {
+        node.in_default_scene && (!node.hidden || crate::scene_picture::force_visibility())
+    });
     match reader.dynamic.get(&guid) {
         Some(object) => object.published && visible == Some(true),
         None => visible.unwrap_or(true),

@@ -34,6 +34,9 @@ mod random;
 mod photo_capture;
 
 #[cfg(native_stubs)]
+mod scene_picture;
+
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod profile;
 

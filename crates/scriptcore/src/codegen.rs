@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_GetObjectScreenCoverageData")
                     | (
                         "ScriptCore.ThumbnailManager",
                         "ThumbnailManager_LookupBBPreviewBound"
@@ -709,6 +710,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_GetObjectScreenCoverageData") => (Pointer, &[], "crate::scene_picture::coverage()"),
+            ("ScriptCore.World", "World_EnableObjectScreenCoverage") => (Void, &[Scalar("u32")], "crate::scene_picture::enable(_arg0 != 0)"),
+            ("ScriptCore.World", "World_ForceVisibilityForPicture") => (Void, &[Scalar("i8")], "crate::scene_picture::force(_arg0 != 0)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_CloneObject") => (Scalar("u64"), &[Scalar("u64")], "crate::thumbnail_manager::preparation::clone_object(_arg0)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_SetSceneObject") => (Scalar("u64"), &[Scalar("u64")], "crate::thumbnail_manager::preparation::set_object(_arg0)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_LookupBBPreviewBound") => (Pointer, &[Scalar("u64")], "crate::thumbnail_manager::preview::bound(_arg0)"),

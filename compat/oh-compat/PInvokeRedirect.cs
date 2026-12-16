@@ -358,7 +358,9 @@ namespace OpenHood.Compat
                         }
                         bool simulationKeys = method.DeclaringType.FullName == "ScriptCore.Simulator"
                             && import.EntryPoint == "Simulator_GetAllSimulationObjectKeysImpl";
-                        if ((simulationKeys || (method.DeclaringType.FullName == "ScriptCore.DeviceConfig"
+                        bool coverage = method.DeclaringType.FullName == "ScriptCore.World"
+                            && import.EntryPoint == "World_GetObjectScreenCoverageData";
+                        if ((simulationKeys || coverage || (method.DeclaringType.FullName == "ScriptCore.DeviceConfig"
                             && import.EntryPoint == "DeviceConfig_GetResolutionList"))
                             && IsEngineImportModule(import.Module.Name))
                         {
@@ -371,7 +373,8 @@ namespace OpenHood.Compat
                             {
                                 UnmanagedType = string.Empty,
                                 ManagedType = method.Module.ImportReference(typeof(SlotNamesMarshaler)),
-                                Cookie = simulationKeys ? "simulation-keys" : "resolution-list"
+                                Cookie = simulationKeys ? "simulation-keys" :
+                                    coverage ? "screen-coverage" : "resolution-list"
                             };
                             result.HasFieldMarshal = true;
                         }

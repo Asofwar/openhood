@@ -76,6 +76,8 @@ pub(super) struct ScenePicking {
     surfaces: Vec<Surface>,
     placements: Vec<usize>,
     picker: Option<ScenePicker>,
+    coverage: Option<ScenePicker>,
+    collect_coverage: bool,
 }
 
 impl ScenePicking {
@@ -99,19 +101,19 @@ impl ScenePicking {
     }
 
     pub(super) fn surface(&mut self, surface: Surface) {
-        if self.cursor.is_some() {
+        if self.cursor.is_some() || self.collect_coverage {
             self.surfaces.push(surface);
         }
     }
 
     pub(super) fn world_terrain(&mut self, count: usize) {
-        if self.cursor.is_some() {
+        if self.cursor.is_some() || self.collect_coverage {
             self.surfaces.resize(count, Surface::WorldTerrain);
         }
     }
 
     pub(super) fn placements(&mut self) -> Option<&mut Vec<usize>> {
-        self.cursor.map(|_| &mut self.placements)
+        (self.cursor.is_some() || self.collect_coverage).then_some(&mut self.placements)
     }
 
     pub(super) fn submit(
@@ -122,15 +124,23 @@ impl ScenePicking {
         batches: &SceneBatches<'_>,
         particles: Option<&oh_render::preview::ParticlePass>,
     ) -> Result<()> {
-        let Some(cursor) = self.cursor.take() else {
+        if self.cursor.is_none() && !self.collect_coverage {
             return Ok(());
-        };
+        }
         ensure!(
             self.surfaces.len() == batches.surfaces.len()
                 && self.placements.len()
                     == batches.objects.as_ref().map_or(0, |o| o.transforms.len()),
             "pick metadata does not match visible geometry"
         );
+        if self.collect_coverage {
+            self.coverage
+                .get_or_insert_with(|| ScenePicker::for_coverage(gpu.0, preview))
+                .submit_with_particles(gpu, preview, view, batches, [0.5; 2], particles)?;
+        }
+        let Some(cursor) = self.cursor.take() else {
+            return Ok(());
+        };
         let picker = self
             .picker
             .get_or_insert_with(|| ScenePicker::new(gpu.0, preview));
@@ -141,6 +151,49 @@ impl ScenePicking {
 }
 
 impl OpenLot {
+    /// Collect visible object and actor extents independently of the cursor.
+    pub fn set_capture_coverage(&mut self, enabled: bool) {
+        self.picking.collect_coverage = enabled;
+        if !enabled {
+            self.picking.coverage = None;
+        }
+    }
+
+    /// Alternating simulation GUIDs and packed XYWH values for the completed view.
+    pub fn object_coverage(&self) -> Result<Vec<u64>> {
+        let mut owners = BTreeMap::<u64, [u8; 4]>::new();
+        let Some(picker) = &self.picking.coverage else {
+            return Ok(Vec::new());
+        };
+        picker.visit_coverage(|geometry, rect| {
+            let Some((SceneHitKind::Object | SceneHitKind::Sim, id, _)) =
+                self.picked_owner(geometry)
+            else {
+                return;
+            };
+            if id == 0 {
+                return;
+            }
+            let target = owners.entry(id).or_insert(rect);
+            target[0] = target[0].min(rect[0]);
+            target[1] = target[1].min(rect[1]);
+            target[2] = target[2].max(rect[2]);
+            target[3] = target[3].max(rect[3]);
+        })?;
+        Ok(owners
+            .into_iter()
+            .flat_map(|(id, [x, y, r, b])| {
+                let packed = u32::from_be_bytes([
+                    x,
+                    y,
+                    (r - x).saturating_add(1),
+                    (b - y).saturating_add(1),
+                ]);
+                [id, u64::from(packed)]
+            })
+            .collect())
+    }
+
     /// Arm the next visible view. Coordinates start at the upper left.
     pub fn set_pick_cursor(&mut self, cursor: Option<[f32; 2]>) {
         self.picking.request(cursor);

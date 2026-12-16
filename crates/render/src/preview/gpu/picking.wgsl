@@ -83,6 +83,8 @@ fn pick_sea(
 }
 
 fn picked(v: PickVertex) -> vec4<u32> {
+    // A coverage pass needs only the winning owner, with one ray per pixel.
+    if pick_view.ray.w != 0.0 { return vec4<u32>(0u, 0u, 0u, v.key); }
     // Rasterization snaps projected vertices to a subpixel grid. Intersect the
     // unrounded camera ray with the visible triangle's plane to recover its position.
     let ray = pick_view.ray.xyz;

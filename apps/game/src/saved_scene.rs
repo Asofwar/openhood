@@ -93,6 +93,8 @@ pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> 
 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
+    coverage_epoch: extern "system" fn() -> u64,
+    publish_coverage: unsafe extern "system" fn(u64, *const u64, usize),
     scene_draw: extern "system" fn() -> i32,
     debug_lines: oh_scriptcore::debug_frame::VisitDebugFrameV1,
     sims: sims::Source,
@@ -177,6 +179,9 @@ impl LiveSceneSources {
         Ok(Self {
             scene_draw,
             debug_lines: debug_lines::load(library)?,
+            // SAFETY: the getter and publisher are versioned exports of the same DLL.
+            coverage_epoch: *unsafe { library.get(b"oh_coverage_epoch_v1\0") }?,
+            publish_coverage: *unsafe { library.get(b"oh_publish_coverage_v1\0") }?,
             sims: sims::load(library)?,
             heads: sims::private::load(library)?,
             // SAFETY: the scene library exposes a synchronous scalar query.
@@ -1121,6 +1126,11 @@ impl SavedSceneRenderer {
             None => None,
         };
         lot.set_pick_cursor(pick.as_ref().map(|request| request.uv));
+        let coverage = live.and_then(|(sources, _)| {
+            let epoch = (sources.coverage_epoch)();
+            (epoch != 0).then_some((epoch, sources.publish_coverage))
+        });
+        lot.set_capture_coverage(coverage.is_some());
         let submission = live
             .and_then(|(sources, _)| sources.submission)
             .map(Submission::begin);
@@ -1154,6 +1164,11 @@ impl SavedSceneRenderer {
         drop(submission);
         finish_gpu_work(&self.device, validation)?;
         let (status, _) = frame.context("draw the active saved lot")?;
+        if let Some((epoch, publish)) = coverage {
+            let words = lot.object_coverage()?;
+            // SAFETY: the synchronous publisher copies these words before returning.
+            unsafe { publish(epoch, words.as_ptr(), words.len()) };
+        }
         if let Some(request) = pick {
             request.publish(lot.picked()?)?;
         }

@@ -954,6 +954,8 @@ impl Drop for SavedNativeReader {
             .is_some_and(|reader| reader.handle == self.handle)
         {
             INITIALIZING_READER.store(0, Ordering::Release);
+            #[cfg(native_stubs)]
+            crate::scene_picture::reset();
             let removed = readers.active.take();
             drop(readers);
             #[cfg(native_stubs)]
