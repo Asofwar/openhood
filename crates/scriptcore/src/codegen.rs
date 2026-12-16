@@ -174,6 +174,10 @@ impl ValidatedImport {
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
+                        "ScriptCore.OnlineFeatures",
+                        "OnlineFeaturesHost_ShareHolidayGreetingCard"
+                    )
+                    | (
                         "ScriptCore.SocialFeatures",
                         "SocialFeaturesHost_GetBlazeLoginToken"
                     )
@@ -557,6 +561,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_WaitForDownload") => (Void, &[Scalar("u64"), Pointer], "crate::tasks::requests::download(_arg0,_arg1);"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_ShareMemory") => (Void, &[Scalar("u32"), Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, Scalar("i8"), Scalar("u32")], "crate::online::share::memory(_arg0,_arg1,_arg2.0,[unsafe { crate::native::read_string(_arg3, usize::MAX) },unsafe { crate::native::read_string(_arg4, usize::MAX) },unsafe { crate::native::read_string(_arg5, usize::MAX) }],_arg6,_arg7);"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_ShareHolidayGreetingCard") => (Void, &[Scalar("u32"), Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString, AbiKind::WideString, Pointer], "crate::online::share::card(_arg0,_arg1,_arg2.0,[unsafe { crate::native::read_string(_arg3, usize::MAX) },unsafe { crate::native::read_string(_arg4, usize::MAX) }],unsafe { crate::native::object_ids(_arg5) });"),
             ("ScriptCore.Juice", "Juice_TelemetryLogCoverage") => (Void, &[AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, Scalar("i32")], "if crate::online::telemetry::enabled(){ crate::online::telemetry::coverage([unsafe { crate::native::read_string(_arg0, usize::MAX) },unsafe { crate::native::read_string(_arg1, usize::MAX) },unsafe { crate::native::read_string(_arg2, usize::MAX) }],_arg3); }"),
             ("ScriptCore.Juice", "Juice_TelemetryLogEvent") => (Void, &[AbiKind::WideString, AbiKind::WideString, Scalar("f32"), Scalar("i32"), Scalar("f32"), AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, AbiKind::Aggregate(12), AbiKind::Aggregate(12)], "if crate::online::telemetry::enabled(){ crate::online::telemetry::event([unsafe { crate::native::read_string(_arg0, usize::MAX) },unsafe { crate::native::read_string(_arg1, usize::MAX) },unsafe { crate::native::read_string(_arg5, usize::MAX) },unsafe { crate::native::read_string(_arg6, usize::MAX) },unsafe { crate::native::read_string(_arg7, usize::MAX) },unsafe { crate::native::read_string(_arg8, usize::MAX) }],_arg2,_arg3,_arg4,[_arg9.0,_arg10.0]); }"),
             ("ScriptCore.Juice", "Juice_TelemetrySetState") => (Void, &[AbiKind::WideString, AbiKind::WideString], "if crate::online::telemetry::enabled(){ crate::online::telemetry::state(unsafe { crate::native::read_string(_arg0, usize::MAX) },unsafe { crate::native::read_string(_arg1, usize::MAX) }); }"),

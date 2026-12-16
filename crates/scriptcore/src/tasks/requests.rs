@@ -33,6 +33,20 @@ fn wait_service(mut yield_pass: impl FnMut() -> bool, mut pending: impl FnMut() 
     yield_pass()
 }
 
+pub(crate) fn download(id: u64, callback: *mut c_void) {
+    let caller = oh_task_current();
+    if crate::online::share::pending(id) {
+        super::analyze_yield();
+        if !wait_service(
+            || oh_task_yield_pass() == 1,
+            || crate::online::share::pending(id),
+        ) {
+            return;
+        }
+    }
+    deliver_void(callback, caller, "OnlineFeaturesHost_WaitForDownload");
+}
+
 pub(crate) fn service(callback: *mut c_void, textures: bool) {
     super::analyze_yield();
     let caller = oh_task_current();

@@ -3,6 +3,7 @@
 
 pub(crate) mod events;
 pub(crate) mod launcher;
+pub(crate) mod share;
 pub(crate) mod telemetry;
 use serde::Deserialize;
 use serde_json::json;
@@ -38,6 +39,7 @@ struct Report {
     unreachable: bool,
     check_domain: bool,
     launcher_running: bool,
+    downloading: std::collections::BTreeSet<u64>,
     patch_available: bool,
     patch_ignored: bool,
 }

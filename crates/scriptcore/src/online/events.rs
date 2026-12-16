@@ -110,6 +110,16 @@ pub(crate) fn answer(share: bool, accepted: bool) {
     }
 }
 
+pub(super) fn upload_error(id: u32, error: u32) {
+    queue().notices.push_back(Notice {
+        kind: 3,
+        first: id,
+        second: 0,
+        third: i64::from(error),
+        text: Vec::new(),
+    });
+}
+
 pub(crate) fn social(first: u32, second: u32, third: i64) {
     queue().notices.push_back(Notice {
         kind: 4,
