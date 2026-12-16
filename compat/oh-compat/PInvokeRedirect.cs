@@ -807,6 +807,7 @@ namespace OpenHood.Compat
                 "UIManager_GetStringPropertyImpl", "UIManager_ComboBoxGetValueImpl");
             AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 3, "UserToolUtils_GetPresetStringImpl");
+            AdjustStringReturns(module, "ScriptCore.GameUtils", 2, "GameUtils_GetConfigStringValue");
             AdjustStringReturns(module, "ScriptCore.World", 1,
                 "World_GetLotName", "World_GetLotNameKey", "World_GetLotDescription",
                 "World_GetLotDescriptionKey", "World_GetLotAddress", "World_GetLotAddressKey");

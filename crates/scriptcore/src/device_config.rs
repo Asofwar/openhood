@@ -21,6 +21,10 @@ static DISPLAY: Mutex<Option<DisplayMode>> = Mutex::new(None);
 #[allow(unsafe_code)]
 pub(crate) mod video;
 
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod state;
+
 /// The live 3D render target can have a different aspect from the UI layout.
 #[cfg(native_stubs)]
 pub(crate) fn render_size() -> Option<[u32; 2]> {
@@ -92,6 +96,7 @@ pub(crate) fn declared_options(rules: &str) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(test)]
 /// Outcome of reading one option.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum OptionValue {
@@ -99,7 +104,7 @@ pub(crate) enum OptionValue {
     Undeclared,
     /// The stored profile value.
     Value(u32),
-    /// The value would come from the rules' defaults, which are not evaluated.
+    /// The profile does not select a valid setting. Consult the active rule defaults.
     Unresolved,
 }
 
@@ -137,6 +142,11 @@ fn property_value(profile: Option<&str>, name: &str, fallback: i32) -> i32 {
     let Some(text) = profile.and_then(|profile| profile_entries(profile, name).last()) else {
         return fallback;
     };
+    decimal(text)
+}
+
+fn decimal(text: &str) -> i32 {
+    let text = text.trim_start();
     let sign = if text.starts_with('-') { -1 } else { 1 };
     text.strip_prefix(['+', '-'])
         .unwrap_or(text)
@@ -161,9 +171,10 @@ pub(crate) fn get_property(name: Option<std::ffi::OsString>, fallback: i32) -> i
     let Some(key) = name.as_deref().and_then(std::ffi::OsStr::to_str) else {
         return fallback;
     };
-    property_value(read_profile().as_deref(), key, fallback)
+    state::property(key).unwrap_or_else(|| property_value(read_profile().as_deref(), key, fallback))
 }
 
+#[cfg(test)]
 /// Looks up an option by its exact declared name.
 pub(crate) fn option_value(rules: &str, profile: Option<&str>, name: &str) -> OptionValue {
     if !declared_options(rules).contains(&name) {
@@ -298,25 +309,7 @@ pub(crate) unsafe fn get_option(
     name: Option<std::ffi::OsString>,
     value: *mut core::ffi::c_void,
 ) -> i8 {
-    const ENTRY: &str = "DeviceConfig_GetOption";
-    let (Some(rules), Some(name)) = (rules(), name.and_then(|n| n.into_string().ok())) else {
-        crate::saved_native_reader::record_unimplemented(ENTRY);
-        return 0;
-    };
-    let profile = read_profile();
-    match option_value(rules, profile.as_deref(), &name) {
-        OptionValue::Undeclared => 0,
-        OptionValue::Value(stored) => {
-            if let Some(out) = unsafe { value.cast::<u32>().as_mut() } {
-                *out = stored;
-            }
-            1
-        }
-        OptionValue::Unresolved => {
-            crate::saved_native_reader::record_unimplemented(ENTRY);
-            0
-        }
-    }
+    unsafe { state::option(name, value, false) }
 }
 
 #[cfg(test)]

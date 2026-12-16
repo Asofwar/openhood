@@ -319,6 +319,17 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetErrorCode") => (Scalar("u32"), &[], "crate::device_config::state::error()"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetErrorLine") => (Scalar("i32"), &[], "crate::device_config::state::line()"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetVideoCardLevel") => (Scalar("i32"), &[], "crate::device_config::state::card_level()"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_IsCardRecognized") => (Scalar("i8"), &[], "crate::device_config::state::recognized()"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_IsAASupported") => (Scalar("i8"), &[], "i8::from(crate::device_config::state::config(\"DisallowEdgeSmoothing\",0)==0)"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_IsDriverOld") => (Scalar("i8"), &[], "i8::from(crate::device_config::state::config(\"ReportOldGraphicsDriver\",0)!=0)"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_GetOptionDefault") => (Scalar("i8"), &[AbiKind::WideString, Pointer], "unsafe { crate::device_config::state::option(crate::wide_path(_arg0),_arg1,true) }"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_SetOption") => (Scalar("i8"), &[AbiKind::WideString, Scalar("u32")], "crate::device_config::state::set_option(unsafe { crate::wide_path(_arg0) },_arg1)"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_SetProperty") => (Void, &[AbiKind::WideString, Scalar("i32")], "crate::device_config::state::set_property(unsafe { crate::wide_path(_arg0) },_arg1)"),
+            ("ScriptCore.GameUtils", "GameUtils_GetConfigValue") => (Scalar("i8"), &[AbiKind::WideString, Pointer], "unsafe { crate::device_config::state::config_word(crate::wide_path(_arg0),_arg1) }"),
+            ("ScriptCore.GameUtils", "GameUtils_GetConfigStringValue") => (Pointer, &[AbiKind::WideString, AbiKind::WideString], "crate::device_config::state::config_text(unsafe { crate::wide_path(_arg0) },unsafe { crate::native::read_string(_arg1,usize::MAX) })"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_GetResolutionList") => (Pointer, &[], "crate::device_config::video::resolutions()"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_IsCardSupported") => (Scalar("i8"), &[], "crate::device_config::video::supported()"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_IsMac") => (Scalar("i8"), &[], "i8::from(cfg!(target_os = \"macos\"))"),
