@@ -83,7 +83,8 @@ impl Sizes {
     fn extent(&self, key: Tgi, size: usize) -> [u32; 2] {
         let section = match key.type_id & !3 {
             0x0580_a2cc | 0x5437_2470 => SIM,
-            0x0580_a2b4 => OBJECT,
+            0x0580_a2b4 | 0x2653_e3c8 | 0x5de9_dba0 | 0x2d42_84f0 => OBJECT,
+            0x0589_dc44 => 0x6143_7143,
             0x626f_60cc => 0x6283_ae8a,
             0xd84e_7fc4 | 0xf6a0_b710 => 0x8c8a_aca8,
             FIRST_IMAGE | 0x9a6b_ff0c => 0xae0b_beee,
@@ -249,6 +250,11 @@ impl Request {
                     0x0580_a2b4 + size
                 }
             }
+            objd::build::FENCE => 0x2653_e3c8 + size,
+            types::STAIR_STYLE => 0x5de9_dba0 + size,
+            types::RAILING_STYLE => 0x2d42_84f0 + size,
+            oh_formats::catalog_wall::FINISH_TYPE => 0x0589_dc44 + size,
+            oh_formats::catalog_foundation::TYPE => types::IMAG_PNG,
             types::CASP | types::COMPOUND_BLEND | 0x93d8_4841 => {
                 group = self.index.max(0) as u32;
                 0x626f_60cc + size

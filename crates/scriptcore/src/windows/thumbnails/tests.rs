@@ -68,6 +68,34 @@ fn missing_templates_fail_and_objects_replace_the_description() {
 }
 
 #[test]
+fn build_styles_preserve_the_selected_design_group_and_use_their_own_size_class() {
+    let mut sizes = Sizes::default();
+    sizes.0.insert(OBJECT, [Some([32, 27]); 4]);
+    sizes.0.insert(0x6143_7143, [Some([19, 34]); 4]);
+    let mut req = request();
+    for (kind, base, expected) in [
+        (objd::build::FENCE, 0x2653_e3c8, [32, 27]),
+        (types::STAIR_STYLE, 0x5de9_dba0, [32, 27]),
+        (types::RAILING_STYLE, 0x2d42_84f0, [32, 27]),
+        (oh_formats::catalog_wall::FINISH_TYPE, 0x0589_dc44, [19, 34]),
+    ] {
+        req.source = key(kind, 0x8080_0041);
+        for size in 0..4 {
+            let image = req.key(size, None).unwrap();
+            assert_eq!(image, key(base + size, req.source.group));
+            assert_eq!(sizes.extent(image, size as usize), expected);
+        }
+    }
+    req.source = key(oh_formats::catalog_foundation::TYPE, 0x2012_3456);
+    for size in 0..4 {
+        assert_eq!(
+            req.key(size, None),
+            Some(key(types::IMAG_PNG, req.source.group))
+        );
+    }
+}
+
+#[test]
 fn dimensions_keep_the_rectangle_inside_a_power_of_two_texture() {
     let sizes = Sizes::parse(
         b"[ThumbnailDefault]\nsmall=(10, 20)\n[ThumbnailSIM]\nLarge = (77, 819) ; note\n",

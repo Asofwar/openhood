@@ -253,6 +253,74 @@ mod tests {
     }
 
     #[test]
+    fn a_packaged_design_uses_its_own_record_and_the_owners_mounted_keys() {
+        use crate::download_content::{lot_bin, packages::Cached};
+        use oh_formats::types;
+
+        let product = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 23,
+        };
+        let template = Tgi {
+            type_id: types::XML,
+            group: 0,
+            instance: 8,
+        };
+        let preset = Tgi {
+            type_id: PRESET,
+            group: 0x0200_0000,
+            instance: 0,
+        };
+        let original = format!(r#"<preset><complate name="a" reskey="key:{template}"/></preset>"#);
+        let data =
+            objd::encode_design_resource(&original.encode_utf16().collect::<Vec<_>>(), 12).unwrap();
+        let manifest = format!(
+            r#"<manifest packagetype="preset" paidcontent="false">
+            <packageid>0x11</packageid>
+            <handler><preset type="1" reskey="0:{preset}" objkey="1:{product}" subsort="-1"/></handler>
+            <dependencylist><packageid>0x11</packageid><packageid>0x22</packageid></dependencylist>
+            <keylist><reskey>0:{preset}</reskey><reskey>1:{template}</reskey></keylist></manifest>"#
+        );
+        let bytes = lot_bin::package(BTreeMap::from([
+            (MANIFEST, manifest.into_bytes().into()),
+            (preset, data.into()),
+        ]))
+        .unwrap();
+        let package = Package::from_slice(&bytes).unwrap();
+        let m = metadata(&package).unwrap();
+        let pending = || Pending::read(&package, &m).unwrap().unwrap();
+        let mut registry = Registry::default();
+        let local_product = Tgi {
+            group: 8,
+            ..product
+        };
+        let local_template = Tgi {
+            group: 7,
+            ..template
+        };
+        registry.active.insert(
+            [0x22, 0],
+            Cached {
+                name: Vec::new(),
+                enabled: true,
+                kind: types::OBJD,
+                dependencies: Vec::new(),
+                keys: vec![(product, local_product), (template, local_template)],
+            },
+        );
+        let row = pending().resolve(&registry).unwrap();
+        assert_eq!(row.key, local_product);
+        assert_eq!(row.category, 3);
+        assert_eq!(row.subsort, u32::MAX);
+        assert!(String::from_utf16(&row.xml)
+            .unwrap()
+            .contains(&local_template.to_string()));
+        registry.active.get_mut(&[0x22, 0]).unwrap().enabled = false;
+        assert!(pending().resolve(&registry).is_none());
+    }
+
+    #[test]
     fn only_the_top_byte_selects_the_content_category() {
         assert_eq!(category(0x01ff_ffff), 2);
         assert_eq!(category(0x0200_1010), 3);

@@ -160,14 +160,19 @@ impl Directory {
         };
         let images = design::export_images();
         for size in [3, 1] {
-            let Some(key) = windows::database_key(source, index, size, 0, 0) else {
+            let direct = windows::portrait_target(source, index, size, 0, 0, 0).map(|p| p.0);
+            let database = || windows::database_key(source, index, size as i32, 0, 0);
+            let Some(key) = direct.or_else(database) else {
                 continue;
             };
+            if self.thumbnails.contains(&key) {
+                continue;
+            }
             let image = images
                 .iter()
                 .find(|(kind, _)| *kind == key.type_id)
                 .map(|(_, bytes)| bytes.clone())
-                .or_else(|| windows::packed_image(key));
+                .or_else(|| windows::packed_image(database()?));
             if let Some(image) = image.filter(|v| v.starts_with(b"\x89PNG")) {
                 self.thumbnails.push(key);
                 entries.insert(key, image.into());
