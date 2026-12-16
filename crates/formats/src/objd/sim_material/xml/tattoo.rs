@@ -69,6 +69,49 @@ impl TattooPreset {
         self.replace(name, 2, bytes.to_vec(), format_numbers(&rgba(bytes)));
     }
 
+    fn point(&self, name: &str) -> Option<[f32; 2]> {
+        let bytes = self.first(name)?.1.bytes.first_chunk::<8>()?;
+        Some(std::array::from_fn(|i| {
+            f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().expect("coordinate"))
+        }))
+    }
+
+    fn bounds(&self, layer: Option<usize>) -> [f32; 4] {
+        let prefix = layer.map_or_else(String::new, |n| format!("Layer{n}"));
+        let top = self.point(&format!("{prefix}UpperLeft"));
+        if top.is_none() && layer.is_none() {
+            return [0.; 4];
+        }
+        let [x0, y0] = top.unwrap_or_default();
+        let [x1, y1] = self
+            .point(&format!("{prefix}LowerRight"))
+            .unwrap_or_default();
+        [x0, y0, x1, y1]
+    }
+
+    pub fn dimensions(&self, primary: bool) -> Vec<f32> {
+        if primary {
+            self.bounds(None).to_vec()
+        } else {
+            (1..=5).flat_map(|n| self.bounds(Some(n))).collect()
+        }
+    }
+
+    pub fn set_dimensions(&mut self, values: &[f32]) {
+        for (index, rect) in values.chunks_exact(4).enumerate() {
+            let layer = index + 1;
+            for (suffix, point) in [("UpperLeft", &rect[..2]), ("LowerRight", &rect[2..])] {
+                let bytes = point.iter().flat_map(|value| value.to_le_bytes()).collect();
+                self.replace(
+                    &format!("Layer{layer}{suffix}"),
+                    5,
+                    bytes,
+                    format_numbers(point),
+                );
+            }
+        }
+    }
+
     pub fn opacity(&self) -> u32 {
         self.word(OPACITY).unwrap_or_default()
     }
@@ -136,6 +179,29 @@ mod tests {
         assert_eq!(next.colors(5), [0xff00_ff00]);
         assert_eq!(next.opacity(), 0x4080_00ff);
         assert!(next.first("Layer5ColorG").is_none());
+    }
+
+    #[test]
+    fn bounds_use_unrounded_pairs_and_keep_partial_layer_records() {
+        let mut p = read(
+            r#"<complate name="A">
+            <value key="LowerRight" value="1,1"/>
+            <value key="Layer1LowerRight" value="0.9,0.7"/>
+            <value key="Layer2UpperLeft" value="0.123456,0.2"/>
+        </complate>"#,
+        );
+        assert_eq!(p.dimensions(true), [0.; 4]);
+        let all = p.dimensions(false);
+        assert_eq!(all.len(), 20);
+        assert_eq!(all[..8], [0., 0., 0.9, 0.7, 0.123456, 0.2, 0., 0.]);
+        p.set_dimensions(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+        let updated = p.dimensions(false);
+        assert_eq!(updated[..4], [0., 0., 0.3, 0.4]);
+        assert_eq!(updated[4..], all[4..]);
+        let primary = read(
+            r#"<complate name="A"><value key="UpperLeft" value="0.5,0.25"/><value key="LowerRight" value="1,1"/></complate>"#,
+        );
+        assert_eq!(primary.dimensions(true), [0.5, 0.25, 1., 1.]);
     }
 
     #[test]

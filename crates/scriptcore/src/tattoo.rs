@@ -31,6 +31,27 @@ pub(crate) fn colors(units: Option<Vec<u16>>, layer: u32) -> *mut c_void {
     words(&preset.colors(layer), "CASUtils_ExtractTattooColors")
 }
 
+pub(crate) fn dimensions(units: Option<Vec<u16>>, primary: bool) -> *mut c_void {
+    let Some(preset) = units.map(TattooPreset::read) else {
+        return null_mut();
+    };
+    let raw = preset
+        .dimensions(primary)
+        .into_iter()
+        .map(f32::to_bits)
+        .collect::<Vec<_>>();
+    words(&raw, "CASUtils_ExtractTattooDimensions")
+}
+
+pub(crate) fn set_dimensions(units: Option<Vec<u16>>, values: Option<Vec<f32>>) -> *mut c_void {
+    let (Some(units), Some(values)) = (units, values.filter(|v| v.len() >= 4)) else {
+        return null_mut();
+    };
+    let mut preset = TattooPreset::read(units);
+    preset.set_dimensions(&values);
+    text(preset)
+}
+
 pub(crate) fn opacity(units: Option<Vec<u16>>) -> u32 {
     units.map_or(0, |text| TattooPreset::read(text).opacity())
 }

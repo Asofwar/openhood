@@ -131,6 +131,7 @@ namespace OpenHood.Compat
                     "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
                 AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectTattooColors", 3, 1,
                     "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
+                AdjustFloatArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectTattooDimensions", 2, 1);
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
                 for (int i = 1; i <= 4; ++i)
@@ -180,6 +181,7 @@ namespace OpenHood.Compat
                     {
                         AdjustVideoSettingsReturn(method, import);
                         AdjustColorArrayReturn(method, import);
+                        AdjustTattooDimensionsReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustWorldArrayReturn(method, import);
                         AdjustWorldArrayOutputs(method, import);
@@ -211,6 +213,29 @@ namespace OpenHood.Compat
                     return rewritten;
                 }
             }
+        }
+
+        private static void AdjustTattooDimensionsReturn(MethodDefinition method, PInvokeInfo import)
+        {
+            if (method.Module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.CASUtils"
+                || import.EntryPoint != "CASUtils_ExtractTattooDimensions"
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            var result = method.MethodReturnType;
+            var array = result.MarshalInfo as SafeArrayMarshalInfo;
+            if (method.ReturnType.FullName != "System.Single[]" || method.Parameters.Count != 2
+                || method.Parameters[0].ParameterType.FullName != "System.String"
+                || method.Parameters[1].ParameterType.FullName != "System.Boolean"
+                || array == null || array.ElementType != VariantType.R4)
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+            result.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = method.Module.ImportReference(typeof(FloatArrayMarshaler)),
+                Cookie = "result"
+            };
+            result.HasFieldMarshal = true;
         }
 
         private static void AdjustColorArrayReturn(MethodDefinition method, PInvokeInfo import)
@@ -676,7 +701,7 @@ namespace OpenHood.Compat
                 "CASUtils_InjectEyebrowColorImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_DesignPresetReplaceHairColorsImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 3, "CASUtils_InjectTattooColors",
-                "CASUtils_InjectTattooOpacity");
+                "CASUtils_InjectTattooOpacity", "CASUtils_InjectTattooDimensions");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 0, "DownloadContent_GetExportBinPackageNamesImpl");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 1, "DownloadContent_GetExportBinPackageInfoImpl");
             AdjustStringReturns(module, "ScriptCore.EAText", 4,

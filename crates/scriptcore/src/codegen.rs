@@ -216,6 +216,8 @@ impl ValidatedImport {
                             | "Slots_GetChildrenImpl"
                     )
                     | ("ScriptCore.CASUtils", "CASUtils_ExtractHairColorImpl")
+                    | ("ScriptCore.CASUtils", "CASUtils_ExtractTattooDimensions")
+                    | ("ScriptCore.CASUtils", "CASUtils_InjectTattooDimensions")
                     | ("ScriptCore.CASUtils", "CASUtils_ExtractTattooColors")
                     | ("ScriptCore.CASUtils", "CASUtils_InjectTattooColors")
                     | ("ScriptCore.CASUtils", "CASUtils_ExtractEnabledLayerIndices")
@@ -293,6 +295,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_ExtractTattooDimensions") => (Pointer, &[AbiKind::WideString, Scalar("i8")], "crate::tattoo::dimensions(unsafe { crate::native::read_string(_arg0, usize::MAX) }, _arg1 != 0)"),
+            ("ScriptCore.CASUtils", "CASUtils_InjectTattooDimensions") => (Pointer, &[AbiKind::WideString, Pointer], "crate::tattoo::set_dimensions(unsafe { crate::native::read_string(_arg0, usize::MAX) }, unsafe { crate::native::float_array(_arg1) }.flatten())"),
             ("ScriptCore.CASUtils", "CASUtils_ExtractTattooColors") => (Pointer, &[AbiKind::WideString, Scalar("u32")], "crate::tattoo::colors(unsafe { crate::native::read_string(_arg0, usize::MAX) }, _arg1)"),
             ("ScriptCore.CASUtils", "CASUtils_InjectTattooColors") => (Pointer, &[AbiKind::WideString, Pointer, Scalar("u32")], "crate::tattoo::set_colors(unsafe { crate::native::read_string(_arg0, usize::MAX) }, unsafe { crate::native::tattoo_colors(_arg1) }, _arg2)"),
             ("ScriptCore.CASUtils", "CASUtils_ExtractTattooOpacity") => (Scalar("u32"), &[AbiKind::WideString], "crate::tattoo::opacity(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
