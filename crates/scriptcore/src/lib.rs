@@ -96,6 +96,8 @@ mod facial_blend;
 mod footprints;
 #[cfg(native_stubs)]
 mod game_locale;
+#[cfg(native_stubs)]
+mod game_strings;
 #[cfg(any(native_stubs, test))]
 #[allow(unsafe_code)]
 mod game_time;
