@@ -14,6 +14,7 @@ use oh_vfs::Vfs;
 
 use crate::{resources, saved_native_reader::record_unimplemented};
 
+pub(crate) mod design_presets;
 pub(crate) mod lists;
 pub(crate) mod modular;
 pub(crate) mod moodlets;

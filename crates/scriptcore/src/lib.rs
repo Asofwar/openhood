@@ -75,6 +75,8 @@ mod cas_text_search;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod catalog_products;
+#[cfg(native_stubs)]
+use catalog_products::design_presets;
 mod clip_ids;
 #[cfg(any(native_stubs, test))]
 mod clouds;

@@ -15,12 +15,25 @@ pub(super) struct List<'a> {
 
 impl<'a> List<'a> {
     pub(super) fn new(key: Tgi, object: &'a objd::Object) -> Self {
+        Self::from_ids(key, &object.preset_ids, object.finish.as_ref())
+    }
+
+    pub(super) fn from_ids(
+        key: Tgi,
+        embedded: &'a [u32],
+        finish: Option<&'a objd::FinishProduct>,
+    ) -> Self {
         Self {
-            embedded: &object.preset_ids,
-            finish: object.finish.as_ref(),
+            embedded,
+            finish,
             user: user_presets::for_product(key),
             object_ids: key.type_id == oh_formats::types::OBJD,
         }
+    }
+
+    pub(super) fn user_xml(&self, index: usize) -> Option<Vec<u16>> {
+        let row = self.user.get(index.checked_sub(self.embedded.len())?)?;
+        Some(row.xml.clone())
     }
 
     pub(super) fn ids(&self) -> impl Iterator<Item = u32> + '_ {

@@ -279,6 +279,13 @@ namespace OpenHood.Compat
                 AdjustFloatArrayParameter(module, "ScriptCore.Animation", "Animation_StartRandomClipController", 7, 5);
                 AdjustFloatArrayParameter(module, "ScriptCore.Animation", "Animation_StartRandomClipController", 7, 6);
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
+                AdjustArrayParameter(module, "ScriptCore.World", "World_ObjectDesigner_AddColorInfoPresetImpl", 2, 1,
+                    "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.World", "World_ObjectDesigner_SetDesignPresetCompositorImpl", 1, 0,
+                    "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
+                for (int i = 1; i <= 2; ++i)
+                    AdjustArrayParameter(module, "ScriptCore.World", "World_ObjectDesigner_CreateDesignPresetThumbnailImpl", 3, i,
+                        "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
                 for (int i = 1; i <= 4; ++i)
                     AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_Shake", 5, i);
@@ -1266,6 +1273,9 @@ namespace OpenHood.Compat
                 "World_GetLotName", "World_GetLotNameKey", "World_GetLotDescription",
                 "World_GetLotDescriptionKey", "World_GetLotAddress", "World_GetLotAddressKey");
             AdjustStringReturns(module, "ScriptCore.World", 2, "World_GetFloorSurfaceTypeImpl");
+            AdjustStringReturns(module, "ScriptCore.World", 1, "World_ObjectDesigner_GetDesignPresetImpl",
+                "World_ObjectDesigner_GetObjectDesignPresetImpl");
+            AdjustStringReturns(module, "ScriptCore.World", 2, "World_ObjectDesigner_GetBuildBuyDesignPresetImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 1, "CASUtils_FacialBlendGetNameImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 5, "CASUtils_SimBuilderGetBoneDeltaImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_SimOutfitGetPartPresetImpl");

@@ -173,6 +173,18 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | (
+                        "ScriptCore.World",
+                        "World_ObjectDesigner_AddColorInfoPresetImpl"
+                    )
+                    | (
+                        "ScriptCore.World",
+                        "World_ObjectDesigner_CreateDesignPresetThumbnailImpl"
+                    )
+                    | (
+                        "ScriptCore.World",
+                        "World_ObjectDesigner_SetDesignPresetCompositorImpl"
+                    )
                     | ("ScriptCore.World", "World_GetGameObjTuningDataImpl")
                     | ("ScriptCore.World", "World_SetGameObjTuningDataImpl")
                     | (
@@ -677,6 +689,28 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ObjectDesigner_AddColorInfoPresetImpl") => (Void, &[AbiKind::Aggregate(16), Pointer], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg1, |bytes| { crate::resources::user_presets::put_color(crate::resources::managed_key(_arg0.0), bytes.to_vec()); }) };"),
+            ("ScriptCore.World", "World_ObjectDesigner_AddDesignPresetImpl") => (Scalar("u32"), &[AbiKind::WideString, Scalar("u32")], "crate::design_presets::add(unsafe { crate::native::read_string(_arg0, usize::MAX) }, _arg1)"),
+            ("ScriptCore.World", "World_ObjectDesigner_ClearObjectDesignPresetImpl") => (Void, &[Scalar("u64")], "crate::design::set_object_preset(_arg0, None);"),
+            ("ScriptCore.World", "World_ObjectDesigner_CreateDesignPresetThumbnailImpl") => (Void, &[Scalar("u32"), Pointer, Pointer], "crate::design_presets::create_thumbnail(_arg0, unsafe { [_arg1, _arg2].map(|p| crate::save_stream_bridge::buffers::with_bytes(p, crate::design_presets::channel)) });"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetBuildBuyDesignPresetImpl") => (Pointer, &[Scalar("u32"), AbiKind::Aggregate(12)], "crate::design_presets::build_buy_preset(_arg0, _arg1.0)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetDefaultPresetIdImpl") => (Scalar("u32"), &[], "crate::design_presets::default_id()"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetDesignPresetCountImpl") => (Scalar("u32"), &[], "crate::design_presets::count()"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetDesignPresetIdFromIndexImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::design_presets::id(_arg0)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetDesignPresetImpl") => (Pointer, &[Scalar("u32")], "crate::design_presets::preset(_arg0)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetDesignPresetIndexFromIdImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::design_presets::index(_arg0)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetDesignPresetIndexFromKeyAndIdImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16), Scalar("u32")], "crate::design_presets::index_for(crate::resources::managed_key(_arg0.0), _arg1)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetDesignPresetSubsortImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::design_presets::subsort(_arg0)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetDesignPresetThumbnailImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::design_presets::thumbnail(_arg0)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetObjectDesignPresetImpl") => (Pointer, &[Scalar("u64")], "crate::design_presets::object_preset(_arg0)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetPresetContentCategoryFromKeyImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16), Scalar("u32")], "crate::design_presets::category_for(crate::resources::managed_key(_arg0.0), _arg1)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetPresetContentCategoryImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::design_presets::category(_arg0)"),
+            ("ScriptCore.World", "World_ObjectDesigner_IsUserColorInfoPresetImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16)], "i8::from(crate::resources::user_presets::has_color(crate::resources::managed_key(_arg0.0)))"),
+            ("ScriptCore.World", "World_ObjectDesigner_IsUserDesignPresetImpl") => (Scalar("i8"), &[Scalar("u32")], "i8::from(crate::design_presets::is_user(_arg0))"),
+            ("ScriptCore.World", "World_ObjectDesigner_RemoveColorInfoPresetImpl") => (Void, &[AbiKind::Aggregate(16)], "crate::resources::user_presets::remove_color(crate::resources::managed_key(_arg0.0));"),
+            ("ScriptCore.World", "World_ObjectDesigner_RemoveDesignPresetByIdImpl") => (Scalar("i8"), &[Scalar("u32")], "i8::from(crate::design_presets::remove(_arg0))"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetDesignPresetCompositorImpl") => (Void, &[Pointer], "crate::design_presets::set_compositor(unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg0, |bytes| oh_formats::character_materials::parse_recipe(bytes).ok()) });"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetPresetInfoImpl") => (Void, &[Scalar("u64"), AbiKind::WideString], "crate::design::set_object_preset(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) });"),
             ("ScriptCore.VisualEffect", "Swarm_SetEffectHeadlineTextureOverride") => (Scalar("i8"), &[Scalar("u64"), AbiKind::WideString], "crate::saved_native_reader::swarm::textures::headline(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
             ("ScriptCore.World", "World_HasAnyRoofAtPosImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::roofs::at_position(crate::native::read_vector3(_arg0.0)))"),
             ("ScriptCore.World", "World_HasAnyRoofImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::roofs::has_any(_arg0))"),
