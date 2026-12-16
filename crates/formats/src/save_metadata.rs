@@ -26,6 +26,8 @@ pub struct HouseholdMetadata {
     pub world_name: String,
     /// Name of the saved household.
     pub household_name: String,
+    /// Free-form description displayed by the load menu.
+    pub household_bio: String,
     /// Identifiers of the saved household and its lot.
     pub active_household: ActiveHousehold,
 }
@@ -45,9 +47,9 @@ pub enum Error {
     /// Missing header marker, unknown byte order or missing world file name.
     #[error("invalid saved world file header")]
     WorldHeader,
-    /// The word preceding the identifiers has an unknown layout.
-    #[error("unsupported field before active household identifiers")]
-    UnsupportedField,
+    /// A string would exceed the length field in a metadata resource.
+    #[error("save metadata field too long")]
+    FieldSize,
 }
 
 /// Reads the version 3 identity prefix. The suffix is opaque.
@@ -59,26 +61,71 @@ pub fn parse_active_household(bytes: &[u8]) -> Result<ActiveHousehold, Error> {
 
 /// Reads the world name, household name, and identifiers from the version 3 prefix.
 pub fn parse_household_metadata(mut bytes: &[u8]) -> Result<HouseholdMetadata, Error> {
-    let version = u32::from_le_bytes(take(&mut bytes)?);
+    read_prefix(&mut bytes)
+}
+
+fn read_prefix(bytes: &mut &[u8]) -> Result<HouseholdMetadata, Error> {
+    let version = u32::from_le_bytes(take(bytes)?);
     if version != 3 {
         return Err(Error::Version(version));
     }
 
-    let world_name = read_name(&mut bytes, true)?;
-    let household_name = read_name(&mut bytes, true)?;
-    if u32::from_le_bytes(take(&mut bytes)?) != 0 {
-        return Err(Error::UnsupportedField);
-    }
+    let world_name = read_name(bytes, true)?;
+    let household_name = read_name(bytes, true)?;
+    let household_bio = read_name(bytes, true)?;
 
     let active_household = ActiveHousehold {
-        household_id: u64::from_le_bytes(take(&mut bytes)?),
-        lot_id: u64::from_le_bytes(take(&mut bytes)?),
+        household_id: u64::from_le_bytes(take(bytes)?),
+        lot_id: u64::from_le_bytes(take(bytes)?),
     };
     Ok(HouseholdMetadata {
         world_name,
         household_name,
+        household_bio,
         active_household,
     })
+}
+
+fn write_name(output: &mut Vec<u8>, text: &str) -> Result<(), Error> {
+    let units = text.encode_utf16();
+    let len = u32::try_from(units.clone().count()).map_err(|_| Error::FieldSize)?;
+    output.extend(len.to_le_bytes());
+    output.extend(units.flat_map(u16::to_le_bytes));
+    Ok(())
+}
+
+/// Update the v3 identity, preserving the four build strings and any
+/// extension following the optional home-world name.
+pub fn update_household_metadata(
+    original: Option<&[u8]>,
+    metadata: &HouseholdMetadata,
+    home_world: &str,
+) -> Result<Vec<u8>, Error> {
+    let mut output = 3_u32.to_le_bytes().to_vec();
+    write_name(&mut output, &metadata.world_name)?;
+    write_name(&mut output, &metadata.household_name)?;
+    write_name(&mut output, &metadata.household_bio)?;
+    output.extend(metadata.active_household.household_id.to_le_bytes());
+    output.extend(metadata.active_household.lot_id.to_le_bytes());
+    let mut suffix = original.unwrap_or_default();
+    if original.is_some() {
+        read_prefix(&mut suffix)?;
+    }
+    if suffix.is_empty() {
+        output.extend([0; 16]);
+    } else {
+        let versions = suffix;
+        for _ in 0..4 {
+            read_name(&mut suffix, true)?;
+        }
+        output.extend_from_slice(&versions[..versions.len() - suffix.len()]);
+        if !suffix.is_empty() {
+            read_name(&mut suffix, true)?;
+        }
+    }
+    write_name(&mut output, home_world)?;
+    output.extend_from_slice(suffix);
+    Ok(output)
 }
 
 fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], Error> {
@@ -188,6 +235,7 @@ mod tests {
         let expected = HouseholdMetadata {
             world_name: "Test Town".to_owned(),
             household_name: "House 🏠".to_owned(),
+            household_bio: String::new(),
             active_household: FIXTURE_IDS,
         };
         assert_eq!(parse_household_metadata(&bytes), Ok(expected.clone()));
@@ -213,13 +261,36 @@ mod tests {
         assert_eq!(parse_active_household(&bytes), Err(Error::Version(4)));
 
         let mut bytes = fixture();
-        let reserved = bytes.len() - 20;
-        bytes[reserved] = 1;
-        assert_eq!(parse_active_household(&bytes), Err(Error::UnsupportedField));
+        let length = bytes.len() - 20;
+        bytes[length] = 1;
+        assert_eq!(parse_active_household(&bytes), Err(Error::Truncated));
 
         let mut bytes = fixture();
         bytes[8..10].copy_from_slice(&0xDC00_u16.to_le_bytes());
         assert_eq!(parse_active_household(&bytes), Err(Error::Utf16));
+    }
+
+    #[test]
+    fn metadata_rewrite_keeps_build_fields_and_uses_utf16_lengths() {
+        let mut bytes = fixture();
+        let mut info = parse_household_metadata(&bytes).unwrap();
+        for value in [1u8, 2, 3, 4, 5] {
+            bytes.extend([1, 0, 0, 0, value, 0]);
+        }
+        bytes.extend([9, 10]);
+        info.household_bio = "🏡 family".into();
+        let result = update_household_metadata(Some(&bytes), &info, "Home").unwrap();
+        let mut tail = result.as_slice();
+        assert_eq!(read_prefix(&mut tail).unwrap(), info);
+        for value in [1u8, 2, 3, 4] {
+            assert_eq!(
+                read_name(&mut tail, true).unwrap(),
+                char::from(value).to_string()
+            );
+        }
+        assert_eq!(read_name(&mut tail, true).unwrap(), "Home");
+        assert_eq!(tail, [9, 10]);
+        assert!(update_household_metadata(Some(&bytes[..bytes.len() - 3]), &info, "").is_err());
     }
 
     fn world_header(version: u32, little: bool, name: &str) -> Vec<u8> {

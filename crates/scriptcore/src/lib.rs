@@ -168,6 +168,8 @@ mod runtime_stats;
 mod save_changes;
 #[cfg(native_stubs)]
 mod save_handles;
+#[cfg(native_stubs)]
+mod save_metadata_update;
 #[cfg(any(native_stubs, test))]
 mod save_resource_scope;
 mod save_slot;

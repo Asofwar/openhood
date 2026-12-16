@@ -47,7 +47,8 @@ fn metadata_string(path: &Path) -> Result<*mut u16> {
         .context("read selected save menu metadata")?;
     ensure!(
         !metadata.world_name.contains(['|', '\0'])
-            && !metadata.household_name.contains(['|', '\0']),
+            && !metadata.household_name.contains(['|', '\0'])
+            && !metadata.household_bio.contains(['|', '\0']),
         "save metadata contains an unsupported string separator"
     );
     // The original parser supplies defaults for fields beyond the verified prefix.
@@ -56,6 +57,8 @@ fn metadata_string(path: &Path) -> Result<*mut u16> {
         .encode_utf16()
         .chain([u16::from(b'|')])
         .chain(metadata.household_name.encode_utf16())
+        .chain([u16::from(b'|')])
+        .chain(metadata.household_bio.encode_utf16())
         .collect();
     task_string(&units, 0)
 }

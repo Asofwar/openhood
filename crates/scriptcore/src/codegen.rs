@@ -710,6 +710,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.GameUtils", "GameUtils_HasSaveFileImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "crate::save_metadata_update::has_world(unsafe { crate::wide_path(_arg0) }, unsafe { crate::wide_path(_arg1) })"),
+            ("ScriptCore.UIManager", "UIManager_SetSaveGameMetadataImpl") => (Void, &[AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, Scalar("u64"), Scalar("u64"), Scalar("i32")], "crate::save_metadata_update::set([_arg0,_arg1,_arg2,_arg3].map(|p| unsafe { crate::wide_path(p) }), _arg4, _arg5, _arg6 != 0);"),
             ("ScriptCore.World", "World_GetObjectScreenCoverageData") => (Pointer, &[], "crate::scene_picture::coverage()"),
             ("ScriptCore.World", "World_EnableObjectScreenCoverage") => (Void, &[Scalar("u32")], "crate::scene_picture::enable(_arg0 != 0)"),
             ("ScriptCore.World", "World_ForceVisibilityForPicture") => (Void, &[Scalar("i8")], "crate::scene_picture::force(_arg0 != 0)"),
