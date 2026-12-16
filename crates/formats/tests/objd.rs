@@ -733,6 +733,7 @@ proptest! {
     fn malformed_catalog_resources_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = objd::parse(&data);
         let _ = objd::thumbnail_instance(&data);
+        let _ = objd::moodlets(&data);
         let _ = objd::parse_inline_material(&data, &[]);
         let _ = objd::parse_objk(&data);
         let _ = objd::parse_vpxy(&data);
@@ -844,6 +845,32 @@ fn sound_fields_follow_the_mask_and_stay_out_of_the_key_table() {
     );
     body.pop();
     assert!(objd::sound_types(&keyed_resource(0x21, body, &[OBJK])).is_err());
+}
+
+#[test]
+fn effect_id_terminates_the_query_but_not_the_counted_record() {
+    let mut body = 0u32.to_le_bytes().to_vec();
+    placed_catalog_fields(&mut body, 0x21, 0, 1);
+    body.extend([0; 28 + 4 + 16 + 16 + 4]);
+    body.extend([2, 0, b'a', 0]);
+    let base = body.len();
+    body.extend(
+        [14u32, 0, 4, 11, u32::MAX, 11, 0, 0, 4, 7, 3, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    let bytes = keyed_resource(0x21, body.clone(), &[OBJK]);
+    let effects = objd::moodlets(&bytes).unwrap();
+    assert_eq!((effects.icon, effects.degree), (14, 0));
+    assert_eq!(
+        effects.effects().collect::<Vec<_>>(),
+        [[11, u32::MAX], [11, 0]]
+    );
+    assert_eq!(objd::fallback_object(&bytes).unwrap(), Some(OBJK));
+    body.truncate(base + 12 + 3 * 8);
+    assert!(objd::moodlets(&keyed_resource(0x21, body.clone(), &[OBJK])).is_err());
+    body[base + 8..base + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(objd::moodlets(&keyed_resource(0x21, body, &[OBJK])).is_err());
 }
 
 #[test]

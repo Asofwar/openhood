@@ -756,6 +756,8 @@ namespace OpenHood.Compat
                     expected = new[] { u };
                     break;
                 case "UserToolUtils_GetObjectProductPresetIdListImpl":
+                case "UserToolUtils_GetMoodletEffectTextIdsImpl":
+                case "UserToolUtils_GetMoodletEffectTextValuesImpl":
                     expected = new[] { u, wide, u };
                     break;
                 case "UserToolUtils_GetObjectProductListFilteredImpl":

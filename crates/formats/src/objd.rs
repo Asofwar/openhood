@@ -214,22 +214,67 @@ pub fn catalog_blocks_water(data: &[u8]) -> Result<bool, Error> {
         && object.first_subcategories & EXCLUDED == 0)
 }
 
+/// Product icon and counted effect rows following the two catalog sound names.
+#[derive(Debug, Default)]
+pub struct Moodlets<'a> {
+    /// First 32-bit selector, or zero on pre-0x13 products.
+    pub icon: u32,
+    /// Second 32-bit selector.
+    pub degree: u32,
+    rows: &'a [u8],
+}
+
+impl Moodlets<'_> {
+    /// Ordered [text ID, raw value] pairs up to the first empty ID.
+    pub fn effects(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
+        self.rows
+            .chunks_exact(8)
+            .map(|row| {
+                std::array::from_fn(|column| {
+                    u32::from_le_bytes(std::array::from_fn(|i| row[4 * column + i]))
+                })
+            })
+            .take_while(|pair| pair[0] != 0)
+    }
+}
+
+fn after_sounds(data: &[u8]) -> Result<Reader<'_>, Error> {
+    let mut body = placement_tail(data)?.1;
+    body.skip(4)?;
+    body.catalog_string()?;
+    body.catalog_string()?;
+    Ok(body)
+}
+
+fn read_moodlets<'a>(body: &mut Reader<'a>) -> Result<Moodlets<'a>, Error> {
+    let icon = body.word()?;
+    let degree = body.word()?;
+    let size = body.count()?.checked_mul(8).ok_or(Error::Truncated)?;
+    Ok(Moodlets {
+        icon,
+        degree,
+        rows: body.take(size)?,
+    })
+}
+
+/// Read the optional 0x13 product extension without copying its effect rows.
+pub fn moodlets(data: &[u8]) -> Result<Moodlets<'_>, Error> {
+    if Reader(data).word()? < 0x13 {
+        catalog_entry(data)?;
+        return Ok(Moodlets::default());
+    }
+    read_moodlets(&mut after_sounds(data)?)
+}
+
 /// Replacement object used when a catalog product cannot be imported.
-/// Only version 19 and later have the two selectors and their
-/// counted pairs between audio names and the fallback resource ordinal.
 pub fn fallback_object(data: &[u8]) -> Result<Option<Tgi>, Error> {
     let (version, _, keys) = keyed(data, false)?;
     if version < 0x12 {
         return Ok(None);
     }
-    let mut body = placement_tail(data)?.1;
-    body.skip(4)?;
-    body.catalog_string()?;
-    body.catalog_string()?;
+    let mut body = after_sounds(data)?;
     if version >= 0x13 {
-        body.skip(8)?;
-        let count = body.count()?;
-        body.skip(count.checked_mul(8).ok_or(Error::Truncated)?)?;
+        read_moodlets(&mut body)?;
     }
     lookup(&keys, body.count()?)
 }

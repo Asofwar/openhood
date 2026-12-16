@@ -174,6 +174,14 @@ impl ValidatedImport {
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetMoodletEffectTextIdsImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetMoodletEffectTextValuesImpl"
+                    )
+                    | (
                         "ScriptCore.Simulator",
                         "Simulator_GetSimulationObjectNameImpl"
                     )
@@ -667,6 +675,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetMoodletEffectTextIdsImpl") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32")], "crate::catalog_products::moodlets::text(_arg0, _arg1, _arg2, false)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetMoodletEffectTextValuesImpl") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32")], "crate::catalog_products::moodlets::text(_arg0, _arg1, _arg2, true)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetMoodletIconInfoImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Pointer, Pointer], "unsafe { crate::catalog_products::moodlets::icon(_arg0, _arg1, _arg2, _arg3, _arg4) }"),
             ("ScriptCore.World", "World_CanSeePointImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("u64")], "i8::from(crate::saved_native_reader::route_candidates::can_see_point(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0), _arg2))"),
             ("ScriptCore.World", "World_CanSeeSkyFromPosImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::route_candidates::can_see_sky(crate::native::read_vector3(_arg0.0)))"),
             ("ScriptCore.Simulator", "Simulator_GetSimulationObjectNameImpl") => (Pointer, &[AbiKind::Aggregate(16)], "crate::resources::name_map::simulation_name(_arg0.0)"),

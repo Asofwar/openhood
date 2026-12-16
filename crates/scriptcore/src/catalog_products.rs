@@ -16,6 +16,7 @@ use crate::{resources, saved_native_reader::record_unimplemented};
 
 pub(crate) mod lists;
 pub(crate) mod modular;
+pub(crate) mod moodlets;
 pub(crate) mod presets;
 
 const GET: &str = "UserToolUtils_GetProductImpl";
