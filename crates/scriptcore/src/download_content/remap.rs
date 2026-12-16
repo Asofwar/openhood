@@ -22,6 +22,12 @@ pub(super) fn fresh(key: Tgi, used: impl Fn(&Tgi) -> bool) -> Option<Tgi> {
     };
     for _ in 0..5000 {
         let instance = (u64::from(next()) << 32) | u64::from(next());
+        // Localization tables keep their language byte across imports.
+        let instance = if key.type_id == 0x2205_57da {
+            (key.instance & 0xff00_0000_0000_0000) | (instance & 0x00ff_ffff_ffff_ffff)
+        } else {
+            instance
+        };
         let result = Tgi { instance, ..key };
         if !used(&result)
             && !save_resource_scope::contains(&result)

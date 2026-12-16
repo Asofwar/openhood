@@ -17,7 +17,7 @@ fn key(instance: u64) -> Tgi {
 
 /// Only the second offset is needed to release a stored inventory. A
 /// broken dependency list must not prevent deletion of the envelope.
-fn dependencies(data: &[u8]) -> Option<Vec<Tgi>> {
+pub(super) fn dependencies(data: &[u8]) -> Option<Vec<Tgi>> {
     let mut header = Reader(data);
     let _keys = header.u32()?;
     let start = header.u32()? as usize;
@@ -25,6 +25,38 @@ fn dependencies(data: &[u8]) -> Option<Vec<Tgi>> {
         return None;
     }
     Reader(data.get(start..)?).table()
+}
+
+/// Patch only the two counted resource directories. The managed payload
+/// includes its own stream and must retain its byte positions exactly.
+pub(super) fn rekey(data: &mut [u8], map: &std::collections::BTreeMap<Tgi, Tgi>) -> Option<()> {
+    let mut header = Reader(data);
+    let offsets = [
+        header.u32()? as usize,
+        header.u32()? as usize,
+        header.u32()? as usize,
+    ];
+    if offsets[0] < 16
+        || offsets[0] > offsets[1]
+        || offsets[1] > offsets[2]
+        || offsets[2] > data.len()
+    {
+        return None;
+    }
+    for pair in offsets.windows(2) {
+        let range = data.get_mut(pair[0]..pair[1])?;
+        let (count, body) = range.split_first_chunk_mut::<4>()?;
+        if (u32::from_le_bytes(*count) as usize).checked_mul(16)? != body.len() {
+            return None;
+        }
+        for row in body.chunks_exact_mut(16) {
+            let key = crate::resources::managed_key(row[..].try_into().ok()?);
+            if let Some(&next) = map.get(&key) {
+                row.copy_from_slice(&crate::resources::managed_key_bytes(Some(next)));
+            }
+        }
+    }
+    Some(())
 }
 
 pub(crate) fn delete(instance: u64) -> i8 {

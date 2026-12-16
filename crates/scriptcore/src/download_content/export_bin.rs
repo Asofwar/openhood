@@ -232,6 +232,28 @@ pub(crate) fn delete(name: Option<OsString>) -> i32 {
     1
 }
 
+/// Lookup uses the same precedence as enumeration and accepts a single
+/// filename. Never resolve an arbitrary path from a managed argument.
+pub(super) fn package(name: &OsStr) -> Option<Package> {
+    if !super::disk::valid(name)
+        || !Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("package"))
+    {
+        return None;
+    }
+    for source in sources() {
+        if source.product.is_none() && super::disk::removed("Library", name) {
+            continue;
+        }
+        let path = source.path.join(name);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return Package::open(&path).ok();
+        }
+    }
+    None
+}
+
 pub(super) fn sources() -> Vec<Source> {
     let mut items = libraries(
         configured("OPENHOOD_GAME_DIR").as_deref(),

@@ -12,7 +12,7 @@ use std::{
 
 static WRITES: Mutex<()> = Mutex::new(());
 
-fn valid(name: &OsStr) -> bool {
+pub(super) fn valid(name: &OsStr) -> bool {
     let path = Path::new(name);
     path.file_name() == Some(name)
         && !name.to_string_lossy().contains([':', '\0'])

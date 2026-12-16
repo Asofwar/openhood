@@ -609,6 +609,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_ImportHouseholdContentsFromExportBinImpl") => (Scalar("u64"), &[AbiKind::WideString], "crate::download_content::relocate::from_library(unsafe { crate::wide_path(_arg0) })"),
+            ("ScriptCore.DownloadContent", "DownloadContent_ImportHouseholdContentsFromTravelBinImpl") => (Scalar("u64"), &[], "crate::download_content::relocate::from_travel()"),
             ("ScriptCore.DownloadContent", "DownloadContent_StoreHouseholdContentsImpl") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer, Pointer], "unsafe { crate::download_content::household::store(_arg0,_arg1,_arg2,_arg3) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_ImportHouseholdContentsImpl") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer, Pointer], "unsafe { crate::download_content::household::import(_arg0,_arg1,_arg2,_arg3) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_DeleteHouseholdContentsImpl") => (Scalar("i8"), &[Scalar("u64")], "crate::download_content::household::delete(_arg0)"),

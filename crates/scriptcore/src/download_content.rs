@@ -31,6 +31,8 @@ mod package_info;
 #[allow(unsafe_code)]
 pub(crate) mod packages;
 #[cfg(native_stubs)]
+pub(crate) mod relocate;
+#[cfg(native_stubs)]
 mod remap;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
