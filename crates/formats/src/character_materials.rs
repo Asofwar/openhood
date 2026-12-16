@@ -81,29 +81,32 @@ fn read_recipe(data: &[u8], depth: u8, parent_keys: Option<&[Tgi]>) -> Result<Re
     }
     let mut header = Reader::new(data, "TXTC header");
     let version = header.word()?;
-    if !(6..=8).contains(&version) {
+    if !(1..=8).contains(&version) {
         return Err(Error::Version {
             kind: "TXTC",
             version,
         });
     }
-    let body_bytes = header.count()?;
-    let mut body = Reader::new(header.take(body_bytes)?, "TXTC body");
-    let count = byte(&mut header)?;
-    let local_keys = table(header, usize::from(count), |reader| {
-        Ok(Tgi {
-            instance: u64::from_le_bytes(reader.array()?),
-            group: reader.word()?,
-            type_id: reader.word()?,
-        })
-    })?;
+    let (mut body, local_keys) = if version >= 6 {
+        let body_bytes = header.count()?;
+        let body = Reader::new(header.take(body_bytes)?, "TXTC body");
+        let count = usize::from(byte(&mut header)?);
+        (body, table(header, count, inline_key)?)
+    } else {
+        (header, Vec::new())
+    };
+    let indexed = version >= 6 || parent_keys.is_some();
     let keys = parent_keys.unwrap_or(&local_keys);
     let mut embedded = Vec::new();
     if version >= 7 {
         for _ in 0..byte(&mut body)? {
-            let key = short_key(keys, byte(&mut body)?)?;
-            let size = body
-                .count()?
+            let index = byte(&mut body)?;
+            let length = body.count()?;
+            if length == 0 {
+                continue;
+            }
+            let key = short_key(keys, index)?;
+            let size = length
                 .checked_sub(3)
                 .ok_or(Error::Invalid("TXTC embedded size"))?;
             let recipe = read_recipe(body.take(size)?, depth + 1, Some(keys))?;
@@ -111,18 +114,33 @@ fn read_recipe(data: &[u8], depth: u8, parent_keys: Option<&[Tgi]>) -> Result<Re
             body.skip(3)?;
         }
     }
-    let pattern_size = body.word()?;
-    let part_type = body.word()?;
-    body.skip(1)?;
-    let count = body.count()?;
-    if version >= 8 {
+    let pattern_size = if version >= 3 { body.word()? } else { 0 };
+    let part_type = if version >= 4 { body.word()? } else { 0 };
+    if version >= 5 {
         body.skip(1)?;
     }
-    let mut steps = Vec::new();
+    let count = body.count()?;
+    if count > 64 {
+        return Err(Error::Invalid("TXTC step count"));
+    }
+    // Precompiled step handles require an owning runtime. A standalone
+    // byte stream carries the portable property form of the steps.
+    if version >= 8 && byte(&mut body)? != 0 {
+        return Err(Error::Invalid("TXTC precompiled steps"));
+    }
+    let mut steps = Vec::with_capacity(count);
     for _ in 0..count {
         steps.push(read_step(&mut body, |reader| {
-            short_key(keys, byte(reader)?)
+            if indexed {
+                short_key(keys, byte(reader)?)
+            } else {
+                let key = inline_key(reader)?;
+                Ok((key.type_id != 0).then_some(key))
+            }
         })?);
+    }
+    if matches!(version, 2 | 3) {
+        read_legacy_names(&mut body)?;
     }
     if !body.remaining().is_empty() {
         return Err(Error::Invalid("TXTC body size"));
@@ -134,6 +152,28 @@ fn read_recipe(data: &[u8], depth: u8, parent_keys: Option<&[Tgi]>) -> Result<Re
         steps,
         embedded,
     })
+}
+
+fn inline_key(reader: &mut Reader<'_>) -> Result<Tgi, Error> {
+    Ok(Tgi {
+        instance: u64::from_le_bytes(reader.array()?),
+        group: reader.word()?,
+        type_id: reader.word()?,
+    })
+}
+
+fn read_legacy_names(body: &mut Reader<'_>) -> Result<(), Error> {
+    let mut length = usize::from(u16::from_le_bytes(body.array()?));
+    if length == 0 {
+        return Ok(());
+    }
+    loop {
+        body.skip(length)?;
+        if u64::from_le_bytes(body.array()?) == 0 {
+            return Ok(());
+        }
+        length = usize::from(u16::from_le_bytes(body.array()?));
+    }
 }
 
 pub(crate) fn read_step(
@@ -150,7 +190,10 @@ pub(crate) fn read_step(
         if property == 0 {
             return Ok(result);
         }
-        body.skip(1)?;
+        if byte(body)? != 0 {
+            // A deleted property has neither an encoding nor a payload.
+            continue;
+        }
         let encoding = byte(body)?;
         let length = match encoding {
             0 | 1 | 5 => 1,
@@ -294,11 +337,7 @@ pub fn parse_tone(data: &[u8]) -> Result<Tone, Error> {
     }
     let texture_key = |r: &mut Reader<'_>| -> Result<Option<Tgi>, Error> {
         if version == 2 {
-            let key = Tgi {
-                instance: u64::from_le_bytes(r.array()?),
-                group: r.word()?,
-                type_id: r.word()?,
-            };
+            let key = inline_key(r)?;
             Ok((key.type_id != 0).then_some(key))
         } else {
             lookup(&keys, r.word()?, u32::MAX)

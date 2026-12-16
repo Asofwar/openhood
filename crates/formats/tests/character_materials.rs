@@ -9,6 +9,64 @@ const IMAGE: Tgi = Tgi {
 };
 
 #[test]
+fn old_recipe_references_follow_versioned_header_and_names() {
+    for version in 1u32..=5 {
+        let mut bytes = version.to_le_bytes().to_vec();
+        if version >= 3 {
+            words(&mut bytes, &[1]);
+        }
+        if version >= 4 {
+            words(&mut bytes, &[8]);
+        }
+        if version >= 5 {
+            bytes.push(1);
+        }
+        words(&mut bytes, &[1, 11]);
+        bytes.push(1); // absent property, immediately followed by the next id
+        words(&mut bytes, &[14]);
+        bytes.extend([0, 12]);
+        bytes.extend(IMAGE.instance.to_le_bytes());
+        words(&mut bytes, &[IMAGE.group, IMAGE.type_id, 0]);
+        if matches!(version, 2 | 3) {
+            bytes.extend([2, 0, b'a', b'b']);
+            bytes.extend(23u64.to_le_bytes());
+            bytes.extend([0, 0]);
+            bytes.extend(0u64.to_le_bytes());
+        }
+        let recipe = material::parse_recipe(&bytes).unwrap();
+        assert_eq!(recipe.version, version);
+        assert_eq!(recipe.pattern_size, u32::from(version >= 3));
+        assert_eq!(recipe.part_type, if version >= 4 { 8 } else { 0 });
+        assert_eq!(recipe.steps[0].references.len(), 1);
+        assert_eq!(recipe.steps[0].references[0].key, Some(IMAGE));
+        assert!(material::parse_recipe(&bytes[..bytes.len() - 1]).is_err());
+    }
+}
+
+#[test]
+fn compositor_bounds_and_nonportable_steps() {
+    let mut bytes = vec![];
+    words(&mut bytes, &[1, 64]);
+    bytes.resize(8 + 64 * 4, 0);
+    assert_eq!(material::parse_recipe(&bytes).unwrap().steps.len(), 64);
+    bytes[4] += 1;
+    bytes.extend([0; 4]);
+    assert!(material::parse_recipe(&bytes).is_err());
+
+    let mut bytes = vec![];
+    words(&mut bytes, &[8, 20]);
+    bytes.extend([1, 0xff]);
+    words(&mut bytes, &[0, 1, 4]);
+    bytes.push(0);
+    words(&mut bytes, &[0]);
+    bytes.extend([0, 0]);
+    let recipe = material::parse_recipe(&bytes).unwrap();
+    assert!(recipe.embedded.is_empty());
+    bytes[27] = 1;
+    assert!(material::parse_recipe(&bytes).is_err());
+}
+
+#[test]
 fn texture_steps_keep_unknown_ids_and_resolve_images() {
     let mut bytes = vec![];
     words(&mut bytes, &[8, 0]);

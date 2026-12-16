@@ -8,7 +8,7 @@ use std::{
 
 use oh_dbpf::Tgi;
 use oh_formats::{
-    character_materials::{parse_comp, CompNode},
+    character_materials::{parse_comp, parse_recipe, CompNode, Recipe},
     types,
 };
 
@@ -134,6 +134,77 @@ pub(crate) fn pattern_key(handle: u32, key: [u8; 16], id: u32) -> [u8; 16] {
     resources::managed_key_bytes(Some(reserved))
 }
 
+fn resource_type(mask: u32) -> u32 {
+    if mask == 0 {
+        types::TXTF
+    } else {
+        types::TXTC
+    }
+}
+
+fn install(
+    part: &mut super::parts::Part,
+    dirty: &mut u32,
+    atlases: &mut [u32; 2],
+    name: u32,
+    mask: u32,
+    specular: bool,
+    recipe: Recipe,
+) {
+    let slot = usize::from(specular);
+    let material = part.bindings.get_mut(&name).expect("reserved material");
+    material.recipe = Some(Arc::new(recipe));
+    *dirty |= 0x100 << slot;
+    if mask != 0 {
+        part.channels[slot][mask.trailing_zeros() as usize] = Some(material.clone());
+        atlases[slot] |= mask;
+    }
+}
+
+/// Script calls choose the output channel explicitly. The serialized
+/// part type describes the recipe and may differ from the attachment.
+pub(crate) fn set_compositor(
+    handle: u32,
+    key: [u8; 16],
+    mask: u32,
+    specular: bool,
+    name: u32,
+    data: &[u8],
+) {
+    if data.is_empty() || (mask != 0 && mask & super::ALL_ATLASES == 0) {
+        return;
+    }
+    let Ok(recipe) = parse_recipe(data) else {
+        return;
+    };
+    let key = resources::managed_key(key);
+    let mut builders = BUILDERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut active = active_keys(&builders);
+    let Some(builder) = builders.get_mut(&handle) else {
+        return;
+    };
+    let Some(part) = builder.parts.iter_mut().find(|p| p.key == key) else {
+        return;
+    };
+    reserve(
+        part,
+        &mut builder.material_seed,
+        name,
+        resource_type(mask),
+        &mut active,
+        resources::resource_exists_by_key,
+    );
+    install(
+        part,
+        &mut builder.dirty,
+        &mut builder.dirty_atlases,
+        name,
+        mask,
+        specular,
+        recipe,
+    );
+}
+
 fn apply_with(
     handle: u32,
     key: Tgi,
@@ -180,29 +251,21 @@ fn apply_with(
         return false;
     };
     for output in &destinations {
-        let type_id = if output.recipe.part_type == 0 {
-            types::TXTF
-        } else {
-            types::TXTC
-        };
-        binding(output.name, type_id);
+        binding(output.name, resource_type(output.recipe.part_type));
     }
 
     // No channels change until every destination, including child fabrics,
     // has compiled. The separate SetPartPreset operation owns the XML.
     for output in destinations {
-        let slot = usize::from(output.specular);
-        let mask = output.recipe.part_type;
-        let material = part
-            .bindings
-            .get_mut(&output.name)
-            .expect("reserved material");
-        material.recipe = Some(Arc::new(output.recipe));
-        builder.dirty |= 0x100 << slot;
-        if mask != 0 {
-            part.channels[slot][mask.trailing_zeros() as usize] = Some(material.clone());
-            builder.dirty_atlases[slot] |= mask;
-        }
+        install(
+            part,
+            &mut builder.dirty,
+            &mut builder.dirty_atlases,
+            output.name,
+            output.recipe.part_type,
+            output.specular,
+            output.recipe,
+        );
     }
     true
 }

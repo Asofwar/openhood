@@ -43,9 +43,19 @@ impl Buffer {
 }
 
 pub(crate) unsafe fn create(raw: *const c_void) -> u32 {
+    // SAFETY: the import supplies a pinned byte array.
+    unsafe { with_bytes(raw, |bytes| memory::create(Some(bytes))) }
+}
+
+/// Borrow a pinned byte array until the alias returns. No data can
+/// escape the closure without being copied into owned storage.
+pub(crate) unsafe fn with_bytes<R: Default>(
+    raw: *const c_void,
+    apply: impl FnOnce(&[u8]) -> R,
+) -> R {
     // SAFETY: only the alias with the pinned byte array can enter this function.
     let Ok(buffer) = (unsafe { Buffer::borrow(raw) }) else {
-        return 0;
+        return R::default();
     };
     let bytes = if buffer.length == 0 {
         &[]
@@ -53,7 +63,7 @@ pub(crate) unsafe fn create(raw: *const c_void) -> u32 {
         // SAFETY: only borrowed for the duration of this call.
         unsafe { slice::from_raw_parts(buffer.address.cast::<u8>(), buffer.length) }
     };
-    memory::create(Some(bytes))
+    apply(bytes)
 }
 
 pub(crate) unsafe fn read_bytes(id: u32, raw: *const c_void, offset: i32, count: i32) -> i32 {

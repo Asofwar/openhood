@@ -216,6 +216,10 @@ impl ValidatedImport {
                             | "Slots_GetChildrenImpl"
                     )
                     | ("ScriptCore.CASUtils", "CASUtils_ExtractHairColorImpl")
+                    | (
+                        "ScriptCore.CASUtils",
+                        "CASUtils_SimBuilderSetPartCompositorImpl"
+                    )
                     | ("ScriptCore.CASUtils", "CASUtils_ExtractTattooDimensions")
                     | ("ScriptCore.CASUtils", "CASUtils_InjectTattooDimensions")
                     | ("ScriptCore.CASUtils", "CASUtils_ExtractTattooColors")
@@ -295,6 +299,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetPartCompositorImpl") => (Void, &[Scalar("u32"), AbiKind::Aggregate(16), Scalar("u32"), Scalar("i8"), Scalar("u32"), Pointer, Pointer], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg5, |data| crate::sim_builder::apply_preset::set_compositor(_arg0, _arg1.0, _arg2, _arg3 != 0, _arg4, data)) };"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetPatternKeyImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), AbiKind::Aggregate(16), Scalar("u32"), Pointer], "NativeAggregate16(crate::sim_builder::apply_preset::pattern_key(_arg0, _arg1.0, _arg2))"),
             ("ScriptCore.CASUtils", "CASUtils_CompareCompositeTattooPresets") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "i8::from(crate::tattoo::compare(unsafe { crate::native::read_string(_arg0, usize::MAX) }, unsafe { crate::native::read_string(_arg1, usize::MAX) }))"),
             ("ScriptCore.CASUtils", "CASUtils_DesignPresetMergeTattooTemplates") => (Pointer, &[AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, AbiKind::WideString], "crate::tattoo::merge(unsafe { crate::native::read_string(_arg0, usize::MAX) }, [unsafe { crate::native::read_string(_arg1, usize::MAX) }, unsafe { crate::native::read_string(_arg2, usize::MAX) }, unsafe { crate::native::read_string(_arg3, usize::MAX) }, unsafe { crate::native::read_string(_arg4, usize::MAX) }, unsafe { crate::native::read_string(_arg5, usize::MAX) }])"),

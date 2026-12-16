@@ -55,6 +55,39 @@ fn preset(text: &str) -> Vec<u16> {
 }
 
 #[test]
+fn byte_stream_reuses_fabric_and_binds_by_argument_mask() {
+    let h = create();
+    let key = managed_key_bytes(Some(PART));
+    let data = [1, 0, 0, 0, 0, 0, 0, 0];
+    assert!(parts::add(h, key));
+    let fabric = pattern_key(h, key, 17);
+    with(h, |b| b.dirty = 0);
+    set_compositor(h, key, 0x20, false, 18, &data);
+    set_compositor(h, key, 3, true, 18, &data[..7]);
+    set_compositor(h, [0; 16], 2, true, 18, &data);
+    with(h, |b| {
+        assert_eq!(b.dirty, 0);
+        assert_eq!(b.parts[0].bindings.len(), 1);
+    });
+    set_compositor(h, key, 0, false, 17, &data);
+    assert_eq!(pattern_key(h, key, 17), fabric);
+    set_compositor(h, key, 0b1100, true, 18, &data);
+    with(h, |b| {
+        assert_eq!(b.dirty, 0x300);
+        assert_eq!(b.dirty_atlases, [0, 0b1100]);
+        let part = &b.parts[0];
+        assert!(part.bindings[&17].recipe.is_some());
+        assert!(part.channels[0].iter().all(Option::is_none));
+        let material = part.channels[1][2].as_ref().unwrap();
+        assert_eq!(material.key, part.bindings[&18].key);
+        assert_eq!(material.key.type_id, types::TXTC);
+        assert_eq!(material.recipe.as_ref().unwrap().part_type, 0);
+        assert!(part.channels[1][3].is_none());
+    });
+    free(h);
+}
+
+#[test]
 fn direct_pattern_lookup_reserves_the_key_used_by_later_compilation() {
     let h = create();
     let key = managed_key_bytes(Some(PART));

@@ -131,6 +131,8 @@ namespace OpenHood.Compat
                     "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
                 AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectTattooColors", 3, 1,
                     "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
+                AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_SimBuilderSetPartCompositorImpl", 7, 5,
+                    "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
                 AdjustFloatArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectTattooDimensions", 2, 1);
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
