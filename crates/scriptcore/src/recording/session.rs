@@ -138,6 +138,24 @@ impl Recorder {
         self.session.movie.as_ref()?.sample(ui, has_ui)
     }
 
+    fn request_stop(&mut self) {
+        let pending = self
+            .requests
+            .viewport
+            .as_ref()
+            .and_then(|(_, _, sample)| *sample);
+        let in_flight = pending
+            .zip(self.session.movie.as_ref())
+            .is_some_and(|(sample, movie)| movie.id == sample.session);
+        if in_flight {
+            // An egui screenshot requested on the previous paint may still arrive.
+            self.session.closing = true;
+            self.session.change(Status::Stopped);
+        } else {
+            self.close(Status::Stopped);
+        }
+    }
+
     pub(super) fn encode(&mut self, sample: Sample, image: Option<&Frame>) {
         let Some(movie) = self
             .session
@@ -200,26 +218,7 @@ pub(crate) fn quick_clip(
 }
 
 pub(crate) fn stop() {
-    let mut state = recorder();
-    let in_flight = state
-        .requests
-        .viewport
-        .as_ref()
-        .and_then(|(_, _, s)| *s)
-        .is_some_and(|s| {
-            state
-                .session
-                .movie
-                .as_ref()
-                .is_some_and(|m| m.id == s.session)
-        });
-    if in_flight {
-        // An egui screenshot requested on the previous paint may still arrive.
-        state.session.closing = true;
-        state.session.change(Status::Stopped);
-    } else {
-        state.close(Status::Stopped);
-    }
+    recorder().request_stop();
 }
 
 pub(crate) fn status() -> Option<u32> {
@@ -244,5 +243,93 @@ pub(crate) fn dispatch_status() {
                 eprintln!("Could not deliver the recording state change");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::{decode_video, profile::Settings};
+    use std::path::Path;
+
+    fn primed(path: &Path, hud: bool) -> Result<Recorder> {
+        let ini = "[VideoRecording]\nLowQuality=video:rgb24, audio:none, fps:2\nSmall=2,2";
+        let settings = Settings::from_words([0, 0, 0, u32::from(hud), 1, 0, 1, 0]);
+        let mut state = Recorder::default();
+        state.session.active = true;
+        state.session.movie = Some(Movie::prepare_with_profile(
+            1,
+            settings,
+            Some(path.into()),
+            ini,
+        )?);
+        state.begin(true);
+        assert_eq!(state.session.status, Status::Paused);
+        assert!(state.sample(hud, true).is_none());
+        assert!(!path.exists());
+        Ok(state)
+    }
+
+    fn frame() -> Frame {
+        Frame {
+            width: 2,
+            height: 2,
+            rgba: [7, 30, 90, 255].repeat(4),
+        }
+    }
+
+    #[test]
+    fn a_second_pause_is_ignored_and_completion_publishes_the_closed_movie() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("timed.avi");
+        let mut state = primed(&path, false)?;
+        state.begin(false);
+        state.begin(true);
+        assert_eq!(state.session.status, Status::Running);
+        assert!(state.sample(true, true).is_none());
+        let first = state.sample(false, true).unwrap();
+        state.encode(first, Some(&frame()));
+        assert!(!path.exists());
+        let second = state.sample(false, true).unwrap();
+        state.encode(second, Some(&frame()));
+        assert_eq!(state.session.status, Status::Completed);
+        assert_eq!(
+            decode_video(&std::fs::read(path)?, 1).unwrap(),
+            (frame(), 1000)
+        );
+        state.request_stop();
+        assert_eq!(state.session.status, Status::Stopped);
+        Ok(())
+    }
+
+    #[test]
+    fn stop_awaits_the_pending_hud_capture_and_failed_capture_publishes_nothing() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("window.avi");
+        let mut state = primed(&path, true)?;
+        state.begin(false);
+        assert!(state.sample(false, true).is_none());
+        let sample = state.sample(true, true);
+        let ticket = state.requests.request_viewport(sample);
+        state.request_stop();
+        assert_eq!(state.session.status, Status::Stopped);
+        assert!(state.session.closing);
+        assert!(!path.exists());
+        let (_, sample) = state.requests.complete(ticket).unwrap();
+        state.encode(sample.unwrap(), Some(&frame()));
+        assert!(!state.session.closing);
+        assert_eq!(
+            decode_video(&std::fs::read(path)?, 0).unwrap(),
+            (frame(), 500)
+        );
+
+        let invalid = folder.path().join("cancelled.avi");
+        let mut state = primed(&invalid, true)?;
+        state.begin(false);
+        let sample = state.sample(true, true).unwrap();
+        state.encode(sample, None);
+        assert_eq!(state.session.status, Status::Error);
+        assert!(!invalid.exists());
+        Ok(())
     }
 }

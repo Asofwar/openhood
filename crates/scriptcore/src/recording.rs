@@ -22,10 +22,14 @@ use std::{
     },
 };
 
-static SNAPSHOT_QUALITY: AtomicU8 = AtomicU8::new(95);
+const MAX_QUALITY: u8 = 100;
+static SNAPSHOT_QUALITY: AtomicU8 = AtomicU8::new(MAX_QUALITY);
 
 pub(crate) fn set_snapshot_quality(quality: i32) {
-    SNAPSHOT_QUALITY.store(quality.clamp(1, 100) as u8, Ordering::Relaxed);
+    // The public option is parsed as a signed decimal, then passed to the
+    // recorder's unsigned quality field with saturation at full quality.
+    let quality = (quality as u32).min(u32::from(MAX_QUALITY)) as u8;
+    SNAPSHOT_QUALITY.store(quality, Ordering::Relaxed);
 }
 
 /// Return the most recent completed scene without any interface elements.
@@ -86,7 +90,7 @@ impl Requests {
         } else {
             self.scene.push(path)
         }
-        self.skip_flash = true;
+        self.skip_flash |= with_ui;
     }
 
     fn scene(&mut self, has_ui: bool) -> Vec<PathBuf> {
@@ -99,10 +103,10 @@ impl Requests {
     }
 
     fn request_viewport(&mut self, sample: Option<movie::Sample>) -> u64 {
-        self.skip_flash = false;
         if self.viewport.is_some() || (self.ui.is_empty() && sample.is_none()) {
             return 0;
         }
+        self.skip_flash = false;
         self.next = self.next.wrapping_add(1).max(1);
         self.viewport = Some((self.next, std::mem::take(&mut self.ui), sample));
         self.next
@@ -330,11 +334,14 @@ mod tests {
     #[test]
     fn window_requests_have_separate_frames_and_cannot_reuse_a_ticket() {
         let mut queue = Requests::default();
-        queue.push("hud".into(), true);
         queue.push("scene".into(), false);
+        assert!(!queue.skip_flash);
+        queue.push("hud".into(), true);
+        assert!(queue.skip_flash);
         assert_eq!(queue.scene(true), [PathBuf::from("scene")]);
         let ticket = queue.request_viewport(None);
         assert_ne!(ticket, 0);
+        assert!(!queue.skip_flash);
         assert_eq!(queue.request_viewport(None), 0);
         assert!(queue.complete(ticket + 1).is_none());
         assert_eq!(queue.complete(ticket).unwrap().0, [PathBuf::from("hud")]);

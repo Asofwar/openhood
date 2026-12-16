@@ -68,10 +68,6 @@ impl Encoder {
             std::env::var_os("OPENHOOD_MONO_COMPAT")
                 .context("missing compatibility assembly path")?,
         );
-        ensure!(
-            compat.is_absolute(),
-            "expected absolute compatibility assembly path"
-        );
         let helper = compat.canonicalize()?.with_file_name("oh-vp6.exe");
         let [width, height] = format.size;
         let mut command = Command::new(helper);

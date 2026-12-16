@@ -97,7 +97,17 @@ pub(super) struct Movie {
 impl Movie {
     #[cfg(native_stubs)]
     pub(super) fn prepare(id: u64, settings: Settings, path: Option<PathBuf>) -> Result<Self> {
-        let profile = Profile::parse(super::profile::installed()?, settings)?;
+        Self::prepare_with_profile(id, settings, path, super::profile::installed()?)
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn prepare_with_profile(
+        id: u64,
+        settings: Settings,
+        path: Option<PathBuf>,
+        ini: &str,
+    ) -> Result<Self> {
+        let profile = Profile::parse(ini, settings)?;
         let target = if settings.database() {
             let owner = crate::save_resource_scope::active_package()?
                 .context("recording outside a saved world")?;
