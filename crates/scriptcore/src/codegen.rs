@@ -253,6 +253,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            // Placement errors and obstruction IDs are returned in separate 64-bit arrays.
+            ("ScriptCore.World", "World_TestObjectPlacementPE") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::saved_native_reader::placement_pqi::diagnose(\"World_TestObjectPlacementPE\", _arg0, _arg1, std::ptr::null(), _arg2, std::ptr::null(), crate::saved_native_reader::placement_pqi::errors::Outputs::new(_arg3, _arg4, _arg5, _arg6, true)) }"),
+            ("ScriptCore.World", "World_TestObjectPlacementPQE") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Pointer, Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::saved_native_reader::placement_pqi::diagnose(\"World_TestObjectPlacementPQE\", _arg0, _arg1, std::ptr::null(), _arg2, _arg3, crate::saved_native_reader::placement_pqi::errors::Outputs::new(_arg4, _arg5, _arg6, _arg7, false)) }"),
+            ("ScriptCore.World", "World_TestObjectPlacementPQEI") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Pointer, Pointer, Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::saved_native_reader::placement_pqi::diagnose(\"World_TestObjectPlacementPQEI\", _arg0, _arg1, _arg2, _arg3, _arg4, crate::saved_native_reader::placement_pqi::errors::Outputs::new(_arg5, _arg6, _arg7, _arg8, false)) }"),
             // These overloads use the current orientation or an explicit quaternion, without exclusions.
             ("ScriptCore.World", "World_TestObjectPlacementP") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer], "unsafe { crate::saved_native_reader::placement_pqi::pose(\"World_TestObjectPlacementP\", _arg0, _arg1, std::ptr::null(), _arg2, std::ptr::null()) }"),
             ("ScriptCore.World", "World_TestObjectPlacementPQ") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Pointer], "unsafe { crate::saved_native_reader::placement_pqi::pose(\"World_TestObjectPlacementPQ\", _arg0, _arg1, std::ptr::null(), _arg2, _arg3) }"),
@@ -3257,10 +3261,11 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                         && import.row.class == "ScriptCore.World"
                     {
                         let width = match (import.row.entry_point.as_str(), index) {
-                            ("World_TestObjectPlacementP" | "World_TestObjectPlacementPQ", 2)
-                            | ("World_TestObjectPlacementPQI", 3) => Some(3),
-                            ("World_TestObjectPlacementPQ", 3)
-                            | ("World_TestObjectPlacementPQI", 4) => Some(4),
+                            ("World_TestObjectPlacementP" | "World_TestObjectPlacementPQ"
+                            | "World_TestObjectPlacementPE" | "World_TestObjectPlacementPQE", 2)
+                            | ("World_TestObjectPlacementPQI" | "World_TestObjectPlacementPQEI", 3) => Some(3),
+                            ("World_TestObjectPlacementPQ" | "World_TestObjectPlacementPQE", 3)
+                            | ("World_TestObjectPlacementPQI" | "World_TestObjectPlacementPQEI", 4) => Some(4),
                             _ => None,
                         };
                         if let Some(n) = width {

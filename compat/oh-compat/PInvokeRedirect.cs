@@ -144,6 +144,8 @@ namespace OpenHood.Compat
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustArrayParameter(module, "ScriptCore.World", "World_TestObjectPlacementPQI", 5, 2,
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.World", "World_TestObjectPlacementPQEI", 9, 2,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustArrayParameter(module, "ScriptCore.World", "World_ObjectFootprintContainsPoints", 4, 2,
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustArrayParameter(module, "ScriptCore.World", "World_CapturePhoto", 3, 1,
@@ -271,20 +273,38 @@ namespace OpenHood.Compat
         {
             var module = method.Module;
             if (module.Assembly.Name.Name != "ScriptCore" || method.DeclaringType.FullName != "ScriptCore.World"
-                || !IsEngineImportModule(import.Module.Name) || import.EntryPoint != "World_ObjectFootprintContainsPoints")
+                || !IsEngineImportModule(import.Module.Name))
                 return;
+            int expected;
+            switch (import.EntryPoint)
+            {
+                case "World_ObjectFootprintContainsPoints": expected = 4; break;
+                case "World_TestObjectPlacementPE": expected = 7; break;
+                case "World_TestObjectPlacementPQE": expected = 8; break;
+                case "World_TestObjectPlacementPQEI": expected = 9; break;
+                default: return;
+            }
             var args = method.Parameters;
-            var output = args.Count == 4 ? args[3] : null;
-            var array = output == null ? null : output.MarshalInfo as SafeArrayMarshalInfo;
-            if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.Boolean || array == null
-                || array.ElementType != VariantType.I4 || output.ParameterType.FullName != "System.Int32[]&"
-                || args[0].ParameterType.MetadataType != MetadataType.UInt64
+            bool indices = expected == 4;
+            int length = indices ? 1 : 2;
+            if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.Boolean
+                || args.Count != expected || args[0].ParameterType.MetadataType != MetadataType.UInt64
                 || args[1].ParameterType.MetadataType != MetadataType.UInt32
-                || args[2].ParameterType.FullName != "System.UInt64[]")
+                || ((indices || expected == 9) && args[2].ParameterType.FullName != "System.UInt64[]")
+                || (!indices && (args[expected - 4].ParameterType.MetadataType != MetadataType.UInt32
+                    || args[expected - 3].ParameterType.FullName != "System.UInt32&")))
                 throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+            var outputs = args.Skip(expected - length).ToArray();
+            foreach (var output in outputs)
+            {
+                var array = output.MarshalInfo as SafeArrayMarshalInfo;
+                if (array == null || array.ElementType != (indices ? VariantType.I4 : VariantType.UI8)
+                    || output.ParameterType.FullName != (indices ? "System.Int32[]&" : "System.UInt64[]&"))
+                    throw new InvalidOperationException("Unexpected array for " + method.FullName + ".");
+            }
 
-            var adopt = module.ImportReference(typeof(SlotNamesMarshaler).GetMethod("AdoptIndices"));
-            var managed = output.ParameterType;
+            var adopt = module.ImportReference(typeof(SlotNamesMarshaler).GetMethod(
+                indices ? "AdoptIndices" : "AdoptPlacementValues"));
             foreach (var wrapper in method.DeclaringType.Methods.Where(m => m.HasBody))
             {
                 var code = wrapper.Body;
@@ -292,27 +312,43 @@ namespace OpenHood.Compat
                     && ReferenceEquals(i.Operand, method)).ToArray();
                 foreach (var call in calls)
                 {
-                    var dest = new VariableDefinition(managed);
-                    var data = new VariableDefinition(module.TypeSystem.IntPtr);
-                    code.Variables.Add(dest);
-                    code.Variables.Add(data);
+                    var targets = outputs.Select(o => new VariableDefinition(o.ParameterType)).ToArray();
+                    var blocks = outputs.Select(o => new VariableDefinition(module.TypeSystem.IntPtr)).ToArray();
                     var il = code.GetILProcessor();
-                    il.InsertBefore(call, il.Create(OpCodes.Stloc, dest));
-                    il.InsertBefore(call, il.Create(OpCodes.Ldc_I4_0));
-                    il.InsertBefore(call, il.Create(OpCodes.Conv_I));
-                    il.InsertBefore(call, il.Create(OpCodes.Stloc, data));
-                    il.InsertBefore(call, il.Create(OpCodes.Ldloca, data));
-                    // Keep the Boolean result below the arguments to AdoptIndices.
-                    var address = il.Create(OpCodes.Ldloc, dest);
-                    var buffer = il.Create(OpCodes.Ldloc, data);
-                    il.InsertAfter(call, address);
-                    il.InsertAfter(address, buffer);
-                    il.InsertAfter(buffer, il.Create(OpCodes.Call, adopt));
+                    // Pop reference arguments from right to left. Push pointers in declaration order.
+                    for (int i = length - 1; i >= 0; --i)
+                    {
+                        code.Variables.Add(targets[i]);
+                        code.Variables.Add(blocks[i]);
+                        il.InsertBefore(call, il.Create(OpCodes.Stloc, targets[i]));
+                    }
+                    foreach (var block in blocks)
+                    {
+                        il.InsertBefore(call, il.Create(OpCodes.Ldc_I4_0));
+                        il.InsertBefore(call, il.Create(OpCodes.Conv_I));
+                        il.InsertBefore(call, il.Create(OpCodes.Stloc, block));
+                        il.InsertBefore(call, il.Create(OpCodes.Ldloca, block));
+                    }
+                    // Preserve the Boolean result under each adoption call.
+                    var last = call;
+                    for (int i = 0; i < length; ++i)
+                    {
+                        var address = il.Create(OpCodes.Ldloc, targets[i]);
+                        var buffer = il.Create(OpCodes.Ldloc, blocks[i]);
+                        var convert = il.Create(OpCodes.Call, adopt);
+                        il.InsertAfter(last, address);
+                        il.InsertAfter(address, buffer);
+                        il.InsertAfter(buffer, convert);
+                        last = convert;
+                    }
                 }
             }
-            output.ParameterType = new ByReferenceType(module.TypeSystem.IntPtr);
-            output.MarshalInfo = null;
-            output.HasFieldMarshal = false;
+            foreach (var output in outputs)
+            {
+                output.ParameterType = new ByReferenceType(module.TypeSystem.IntPtr);
+                output.MarshalInfo = null;
+                output.HasFieldMarshal = false;
+            }
         }
 
         private static void AdjustWorldArrayReturn(MethodDefinition method, PInvokeInfo import)

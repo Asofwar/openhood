@@ -3,8 +3,8 @@
 
 use super::{
     ground_height, map_tag,
-    offscreen_road::{followers_allow, slope},
-    placement::{PlacementSubject, PlacementTest, ROUTABLE},
+    offscreen_road::{blocking_follower, slope},
+    placement::{PlacementSubject, PlacementTest, Refusal, ROUTABLE},
     Reader, READERS,
 };
 use crate::{
@@ -19,6 +19,8 @@ use crate::{
 };
 use oh_world::native_objects::{rotate_vector, NativeObjectState};
 use std::ffi::c_void;
+
+pub(crate) mod errors;
 
 const ENTRY: &str = "World_TestObjectPlacementPQI";
 const SKIP_SLOPE: u32 = 0x20_0000;
@@ -46,6 +48,17 @@ pub(super) fn place(
     ignored: &[u64],
     pose: RoadPlace,
 ) -> Result<bool, Unsupported> {
+    Ok(refusal(reader, package, object, options, ignored, pose)?.is_none())
+}
+
+fn refusal(
+    reader: &Reader,
+    package: &oh_dbpf::Package,
+    object: &NativeObjectState,
+    options: u32,
+    ignored: &[u64],
+    pose: RoadPlace,
+) -> Result<Option<Refusal>, Unsupported> {
     let [x, _, z] = pose.position;
     let ground = |x, z| ground_height(reader, package, x, z);
     let world = SavedSearchWorld::from_routing(
@@ -89,8 +102,10 @@ pub(super) fn place(
             routable: options & ROUTABLE != 0,
             ignored,
         };
-        if !PlacementSubject::new(reader, object.guid, level)?.can_place(&world, query)? {
-            return Ok(false);
+        if let Some(reason) =
+            PlacementSubject::new(reader, object.guid, level)?.refusal(&world, query)?
+        {
+            return Ok(Some(reason));
         }
     } else {
         if options & SKIP_SLOPE == 0 {
@@ -98,7 +113,7 @@ pub(super) fn place(
                 if !slope::flat(pose.position, pose.rotation, model()?, limit, |xz| {
                     world.ground_sample(xz, 0, true, false, false)
                 })? {
-                    return Ok(false);
+                    return Ok(Some(Refusal::Slope));
                 }
             }
         }
@@ -106,13 +121,13 @@ pub(super) fn place(
             return Err(Unsupported);
         }
     }
-    if !followers_allow(reader, object.guid, ignored, pose, model()?)? {
-        return Ok(false);
+    if let Some(id) = blocking_follower(reader, object.guid, ignored, pose, model()?)? {
+        return Ok(Some(Refusal::Follower(id)));
     }
     if options & SURFACE_FILTER != 0 {
         return Err(Unsupported);
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// A non-null pointer borrows one packed Vector3 or Quaternion for this import.
@@ -141,20 +156,33 @@ pub(crate) unsafe fn pose(
     position: *const c_void,
     rotation: *const c_void,
 ) -> i8 {
+    // SAFETY: overloads without error outputs borrow the same input buffers.
+    unsafe { diagnose(entry, guid, options, ids, position, rotation, None) }
+}
+
+pub(crate) unsafe fn diagnose(
+    entry: &'static str,
+    guid: u64,
+    options: u32,
+    ids: *const c_void,
+    position: *const c_void,
+    rotation: *const c_void,
+    outputs: Option<errors::Outputs>,
+) -> i8 {
     let result = (|| {
         let readers = READERS.lock().map_err(|_| Unsupported)?;
         let Some(reader) = readers.active.as_ref() else {
-            return Ok(false);
+            return Ok(Some(Refusal::InvalidInput));
         };
         let Some(object) = reader
             .world
             .handle_for_guid(guid)
             .and_then(|h| reader.world.get(h))
         else {
-            return Ok(false);
+            return Ok(Some(Refusal::InvalidInput));
         };
         let Some(position) = (unsafe { vector::<3>(position) }) else {
-            return Ok(false);
+            return Ok(Some(Refusal::InvalidInput));
         };
         let ignored = unsafe { crate::native::object_ids(ids) }.ok_or(Unsupported)?;
         let rotation = unsafe { vector::<4>(rotation) }
@@ -171,7 +199,7 @@ pub(crate) unsafe fn pose(
         let package = crate::save_resource_scope::active_package()
             .map_err(|_| Unsupported)?
             .ok_or(Unsupported)?;
-        place(
+        refusal(
             reader,
             &package,
             object,
@@ -181,7 +209,16 @@ pub(crate) unsafe fn pose(
         )
     })();
     match result {
-        Ok(allowed) => i8::from(allowed),
+        Ok(None) => 1,
+        Ok(Some(reason)) => {
+            if let Some(outputs) = outputs {
+                // SAFETY: the caller lends the output buffers for this call.
+                if unsafe { outputs.write(reason) }.is_err() {
+                    super::record_unimplemented(entry)
+                }
+            }
+            0
+        }
         Err(Unsupported) => {
             super::record_unimplemented(entry);
             0

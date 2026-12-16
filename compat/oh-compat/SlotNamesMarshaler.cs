@@ -6,13 +6,14 @@ namespace OpenHood.Compat
     /// <summary>Exchanges slot names, object GUIDs, packed tiles, room IDs and binary resources in count-prefixed blocks.</summary>
     public sealed class SlotNamesMarshaler : ICustomMarshaler
     {
-        private enum Element { Name, FootprintNames, RoomId, UInt64, SlotInput, ObjectInput, Bytes }
+        private enum Element { Name, FootprintNames, RoomId, Placement, UInt64, SlotInput, ObjectInput, Bytes }
         private static readonly SlotNamesMarshaler input = new SlotNamesMarshaler(Element.SlotInput);
         private static readonly SlotNamesMarshaler objects = new SlotNamesMarshaler(Element.ObjectInput);
         private static readonly SlotNamesMarshaler instance = new SlotNamesMarshaler(Element.Name);
         private static readonly SlotNamesMarshaler roomIds = new SlotNamesMarshaler(Element.RoomId);
         private static readonly SlotNamesMarshaler footprintNames = new SlotNamesMarshaler(Element.FootprintNames);
         private static readonly SlotNamesMarshaler pairs = new SlotNamesMarshaler(Element.UInt64);
+        private static readonly SlotNamesMarshaler placement = new SlotNamesMarshaler(Element.Placement);
         private static readonly SlotNamesMarshaler bytes = new SlotNamesMarshaler(Element.Bytes);
         private readonly Element element;
 
@@ -43,6 +44,12 @@ namespace OpenHood.Compat
                 indices = (int[])roomIds.MarshalNativeToManaged(data);
         }
 
+        public static void AdoptPlacementValues(ref ulong[] values, IntPtr data)
+        {
+            if (data != IntPtr.Zero)
+                values = (ulong[])placement.MarshalNativeToManaged(data);
+        }
+
         private bool IsInput
         {
             get { return element == Element.SlotInput || element == Element.ObjectInput; }
@@ -66,11 +73,13 @@ namespace OpenHood.Compat
                         Marshal.Copy(IntPtr.Add(buffer, sizeof(int)), data, 0, count);
                     return data;
                 }
+                if (element == Element.Placement && count == 0)
+                    return new ulong[0];
                 if (element == Element.FootprintNames && count == 0)
                     return new uint[0];
                 if (count <= 0 || count > int.MaxValue / sizeof(uint) - 1)
                     throw new MarshalDirectiveException("Invalid native array count.");
-                if (element == Element.UInt64)
+                if (element == Element.UInt64 || element == Element.Placement)
                 {
                     if ((count & 1) != 0)
                         throw new MarshalDirectiveException("Incomplete 64-bit result.");

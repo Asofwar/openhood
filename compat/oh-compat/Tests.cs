@@ -34,6 +34,7 @@ internal static class Tests
         RedirectsOnlyCountedLockKeyImports();
         RedirectsTheFootprintEnableImport();
         FootprintOutputsKeepAbsentAndEmptyArraysDistinct();
+        PlacementArraysPreserveEachReferenceSeparately();
         ForwardsOriginalFrameCallback();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
@@ -281,6 +282,23 @@ internal static class Tests
                 }
             }
         }
+    }
+
+    private static void PlacementArraysPreserveEachReferenceSeparately()
+    {
+        ulong[] types = new ulong[] { 3 };
+        ulong[] data = new ulong[] { 7 };
+        IntPtr block = Marshal.AllocCoTaskMem(12);
+        Marshal.WriteInt32(block, 2);
+        Marshal.WriteInt64(block, 4, unchecked((long)0xfedcba9876543210UL));
+        SlotNamesMarshaler.AdoptPlacementValues(ref types, block);
+        SlotNamesMarshaler.AdoptPlacementValues(ref data, IntPtr.Zero);
+        Check(types.Length == 1 && types[0] == 0xfedcba9876543210UL, "untruncated placement output");
+        Check(data.Length == 1 && data[0] == 7, "untouched second array");
+        block = Marshal.AllocCoTaskMem(4);
+        Marshal.WriteInt32(block, 0);
+        SlotNamesMarshaler.AdoptPlacementValues(ref data, block);
+        Check(data.Length == 0, "explicit empty placement output");
     }
 
     private static void FootprintOutputsKeepAbsentAndEmptyArraysDistinct()

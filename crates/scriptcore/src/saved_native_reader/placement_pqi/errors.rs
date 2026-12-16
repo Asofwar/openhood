@@ -1,0 +1,137 @@
+//! Optional managed placement diagnostics. Types are 32-bit values widened
+//! to 64 bits. The data field carries the entire blocking object ID.
+
+use super::{Refusal, Unsupported};
+use crate::slots::allocate_counted_words;
+use std::ffi::c_void;
+
+extern "system" {
+    fn CoTaskMemFree(block: *mut c_void);
+}
+
+/// The retail error set keeps the first entry for the requested position.
+/// The additional indexes by type, position and object are not enumerated.
+fn pair(reason: Refusal) -> (u64, u64) {
+    match reason {
+        Refusal::InvalidInput => (0, 0),
+        Refusal::Outside => (2, 0),
+        Refusal::MissingLevel => (3, 0),
+        Refusal::Slope => (0x3f, 0),
+        Refusal::Follower(id) | Refusal::Overlap(id) => (0x11, id),
+        Refusal::MissingFloor(owner) => (0x34, owner),
+        Refusal::NoRoute => (0xe8, 0),
+    }
+}
+
+pub(crate) struct Outputs {
+    count: *mut u32,
+    types: *mut *mut c_void,
+    data: *mut *mut c_void,
+}
+
+impl Outputs {
+    /// The PE entry supplies its first array to both writes. The second
+    /// write wins and the caller's data reference is left untouched.
+    pub(crate) fn new(
+        max: u32,
+        count: *mut c_void,
+        types: *mut c_void,
+        data: *mut c_void,
+        pe: bool,
+    ) -> Option<Self> {
+        let data = if pe { types } else { data };
+        if max == 0 || count.is_null() || types.is_null() || data.is_null() {
+            return None;
+        }
+        Some(Self {
+            count: count.cast(),
+            types: types.cast(),
+            data: data.cast(),
+        })
+    }
+
+    pub(super) unsafe fn write(self, reason: Refusal) -> Result<(), Unsupported> {
+        let (code, guid) = pair(reason);
+        let block = |id: u64| {
+            allocate_counted_words(&[id as u32, (id >> 32) as u32]).map_err(|_| Unsupported)
+        };
+        // Allocate both results before modifying the caller's variables.
+        let data = block(guid)?;
+        if self.types != self.data {
+            let Ok(types) = block(code) else {
+                // SAFETY: the freshly allocated data has not escaped.
+                unsafe { CoTaskMemFree(data) };
+                return Err(Unsupported);
+            };
+            // SAFETY: the bridge passes a writable, initially null pointer.
+            unsafe { self.types.write_unaligned(types) };
+        }
+        // SAFETY: the count and data slots belong to this managed call.
+        unsafe {
+            self.data.write_unaligned(data);
+            self.count.write_unaligned(1);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{addr_of_mut, null_mut};
+
+    unsafe fn take(block: *mut c_void) -> u64 {
+        assert!(!block.is_null());
+        let result = unsafe {
+            assert_eq!(block.cast::<u32>().read_unaligned(), 2);
+            block.cast::<u32>().add(1).cast::<u64>().read_unaligned()
+        };
+        unsafe { CoTaskMemFree(block) };
+        result
+    }
+
+    #[test]
+    fn missing_inputs_and_geometry_errors_have_no_obstructing_object() {
+        assert_eq!(pair(Refusal::InvalidInput), (0, 0));
+        assert_eq!(pair(Refusal::MissingFloor(75)), (52, 75));
+        assert_eq!(pair(Refusal::Overlap(99)), (17, 99));
+        assert_eq!(pair(Refusal::NoRoute), (232, 0));
+        assert_eq!(pair(Refusal::Outside), (2, 0));
+        assert_eq!(pair(Refusal::MissingLevel), (3, 0));
+        assert_eq!(pair(Refusal::Slope), (63, 0));
+    }
+
+    #[test]
+    fn error_buffers_are_optional_and_alias_only_in_the_position_overload() {
+        let guid = 0xdead_0000_0123_fedc;
+        let mut count = u32::MAX;
+        let mut types = null_mut::<c_void>();
+        let mut data = null_mut::<c_void>();
+        let n = addr_of_mut!(count).cast();
+        let t = addr_of_mut!(types).cast();
+        let d = addr_of_mut!(data).cast();
+        assert!(Outputs::new(0, n, t, d, false).is_none());
+        assert!(Outputs::new(1, n, t, null_mut(), false).is_none());
+        assert_eq!(count, u32::MAX);
+        // SAFETY: the three slots remain live across each call, and each
+        // non-null buffer is freed once by take.
+        unsafe {
+            Outputs::new(2, n, t, d, true)
+                .unwrap()
+                .write(Refusal::Follower(guid))
+                .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(take(types), guid);
+            assert!(data.is_null());
+            types = null_mut();
+            assert!(types.is_null());
+            Outputs::new(2, n, t, d, false)
+                .unwrap()
+                .write(Refusal::Follower(guid))
+                .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(take(types), 0x11);
+            assert_eq!(take(data), guid);
+        }
+    }
+}

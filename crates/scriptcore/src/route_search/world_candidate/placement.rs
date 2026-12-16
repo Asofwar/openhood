@@ -395,12 +395,27 @@ impl SavedSearchWorld<'_> {
         whole_tile: bool,
         ignore: impl Fn(u64) -> bool,
     ) -> Result<bool, Unsupported> {
+        Ok(self
+            .sim_placement_blocker(lot, polygon, level, whole_tile, ignore)?
+            .is_some())
+    }
+
+    /// Retain the owner's complete ID for the placement error data.
+    #[cfg(native_stubs)]
+    pub(crate) fn sim_placement_blocker(
+        &self,
+        lot: u64,
+        polygon: &[Point],
+        level: i32,
+        whole_tile: bool,
+        ignore: impl Fn(u64) -> bool,
+    ) -> Result<Option<u64>, Unsupported> {
         let hits = self.intersections(lot, polygon, level, false, |object, area| {
             if ignore(object.owner) {
                 return Ok(None);
             }
             if whole_tile {
-                return Ok((!object.projection.tile_exempt).then_some(()));
+                return Ok((!object.projection.tile_exempt).then_some(object.owner));
             }
             let mask = area.intersection;
             if mask & 4 != 0 {
@@ -416,9 +431,9 @@ impl SavedSearchWorld<'_> {
                     return Ok(None);
                 }
             }
-            Ok(Some(()))
+            Ok(Some(object.owner))
         })?;
-        Ok(!hits.is_empty())
+        Ok(hits.into_iter().next())
     }
 
     fn intersections<T>(

@@ -38,6 +38,18 @@ impl PlacementTest<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::saved_native_reader) enum Refusal {
+    InvalidInput,
+    Outside,
+    MissingLevel,
+    MissingFloor(u64),
+    Overlap(u64),
+    NoRoute,
+    Slope,
+    Follower(u64),
+}
+
 /// Keep the catalog and attachment checks out of the per-facing loop.
 pub(in crate::saved_native_reader) struct PlacementSubject {
     owner: u64,
@@ -75,40 +87,59 @@ impl PlacementSubject {
         world: &SavedSearchWorld<'_>,
         test: PlacementTest<'_>,
     ) -> Result<bool, Unsupported> {
+        Ok(self.refusal(world, test)?.is_none())
+    }
+
+    pub(in crate::saved_native_reader) fn refusal(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        test: PlacementTest<'_>,
+    ) -> Result<Option<Refusal>, Unsupported> {
         let lot = world.lot(test.lot).ok_or(Unsupported)?;
         let [x, z] = test.local;
         let point = LotPoint { x, y: 0., z };
         let level = self.level;
-        if !lot.contains(point) || lot.layer(level).is_none() {
-            return Ok(false);
+        if !lot.contains(point) {
+            return Ok(Some(Refusal::Outside));
+        }
+        if lot.layer(level).is_none() {
+            return Ok(Some(Refusal::MissingLevel));
         }
         if lot.houseboat || level < 0 || !test.angle.is_finite() {
             return Err(Unsupported);
         }
         if !self.sim_outline {
-            return Ok(true);
+            return Ok(None);
         }
         let shape = test.outline();
-        if !supported(lot, level, &shape)? {
-            return Ok(false);
+        if let Some(reason) = support_failure(lot, level, &shape, self.owner)? {
+            return Ok(Some(reason));
         }
         if lot.in_pool(point, level - 1)? || lot.deck.fountain(test.local, level)? {
             return Err(Unsupported);
         }
         let ignore =
             |id| id == self.owner || self.children.contains(&id) || test.ignored.contains(&id);
-        if world.sim_placement_blocked(test.lot, &shape, level, false, ignore)? {
-            return Ok(false);
+        if let Some(guid) = world.sim_placement_blocker(test.lot, &shape, level, false, ignore)? {
+            return Ok(Some(Refusal::Overlap(guid)));
         }
         // Routable constrains an existing placement polygon. The extra centre
         // probe belongs to the tile search, not a supplied pose.
-        Ok(!test.routable || world.placement_shape_clear(test.lot, level, self.owner, &shape)?)
+        Ok(
+            (test.routable && !world.placement_shape_clear(test.lot, level, self.owner, &shape)?)
+                .then_some(Refusal::NoRoute),
+        )
     }
 }
 
 /// Tile centres cover a full tile mask. Free positions, including those
 /// straddling a tile edge, test only the triangles the polygon touches.
-fn supported(lot: &LotView, level: i32, shape: &[[f32; 2]]) -> Result<bool, Unsupported> {
+fn support_failure(
+    lot: &LotView,
+    level: i32,
+    shape: &[[f32; 2]],
+    owner: u64,
+) -> Result<Option<Refusal>, Unsupported> {
     let limits = bounds(shape).ok_or(Unsupported)?;
     let [left, top, right, bottom] = limits;
     if !lot.contains(LotPoint {
@@ -120,7 +151,7 @@ fn supported(lot: &LotView, level: i32, shape: &[[f32; 2]]) -> Result<bool, Unsu
         y: 0.,
         z: bottom,
     }) {
-        return Ok(false);
+        return Ok(Some(Refusal::Outside));
     }
     for i in left.floor() as i32..right.ceil() as i32 {
         for j in top.floor() as i32..bottom.ceil() as i32 {
@@ -140,11 +171,11 @@ fn supported(lot: &LotView, level: i32, shape: &[[f32; 2]]) -> Result<bool, Unsu
                 }
             }
             if required != 0 && !lot.placement_floor([i, j], level, required)? {
-                return Ok(false);
+                return Ok(Some(Refusal::MissingFloor(owner)));
             }
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// A missing component and a resolved component with no enabled placement

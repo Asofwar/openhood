@@ -840,6 +840,30 @@ fn placement_pqi_distinguishes_missing_inputs_from_unsupported_constraints() {
             assert_eq!(placement_pqi::test(u64::MAX, 0, bad, pointer, null()), 0);
             assert_eq!(placement_pqi::test(7, 0, bad, null(), null()), 0);
             assert_eq!(placement_pqi::test(7, 0, null(), pointer, null()), 1);
+            let mut count = 7u32;
+            let mut types = std::ptr::null_mut::<std::ffi::c_void>();
+            let mut data = std::ptr::null_mut::<std::ffi::c_void>();
+            let output = placement_pqi::errors::Outputs::new(
+                7,
+                std::ptr::addr_of_mut!(count).cast(),
+                std::ptr::addr_of_mut!(types).cast(),
+                std::ptr::addr_of_mut!(data).cast(),
+                false,
+            );
+            assert_eq!(
+                placement_pqi::diagnose(
+                    "World_TestObjectPlacementPQE",
+                    7,
+                    0,
+                    null(),
+                    pointer,
+                    null(),
+                    output
+                ),
+                1
+            );
+            assert_eq!(count, 7);
+            assert!(types.is_null() && data.is_null());
             let rotation = [0.0f32, 0.0, 0.0, 1.0];
             for (method, argument) in [
                 ("World_TestObjectPlacementP", null()),
