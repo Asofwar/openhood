@@ -12,12 +12,17 @@ pub(crate) mod generation;
 pub(crate) mod group_portrait;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
+mod lot_producer;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
 pub(crate) mod portraits;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod preparation;
 #[cfg(native_stubs)]
 pub(crate) mod preview;
+#[cfg(native_stubs)]
+pub(crate) mod snapshots;
 #[cfg(native_stubs)]
 pub(crate) mod statue;
 

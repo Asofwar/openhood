@@ -15,6 +15,7 @@ pub mod debug_frame;
 pub mod floor_marks;
 pub mod lot_focus;
 pub mod lot_terrain;
+pub mod lot_thumbnail_frame;
 pub mod lot_weather;
 pub mod model_frame;
 pub mod parallel;

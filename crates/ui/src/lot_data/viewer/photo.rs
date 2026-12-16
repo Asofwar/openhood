@@ -10,6 +10,60 @@ pub struct PhotoView {
 }
 
 impl OpenLot {
+    /// Fit a saved-lot thumbnail without moving the interactive camera. The
+    /// script supplies a world-space heading, the installed camera its tilt.
+    pub fn thumbnail_camera(
+        &self,
+        size: [u32; 2],
+        heading: [f32; 3],
+        direction: [f32; 3],
+        horizontal_fov: f32,
+        scale: f32,
+    ) -> Result<CameraView> {
+        let [width, depth] = self.lot_extent;
+        let mut minimum = f32::INFINITY;
+        let mut maximum = f32::NEG_INFINITY;
+        for height in
+            self.levels
+                .iter()
+                .map(|level| level.elevation)
+                .chain(self.structures.iter().flat_map(|(geometry, _)| {
+                    geometry
+                        .mesh()
+                        .vertices
+                        .iter()
+                        .map(|vertex| vertex.position[1])
+                }))
+        {
+            minimum = minimum.min(height);
+            maximum = maximum.max(height);
+        }
+        if !minimum.is_finite() || !maximum.is_finite() {
+            anyhow::bail!("no vertical extent for the saved lot");
+        }
+        let half = Vec3::new(width, maximum - minimum, depth) * 0.5;
+        let center = Vec3::new(half.x, minimum + half.y, half.z);
+        let mut forward = Vec3::from_array(direction);
+        if let Some(back) = (-self.world_vector_to_lot(Vec3::from_array(heading))).try_normalize() {
+            let right = Vec3::Y
+                .cross(back)
+                .try_normalize()
+                .context("vertical lot heading")?;
+            forward = right * forward.x + back.cross(right) * forward.y + back * forward.z;
+        }
+        let forward = forward
+            .try_normalize()
+            .context("empty lot camera direction")?;
+        let distance = half.length() * scale / (horizontal_fov * 0.5).sin();
+        self.start.project(
+            center - forward * distance,
+            center,
+            distance,
+            size,
+            Some(horizontal_fov),
+        )
+    }
+
     /// Loaded instances, including those beyond the screen frustum.
     pub fn visit_photo_models(&self, visit: impl FnMut(Option<u64>, u32, Instance, &PreparedMesh)) {
         self.objects.visit_models(visit);

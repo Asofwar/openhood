@@ -47,6 +47,7 @@ mod debug_lines;
 mod export_portrait;
 mod floor_marks;
 mod hud;
+mod lot_thumbnail;
 mod materials;
 mod particles;
 mod photo;
@@ -260,6 +261,7 @@ static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
 
 /// Keeps the producer registered on the same native library that Mono imports.
 pub(super) struct SavedSceneBinding {
+    _lot_thumbnails: lot_thumbnail::Registration,
     setter: SetFrameProducer,
     set_photo: SetPhotoProducerV1,
     set_portrait: oh_scriptcore::thumbnail_frame::SetPortraitProducerV1,
@@ -335,6 +337,7 @@ impl SavedSceneBinding {
             *unsafe { library.get::<SetGroupPortraitProducerV1>(SET_GROUP_PORTRAIT_PRODUCER_V1) }
                 .context("find the group portrait registration export")?;
         let recording = recording::Binding::attach(&library)?;
+        let lot_thumbnails = lot_thumbnail::Registration::attach(&library)?;
         let worker = SavedSceneWorker::start(game, save, Some(sources), spatial_readiness)?;
         let mut requests = REQUESTS
             .lock()
@@ -386,6 +389,7 @@ impl SavedSceneBinding {
         // The offscreen texture has no presentation clock or fullscreen surface.
         set_display(FRAME_SIZE[0], FRAME_SIZE[1], 0, 0);
         Ok(Self {
+            _lot_thumbnails: lot_thumbnails,
             setter,
             set_photo,
             set_portrait,
@@ -515,6 +519,10 @@ struct FrameRequest {
 
 enum SceneRequest {
     Frame(FrameRequest),
+    LotThumbnail(
+        oh_scriptcore::lot_thumbnail_frame::LotThumbnailV1,
+        Sender<Result<Vec<u8>>>,
+    ),
     Portrait(sims::portrait::Request, Sender<Result<Vec<u8>>>),
     GroupPortrait(sims::portrait::group::Request, Sender<Result<Vec<u8>>>),
     ExportPortrait(export_portrait::Request, Sender<Result<Vec<u8>>>),
@@ -601,6 +609,7 @@ impl SavedSceneWorker {
             .name("saved-lot-renderer".to_owned())
             .spawn(move || {
                 let mut renderer = None;
+                let mut thumbnail = lot_thumbnail::Snapshot::default();
                 let mut portrait_filters=export_portrait::Filters::default();
                 for message in incoming {
                     match message {
@@ -612,6 +621,13 @@ impl SavedSceneWorker {
                                 renderer.window = Some(window);
                                 Ok(live)
                             });
+                            let _ = reply.send(result);
+                        }
+                        SceneRequest::LotThumbnail(frame, reply) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                let selection = selections.get(&frame.lot).context("unknown thumbnail lot")?;
+                                thumbnail.render(saved_renderer(&mut renderer)?, &game, selection, live, frame)
+                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("lot thumbnail renderer panicked")));
                             let _ = reply.send(result);
                         }
                         SceneRequest::Photo(request, reply) => {

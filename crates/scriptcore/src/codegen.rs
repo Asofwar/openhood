@@ -749,6 +749,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateHouseholdThumbnail") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "crate::thumbnail_manager::snapshots::household(_arg0,_arg1,_arg2,_arg3)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateLotThumbnails") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "crate::thumbnail_manager::snapshots::lots(_arg0,_arg1,_arg2,None,_arg3)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateLotThumbnailsForGroup") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Pointer], "crate::thumbnail_manager::snapshots::lots(_arg0,_arg1,_arg2,Some(_arg3),_arg4)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_UpdateDirtyLotThumbnails") => (Void, &[Pointer], "crate::thumbnail_manager::snapshots::dirty(_arg0)"),
             ("ScriptCore.VisualEffect", "Swarm_SetEffectColor") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12)], "crate::saved_native_reader::swarm::parameters::color(_arg0, crate::native::read_vector3(_arg1.0))"),
             ("ScriptCore.VisualEffect", "Swarm_SetEffectLifeScale") => (Scalar("i8"), &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::swarm::parameters::life(_arg0, _arg1)"),
             ("ScriptCore.VisualEffect", "Swarm_SetEffectModelOverride") => (Scalar("i8"), &[Scalar("u64"), Scalar("i32"), Scalar("i32")], "crate::saved_native_reader::swarm::parameters::model(_arg0, _arg1, _arg2)"),

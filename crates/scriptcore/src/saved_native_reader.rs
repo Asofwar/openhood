@@ -5412,6 +5412,13 @@ pub(crate) fn thumbnail_source(guid: u64) -> Option<(Option<Tgi>, Option<Tgi>)> 
     with_object(guid, |object| (object.catalog, object.visual))
 }
 
+/// Snapshot before calling managed preparation, which can query the lot again.
+#[cfg(native_stubs)]
+pub(crate) fn thumbnail_lots() -> Option<Vec<u64>> {
+    let readers = READERS.lock().ok()?;
+    Some(readers.active.as_ref()?.lot_ids.iter().copied().collect())
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {
     if !can_get_proxy(guid, pre_init != 0) {

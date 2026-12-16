@@ -78,12 +78,18 @@ pub(crate) fn reset() {
 }
 
 pub(crate) fn submit(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + Send + 'static) {
+    enqueue(requests, finish);
+    advance()
+}
+
+/// A fire-and-forget request starts at a simulation boundary, after the
+/// managed caller has regained control.
+pub(super) fn enqueue(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + Send + 'static) {
     lock().batches.push_back(Batch {
         requests: requests.into(),
         results: Vec::new(),
         finish: Box::new(finish),
     });
-    drive()
 }
 
 pub(crate) fn edit(operation: impl FnOnce(&mut Scene)) -> u64 {
@@ -174,7 +180,7 @@ pub(crate) fn notify() {
     }
     complete(&mut state);
     drop(state);
-    drive()
+    advance()
 }
 
 fn prepare(request: Request) -> bool {
@@ -206,9 +212,9 @@ fn prepare(request: Request) -> bool {
     }
 }
 
-fn drive() {
+pub(crate) fn advance() {
     let mut state = lock();
-    if state.driving {
+    if state.driving || state.active.is_some() || state.batches.is_empty() {
         return;
     }
     state.driving = true;
