@@ -56,6 +56,45 @@ impl Piece {
         )
     }
 
+    /// Physical grid for the route scene. Its diagonal parity can differ
+    /// from the interpolation used by point and wall-height queries.
+    pub fn grid(&self) -> Option<&SurfaceGrid> {
+        match &self.surface {
+            Surface::Grid(grid) => Some(grid),
+            Surface::Radial(_) => None,
+        }
+    }
+
+    pub(super) fn round(&self) -> Option<Round> {
+        match self.surface {
+            Surface::Radial(round) => Some(round),
+            Surface::Grid(_) => None,
+        }
+    }
+
+    /// Elevation of a grid node, including any selected curved profile.
+    pub fn vertex_height(&self, index: [i32; 2], profiles: Option<&Profiles>) -> Option<f32> {
+        let grid = self.grid()?;
+        if (0..2).any(|i| !(0..=grid.cells[i]).contains(&index[i])) {
+            return None;
+        }
+        grid_height(self.shape.kind, grid, index, profiles)
+    }
+
+    /// The editable roof mesh lies on the exact half-cell grid. The
+    /// collision contour of a diagonal grid has its own edge tolerance.
+    pub fn vertex(&self, index: [i32; 2], profiles: Option<&Profiles>) -> Option<[f32; 3]> {
+        let grid = self.grid()?;
+        let y = self.vertex_height(index, profiles)?;
+        let [i, j] = index.map(|n| n as f32);
+        let [dx, dz] = if grid.diagonal {
+            [(i - j) * 0.25, (i + j) * 0.25]
+        } else {
+            [i * grid.step[0], j * grid.step[1]]
+        };
+        Some([grid.origin[0] + dx, y, grid.origin[1] + dz])
+    }
+
     /// Account for expanded eaves and the actual outline.
     pub fn covers(&self, point: Point) -> bool {
         outline::contains(self.shape, self.lot, point, true)
@@ -101,18 +140,35 @@ impl Piece {
     }
 
     pub fn height(&self, point: Point, profiles: Option<&Profiles>) -> Option<f32> {
+        self.elevation(point, profiles, false)
+    }
+
+    /// Reproject an existing rendered vertex. In particular, diagonal
+    /// roof tips lie exactly on the mathematical grid, before the small
+    /// inward bias of the placement contour is applied.
+    pub fn mesh_height(&self, point: Point, profiles: Option<&Profiles>) -> Option<f32> {
+        self.elevation(point, profiles, true)
+    }
+
+    fn elevation(&self, point: Point, profiles: Option<&Profiles>, mesh: bool) -> Option<f32> {
         match &self.surface {
             Surface::Grid(grid) => {
                 let [x, z] = [0, 1].map(|i| point[i] - grid.origin[i]);
                 let index = if grid.diagonal {
-                    if !outline::contains(self.shape, self.lot, point, true) {
+                    if !mesh && !outline::contains(self.shape, self.lot, point, true) {
                         return None;
                     }
                     [2. * (z + x), 2. * (z - x)]
                 } else {
                     [x / grid.step[0], z / grid.step[1]]
                 };
-                let margin = if grid.diagonal { 0.021 } else { 0. };
+                let margin = if grid.diagonal {
+                    0.021
+                } else if mesh {
+                    0.002
+                } else {
+                    0.
+                };
                 if (0..2).any(|i| !(-margin..=grid.cells[i] as f32 + margin).contains(&index[i])) {
                     return None;
                 }
@@ -125,7 +181,8 @@ impl Piece {
                 // The elevation query checks the bounding square. The
                 // stricter polygon or circle belongs to placement only.
                 let [x, z] = [0, 1].map(|i| (point[i] - round.centre[i]).abs());
-                if x.max(z) > round.radius {
+                let margin = if mesh { 0.001 } else { 0. };
+                if x.max(z) > round.radius + margin {
                     return None;
                 }
                 let rise = match self.shape.kind {
@@ -204,7 +261,7 @@ fn grid_height(
 
 /// Fold the eight faces into one quadrant. Each face interpolates between
 /// the ridge and the eave, with a separate profile near a pagoda corner.
-fn octagon(
+pub(super) fn octagon(
     shape: RoofShape,
     round: &Round,
     [x, z]: Point,

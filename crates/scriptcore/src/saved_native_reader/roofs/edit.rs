@@ -4,7 +4,7 @@ use super::{display_levels, key, mounted, query, record_unimplemented, saved_res
 use crate::{
     resources::{managed_key, managed_key_bytes},
     save_resource_scope,
-    saved_native_reader::{display_level, lot_state::worth, READERS},
+    saved_native_reader::{scene_media, READERS},
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -176,6 +176,11 @@ fn apply(id: u64, edit: Edit, entry: &'static str) {
         if changes.is_empty() {
             return Ok(());
         }
+        // An active build tool owns publication and the matching undo
+        // record. It can re-enter the native reader to apply that edit.
+        if crate::user_tools::submit_roof(&previous, id, changes.clone()) {
+            return Ok(());
+        }
         let mut readers = READERS.lock().map_err(|_| anyhow::anyhow!("reader lock"))?;
         let Some(reader) = readers.active.as_mut() else {
             return Ok(());
@@ -186,27 +191,9 @@ fn apply(id: u64, edit: Edit, entry: &'static str) {
         );
         save_resource_scope::replace_grids(&previous, changes)?;
         if !matches!(edit, Edit::Style(_)) {
-            reader.map_tag_lots.remove(&id);
-            reader.query_revision = reader.query_revision.wrapping_add(1);
-            let state = &mut reader.lot_state.entry(id).or_default().roofs;
-            state.revision = state.revision.wrapping_add(1);
-            if state.revision == u64::MAX {
-                state.revision = 1;
-            }
-        }
-        if matches!(edit, Edit::Remove) {
-            reader.lot_state.entry(id).or_default().roofs.removed = true;
-            reader.routes.cache = Default::default();
-            reader.terrain_surfaces = Default::default();
-            worth::invalidate(reader, id);
-            display_levels::with_lot(
-                id,
-                || display_level::load(&previous, id),
-                |levels| {
-                    levels.roof_on_top = false;
-                    levels.set(levels.current);
-                },
-            );
+            super::invalidate(reader, id, matches!(edit, Edit::Remove));
+            drop(readers);
+            scene_media::rebuild(id);
         }
         Ok(())
     };

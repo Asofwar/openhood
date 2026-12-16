@@ -102,4 +102,5 @@ fn style_kind(
     Ok(kind)
 }
 
+#[cfg(native_stubs)]
 type Point = [f32; 2];

@@ -27,6 +27,40 @@ pub(super) struct State {
     revision: u64,
 }
 
+/// The roof tool and undo/redo call this after publishing their complete
+/// package replacement while the reader is still exclusively borrowed.
+/// Display preferences survive edits; the available story range follows
+/// the newly published construction, including a restored roof.
+pub(crate) fn invalidate(reader: &mut super::Reader, id: u64, removed: bool) {
+    reader.map_tag_lots.remove(&id);
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    let state = &mut reader.lot_state.entry(id).or_default().roofs;
+    let package = save_resource_scope::active_package().ok().flatten();
+    state.removed = package
+        .as_ref()
+        .and_then(|p| crate::save_handles::lot_has_roof_pieces(p, id).ok())
+        .map_or(removed, |any| !any);
+    state.revision = state.revision.wrapping_add(1);
+    if state.revision == u64::MAX {
+        state.revision = 1;
+    }
+    reader.routes.cache = Default::default();
+    reader.terrain_surfaces = Default::default();
+    super::lot_state::worth::invalidate(reader, id);
+    if let Some(fresh) = package.and_then(|p| super::display_level::load(&p, id)) {
+        display_levels::with_lot(
+            id,
+            || Some(fresh),
+            |levels| {
+                levels.min = fresh.min;
+                levels.max = fresh.max;
+                levels.roof_on_top = fresh.roof_on_top;
+                levels.set(levels.current);
+            },
+        );
+    }
+}
+
 fn key(id: u64, type_id: u32) -> Tgi {
     Tgi {
         type_id,

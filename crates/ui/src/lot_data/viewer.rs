@@ -809,7 +809,7 @@ fn prepare_open_lot(
             let (issues, details) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
             roof_details = details;
-            match roof.gable_walls(&mut lot, &parts.upper_edges, &finishes.walls) {
+            match roof.active_gables(&mut lot, &parts.upper_edges, &finishes.walls, &roof_details) {
                 Ok(gables) => {
                     roof_details.walls = gables.walls;
                     roof_details.near = gables.near;
@@ -2460,7 +2460,9 @@ impl OpenLot {
         copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32, &[[u32; 3]], &mut [u8]) -> u64,
     ) -> Result<()> {
         if let Some((structures, gpu)) = &mut self.structures {
-            structures.refresh_roofs(device, gpu, copy)?;
+            if structures.refresh_roofs(device, gpu, copy)? {
+                self.weather.changed_structure();
+            }
         }
         Ok(())
     }

@@ -86,6 +86,11 @@ impl Profiles {
         }
     }
 
+    /// Ordinal of the current choice, before clamping individual sections.
+    pub fn ordinal(&self) -> u32 {
+        self.ordinal
+    }
+
     /// Select a different profile without reparsing the resource.
     pub fn select(&self, ordinal: u32) -> Self {
         Self {

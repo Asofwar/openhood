@@ -4,6 +4,7 @@ pub mod grid;
 mod outline;
 mod peaks;
 mod profiles;
+mod radial;
 mod surface;
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,7 @@ pub use grid::RoofShape;
 pub use outline::contains;
 pub use peaks::{constructed_kind, height};
 pub use profiles::Profiles;
+pub use radial::RadialMesh;
 pub use surface::Piece;
 
 fn catalog_key(name: &str, type_id: u32) -> oh_dbpf::Tgi {

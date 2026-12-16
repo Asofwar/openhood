@@ -2,14 +2,18 @@
 //! uses only the walls, floors and terrain selected by the mixer.
 
 use super::{clip, grid_cells, triangle_hit, Ray};
-use crate::roof_surface::{RoofShape, SurfaceGrid};
+use crate::roof_surface::RoofShape;
+use oh_world::lot_roof::{Piece, Profiles, RadialMesh};
+use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Roof {
     pub(crate) id: u32,
     pub(crate) level: i32,
     pub(crate) shape: RoofShape,
     pub(crate) base: Option<f32>,
+    pub(crate) profiles: Option<Profiles>,
+    pub(crate) radial: OnceLock<Option<RadialMesh>>,
 }
 
 pub(crate) struct RoofHits {
@@ -35,9 +39,10 @@ pub(crate) fn intersections(
         if roof.level >= top {
             continue;
         }
-        let Some(grid) = roof
+        let Some(hit) = roof
             .base
-            .and_then(|h| SurfaceGrid::new(roof.shape, h, lot.map(|v| v as f32)))
+            .and_then(|h| Piece::new(roof.shape, roof.level, h, lot.map(|v| v as f32)))
+            .and_then(|piece| surface_hit(ray, &piece, roof))
         else {
             // A diagonal piece can extend past either of the saved
             // corners. Use the bounding square with the widest overhang.
@@ -52,7 +57,7 @@ pub(crate) fn intersections(
             }
             continue;
         };
-        if let Some(t) = surface_hit(ray, &grid) {
+        if let Some(t) = hit {
             hits.hit = Some((t, i64::from(roof.id as i32) as u64));
             ray.length = t;
         }
@@ -60,7 +65,17 @@ pub(crate) fn intersections(
     hits
 }
 
-fn surface_hit(mut ray: Ray, grid: &SurfaceGrid) -> Option<f32> {
+/// None means the geometry could not be resolved. A resolved surface
+/// outside the ray has no intersection and does not create uncertainty.
+fn surface_hit(mut ray: Ray, piece: &Piece, roof: &Roof) -> Option<Option<f32>> {
+    let profiles = roof.profiles.as_ref();
+    let Some(grid) = piece.grid() else {
+        let mesh = roof
+            .radial
+            .get_or_init(|| piece.radial_mesh(profiles))
+            .as_ref()?;
+        return Some(radial_hit(ray, mesh));
+    };
     let [x, z] = grid.origin;
     let yaw = if grid.diagonal {
         -std::f32::consts::FRAC_PI_4
@@ -71,17 +86,17 @@ fn surface_hit(mut ray: Ray, grid: &SurfaceGrid) -> Option<f32> {
     let start = [0, 1].map(|i| ray.origin[2 * i] / grid.step[i]);
     let step = [0, 1].map(|i| ray.direction[2 * i] / grid.step[i]);
     let vertex = |x: i32, z: i32| {
-        [
+        Some([
             x as f32 * grid.step[0],
-            grid.height([x, z]),
+            piece.vertex_height([x, z], profiles)?,
             z as f32 * grid.step[1],
-        ]
+        ])
     };
     for [x, z] in grid_cells(start, step, ray.length, grid.cells) {
-        let a = vertex(x, z);
-        let b = vertex(x + 1, z);
-        let c = vertex(x, z + 1);
-        let d = vertex(x + 1, z + 1);
+        let a = vertex(x, z)?;
+        let b = vertex(x + 1, z)?;
+        let c = vertex(x, z + 1)?;
+        let d = vertex(x + 1, z + 1)?;
         let faces = if ((x ^ z) & 1 == 0) == grid.even {
             [[a, d, b], [a, c, d]]
         } else {
@@ -93,10 +108,35 @@ fn surface_hit(mut ray: Ray, grid: &SurfaceGrid) -> Option<f32> {
             .filter(|&t| t > 0. && t < ray.length)
             .min_by(f32::total_cmp)
         {
-            return Some(t);
+            return Some(Some(t));
         }
     }
-    None
+    Some(None)
+}
+
+fn radial_hit(ray: Ray, surface: &RadialMesh) -> Option<f32> {
+    let start = [0, 1].map(|i| ray.origin[i * 2] - surface.centre[i] + surface.radius);
+    let step = [ray.direction[0], ray.direction[2]];
+    let (first, last) = clip(start, step, ray.length, [2. * surface.radius; 2])?;
+    let limits = [0, 2].map(|i| {
+        let a = ray.origin[i] + first * ray.direction[i];
+        let b = ray.origin[i] + last * ray.direction[i];
+        (a.min(b), a.max(b))
+    });
+    surface
+        .cells()
+        .filter(|cell| {
+            // Cull complete bands away from the visible segment before
+            // testing the two triangles, particularly on steep dome rays.
+            [0, 1].into_iter().all(|axis| {
+                let (min, max) = limits[axis];
+                !cell.iter().all(|p| p[axis * 2] < min) && !cell.iter().all(|p| p[axis * 2] > max)
+            })
+        })
+        .flat_map(|[a, b, c, d]| [[a, c, d], [a, d, b]])
+        .filter_map(|face| triangle_hit(ray, face))
+        .filter(|&t| t > 0. && t < ray.length)
+        .min_by(f32::total_cmp)
 }
 
 #[cfg(test)]
@@ -110,6 +150,8 @@ mod tests {
             id: 19,
             level: 1,
             base: Some(3.),
+            profiles: None,
+            radial: OnceLock::new(),
             shape: RoofShape {
                 kind,
                 start: [10., 10.],
@@ -128,9 +170,9 @@ mod tests {
         }
     }
 
-    fn height(piece: Roof, x: f32, z: f32) -> f32 {
+    fn height(piece: &Roof, x: f32, z: f32) -> f32 {
         let ray = down(x, z);
-        let (t, id) = intersections(ray, FRAME, [40, 40], &[piece], 2)
+        let (t, id) = intersections(ray, FRAME, [40, 40], std::slice::from_ref(piece), 2)
             .hit
             .unwrap();
         assert_eq!(id, 19);
@@ -145,7 +187,7 @@ mod tests {
             base: Some(6.),
             ..roof(1)
         };
-        let roofs = [roof(1), high];
+        let roofs = [roof(1), high.clone()];
         let cast = |top| intersections(down(15., 12.), FRAME, [40, 40], &roofs, top);
         assert!(cast(1).hit.is_none());
         assert_eq!(cast(2).hit.unwrap().1, 19);
@@ -156,14 +198,14 @@ mod tests {
 
     #[test]
     fn hip_and_gable_use_different_heights_at_the_short_eave() {
-        assert!((height(roof(5), 10., 12.) - 3.08).abs() < 1e-5);
-        assert!((height(roof(1), 10., 12.) - 5.08).abs() < 1e-5);
+        assert!((height(&roof(5), 10., 12.) - 3.08).abs() < 1e-5);
+        assert!((height(&roof(1), 10., 12.) - 5.08).abs() < 1e-5);
         // A cell at the low corner has one raised vertex. The split
         // through that vertex must also pass through the centre.
-        assert!((height(roof(5), 9.75, 9.75) - 2.83).abs() < 1e-5);
+        assert!((height(&roof(5), 9.75, 9.75) - 2.83).abs() < 1e-5);
         let mut offset = roof(5);
         offset.shape.start[0] += 0.5;
-        assert!((height(offset, 10.25, 9.75) - 2.58).abs() < 1e-5);
+        assert!((height(&offset, 10.25, 9.75) - 2.58).abs() < 1e-5);
     }
 
     #[test]
@@ -186,28 +228,68 @@ mod tests {
         let mut hip = roof(13);
         hip.shape.start = [24., 18.];
         hip.shape.end = [12., 18.];
-        let mut gable = hip;
+        let mut gable = hip.clone();
         gable.shape.kind = 10;
-        for piece in [hip, gable] {
-            assert!(intersections(down(13., 13.), FRAME, [40, 40], &[piece], 2)
-                .hit
-                .is_none());
+        for piece in [&hip, &gable] {
+            assert!(intersections(
+                down(13., 13.),
+                FRAME,
+                [40, 40],
+                std::slice::from_ref(piece),
+                2
+            )
+            .hit
+            .is_none());
             assert!((height(piece, 18., 11.) - 2.58).abs() < 1e-5);
             // Four cells per metre along each projection, giving 14
             // steps at the ridge before the collision contour adjustment.
             let peak = 2.58 + 14. * 0.5 * std::f32::consts::FRAC_1_SQRT_2;
             assert!((height(piece, 18., 18.) - peak).abs() < 0.01);
         }
-        assert!(height(gable, 15., 15.) > height(hip, 15., 15.) + 3.);
+        assert!(height(&gable, 15., 15.) > height(&hip, 15., 15.) + 3.);
         hip.shape.start = [18., 12.];
         hip.shape.end = [18., 24.];
-        assert!((height(hip, 18., 11.) - 2.58).abs() < 1e-5);
+        assert!((height(&hip, 18., 11.) - 2.58).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rays_reach_mansard_plateaus_and_the_active_curve_of_a_pagoda() {
+        let mut mansard = roof(4);
+        mansard.shape.end = [20., 20.];
+        assert!((height(&mansard, 15., 15.) - 6.08).abs() < 1e-5);
+        let mut pagoda = roof(18);
+        let profiles = Profiles::parse("[PagodaGableCurves]\na=(0,0) (1,1)\nb=(0,0) (1,0.5)", 0);
+        pagoda.profiles = Some(profiles.clone());
+        assert!((height(&pagoda, 15., 12.) - 6.33).abs() < 1e-5);
+        pagoda.profiles = Some(profiles.select(1));
+        assert!((height(&pagoda, 15., 12.) - 4.455).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_round_surface_is_cached_and_a_ray_through_a_corner_misses() {
+        for kind in [7, 8, 9, 30] {
+            let mut round = roof(kind);
+            round.shape.end = [22., 22.];
+            let y = height(&round, 16., 16.);
+            let expected = oh_world::lot_roof::height(round.shape, 3., [40.; 2], None).unwrap();
+            assert!((y - expected).abs() < 1e-4);
+            let cast = intersections(
+                down(8., 8.),
+                FRAME,
+                [40, 40],
+                std::slice::from_ref(&round),
+                2,
+            );
+            assert!(cast.hit.is_none() && cast.uncertain.is_infinite());
+            assert!(round.radial.get().is_some());
+        }
     }
 
     #[test]
     fn only_a_visible_unresolved_piece_in_reach_is_uncertain() {
         let unknown = roof(18);
-        let cast = |ray, top| intersections(ray, FRAME, [40, 40], &[unknown], top);
+        let cast =
+            |ray, top| intersections(ray, FRAME, [40, 40], std::slice::from_ref(&unknown), top);
         assert!(cast(down(15., 12.), 1).uncertain.is_infinite());
         assert!(cast(down(1., 1.), 2).uncertain.is_infinite());
         assert_eq!(cast(down(15., 12.), 2).uncertain, 0.);

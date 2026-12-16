@@ -103,13 +103,13 @@ impl Structures {
         device: &wgpu::Device,
         gpu: &mut GpuMesh,
         copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32, &[[u32; 3]], &mut [u8]) -> u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(next) = self.project_roofs(copy)? else {
-            return Ok(());
+            return Ok(false);
         };
         gpu.update_lot_vertices(device, &self.mesh)?;
         self.roof_edits.revision = next;
-        Ok(())
+        Ok(true)
     }
 
     fn project_roofs(
@@ -172,6 +172,17 @@ impl Structures {
                 && part.lighting != PartLighting::WallTop
                 && !self.baked.contains(&part.material);
             let source = edits.initial[index];
+            let unchanged = rise == source.shape.rise
+                && (!matches!(source.shape.kind, 18..=29)
+                    || edits
+                        .profiles
+                        .as_ref()
+                        .is_some_and(|p| p.ordinal() == curve));
+            let restore = next == 0 || unchanged;
+            if restore && edits.original.is_empty() {
+                // The refreshed package already contained this revision.
+                continue;
+            }
             let target = source.with_rise(rise).context("invalid live roof grid")?;
             let linear = matches!(source.shape.kind, 1..=3 | 5 | 6);
             let triangles = &self.mesh.triangles[range.start as usize..range.end as usize];
@@ -180,9 +191,9 @@ impl Structures {
                 for i in indices {
                     let vertex = &mut self.mesh.vertices[i];
                     let mut authored = *edits.original.entry(i).or_insert(*vertex);
-                    *vertex = if next == 0 {
+                    *vertex = if restore {
                         authored
-                    } else if linear {
+                    } else if linear && gable {
                         repitch(
                             authored,
                             [source.base, source.shape.rise],
@@ -190,23 +201,42 @@ impl Structures {
                             gable,
                             finish,
                         )
+                    } else if gable && authored.position[1] <= source.base {
+                        authored
                     } else {
                         let [x, _, z] = authored.position;
-                        let point = [x - edits.offset[0], z - edits.offset[1]];
+                        let mut point = [x - edits.offset[0], z - edits.offset[1]];
+                        if gable {
+                            // Opposite sides of a finished wall share its
+                            // centre-line height, including both end caps.
+                            point = point.map(f32::round);
+                        }
                         let old = source
-                            .height(point, edits.profiles.as_ref())
+                            .mesh_height(point, edits.profiles.as_ref())
                             .context("missing authored roof vertex")?;
                         let new = target
-                            .height(point, profiles.as_ref())
+                            .mesh_height(point, profiles.as_ref())
                             .context("missing edited roof vertex")?;
-                        authored.position[1] += new - old;
+                        if gable {
+                            let previous = authored.position[1];
+                            authored.position[1] = (new - 0.25).max(source.base) + 0.05;
+                            if finish {
+                                authored.uv[1] = 1.
+                                    - (1. - authored.uv[1]) * (authored.position[1] - source.base)
+                                        / (previous - source.base);
+                            }
+                        } else {
+                            // Move underside and trim by the same delta as
+                            // the slope so their fixed thickness survives.
+                            authored.position[1] += new - old;
+                        }
                         authored
                     };
                     let distance = Vec3::from_array(vertex.position).distance(center);
                     ensure!(distance.is_finite(), "invalid roof bounds");
                     self.mesh.radius = self.mesh.radius.max(distance);
                 }
-                if !linear && next != 0 {
+                if !(linear && gable) && !restore {
                     // Imported atlas faces own their vertices. A new curve
                     // changes the gradient independently on every triangle.
                     let [a, b, c] =

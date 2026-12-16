@@ -36,7 +36,6 @@ const DIAGONAL_HALF_HIP: u32 = 14;
 const DIAGONAL_OVERHANG: f32 = 1.;
 /// Overhang of the pagoda roof kinds.
 pub const PAGODA_OVERHANG: f32 = 1.5;
-const PAGODA_KINDS: [u32; 4] = [18, 19, 20, 25];
 /// Kinds the under-roof walls test; others never cover a wall.
 const UNDER_ROOF_KINDS: [u32; 14] = [1, 2, 3, 6, 10, 11, 12, 14, 18, 19, 20, 23, 24, 25];
 
@@ -229,8 +228,8 @@ pub enum Surface {
     /// The piece does not cover the point, or walls ignore its kind.
     Outside,
     At(f32),
-    /// The kind covers walls but its surface is not modelled (diagonal and
-    /// pagoda roofs).
+    /// A covering surface could not be resolved, for example if a
+    /// required pagoda profile is absent.
     Unsupported,
 }
 
@@ -238,36 +237,29 @@ pub enum Surface {
 /// the floor of the piece's level at its start corner and `lot` the lot's
 /// size in metres, which clips the overhang.
 pub fn surface(shape: RoofShape, base: f32, lot: [f32; 2], point: [f32; 2]) -> Surface {
+    surface_with_profiles(shape, base, lot, point, None)
+}
+
+/// The under-roof wall query deliberately excludes hips and round
+/// pieces, even though their surfaces do participate in direct rays.
+pub fn surface_with_profiles(
+    shape: RoofShape,
+    base: f32,
+    lot: [f32; 2],
+    point: [f32; 2],
+    profiles: Option<&super::Profiles>,
+) -> Surface {
     if !UNDER_ROOF_KINDS.contains(&shape.kind) {
         return Surface::Outside;
     }
-    if !matches!(shape.kind, GABLE | GABLE_ACROSS | SHED | HALF_HIP) {
-        // Only a point within the piece's outline and widest overhang can
-        // lie under it.
-        let reach = if PAGODA_KINDS.contains(&shape.kind) {
-            PAGODA_OVERHANG
-        } else {
-            DIAGONAL_OVERHANG
-        };
-        let near = (0..2).all(|axis| {
-            let (a, b) = (shape.start[axis], shape.end[axis]);
-            a.min(b) - reach <= point[axis] && point[axis] <= a.max(b) + reach
-        });
-        return if near {
-            Surface::Unsupported
-        } else {
-            Surface::Outside
-        };
-    }
-    let Some(grid) = SurfaceGrid::new(shape, base, lot) else {
+    let Some(piece) = super::Piece::new(shape, 0, base, lot) else {
         return Surface::Unsupported;
     };
-    let coordinates = [0, 1].map(|i| (point[i] - grid.origin[i]) / grid.step[i]);
-    if (0..2).any(|i| !(0. ..=grid.cells[i] as f32).contains(&coordinates[i])) {
-        return Surface::Outside;
+    match piece.height(point, profiles) {
+        Some(height) => Surface::At(height),
+        None if piece.covers(point) => Surface::Unsupported,
+        None => Surface::Outside,
     }
-    interpolate(&grid, coordinates, |index| Some(grid.height(index)))
-        .map_or(Surface::Unsupported, Surface::At)
 }
 
 /// Interpolate over the alternating triangles, including the outer grid
@@ -397,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn shallow_roofs_are_lifted_and_other_kinds_are_ignored_or_unsupported() {
+    fn shallow_roofs_are_lifted_and_only_wall_bearing_shapes_count() {
         let flat = RoofShape {
             rise: 0.2,
             ..piece(GABLE, [10., 10.], [20., 14.])
@@ -406,9 +398,17 @@ mod tests {
         let hip = piece(5, [10., 10.], [20., 14.]);
         assert_eq!(surface(hip, 3., [40.; 2], [15., 12.]), Surface::Outside);
         let diagonal = piece(10, [10., 10.], [20., 14.]);
+        assert!(at(diagonal, [15., 12.]) > 3.);
+        assert_eq!(surface(diagonal, 3., [40.; 2], [10., 5.]), Surface::Outside);
+        let pagoda = piece(18, [10., 10.], [20., 14.]);
         assert_eq!(
-            surface(diagonal, 3., [40.; 2], [15., 12.]),
+            surface(pagoda, 3., [40.; 2], [15., 12.]),
             Surface::Unsupported
         );
+        let profiles = crate::lot_roof::Profiles::parse("[PagodaGableCurves]\na=(0,0) (1,1)", 0);
+        assert!(matches!(
+            surface_with_profiles(pagoda, 3., [40.;2], [15.,12.], Some(&profiles)),
+            Surface::At(height) if (height - 6.33).abs() < 1e-5
+        ));
     }
 }

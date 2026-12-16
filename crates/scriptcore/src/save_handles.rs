@@ -1581,6 +1581,7 @@ impl WallSource<'_> {
         let roof = lot::parse_roof(&package.read(entry)?)?;
         let mut kinds: HashMap<u16, Option<u32>> = HashMap::new();
         let mut roofs = Vec::new();
+        let mut profiles = None;
         for piece in &roof.pieces {
             let kind = *kinds.entry(piece.shape_ref).or_insert_with(|| {
                 let key = keys
@@ -1607,6 +1608,16 @@ impl WallSource<'_> {
                 level,
                 shape,
                 base,
+                radial: Default::default(),
+                profiles: if matches!(shape.kind, 18..=29) {
+                    profiles
+                        .get_or_insert_with(|| {
+                            crate::roof_surface::load_profiles(roof.pagoda_curve).ok()
+                        })
+                        .clone()
+                } else {
+                    None
+                },
             });
         }
         Ok(roofs)
@@ -1622,7 +1633,7 @@ impl crate::lot_walls::WallFloors for WallSource<'_> {
     /// wall's level; none under ground.
     fn roof(&self, level: i32, point: [f32; 2]) -> crate::lot_walls::Roof {
         use crate::lot_walls::Roof;
-        use crate::roof_surface::{surface, Surface};
+        use crate::roof_surface::{surface_with_profiles, Surface};
         if level < 0 {
             return Roof::None;
         }
@@ -1630,7 +1641,7 @@ impl crate::lot_walls::WallFloors for WallSource<'_> {
         let mut highest: Option<f32> = None;
         for piece in self.roofs.iter().filter(|piece| piece.level == level) {
             let Some(base) = piece.base else { continue };
-            match surface(piece.shape, base, size, point) {
+            match surface_with_profiles(piece.shape, base, size, point, piece.profiles.as_ref()) {
                 Surface::Outside => {}
                 Surface::At(height) => {
                     highest = Some(highest.map_or(height, |top| top.max(height)));

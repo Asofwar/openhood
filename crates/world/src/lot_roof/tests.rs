@@ -51,6 +51,10 @@ fn diagonal_pieces_interpolate_between_the_expanded_tips() {
     let point = roof.sample([0.5, 0.5]).unwrap();
     assert!(roof.covers(point));
     assert!(roof.height(point, None).unwrap() < mid);
+    let [x, y, z] = roof
+        .vertex([0, roof.grid().unwrap().cells[1]], None)
+        .unwrap();
+    close(roof.mesh_height([x, z], None).unwrap(), y);
 }
 
 #[test]

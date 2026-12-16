@@ -872,53 +872,55 @@ pub(super) fn prepare_with_openings(
                 lighting: PartLighting::Exterior,
             },
         );
-        // Near gable ends are wall graph edges with their own finishes and a sloped cap.
-        for wall in roofs.near.iter().filter(|wall| wall.roof_id == roof.id) {
-            let (from, to) = (
-                grid_point(wall.from, lot.cell_size),
-                grid_point(wall.to, lot.cell_size),
-            );
-            let normal = (to - from).perp().normalize();
-            let finishes = wall_finishes.get(&wall.id).copied().unwrap_or([0; 2]);
-            for (side, material) in finishes.into_iter().enumerate() {
-                let first = mesh.indices.len();
-                wall.side_faces(&mut mesh, lot.cell_size, side);
-                push_part(
-                    &mut mesh,
-                    &mut parts,
-                    first,
-                    StructurePart {
-                        kind: StructureKind::Gable,
-                        id: roof.id,
-                        level: wall.level,
-                        material,
-                        cut_plane: None,
-                        facing: Some((from, normal, side == 0)),
-                        stub: false,
-                        under: None,
-                        lighting: PartLighting::Exterior,
-                    },
-                );
-            }
+    }
+    // Near gable ends are wall graph edges with their own finishes and a sloped cap.
+    for wall in &roofs.near {
+        let (from, to) = (
+            grid_point(wall.from, lot.cell_size),
+            grid_point(wall.to, lot.cell_size),
+        );
+        let normal = (to - from).perp().normalize();
+        let finishes = wall_finishes.get(&wall.id).copied().unwrap_or([0; 2]);
+        for (side, material) in finishes.into_iter().enumerate() {
             let first = mesh.indices.len();
-            wall.cap(&mut mesh, lot.cell_size);
+            wall.side_faces(&mut mesh, lot.cell_size, side);
             push_part(
                 &mut mesh,
                 &mut parts,
                 first,
                 StructurePart {
                     kind: StructureKind::Gable,
-                    id: roof.id,
+                    id: wall.roof_id,
                     level: wall.level,
-                    material: cap_material,
+                    material,
                     cut_plane: None,
-                    facing: None,
+                    facing: Some((from, normal, side == 0)),
                     stub: false,
                     under: None,
-                    lighting: PartLighting::WallTop,
+                    lighting: PartLighting::Exterior,
                 },
             );
         }
+        let first = mesh.indices.len();
+        wall.cap(&mut mesh, lot.cell_size);
+        push_part(
+            &mut mesh,
+            &mut parts,
+            first,
+            StructurePart {
+                kind: StructureKind::Gable,
+                id: wall.roof_id,
+                level: wall.level,
+                material: cap_material,
+                cut_plane: None,
+                facing: None,
+                stub: false,
+                under: None,
+                lighting: PartLighting::WallTop,
+            },
+        );
+    }
+    for roof in &lot.roofs {
         for walls in roofs.walls.iter().filter(|walls| walls.roof_id == roof.id) {
             baked.insert(walls.material);
             let first = mesh.indices.len();
