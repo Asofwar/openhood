@@ -331,6 +331,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Simulator", "MonoScriptHost_GetEnumSimpleName") => (AbiKind::AnsiString, &[Pointer, Scalar("u64")], "crate::enum_values::name(_arg0,_arg1)"),
+            ("ScriptCore.Simulator", "MonoScriptHost_GetEnumSimpleHash") => (Scalar("u32"), &[Pointer, Scalar("u64")], "crate::enum_values::hash(_arg0,_arg1)"),
             ("ScriptCore.GameUtils", "GameUtils_DumpMemoryReport") => (Void, &[Scalar("u32"), Pointer], "crate::profile::request_report(_arg0,_arg1,true);"),
             ("ScriptCore.GameUtils", "GameUtils_DumpProfilerReport") => (Void, &[Scalar("u32"), Pointer], "crate::profile::request_report(_arg0,_arg1,false);"),
             ("ScriptCore.GameUtils", "GameUtils_DumpResourceCacheSummary") => (Void, &[], "crate::profile::cache_summary();"),

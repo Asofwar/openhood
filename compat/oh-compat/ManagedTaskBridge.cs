@@ -24,6 +24,32 @@ namespace OpenHood.Compat
         private static readonly Queue<ulong> pendingIdleRemovals = new Queue<ulong>();
         private static readonly Dictionary<Thread, Removal> removals = new Dictionary<Thread, Removal>();
         private static readonly TickPublisher tickPublisher = PublishSimClockTick;
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int EnumQuery(IntPtr token, ulong value, IntPtr buffer, int capacity);
+        private static readonly EnumQuery enumQuery = ResolveConstant;
+
+        private static int ResolveConstant(IntPtr token, ulong value, IntPtr buffer, int capacity)
+        {
+            try
+            {
+                var type = OpaqueReferenceMarshaler.GetInstance(string.Empty).MarshalNativeToManaged(token) as Type;
+                if (type == null)
+                    return -1;
+                string name = EnumSimpleHash.ConstantName(type, value);
+                if (name == null)
+                    return 0;
+                byte[] bytes = Encoding.UTF8.GetBytes(name);
+                if (bytes.Length <= capacity && buffer != IntPtr.Zero)
+                    Marshal.Copy(bytes, 0, buffer, bytes.Length);
+                return bytes.Length;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Cannot resolve enum field: " + error);
+                return -1;
+            }
+        }
+
         private static readonly HeapSize heapSize = () => GC.GetTotalMemory(false);
         private static readonly ClearReflection clearReflection = BootTrace.ClearReflectionCache;
         private static TickFields tickFields;
@@ -158,6 +184,8 @@ namespace OpenHood.Compat
                 Marshal.GetFunctionPointerForDelegate(clearReflection)), "bind managed runtime observations");
             RequireSuccess(Native.SetYieldDispatch(Marshal.GetFunctionPointerForDelegate(dispatchYield)),
                 "bind yield observer");
+            RequireSuccess(Native.SetEnumQuery(Marshal.GetFunctionPointerForDelegate(enumQuery)),
+                "bind enum field lookup");
             return true;
         }
 
@@ -979,6 +1007,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_set_yield_dispatch", ExactSpelling = true)]
             internal static extern int SetYieldDispatch(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_enum_set_query", ExactSpelling = true)]
+            internal static extern int SetEnumQuery(IntPtr callback);
 
             [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
             internal static extern int Register(ulong id);
