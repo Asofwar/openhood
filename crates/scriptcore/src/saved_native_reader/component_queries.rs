@@ -16,6 +16,8 @@ use crate::sim_frame::SimSampleV1;
 
 pub(crate) mod outfit;
 pub(crate) mod playback;
+#[cfg(native_stubs)]
+pub(crate) mod texture;
 pub(crate) mod transform;
 
 const SIM_POSE_PROCESSING: u32 = 1 << 10;

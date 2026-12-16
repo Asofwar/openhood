@@ -717,6 +717,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_ResetTextureImpl") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::component_queries::texture::reset(_arg0, _arg1 != 0);"),
             ("ScriptCore.World", "World_CaptureSceneForMemoryOrPicture") => (Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i8"), Pointer], "crate::scene_picture::request([_arg0, _arg1, _arg2, _arg3, _arg4, _arg5], _arg6 != 0, _arg7)"),
             ("ScriptCore.VideoRecorder", "VideoRecorder_SetSettings") => (Void, &[Pointer], "unsafe { crate::recording::set_settings(_arg0) }"),
             ("ScriptCore.AutomationUtils", "Automation_TakeSnapShot") => (Void, &[AbiKind::WideString], "crate::recording::automation_snapshot(unsafe { crate::native::wide_path(_arg0) })"),
