@@ -4,6 +4,7 @@
 mod floors;
 mod roof;
 mod rooms;
+mod stairs;
 mod walls;
 
 use super::{Reader, READERS};
@@ -35,6 +36,7 @@ struct Stream {
 pub(super) struct Change {
     pub(super) lot: u64,
     roof_tool: bool,
+    stair: Option<stairs::Path>,
     streams: Vec<Stream>,
     rooms: BTreeSet<i32>,
 }
@@ -85,8 +87,13 @@ impl Change {
             ));
         }
         let next = package.with_overlay(data)?;
-        save_resource_scope::install_lot(&package, next, &edited, || Some(()))
-            .context("concurrent lot edit")?;
+        save_resource_scope::install_lot(&package, next, &edited, || {
+            if let Some(stair) = &self.stair {
+                stair.update(reader, self.lot, redo)?;
+            }
+            Some(())
+        })
+        .context("concurrent lot edit")?;
         if let Some(removed) = roof {
             crate::saved_native_reader::roofs::invalidate(reader, self.lot, removed);
         }
@@ -131,6 +138,7 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
         && super::history::structure(Change {
             lot,
             roof_tool: true,
+            stair: None,
             streams,
             rooms: BTreeSet::new(),
         })
@@ -139,6 +147,7 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
 pub(super) struct Workspace {
     lot: u64,
     roof_tool: bool,
+    stair: Option<stairs::Path>,
     package: Arc<Package>,
     pub(super) plot: LotPlacement,
     pub(super) size: [u32; 2],
@@ -198,6 +207,7 @@ impl Workspace {
         Ok(Self {
             lot: id,
             roof_tool: false,
+            stair: None,
             package,
             plot,
             size: desc.dimensions,
@@ -300,6 +310,7 @@ impl Workspace {
         Ok((!streams.is_empty()).then_some(Change {
             lot: self.lot,
             roof_tool: self.roof_tool,
+            stair: self.stair,
             streams,
             rooms: self.rooms,
         }))

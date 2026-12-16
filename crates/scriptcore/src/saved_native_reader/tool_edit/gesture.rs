@@ -23,6 +23,7 @@ pub(crate) struct Gesture {
     pub(crate) target: u32,
     pub(crate) turn: i32,
     pub(crate) dimensions: Option<[i32; 2]>,
+    pub(crate) stairs: (u32, bool),
 }
 
 fn rectangle([a, b]: [[f32; 2]; 2], size: [u32; 2], diamond: bool) -> Vec<[u32; 2]> {
@@ -184,11 +185,13 @@ impl Gesture {
                 let (a, b, _) = work.nearest_wall(points[1], level)?;
                 work.wall(a, b, level, None)?;
             }
+            12 | 50 if self.target == kind::OBJECT => return work.stair(self, points, level),
             12 | 50 if self.target == kind::FLOOR => {
                 for tile in rectangle(points, work.size, false) {
                     work.floor(tile, level, 15, None)?;
                 }
             }
+            16 | 17 => return work.stair(self, points, level),
             25 => {
                 let (a, b, key) = work.nearest_wall(points[0], level)?;
                 let delta = [0, 1].map(|i| (points[1][i] - points[0][i]).round() as i32);

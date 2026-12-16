@@ -50,6 +50,22 @@ pub(super) fn unchanged<'a>(
     portals: impl Iterator<Item = &'a PortalCost>,
 ) -> bool {
     let mut existing: Vec<_> = portals.collect();
+    let Some(generated) = lanes(stair) else {
+        return false;
+    };
+    for PortalCost { start, end, .. } in generated {
+        let Some(index) = existing
+            .iter()
+            .position(|portal| close(start, portal.start) && close(end, portal.end))
+        else {
+            return false;
+        };
+        existing.swap_remove(index);
+    }
+    existing.is_empty()
+}
+
+pub(super) fn lanes(stair: &ModularStairPlacement) -> Option<Vec<PortalCost>> {
     let from = stair.from;
     let to = stair.to;
     let (dx, dz, width) = match stair.orientation {
@@ -57,12 +73,13 @@ pub(super) fn unchanged<'a>(
         2 => (-1.0, 0.0, from.x - to.x),
         4 => (0.0, 1.0, to.z - from.z),
         6 => (1.0, 0.0, to.x - from.x),
-        _ => return false,
+        _ => return None,
     };
-    if width <= 0.0 || width.fract() != 0.0 || width != existing.len() as f32 {
-        return false;
+    if !(1. ..=64.).contains(&width) || width.fract() != 0.0 {
+        return None;
     }
-    for lane in 0..existing.len() {
+    let mut pairs = Vec::with_capacity(width as usize);
+    for lane in 0..width as usize {
         let shift = lane as f32 + 0.5;
         let start = PortalEndpoint {
             x: (if dx == 0.0 { to.x } else { from.x }) - dz * 0.626 + dx * shift,
@@ -74,15 +91,14 @@ pub(super) fn unchanged<'a>(
             z: from.z - dx * 0.206 + dz * shift,
             level: from.level,
         };
-        let Some(index) = existing
-            .iter()
-            .position(|portal| close(start, portal.start) && close(end, portal.end))
-        else {
-            return false;
-        };
-        existing.swap_remove(index);
+        pairs.push(PortalCost {
+            owner: stair.owner,
+            start,
+            end,
+            cost: 5.,
+        });
     }
-    true
+    Some(pairs)
 }
 
 pub(super) fn close(a: PortalEndpoint, b: PortalEndpoint) -> bool {

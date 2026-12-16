@@ -328,6 +328,31 @@ impl SavedWorldRouting {
                 .is_some_and(|lot| self.modular_stair(lot, owner).is_some())
     }
 
+    pub(crate) fn edit_stair(
+        &mut self,
+        lot: u64,
+        stair: oh_formats::lot::ModularStairPlacement,
+        portals: &[lot_routing::PortalCost],
+        active: bool,
+    ) {
+        let owner = stair.owner;
+        self.remove_portals(lot, owner);
+        if active {
+            self.stairs.insert((lot, owner), stair);
+            for &portal in portals {
+                self.add_portal(lot, portal);
+            }
+        } else {
+            self.stairs.remove(&(lot, owner));
+        }
+    }
+
+    pub(crate) fn stair_lanes(
+        stair: &oh_formats::lot::ModularStairPlacement,
+    ) -> Option<Vec<lot_routing::PortalCost>> {
+        stairs::lanes(stair)
+    }
+
     pub(super) fn modular_stair(
         &self,
         lot: u64,

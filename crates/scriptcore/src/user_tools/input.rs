@@ -85,7 +85,7 @@ struct Brush {
 pub(super) struct Settings {
     // The three tools have separate remembered brush parameters.
     brushes: [Brush; 3],
-    stairs_width: Option<f32>,
+    stairs_width: Option<u32>,
     auto_railing: bool,
     trigger: Option<(u32, Instant)>,
 }
@@ -339,9 +339,9 @@ pub(crate) fn generic(id: u32, first: f32, _second: f32, a: i32, b: i32) {
                 }
             }
             82_869_131 if active == 16 && first.is_finite() => {
-                manager.settings.stairs_width = Some(first)
+                manager.settings.stairs_width = Some(first as u32)
             }
-            2_928_532_072 if active == 16 => manager.settings.auto_railing = a == 1,
+            2_928_532_072 if active == 16 => manager.settings.auto_railing = a != 0,
             115_495_534 if matches!(active, 4 | 20) => tool.delete_key = a == 1,
             115_495_535 if matches!(active, 4 | 20) => {}
             863_691_670 if matches!(active, 4 | 20) => tool.inventory = a,

@@ -408,6 +408,18 @@ pub(crate) fn blueprint_key(key: Tgi) -> Option<Tgi> {
     objd::build::blueprint(&data).ok()?
 }
 
+pub(crate) fn stair_owner() -> Option<Tgi> {
+    objects()?.iter().find_map(|product| {
+        let object = &product.object;
+        if !object.internal_name.eq_ignore_ascii_case("StairsHelper") {
+            return None;
+        }
+        let data = resources::read_installed_resource(object.model_link?).ok()?;
+        let class = objd::parse_objk_script_class(&data).ok()??;
+        (class == "Sims3.Gameplay.Core.Stairs").then_some(product.key)
+    })
+}
+
 pub(crate) fn wall_product(kind: u32) -> Option<Tgi> {
     structural(0)?
         .iter()

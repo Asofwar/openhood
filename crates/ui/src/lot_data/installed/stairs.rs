@@ -20,6 +20,8 @@ use super::{grid_point, rendered_level, resource, ObjectAppearance, PLATFORM_WAL
 
 #[derive(Default)]
 pub(in crate::lot_data) struct Stairs {
+    edited: bool,
+    empty_finishes: std::collections::BTreeSet<u16>,
     flights: Vec<Flight>,
     styles: BTreeMap<u16, Tgi>,
     finishes: BTreeMap<u16, (Tgi, Recipe)>,
@@ -63,6 +65,7 @@ pub(super) fn read(
         return Ok(stairs);
     };
     let groups = lot::parse_modular_stair_groups(&package.read(entry)?)?;
+    stairs.edited = package.is_edited(entry);
     if groups.is_empty() {
         return Ok(stairs);
     }
@@ -244,6 +247,10 @@ impl Stairs {
             let Some([id, _, _]) = style.finishes else {
                 continue;
             };
+            if keys.get(&id).is_some_and(|key| key.type_id == 0) {
+                self.empty_finishes.insert(id);
+                continue;
+            }
             if let Entry::Vacant(entry) = self.finishes.entry(id) {
                 if let Some(program) = recipe(id) {
                     entry.insert(program);
@@ -326,10 +333,13 @@ impl Stairs {
         for flight in self.flights {
             // Resolve every required part before changing the original placement.
             let build = || -> Result<_> {
-                let index = owners
-                    .remove(&flight.owner)
-                    .flatten()
-                    .context("no unique stair owner")?;
+                // Live helpers are held by ScriptCore. Their object row is
+                // absent from the old on-disk placement list until save.
+                let index = match owners.remove(&flight.owner) {
+                    Some(Some(index)) => Some(index),
+                    None if self.edited => None,
+                    _ => bail!("no unique stair owner"),
+                };
                 let mut pieces = Vec::new();
                 for piece in flight.pieces {
                     let style = piece.style;
@@ -354,6 +364,7 @@ impl Stairs {
                     let link = link.context("missing stair component")?;
                     let diffuse = style
                         .finishes
+                        .filter(|[id, _, _]| !self.empty_finishes.contains(id))
                         .map(|[id, _, _]| {
                             self.finishes
                                 .get(&id)
@@ -361,11 +372,12 @@ impl Stairs {
                                 .context("unresolved stair diffuse")
                         })
                         .transpose()?;
-                    let id = if pieces.is_empty() {
+                    let id = if let Some(index) = index.filter(|_| pieces.is_empty()) {
                         spec.objects[index].id
                     } else {
+                        let increment = pieces.len() + usize::from(index.is_none());
                         last_id
-                            .checked_add(u32::try_from(pieces.len())?)
+                            .checked_add(u32::try_from(increment)?)
                             .context("stair placement ID overflow")?
                     };
                     pieces.push((
@@ -387,7 +399,8 @@ impl Stairs {
             match build() {
                 Err(error) => issues.push(format!("Stair owner {:016X}: {error:#}", flight.owner)),
                 Ok((index, pieces)) => {
-                    let hideable = appearance.hideable.contains(&spec.objects[index].id);
+                    let hideable =
+                        index.is_none_or(|i| appearance.hideable.contains(&spec.objects[i].id));
                     for (piece, diffuse, railing) in pieces {
                         let id = piece.id;
                         appearance.stair_parts.insert(id, (flight.owner, railing));
@@ -400,7 +413,7 @@ impl Stairs {
                         } else {
                             appearance.diffuse.remove(&id);
                         }
-                        if id == spec.objects[index].id {
+                        if let Some(index) = index.filter(|&i| id == spec.objects[i].id) {
                             spec.objects[index] = piece;
                         } else {
                             last_id = id;

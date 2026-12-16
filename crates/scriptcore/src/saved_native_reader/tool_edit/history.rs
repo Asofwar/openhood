@@ -492,6 +492,45 @@ pub(super) fn structure(change: super::structure::Change) -> bool {
     })
 }
 
+/// A modular flight and its scene helper must be restored together. The
+/// helper remains owned by the history while its geometry is absent.
+pub(super) fn flight(
+    lot: u64,
+    owner: u64,
+    created: bool,
+    change: &mut Option<super::structure::Change>,
+    finish: &mut Option<FinishChange>,
+) -> bool {
+    update(|reader, effects| {
+        if manager_of_object(reader, owner) != Some(lot) {
+            return false;
+        }
+        let Some(change) = change.take() else {
+            return false;
+        };
+        effects.structure(&change);
+        let mut member = Member::new(owner);
+        if !created {
+            member.leave(reader);
+        }
+        effects
+            .events
+            .push((if created { 18 } else { 19 }, owner, lot));
+        let mut commands = vec![Command::Structure(Box::new(change))];
+        if let Some(change) = finish.take() {
+            commands.push(Command::Finish(Box::new(change)));
+        }
+        commands.push(Command::Objects {
+            lot,
+            objects: vec![member],
+            creation: created,
+            blueprint: false,
+        });
+        reader.tool_history.push(Command::Batch(commands), effects);
+        true
+    })
+}
+
 pub(super) fn surfaces(
     geometry: Option<super::structure::Change>,
     materials: FinishChange,

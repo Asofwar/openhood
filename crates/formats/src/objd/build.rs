@@ -136,6 +136,21 @@ pub fn pool_curve(data: &[u8]) -> Result<PoolCurve, Error> {
     })
 }
 
+/// In v3, the fourth stair link follows its three model proxies.
+pub fn stair_railing(data: &[u8]) -> Result<Option<oh_dbpf::Tgi>, Error> {
+    let (version, body, keys) = super::keyed(data, false)?;
+    if version != 3 {
+        return Err(Error::Invalid("stair style version"));
+    }
+    let mut fields = super::catalog_tail(body, 28)?;
+    fields.skip(12)?;
+    let railing = lookup(&keys, fields.count()?)?;
+    if railing.is_some_and(|k| k.type_id != types::RAILING_STYLE) {
+        return Err(Error::Invalid("stair railing style"));
+    }
+    Ok(railing)
+}
+
 pub fn preset_section(kind: u32) -> Option<u32> {
     Some(match kind {
         types::OBJD => 1,

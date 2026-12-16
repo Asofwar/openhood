@@ -45,6 +45,7 @@ struct Action {
     brush: Brush,
     turn: i32,
     dimensions: Option<[i32; 2]>,
+    stairs: (u32, bool),
     inventory: i32,
     created: Option<u64>,
 }
@@ -108,6 +109,7 @@ impl Tool {
             brush,
             turn: self.turn,
             dimensions: self.dimensions,
+            stairs: (1, false),
             inventory: self.inventory,
             created: self.created,
             elapsed_ms: capture
@@ -153,7 +155,14 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
         let brush = brush_index(tool.choice.id)
             .map(|i| manager.settings.brushes[i])
             .unwrap_or_default();
-        tool.pointer(event, hit, mask, drop, brush)
+        let mut action = tool.pointer(event, hit, mask, drop, brush);
+        if let Some(a) = &mut action {
+            a.stairs = (
+                manager.settings.stairs_width.unwrap_or(1),
+                manager.settings.auto_railing,
+            );
+        }
+        action
     };
     let Some(action) = action else {
         return;
@@ -172,13 +181,17 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
             }
         }
         (1, 12 | 50) => {
-            if let Some(item) = action.hit.and_then(Hit::object) {
+            if let Some(item) = action
+                .hit
+                .and_then(Hit::object)
+                .filter(|item| !crate::saved_native_reader::is_stair_object(item.id))
+            {
                 tool_edit::delete(item.id, false);
             } else if let Some(gesture) = action.gesture() {
                 tool_edit::build(gesture);
             }
         }
-        (1, 0 | 3 | 6 | 8 | 25 | 26 | 27 | 30 | 31) => {
+        (1, 0 | 3 | 6 | 8 | 16 | 17 | 25 | 26 | 27 | 30 | 31) => {
             if let Some(gesture) = action.gesture() {
                 tool_edit::build(gesture);
             }
@@ -425,6 +438,7 @@ impl Action {
             target: hit.kind,
             turn: self.turn,
             dimensions: self.dimensions,
+            stairs: self.stairs,
         })
     }
 
