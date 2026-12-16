@@ -742,6 +742,20 @@ pub fn object_preset_xml(bytes: &[u8], index: usize) -> Result<Option<Vec<u16>>,
     design_xml(preset.0).map(Some)
 }
 
+pub type PresetXml = (u32, Option<Vec<u16>>);
+
+/// Visit all designs in stream order. Preserve each id even if the
+/// corresponding payload is unreadable and the next record is intact.
+pub fn object_presets_xml(bytes: &[u8]) -> Result<Vec<PresetXml>, Error> {
+    let (version, mut body, _) = keyed(bytes, false)?;
+    let mut designs = Vec::new();
+    for _ in 0..body.count()? {
+        let (id, preset) = material_preset(&mut body, version)?;
+        designs.push((id, design_xml(preset.0).ok()));
+    }
+    Ok(designs)
+}
+
 /// Expand either a standalone binary design or the text form stored in
 /// older object resources.
 pub fn design_xml(bytes: &[u8]) -> Result<Vec<u16>, Error> {
@@ -908,6 +922,7 @@ fn key_section(mut reader: Reader<'_>, ignore_size: bool) -> Result<(Reader<'_>,
 
 mod sim_material;
 pub use sim_material::design_presets_equal;
+pub use sim_material::material_key;
 pub use sim_material::TattooPreset;
 pub(crate) use sim_material::{compiled_preset_xml, parse_sim_material};
 pub use sim_material::{material_value_words, material_xml, replace_material_colors};

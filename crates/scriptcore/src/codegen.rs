@@ -304,6 +304,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetPresetIdFromProductAndStringImpl") => (Scalar("u32"), &[Scalar("u32"), AbiKind::WideString, Scalar("i8")], "crate::catalog_products::presets::find(_arg0,unsafe {crate::native::read_string(_arg1,usize::MAX)},_arg2!=0)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetPresetStringImpl") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32")], "crate::catalog_products::presets::get_string(_arg0, _arg1, _arg2)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetObjectProductPresetIdListImpl") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32")], "crate::catalog_products::presets::ids(_arg0, _arg1, _arg2)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetBuildModePriceScaleImpl") => (Scalar("f32"), &[], "crate::user_tools::PriceScale::Build.get()"),

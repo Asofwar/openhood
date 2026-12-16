@@ -60,6 +60,105 @@ impl<'a> List<'a> {
     }
 }
 
+/// Resynchronise from the current unshifted position. Only the comparison
+/// after the mismatch uses the new offset. Matching units keep that shift.
+fn distance(left: &[u16], right: &[u16]) -> usize {
+    let (mut a, mut b) = (0, 0);
+    let mut matches = 0;
+    for i in 0..left.len().min(right.len()) {
+        let (Some(l), Some(r)) = (left.get(i + a), right.get(i + b)) else {
+            break;
+        };
+        if l == r {
+            matches += 1;
+            continue;
+        }
+        (a, b) = (0, 0);
+        for j in 0..64 {
+            if left.get(i + j) == Some(&right[i]) {
+                a = j;
+                break;
+            }
+            if right.get(i + j) == Some(&left[i]) {
+                b = j;
+                break;
+            }
+        }
+    }
+    left.len() + right.len() - 2 * matches
+}
+
+fn choose<'a>(input: &[u16], nearest: bool, rows: impl Iterator<Item = (u32, &'a [u16])>) -> u32 {
+    let mut best = (usize::MAX, u32::MAX);
+    for (id, xml) in rows {
+        if xml == input {
+            return id;
+        }
+        if nearest {
+            let score = distance(xml, input);
+            if score < best.0 {
+                best = (score, id);
+            }
+        }
+    }
+    best.1
+}
+
+fn source_key(value: &[u16]) -> Option<Tgi> {
+    if value.is_empty() || value[0] == u16::from(b'<') {
+        return None;
+    }
+    let text = String::from_utf16(value).ok()?;
+    if text.split(':').count() != 3 {
+        return None;
+    }
+    objd::material_key(&text).filter(|tgi| tgi.type_id == 0x044a_e110)
+}
+
+fn match_xml(product: &super::Product, input: &[u16], nearest: bool) -> anyhow::Result<u32> {
+    let units = if let Some(key) = source_key(input) {
+        let Some(data) = crate::resources::find_installed_resource(key)? else {
+            return Ok(u32::MAX);
+        };
+        objd::design_xml(&data)?
+    } else {
+        let data: Vec<_> = input.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let Ok(xml) = objd::design_xml(&data) else {
+            return Ok(u32::MAX);
+        };
+        xml
+    };
+    let list = List::new(product.key, &product.object);
+    let embedded = if list.embedded.is_empty() {
+        Vec::new()
+    } else {
+        let data = crate::resources::read_installed_resource(product.key)?;
+        objd::object_presets_xml(&data)?
+    };
+    let installed = embedded
+        .iter()
+        .filter_map(|(id, xml)| Some((*id, xml.as_deref()?)));
+    let user = list.user.iter().map(|p| (p.id, p.xml.as_slice()));
+    Ok(choose(&units, nearest, installed.chain(user)))
+}
+
+pub(crate) fn find(handle: u32, input: Option<Vec<u16>>, nearest: bool) -> u32 {
+    let Some(input) = input else {
+        return u32::MAX;
+    };
+    let Some(product) = super::PRODUCTS
+        .lock()
+        .ok()
+        .and_then(|p| p.live.get(&handle).cloned())
+    else {
+        return u32::MAX;
+    };
+    match_xml(&product, &input, nearest).unwrap_or_else(|_| {
+        record_unimplemented("UserToolUtils_GetPresetIdFromProductAndStringImpl");
+        u32::MAX
+    })
+}
+
 fn select_index(list: &List<'_>, packed: u32) -> Option<usize> {
     match packed & 0x00ff_ffff {
         0 | 0x00ff_ffff => (!list.embedded.is_empty()).then_some(0),
@@ -119,6 +218,20 @@ pub(crate) fn ids(type_id: u32, instance: u64, group: u32) -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_precedes_nearest_and_nearest_keeps_the_first_minimum() {
+        let data: [(u32, &[u16]); 3] = [(33, &[1u16, 3][..]), (2, &[1, 4]), (97, &[1, 4])];
+        assert_eq!(choose(&[1, 4], true, data.into_iter()), 2);
+        assert_eq!(choose(&[1, 5], false, data.into_iter()), u32::MAX);
+        assert_eq!(choose(&[1, 5], true, data.into_iter()), 33);
+        assert_eq!(distance(&[8, 1, 2, 3], &[1, 2, 3]), 3);
+        assert_eq!(distance(&[1, 2, 3], &[]), 3);
+        let key = |text: &str| source_key(&text.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(key("044AE110:1:B").unwrap().instance, 11);
+        assert_eq!(key("key:044AE110:1:B"), None);
+        assert_eq!(key("319E4F1D:1:B"), None);
+    }
+
     #[test]
     fn order_preserves_duplicates_and_lookup_requires_a_user_id_bit() {
         let item = |id| Preset {

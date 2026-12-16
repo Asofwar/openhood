@@ -424,7 +424,7 @@ impl Material {
     }
 }
 
-fn resource_key(text: &str) -> Option<Tgi> {
+pub fn resource_key(text: &str) -> Option<Tgi> {
     // The separators are mandatory. Each field consumes its leading hex digits.
     fn field(text: &str) -> u64 {
         let text = text.trim_start();
