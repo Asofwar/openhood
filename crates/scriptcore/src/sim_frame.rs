@@ -27,6 +27,16 @@ pub const CAS_MATERIAL_SYMBOL_V1: &[u8] = b"oh_cas_material_v1\0";
 #[allow(unsafe_code)]
 pub type ReadCasMaterialV1 = unsafe extern "system" fn(u64, u32, *mut CasMaterialV1) -> i32;
 
+/// Queue a SIMO snapshot, finish the lower-resolution levels, or query the queue.
+pub const TCC_BUILD: u32 = 1;
+pub const TCC_GENERATE: u32 = 2;
+pub const TCC_PENDING: u32 = 3;
+pub const SET_CAS_TEXTURES_V1: &[u8] = b"oh_set_cas_textures_v1\0";
+/// The worker must copy the SIMO before returning. The other operations take no bytes.
+#[allow(unsafe_code)]
+pub type CasTexturesV1 = unsafe extern "system" fn(u32, SimKeyV1, *const u8, usize) -> i32;
+pub type SetCasTexturesV1 = extern "system" fn(Option<CasTexturesV1>) -> i32;
+
 /// Key in native type, group and instance order. All zeroes denote no resource.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

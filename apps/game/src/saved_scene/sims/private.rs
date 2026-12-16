@@ -233,7 +233,8 @@ impl Scene {
                     "changing menu viewport"
                 );
                 if let Some(model) = input.model {
-                    let built = pipelines.upload(input.guid, model, vfs, gpu, preview)?;
+                    let built = pipelines
+                        .upload_for_extent(input.guid, model, vfs, gpu, preview, extent)?;
                     cache.actors.insert(handle, built);
                 }
                 let light = light_for(input.guid);

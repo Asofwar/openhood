@@ -42,6 +42,17 @@ pub(super) unsafe fn slice<T>(array: &SimArrayV1<T>) -> Result<&[T]> {
     Ok(unsafe { std::slice::from_raw_parts(array.data, array.len) })
 }
 
+impl Material {
+    pub fn from_stream(stream: &SimMeshV1) -> Result<Self> {
+        Ok(Self {
+            part: stream.part.key().context("missing assembled part key")?,
+            category: stream.category,
+            diffuse: stream.diffuse.key(),
+            overlay: stream.overlay.key(),
+        })
+    }
+}
+
 impl Model {
     /// # Safety
     /// All arrays, including the nested GEOM arrays, must remain valid for the call.
@@ -64,8 +75,10 @@ impl Model {
             })
             .collect();
         // SAFETY: The same visitor lends the immutable, original outfit bytes.
-        let outfit = oh_formats::sim_presets::parse_simo(unsafe { slice(&data.outfit_bytes)? })?;
+        let bytes = unsafe { slice(&data.outfit_bytes)? };
+        let outfit = oh_formats::sim_presets::parse_simo(bytes)?;
         let mut appearance = Appearance {
+            bytes: bytes.into(),
             character: oh_assets::game_character::from_outfit(
                 vfs,
                 data.outfit.key().context("missing Sim outfit key")?,
@@ -78,12 +91,7 @@ impl Model {
         // SAFETY: Stream descriptors and their arrays are all borrowed from the same callback.
         for stream in unsafe { slice(&data.meshes)? } {
             unsafe { append(stream, &rig.skeleton, &mut mesh, &mut influences) }?;
-            appearance.materials.push(Material {
-                part: stream.part.key().context("missing assembled part key")?,
-                category: stream.category,
-                diffuse: stream.diffuse.key(),
-                overlay: stream.overlay.key(),
-            });
+            appearance.materials.push(Material::from_stream(stream)?);
         }
         let mesh = prepare_mesh(&mesh)?;
         Ok(Self {

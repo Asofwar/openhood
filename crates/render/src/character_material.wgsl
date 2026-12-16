@@ -59,3 +59,19 @@ fn resolve(input: Surface) -> @location(0) vec4<f32> {
     }
     return vec4(source.rgb / source.a, source.a);
 }
+
+@fragment
+fn reduce(input: Surface) -> @location(0) vec4<f32> {
+    let last = vec2<i32>(textureDimensions(color, 0)) - vec2(1);
+    let start = vec2<i32>(input.position.xy) * 2;
+    var sum = vec4(0.0);
+    for (var i = 0; i < 4; i++) {
+        let point = min(start + vec2(i % 2, i / 2), last);
+        let tex = textureLoad(color, point, 0);
+        sum += vec4(tex.rgb * tex.a, tex.a);
+    }
+    if sum.a <= 0.0 {
+        return vec4(0.0);
+    }
+    return vec4(sum.rgb / sum.a, sum.a * 0.25);
+}

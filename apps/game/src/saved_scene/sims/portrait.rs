@@ -359,7 +359,8 @@ impl Scene {
             })??
         };
         let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-        let (actor, mesh) = pipelines.upload(key.instance, model, vfs, gpu, preview)?;
+        let (actor, mesh) =
+            pipelines.upload_for_extent(key.instance, model, vfs, gpu, preview, request.extent)?;
         let (view, skin) = Self::prepared(&actor, pipelines, vfs, request, gpu)?;
         let target = RenderTarget::new(gpu.0, request.extent);
         preview.draw_portrait(gpu.0, gpu.1, &target, &mesh, &skin, &view)?;

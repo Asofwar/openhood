@@ -28,6 +28,7 @@ pub(crate) mod name_map;
 pub(crate) mod part_data;
 mod preset_xml;
 pub(crate) mod skin;
+pub(crate) mod tcc;
 pub(crate) mod user_presets;
 pub(crate) use cas_catalog::{replacement_cas_part, select_cas_part, thumbnail_cas_part};
 
@@ -390,6 +391,7 @@ static SIM_OUTFITS: Mutex<Vec<LoadedOutfit>> = Mutex::new(Vec::new());
 struct LoadedOutfit {
     handles: Vec<u32>,
     source: Option<(Tgi, save_resource_scope::OutfitOrigin)>,
+    bytes: Arc<[u8]>,
     rig: Option<Tgi>,
     data: Arc<sim_presets::Outfit>,
     edits: sim_presets::OutfitEdits,
@@ -530,6 +532,7 @@ pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
             outfit,
             outfit_rig(flags),
             Some((key, origin)),
+            bytes,
         ))
     })
     .unwrap_or_default()
@@ -537,13 +540,14 @@ pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
 
 #[cfg(test)]
 fn register_sim_outfit(data: sim_presets::Outfit, rig: Option<Tgi>) -> u32 {
-    register_outfit_source(data, rig, None)
+    register_outfit_source(data, rig, None, &[])
 }
 
 fn register_outfit_source(
     data: sim_presets::Outfit,
     rig: Option<Tgi>,
     source: Option<(Tgi, save_resource_scope::OutfitOrigin)>,
+    bytes: &[u8],
 ) -> u32 {
     let Ok(mut outfits) = SIM_OUTFITS.lock() else {
         return 0;
@@ -561,6 +565,7 @@ fn register_outfit_source(
     outfits.push(LoadedOutfit {
         handles: vec![handle],
         source,
+        bytes: Arc::from(bytes),
         rig,
         data: Arc::new(data),
         edits: sim_presets::OutfitEdits::default(),

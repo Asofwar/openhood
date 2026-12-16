@@ -54,7 +54,9 @@ pub(crate) fn service(callback: *mut c_void, textures: bool) {
         || oh_task_yield_pass() == 1,
         || {
             let builder = sim_builder::model::service_pending(textures);
-            builder || (!textures && sim_models::swap::service_pending())
+            builder
+                || crate::resources::tcc::pending()
+                || (!textures && sim_models::swap::service_pending())
         },
     );
     if complete {

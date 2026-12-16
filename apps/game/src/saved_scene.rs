@@ -264,6 +264,7 @@ pub(super) struct SavedSceneBinding {
     _lot_thumbnails: lot_thumbnail::Registration,
     setter: SetFrameProducer,
     set_photo: SetPhotoProducerV1,
+    set_tcc: oh_scriptcore::sim_frame::SetCasTexturesV1,
     set_portrait: oh_scriptcore::thumbnail_frame::SetPortraitProducerV1,
     set_group_portrait: oh_scriptcore::thumbnail_frame::SetGroupPortraitProducerV1,
     set_display: SetDisplayModeV1,
@@ -324,6 +325,10 @@ impl SavedSceneBinding {
         // SAFETY: This registration function belongs to the same native library.
         let set_photo = *unsafe { library.get::<SetPhotoProducerV1>(SET_PHOTO_PRODUCER_V1) }
             .context("find the memory photo registration export")?;
+        use oh_scriptcore::sim_frame::{SetCasTexturesV1, SET_CAS_TEXTURES_V1};
+        // SAFETY: Shared registration ABI. The worker is joined before library unload.
+        let set_tcc = *unsafe { library.get::<SetCasTexturesV1>(SET_CAS_TEXTURES_V1) }
+            .context("find the CAS texture registration export")?;
         use oh_scriptcore::thumbnail_frame::{SetPortraitProducerV1, SET_PORTRAIT_PRODUCER_V1};
         // SAFETY: Shared registration ABI. The worker is joined before library unload.
         let set_portrait =
@@ -369,7 +374,16 @@ impl SavedSceneBinding {
             requests.take();
             anyhow::bail!("native library rejected memory photo registration");
         }
+        if set_tcc(Some(sims::tcc::produce)) != 1 {
+            set_photo(None);
+            (detail_priority_setter)(None);
+            (detail_status_setter)(None);
+            (setter)(None);
+            requests.take();
+            anyhow::bail!("native library rejected CAS texture registration");
+        }
         if set_portrait(Some(export_portrait::produce)) != 1 {
+            set_tcc(None);
             set_photo(None);
             (detail_priority_setter)(None);
             (detail_status_setter)(None);
@@ -379,6 +393,7 @@ impl SavedSceneBinding {
         }
         if set_group_portrait(Some(sims::portrait::group::produce)) != 1 {
             set_portrait(None);
+            set_tcc(None);
             set_photo(None);
             (detail_priority_setter)(None);
             (detail_status_setter)(None);
@@ -392,6 +407,7 @@ impl SavedSceneBinding {
             _lot_thumbnails: lot_thumbnails,
             setter,
             set_photo,
+            set_tcc,
             set_portrait,
             set_group_portrait,
             set_display,
@@ -409,6 +425,7 @@ impl Drop for SavedSceneBinding {
         // Unregister waits until any native frame callback has returned.
         (self.set_group_portrait)(None);
         (self.set_portrait)(None);
+        (self.set_tcc)(None);
         (self.set_photo)(None);
         (self.setter)(None);
         (self.set_display)(0, 0, 0, 0);
@@ -523,6 +540,7 @@ enum SceneRequest {
         oh_scriptcore::lot_thumbnail_frame::LotThumbnailV1,
         Sender<Result<Vec<u8>>>,
     ),
+    CasTextures(sims::tcc::Request),
     Portrait(sims::portrait::Request, Sender<Result<Vec<u8>>>),
     GroupPortrait(sims::portrait::group::Request, Sender<Result<Vec<u8>>>),
     ExportPortrait(export_portrait::Request, Sender<Result<Vec<u8>>>),
@@ -629,6 +647,9 @@ impl SavedSceneWorker {
                                 thumbnail.render(saved_renderer(&mut renderer)?, &game, selection, live, frame)
                             })).unwrap_or_else(|_| Err(anyhow::anyhow!("lot thumbnail renderer panicked")));
                             let _ = reply.send(result);
+                        }
+                        SceneRequest::CasTextures(request) => {
+                            request.execute(saved_renderer(&mut renderer), &game, active_lot);
                         }
                         SceneRequest::Photo(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {

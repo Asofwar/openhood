@@ -28,6 +28,7 @@ mod model;
 pub(super) mod portrait;
 mod pose;
 pub(super) mod private;
+pub(super) mod tcc;
 
 #[cfg(test)]
 mod installed;
@@ -300,10 +301,23 @@ impl Pipelines {
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<(Actor, GpuMesh)> {
-        let (materials, images) = model
-            .appearance
-            .upload(vfs, gpu, preview, &self.colors)
-            .with_context(|| format!("materials of Sim {guid:016X}"))?;
+        self.upload_for_extent(guid, model, vfs, gpu, preview, [u32::MAX; 2])
+    }
+
+    fn upload_for_extent(
+        &self,
+        guid: u64,
+        model: model::Model,
+        vfs: &Vfs,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+        extent: [u32; 2],
+    ) -> Result<(Actor, GpuMesh)> {
+        let (materials, images) = match tcc::lookup(&model.appearance, extent) {
+            Some(colors) => colors.bind(gpu, preview),
+            None => model.appearance.upload(vfs, gpu, preview, &self.colors),
+        }
+        .with_context(|| format!("materials of Sim {guid:016X}"))?;
         let (mesh, skin) = self.skinning.upload(
             gpu.0,
             preview,
