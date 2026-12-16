@@ -39,7 +39,7 @@ const SIGHT: u32 = LINE_OF_SIGHT_MASK | ENABLED;
 /// collision volume for each plant. Retain the local translations and scale.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::saved_native_reader) struct Tree {
-    key: Tgi,
+    pub(in crate::saved_native_reader) key: Tgi,
     instances: Vec<(Point, f32)>,
     /// FTPT polygons also need each instance's rotation in the owner's frame.
     pub(in crate::saved_native_reader) footprint: Option<Box<[PlantFrame]>>,

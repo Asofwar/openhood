@@ -41,19 +41,72 @@ pub(crate) fn set(guid: u64, bytes: &[u8]) {
     }
 }
 
-pub(crate) fn get(guid: u64) -> *mut c_void {
-    let bytes = READERS.lock().ok().and_then(|readers| {
+fn snapshot(guid: u64) -> Option<Arc<[u8]>> {
+    READERS.lock().ok().and_then(|readers| {
         let reader = readers.active.as_ref()?;
         reader.object_tuning.get(guid, owner(reader, guid)?)
-    });
-    bytes
+    })
+}
+
+/// Mono aliases use a counted CoTaskMem block, released by the result marshaler.
+pub(crate) fn get(guid: u64) -> *mut c_void {
+    snapshot(guid)
         .as_deref()
         .map_or(ptr::null_mut(), buffers::byte_block)
+}
+
+/// The original return value is an Automation vector of unsigned bytes. The
+/// caller owns a non-null descriptor. No entry and empty data both return null.
+pub(crate) fn get_array(guid: u64) -> *mut c_void {
+    let Some(bytes) = snapshot(guid) else {
+        return ptr::null_mut();
+    };
+    crate::native::safearray::allocate(bytes.as_ref()).unwrap_or_else(|error| {
+        eprintln!("World_GetGameObjTuningDataImpl failed to allocate a byte array: {error:#}");
+        super::super::record_unimplemented("World_GetGameObjTuningDataImpl");
+        ptr::null_mut()
+    })
+}
+
+/// The FFI wrapper copies the borrowed SAFEARRAY before entering the world.
+/// Null is an accepted input. A mismatched descriptor cannot be interpreted
+/// as a byte buffer, even if it also has one-byte elements.
+pub(crate) fn set_array(guid: u64, data: Option<Option<Vec<u8>>>) {
+    match data {
+        Some(Some(bytes)) if bytes.len() <= i32::MAX as usize => set(guid, &bytes),
+        Some(None) => {}
+        _ => {
+            eprintln!("World_SetGameObjTuningDataImpl received an invalid Automation byte array");
+            super::super::record_unimplemented("World_SetGameObjTuningDataImpl");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn automation_input_remains_owned_by_the_caller_and_output_is_a_fresh_copy() {
+        use crate::native::safearray;
+        let mut data = Data::default();
+        let values = [0u8, 0x80, 0xff, 0];
+        let input = safearray::allocate(&values).unwrap();
+        // SAFETY: this test owns both live descriptors and releases each once.
+        unsafe {
+            let copy = safearray::read::<u8>(input).unwrap().unwrap();
+            data.set(4, 9, &copy);
+            let stored = data.get(4, 9).unwrap();
+            let output = safearray::allocate(stored.as_ref()).unwrap();
+            assert_ne!(input, output);
+            assert!(safearray::read::<i8>(input).is_none());
+            safearray::destroy(input);
+            data.forget(4);
+            assert_eq!(safearray::read::<u8>(output), Some(Some(values.to_vec())));
+            safearray::destroy(output);
+        }
+    }
 
     #[test]
     fn empty_writes_do_not_clear_data_and_managers_cannot_read_each_others_values() {

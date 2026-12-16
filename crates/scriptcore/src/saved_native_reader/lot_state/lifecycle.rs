@@ -123,7 +123,6 @@ fn owned(key: Tgi) -> bool {
 }
 
 fn retire(reader: &mut Reader, id: u64) {
-    super::modes::discard(reader, id);
     // Occupants and possessions in their inventory survive demolition.
     // Move any such survivors to the global manager in native roster order.
     for guid in lot_roster::contents(reader, id) {
@@ -203,6 +202,7 @@ fn delete(id: u64, require_boat: bool) -> Option<()> {
             .active
             .as_mut()
             .filter(|r| r.handle == owner && r.lot_ids.contains(&id))?;
+        super::modes::discard(reader, id);
         scope::install_lot(&package, next, &changed, || {
             retire(reader, id);
             Some(())

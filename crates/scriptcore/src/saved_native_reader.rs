@@ -2582,6 +2582,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     reader.time_controllers.remove(&guid);
     reader.look_bindings.get_mut().remove(&guid);
     reader.footprints.remove(&guid);
+    reader.tree_bounds.remove(&guid);
     created_sim::remove(reader, guid);
     reader.dynamic.remove(&guid);
     scene_entry::forget(reader, guid);

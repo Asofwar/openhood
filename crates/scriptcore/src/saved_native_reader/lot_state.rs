@@ -7,6 +7,7 @@ pub(crate) mod houseboat;
 pub(crate) mod land;
 pub(crate) mod lifecycle;
 pub(crate) mod modes;
+pub(crate) mod trees;
 pub(crate) mod tuning;
 pub(crate) mod worth;
 
