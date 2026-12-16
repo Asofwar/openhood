@@ -132,6 +132,16 @@ namespace OpenHood.Compat
             WriteString(output, import.CharSet.ToString());
             output.Append(",\"result_marshal\":");
             WriteMarshal(output, resultMarshal);
+            if (resultMarshal != null && resultMarshal.Value == UnmanagedType.CustomMarshaler)
+            {
+                // Mono lowers both strings and arrays with a custom marshaler
+                // to ptr. Preserve the actual types for the original export.
+                output.Append(",\"result_type\":");
+                WriteString(output, method.ReturnType.FullName);
+                output.Append(",\"result_marshaler\":");
+                var custom = resultMarshal.MarshalTypeRef;
+                WriteString(output, custom == null ? resultMarshal.MarshalType : custom.FullName);
+            }
             output.Append(",\"opaque_reference_result\":")
                 .Append(NeedsOpaqueReference(method.ReturnType, resultMarshal) ? "true" : "false");
             output.Append('}');

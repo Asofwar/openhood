@@ -62,6 +62,8 @@ struct Import {
     entry_point: String,
     result: Option<String>,
     result_marshal: Option<String>,
+    result_type: Option<String>,
+    result_marshaler: Option<String>,
     arguments: Vec<Argument>,
     error: Option<String>,
 }
@@ -78,6 +80,132 @@ impl Import {
                     | "LocalizedStringService_GetLocalizedStringByStringKey"
                     | "LocalizedStringService_ChangeLocale"
             )
+    }
+
+    // These exact PInvokeRedirect string adapters have an owned LPWStr body
+    // and unchanged inputs. Other custom results include arrays, tokens and
+    // ANSI strings. Methods with a separate input adapter use their own raw
+    // binding, as do the four localized-service imports shared with UI.dll.
+    fn has_wide_result_adapter(&self, common: bool) -> bool {
+        if self.assembly != "ScriptCore" {
+            return false;
+        }
+        let entry = self.entry_point.as_str();
+        match self.binding_class(common) {
+            Some("ScriptCore.World") => matches!(
+                entry,
+                "World_GetWorldFileName"
+                    | "World_GetWorldNameKey"
+                    | "World_GetLotName"
+                    | "World_GetLotNameKey"
+                    | "World_GetLotDescription"
+                    | "World_GetLotDescriptionKey"
+                    | "World_GetLotAddress"
+                    | "World_GetLotAddressKey"
+                    | "World_GetFloorSurfaceTypeImpl"
+                    | "World_ObjectDesigner_GetDesignPresetImpl"
+                    | "World_ObjectDesigner_GetObjectDesignPresetImpl"
+                    | "World_ObjectDesigner_GetBuildBuyDesignPresetImpl"
+            ),
+            Some("ScriptCore.UIManager") => matches!(
+                entry,
+                "UIManager_GetStringPropertyImpl"
+                    | "UIManager_ComboBoxGetValueImpl"
+                    | "UIManager_GridGetCellTextValueImpl"
+                    | "UIManager_GetSaveGameMetadataImpl"
+                    | "UIManager_GetWorldMetadataImpl"
+                    | "UIManager_GetWorldNameMetadataImpl"
+                    | "UIManager_GetCustomMusicInfoImpl"
+            ),
+            Some("ScriptCore.LocalizedStringService") => matches!(
+                entry,
+                "LocalizedStringService_GetLocale"
+                    | "LocalizedStringService_GetLocalizedLogoSuffix"
+                    | "LocalizedStringService_GetLocalizedLogoSuffixEP"
+            ),
+            Some("ScriptCore.CASUtils") => matches!(
+                entry,
+                "CASUtils_CompoundBlendGetNameImpl"
+                    | "CASUtils_PartDataGetNameImpl"
+                    | "CASUtils_PartDataGetPresetImpl"
+                    | "CASUtils_TextSearchLookupKeywordResultImpl"
+                    | "CASUtils_InjectEyebrowColorImpl"
+                    | "CASUtils_InjectTattooOpacity"
+                    | "CASUtils_DesignPresetMergeTattooTemplates"
+                    | "CASUtils_DesignPresetExtractTattooTemplate"
+                    | "CASUtils_FacialBlendGetNameImpl"
+                    | "CASUtils_SimOutfitGetPartPresetImpl"
+            ),
+            Some("ScriptCore.GameUtils") => matches!(
+                entry,
+                "GameUtils_GetCommandLineSwitch"
+                    | "GameUtils_WorldFileSearchGetCurrentImpl"
+                    | "GameUtils_GetConfigStringValue"
+                    | "GameUtils_GetGenericString"
+                    | "GameUtils_GetNativePath"
+                    | "GameUtils_GetModFilesName"
+                    | "GameUtils_CSVFileGetCurrentImpl"
+                    | "GameUtils_CSVFileGetCurrent_ListImpl"
+                    | "GameUtils_CSVFileGetLabelsImpl"
+            ),
+            Some("ScriptCore.DownloadContent") => matches!(
+                entry,
+                "DownloadContent_GetExportBinPackageNamesImpl"
+                    | "DownloadContent_GetExportBinPackageInfoImpl"
+            ),
+            Some("ScriptCore.Simulator") => matches!(
+                entry,
+                "Simulator_CreateDnPExportFileImpl"
+                    | "Simulator_CreateExportFileImpl"
+                    | "Simulator_CreateScriptErrorFileImpl"
+            ),
+            Some("ScriptCore.EAText") => matches!(
+                entry,
+                "EAText_GetMoneyString" | "EAText_GetNumberString" | "EAText_GetTimeString"
+            ),
+            Some("ScriptCore.UserToolUtils") => matches!(
+                entry,
+                "UserToolUtils_ProductGenericImpl"
+                    | "UserToolUtils_FeaturedItemGenericImpl"
+                    | "UserToolUtils_GetPresetStringImpl"
+            ),
+            Some("ScriptCore.LoadSaveManager") => matches!(
+                entry,
+                "LoadSaveManager_GetLoadSaveFileInfoID_Impl"
+                    | "LoadSaveManager_LoadChallengeData"
+                    | "LoadSaveManager_LoadPassportData"
+            ),
+            Some("ScriptCore.SACS") => matches!(
+                entry,
+                "SACS_GetParamNameImpl"
+                    | "SACS_GetParamStringImpl"
+                    | "SACS_GetDebugStringImpl"
+                    | "SACS_GetActiveClipInfoImpl"
+            ),
+            _ => false,
+        }
+    }
+
+    fn original_variant_string(&self, common: bool) -> Result<bool, String> {
+        if !self.has_wide_result_adapter(common) {
+            return Ok(false);
+        }
+        match (
+            self.result_marshal.as_deref(),
+            self.result_type.as_deref(),
+            self.result_marshaler.as_deref(),
+        ) {
+            // Compact ABI-only declarations do not establish string ownership.
+            (None, None, None) => Ok(false),
+            (
+                Some("CustomMarshaler"),
+                Some("System.String"),
+                Some("ScriptCore.StringFromVariantMarshaler"),
+            ) => Ok(true),
+            _ => {
+                Err("expected System.String with ScriptCore.StringFromVariantMarshaler".to_owned())
+            }
+        }
     }
 
     // Only the handler lookup is shared. The original MethodDef, owner, module,
@@ -214,6 +342,7 @@ struct ValidatedImport {
     result: AbiKind,
     arguments: Vec<AbiKind>,
     native_body: Option<&'static str>,
+    variant_string_result: bool,
 }
 
 impl ValidatedImport {
@@ -243,6 +372,9 @@ impl ValidatedImport {
 
     fn requires_abi_alias(&self) -> bool {
         if self.row.ui_localization(self.trace) {
+            return true;
+        }
+        if self.variant_string_result {
             return true;
         }
         self.row.binding_class(self.trace).is_some_and(|class| {
@@ -863,6 +995,9 @@ impl ValidatedImport {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let native_body = native_forwarder(&row, trace, result, &arguments)?;
+        let variant_string_result = native_body.is_some()
+            && result == AbiKind::Pointer
+            && row.original_variant_string(trace)?;
         // A default-marshaled Boolean and ThumbnailSize both lower to i32.
         // Reject unknown argument orders instead of interpreting a size as a flag.
         if native_body.is_some()
@@ -880,6 +1015,7 @@ impl ValidatedImport {
             result,
             arguments,
             native_body,
+            variant_string_result,
         })
     }
 }
@@ -4903,6 +5039,12 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
     } else {
         import.native_body
     };
+    // A dedicated raw handler always wins. For plain string returns the
+    // original symbol consumes exactly one LPWStr produced by the same body
+    // that the redirected Mono declaration calls directly.
+    let wrap_wide =
+        body.is_none() && symbol == import.row.entry_point && import.variant_string_result;
+    let body = if wrap_wide { import.native_body } else { body };
     let reads_strings = (import.trace || body.is_some())
         && import
             .arguments
@@ -5074,6 +5216,14 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
     }
     if let Some(body) = body {
         match (import.row.class.as_str(), import.row.entry_point.as_str()) {
+            _ if wrap_wide => {
+                writeln!(output, "    let wide = {body};").unwrap();
+                writeln!(
+                    output,
+                    "    unsafe {{ crate::native::variant::take_wide(wide) }}"
+                )
+                .unwrap();
+            }
             ("ScriptCore.UTFConnectorUIManager", "UIManager_GetCASThumbnailImageImpl") => {
                 writeln!(output, "    let (_arg4, _arg5) = (_arg5, _arg4);").unwrap();
                 writeln!(output, "    {body}").unwrap();
@@ -8883,6 +9033,154 @@ mod tests {
 
         declaration["arguments"][1]["kind"] = json!("u64");
         assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    fn variant_string_import(owner: &str, entry: &str, args: &[&str]) -> Value {
+        let mut row = import(0x0600_0001, "Sims3Common.dll", entry, "ptr");
+        row["assembly"] = json!("ScriptCore");
+        row["class"] = json!(format!("ScriptCore.{owner}"));
+        row["result_marshal"] = json!("CustomMarshaler");
+        row["result_type"] = json!("System.String");
+        row["result_marshaler"] = json!("ScriptCore.StringFromVariantMarshaler");
+        row["arguments"] = json!(args
+            .iter()
+            .map(|kind| json!({"name": "value", "kind": kind}))
+            .collect::<Vec<_>>());
+        row
+    }
+
+    #[test]
+    fn original_strings_consume_the_wide_result_once_and_keep_a_mono_alias() {
+        let samples: &[(&str, &str, &[&str])] = &[
+            ("World", "World_GetLotName", &["u64"]),
+            (
+                "UIManager",
+                "UIManager_GetStringPropertyImpl",
+                &["u32", "u32"],
+            ),
+            (
+                "LocalizedStringService",
+                "LocalizedStringService_GetLocale",
+                &[],
+            ),
+            ("CASUtils", "CASUtils_CompoundBlendGetNameImpl", &["u32"]),
+            ("GameUtils", "GameUtils_GetGenericString", &["u32"]),
+            (
+                "DownloadContent",
+                "DownloadContent_GetExportBinPackageNamesImpl",
+                &[],
+            ),
+            ("Simulator", "Simulator_CreateScriptErrorFileImpl", &["ptr"]),
+            ("EAText", "EAText_GetMoneyString", &["i64"]),
+            (
+                "UserToolUtils",
+                "UserToolUtils_GetPresetStringImpl",
+                &["u32", "u64", "u32"],
+            ),
+            (
+                "LoadSaveManager",
+                "LoadSaveManager_GetLoadSaveFileInfoID_Impl",
+                &["u32"],
+            ),
+            ("SACS", "SACS_GetDebugStringImpl", &["u64"]),
+        ];
+        for &(owner, entry, args) in samples {
+            let row = variant_string_import(owner, entry, args);
+            let output = generate_stubs(&json!([row]).to_string()).unwrap();
+            assert_eq!(output.aliases.len(), 1, "{entry}");
+            let (original, alias) = output
+                .rust_source
+                .split_once(&format!("#[export_name = {:?}]", output.aliases[0].symbol))
+                .unwrap();
+            assert_eq!(original.matches("let wide = ").count(), 1, "{entry}");
+            assert_eq!(
+                original.matches("variant::take_wide(wide)").count(),
+                1,
+                "{entry}"
+            );
+            assert!(!alias.contains("variant::take_wide"), "{entry}");
+            assert!(
+                !output.rust_source.contains("record_initialization_stub"),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_string_conversion_needs_both_the_managed_shape_and_the_consumer() {
+        let row = variant_string_import("GameUtils", "GameUtils_GetGenericString", &["u32"]);
+        for (field, other) in [
+            ("result_type", "System.UInt32[]"),
+            ("result_type", "System.Object"),
+            ("result_marshal", "SafeArray"),
+            ("result_marshaler", "ScriptCore.StringFromAnsiPtrMarshaler"),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = json!(other);
+            assert!(
+                generate_stubs(&json!([changed]).to_string()).is_err(),
+                "{field}"
+            );
+        }
+        let mut old = row;
+        old.as_object_mut().unwrap().remove("result_type");
+        old.as_object_mut().unwrap().remove("result_marshaler");
+        assert!(generate_stubs(&json!([old]).to_string()).is_err());
+        for (owner, entry) in [
+            ("GameUtils", "GameUtils_Unrecognized"),
+            (
+                "LocalizedStringService",
+                "LocalizedStringService_GetLocalizedStringByString",
+            ),
+            (
+                "LocalizedStringService",
+                "LocalizedStringService_GetLocalizedStringByUInt64",
+            ),
+            (
+                "LocalizedStringService",
+                "LocalizedStringService_GetLocalizedStringByStringKey",
+            ),
+            (
+                "LocalizedStringService",
+                "LocalizedStringService_ChangeLocale",
+            ),
+            ("CASUtils", "CASUtils_InjectHairColorsImpl"),
+            ("CASUtils", "CASUtils_DesignPresetReplaceHairColorsImpl"),
+            ("UserToolUtils", "UserToolUtils_GetCollectionListImpl"),
+            ("UserToolUtils", "UserToolUtils_GetFeaturedItemsListImpl"),
+            ("DataFactory", "DataFactory_GetDataClassNameImpl"),
+            ("Simulator", "Simulator_GetTaskImpl"),
+            ("Simulator", "Simulator_GetSimulationObjectNameImpl"),
+        ] {
+            let import: Import =
+                serde_json::from_value(variant_string_import(owner, entry, &[])).unwrap();
+            assert!(!import.original_variant_string(true).unwrap(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn duplicated_string_imports_share_one_automation_export_and_two_wide_aliases() {
+        let mut connector = variant_string_import(
+            "UTFConnectorUIManager",
+            "UIManager_GetStringPropertyImpl",
+            &["u32", "u32"],
+        );
+        connector["module"] = json!("UTFConnector.dll");
+        let mut primary = connector.clone();
+        primary["class"] = json!("ScriptCore.UIManager");
+        primary["module"] = json!("Sims3Common.dll");
+        primary["token"] = json!(0x0600_0002);
+        let output = generate_stubs(&json!([connector, primary]).to_string()).unwrap();
+        assert_eq!(output.aliases.len(), 2);
+        assert_eq!(output.rust_source.matches("::string_property(").count(), 3);
+        assert_eq!(
+            output
+                .rust_source
+                .matches("variant::take_wide(wide)")
+                .count(),
+            1
+        );
+        assert_eq!(output.rust_source.matches("record_native_call(").count(), 1);
     }
 
     fn connector_import(class: &str, entry: &str, result: &str, args: &[&str]) -> Value {
