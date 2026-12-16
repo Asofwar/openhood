@@ -52,6 +52,34 @@ fn rig_change_distinguishes_a_missing_object_component_and_resource() -> anyhow:
     Ok(())
 }
 
+#[cfg(native_stubs)]
+#[test]
+fn object_snow_distinguishes_parent_catalog_and_script_exclusions() -> anyhow::Result<()> {
+    use super::super::snow::allows;
+    let mut parent = object(1, None);
+    parent.catalog = Some(oh_dbpf::Tgi {
+        type_id: oh_formats::types::OBJD,
+        group: 0,
+        instance: 11,
+    });
+    let mut world =
+        NativeObjects::from_saved_with_slots([parent, object(2, Some(1))], [((1, SEAT), FRAME)])?;
+    for id in [1, 2] {
+        world.restore_appearance(id, Appearance::from_catalog(true, true));
+    }
+    assert!(allows(&world, 0, false, |_| true));
+    assert!(!allows(&world, 2, false, |key| key.instance == 11));
+    assert!(allows(&world, 2, true, |_| panic!(
+        "unexpected OBJD lookup"
+    )));
+    assert!(allows(&world, 2, false, |_| false));
+    world.set_leaf_snow(1, false, true);
+    assert!(!allows(&world, 1, true, |_| false));
+    assert!(!allows(&world, 2, false, |_| false));
+    assert!(allows(&world, 2, true, |_| false));
+    Ok(())
+}
+
 fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
     NativeObjectState {
         guid,

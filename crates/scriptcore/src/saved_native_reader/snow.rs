@@ -1,7 +1,59 @@
-//! `World_HasAnySnowAtPoint` over the mounted save.
+//! Object snow gates and ground snow over the mounted save.
 
 use super::{manager_for_position, ponds::SavedWater, record_unimplemented, Reader, READERS};
 use crate::weather::index;
+
+/// The getter tests capability even on a dry day. A missing VisualState
+/// ends the chain with no exclusion. A restored object need not have had
+/// its first SetObjectSnow call yet, so consult its OBJD as well.
+pub(crate) fn object_allowed(owner: u64, script_only: bool) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return true;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return true;
+    };
+    allows(&reader.world, owner, script_only, |key| {
+        crate::object_factory::saved_or_catalog(key)
+            .ok()
+            .flatten()
+            .is_some_and(|data| oh_formats::objd::catalog_blocks_snow(&data).unwrap_or(false))
+    })
+}
+
+pub(super) fn allows(
+    world: &oh_world::native_objects::NativeObjects,
+    mut owner: u64,
+    script_only: bool,
+    mut catalog_blocks: impl FnMut(oh_dbpf::Tgi) -> bool,
+) -> bool {
+    for _ in 0..world.len() {
+        let Some(visual) = world.inventory_appearance(owner).and_then(|a| a.visual) else {
+            break;
+        };
+        if script_only {
+            return visual.inventory_flags() & (1 << 19) == 0;
+        }
+        if world.snow_blocked(owner) == Some(true) {
+            return false;
+        }
+        let Some(object) = world.handle_for_guid(owner).and_then(|h| world.get(h)) else {
+            break;
+        };
+        if object
+            .catalog
+            .filter(|k| k.type_id == oh_formats::types::OBJD)
+            .is_some_and(&mut catalog_blocks)
+        {
+            return false;
+        }
+        let Some(parent) = object.transform.and_then(|pose| pose.parent) else {
+            break;
+        };
+        owner = parent.guid;
+    }
+    true
+}
 
 /// Radius of the snow-free circle around a lot's greenhouse.
 pub(super) const GREENHOUSE_RADIUS: f32 = 23.;

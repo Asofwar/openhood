@@ -675,6 +675,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_HasObjectSnowImpl") => (Scalar("i32"), &[Scalar("u64"), Scalar("i8")], "i32::from(crate::saved_native_reader::snow::object_allowed(_arg0, _arg1 != 0))"),
             ("ScriptCore.CASUtils", "CASUtils_PartDataAddDesignPresetImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16), AbiKind::WideString], "crate::resources::part_data::add(_arg0.0, unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
             ("ScriptCore.CASUtils", "CASUtils_PartDataRemoveDesignPresetImpl") => (Void, &[AbiKind::Aggregate(16), Scalar("u32")], "crate::resources::part_data::remove(_arg0.0, _arg1);"),
             ("ScriptCore.World", "World_GetScreenSpacePosImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12), Pointer], "unsafe { crate::saved_native_reader::camera::screen_position(None, crate::native::read_vector3(_arg0.0), _arg1) }"),
