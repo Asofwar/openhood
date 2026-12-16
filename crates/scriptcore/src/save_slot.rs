@@ -241,26 +241,40 @@ impl IndexedSaveSlot {
     }
 
     pub(crate) fn active_household(&self) -> Result<save_metadata::ActiveHousehold> {
-        let metadata =
-            self.read_household_metadata(|key| key.type_id == save_metadata::RESOURCE_TYPE)?;
-        Ok(metadata.active_household)
+        self.read_metadata(
+            |key| key.type_id == save_metadata::RESOURCE_TYPE,
+            save_metadata::parse_active_household,
+        )
     }
 
     #[cfg(native_stubs)]
     pub(crate) fn household_metadata(&self) -> Result<save_metadata::HouseholdMetadata> {
-        self.read_household_metadata(|key| {
-            *key == Tgi {
-                type_id: save_metadata::RESOURCE_TYPE,
-                group: 0,
-                instance: 1,
-            }
-        })
+        Ok(self.menu_metadata()?.0.household)
     }
 
-    fn read_household_metadata(
+    #[cfg(native_stubs)]
+    pub(crate) fn menu_metadata(&self) -> Result<(save_metadata::MenuMetadata, &Path)> {
+        let info = self.read_metadata(Self::menu_key, save_metadata::parse_menu_metadata)?;
+        Ok((
+            info,
+            self.metadata.as_deref().context("save has no Meta.data")?,
+        ))
+    }
+
+    #[cfg(native_stubs)]
+    fn menu_key(key: &Tgi) -> bool {
+        *key == Tgi {
+            type_id: save_metadata::RESOURCE_TYPE,
+            group: 0,
+            instance: 1,
+        }
+    }
+
+    fn read_metadata<T>(
         &self,
         matches: impl Fn(&Tgi) -> bool,
-    ) -> Result<save_metadata::HouseholdMetadata> {
+        parse: impl FnOnce(&[u8]) -> std::result::Result<T, save_metadata::Error>,
+    ) -> Result<T> {
         let path = self.metadata.as_deref().context("save has no Meta.data")?;
         let package = Package::open(path).context("open save metadata package")?;
         let mut entries = package.entries().iter().filter(|entry| matches(&entry.tgi));
@@ -280,7 +294,7 @@ impl IndexedSaveSlot {
         let bytes = package
             .read(entry)
             .context("read active household metadata")?;
-        save_metadata::parse_household_metadata(&bytes).context("parse active household metadata")
+        parse(&bytes).context("parse active household metadata")
     }
 
     pub(crate) fn active_lot_key(&self, lot_id: u64) -> Option<Tgi> {
@@ -579,7 +593,22 @@ mod tests {
         write_metadata(2)?;
         assert!(slot.active_household().is_err());
         #[cfg(native_stubs)]
-        assert_eq!(slot.household_metadata()?.active_household, household);
+        {
+            assert_eq!(slot.household_metadata()?.active_household, household);
+            let (menu, path) = slot.menu_metadata()?;
+            assert_eq!(path, meta_path.as_path());
+            assert!(menu.versions.iter().all(String::is_empty));
+            assert!(menu.home_world.is_empty());
+            let mut truncated = PackageWriter::new();
+            truncated.add(
+                Tgi { instance: 1, ..key },
+                &payload[..payload.len() - 1],
+                true,
+            )?;
+            fs::write(&meta_path, truncated.finish()?)?;
+            assert!(slot.household_metadata().is_err());
+            assert_eq!(slot.active_household()?, household);
+        }
         Ok(())
     }
 

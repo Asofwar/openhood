@@ -120,7 +120,7 @@ pub(crate) unsafe fn package(first: bool, id: *mut c_void, flag: Option<*mut c_v
     1
 }
 
-pub(super) fn option(section: &str, key: &str) -> Option<String> {
+pub(crate) fn option(section: &str, key: &str) -> Option<String> {
     let file = crate::resources::game_file("Game/Bin/Default.ini")?;
     let contents = String::from_utf8_lossy(&file);
     let mut active = false;

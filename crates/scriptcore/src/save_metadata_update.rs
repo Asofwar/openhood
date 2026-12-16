@@ -91,6 +91,53 @@ pub(crate) fn has_world(world: Option<OsString>, save: Option<OsString>) -> i8 {
     )
 }
 
+/// Build fields for slots without a prior header. The EP content field is
+/// specifically the first expansion's assets. The game version belongs to
+/// the newest enabled product, which can be different from the engine build.
+fn installed_versions() -> [String; 4] {
+    use crate::resources::{game_file, installed_product_flags, PRODUCT_PACKS};
+
+    fn property(bytes: Option<&[u8]>, name: &str, separator: char) -> String {
+        bytes
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| {
+                text.trim_start_matches('\u{feff}')
+                    .lines()
+                    .find_map(|line| {
+                        let (field, value) = line.split_once(separator)?;
+                        field
+                            .trim()
+                            .eq_ignore_ascii_case(name)
+                            .then(|| value.trim().to_owned())
+                    })
+            })
+            .unwrap_or_default()
+    }
+    let enabled = installed_product_flags();
+    let base = game_file("Game/Bin/skuversion.txt");
+    let first = (enabled & 2 != 0)
+        .then(|| game_file("EP1/Game/Bin/skuversion.txt"))
+        .flatten();
+    let game = PRODUCT_PACKS
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(index, _)| enabled & (1 << (*index + 1)) != 0)
+        .map_or_else(
+            || property(base.as_deref(), "GameVersion", '='),
+            |(_, pack)| {
+                let active = game_file(&format!("{pack}/Game/Bin/skuversion.txt"));
+                property(active.as_deref(), "GameVersion", '=')
+            },
+        );
+    [
+        property(base.as_deref(), "Code", ':'),
+        property(base.as_deref(), "Asset", ':'),
+        property(first.as_deref(), "Asset", ':'),
+        game,
+    ]
+}
+
 fn rewritten(package: Option<&Package>, info: &HouseholdMetadata, home: &str) -> Result<Vec<u8>> {
     let mut writer = PackageWriter::new();
     let mut replaced = false;
@@ -107,7 +154,12 @@ fn rewritten(package: Option<&Package>, info: &HouseholdMetadata, home: &str) ->
             let bytes = source.read(entry)?;
             if entry.tgi == KEY {
                 ensure!(!replaced, "duplicate save metadata");
-                let bytes = save_metadata::update_household_metadata(Some(&bytes), info, home)?;
+                let bytes = save_metadata::update_household_metadata(
+                    Some(&bytes),
+                    info,
+                    home,
+                    installed_versions,
+                )?;
                 ensure!(
                     bytes.len() <= MAX_METADATA as usize,
                     "oversized new metadata"
@@ -120,7 +172,7 @@ fn rewritten(package: Option<&Package>, info: &HouseholdMetadata, home: &str) ->
         }
     }
     if !replaced {
-        let bytes = save_metadata::update_household_metadata(None, info, home)?;
+        let bytes = save_metadata::update_household_metadata(None, info, home, installed_versions)?;
         ensure!(
             bytes.len() <= MAX_METADATA as usize,
             "oversized new metadata"
@@ -248,6 +300,9 @@ mod tests {
             save_metadata::parse_household_metadata(&result.read(&result.entries()[1])?)?,
             info
         );
+        let menu = save_metadata::parse_menu_metadata(&result.read(&result.entries()[1])?)?;
+        assert_eq!(menu.home_world, "Home");
+        assert_eq!(menu.versions, installed_versions());
         Ok(())
     }
 }

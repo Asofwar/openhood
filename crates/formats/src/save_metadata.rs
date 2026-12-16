@@ -32,6 +32,17 @@ pub struct HouseholdMetadata {
     pub active_household: ActiveHousehold,
 }
 
+/// Information recorded by a version 3 save for the load menu.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MenuMetadata {
+    /// World, household and the instances of the two menu images.
+    pub household: HouseholdMetadata,
+    /// Build strings in code, content, expansion content and game order.
+    pub versions: [String; 4],
+    /// Home world when the current world is a travel destination.
+    pub home_world: String,
+}
+
 /// Failure to read a save metadata prefix.
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum Error {
@@ -52,7 +63,7 @@ pub enum Error {
     FieldSize,
 }
 
-/// Reads the version 3 identity prefix. The suffix is opaque.
+/// Reads the version 3 identity prefix without requiring the version strings.
 ///
 /// [Format reference](https://modthesims.info/wiki.php?title=Sims_3%3A0x628A788F)
 pub fn parse_active_household(bytes: &[u8]) -> Result<ActiveHousehold, Error> {
@@ -62,6 +73,28 @@ pub fn parse_active_household(bytes: &[u8]) -> Result<ActiveHousehold, Error> {
 /// Reads the world name, household name, and identifiers from the version 3 prefix.
 pub fn parse_household_metadata(mut bytes: &[u8]) -> Result<HouseholdMetadata, Error> {
     read_prefix(&mut bytes)
+}
+
+/// Reads the menu fields. A prefix-only record has no build or home-world text.
+/// Reject partial fields and leave any extension after the home world untouched.
+pub fn parse_menu_metadata(mut bytes: &[u8]) -> Result<MenuMetadata, Error> {
+    let household = read_prefix(&mut bytes)?;
+    let mut versions = <[String; 4]>::default();
+    if !bytes.is_empty() {
+        for version in &mut versions {
+            *version = read_name(&mut bytes, true)?;
+        }
+    }
+    let home_world = if bytes.is_empty() {
+        String::new()
+    } else {
+        read_name(&mut bytes, true)?
+    };
+    Ok(MenuMetadata {
+        household,
+        versions,
+        home_world,
+    })
 }
 
 fn read_prefix(bytes: &mut &[u8]) -> Result<HouseholdMetadata, Error> {
@@ -95,11 +128,13 @@ fn write_name(output: &mut Vec<u8>, text: &str) -> Result<(), Error> {
 }
 
 /// Update the v3 identity, preserving the four build strings and any
-/// extension following the optional home-world name.
+/// extension following the optional home-world name. For a new record the
+/// caller supplies the build information available in the installation.
 pub fn update_household_metadata(
     original: Option<&[u8]>,
     metadata: &HouseholdMetadata,
     home_world: &str,
+    new_versions: impl FnOnce() -> [String; 4],
 ) -> Result<Vec<u8>, Error> {
     let mut output = 3_u32.to_le_bytes().to_vec();
     write_name(&mut output, &metadata.world_name)?;
@@ -112,7 +147,9 @@ pub fn update_household_metadata(
         read_prefix(&mut suffix)?;
     }
     if suffix.is_empty() {
-        output.extend([0; 16]);
+        for version in new_versions() {
+            write_name(&mut output, &version)?;
+        }
     } else {
         let versions = suffix;
         for _ in 0..4 {
@@ -298,7 +335,8 @@ mod tests {
         }
         bytes.extend([9, 10]);
         info.household_bio = "🏡 family".into();
-        let result = update_household_metadata(Some(&bytes), &info, "Home").unwrap();
+        let result =
+            update_household_metadata(Some(&bytes), &info, "Home", || unreachable!()).unwrap();
         let mut tail = result.as_slice();
         assert_eq!(read_prefix(&mut tail).unwrap(), info);
         for value in [1u8, 2, 3, 4] {
@@ -309,7 +347,37 @@ mod tests {
         }
         assert_eq!(read_name(&mut tail, true).unwrap(), "Home");
         assert_eq!(tail, [9, 10]);
-        assert!(update_household_metadata(Some(&bytes[..bytes.len() - 3]), &info, "").is_err());
+        assert!(update_household_metadata(
+            Some(&bytes[..bytes.len() - 3]),
+            &info,
+            "",
+            Default::default
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn menu_extension_preserves_build_order_and_optional_text() {
+        let prefix = fixture();
+        let initial = parse_menu_metadata(&prefix).unwrap();
+        assert!(initial.versions.iter().all(String::is_empty));
+        assert!(initial.home_world.is_empty());
+        let versions = ["Code", "Assets", "Pack", "1.2.3.010011"].map(String::from);
+        let bytes =
+            update_household_metadata(None, &initial.household, "Дом", || versions.clone())
+                .unwrap();
+        let menu = parse_menu_metadata(&bytes).unwrap();
+        assert_eq!(menu.household, initial.household);
+        assert_eq!(menu.versions, versions);
+        assert_eq!(menu.home_world, "Дом");
+        assert_eq!(
+            parse_menu_metadata(&bytes[..bytes.len() - 1]),
+            Err(Error::Truncated)
+        );
+        assert_eq!(
+            parse_menu_metadata(&bytes[..prefix.len() + 5]),
+            Err(Error::Truncated)
+        );
     }
 
     fn world_header(version: u32, little: bool, name: &str) -> Vec<u8> {

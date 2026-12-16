@@ -47,6 +47,12 @@ pub(super) fn register(bytes: Vec<u8>) -> u32 {
     lock(&WINDOWS).register_image(source).unwrap_or(0)
 }
 
+/// Save thumbnails are held by the caller even after its slot is unmapped.
+pub(crate) fn register_png(bytes: &[u8]) -> Option<u32> {
+    decode(types::IMAG_PNG, bytes).ok()?;
+    Some(register(bytes.to_vec()))
+}
+
 struct Capture {
     image: u32,
     args: [u32; 6],
