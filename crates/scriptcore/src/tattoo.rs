@@ -31,6 +31,13 @@ pub(crate) fn colors(units: Option<Vec<u16>>, layer: u32) -> *mut c_void {
     words(&preset.colors(layer), "CASUtils_ExtractTattooColors")
 }
 
+pub(crate) fn compare(a: Option<Vec<u16>>, b: Option<Vec<u16>>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    TattooPreset::read(a).same_composite(&TattooPreset::read(b))
+}
+
 pub(crate) fn merge(base: Option<Vec<u16>>, layers: [Option<Vec<u16>>; 5]) -> *mut c_void {
     let Some(base) = base.filter(|_| layers[0].is_some()) else {
         return null_mut();

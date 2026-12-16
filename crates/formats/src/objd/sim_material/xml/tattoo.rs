@@ -130,6 +130,43 @@ impl TattooPreset {
             .unwrap_or(-1)
     }
 
+    /// The retail comparator reads the channel words twice from the
+    /// first preset. Per-layer color differences therefore do not affect
+    /// equality, unlike the explicit template-index color test.
+    pub fn same_composite(&self, other: &Self) -> bool {
+        if self.opacity() != other.opacity() {
+            return false;
+        }
+        for layer in 1..=5 {
+            let enabled = format!("Layer{layer}Enabled");
+            let Some(active) = self.flag(&enabled) else {
+                return false;
+            };
+            if Some(active) != other.flag(&enabled) {
+                return false;
+            }
+            if !active {
+                continue;
+            }
+            let (Some(a), Some(b)) = (self.mask(layer), other.mask(layer)) else {
+                return false;
+            };
+            if a.bytes != b.bytes {
+                return false;
+            }
+            for corner in ["UpperLeft", "LowerRight"] {
+                let name = format!("Layer{layer}{corner}");
+                let (Some(a), Some(b)) = (self.point(&name), other.point(&name)) else {
+                    return false;
+                };
+                if a.into_iter().zip(b).any(|(x, y)| (x - y).abs() > 1. / 512.) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn point(&self, name: &str) -> Option<[f32; 2]> {
         let bytes = self.first(name)?.1.bytes.first_chunk::<8>()?;
         Some(std::array::from_fn(|i| {
@@ -270,6 +307,32 @@ mod tests {
         assert!(extracted.enabled_layers().is_empty());
         assert_eq!(extracted.template_index(&second(), true), 1);
         assert_eq!(extracted.template_index(&read("<preset/>"), false), -1);
+    }
+
+    #[test]
+    fn composite_needs_all_five_flags_but_only_enabled_layer_data() {
+        let xml = r#"<complate name="A">
+          <value key="Layer1Enabled" value="true"/>
+          <value key="Layer2Enabled" value="false"/>
+          <value key="Layer3Enabled" value="false"/>
+          <value key="Layer4Enabled" value="false"/>
+          <value key="Layer5Enabled" value="false"/>
+          <value key="Layer1Mask" value="key:00B2D882:00000003:0000000000000001"/>
+          <value key="Layer1UpperLeft" value="0,0"/>
+          <value key="Layer1LowerRight" value="1,1"/>
+          <value key="Layer1ColorR" value="1,0,0,1"/>
+          <value key="ColorAlphaMultiply" value="1,1,1,1"/>
+        </complate>"#;
+        let p = read(xml);
+        let same = |a, b| p.same_composite(&read(&xml.replace(a, b)));
+        assert!(same("1,0,0,1", "0,1,0,1"));
+        assert!(same("1,1,1,1", "1,1,1,1"));
+        assert!(same(r#"value="0,0""#, r#"value="0.001953125,0""#));
+        assert!(!same(r#"value="0,0""#, r#"value="0.001954,0""#));
+        assert!(!same("Layer5Enabled", "Unused"));
+        assert!(!same("Layer1UpperLeft", "Unused"));
+        assert!(!same("00000003", "00000004"));
+        assert!(!same("1,1,1,1", "1,1,1,0"));
     }
 
     #[test]
