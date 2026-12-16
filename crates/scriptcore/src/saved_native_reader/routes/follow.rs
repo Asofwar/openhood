@@ -500,7 +500,7 @@ pub(crate) fn reset_steering(guid: u64) {
     }
 }
 
-fn update_path<T>(
+pub(super) fn update_path<T>(
     reader: &mut Reader,
     handle: u32,
     query: impl FnOnce(&mut crate::saved_routes::SavedRoute) -> T,

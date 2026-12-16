@@ -484,6 +484,8 @@ pub(crate) struct RoutingPath {
     /// `+0xD0`: obstacles of a failed plan.
     pub(crate) obstacles: Vec<PathObstacle>,
     pub(crate) interests: Vec<InterestPoint>,
+    /// Owners already crossed when a script changed the traveller's profile.
+    pub(crate) profile_obstacles: Vec<u64>,
     /// `+0x8C`
     pub(crate) length: f32,
     /// `+0x94`: planner status of the subpath.

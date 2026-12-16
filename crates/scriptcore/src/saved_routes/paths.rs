@@ -91,6 +91,20 @@ impl SavedRoute {
         data
     }
 
+    pub(crate) fn set_profile(&mut self, profile: u32) -> std::sync::Arc<[RoutingPath]> {
+        self.plan.path_type = profile;
+        std::sync::Arc::clone(&self.plan.subpaths)
+    }
+
+    pub(crate) fn set_profile_obstacles(&mut self, owners: Vec<Vec<u64>>) {
+        for (path, refreshed) in std::sync::Arc::make_mut(&mut self.plan.subpaths)
+            .iter_mut()
+            .zip(owners)
+        {
+            path.profile_obstacles = refreshed;
+        }
+    }
+
     pub(crate) fn set_path_data(&mut self, hash: u32, owner: [u32; 2], [x, y, z]: [f32; 3]) {
         for path in std::sync::Arc::make_mut(&mut self.plan.subpaths) {
             path.hash = hash;

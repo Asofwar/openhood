@@ -16,6 +16,35 @@ fn check(lot: Fixture, test: impl FnOnce(&mut SavedSearchWorld<'_>)) {
 }
 
 #[test]
+fn changing_the_profile_accumulates_crossings_once_per_path() {
+    use crate::route_search::planner::path::{PathNode, RoutingPath};
+    let mut lot = Fixture::on_floor(0);
+    let sim = lot.outlined_shape(20, &SQUARE);
+    let shape = lot.outlined_shape(1, &SQUARE);
+    let skip = lot.outlined_shape(9, &SQUARE);
+    lot.leaf(0, &[sim, shape, skip].map(|id| (id, u64::MAX)));
+    check(lot, |world| {
+        let mut path = RoutingPath {
+            nodes: vec![
+                PathNode {
+                    point: [0., 5., 0.5, 0.],
+                    direction: [1., 0., 0., 1.],
+                    length: 1.,
+                    ..Default::default()
+                };
+                2
+            ],
+            profile_obstacles: vec![33],
+            ..Default::default()
+        };
+        let crossed = world.profile_obstacles(&path, 0x101).unwrap();
+        assert_eq!(crossed, [33, 102]);
+        path.profile_obstacles = crossed;
+        assert_eq!(world.profile_obstacles(&path, 0x101).unwrap(), [33, 102]);
+    });
+}
+
+#[test]
 fn point_query_filters_both_owner_types_and_distinguishes_an_empty_lot_from_outside() {
     let mut lot = Fixture::on_floor(0);
     let other = lot.outlined_shape(9, &SQUARE);

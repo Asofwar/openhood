@@ -46,6 +46,49 @@ impl SavedSearchWorld<'_> {
         Ok(0)
     }
 
+    /// A profile change extends a path-local exclusion list. These owners
+    /// are distinct from both lists exposed by the route's filter.
+    pub(crate) fn profile_obstacles(
+        &self,
+        path: &crate::route_search::planner::path::RoutingPath,
+        profile: u32,
+    ) -> Result<Vec<u64>, Unsupported> {
+        let mut result = path.profile_obstacles.clone();
+        let cache = query_cache(profile, 0);
+        for node in &path.nodes {
+            let [x, y, z, _] = node.point;
+            let start = [x, y, z];
+            let end = std::array::from_fn(|i| node.point[i] + node.direction[i] * node.length);
+            let level = self.level_of_point(start)?;
+            let from = RoutePoint::at(start, level);
+            let to = RoutePoint::at(end, level);
+            let lot = if let Some(lot) = self.lot_containing(end[0], end[2])? {
+                lot
+            } else if let Some(lot) = self.lot_containing(x, z)? {
+                lot
+            } else {
+                continue;
+            };
+            let owners = self.lot_footprints_between(lot.id, &from, &to, 0.0001, true, &cache)?;
+            let (_, tables) = self.lot_register(lot.id)?;
+            let a = local_xz(tables, &from);
+            let b = local_xz(tables, &to);
+            for handle in owners {
+                if matches!(self.footprint_kind(handle)?, 20 | 9 | 17 | 12 | 13 | 23) {
+                    continue;
+                }
+                let owner = self.footprint_owner_id(handle)?;
+                if !result.contains(&owner)
+                    && (!self.footprint_owner_c0(handle)?
+                        || self.route_shape_intersects(handle, 0, a, b, 0.)?)
+                {
+                    result.push(owner);
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// An addressed lot, even if empty, ends the search. Only points
     /// outside lots can select an owner from the global register.
     #[cfg(native_stubs)]

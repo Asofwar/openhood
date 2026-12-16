@@ -119,6 +119,20 @@ fn replacement_preserves_group_flags_and_uses_the_goal_only_at_the_end() {
 }
 
 #[test]
+fn changing_profile_keeps_goal_and_user_exclusions_separate() {
+    let mut r = route();
+    let end = r.plan.end;
+    let original = r.set_profile(0x2210);
+    r.set_profile_obstacles(vec![vec![8, 9], vec![12], vec![]]);
+    assert_eq!(r.plan.path_type, 0x2210);
+    assert_eq!(r.plan.end, end);
+    assert_eq!(r.plan.subpaths[1].profile_obstacles, [12]);
+    assert!(original[1].profile_obstacles.is_empty());
+    assert!(!r.filter_copy().ignored.contains(&12));
+    assert!(!r.filter_copy().end_turn_ignored.contains(&12));
+}
+
+#[test]
 fn editing_segment_groups_keeps_other_legs_and_existing_vertices() {
     let mut r = route();
     assert_eq!(r.edit_segment(Edit::Split(1)), 1);

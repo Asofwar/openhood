@@ -228,6 +228,41 @@ pub(crate) fn slot_obstruction(
     })
 }
 
+pub(crate) fn set_route_profile(handle: u32, profile: u32) {
+    use super::follow::update_path;
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(paths) = update_path(reader, handle, |r| r.set_profile(profile)) else {
+        return;
+    };
+    if paths.iter().all(|p| p.nodes.is_empty()) || reader.routing.is_none() {
+        return;
+    }
+    let owners = query_world(reader, RouteFilter::default(), |world| {
+        paths
+            .iter()
+            .map(|p| world.profile_obstacles(p, profile))
+            .collect::<Result<Vec<_>, _>>()
+    });
+    match owners {
+        Ok(owners) => {
+            if paths
+                .iter()
+                .zip(&owners)
+                .any(|(p, next)| &p.profile_obstacles != next)
+            {
+                drop(paths);
+                update_path(reader, handle, |r| r.set_profile_obstacles(owners));
+            }
+        }
+        Err(Unsupported) => record_unimplemented_in(reader, "Route_SetAGS"),
+    }
+}
+
 pub(crate) fn route_point_routable(handle: u32, position: [f32; 3]) -> bool {
     run(handle, Query::Routable(position), "Route_IsPointRoutable") != 0
 }
