@@ -15,6 +15,22 @@ pub struct Influence {
 }
 
 impl Influence {
+    /// Project a single catalog vertex with the same normalized weights as
+    /// the GPU. Used to fit a thumbnail before submitting the character draw.
+    pub fn posed_position(&self, position: [f32; 3], palette: &[Mat4]) -> Option<[f32; 3]> {
+        if self.weights == [0.; 4] {
+            return Some(position);
+        }
+        let mut point = Vec4::ZERO;
+        let vertex = Vec4::new(position[0], position[1], position[2], 1.);
+        for (joint, weight) in self.joints.into_iter().zip(self.weights) {
+            if weight > 0. {
+                point += (*palette.get(joint as usize)? * vertex) * weight;
+            }
+        }
+        Some(point.truncate().to_array())
+    }
+
     /// Validates every slot and normalizes positive weights. All zeros preserve the vertex.
     pub fn new(joints: [u32; 4], weights: [f32; 4], joint_count: usize) -> Result<Self> {
         ensure!(

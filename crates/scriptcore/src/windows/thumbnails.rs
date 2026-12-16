@@ -582,7 +582,14 @@ impl WindowRegistry {
 }
 
 pub(crate) fn process_thumbnails() {
-    let completed = queue().drain();
+    let mut completed = queue().drain();
+    for (targets, state) in &mut completed {
+        if matches!(state, State::NeedsRender) {
+            if let Some(rendered) = super::image_services::complete_cas(targets) {
+                *state = rendered;
+            }
+        }
+    }
     if !completed.is_empty() {
         lock(&WINDOWS).publish_thumbnails(completed);
     }

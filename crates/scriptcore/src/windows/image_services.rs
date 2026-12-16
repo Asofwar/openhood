@@ -1,4 +1,7 @@
 //! Images supplied by a world package or a scene capture, and pixel reads.
+mod cas;
+pub(super) use cas::complete_cas;
+pub(crate) use cas::{build_cas_sample, cas_thumbnail, render_cas, render_sample};
 use std::{
     ffi::c_void,
     io::Cursor,
@@ -162,19 +165,32 @@ fn sample(image: &RgbaImage, x: f32, y: f32) -> [f32; 4] {
     pixel.0.map(|c| f32::from(c) * (1. / 255.))
 }
 
-pub(crate) fn pick(key: [u8; 16], x: f32, y: f32) -> *mut c_void {
+fn pixel(key: [u8; 16], x: f32, y: f32) -> Option<[f32; 4]> {
     let key = crate::resources::managed_key(key);
     if !matches!(key.type_id, 0x2f7d_0002 | types::IMAG_PNG | 0x2f7d_0006)
         || !x.is_finite()
         || !y.is_finite()
     {
-        return null_mut();
+        return None;
     }
-    let Some(image) = load(key) else {
-        return null_mut();
-    };
-    let rgba = sample(&image, x, y).map(f32::to_bits);
-    crate::slots::allocate_counted_words(&rgba).unwrap_or(null_mut())
+    Some(sample(&load(key)?, x, y))
+}
+
+pub(crate) fn pick(key: [u8; 16], x: f32, y: f32) -> *mut c_void {
+    pixel(key, x, y).map_or(null_mut(), |rgba| {
+        crate::slots::allocate_counted_words(&rgba.map(f32::to_bits)).unwrap_or(null_mut())
+    })
+}
+
+/// The original return is a caller-owned SAFEARRAY(VT_R4). Mono's counted
+/// word layout remains private to the compatibility export above.
+pub(crate) fn pick_array(key: [u8; 16], x: f32, y: f32) -> *mut c_void {
+    pixel(key, x, y).map_or(null_mut(), |rgba| {
+        crate::native::safearray::allocate(&rgba).unwrap_or_else(|error| {
+            eprintln!("Cannot return UI pixel: {error:#}");
+            null_mut()
+        })
+    })
 }
 
 fn colors(image: &RgbaImage) -> Palette {
@@ -257,6 +273,21 @@ fn read_palette(instance: u64) -> Result<Palette> {
     fallback().copied()
 }
 
+fn palette_array(palette: Palette) -> Result<*mut c_void> {
+    use crate::native::safearray::{allocate, UInt};
+    // FieldMarshal specifies VT_UINT, not VT_UI4.
+    allocate(&palette.map(UInt))
+}
+
+pub(crate) fn swatches_array(instance: u64) -> *mut c_void {
+    read_palette(instance)
+        .and_then(palette_array)
+        .unwrap_or_else(|error| {
+            eprintln!("Cannot return UI swatches: {error:#}");
+            null_mut()
+        })
+}
+
 pub(crate) fn swatches(instance: u64) -> *mut c_void {
     read_palette(instance)
         .and_then(|palette| crate::slots::allocate_counted_words(&palette))
@@ -271,6 +302,34 @@ pub(crate) fn swatches(instance: u64) -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn original_array_results_preserve_automation_type_and_channel_order() -> Result<()> {
+        use crate::native::safearray::{destroy, read, UInt};
+        let palette = std::array::from_fn(|index| 0xff00_0000 + index as u32);
+        let colors = palette_array(palette)?;
+        // SAFETY: Each descriptor is owned by this test, read before destroy.
+        let words = unsafe { read::<UInt>(colors) };
+        unsafe { destroy(colors) };
+        assert_eq!(words, Some(Some(palette.map(UInt).to_vec())));
+
+        let image = RgbaImage::from_pixel(1, 1, image::Rgba([6, 12, 24, 48]));
+        let mut data = Cursor::new(Vec::new());
+        image.write_to(&mut data, ImageFormat::Png)?;
+        let handle = register(data.into_inner());
+        assert_ne!(handle, 0);
+        let key = crate::resources::managed_key_bytes(Some(owned_key(handle)));
+        let result = pick_array(key, 0., 0.);
+        lock(&WINDOWS).release_image(handle);
+        assert!(!result.is_null());
+        // SAFETY: No image reference is needed after the values are copied.
+        let values = unsafe { read::<f32>(result) };
+        unsafe { destroy(result) };
+        assert_eq!(values, Some(Some(sample(&image, 0., 0.).to_vec())));
+        assert!(pick_array(key, 0., 0.).is_null());
+        Ok(())
+    }
 
     #[test]
     fn pixels_round_and_clamp_while_swatches_force_opaque_rgb() {

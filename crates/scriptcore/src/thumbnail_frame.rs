@@ -1,6 +1,18 @@
 //! Synchronous snapshot of a CAS outfit. No identity or resident actor is required.
 use crate::sim_frame::SimKeyV1;
 
+/// Internal camera selector for a catalog attachment, distinct from the
+/// managed head and bust indices. Zero body type frames the entire outfit.
+pub fn cas_camera(body_type: u32) -> Option<i32> {
+    Some(i32::MIN + i32::from(u8::try_from(body_type).ok()?))
+}
+
+pub fn cas_camera_body(selector: i32) -> Option<u32> {
+    Some(u32::from(
+        u8::try_from(selector.checked_sub(i32::MIN)?).ok()?,
+    ))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PortraitV1 {

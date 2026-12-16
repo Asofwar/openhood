@@ -1,0 +1,343 @@
+//! Resolve published CAS icons first. On a miss, dress a detached installed
+//! outfit and send an owned SIMO to the portrait renderer. The sample never
+//! becomes a live actor, a script-visible outfit or a package resource.
+use std::collections::BTreeMap;
+
+use super::{lock, thumbnails, Arc, ImageObject, Mutex, OnceLock, PoisonError, Tgi, WINDOWS};
+use crate::{
+    resources, save_resource_scope as scope,
+    thumbnail_frame::{cas_camera, PortraitV1},
+    thumbnail_manager::{portraits, preparation::Scene},
+};
+use oh_formats::{
+    casp,
+    sim_presets::{self, BuilderOutfit, BuilderPart, Outfit, OutfitPart, OutfitXml},
+    types,
+};
+
+const EMPTY: Tgi = Tgi {
+    type_id: 0,
+    group: 0,
+    instance: 0,
+};
+
+pub(crate) fn cas_thumbnail(
+    raw: [u8; 16],
+    preset: i32,
+    body_type: u32,
+    age_gender: u32,
+    size: i32,
+    live: bool,
+) -> u32 {
+    thumbnails::thumbnail_image(
+        raw, 0, preset, age_gender, size, live, 0, 0, body_type, 0, 0, live, 0,
+    )
+    .unwrap_or(0)
+}
+
+fn matches(flags: u32, wanted: u32) -> bool {
+    let species = |value: u32| match value & 0xcf00 {
+        0 => 0x100,
+        species => species,
+    };
+    species(flags) == species(wanted)
+        && [0x7f, 0x3000]
+            .iter()
+            .all(|&mask| wanted & mask == 0 || flags & wanted & mask != 0)
+}
+
+fn category(key: Tgi) -> Option<u32> {
+    let record = resources::cas_part(key);
+    (record[..4] != [0; 4])
+        .then(|| u32::from_le_bytes(record[20..24].try_into().expect("body type")))
+}
+
+fn sample_key(wanted: u32) -> Option<Tgi> {
+    let vfs = resources::player_vfs().ok()?;
+    let load = |key: Tgi| {
+        let row = vfs.get(&key)?;
+        let data = vfs.read(&row).ok()?;
+        let outfit = sim_presets::parse_simo(&data).ok()?;
+        let flags = outfit.appearance.age_gender_species();
+        if !matches(flags, wanted) || outfit.parts.is_empty() {
+            return None;
+        }
+        let mut parts = 0u64;
+        for part in &outfit.parts {
+            let Some(category) = part.category.or_else(|| part.key.and_then(category)) else {
+                continue;
+            };
+            parts |= 1u64.checked_shl(category).unwrap_or(0);
+        }
+        let paired = parts & (1 << 5) != 0 && parts & (1 << 6) != 0;
+        let full = parts & (1 << 4) != 0;
+        let pet = parts & (1 << 47) != 0;
+        (paired || full || pet).then_some(paired || pet)
+    };
+    // Prefer the everyday set with separate upper/lower garments. This also
+    // keeps a counterpart visible when the selected part covers only one half.
+    let mut fallback = None;
+    for row in vfs.iter_type(types::SIME) {
+        let Ok(data) = vfs.read(&row) else { continue };
+        let Ok(categories) = sim_presets::parse_sime_outfits(&data) else {
+            continue;
+        };
+        for key in categories
+            .iter()
+            .filter(|set| set.category == sim_presets::EVERYDAY_OUTFIT)
+            .flat_map(|set| set.outfits.iter().copied())
+        {
+            match load(key) {
+                Some(true) => return Some(key),
+                Some(false) => {
+                    fallback.get_or_insert(key);
+                }
+                None => {}
+            }
+        }
+    }
+    for row in vfs.iter_type(types::SIMO) {
+        let key = row.tgi();
+        match load(key) {
+            Some(true) => return Some(key),
+            Some(false) => {
+                fallback.get_or_insert(key);
+            }
+            None => {}
+        }
+    }
+    fallback
+}
+
+pub(crate) fn build_cas_sample(age_gender: u32) -> Option<Outfit> {
+    static SAMPLES: OnceLock<Mutex<BTreeMap<u32, Option<Tgi>>>> = OnceLock::new();
+    let flags = age_gender & 0xff7f;
+    let samples = SAMPLES.get_or_init(Default::default);
+    let previous = samples
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&flags)
+        .copied();
+    let key = previous.unwrap_or_else(|| {
+        let selected = sample_key(flags);
+        samples
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(flags, selected);
+        selected
+    })?;
+    let bytes = resources::read_installed_resource(key).ok()?;
+    sim_presets::parse_simo(&bytes).ok()
+}
+
+fn conflicts(slot: u32, replace: u32) -> bool {
+    slot == replace || matches!((slot, replace), (4, 5 | 6) | (5 | 6, 4))
+}
+
+fn dressed(source: Tgi, preset: i32, age_gender: u32, body_type: u32) -> Option<(Outfit, u32)> {
+    let key = Tgi {
+        group: source.group & 0xff00_0000,
+        ..source
+    };
+    let bytes = resources::read_installed_resource(key).ok()?;
+    let part = casp::parse(&bytes).ok()?;
+    let body = if matches!(body_type, 0 | u32::MAX) {
+        part.category.0
+    } else {
+        body_type
+    };
+    let flags = if age_gender & 0xff7f != 0 {
+        age_gender
+    } else {
+        part.applicability
+    };
+    let mut sample = build_cas_sample(flags)?;
+    for existing in &mut sample.parts {
+        if existing
+            .category
+            .or_else(|| existing.key.and_then(category))
+            .is_some_and(|slot| conflicts(slot, body))
+        {
+            existing.key = None;
+        }
+    }
+    let index = sample.parts.len();
+    let xml = if part.presets.is_empty() && preset <= 0 {
+        Vec::new()
+    } else {
+        part.presets
+            .get(preset.max(0) as usize)?
+            .xml_utf16le
+            .to_vec()
+    };
+    sample.parts.push(OutfitPart {
+        key: Some(key),
+        category: Some(body),
+        material_pairs: Vec::new(),
+    });
+    sample.xml.push(OutfitXml {
+        part_index: index,
+        marker: 0,
+        xml_utf16le: xml,
+    });
+    Some((sample, body))
+}
+
+fn encode(sample: &Outfit) -> Option<Vec<u8>> {
+    let mut parts = Vec::new();
+    for (index, slot) in sample.parts.iter().enumerate() {
+        let Some(key) = slot.key else { continue };
+        let preset = match sample.xml_preset(index) {
+            Some(xml) => xml
+                .xml_utf16le
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect(),
+            None => sample.compiled_preset_xml(index).ok()?.unwrap_or_default(),
+        };
+        let mut materials = [[EMPTY; 2]; 5];
+        for (out, pair) in materials.iter_mut().zip(&slot.material_pairs) {
+            *out = pair.map(|item| item.unwrap_or(EMPTY));
+        }
+        parts.push(BuilderPart {
+            key,
+            category: slot.category.or_else(|| category(key))?,
+            materials,
+            preset,
+        });
+    }
+    let face_blends = sample
+        .face_blends
+        .iter()
+        .filter_map(|blend| Some((blend.key?, blend.weight)))
+        .collect::<Vec<_>>();
+    let look = &sample.appearance;
+    let [heavy, fit, thin] = look.body_weights.unwrap_or_default();
+    BuilderOutfit {
+        uniform_components: sample.uniform_components,
+        age_gender_species: look.age_gender_species(),
+        skin_tone: look.skin_tone.unwrap_or(EMPTY),
+        skin_tone_index: look.skin_tone_position.unwrap_or_default(),
+        morph_weights: [heavy, fit, thin, look.morph_d.unwrap_or_default()],
+        secondary_normal_map_weights: [
+            look.muscle.unwrap_or_default(),
+            look.breast.unwrap_or_default(),
+        ],
+        hair_colors: look
+            .hair_colors
+            .or_else(|| crate::sim_builder::legacy_outfit_colors().ok())?,
+        num_curls: look.num_curls.unwrap_or_default(),
+        curl_pixel_radius: look.curl_pixel_radius.unwrap_or_default(),
+        fur_map: look.fur_map.unwrap_or(EMPTY),
+        parts: &parts,
+        face_blends: &face_blends,
+    }
+    .encode()
+    .ok()
+}
+
+fn draw(source: Tgi, sample: &Outfit, body: u32, extent: [u32; 2]) -> Option<Vec<u8>> {
+    let key = Tgi {
+        type_id: types::SIMO,
+        ..source
+    };
+    let request = PortraitV1 {
+        outfit: key.into(),
+        age_gender: sample.appearance.age_gender_species(),
+        camera: cas_camera(body)?,
+        extent,
+        ..Default::default()
+    };
+    portraits::render(request, &encode(sample)?, &Scene::default())
+}
+
+pub(crate) fn render_sample(source: Tgi, sample: &Outfit, extent: [u32; 2]) -> Option<Vec<u8>> {
+    let body = if source.type_id == types::COMPOUND_BLEND {
+        3
+    } else {
+        0
+    };
+    draw(source, sample, body, extent)
+}
+
+pub(crate) fn render_cas(
+    source: Tgi,
+    preset: i32,
+    extent: [u32; 2],
+    age_gender: u32,
+) -> Option<Vec<u8>> {
+    let (sample, body) = dressed(source, preset, age_gender, 0)?;
+    draw(source, &sample, body, extent)
+}
+
+/// A shared ticket may have multiple surviving consumers. Rendering and
+/// package publication must occur outside both the queue and registry locks.
+pub(in crate::windows) fn complete_cas(targets: &[(u32, usize)]) -> Option<thumbnails::State> {
+    let (source, preset, age, body, extent, key, cache, owner) = {
+        let registry = lock(&WINDOWS);
+        targets.iter().find_map(|(handle, i)| {
+            let ImageObject::Thumbnail(image) = &registry.images.get(handle)?.source else {
+                return None;
+            };
+            let item = image.variants.get(*i)?;
+            let r = &image.request;
+            (r.source.type_id == types::CASP).then_some((
+                r.source,
+                r.index,
+                r.age_gender,
+                r.geometry,
+                item.extent,
+                item.key,
+                item.cache,
+                image.owner,
+            ))
+        })?
+    };
+    let destination = cache
+        .then(|| {
+            let package = scope::active_package().ok()??;
+            let version = scope::thumbnail_revision(&package, key)?;
+            Some((package, version))
+        })
+        .flatten();
+    let png = if body == 0 {
+        render_cas(source, preset, extent, age)
+    } else {
+        dressed(source, preset, age, body)
+            .and_then(|(sample, category)| draw(source, &sample, category, extent))
+    };
+    let Some(png) = png else {
+        return Some(thumbnails::State::Failed);
+    };
+    if !crate::saved_native_reader::component_queries::thumbnail_template(0)
+        .is_some_and(|(world, _)| world == owner)
+    {
+        return Some(thumbnails::State::Failed);
+    }
+    let bytes = Arc::from(png.as_slice());
+    if let Some((package, version)) = destination {
+        scope::publish_thumbnail(&package, key, version, png);
+    }
+    Some(thumbnails::State::Packed(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_piece_and_separates_exclude_each_other_only() {
+        assert!(conflicts(5, 4) && conflicts(4, 6));
+        assert!(conflicts(5, 5));
+        assert!(!conflicts(5, 6));
+        assert!(!conflicts(7, 4));
+    }
+
+    #[test]
+    fn sample_selection_separates_gender_age_and_species() {
+        assert!(matches(0x1120, 0x1020));
+        assert!(!matches(0x1120, 0x2020));
+        assert!(!matches(0x1120, 0x1010));
+        assert!(!matches(0x1120, 0x1320));
+    }
+}

@@ -250,15 +250,25 @@ fn lens(ini: &[u8], section: u32) -> Result<Option<Lens>> {
 }
 
 fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<CameraView> {
+    // The head camera fits a cube with 0.15-unit half edges around the animated jaw.
+    camera_for_radius(ini, section, jaw, size, Vec3::splat(0.15).length())
+}
+
+fn camera_for_radius(
+    ini: &[u8],
+    section: &str,
+    jaw: Vec3,
+    size: [u32; 2],
+    radius: f32,
+) -> Result<CameraView> {
     let lens = lens(ini, name_hash(section))?.context("missing portrait camera")?;
-    ensure!(lens.fit, "expected a fitted head camera");
+    ensure!(lens.fit, "expected a fitted portrait camera");
     let target = if section.eq_ignore_ascii_case("DefaultSimHead") {
         jaw
     } else {
         jaw + lens.offset
     };
-    // Bounds are a cube centered on the animated jaw, with 0.15-unit half edges.
-    lens.view(target, Vec3::splat(0.15).length(), size)
+    lens.view(target, radius, size)
 }
 
 impl Lens {
@@ -291,6 +301,67 @@ pub(in crate::saved_scene) mod group;
 mod packed;
 pub(in crate::saved_scene) use packed::Packed;
 
+struct SampleVertex([f32; 3], oh_render::preview::Influence);
+
+// Some catalog items, such as makeup, are material overlays and have no
+// triangles of their own. In that case use the matching underlying body.
+fn catalog_vertices(model: &model::Model, body: u32) -> Vec<SampleVertex> {
+    let mut selected = vec![false; model.mesh.vertices.len()];
+    let has_category = |id| {
+        model
+            .appearance
+            .materials
+            .iter()
+            .any(|material| material.category == id)
+    };
+    let category = if body == 0 || has_category(body) {
+        body
+    } else if matches!(body,1..=3|10..=12|16..=23|26..=31|35|38) && has_category(3) {
+        3
+    } else {
+        0
+    };
+    for (material, range) in model.appearance.materials.iter().zip(&model.mesh.parts) {
+        if category != 0 && material.category != category {
+            continue;
+        }
+        for &index in &model.mesh.triangles[range.start as usize..range.end as usize] {
+            selected[index as usize] = true;
+        }
+    }
+    model
+        .mesh
+        .vertices
+        .iter()
+        .zip(&model.influences)
+        .zip(selected)
+        .filter_map(|((vertex, &influence), include)| {
+            include.then_some(SampleVertex(vertex.position, influence))
+        })
+        .collect()
+}
+
+fn catalog_bounds(vertices: &[SampleVertex], palette: &[Mat4]) -> Result<(Vec3, f32)> {
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    for SampleVertex(position, influence) in vertices {
+        let point = Vec3::from_array(
+            influence
+                .posed_position(*position, palette)
+                .context("CAS thumbnail joint outside palette")?,
+        );
+        ensure!(point.is_finite(), "invalid CAS thumbnail vertex");
+        low = low.min(point);
+        high = high.max(point);
+    }
+    let radius = (high - low).length() * 0.5;
+    ensure!(
+        radius.is_finite() && radius > 0.,
+        "empty CAS thumbnail selection"
+    );
+    Ok(((high + low) * 0.5, radius))
+}
+
 impl Scene {
     fn prepared(
         actor: &Actor,
@@ -298,6 +369,7 @@ impl Scene {
         vfs: &Vfs,
         request: oh_scriptcore::thumbnail_frame::PortraitV1,
         gpu: Gpu<'_>,
+        catalog: Option<&[SampleVertex]>,
     ) -> Result<(CameraView, Skinning)> {
         let key = if let Some(pose) = request.pose.key() {
             pose
@@ -316,15 +388,26 @@ impl Scene {
         let pose = abi::pose::sample_pose(&rig.skeleton, &[sample], &rig.adjustments, |key| {
             read(vfs, key)
         })?;
-        let joint = rig
-            .skeleton
-            .slot(name_hash("b__Jaw__"))
-            .context("no jaw in portrait rig")?;
-        let jaw = pose.world()[joint].w_axis.truncate();
-        let (key, section) = camera_section(request.age_gender, request.camera);
-        let view = camera(&read(vfs, key)?, &section, jaw, request.extent)?;
         let mut palette = pose.skinning().to_vec();
         palette.push(Mat4::IDENTITY);
+        let view = if let Some(vertices) = catalog {
+            let (center, radius) = catalog_bounds(vertices, &palette)?;
+            camera_for_radius(
+                &read(vfs, CAMERAS)?,
+                "DefaultCASPart",
+                center,
+                request.extent,
+                radius,
+            )?
+        } else {
+            let joint = rig
+                .skeleton
+                .slot(name_hash("b__Jaw__"))
+                .context("no jaw in portrait rig")?;
+            let jaw = pose.world()[joint].w_axis.truncate();
+            let (key, section) = camera_section(request.age_gender, request.camera);
+            camera(&read(vfs, key)?, &section, jaw, request.extent)?
+        };
         let skin = pipelines.skinning.separate_pose(gpu.0, &actor.skin);
         pipelines.skinning.dispatch(gpu.0, gpu.1, &skin, &palette)?;
         Ok((view, skin))
@@ -359,9 +442,12 @@ impl Scene {
             })??
         };
         let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
+        let catalog = oh_scriptcore::thumbnail_frame::cas_camera_body(request.camera)
+            .map(|body| catalog_vertices(&model, body));
         let (actor, mesh) =
             pipelines.upload_for_extent(key.instance, model, vfs, gpu, preview, request.extent)?;
-        let (view, skin) = Self::prepared(&actor, pipelines, vfs, request, gpu)?;
+        let (view, skin) =
+            Self::prepared(&actor, pipelines, vfs, request, gpu, catalog.as_deref())?;
         let target = RenderTarget::new(gpu.0, request.extent);
         preview.draw_portrait(gpu.0, gpu.1, &target, &mesh, &skin, &view)?;
         readback(gpu, &target)
@@ -403,6 +489,7 @@ impl Scene {
                 ..Default::default()
             },
             gpu,
+            None,
         )?;
         let mesh = lot
             .actor_mesh_mut(model.handle)
