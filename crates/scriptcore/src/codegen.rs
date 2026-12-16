@@ -653,6 +653,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CameraController", "Camera_SetMotion") => (Void, &[Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::camera::motion::set(_arg0, _arg1);"),
+            ("ScriptCore.CameraController", "Camera_SetRotating") => (Void, &[Scalar("i8")], "crate::saved_native_reader::camera::motion::rotate(_arg0);"),
             ("ScriptCore.CameraController", "Camera_SetControllerType") => (Scalar("i8"), &[Scalar("u32")], "crate::saved_native_reader::camera::controller::select(_arg0)"),
             ("ScriptCore.CameraController", "Camera_SetGameEntryMode") => (Scalar("i8"), &[Scalar("i8")], "crate::saved_native_reader::camera::controller::entry(_arg0)"),
             ("ScriptCore.CameraController", "Camera_SetTutorialMode") => (Scalar("i8"), &[Scalar("i8")], "crate::saved_native_reader::camera::controller::tutorial(_arg0)"),

@@ -3510,6 +3510,34 @@ fn set_flag(window: &mut Window, handle: u32, bit: u32, on: bool, sent: &mut Vec
 /// A headless or profiling run receives no external pointer input.
 pub(crate) const HEADLESS_CURSOR: [f32; 2] = [0.0, 0.0];
 
+/// The script starts a drag at the last published client coordinate.
+/// Losing the pointer releases the drag without warping on focus regain.
+pub(crate) fn rotate_camera(pressed: bool) {
+    let mut windows = lock(&WINDOWS);
+    let cursor = &mut windows.cursor;
+    if pressed {
+        let point = cursor.pointer.map(|p| p.position);
+        if cursor.rotation_origin.is_none() {
+            cursor.rotation_origin = point;
+        }
+        cursor.rotation_last = point;
+    } else if let Some(origin) = cursor.rotation_origin.take() {
+        cursor.rotation_last = None;
+        cursor.request_position(origin);
+    }
+}
+
+pub(crate) fn take_camera_delta() -> [f32; 2] {
+    let mut windows = lock(&WINDOWS);
+    let cursor = &mut windows.cursor;
+    if let (Some(last), Some(pointer)) = (cursor.rotation_last, cursor.pointer) {
+        cursor.rotation_last = Some(pointer.position);
+        std::array::from_fn(|i| pointer.position[i] - last[i])
+    } else {
+        [0.; 2]
+    }
+}
+
 pub(crate) fn live_pointer() -> Option<crate::ui_frame::LivePointerV1> {
     lock(&WINDOWS).cursor.pointer
 }

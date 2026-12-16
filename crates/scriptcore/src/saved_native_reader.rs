@@ -3478,6 +3478,7 @@ fn continue_playlists(reader: &mut Reader) {
 
 #[cfg(native_stubs)]
 pub(crate) fn process_sound_completions() {
+    let pointer_delta = crate::windows::take_camera_delta();
     let mut finished = Vec::new();
     let mut target_lost = false;
     let mut zoom_event = None;
@@ -3490,7 +3491,7 @@ pub(crate) fn process_sound_completions() {
             for grid in reader.floor_features.values_mut() {
                 grid.advance_marks(seconds);
             }
-            (target_lost, zoom_event) = camera::controller::advance(reader, seconds);
+            (target_lost, zoom_event) = camera::controller::advance(reader, seconds, pointer_delta);
             swarm::attachment::refresh(reader);
             let global = reader.global_object_group;
             let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());

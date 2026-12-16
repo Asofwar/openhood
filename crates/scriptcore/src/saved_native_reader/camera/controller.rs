@@ -11,6 +11,7 @@ pub(in crate::saved_native_reader) struct State {
     pub(super) stairs: bool,
     pub(super) entry: bool,
     pub(super) tutorial: bool,
+    pub(super) motion: super::motion::Motion,
 }
 
 impl State {
@@ -100,6 +101,7 @@ pub(crate) fn entry(value: i8) -> i8 {
 pub(in crate::saved_native_reader) fn advance(
     reader: &mut Reader,
     seconds: f32,
+    delta: [f32; 2],
 ) -> (bool, Option<bool>) {
     if reader.camera_controller_type != super::MAIN_CONTROLLER {
         return (false, None);
@@ -107,6 +109,7 @@ pub(in crate::saved_native_reader) fn advance(
     let lost = super::update_follow(reader);
     let moved = super::travel::advance(reader, seconds);
     let zoom = map::advance(reader, seconds).or(moved);
+    let zoom = super::motion::advance(reader, seconds, delta).or(zoom);
     super::shake::advance(reader, seconds);
     (lost, zoom)
 }

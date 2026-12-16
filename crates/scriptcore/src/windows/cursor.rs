@@ -96,6 +96,8 @@ pub(super) struct Manager {
     hover: Option<u32>,
     pub(super) pointer: Option<crate::ui_frame::LivePointerV1>,
     pub(super) pending_position: Option<[i32; 2]>,
+    pub(super) rotation_origin: Option<[f32; 2]>,
+    pub(super) rotation_last: Option<[f32; 2]>,
     base: u32,
     override_id: u32,
     active: Option<UiCursorV1>,
@@ -113,6 +115,8 @@ impl Manager {
 
     pub(super) fn clear_pointer(&mut self) {
         self.pointer = None;
+        self.rotation_origin = None;
+        self.rotation_last = None;
         self.pending_position = None;
     }
 
@@ -193,6 +197,9 @@ impl WindowRegistry {
     }
 
     pub(super) fn pointer_window(&mut self, handle: u32) -> UiCursorV1 {
+        if self.cursor.rotation_origin.is_some() {
+            return UiCursorV1::default();
+        }
         let hover = self.windows.contains_key(&handle).then_some(handle);
         if self.cursor.hover != hover {
             self.cursor.hover = hover;

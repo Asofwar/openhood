@@ -433,10 +433,38 @@ impl Transition {
         let current = Orbit::from_view(view, centre)?;
         let sample = curve.sample(current, seconds);
         let orbit = sample.unwrap_or_else(|| curve.settled(current));
-        let limits = curve.limits.at(orbit.distance);
+        let result = self.project(centre, orbit, curve.limits)?;
+        self.curve = sample.map(|_| curve);
+        Some(result)
+    }
+
+    pub(super) fn input(
+        &mut self,
+        view: SavedCameraView,
+        tuning: &CameraTuning,
+        distance: f32,
+        [pitch, yaw]: [f32; 2],
+    ) -> Option<SavedCameraView> {
+        let centre = self.centre(view);
+        let mut orbit = Orbit::from_view(view, centre)?;
+        orbit.distance = distance;
+        orbit.pitch += pitch;
+        orbit.yaw = (orbit.yaw + yaw).rem_euclid(std::f32::consts::TAU);
+        let pose = self.project(centre, orbit, Limits::read(tuning)?)?;
+        self.curve = None;
+        Some(pose)
+    }
+
+    fn project(
+        &mut self,
+        centre: [f32; 3],
+        orbit: Orbit,
+        config: Limits,
+    ) -> Option<SavedCameraView> {
+        let limits = config.at(orbit.distance);
         let pitch = limits.constrain(orbit.pitch);
-        let sky = curve.limits.look_at_sky && pitch - limits.horizon > 0.001;
-        let physical = if sky || !curve.limits.look_at_sky {
+        let sky = config.look_at_sky && pitch - limits.horizon > 0.001;
+        let physical = if sky || !config.look_at_sky {
             pitch.min(limits.horizon)
         } else {
             pitch
@@ -457,7 +485,6 @@ impl Transition {
             return None;
         }
         self.sky = sky.then_some(SkyView { centre, target });
-        self.curve = sample.map(|_| curve);
         Some(result)
     }
 }

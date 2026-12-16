@@ -334,6 +334,9 @@ fn pointer_snapshot(
     let previous = registry.cursor.active_window();
     let hover = collect_windows(registry, screen, point, None, Some(&mut items));
     let owner = registry.input.cursor_owner(hover);
+    if point.is_none() {
+        registry.cursor.clear_pointer();
+    }
     let cursor = registry.pointer_window(owner);
     let current = registry.cursor.active_window();
     if previous != current
