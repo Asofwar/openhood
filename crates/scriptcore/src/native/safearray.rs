@@ -155,26 +155,46 @@ pub(crate) unsafe fn read<T: Element>(array: Array) -> Option<Option<Vec<T>>> {
     if array.is_null() {
         return Some(None);
     }
-    let count = unsafe { length::<T>(array) }?;
-    let mut values = Vec::<T>::new();
-    if count != 0 {
-        values.try_reserve_exact(count).ok()?;
-        let access = unsafe { Access::lock(array) }?;
-        // SAFETY: the validated array and the reserved vector span count
-        // numeric elements. Every bit pattern of the sealed types is valid.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                access.data.cast::<u8>(),
-                values.as_mut_ptr().cast(),
-                count * mem::size_of::<T>(),
-            );
-            values.set_len(count);
-        }
-        if !access.finish() {
-            return None;
-        }
-    }
+    let copy = |source: &[T]| {
+        let mut values = Vec::new();
+        values.try_reserve_exact(source.len()).ok()?;
+        values.extend_from_slice(source);
+        Some(values)
+    };
+    let values = unsafe { with_ref(array, copy) }??;
     Some(Some(values))
+}
+
+unsafe fn access_data<T: Element, R>(
+    array: Array,
+    apply: impl FnOnce(*mut T, usize) -> R,
+) -> Option<R> {
+    let count = unsafe { length::<T>(array) }?;
+    if count == 0 {
+        return Some(apply(ptr::NonNull::<T>::dangling().as_ptr(), 0));
+    }
+    let access = unsafe { Access::lock(array) }?;
+    let data = access.data.cast::<T>();
+    if !data.is_aligned() {
+        return None;
+    }
+    let result = apply(data, count);
+    access.finish().then_some(result)
+}
+
+/// Borrow the validated array without copying its contents.
+///
+/// # Safety
+/// A non-null pointer must reference a live array which is not modified,
+/// replaced or destroyed while the visitor runs.
+pub(crate) unsafe fn with_ref<T: Element, R>(
+    array: Array,
+    use_values: impl FnOnce(&[T]) -> R,
+) -> Option<R> {
+    // SAFETY: access_data lends an initialized, aligned span to this visitor.
+    let read =
+        |data: *mut T, count| use_values(unsafe { core::slice::from_raw_parts(data, count) });
+    unsafe { access_data(array, read) }
 }
 
 /// Mutate the original array without resizing or transferring its ownership.
@@ -186,18 +206,10 @@ pub(crate) unsafe fn with_mut<T: Element, R>(
     array: Array,
     use_values: impl FnOnce(&mut [T]) -> R,
 ) -> Option<R> {
-    let count = unsafe { length::<T>(array) }?;
-    if count == 0 {
-        return Some(use_values(&mut []));
-    }
-    let access = unsafe { Access::lock(array) }?;
-    let data = access.data.cast::<T>();
-    if !data.is_aligned() {
-        return None;
-    }
-    // SAFETY: lock and type checks guarantee an initialized, aligned span.
-    let result = use_values(unsafe { core::slice::from_raw_parts_mut(data, count) });
-    access.finish().then_some(result)
+    // SAFETY: the caller provides the exclusive access required by the slice.
+    let write =
+        |data: *mut T, count| use_values(unsafe { core::slice::from_raw_parts_mut(data, count) });
+    unsafe { access_data(array, write) }
 }
 
 /// # Safety
@@ -211,6 +223,62 @@ pub(crate) unsafe fn release(array: Array) -> Result<()> {
     Ok(())
 }
 
+// Public prefix of the Windows SAFEARRAY descriptor (oaidl.h). Destruction
+// is forbidden with outstanding locks, including a lock on a sibling output.
+#[repr(C)]
+struct Header {
+    _dimensions: u16,
+    _features: u16,
+    _element_size: u32,
+    locks: u32,
+}
+
+struct Pending(Array);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // SAFETY: a non-null entry is a fresh, unlocked descriptor whose
+        // ownership has not been transferred to the caller.
+        if !self.0.is_null() {
+            unsafe { SafeArrayDestroy(self.0) };
+        }
+    }
+}
+
+/// Replace a set of ref arrays, preserving all previous results on a bad
+/// destination. A repeated slot receives the last value. Release any shared
+/// previous descriptor exactly once.
+///
+/// # Safety
+/// Every non-null slot is an exclusively borrowed, initialized SAFEARRAY**
+/// holding null or an owned descriptor. Each new descriptor must be null or
+/// freshly allocated, distinct and unlocked. The function consumes them all.
+pub(crate) unsafe fn adopt_all<const N: usize>(updates: [(Array, Array); N]) -> Result<()> {
+    let mut pending = updates.map(|(slot, array)| (slot.cast::<Array>(), Pending(array)));
+    let mut old: [Array; N] = [ptr::null_mut(); N];
+    for (i, &(slot, _)) in pending.iter().enumerate() {
+        ensure!(!slot.is_null(), "missing Automation array slot");
+        // SAFETY: the incoming ref variable is initialized and lent exclusively.
+        let previous = unsafe { slot.read_unaligned() };
+        if !previous.is_null() && !old[..i].contains(&previous) {
+            let locks = unsafe { (*previous.cast::<Header>()).locks };
+            ensure!(locks == 0, "cannot replace a locked Automation array");
+            old[i] = previous;
+        }
+    }
+    for i in 0..N {
+        let slot = pending[i].0;
+        if !pending[i + 1..].iter().any(|(other, _)| slot == *other) {
+            let Pending(value) = &mut pending[i].1;
+            unsafe { slot.write_unaligned(mem::replace(value, ptr::null_mut())) };
+        }
+    }
+    for previous in old {
+        unsafe { release(previous) }?;
+    }
+    Ok(())
+}
+
 /// Replace an in/out variable. Consume the new descriptor on both paths.
 ///
 /// # Safety
@@ -218,20 +286,7 @@ pub(crate) unsafe fn release(array: Array) -> Result<()> {
 /// or an owned array. The replacement must be null or newly allocated and
 /// unlocked. Do not call this function on an uninitialized out variable.
 pub(crate) unsafe fn adopt(slot: *mut c_void, array: Array) -> Result<()> {
-    if slot.is_null() {
-        unsafe { release(array) }?;
-        anyhow::bail!("missing Automation array slot");
-    }
-    let slot = slot.cast::<Array>();
-    let previous = unsafe { slot.read_unaligned() };
-    if previous != array {
-        if let Err(error) = unsafe { release(previous) } {
-            unsafe { release(array) }?;
-            return Err(error);
-        }
-        unsafe { slot.write_unaligned(array) };
-    }
-    Ok(())
+    unsafe { adopt_all([(slot, array)]) }
 }
 
 /// # Safety
@@ -301,6 +356,29 @@ mod tests {
             assert_eq!(with_mut::<u16, _>(array, |words| words.len()), Some(0));
             replace::<u16>(slot, &[]).unwrap();
             assert!(array.is_null());
+        }
+    }
+
+    #[test]
+    fn grouped_replacement_handles_shared_storage_and_an_invalid_destination() {
+        let mut a = allocate(&[9_u64]).unwrap();
+        let mut b = a;
+        let target_a = ptr::addr_of_mut!(a).cast();
+        let target_b = ptr::addr_of_mut!(b).cast();
+        unsafe {
+            let first = allocate(&[1_u64]).unwrap();
+            assert!(adopt_all([(target_a, first), (ptr::null_mut(), ptr::null_mut())]).is_err());
+            assert_eq!(read::<u64>(a), Some(Some(vec![9])));
+            adopt_all([
+                (target_a, allocate(&[1_u64]).unwrap()),
+                (target_b, allocate(&[2_u64]).unwrap()),
+                (target_a, allocate(&[3_u64]).unwrap()),
+            ])
+            .unwrap();
+            assert_eq!(read::<u64>(a), Some(Some(vec![3])));
+            assert_eq!(read::<u64>(b), Some(Some(vec![2])));
+            destroy(a);
+            destroy(b);
         }
     }
 }

@@ -2,7 +2,7 @@
 //! to 64 bits. The data field carries the entire blocking object ID.
 
 use super::{Refusal, Unsupported};
-use crate::slots::allocate_counted_words;
+use crate::{native::safearray, slots::allocate_counted_words};
 use std::ffi::c_void;
 
 extern "system" {
@@ -77,6 +77,34 @@ impl Outputs {
         }
         Ok(())
     }
+
+    /// Both ref variables are initialized on entry. The position-only
+    /// overload aliases them, so only the final (data) value is observable.
+    pub(super) unsafe fn write_automation(self, reason: Refusal) -> Result<(), Unsupported> {
+        let value = pair(reason);
+        let data = value.map(|(_, owner)| owner);
+        if self.types == self.data {
+            unsafe { safearray::replace_allow_empty(self.data.cast(), data.as_slice()) }
+                .map_err(|_| Unsupported)?;
+        } else {
+            let codes = value.map(|(code, _)| code);
+            let kinds =
+                safearray::allocate_allow_empty(codes.as_slice()).map_err(|_| Unsupported)?;
+            let Ok(owners) = safearray::allocate_allow_empty(data.as_slice()) else {
+                // SAFETY: the first allocation has not escaped.
+                unsafe { safearray::release(kinds) }.map_err(|_| Unsupported)?;
+                return Err(Unsupported);
+            };
+            // SAFETY: both allocations are fresh, and the caller owns the
+            // two live ref variables. Publish only once both arrays exist.
+            unsafe {
+                safearray::adopt_all([(self.types.cast(), kinds), (self.data.cast(), owners)])
+            }
+            .map_err(|_| Unsupported)?;
+        }
+        unsafe { self.count.write_unaligned(u32::from(value.is_some())) };
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +166,44 @@ mod tests {
             assert_eq!(count, 1);
             assert_eq!(take(types), 0x11);
             assert_eq!(take(data), guid);
+        }
+    }
+
+    #[test]
+    fn automation_preserves_the_unused_pe_slot_and_publishes_empty_material_errors() {
+        let owner = 0xbeef_cafe_0000_0007;
+        let mut count = u32::MAX;
+        let mut codes = safearray::allocate(&[90_u64]).unwrap();
+        let mut data = safearray::allocate(&[91_u64]).unwrap();
+        let (n, t, d) = (
+            addr_of_mut!(count).cast(),
+            addr_of_mut!(codes).cast(),
+            addr_of_mut!(data).cast(),
+        );
+        let untouched = data;
+        unsafe {
+            Outputs::new(1, n, t, d, true)
+                .unwrap()
+                .write_automation(Refusal::Follower(owner))
+                .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(safearray::read::<u64>(codes), Some(Some(vec![owner])));
+            assert_eq!(data, untouched);
+            Outputs::new(1, n, t, d, false)
+                .unwrap()
+                .write_automation(Refusal::Overlap(owner))
+                .unwrap();
+            assert_eq!(safearray::read::<u64>(codes), Some(Some(vec![0x11])));
+            assert_eq!(safearray::read::<u64>(data), Some(Some(vec![owner])));
+            Outputs::new(1, n, t, d, false)
+                .unwrap()
+                .write_automation(Refusal::Material)
+                .unwrap();
+            assert_eq!(count, 0);
+            assert_eq!(safearray::read::<u64>(codes), Some(Some(vec![])));
+            assert_eq!(safearray::read::<u64>(data), Some(Some(vec![])));
+            safearray::destroy(codes);
+            safearray::destroy(data);
         }
     }
 }

@@ -106,6 +106,7 @@ pub(crate) unsafe fn find_at_depth(
     radius: f32,
 ) -> i8 {
     const CUSTOM: &str = "World_FindGoodLocationAtCustomDepth";
+    let from_interface = matches!(&call, PlacementCall::Automation(_)) && !check.is_null();
     let (entry, depth, ids) = match call {
         PlacementCall::Standard => ("World_FindGoodLocation", None, Some(None)),
         // SAFETY: the Mono alias receives a count followed by packed u64s.
@@ -121,6 +122,18 @@ pub(crate) unsafe fn find_at_depth(
         super::super::record_unimplemented(entry);
         return 0;
     };
+    // The original import lends an interface, never an executable address.
+    // Keep its managed callback rooted until the entire synchronous search ends.
+    let adapted = if from_interface {
+        let Some(lease) = (unsafe { crate::native::delegate::Placement::borrow(check) }) else {
+            super::super::record_unimplemented(entry);
+            return 0;
+        };
+        Some(lease)
+    } else {
+        None
+    };
+    let check = adapted.as_ref().map_or(check, |lease| lease.get());
     let request = mounted::Request {
         object,
         start,
@@ -196,6 +209,11 @@ mod tests {
                     version: 1,
                     callback: Some(accept),
                 };
+                let descriptor = if matches!(&call, PlacementCall::Mono(_)) {
+                    std::ptr::addr_of_mut!(check).cast()
+                } else {
+                    null_mut()
+                };
                 let mut result = [-1_f32; 3];
                 // SAFETY: both buffers live through the synchronous call.
                 let found = unsafe {
@@ -208,7 +226,7 @@ mod tests {
                         super::super::depth::CUSTOM,
                         -1,
                         -1,
-                        std::ptr::addr_of_mut!(check).cast(),
+                        descriptor,
                         ignored,
                         call,
                         std::ptr::addr_of_mut!(result).cast(),

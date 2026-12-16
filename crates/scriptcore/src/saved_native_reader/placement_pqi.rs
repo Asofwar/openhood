@@ -48,20 +48,7 @@ fn in_one_pond(
 ) -> bool {
     let [x, _, z] = pose.position;
     let Some(pond) = at([x, z]) else { return false };
-    let corners = if let Some([[lx, _, lz], [hx, _, hz]]) = bounds {
-        [[lx, lz], [lx, hz], [hx, lz], [hx, hz]].map(|[u, v]| {
-            let [dx, _, dz] = rotate_vector(pose.rotation, [u, 0., v]);
-            [x + dx, z + dz]
-        })
-    } else {
-        [
-            [x - 0.5, z - 0.5],
-            [x - 0.5, z + 0.5],
-            [x + 0.5, z - 0.5],
-            [x + 0.5, z + 0.5],
-        ]
-    };
-    corners.into_iter().all(|point| at(point) == Some(pond))
+    slope::corners([x, z], bounds, pose.rotation).all(|point| at(point) == Some(pond))
 }
 
 pub(super) fn place(
@@ -199,6 +186,60 @@ pub(crate) unsafe fn diagnose(
     rotation: *const c_void,
     outputs: Option<errors::Outputs>,
 ) -> i8 {
+    unsafe {
+        evaluate(
+            entry,
+            guid,
+            options,
+            Arrays::Counted(ids),
+            position,
+            rotation,
+            outputs,
+        )
+    }
+}
+
+/// The original exports borrow a UI8 vector and update two SAFEARRAY** refs.
+///
+/// # Safety
+/// Non-null arguments must follow the installed Automation signature.
+pub(crate) unsafe fn diagnose_automation(
+    entry: &'static str,
+    guid: u64,
+    options: u32,
+    ids: *mut c_void,
+    position: *const c_void,
+    rotation: *const c_void,
+    outputs: Option<errors::Outputs>,
+) -> i8 {
+    unsafe {
+        evaluate(
+            entry,
+            guid,
+            options,
+            Arrays::Automation(ids),
+            position,
+            rotation,
+            outputs,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Arrays {
+    Counted(*const c_void),
+    Automation(*mut c_void),
+}
+
+unsafe fn evaluate(
+    entry: &'static str,
+    guid: u64,
+    options: u32,
+    arrays: Arrays,
+    position: *const c_void,
+    rotation: *const c_void,
+    outputs: Option<errors::Outputs>,
+) -> i8 {
     let result = (|| {
         let mut readers = READERS.lock().map_err(|_| Unsupported)?;
         let Some(reader) = readers.active.as_mut() else {
@@ -214,7 +255,11 @@ pub(crate) unsafe fn diagnose(
         let Some(position) = (unsafe { vector::<3>(position) }) else {
             return Ok(Some(Refusal::InvalidInput));
         };
-        let ignored = unsafe { crate::native::object_ids(ids) }.ok_or(Unsupported)?;
+        let ignored = match arrays {
+            Arrays::Counted(ids) => unsafe { crate::native::object_ids(ids) },
+            Arrays::Automation(ids) => unsafe { crate::native::safearray::read::<u64>(ids) },
+        }
+        .ok_or(Unsupported)?;
         let rotation = unsafe { vector::<4>(rotation) }
             .or_else(|| {
                 reader
@@ -268,7 +313,11 @@ pub(crate) unsafe fn diagnose(
         Ok(Some(reason)) => {
             if let Some(outputs) = outputs {
                 // SAFETY: the caller lends the output buffers for this call.
-                if unsafe { outputs.write(reason) }.is_err() {
+                let written = match arrays {
+                    Arrays::Counted(_) => unsafe { outputs.write(reason) },
+                    Arrays::Automation(_) => unsafe { outputs.write_automation(reason) },
+                };
+                if written.is_err() {
                     super::record_unimplemented(entry)
                 }
             }
