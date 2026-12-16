@@ -255,6 +255,27 @@ impl From<Node> for Material {
     }
 }
 
+/// Translate template and texture keys in one pass. A package's original
+/// keys and the local mounted keys may overlap, including in child patterns.
+pub fn remap_design_keys(xml: &[u16], keys: &BTreeMap<Tgi, Tgi>) -> Option<Vec<u16>> {
+    fn visit(node: &mut Material, keys: &BTreeMap<Tgi, Tgi>) {
+        if let Some(&key) = keys.get(&node.resource) {
+            node.resource = key;
+        }
+        for value in &mut node.values {
+            if let Some(key) = resource_key(&value.text).and_then(|k| keys.get(&k)) {
+                value.text = format!("key:{key}");
+            }
+        }
+        for child in &mut node.patterns {
+            visit(child, keys);
+        }
+    }
+    let mut material = read(&String::from_utf16(xml).ok()?)?;
+    visit(&mut material, keys);
+    Some(serialize(material))
+}
+
 pub(super) fn inputs(text: &str) -> Option<crate::objd::Material> {
     use crate::{objd, types};
     fn visit(node: &Material, out: &mut objd::Material) {

@@ -1174,6 +1174,7 @@ fn key_section(mut reader: Reader<'_>, ignore_size: bool) -> Result<(Reader<'_>,
 mod sim_material;
 pub use sim_material::design_presets_equal;
 pub use sim_material::material_key;
+pub use sim_material::remap_design_keys;
 pub use sim_material::TattooPreset;
 pub(crate) use sim_material::{compiled_preset_xml, parse_sim_material};
 pub use sim_material::{material_value_words, material_xml, replace_material_colors};

@@ -59,14 +59,20 @@ mod tests {
         let xml: Vec<_> = "<sample>\u{1f9f5}</sample>".encode_utf16().collect();
         let mut data = encode_design_resource(&xml, 0x8100_0040).unwrap();
         assert_eq!(data.len(), 12 + xml.len() * 2);
-        assert_eq!(design_resource(&data).unwrap(), (xml.clone(), 0x8100_0040));
-        assert_eq!(super::super::design_xml(&data).unwrap(), xml);
+        let raw: Vec<_> = xml.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(&data[8..data.len() - 4], raw.as_slice());
+        let expected = material_xml(&raw);
+        assert_eq!(
+            design_resource(&data).unwrap(),
+            (expected.clone(), 0x8100_0040)
+        );
+        assert_eq!(super::super::design_xml(&data).unwrap(), expected);
         for end in 0..data.len() {
             assert!(design_resource(&data[..end]).is_err());
         }
         data[0] = 1;
         data.truncate(data.len() - 4);
-        assert_eq!(design_resource(&data).unwrap(), (xml, 0));
+        assert_eq!(design_resource(&data).unwrap(), (expected, 0));
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::{
     sync::Mutex,
 };
 use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+pub(crate) mod design;
 pub(crate) mod items;
 mod meta;
 use meta::{escape, Meta};
@@ -56,7 +57,12 @@ fn member(
     write!(xml,"<PackagedFile><Name>{id}.{ext}</Name><Length>{length}</Length><Offset>{offset}</Offset><Crc>{:016x}</Crc><Guid>{id}</Guid><ContentType>{kind}</ContentType>{thumbnail}<EPFlags>0x00000000</EPFlags><metatags>{tags}</metatags></PackagedFile>",crc(bytes)).ok()
 }
 
-fn encode(kind: &str, mut records: Entries, meta: &Meta) -> Option<Vec<u8>> {
+fn encode(
+    kind: &str,
+    mut records: Entries,
+    meta: &Meta,
+    preset: Option<&design::Directory>,
+) -> Option<Vec<u8>> {
     if records.is_empty() {
         return None;
     }
@@ -78,6 +84,7 @@ fn encode(kind: &str, mut records: Entries, meta: &Meta) -> Option<Vec<u8>> {
         .iter()
         .filter(|(k, data)| {
             (kind == "sim"
+                || preset.is_some_and(|d| d.thumbnails.contains(k))
                 || matches!(k.type_id,0xd84e_7fc4..=0xd84e_7fc7|0x6b6d_837c..=0x6b6d_837f))
                 && data.starts_with(b"\x89PNG")
         })
@@ -90,31 +97,37 @@ fn encode(kind: &str, mut records: Entries, meta: &Meta) -> Option<Vec<u8>> {
     let mut links = String::new();
     let mut nested = String::new();
     let mut outer = String::new();
-    let dependencies = launcher::products()
-        .map(|entries| &entries[..1])
-        .unwrap_or_default();
+    let (dependencies, own, handler) = if let Some(directory) = preset {
+        write!(nested, "<packageid>{id}</packageid>").ok()?;
+        for &(ordinal, key) in &directory.links {
+            write!(links, "<reskey>{ordinal}:{}</reskey>", key_string(key)).ok()?;
+        }
+        (directory.packages.as_slice(), 0, directory.handler.as_str())
+    } else {
+        let base = launcher::products()
+            .map(|entries| &entries[..1])
+            .unwrap_or_default();
+        (base, base.len(), "<handler/>")
+    };
     for &[low, high] in dependencies {
         let dep = format!("0x{high:016x}{low:016x}");
         write!(nested, "<packageid>{dep}</packageid>").ok()?;
         write!(outer, "<Dependency>{dep}</Dependency>").ok()?;
     }
-    write!(nested, "<packageid>{id}</packageid>").ok()?;
+    if preset.is_none() {
+        write!(nested, "<packageid>{id}</packageid>").ok()?;
+    }
     for &k in records.keys().filter(|k| **k != MANIFEST) {
-        write!(
-            links,
-            "<reskey>{}:{}</reskey>",
-            dependencies.len(),
-            key_string(k)
-        )
-        .ok()?;
+        write!(links, "<reskey>{}:{}</reskey>", own, key_string(k)).ok()?;
     }
     let manifest = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><manifest version="3" packagetype="{kind}" packagesubtype="0x{subtype:08x}" paidcontent="false"><gameversion>0.0.0.32</gameversion><packagedate>{date}</packagedate><packageid>{id}</packageid><packagetitle>{title}</packagetitle><packagedesc>{description}</packagedesc><assetversion>1</assetversion><mingamever>{min}</mingamever><epFlags>0x00000000</epFlags><thumbnail>{thumbnail}</thumbnail><localizednames/><localizeddescriptions/><handler/><dependencylist>{nested}</dependencylist><keylist>{links}</keylist><metatags>{tags}</metatags></manifest>"#
+        r#"<?xml version="1.0" encoding="UTF-8"?><manifest version="3" packagetype="{kind}" packagesubtype="0x{subtype:08x}" paidcontent="false"><gameversion>0.0.0.32</gameversion><packagedate>{date}</packagedate><packageid>{id}</packageid><packagetitle>{title}</packagetitle><packagedesc>{description}</packagedesc><assetversion>1</assetversion><mingamever>{min}</mingamever><epFlags>0x00000000</epFlags><thumbnail>{thumbnail}</thumbnail><localizednames/><localizeddescriptions/>{handler}<dependencylist>{nested}</dependencylist><keylist>{links}</keylist><metatags>{tags}</metatags></manifest>"#
     );
     records.insert(MANIFEST, manifest.into_bytes().into());
+    let age_gender = preset.map_or(0, |d| d.age_gender);
     let mut data = lot_bin::package(records)?;
     let mut xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><Sims3Package Type="{kind}" SubType="0x{subtype:08x}" AGSFlags="0x00000000"><ArchiveVersion>1.5</ArchiveVersion><CodeVersion>0.0.0.32</CodeVersion><GameVersion>{game}</GameVersion><DisplayName>{title}</DisplayName><Description>{description}</Description><PackageId>{id}</PackageId><Date>{date}</Date><AssetVersion>1</AssetVersion><MinReqVersion>{min}</MinReqVersion><Dependencies>{outer}</Dependencies><LocalizedNames/><LocalizedDescriptions/>"#
+        r#"<?xml version="1.0" encoding="UTF-8"?><Sims3Package Type="{kind}" SubType="0x{subtype:08x}" AGSFlags="0x{age_gender:08x}"><ArchiveVersion>1.5</ArchiveVersion><CodeVersion>0.0.0.32</CodeVersion><GameVersion>{game}</GameVersion><DisplayName>{title}</DisplayName><Description>{description}</Description><PackageId>{id}</PackageId><Date>{date}</Date><AssetVersion>1</AssetVersion><MinReqVersion>{min}</MinReqVersion><Dependencies>{outer}</Dependencies><LocalizedNames/><LocalizedDescriptions/>"#
     );
     member(&mut xml, 0, &id, kind, &data, tags)?;
     if let Some((_, image)) = thumb {
@@ -129,7 +142,17 @@ fn encode(kind: &str, mut records: Entries, meta: &Meta) -> Option<Vec<u8>> {
     Some(output)
 }
 
-fn output(kind: &str, records: Entries, mut meta: Meta, fallback: &str) -> Option<()> {
+fn output(kind: &str, records: Entries, meta: Meta, fallback: &str) -> Option<()> {
+    output_archive(kind, records, meta, fallback, None)
+}
+
+fn output_archive(
+    kind: &str,
+    records: Entries,
+    mut meta: Meta,
+    fallback: &str,
+    preset: Option<&design::Directory>,
+) -> Option<()> {
     if meta.title.is_empty() {
         meta.title = fallback.to_owned();
     }
@@ -141,7 +164,7 @@ fn output(kind: &str, records: Entries, mut meta: Meta, fallback: &str) -> Optio
     if name.is_empty() || name.chars().any(char::is_control) {
         return None;
     }
-    let bytes = encode(kind, records, &meta)?;
+    let bytes = encode(kind, records, &meta, preset)?;
     static PUBLISH: Mutex<()> = Mutex::new(());
     let _guard = PUBLISH.lock().ok()?;
     for n in 0..=u32::MAX {

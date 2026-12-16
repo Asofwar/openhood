@@ -57,6 +57,10 @@ fn lock() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+pub(super) fn export_mode() -> u16 {
+    lock().export_mode
+}
+
 /// # Safety
 /// Lend an immutable UTF-8 JSON selection for this call only. A package ID
 /// is a pair of unsigned 64-bit words, in the same order as the managed ID.
@@ -214,13 +218,15 @@ pub(crate) fn development() -> i8 {
 // In the PE file they start zeroed. Their initializer supplies two nonzero
 // high words per ID and calls the same constructor once per slot. Match
 // that relationship, independent of image base and the actual product IDs.
-fn product_table(bytes: &[u8]) -> Option<[[u64; 2]; 12]> {
+fn product_ids<const N: usize>(bytes: &[u8], flag: u8) -> Option<[[u64; 2]; N]> {
     const STEP: usize = 24;
-    const LEN: usize = STEP * 12;
+    if N < 2 {
+        return None;
+    }
     let mut found = None;
-    for block in bytes.windows(LEN) {
-        if block[6] != 0
-            || block[13] != 0
+    for block in bytes.windows(STEP.checked_mul(N)?) {
+        if block[6] != flag
+            || block[13] != flag
             || block[0] != block[STEP]
             || block[7] != block[0]
             || block[19] != block[19 + STEP]
@@ -231,15 +237,15 @@ fn product_table(bytes: &[u8]) -> Option<[[u64; 2]; 12]> {
         if base == 0 || word(block, STEP + 15) != base.wrapping_add(16) {
             continue;
         }
-        let mut ids = [[0u64; 2]; 12];
+        let mut ids = [[0u64; 2]; N];
         let mut valid = true;
         for (index, row) in block.chunks_exact(STEP).enumerate() {
             let low = word(row, 8);
             let high = word(row, 1);
             if low == 0
                 || high == 0
-                || row[6] != 0
-                || row[13] != 0
+                || row[6] != flag
+                || row[13] != flag
                 || row[0] != block[0]
                 || row[7] != block[0]
                 || row[14] != block[14]
@@ -250,7 +256,10 @@ fn product_table(bytes: &[u8]) -> Option<[[u64; 2]; 12]> {
                 valid = false;
                 break;
             }
-            ids[index] = [u64::from(low) << 32, u64::from(high) << 32];
+            ids[index] = [
+                u64::from(low) << 32 | u64::from(row[13]),
+                u64::from(high) << 32 | u64::from(row[6]),
+            ];
         }
         if valid {
             if found.is_some() {
@@ -260,6 +269,33 @@ fn product_table(bytes: &[u8]) -> Option<[[u64; 2]; 12]> {
         }
     }
     found
+}
+fn product_table(bytes: &[u8]) -> Option<[[u64; 2]; 12]> {
+    product_ids(bytes, 0)
+}
+
+/// The stuff-pack constructor has its own table without a base-game slot.
+pub(super) fn package_for(label: &str) -> Option<[u64; 2]> {
+    if label == "Base game" {
+        return Some(products()?[0]);
+    }
+    if let Some(value) = label.strip_prefix("EP") {
+        return products()?.get(value.parse::<usize>().ok()?).copied();
+    }
+    let index = label
+        .strip_prefix("SP")?
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)?;
+    static STUFF: OnceLock<Option<[[u64; 2]; 10]>> = OnceLock::new();
+    STUFF
+        .get_or_init(|| {
+            let code = section(&mut installed_file().ok()?, Section::Text).ok()?;
+            product_ids(&code.bytes, 1)
+        })
+        .as_ref()?
+        .get(index)
+        .copied()
 }
 pub(super) fn products() -> Option<&'static [[u64; 2]; 12]> {
     static IDS: OnceLock<Option<[[u64; 2]; 12]>> = OnceLock::new();
@@ -327,6 +363,16 @@ mod tests {
             }
         }
         assert_eq!(product_table(&data).unwrap()[1], [10u64 << 32, 6u64 << 32]);
+        let mut stuff = data[..10 * 24].to_vec();
+        for row in stuff.chunks_mut(24) {
+            row[6] = 1;
+            row[13] = 1;
+        }
+        assert_eq!(
+            product_ids::<10>(&stuff, 1).unwrap()[1],
+            [(10u64 << 32) | 1, (6u64 << 32) | 1]
+        );
+        assert!(product_ids::<10>(&stuff, 0).is_none());
         let mut copy = data.clone();
         copy.extend(&data);
         assert!(product_table(&copy).is_none());

@@ -750,6 +750,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ObjectDesigner_ShareDesignPresetImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, Scalar("u32"), Scalar("u32")], "crate::download_content::publish::design::share(unsafe { crate::native::read_string(_arg0, usize::MAX) }, unsafe { crate::native::read_string(_arg1, usize::MAX) }, unsafe { crate::native::read_string(_arg2, usize::MAX) }, _arg3, _arg4)"),
             ("ScriptCore.World", "World_CaptureMeshForSculpture") => (Void, &[Scalar("u64"), Pointer], "crate::sculpture::capture(_arg0, _arg1)"),
             ("ScriptCore.World", "World_DeleteSculptureMesh") => (Void, &[AbiKind::Aggregate(16)], "crate::sculpture::delete(crate::resources::managed_key(_arg0.0))"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_GeneratePhotoBoothPicture") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "{ crate::thumbnail_manager::pictures::Picture::Booth.generate(_arg0, _arg1, _arg2, _arg3); }"),

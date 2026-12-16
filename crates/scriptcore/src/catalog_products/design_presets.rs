@@ -134,6 +134,12 @@ pub(crate) fn index_for(key: Tgi, id: u32) -> u32 {
     catalog(key).map_or(u32::MAX, |c| c.rows().query(19, id))
 }
 
+/// Resolve an unpacked ID for a collection item without changing the editor.
+pub(crate) fn xml_for(key: Tgi, id: u32) -> Option<Vec<u16>> {
+    let product = catalog(key)?;
+    product.xml(product.rows().index(id)?)
+}
+
 pub(crate) fn category(index: u32) -> u32 {
     selected().map_or(0, |c| c.rows().query(21, index))
 }
