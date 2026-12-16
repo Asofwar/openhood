@@ -391,6 +391,11 @@ pub(super) fn allocate_words(names: &[u32]) -> Result<*mut c_void> {
     if names.is_empty() {
         return Ok(ptr::null_mut());
     }
+    allocate_counted_words(names)
+}
+
+/// A primary footprint with no areas still returns an allocated zero count.
+pub(crate) fn allocate_counted_words(names: &[u32]) -> Result<*mut c_void> {
     ensure!(
         names.len() < i32::MAX as usize / size_of::<u32>(),
         "slot names exceed Mono array size"

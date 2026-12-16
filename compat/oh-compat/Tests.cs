@@ -33,6 +33,7 @@ internal static class Tests
         RepairsBothObjectCreationReturnStacks();
         RedirectsOnlyCountedLockKeyImports();
         RedirectsTheFootprintEnableImport();
+        FootprintOutputsKeepAbsentAndEmptyArraysDistinct();
         ForwardsOriginalFrameCallback();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
@@ -280,6 +281,24 @@ internal static class Tests
                 }
             }
         }
+    }
+
+    private static void FootprintOutputsKeepAbsentAndEmptyArraysDistinct()
+    {
+        var names = SlotNamesMarshaler.GetInstance("footprint-names");
+        Check(names.MarshalNativeToManaged(IntPtr.Zero) == null, "absent footprint");
+        var empty = Marshal.AllocCoTaskMem(4);
+        Marshal.WriteInt32(empty, 0);
+        Check(((uint[])names.MarshalNativeToManaged(empty)).Length == 0, "empty primary resource");
+        int[] original = new[] { -9 };
+        int[] output = original;
+        SlotNamesMarshaler.AdoptIndices(ref output, IntPtr.Zero);
+        Check(ReferenceEquals(original, output), "no hit preserves the reference");
+        var buffer = Marshal.AllocCoTaskMem(16);
+        Marshal.Copy(new[] { 3, 2, 2, 5 }, 0, buffer, 4);
+        SlotNamesMarshaler.AdoptIndices(ref output, buffer);
+        Check(output.Length == 3 && output[0] == 2 && output[1] == 2 && output[2] == 5,
+            "one index for each polygon hit");
     }
 
     private static void RedirectsTheFootprintEnableImport()

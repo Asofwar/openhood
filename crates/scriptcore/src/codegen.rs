@@ -253,6 +253,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ObjectFootprintContainsPoint") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(12)], "crate::saved_native_reader::footprints::contains::point(_arg0, _arg1, crate::native::read_vector3(_arg2.0))"),
+            ("ScriptCore.World", "World_ObjectFootprintContainsPoints") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer, Pointer], "unsafe { crate::saved_native_reader::footprints::contains::points(_arg0, _arg1, _arg2, _arg3) }"),
+            ("ScriptCore.World", "World_ObjectGetFootprintNameHashes") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::footprints::contains::names(_arg0)"),
             ("ScriptCore.World", "World_ObjectResetBindPose") => (Void, &[Scalar("u64")], "crate::saved_native_reader::component_queries::reset_bind_pose(_arg0, false);"),
             ("ScriptCore.World", "World_ObjectResetBindPoseWithRotation") => (Void, &[Scalar("u64")], "crate::saved_native_reader::component_queries::reset_bind_pose(_arg0, true);"),
             ("ScriptCore.Animation", "Animation_EnableDisableLargeAnimalEvalNode") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::component_queries::large_animal_node(_arg0, _arg1 != 0);"),

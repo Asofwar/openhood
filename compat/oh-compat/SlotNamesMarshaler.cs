@@ -6,11 +6,12 @@ namespace OpenHood.Compat
     /// <summary>Exchanges slot names, object GUIDs, packed tiles, room IDs and binary resources in count-prefixed blocks.</summary>
     public sealed class SlotNamesMarshaler : ICustomMarshaler
     {
-        private enum Element { Name, RoomId, UInt64, SlotInput, ObjectInput, Bytes }
+        private enum Element { Name, FootprintNames, RoomId, UInt64, SlotInput, ObjectInput, Bytes }
         private static readonly SlotNamesMarshaler input = new SlotNamesMarshaler(Element.SlotInput);
         private static readonly SlotNamesMarshaler objects = new SlotNamesMarshaler(Element.ObjectInput);
         private static readonly SlotNamesMarshaler instance = new SlotNamesMarshaler(Element.Name);
         private static readonly SlotNamesMarshaler roomIds = new SlotNamesMarshaler(Element.RoomId);
+        private static readonly SlotNamesMarshaler footprintNames = new SlotNamesMarshaler(Element.FootprintNames);
         private static readonly SlotNamesMarshaler pairs = new SlotNamesMarshaler(Element.UInt64);
         private static readonly SlotNamesMarshaler bytes = new SlotNamesMarshaler(Element.Bytes);
         private readonly Element element;
@@ -22,6 +23,8 @@ namespace OpenHood.Compat
 
         public static ICustomMarshaler GetInstance(string cookie)
         {
+            if (cookie == "footprint-names")
+                return footprintNames;
             if (cookie == "color-bytes")
                 return bytes;
             if (cookie == "object-ids")
@@ -31,6 +34,13 @@ namespace OpenHood.Compat
             if (cookie == "slot-children" || cookie == "floor-tiles")
                 return pairs;
             return cookie == "room-ids" ? roomIds : instance;
+        }
+
+        /// <summary>Replace a managed result only when native code supplied an array.</summary>
+        public static void AdoptIndices(ref int[] indices, IntPtr data)
+        {
+            if (data != IntPtr.Zero)
+                indices = (int[])roomIds.MarshalNativeToManaged(data);
         }
 
         private bool IsInput
@@ -56,6 +66,8 @@ namespace OpenHood.Compat
                         Marshal.Copy(IntPtr.Add(buffer, sizeof(int)), data, 0, count);
                     return data;
                 }
+                if (element == Element.FootprintNames && count == 0)
+                    return new uint[0];
                 if (count <= 0 || count > int.MaxValue / sizeof(uint) - 1)
                     throw new MarshalDirectiveException("Invalid native array count.");
                 if (element == Element.UInt64)

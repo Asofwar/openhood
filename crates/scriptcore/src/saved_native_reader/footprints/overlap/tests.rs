@@ -112,6 +112,72 @@ fn radius_includes_the_body_and_measures_both_capsule_heights() {
 }
 
 #[test]
+#[allow(unsafe_code)]
+fn named_queries_keep_input_order_and_report_each_hit() -> anyhow::Result<()> {
+    use super::super::contains;
+    use std::ffi::c_void;
+    extern "system" {
+        fn CoTaskMemFree(block: *mut c_void);
+    }
+    let _serial = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut far = object(3);
+    far.transform.as_mut().unwrap().position[0] = 20.;
+    let mounted = SavedNativeReader::mount(
+        NativeObjects::from_saved([object(1), object(2), far])?,
+        [],
+        vec![],
+        42,
+        vec![],
+        [(
+            1,
+            SavedPlacedLocation {
+                lot: 42,
+                level: i32::MAX,
+                room: None,
+            },
+        )]
+        .into(),
+        None,
+    )?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let state = footprint(
+            vec![shape(1, [-1., -1., 1., 1.]), shape(2, [-1., -1., 1., 1.])],
+            vec![],
+        );
+        readers
+            .active
+            .as_mut()
+            .unwrap()
+            .footprints
+            .insert(1, ObjectFootprint::Loaded(state));
+    }
+    assert_eq!(contains::point(1, 7, [10., 80., 20.]), 1);
+    assert_eq!(contains::point(1, 7, [12., 3., 20.]), 0);
+    assert_eq!(contains::point(1, 8, POSE.position), 0);
+    let mut ids = 3_i32.to_le_bytes().to_vec();
+    ids.extend([2_u64, 3, 2].into_iter().flat_map(u64::to_le_bytes));
+    let mut block: *mut c_void = std::ptr::null_mut();
+    let out = (&mut block as *mut *mut c_void).cast::<c_void>();
+    // SAFETY: ids is a packed, counted array and out points at a native pointer.
+    unsafe {
+        assert_eq!(contains::points(1, 8, ids.as_ptr().cast(), out), 0);
+        assert!(block.is_null());
+        assert_eq!(contains::points(1, 7, ids.as_ptr().cast(), out), 1);
+        assert!(!block.is_null());
+        let count = block.cast::<u32>().read();
+        let actual =
+            std::slice::from_raw_parts(block.cast::<u32>().add(1), count as usize).to_vec();
+        CoTaskMemFree(block);
+        assert_eq!(actual, [0, 0, 2, 2]);
+    }
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn the_index_filters_by_sim_and_visibility_before_unordered_rejection() -> anyhow::Result<()> {
     let _serial = TEST_WORLD
         .lock()

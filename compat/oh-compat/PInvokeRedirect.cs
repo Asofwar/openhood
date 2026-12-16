@@ -144,6 +144,8 @@ namespace OpenHood.Compat
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustArrayParameter(module, "ScriptCore.World", "World_TestObjectPlacementPQI", 5, 2,
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.World", "World_ObjectFootprintContainsPoints", 4, 2,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustArrayParameter(module, "ScriptCore.World", "World_CapturePhoto", 3, 1,
                     "Sims3.SimIFace.ObjectGuid[]", VariantType.None, typeof(PhotoBridge));
                 AdjustWeatherSettings(module);
@@ -164,6 +166,7 @@ namespace OpenHood.Compat
                         AdjustColorArrayReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustWorldArrayReturn(method, import);
+                        AdjustWorldArrayOutputs(method, import);
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
@@ -235,10 +238,12 @@ namespace OpenHood.Compat
         {
             var module = method.Module;
             bool children = import.EntryPoint == "Slots_GetChildrenImpl";
-            if (module.Assembly.Name.Name != "ScriptCore"
-                || method.DeclaringType.FullName != "ScriptCore.Slots"
-                || (!children && import.EntryPoint != "Slots_GetRoutingSlotNamesImpl"
-                    && import.EntryPoint != "Slots_GetContainmentSlotNamesImpl")
+            bool footprint = method.DeclaringType.FullName == "ScriptCore.World"
+                && import.EntryPoint == "World_ObjectGetFootprintNameHashes";
+            bool slots = method.DeclaringType.FullName == "ScriptCore.Slots"
+                && (children || import.EntryPoint == "Slots_GetRoutingSlotNamesImpl"
+                    || import.EntryPoint == "Slots_GetContainmentSlotNamesImpl");
+            if (module.Assembly.Name.Name != "ScriptCore" || (!slots && !footprint)
                 || !IsEngineImportModule(import.Module.Name))
                 return;
             var result = method.MethodReturnType;
@@ -254,9 +259,60 @@ namespace OpenHood.Compat
             {
                 UnmanagedType = string.Empty,
                 ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
-                Cookie = children ? "slot-children" : string.Empty
+                Cookie = children ? "slot-children" : footprint ? "footprint-names" : string.Empty
             };
             result.HasFieldMarshal = true;
+        }
+
+        // Mono cannot exchange these by-reference SAFEARRAYs directly.
+        // Keep the managed reference in the original caller, pass a fresh
+        // native output pointer and replace the array only on a write.
+        private static void AdjustWorldArrayOutputs(MethodDefinition method, PInvokeInfo import)
+        {
+            var module = method.Module;
+            if (module.Assembly.Name.Name != "ScriptCore" || method.DeclaringType.FullName != "ScriptCore.World"
+                || !IsEngineImportModule(import.Module.Name) || import.EntryPoint != "World_ObjectFootprintContainsPoints")
+                return;
+            var args = method.Parameters;
+            var output = args.Count == 4 ? args[3] : null;
+            var array = output == null ? null : output.MarshalInfo as SafeArrayMarshalInfo;
+            if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.Boolean || array == null
+                || array.ElementType != VariantType.I4 || output.ParameterType.FullName != "System.Int32[]&"
+                || args[0].ParameterType.MetadataType != MetadataType.UInt64
+                || args[1].ParameterType.MetadataType != MetadataType.UInt32
+                || args[2].ParameterType.FullName != "System.UInt64[]")
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+
+            var adopt = module.ImportReference(typeof(SlotNamesMarshaler).GetMethod("AdoptIndices"));
+            var managed = output.ParameterType;
+            foreach (var wrapper in method.DeclaringType.Methods.Where(m => m.HasBody))
+            {
+                var code = wrapper.Body;
+                var calls = code.Instructions.Where(i => i.OpCode == OpCodes.Call
+                    && ReferenceEquals(i.Operand, method)).ToArray();
+                foreach (var call in calls)
+                {
+                    var dest = new VariableDefinition(managed);
+                    var data = new VariableDefinition(module.TypeSystem.IntPtr);
+                    code.Variables.Add(dest);
+                    code.Variables.Add(data);
+                    var il = code.GetILProcessor();
+                    il.InsertBefore(call, il.Create(OpCodes.Stloc, dest));
+                    il.InsertBefore(call, il.Create(OpCodes.Ldc_I4_0));
+                    il.InsertBefore(call, il.Create(OpCodes.Conv_I));
+                    il.InsertBefore(call, il.Create(OpCodes.Stloc, data));
+                    il.InsertBefore(call, il.Create(OpCodes.Ldloca, data));
+                    // Keep the Boolean result below the arguments to AdoptIndices.
+                    var address = il.Create(OpCodes.Ldloc, dest);
+                    var buffer = il.Create(OpCodes.Ldloc, data);
+                    il.InsertAfter(call, address);
+                    il.InsertAfter(address, buffer);
+                    il.InsertAfter(buffer, il.Create(OpCodes.Call, adopt));
+                }
+            }
+            output.ParameterType = new ByReferenceType(module.TypeSystem.IntPtr);
+            output.MarshalInfo = null;
+            output.HasFieldMarshal = false;
         }
 
         private static void AdjustWorldArrayReturn(MethodDefinition method, PInvokeInfo import)

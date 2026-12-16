@@ -89,10 +89,7 @@ pub(super) fn with_geometry<R>(
                 _ => outlines?,
             };
             let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-            let transform = reader
-                .world
-                .saved_world_transform(guid)
-                .or_else(|| object.world_transform())?;
+            let transform = super::contains::rigid_pose(reader, guid)?;
             let level = reader.location_fields(object, object.location?)?.level;
             let frames = if object.spatial.tree {
                 reader

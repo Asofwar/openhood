@@ -11,6 +11,7 @@ use crate::{
     record_native_call,
 };
 
+pub(crate) mod contains;
 mod extents;
 mod overlap;
 pub(crate) use extents::query as extents;

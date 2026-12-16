@@ -49,6 +49,7 @@ pub(crate) struct FootprintState {
     pub(crate) registered: bool,
     pub(crate) angle: Option<f32>,
     lists: [AreaList; 2],
+    primary_present: bool,
     saved: [Vec<u32>; 2],
 }
 
@@ -94,6 +95,7 @@ impl FootprintState {
         }
         Some(Self {
             registered: saved.registered,
+            primary_present: placement.is_some(),
             angle: saved.angle,
             lists,
             saved: kept,
@@ -204,6 +206,22 @@ impl FootprintState {
             .zip(states)
             .filter(|(_, &state)| state & ROUTING == ROUTING)
             .map(|(shape, _)| shape.points.as_slice())
+    }
+
+    /// Only the primary placement list supplies hashes. Keep first occurrence
+    /// order and distinguish a missing resource from one with zero areas.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn primary_names(&self) -> Option<Vec<u32>> {
+        if !self.primary_present {
+            return None;
+        }
+        let mut names = Vec::new();
+        for &name in &self.lists[0].names {
+            if !names.contains(&name) {
+                names.push(name)
+            }
+        }
+        Some(names)
     }
 
     /// Named queries combine both lists in order, even when the
@@ -389,6 +407,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hashes_keep_the_primary_list_order_including_zero_and_disabled_areas() {
+        let primary = resource(
+            vec![area(10, 0), area(0, 1), area(10, 4), area(7, 0)],
+            vec![],
+        );
+        let slots = resource(vec![], vec![area(99, 0)]);
+        let make = |first: Option<&Footprint>| {
+            FootprintState::created([None; 2], [first, Some(&slots)])
+                .unwrap()
+                .primary_names()
+        };
+        assert_eq!(make(Some(&primary)), Some(vec![10, 0, 7]));
+        assert_eq!(make(Some(&slots)), Some(Vec::new()));
+        assert_eq!(make(None), None);
+    }
     #[test]
     fn placement_surface_checks_require_a_nonempty_set_of_current_areas() {
         let mut raised = area(1, 5);
