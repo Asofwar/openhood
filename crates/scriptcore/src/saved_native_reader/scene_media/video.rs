@@ -203,7 +203,7 @@ impl Player {
                         let Ok(mut latest) = publish.lock() else {
                             break;
                         };
-                        let changed = latest.as_ref().is_none_or(|row| match &row.content {
+                        let changed = latest.as_ref().map_or(true, |row| match &row.content {
                             Content::Frame(current) => {
                                 current.width != frame.width
                                     || current.height != frame.height

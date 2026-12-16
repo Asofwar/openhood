@@ -60,12 +60,12 @@ pub(super) fn cover(
 ) -> Result<Vec<Cover>> {
     let snowy = snow_amount > 0.;
     let leaves = reader.floor_features.get(&id);
-    if !snowy && leaves.is_none_or(|grid| grid.leaf_cells().next().is_none()) {
+    if !snowy && leaves.map_or(true, |grid| grid.leaf_cells().next().is_none()) {
         return Ok(Vec::new());
     }
     let package = package.context("missing ground cover resources")?;
     let current = Arc::downgrade(package);
-    if reader.lot_state.get(&id).is_none_or(|lot| {
+    if reader.lot_state.get(&id).map_or(true, |lot| {
         let cache = &lot.weather.ground;
         !cache.package.ptr_eq(&current) || (snowy && !cache.snow_ready)
     }) {

@@ -49,7 +49,7 @@ pub(super) fn visible(
 
 fn visible_sector(public: &BTreeSet<i16>, room: i16, connected_above: Option<i16>) -> bool {
     let private = |id: i16| id != 0 && !public.contains(&id);
-    private(room) && connected_above.is_none_or(private)
+    private(room) && connected_above.map_or(true, private)
 }
 
 fn build(
@@ -82,7 +82,7 @@ fn build(
     let grid = bytes.as_deref().map(rooms::parse).transpose()?;
     ensure!(
         grid.as_ref()
-            .is_none_or(|rooms| rooms.dimensions() == [width, depth, layers]),
+            .map_or(true, |rooms| rooms.dimensions() == [width, depth, layers]),
         "incompatible editor rooms"
     );
     let mut cells = Vec::new();

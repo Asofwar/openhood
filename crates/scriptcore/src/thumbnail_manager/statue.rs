@@ -48,9 +48,7 @@ pub(crate) fn capture(
         let geom = mesh.source;
         let base = u32::try_from(vertices.len()).ok()?;
         let count = mesh.positions.len();
-        if !geom.indices.len().is_multiple_of(3)
-            || geom.indices.iter().any(|&i| i as usize >= count)
-        {
+        if geom.indices.len() % 3 != 0 || geom.indices.iter().any(|&i| i as usize >= count) {
             return None;
         }
         let slots = geom

@@ -241,7 +241,7 @@ pub(crate) fn built(handle: u32) -> bool {
     handles()
         .active
         .get(&handle)
-        .is_none_or(|swap| matches!(swap.build, Build::Finished(_)))
+        .map_or(true, |swap| matches!(swap.build, Build::Finished(_)))
 }
 
 pub(super) fn advance() {

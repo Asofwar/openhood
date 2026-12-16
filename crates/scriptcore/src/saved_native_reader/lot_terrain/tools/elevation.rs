@@ -40,7 +40,7 @@ impl<'a> Grids<'a> {
         );
         let water = water.map(TerrainGrid::parse).transpose()?;
         ensure!(
-            water.as_ref().is_none_or(|w| w.dimensions() == [nx, nz]),
+            water.as_ref().map_or(true, |w| w.dimensions() == [nx, nz]),
             "invalid pond grid"
         );
         Ok(Self {
@@ -61,7 +61,7 @@ impl<'a> Grids<'a> {
             .map(|w| w.vertex(at).context("missing pond elevation"))
             .transpose()?;
         ensure!(
-            height.is_finite() && water.is_none_or(f32::is_finite),
+            height.is_finite() && water.map_or(true, f32::is_finite),
             "invalid elevation"
         );
         Ok(Sample { height, water })

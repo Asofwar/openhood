@@ -284,10 +284,9 @@ pub(crate) fn advance() {
             if active {
                 kind.invoke(&args);
             }
-        } else if DISPATCH
-            .get()
-            .is_none_or(|dispatch| dispatch(3, id, args.as_mut_ptr().cast(), args.len()) < 0)
-        {
+        } else if DISPATCH.get().map_or(true, |dispatch| {
+            dispatch(3, id, args.as_mut_ptr().cast(), args.len()) < 0
+        }) {
             crate::saved_native_reader::record_unimplemented("Command_ExecuteCommandStringImpl");
         }
     }

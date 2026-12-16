@@ -61,7 +61,7 @@ fn rasterize(sheet: &Sheet, text: &str) -> Option<Vec<u8>> {
             .unwrap_or((primary, GlyphId::new(0)));
         if runs
             .last()
-            .is_none_or(|(last, _)| !std::ptr::eq(*last, face))
+            .map_or(true, |(last, _)| !std::ptr::eq(*last, face))
         {
             runs.push((face, Vec::new()));
         }

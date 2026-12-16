@@ -84,7 +84,7 @@ impl Workspace {
             let level = piece.floors[0];
             if best
                 .as_ref()
-                .is_none_or(|(_, _, previous)| level >= *previous)
+                .map_or(true, |(_, _, previous)| level >= *previous)
             {
                 best = Some((i, shape, level));
             }

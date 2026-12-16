@@ -170,7 +170,7 @@ pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
         return reader
             .dynamic
             .get(&guid)
-            .is_none_or(|object| object.published)
+            .map_or(true, |object| object.published)
             && !state.is_some_and(|m| m.do_not_draw || m.hidden);
     }
     visible(reader, guid)

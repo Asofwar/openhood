@@ -288,7 +288,7 @@ impl Plan {
             );
         for style in styles {
             ensure!(
-                style.custom.is_none_or(|n| n < plan.presets.len()),
+                style.custom.map_or(true, |n| n < plan.presets.len()),
                 "missing custom preset"
             );
         }

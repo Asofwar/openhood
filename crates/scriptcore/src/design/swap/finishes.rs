@@ -353,7 +353,7 @@ fn paint_material(kind: u32, keys: [Tgi; 3], xml: Option<Vec<u16>>) -> Option<Fi
         }
     } else {
         let style = objd::build::product(product.type_id, &data).ok()?;
-        if xml.as_ref().is_none_or(Vec::is_empty)
+        if xml.as_ref().map_or(true, Vec::is_empty)
             && diffuse == EMPTY
             && specular == EMPTY
             && style.preset_ids.is_empty()

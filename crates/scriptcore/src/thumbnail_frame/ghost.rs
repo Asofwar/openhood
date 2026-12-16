@@ -171,7 +171,7 @@ fn palette(code: &[u8], data: &ImageSection) -> Option<Table> {
             }
             [0x0f, 0x29, reg, ..] if reg & 7 == 6 => {
                 let (off, n) = displacement(src, *reg, 3)?;
-                if !off.is_multiple_of(16) {
+                if off % 16 != 0 {
                     return None;
                 }
                 rows.0
