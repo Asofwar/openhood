@@ -146,15 +146,15 @@ mod tests {
 
     #[test]
     #[ignore = "requires the installed localized fonts"]
-    fn installed_fonts_render_a_headline_with_ink_and_shadow() {
-        let image = headline("+123 Я").unwrap();
-        let decoded = oh_formats::texture::parse(&image)
-            .unwrap()
-            .to_rgba8(0)
-            .unwrap();
+    fn installed_fonts_render_a_headline_with_ink_and_shadow() -> anyhow::Result<()> {
+        use anyhow::Context;
+        let sheet = Sheet::load_configured(super::super::installed_ui_reader()?)?;
+        let image = rasterize(&sheet, "+123 Я").context("rasterize installed headline")?;
+        let decoded = oh_formats::texture::parse(&image)?.to_rgba8(0)?;
         assert!(decoded.chunks_exact(4).any(|p| p[0] == 255 && p[3] > 0));
         assert!(decoded.chunks_exact(4).any(|p| p[0] == 0 && p[3] > 0));
         assert!(decoded.chunks_exact(4).any(|p| p[3] == 0));
         assert!(decoded.chunks_exact(4).all(|p| matches!(p[0], 0 | 255)));
+        Ok(())
     }
 }
