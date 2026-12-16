@@ -64,12 +64,7 @@ impl Border<'_> {
                 1,
             ),
         ] {
-            let Some(visible) = area
-                .intersects(self.plane.local_clip)
-                .then(|| area.intersect(self.plane.local_clip))
-            else {
-                continue;
-            };
+            let visible = area.intersect(self.plane.local_clip);
             let width = area.size()[1 - axis] * length;
             if width <= 0. || !visible.is_positive() {
                 continue;

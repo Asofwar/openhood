@@ -1556,12 +1556,24 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                     Some(Frame::CellFormat { format, .. }) if tag.name().as_ref() == b"prop" => {
                         let property = attribute(tag, b"propid")?.as_deref().and_then(number);
                         match (property, attribute(tag, b"type")?.as_deref()) {
+                            (Some(1), Some(b"uint32")) => {
+                                if let Some(style) =
+                                    attribute(tag, b"value")?.as_deref().and_then(number)
+                                {
+                                    format.text_style = style;
+                                }
+                                Frame::Skip
+                            }
                             (Some(2), Some(b"uint32")) => Frame::CellColors(Vec::new()),
-                            (Some(id @ (4 | 5)), Some(b"int8")) => {
+                            (Some(id @ (3..=5)), Some(b"int8")) => {
                                 if let Some(value) = attribute(tag, b"value")?
                                     .and_then(|v| std::str::from_utf8(&v).ok()?.parse().ok())
                                 {
-                                    format.alignment[id as usize - 4] = value;
+                                    if id == 3 {
+                                        format.wrapping = value;
+                                    } else {
+                                        format.alignment[id as usize - 4] = value;
+                                    }
                                 }
                                 Frame::Skip
                             }
@@ -1570,7 +1582,13 @@ fn parse_layout_with_strings(bytes: &[u8], lookup: &dyn Fn(u64) -> String) -> Re
                     }
                     Some(Frame::FrameStyles(states)) if tag.name().as_ref() == b"struct" => {
                         ensure!(states.len() < 8, "too many border states");
-                        Frame::FrameStyle(frame_border::State::default())
+                        let state = frame_border::Border::default().states[states.len()];
+                        if open {
+                            Frame::FrameStyle(state)
+                        } else {
+                            states.push(state);
+                            Frame::Skip
+                        }
                     }
                     Some(Frame::FrameStyle(state)) if tag.name().as_ref() == b"prop" => {
                         let id = attribute(tag, b"propid")?.as_deref().and_then(number);

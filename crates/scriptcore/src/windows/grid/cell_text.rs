@@ -11,6 +11,17 @@ pub(in crate::windows) struct Label {
     pub(in crate::windows) area: Option<[f32; 4]>,
 }
 
+impl GridState {
+    fn invalidate_cell_size(&mut self, (column, row): Position) {
+        if let Some(track) = self.rows.get_mut(&row) {
+            track.cached = UNSET;
+        }
+        if let Some(track) = self.columns.get_mut(&column) {
+            track.cached = UNSET;
+        }
+    }
+}
+
 impl WindowRegistry {
     fn cell_text(&self, grid: u32, key: Position) -> Option<&str> {
         self.grid_window(grid)?;
@@ -24,25 +35,54 @@ impl WindowRegistry {
 
     pub(super) fn remove_cell_text(&mut self, grid: u32, key: Position) {
         if let Some(labels) = self.grid_text.get_mut(&grid) {
-            labels.remove(&key);
+            if labels.remove(&key).is_none() {
+                return;
+            }
             if labels.is_empty() {
                 self.grid_text.remove(&grid);
+            }
+            if let Some(state) = self.grid_mut(grid) {
+                state.invalidate_cell_size(key);
             }
         }
     }
 
+    // The grid can be sparse. Compute each visible track once, without
+    // walking all the hidden tracks before the first visible row or column.
+    fn visible_tracks(&mut self, grid: u32, axis: usize, origin: f32) -> Option<Vec<[f32; 2]>> {
+        let state = &self.grid_window(grid)?.grid;
+        let first = state.first[axis];
+        let count = (state.visible[axis].ceil() as u32).min(MAX_MEASURED_TRACKS);
+        let mut start = origin + state.offset[axis];
+        let mut tracks = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let end = start + self.track_size(grid, axis, first.checked_add(i as i32)?)?;
+            tracks.push([start, end]);
+            start = end;
+        }
+        Some(tracks)
+    }
+
     pub(super) fn layout_text_cells(&mut self, grid: u32) {
-        let Some(mut cells) = self.grid_text.remove(&grid) else {
+        if !self.grid_text.contains_key(&grid) {
+            return;
+        }
+        let bounds = self.client_area(grid).and_then(|client| {
+            let first = self.grid_window(grid)?.grid.first;
+            let columns = self.visible_tracks(grid, 0, client[0])?;
+            let rows = self.visible_tracks(grid, 1, client[1])?;
+            Some((first, columns, rows))
+        });
+        let Some(cells) = self.grid_text.get_mut(&grid) else {
             return;
         };
-        let client = self.client_area(grid);
-        for (&(column, row), label) in &mut cells {
-            label.area = client.and_then(|[l, t, r, b]| {
-                let [x, y, right, bottom] = self.cell_rect(grid, column, row)?;
-                (x < r && y < b && right > l && bottom > t).then_some([x, y, right, bottom])
+        for (&(column, row), label) in cells {
+            label.area = bounds.as_ref().and_then(|(first, columns, rows)| {
+                let &[x, right] = columns.get(column.checked_sub(first[0])? as usize)?;
+                let &[y, bottom] = rows.get(row.checked_sub(first[1])? as usize)?;
+                Some([x, y, right, bottom])
             });
         }
-        self.grid_text.insert(grid, cells);
     }
 }
 
@@ -128,12 +168,7 @@ fn set_with(
         if cell.window.is_some() {
             return None;
         }
-        if let Some(track) = state.rows.get_mut(&key.1) {
-            track.cached = UNSET;
-        }
-        if let Some(track) = state.columns.get_mut(&key.0) {
-            track.cached = UNSET;
-        }
+        state.invalidate_cell_size(key);
         r.grid_text
             .entry(grid)
             .or_default()
@@ -147,6 +182,28 @@ fn set_with(
 mod tests {
     use super::*;
     use crate::windows::{add_child, MAIN_WINDOW, TEXT_CLASS};
+
+    #[test]
+    fn sparse_text_layout_starts_at_the_first_visible_track() {
+        let mut r = WindowRegistry::new();
+        let (grid, _) = r.create(GRID_CLASS).unwrap();
+        let windows = Mutex::new(r);
+        let events = |_: UiEvent| {};
+        let row = i32::MAX - 1;
+        add_child(&windows, &events, MAIN_WINDOW, grid);
+        store_area(&windows, &events, grid, [0., 0., 240., 80.]);
+        set_with(&windows, &events, grid, 0, 0, "first".into()).unwrap();
+        set_with(&windows, &events, grid, 0, row, "last".into()).unwrap();
+        let mut r = lock(&windows);
+        let state = r.grid_mut(grid).unwrap();
+        state.first = [0, row];
+        state.visible = [1., 1.];
+        state.offset = [0., -2.];
+        r.layout_text_cells(grid);
+        assert_eq!(r.grid_text[&grid][&(0, 0)].area, None);
+        let area = r.grid_text[&grid][&(0, row)].area.unwrap();
+        assert_eq!(area[1], r.client_area(grid).unwrap()[1] - 2.);
+    }
 
     #[test]
     fn text_shares_coordinates_and_replacement_with_window_cells() {

@@ -123,6 +123,8 @@ pub(super) struct Track {
 /// Fields of DefaultCellFormat used by grid layout and colour accessors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct CellFormat {
+    pub(super) text_style: u32,
+    pub(super) wrapping: i8,
     pub(super) alignment: [i8; 2],
     /// Plain, selected, highlighted and disabled backgrounds.
     pub(super) colors: [u32; 4],
@@ -132,9 +134,11 @@ pub(super) struct CellFormat {
 impl Default for CellFormat {
     fn default() -> Self {
         Self {
+            text_style: 1,
+            wrapping: 1,
             alignment: [2, 6],
-            colors: [0; 4],
-            text_colors: [u32::MAX; 4],
+            colors: [u32::MAX, 0xff00_0000, 0xff00_0000, u32::MAX],
+            text_colors: [0xff00_0000, u32::MAX, u32::MAX, 0xffc0_c0c0],
         }
     }
 }
@@ -326,6 +330,45 @@ impl WindowRegistry {
         self.insert_child(grid, inner)?;
         self.windows.get_mut(&grid)?.grid.inner = Some(inner);
         Some(())
+    }
+
+    /// A script can remove any child, including the grid's internal windows.
+    /// Drop the corresponding links before a detached handle can be released.
+    pub(super) fn unlink_grid_child(&mut self, parent: u32, child: u32) {
+        if let Some(grid) = self.grid_mut(parent) {
+            if grid.inner == Some(child) {
+                grid.inner = None;
+                grid.cells.clear();
+                grid.selected.clear();
+                for track in grid.rows.values_mut().chain(grid.columns.values_mut()) {
+                    track.cached = UNSET;
+                }
+                self.grid_text.remove(&parent);
+            } else {
+                for bar in &mut grid.bars {
+                    if *bar == Some(child) {
+                        *bar = None;
+                    }
+                }
+            }
+            return;
+        }
+        let Some(owner) = self.windows.get(&parent).and_then(|window| window.parent) else {
+            return;
+        };
+        if let Some(grid) = self
+            .grid_mut(owner)
+            .filter(|grid| grid.inner == Some(parent))
+        {
+            for cell in grid
+                .cells
+                .values_mut()
+                .filter(|cell| cell.window == Some(child))
+            {
+                cell.window = None;
+                cell.stretch = [false; 2];
+            }
+        }
     }
 
     fn grid_window(&self, handle: u32) -> Option<&Window> {
@@ -715,6 +758,28 @@ fn clear_cell(
     Some(true)
 }
 
+/// After DestroyAllChildren the grid stays empty until it next needs an
+/// inner window. Reattach through the normal lifecycle outside the lock.
+fn ensure_inner(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+) -> Option<u32> {
+    let (inner, attached) = {
+        let mut r = lock(windows);
+        if let Some(inner) = r.grid_window(grid)?.grid.inner {
+            return Some(inner);
+        }
+        r.add_grid_cell_window(grid)?;
+        let window = r.grid_window(grid)?;
+        (window.grid.inner?, window.attached)
+    };
+    if attached {
+        super::attach(windows, events, inner);
+    }
+    Some(inner)
+}
+
 /// `SetCellWindow` (slot `0x1EC`) replaces or clears a cell's window.
 fn set_cell_window(
     windows: &Mutex<WindowRegistry>,
@@ -751,6 +816,7 @@ fn set_cell_window(
         clear_cell(windows, events, grid, column, row)?;
         return Some(true);
     }
+    ensure_inner(windows, events, grid)?;
     let inner = {
         let mut registry = lock(windows);
         if !registry.windows.contains_key(&window) {
@@ -1117,13 +1183,8 @@ fn refresh_inner(
     grid: u32,
     outermost: bool,
 ) -> Option<bool> {
-    let (area, inner) = {
-        let registry = lock(windows);
-        (
-            registry.inner_area(grid)?,
-            registry.grid_window(grid)?.grid.inner?,
-        )
-    };
+    let area = lock(windows).inner_area(grid)?;
+    let inner = ensure_inner(windows, events, grid)?;
     if !store_area(windows, events, inner, area) {
         return None;
     }
@@ -2181,10 +2242,12 @@ mod tests {
             <prop propid="0xeec1b005" type="rectf" value="0,0,180,70"/>
             <prop propid="0xeec2b010" type="struct">
               <struct cls="CellFormat">
+                <prop propid="1" type="uint32" value="123"/>
                 <prop propid="2" type="uint32" count="8">
                   <value>1</value><value>2</value><value>3</value><value>4</value>
                   <value>5</value><value>6</value><value>7</value><value>0x8</value>
                 </prop>
+                <prop propid="3" type="int8" value="0"/>
                 <prop propid="4" type="int8" value="4"/>
                 <prop propid="5" type="int8" value="5"/>
               </struct>
@@ -2195,10 +2258,11 @@ mod tests {
         let events = |_: UiEvent| {};
         let layout = build_layout(&windows, &events, &graph, Some(MAIN_WINDOW)).unwrap();
         let grid = lock(&windows).exported_window(layout, 1).unwrap();
-        assert_eq!(
-            lock(&windows).windows[&grid].grid.format.colors,
-            [2, 8, 6, 4]
-        );
+        let format = lock(&windows).windows[&grid].grid.format;
+        assert_eq!(format.colors, [2, 8, 6, 4]);
+        assert_eq!(format.text_colors, [1, 7, 5, 3]);
+        assert_eq!(format.text_style, 123);
+        assert_eq!(format.wrapping, 0);
         let cell = cell_window(&windows, [40.0, 10.0]);
         assert_eq!(
             set_cell_window(&windows, &events, grid, 0, 0, cell, false),

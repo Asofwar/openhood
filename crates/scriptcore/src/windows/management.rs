@@ -75,6 +75,7 @@ pub(super) fn remove_child_with(
     if !linked(&lock(windows), parent, child) {
         return;
     }
+    lock(windows).unlink_grid_child(parent, child);
     grid::remove_child(windows, events, parent, child);
     lock(windows).release_windows(vec![child]);
 }
@@ -90,6 +91,7 @@ fn destroy_children_with(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEven
         if !linked(&lock(windows), parent, child) {
             break;
         }
+        lock(windows).unlink_grid_child(parent, child);
         grid::remove_child(windows, events, parent, child);
         // Destruction tears down descendants even when a script still owns
         // the detached root. A simple RemoveChild preserves that subtree.
@@ -252,6 +254,18 @@ mod tests {
         assert!(r.windows.contains_key(&a));
         assert!(!r.windows.contains_key(&child));
         assert!(r.windows[&a].children.is_empty());
+    }
+
+    #[test]
+    fn destroying_grid_children_drops_the_internal_window_link() {
+        let mut r = WindowRegistry::new();
+        let (grid, _) = r.create(GRID_CLASS).unwrap();
+        let inner = r.windows[&grid].grid.inner.unwrap();
+        let windows = Mutex::new(r);
+        destroy_children_with(&windows, &|_| {}, grid);
+        let r = lock(&windows);
+        assert!(!r.windows.contains_key(&inner));
+        assert_eq!(r.windows[&grid].grid.inner, None);
     }
 
     #[test]

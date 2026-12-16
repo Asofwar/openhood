@@ -73,6 +73,8 @@ mod tests {
                         <prop propid="0x030d0001" type="struct"><struct>
                             <prop propid="1" value="4"/>
                             <prop propid="2" value="0xffabcd00"/>
+                        </struct><struct/><struct>
+                            <prop propid="1" value="3"/>
                         </struct></prop>
                         <prop propid="0x030d0002" type="uint32" value="0xff010203"/>
                     </object>
@@ -90,6 +92,8 @@ mod tests {
         assert_eq!(uint32_field(&r, draw, OUTLINE), Some(0xff01_0203));
         assert_eq!(access_with(&mut r, draw, 0, 0, 0), 4);
         assert_eq!(access_with(&mut r, draw, 2, 0, 0), 0xffab_cd00);
+        assert_eq!(access_with(&mut r, draw, 0, 1, 0), 0);
+        assert_eq!(access_with(&mut r, draw, 0, 2, 0), 3);
         access_with(&mut r, draw, 1, 6, 8);
         access_with(&mut r, draw, 3, 6, 0xff11_2233);
         r.destroy_layout(layout);
