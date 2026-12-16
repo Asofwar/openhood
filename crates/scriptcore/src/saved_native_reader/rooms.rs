@@ -5,6 +5,7 @@ pub(crate) mod entrance;
 pub(crate) mod features;
 mod finishes;
 mod information;
+pub(crate) mod owners;
 pub(crate) mod surface;
 pub(crate) mod terrain_surface;
 #[cfg(test)]

@@ -8,8 +8,49 @@ pub const PLATFORMS_TYPE: u32 = 0x0a29_d05f;
 /// Pool manager keyed by a lot instance, group zero.
 pub const POOLS_TYPE: u32 = 0x065b_8b38;
 
+/// Chimney stacks keyed by lot instance, group zero.
+pub const CHIMNEYS_TYPE: u32 = 0x04f6_6bcc;
+
+/// Version 1 stores a u32 count at offset 4. Each row has an opaque u32
+/// stack key, a u8 member count and that many little-endian object GUIDs.
+pub fn chimney_stacks(bytes: &[u8]) -> Result<Vec<Vec<u64>>, Error> {
+    let mut reader = Reader::new(bytes, "chimney manager");
+    let version = reader.word()?;
+    if version != 1 {
+        return Err(Error::Version {
+            kind: "chimney manager",
+            version,
+        });
+    }
+    let count = reader.count()?;
+    if count > reader.remaining().len() / 5 {
+        return Err(Error::Invalid("chimney stack count"));
+    }
+    let mut stacks = Vec::new();
+    for _ in 0..count {
+        reader.skip(4)?;
+        let members = usize::from(reader.array::<1>()?[0]);
+        if members > reader.remaining().len() / 8 {
+            return Err(Error::Invalid("chimney member count"));
+        }
+        let stack = (0..members)
+            .map(|_| reader.array().map(u64::from_le_bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        stacks.push(stack);
+    }
+    if !reader.remaining().is_empty() {
+        return Err(Error::Invalid("trailing chimney data"));
+    }
+    Ok(stacks)
+}
+
 /// Owners in signed pool ID order. A later row for the same ID replaces its owner.
 pub fn pool_owners(bytes: &[u8]) -> Result<Vec<u64>, Error> {
+    Ok(pool_rooms(bytes)?.into_values().collect())
+}
+
+/// Signed room IDs and their current owners, including duplicate replacement.
+pub fn pool_rooms(bytes: &[u8]) -> Result<std::collections::BTreeMap<i16, u64>, Error> {
     let mut reader = Reader::new(bytes, "pool manager");
     let version = reader.word()?;
     let count = reader.count()?;
@@ -24,7 +65,7 @@ pub fn pool_owners(bytes: &[u8]) -> Result<Vec<u64>, Error> {
         owners.insert(pool, u64::from_le_bytes(reader.array()?));
     }
     reader.skip(tail)?;
-    Ok(owners.into_values().collect())
+    Ok(owners)
 }
 
 /// Platform manager version 1, retaining owner IDs in serialized order.
@@ -114,6 +155,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chimney_members_retain_order_and_length_boundaries() {
+        let mut bytes = [1u32, 2, 4].map(u32::to_le_bytes).concat();
+        bytes.push(2);
+        bytes.extend(999u64.to_le_bytes());
+        bytes.extend(u64::MAX.to_le_bytes());
+        bytes.extend(8u32.to_le_bytes());
+        bytes.push(1);
+        bytes.extend(123u64.to_le_bytes());
+        assert_eq!(
+            chimney_stacks(&bytes).unwrap(),
+            [vec![999, u64::MAX], vec![123]]
+        );
+        for end in 0..bytes.len() {
+            assert!(chimney_stacks(&bytes[..end]).is_err());
+        }
+        bytes.push(0);
+        assert!(chimney_stacks(&bytes).is_err());
+    }
+
+    #[test]
     fn pool_rows_replace_duplicate_ids_and_only_version_six_has_a_tail() {
         let wide = 0x1234_5678_90ab_cdefu64;
         let mut bytes = [7u32, 3].map(u32::to_le_bytes).concat();
@@ -173,6 +234,7 @@ mod tests {
             let _ = children(&bytes);
             let _ = platform_owners(&bytes);
             let _ = pool_owners(&bytes);
+            let _ = chimney_stacks(&bytes);
         }
     }
 }

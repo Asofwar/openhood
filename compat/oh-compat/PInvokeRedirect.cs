@@ -1093,9 +1093,10 @@ namespace OpenHood.Compat
                 return;
             bool door = import.EntryPoint == "World_GetDoorRoomsImpl";
             bool connected = import.EntryPoint == "World_GetConnectedRoomsImpl";
+            bool pools = import.EntryPoint == "World_GetPoolRoomsImpl";
             bool tiles = import.EntryPoint == "World_GetTilesWithFloorFeaturesImpl";
             bool tuning = import.EntryPoint == "World_GetGameObjTuningDataImpl";
-            if (!door && !connected && !tiles && !tuning && import.EntryPoint != "World_GetInsideRoomsAtLevelImpl")
+            if (!door && !connected && !tiles && !pools && !tuning && import.EntryPoint != "World_GetInsideRoomsAtLevelImpl")
                 return;
             var result = method.MethodReturnType;
             var array = result.MarshalInfo as SafeArrayMarshalInfo;
@@ -1107,6 +1108,7 @@ namespace OpenHood.Compat
                     && args[1].ParameterType.FullName == "Sims3.SimIFace.eRoomDefinition"
                     && args[2].ParameterType.FullName == "Sims3.SimIFace.FloorFeatureFlags"
                     && args[3].ParameterType.FullName == "System.UInt16"
+                : pools ? method.ReturnType.FullName == "System.Int32[]" && args.Count == 1
                 : method.ReturnType.FullName == "System.Int32[]" && args.Count == (door ? 2 : 3)
                     && (door || args[1].ParameterType.FullName == "System.Int32")
                     && args[door ? 1 : 2].ParameterType.FullName

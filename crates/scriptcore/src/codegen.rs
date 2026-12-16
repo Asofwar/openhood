@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_GetPoolRoomsImpl")
                     | ("ScriptCore.VideoRecorder", "VideoRecorder_SetSettings")
                     | ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastPath")
                     | (
@@ -717,6 +718,12 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ChimneyCapObjectFromFireplaceObjectImpl") => (Scalar("u64"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::rooms::owners::chimney_cap(_arg0,_arg1)"),
+            ("ScriptCore.World", "World_FireplaceObjectFromChimneyObjectImpl") => (Scalar("u64"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::rooms::owners::fireplace(_arg0,_arg1)"),
+            ("ScriptCore.World", "World_GetPoolObjectIdForPoolBelowPositionImpl") => (Scalar("u64"), &[AbiKind::Aggregate(12)], "crate::saved_native_reader::rooms::owners::pool_below(crate::native::read_vector3(_arg0.0))"),
+            ("ScriptCore.World", "World_GetPoolRoomsImpl") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::rooms::owners::pool_rooms(_arg0)"),
+            ("ScriptCore.World", "World_StairsGetFloorCoverExtents") => (Void, &[AbiKind::Aggregate(8), Pointer, Pointer], "unsafe { crate::saved_native_reader::rooms::owners::cover(u64::from_le_bytes(_arg0.0), _arg1, _arg2) }"),
+            ("ScriptCore.World", "World_StairsGetProductInformation") => (Void, &[AbiKind::Aggregate(12), Pointer, Pointer], "unsafe { crate::saved_native_reader::rooms::owners::product(crate::native::read_vector3(_arg0.0), _arg1, _arg2) }"),
             ("ScriptCore.World", "World_AreHolidayHouseLightsEnabledImpl") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::world_weather::holiday_enabled(_arg0)"),
             ("ScriptCore.World", "World_LotSetHolidayHouseLightsImpl") => (Void, &[Scalar("u64"), Scalar("i32"), Scalar("i32"), Scalar("u16"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::world_weather::holiday_lights(_arg0, _arg1 as u8, _arg2 as u8, _arg3, [_arg4, _arg5, _arg6])"),
             ("ScriptCore.World", "World_LotSetHighlightColorImpl") => (Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::world_weather::highlight_color(_arg0, [_arg1, _arg2, _arg3])"),

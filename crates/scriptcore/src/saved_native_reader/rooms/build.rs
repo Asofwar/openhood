@@ -31,7 +31,7 @@ fn location(bytes: [u8; 12]) -> ([i32; 2], i32) {
     )
 }
 
-fn key(id: u64, type_id: u32, group: u32) -> Tgi {
+pub(super) fn key(id: u64, type_id: u32, group: u32) -> Tgi {
     Tgi {
         type_id,
         group,
