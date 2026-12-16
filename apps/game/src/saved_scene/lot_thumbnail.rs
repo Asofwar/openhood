@@ -205,18 +205,27 @@ impl Resident {
         let user = std::env::var_os("OPENHOOD_USER_DIR")
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from);
-        let mut lot = open_lot_with_install(
+        let id = selection.key.instance;
+        let edits = match sources {
+            Some(sources) => lot_edits::read(sources.lot_edits, id)?,
+            None => Vec::new(),
+        };
+        let mut lot = open_lot_with_edits(
             &preset,
-            &[],
+            (&[], edits),
             (Some(game), user.as_deref()),
             0,
             ASSET_BUDGET,
             (&renderer.device, &renderer.queue),
             &renderer.preview,
         )?;
-        let id = selection.key.instance;
         let camera = Camera::installed(&lot)?;
         if let Some(sources) = sources {
+            sources.refresh_structure(
+                &mut lot,
+                id,
+                (&renderer.device, &renderer.queue, &renderer.preview),
+            )?;
             let created = created_models::read(sources.created_models, id)?;
             let mut positions = Vec::new();
             clocks::positions(sources.positions, id, &mut positions)?;
@@ -225,14 +234,11 @@ impl Resident {
             let (materials, overlays) = sources
                 .materials
                 .snapshot(lot.material_owners(), &created)?;
+            lot.set_design_images(&materials, |key| sources.materials.design_image(key))?;
             lot.set_object_materials(&materials);
             lot.set_object_overlays(&overlays);
             lot.set_suppressed_models(&sources.materials.suppressed(lot.material_owners())?);
             lot.refresh_floor_marks(floor_marks::read(sources.floor_marks, id)?)?;
-            lot.refresh_terrain(&renderer.device, |previous, [width, depth], vertices| {
-                // SAFETY: OpenLot provides one contiguous sample per vertex.
-                unsafe { (sources.terrain)(id, previous, width, depth, vertices.as_mut_ptr()) }
-            })?;
         }
         Ok(Self { id, lot, camera })
     }

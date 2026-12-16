@@ -127,8 +127,8 @@ struct Request {
 
 impl Request {
     fn complete(&mut self, image: &egui::ColorImage) {
-        let [width, height] = image.size;
-        let pixels: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+        let [width, height] = image.resolution();
+        let pixels: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
         // SAFETY: ScriptCore copies this finished RGBA image before returning.
         unsafe {
             (self.submit)(

@@ -139,6 +139,44 @@ struct LiveSceneSources {
 }
 
 impl LiveSceneSources {
+    /// Apply the same live structural revisions to the viewport and to a
+    /// temporary lot used for all views of a thumbnail request.
+    fn refresh_structure(
+        &self,
+        lot: &mut OpenLot,
+        lot_id: u64,
+        (device, queue, preview): (&wgpu::Device, &wgpu::Queue, &PreviewRenderer),
+    ) -> Result<()> {
+        lot.refresh_build(device, queue, preview, |previous| {
+            lot_build::read(self.build, lot_id, previous)
+        })?;
+        lot.refresh_finishes(
+            (device, queue, preview),
+            |previous| self.materials.surfaces(lot_id, previous),
+            |key| self.materials.design_image(key),
+        )?;
+        lot.refresh_roofs(device, |previous, ids, rises, curve, tiles, erased| {
+            let target = RoofBuffersV1 {
+                count: ids.len(),
+                ids: ids.as_ptr(),
+                rises: rises.as_mut_ptr(),
+                curve,
+                floor_count: tiles.len(),
+                floor_tiles: tiles.as_ptr(),
+                erased: erased.as_mut_ptr(),
+            };
+            // SAFETY: each pair of slices has the same length and
+            // remains borrowed while the matching live DLL is loaded.
+            unsafe { (self.roof_rises)(lot_id, previous, &target) }
+        })?;
+        lot.refresh_terrain(device, |previous, [width, depth], vertices| {
+            // SAFETY: the renderer supplies one float per vertex, including
+            // the far row and column, and keeps the DLL loaded for the call.
+            unsafe { (self.terrain)(lot_id, previous, width, depth, vertices.as_mut_ptr()) }
+        })?;
+        Ok(())
+    }
+
     fn load(library: &libloading::Library) -> Result<Self> {
         let particles = particles::Source::load(library)?;
         // SAFETY: the versioned export returns one ParticleJetFrameV1 by value.
@@ -1139,36 +1177,7 @@ impl SavedSceneRenderer {
         );
         if let Some((sources, _)) = live {
             lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
-            lot.refresh_build(&self.device, &self.queue, &self.preview, |previous| {
-                lot_build::read(sources.build, lot_id, previous)
-            })?;
-            lot.refresh_finishes(
-                (&self.device, &self.queue, &self.preview),
-                |previous| sources.materials.surfaces(lot_id, previous),
-                |key| sources.materials.design_image(key),
-            )?;
-            lot.refresh_roofs(
-                &self.device,
-                |previous, ids, rises, curve, tiles, erased| {
-                    let target = RoofBuffersV1 {
-                        count: ids.len(),
-                        ids: ids.as_ptr(),
-                        rises: rises.as_mut_ptr(),
-                        curve,
-                        floor_count: tiles.len(),
-                        floor_tiles: tiles.as_ptr(),
-                        erased: erased.as_mut_ptr(),
-                    };
-                    // SAFETY: each pair of slices has the same length and
-                    // remains borrowed while the matching live DLL is loaded.
-                    unsafe { (sources.roof_rises)(lot_id, previous, &target) }
-                },
-            )?;
-            lot.refresh_terrain(&self.device, |previous, [width, depth], vertices| {
-                // SAFETY: the renderer supplies one float per vertex, including
-                // the far row and column, and keeps the DLL loaded for the call.
-                unsafe { (sources.terrain)(lot_id, previous, width, depth, vertices.as_mut_ptr()) }
-            })?;
+            sources.refresh_structure(lot, lot_id, (&self.device, &self.queue, &self.preview))?;
         }
         let frame = match live {
             Some((sources, Some(_))) => sources.applied_camera()?,
