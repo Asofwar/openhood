@@ -403,6 +403,8 @@ pub(crate) mod snow;
 #[cfg(native_stubs)]
 pub(crate) mod sound_arrays;
 #[cfg(native_stubs)]
+mod sound_objects;
+#[cfg(native_stubs)]
 pub(crate) mod special_lot;
 #[cfg(native_stubs)]
 pub(crate) mod swarm;
@@ -3588,7 +3590,7 @@ fn resume_object_sounds(world: u32, owner: u64, pending: Vec<(u32, String)>) {
     for (id, name) in pending {
         submit_object_sound(
             world,
-            owner,
+            sound_objects::Pair::new(owner, None),
             &name,
             true,
             Some(id),
@@ -3606,6 +3608,17 @@ fn unsupported_object_sound(reader: &mut Reader, entry: &'static str) {
 
 #[cfg(native_stubs)]
 pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'static str) -> u32 {
+    start_target_sound(owner, None, name, flags, entry)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn start_target_sound(
+    owner: u64,
+    target: Option<u64>,
+    name: &str,
+    flags: u32,
+    entry: &'static str,
+) -> u32 {
     let retain = flags == 1;
     let world = {
         let Ok(mut readers) = READERS.lock() else {
@@ -3656,22 +3669,30 @@ pub(crate) fn start_object_sound(owner: u64, name: &str, flags: u32, entry: &'st
         }
         reader.handle
     };
-    submit_object_sound(world, owner, name, retain, None, entry)
+    submit_object_sound(
+        world,
+        sound_objects::Pair::new(owner, target),
+        name,
+        retain,
+        None,
+        entry,
+    )
 }
 
 #[cfg(native_stubs)]
 fn submit_object_sound(
     world: u32,
-    owner: u64,
+    pair: sound_objects::Pair,
     name: &str,
     retain: bool,
     reserved: Option<u32>,
     entry: &'static str,
 ) -> u32 {
+    let owner = pair.owner;
     let unsupported = |reader: &mut Reader| unsupported_object_sound(reader, entry);
     // Name modifiers can reenter ScriptCore. Recheck the world and the
     // component after invoking the managed callback without the reader lock.
-    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name);
+    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.suffix(key));
     let name = modified.as_str();
     let Ok(mut readers) = READERS.lock() else {
         return 0;

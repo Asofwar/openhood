@@ -71,28 +71,45 @@ pub extern "system" fn oh_audio_enable_modifiers(sink: Option<ModifierSink>) -> 
 /// The object sound's name after the modifiers of its table entry, and
 /// what the sim modifier reported when it ran.
 #[cfg(native_stubs)]
-pub(crate) fn apply(owner: u64, name: &str) -> (String, Option<SimVoice>) {
+pub(crate) fn apply(
+    owner: u64,
+    name: &str,
+    suffix: impl FnMut(u32) -> Option<String>,
+) -> (String, Option<SimVoice>) {
     let table = TABLE.get_or_init(|| {
         crate::resources::player_vfs()
             .ok()
             .and_then(|vfs| crate::object_audio::modifiers_table(vfs).ok().flatten())
     });
     let mut voice = None;
-    let name = match (table, SINK.get()) {
-        (Some(table), Some(sink)) => rewrite(table, name, |kind, skill, buffer| {
-            if let Some(reported) = call(*sink, kind, owner, skill, buffer) {
+    let name = match table {
+        Some(table) => rewrite_with(table, name, suffix, |kind, skill, buffer| {
+            if let Some(reported) = SINK
+                .get()
+                .and_then(|sink| call(*sink, kind, owner, skill, buffer))
+            {
                 voice = Some(reported);
             }
         }),
-        _ => name.to_owned(),
+        None => name.to_owned(),
     };
     (name, voice)
 }
 
 /// Applies each modifier key of the name's entry, in order, to one buffer.
+#[cfg(test)]
 fn rewrite(
     table: &Modifiers,
     name: &str,
+    modify: impl FnMut(Kind, Option<&str>, &mut [u8; NAME_BUFFER]),
+) -> String {
+    rewrite_with(table, name, |_| None, modify)
+}
+
+fn rewrite_with(
+    table: &Modifiers,
+    name: &str,
+    mut suffix: impl FnMut(u32) -> Option<String>,
     mut modify: impl FnMut(Kind, Option<&str>, &mut [u8; NAME_BUFFER]),
 ) -> String {
     let Some(keys) = table.keys(name) else {
@@ -102,6 +119,22 @@ fn rewrite(
     let length = name.len().min(NAME_BUFFER - 1);
     buffer[..length].copy_from_slice(&name.as_bytes()[..length]);
     for &key in keys {
+        if let Some(value) = suffix(key) {
+            let end = buffer
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(NAME_BUFFER - 1);
+            let mut used = end;
+            for b in std::iter::once(b'_')
+                .chain(value.bytes())
+                .take(NAME_BUFFER - 1 - end)
+            {
+                buffer[used] = b;
+                used += 1;
+            }
+            buffer[used] = 0;
+            continue;
+        }
         let (kind, skill) = match key {
             audio_tuning::SIM_MODIFIER => (Kind::Sim, None),
             audio_tuning::QUALITY_MODIFIER => (Kind::Quality, None),

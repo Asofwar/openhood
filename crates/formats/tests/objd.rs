@@ -829,6 +829,24 @@ fn slot_mask_follows_the_versioned_catalog_tail() {
 }
 
 #[test]
+fn sound_fields_follow_the_mask_and_stay_out_of_the_key_table() {
+    let mut body = 0u32.to_le_bytes().to_vec();
+    placed_catalog_fields(&mut body, 0x21, 0, 1);
+    body.extend([0; 28 + 4 + 16 + 16 + 4]);
+    for word in ["xy", "z"] {
+        body.push((2 * word.len()) as u8);
+        body.extend(word.encode_utf16().flat_map(u16::to_be_bytes));
+    }
+    let fields = objd::sound_types(&keyed_resource(0x21, body.clone(), &[OBJK])).unwrap();
+    assert_eq!(
+        (fields.surface.as_str(), fields.source.as_str()),
+        ("xy", "z")
+    );
+    body.pop();
+    assert!(objd::sound_types(&keyed_resource(0x21, body, &[OBJK])).is_err());
+}
+
+#[test]
 fn slot_mask_cannot_walk_a_bad_shell_count_into_the_key_table() {
     let mut body = 0u32.to_le_bytes().to_vec();
     placed_catalog_fields(&mut body, 0x21, 0, 1);

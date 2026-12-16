@@ -217,7 +217,35 @@ pub fn catalog_blocks_water(data: &[u8]) -> Result<bool, Error> {
 /// The containment mask is serialized after optional cutout, shell and
 /// blueprint fields. Prefix-only queries do not need this part of the record.
 pub fn slot_placement_flags(data: &[u8]) -> Result<u32, Error> {
-    let (_, version, mut body) = catalog_parts(data, false)?;
+    placement_tail(data)?.1.word()
+}
+
+/// Object event suffixes after the placement mask. Pattern channels may
+/// replace the generic surface unless the product fixes it explicitly.
+#[derive(Debug, Eq, PartialEq)]
+pub struct SoundTypes {
+    pub surface: String,
+    pub source: String,
+    pub fixed: bool,
+}
+
+pub fn sound_types(data: &[u8]) -> Result<SoundTypes, Error> {
+    let (flags, mut body) = placement_tail(data)?;
+    body.skip(4)?;
+    Ok(SoundTypes {
+        surface: body.catalog_string()?,
+        source: body.catalog_string()?,
+        fixed: flags & (1 << 22) != 0,
+    })
+}
+
+/// Template references in a standalone object design.
+pub fn design_inputs(data: &[u8]) -> Result<Material, Error> {
+    parse_material(Reader(data))
+}
+
+fn placement_tail(data: &[u8]) -> Result<(u32, Reader<'_>), Error> {
+    let (product, version, mut body) = catalog_parts(data, false)?;
     body.skip(4)?; // cutout texture
     if version >= 0x17 {
         body.skip(12)?; // floor texture, storey and length
@@ -240,7 +268,7 @@ pub fn slot_placement_flags(data: &[u8]) -> Result<u32, Error> {
     if version >= 0x1f {
         body.skip(16)?;
     } // blueprint icon bounds
-    body.word()
+    Ok((product.object_flags, body))
 }
 
 fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {

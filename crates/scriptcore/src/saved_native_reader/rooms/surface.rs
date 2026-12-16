@@ -26,7 +26,7 @@ pub(crate) fn name(id: u64, position: [f32; 3]) -> *mut c_void {
     })
 }
 
-fn resolve(
+pub(in crate::saved_native_reader) fn resolve(
     reader: &mut Reader,
     package: &Package,
     id: u64,
