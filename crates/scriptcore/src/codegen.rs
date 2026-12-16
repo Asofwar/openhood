@@ -272,10 +272,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
-            // The retail steering radius export returns a literal zero without a component lookup.
             ("ScriptCore.RouteManager", "RouteManager_SetRoutingDisplayOption") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::route_display::set(_arg0, _arg1);"),
             ("ScriptCore.RouteManager", "RouteManager_GetRoutingDisplayOption") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::route_display::get(_arg0)"),
-            ("ScriptCore.RouteManager", "RouteManager_GetSteeringObjectRadius") => (Scalar("f32"), &[Scalar("u64")], "0.0_f32"),
             ("ScriptCore.Route", "Route_GetNumInterestPoints") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::with_route(_arg0, |r| r.interest_count()).unwrap_or(0)"),
             ("ScriptCore.Route", "Route_GetInterestPointAtIndex") => (AbiKind::Aggregate(64), &[Scalar("u32"), Scalar("u32")], "NativeAggregate64(crate::saved_native_reader::with_route(_arg0, |r| r.interest_point(_arg1)).unwrap_or([0; 64]))"),
             ("ScriptCore.Route", "Route_SetPathData") => (Void, &[Scalar("u32"), Pointer], "unsafe { crate::native::set_route_path_data(_arg0, _arg1) };"),
