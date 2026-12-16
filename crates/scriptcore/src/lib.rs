@@ -225,6 +225,8 @@ mod saved_menu_metadata;
 mod saved_native_payloads;
 #[cfg(any(native_stubs, test))]
 mod saved_native_reader;
+#[cfg(native_stubs)]
+pub(crate) use saved_native_reader::writer as native_writer;
 #[cfg(any(native_stubs, test))]
 mod saved_routes;
 #[cfg(any(native_stubs, test))]

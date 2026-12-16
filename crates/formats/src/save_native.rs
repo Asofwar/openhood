@@ -5,6 +5,8 @@ use thiserror::Error;
 
 pub mod route;
 pub mod sacs;
+/// Encoders for the native directory and its supported object bodies.
+pub mod write;
 
 /// Resource key of the saved world's native payload table.
 pub const NATIVE_PAYLOAD_KEY: Tgi = Tgi {
@@ -29,11 +31,17 @@ pub struct NativePayload<'a> {
 /// An indexed view of the native object bodies and resource keys.
 #[derive(Debug)]
 pub struct NativePayloads<'a> {
+    groups: &'a [u8],
     slots: Vec<Option<NativePayload<'a>>>,
     keys: &'a [u8],
 }
 
 impl<'a> NativePayloads<'a> {
+    /// Group stream preceding the NOBJ header, without the envelope.
+    pub fn groups(&self) -> &'a [u8] {
+        self.groups
+    }
+
     /// Returns the number of ordinal slots, including absent bodies.
     pub fn len(&self) -> usize {
         self.slots.len()
@@ -143,7 +151,11 @@ pub fn parse(bytes: &[u8]) -> Result<NativePayloads<'_>, Error> {
         end = start;
     }
     slots.reverse();
-    Ok(NativePayloads { slots, keys })
+    Ok(NativePayloads {
+        groups: &bytes[8..table_start],
+        slots,
+        keys,
+    })
 }
 
 fn word(bytes: &[u8], start: usize) -> Result<u32, Error> {

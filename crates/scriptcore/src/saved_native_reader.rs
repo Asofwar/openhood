@@ -37,6 +37,9 @@ const READER_TAG: u32 = 0x4100_0000;
 const READER_SLOT_MASK: u32 = 0x00ff_ffff;
 const SACS_ENTER_STATE: &str = "SACS_EnterStateImpl";
 
+#[cfg(native_stubs)]
+pub(crate) mod writer;
+
 // A fixture can unmount and replace the process-wide reader. Hold this
 // throughout the test, including gaps between successive mounts.
 #[cfg(test)]

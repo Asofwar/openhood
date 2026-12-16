@@ -78,6 +78,11 @@ pub(crate) struct PlanSnapshot {
 }
 
 impl SavedRoute {
+    #[cfg(native_stubs)]
+    pub(crate) fn persisted(&self) -> (&Route, Option<&Arc<RouteGoal>>) {
+        (&self.route, self.goal.as_ref())
+    }
+
     pub(crate) fn from_payloads(route: Route, goal: Option<Arc<RouteGoal>>) -> Self {
         Self {
             route,

@@ -570,6 +570,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(native_stubs)]
+    fn persisted_driver_includes_rebound_actors_and_replaced_parameters() -> Result<()> {
+        use oh_formats::save_native::{sacs, write, NativePayload};
+        let mut driver = fixture()?;
+        driver.set_actor(23, 925);
+        driver.set_param(11, 58);
+        let state = driver.persisted(|_| None).unwrap();
+        let bytes = write::driver(&state)?;
+        let read = sacs::parse_driver(NativePayload {
+            type_id: sacs::DRIVER_TYPE,
+            bytes: &bytes,
+        })?;
+        assert_eq!(read, state);
+        assert_eq!(read.actors[1].object, 925);
+        assert!(read.parameters.contains(&(11, 58)));
+        assert!(read.parameters.contains(&(15, 79)));
+        assert!(read.text_parameters.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn saved_driver_restores_actor_bindings_and_known_parameters() -> Result<()> {
         let mut driver = fixture()?;
         assert!(driver.has_actor(23));
