@@ -1226,6 +1226,8 @@ namespace OpenHood.Compat
                 "Simulator_CreateDnPExportFileImpl");
             AdjustStringReturns(module, "ScriptCore.Simulator", 2, "Simulator_CreateExportFileImpl");
             AdjustStringReturns(module, "ScriptCore.GameUtils", 2, "GameUtils_GetConfigStringValue");
+            AdjustStringReturns(module, "ScriptCore.SACS", 2, "SACS_GetParamNameImpl",
+                "SACS_GetParamStringImpl", "SACS_GetDebugStringImpl");
             AdjustStringReturns(module, "ScriptCore.GameUtils", 1, "GameUtils_GetGenericString",
                 "GameUtils_GetNativePath", "GameUtils_GetModFilesName");
             AdjustStringReturns(module, "ScriptCore.LoadSaveManager", 1, "LoadSaveManager_GetLoadSaveFileInfoID_Impl");

@@ -65,6 +65,14 @@ pub(crate) struct ActiveClip {
     pub mask: Option<Tgi>,
 }
 
+#[cfg(any(native_stubs, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Parameter {
+    Unopened,
+    Hash(u32),
+    Text(String),
+}
+
 /// Owned driver with independent live bindings and shared graph declarations.
 pub(crate) struct SavedDriver {
     actors: BTreeMap<u32, request::Playback>,
@@ -76,6 +84,7 @@ pub(crate) struct SavedDriver {
     owned_props: BTreeSet<u32>,
     mirrored: BTreeSet<u32>,
     parameters: BTreeMap<u32, u32>,
+    parameter_order: Vec<u32>,
     text_parameters: BTreeMap<u32, String>,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
@@ -96,15 +105,20 @@ impl SavedDriver {
         );
 
         let mut parameters = BTreeMap::new();
+        let mut parameter_order = Vec::new();
         for &(name, value) in &saved.parameters {
             if graph.parameters.contains_key(&name) {
-                parameters.insert(name, value);
+                if parameters.insert(name, value).is_none() {
+                    parameter_order.push(name);
+                }
             }
         }
         let mut text_parameters = BTreeMap::new();
         for (name, units) in &saved.text_parameters {
             if graph.parameters.contains_key(name) {
-                parameters.insert(*name, text_number(units)?);
+                if parameters.insert(*name, text_number(units)?).is_none() {
+                    parameter_order.push(*name);
+                }
                 text_parameters.insert(*name, clip_names::decode(units)?);
             }
         }
@@ -128,6 +142,7 @@ impl SavedDriver {
             graph,
             bindings,
             parameters,
+            parameter_order,
             text_parameters,
             event_queue: None,
             filters: Vec::new(),
@@ -166,6 +181,7 @@ impl SavedDriver {
             owned_props: BTreeSet::new(),
             mirrored: BTreeSet::new(),
             parameters: BTreeMap::new(),
+            parameter_order: Vec::new(),
             text_parameters: BTreeMap::new(),
             event_queue: None,
             filters: Vec::new(),
@@ -345,12 +361,43 @@ impl SavedDriver {
         retired
     }
 
+    fn open_parameter(&mut self, name: u32, value: u32) -> &mut u32 {
+        self.parameters.entry(name).or_insert_with(|| {
+            self.parameter_order.push(name);
+            value
+        })
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn parameter_name(&self, index: u32) -> Option<u32> {
+        self.parameter_order.get(index as usize).copied()
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn parameter_value(&self, hash: u32) -> Parameter {
+        let Some(&key) = self.parameters.get(&hash) else {
+            return Parameter::Unopened;
+        };
+        if let Some(value) = self.text_parameters.get(&hash) {
+            return Parameter::Text(value.clone());
+        }
+        Parameter::Hash(if key == 0 {
+            self.graph
+                .parameters
+                .get(&hash)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            key
+        })
+    }
+
     /// Reads a numeric parameter and materializes its declared slot as needed.
     pub(crate) fn param(&mut self, name: u32) -> u32 {
         let Some(&default) = self.graph.parameters.get(&name) else {
             return 0;
         };
-        let value = self.parameters.entry(name).or_insert(0);
+        let value = self.open_parameter(name, 0);
         match *value {
             0 => default,
             value => value,
@@ -360,7 +407,7 @@ impl SavedDriver {
     /// Updates a declared parameter, replacing its textual state.
     pub(crate) fn set_param(&mut self, name: u32, value: u32) {
         if self.graph.parameters.contains_key(&name) {
-            self.parameters.insert(name, value);
+            *self.open_parameter(name, value) = value;
             self.text_parameters.remove(&name);
             if let DriverSource::Saved(saved) = &mut self.source {
                 saved
@@ -979,6 +1026,21 @@ mod tests {
         assert!(old.upgrade().is_none());
         driver.attach_queue(None);
         assert!(!driver.queue_valid());
+        Ok(())
+    }
+
+    #[test]
+    fn parameter_read_order_survives_replacement_and_missing_slots() -> Result<()> {
+        let mut d = fixture()?;
+        let index = d.num_params();
+        assert_eq!(d.parameter_value(13), Parameter::Unopened);
+        d.set_param(13, 25);
+        d.set_param_text(13, Some(&[65]))?;
+        assert_eq!(d.parameter_name(index), Some(13));
+        assert_eq!(d.parameter_value(13), Parameter::Text(String::from("A")));
+        d.set_param(13, 0);
+        assert_eq!(d.parameter_value(13), Parameter::Hash(14));
+        assert_eq!(d.num_params(), index + 1);
         Ok(())
     }
 

@@ -13,6 +13,8 @@ pub(crate) mod acquire;
 pub(crate) mod composite;
 #[cfg(native_stubs)]
 pub(super) mod props;
+#[cfg(native_stubs)]
+pub(crate) mod strings;
 
 const REQUEST: &str = "SACS_RequestStateImpl";
 const ENSURE_ANIMATION: u32 = 0x200;

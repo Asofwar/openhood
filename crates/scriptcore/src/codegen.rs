@@ -662,6 +662,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.SACS", "SACS_GetParamNameImpl") => (Pointer, &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::sacs::strings::name(_arg0,_arg1)"),
+            ("ScriptCore.SACS", "SACS_GetParamStringImpl") => (Pointer, &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::sacs::strings::value(_arg0,_arg1)"),
+            ("ScriptCore.SACS", "SACS_GetDebugStringImpl") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::sacs::strings::debug(_arg0)"),
             ("ScriptCore.SACS", "SACS_SetClipInterruptibleImpl") => (Void, &[AbiKind::Aggregate(8), Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::component_queries::playback::set_interruptible(u64::from_le_bytes(_arg0.0), _arg1, _arg2 != 0)"),
             ("ScriptCore.SACS", "SACS_CanPauseImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::sacs::can_pause(_arg0, _arg1)"),
             ("ScriptCore.SACS", "SACS_PauseImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::sacs::pause(_arg0, _arg1, true)"),
