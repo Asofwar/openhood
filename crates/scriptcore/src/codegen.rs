@@ -275,6 +275,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Route", "Route_Split") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::edit_route_segment(_arg0, crate::saved_routes::paths::Edit::Split(_arg1))"),
+            ("ScriptCore.Route", "Route_AppendSegment") => (Scalar("u32"), &[Scalar("u32"), AbiKind::Aggregate(12)], "crate::saved_native_reader::edit_route_segment(_arg0, crate::saved_routes::paths::Edit::Append(crate::native::read_vector3(_arg1.0)))"),
+            ("ScriptCore.Route", "Route_Merge") => (Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::edit_route_segment(_arg0, crate::saved_routes::paths::Edit::Merge(_arg1, _arg2));"),
+            ("ScriptCore.Route", "Route_Truncate") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::edit_route_segment(_arg0, crate::saved_routes::paths::Edit::Truncate(_arg1));"),
+            ("ScriptCore.Route", "Route_Tesselate") => (Void, &[Scalar("u32"), Scalar("f32")], "crate::saved_native_reader::edit_route_segment(_arg0, crate::saved_routes::paths::Edit::Tessellate(_arg1));"),
             ("ScriptCore.Route", "Route_InsertCustomPathAtIndex") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Pointer, Scalar("i8"), Scalar("i8"), Scalar("u32")], "i8::from(crate::saved_native_reader::route_lists::custom(_arg0, _arg1, unsafe { crate::native::float_array(_arg2) }.flatten(), _arg3 != 0, _arg4 != 0, _arg5))"),
             ("ScriptCore.Route", "Route_InsertPortalSubPathAtIndex") => (Scalar("i32"), &[Scalar("u32"), Scalar("u32"), AbiKind::Aggregate(8)], "i32::from(crate::saved_native_reader::route_lists::portal(_arg0, _arg1, u64::from_le_bytes(_arg2.0)))"),
             ("ScriptCore.Route", "Route_InsertRouteSubPathsAtIndex") => (Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::route_lists::insert(_arg0, _arg1, _arg2);"),

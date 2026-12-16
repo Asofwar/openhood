@@ -163,10 +163,11 @@ impl RoutingPath {
             }
         }
         self.mark_end_groups();
+        self.interests.sort_by_key(|point| point.segment);
         self.nodes[index].segment
     }
 
-    fn mark_end_groups(&mut self) {
+    pub(crate) fn mark_end_groups(&mut self) {
         let mut current = self.nodes.last().map(|node| node.segment);
         let mut flags = 8;
         for node in self.nodes.iter_mut().rev() {

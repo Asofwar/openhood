@@ -7,6 +7,9 @@ use crate::{
 };
 use oh_world::native_objects::rotate_vector;
 
+mod edits;
+pub(crate) use edits::Edit;
+
 #[cfg(test)]
 mod tests;
 

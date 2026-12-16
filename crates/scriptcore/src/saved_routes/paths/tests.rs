@@ -43,6 +43,46 @@ fn route() -> SavedRoute {
 }
 
 #[test]
+fn editing_segment_groups_keeps_other_legs_and_existing_vertices() {
+    let mut r = route();
+    assert_eq!(r.edit_segment(Edit::Split(1)), 1);
+    assert_eq!(r.edit_segment(Edit::Split(1)), 1);
+    assert_eq!(r.edit_segment(Edit::Split(u32::MAX)), 0);
+    assert_eq!(r.num_segments(), 3);
+    assert_eq!(r.edit_segment(Edit::Append([3., 0., 4.])), 0);
+    assert_eq!(r.edit_segment(Edit::Append([3., 0., 9.])), 3);
+    assert_eq!(r.path_length(0), 11.);
+    assert_eq!(r.path_length(1), 6.);
+    r.edit_segment(Edit::Merge(0, 1));
+    assert_eq!(r.num_segments(), 3);
+    assert_eq!(r.num_nodes(), 4);
+    r.edit_segment(Edit::Truncate(1));
+    assert_eq!(r.num_segments(), 1);
+    assert_eq!(r.num_nodes(), 2);
+    assert_eq!(r.path_length(0), 4.);
+    r.edit_segment(Edit::Truncate(99));
+    assert_eq!(r.num_nodes(), 0);
+    assert_eq!(r.path_length(0), 0.);
+}
+
+#[test]
+fn tessellation_includes_the_limit_and_preserves_long_edges() {
+    let mut r = route();
+    r.edit_segment(Edit::Tessellate(4.));
+    let path = r.current_path().unwrap();
+    assert_eq!(path.nodes.len(), 3);
+    assert_eq!(path.nodes[0].segment, 0);
+    assert_eq!(path.nodes[1].segment, 1);
+    assert_eq!(path.nodes[2].segment, 2);
+    assert_eq!(path.nodes[1].flags & 12, 4);
+    assert_eq!(path.nodes[2].flags & 12, 8);
+    r.edit_segment(Edit::Tessellate(0.1));
+    assert_eq!(r.num_nodes(), 3);
+    assert_eq!(r.num_segments(), 3);
+    assert_eq!(r.path_length(0), 6.);
+}
+
+#[test]
 fn interest_queries_select_the_current_leg_and_pack_without_vector_padding() {
     let mut route = route();
     let point = InterestPoint {

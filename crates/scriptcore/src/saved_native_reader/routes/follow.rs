@@ -559,6 +559,16 @@ fn edit_paths(handle: u32, action: impl FnOnce(&mut crate::saved_routes::SavedRo
     }
 }
 
+pub(crate) fn edit_route_segment(handle: u32, edit: crate::saved_routes::paths::Edit) -> u32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    update_path(reader, handle, |route| route.edit_segment(edit)).unwrap_or(0)
+}
+
 pub(crate) fn set_path_data(handle: u32, hash: u32, owner: [u32; 2], point: [f32; 3]) {
     edit_paths(handle, |route| route.set_path_data(hash, owner, point));
 }
