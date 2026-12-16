@@ -98,6 +98,11 @@ impl RoomMarkers {
         None
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn remove_lot(&mut self, lot: u64) {
+        self.lots.retain(|(_, owner), _| *owner != lot);
+    }
+
     /// Reports whether a clear could succeed on the original seed map without a resolved lot.
     pub(crate) fn clear_needs_location(&self, kind: u32, object: u64, lot_known: bool) -> bool {
         self.unresolved.contains(&(kind, object))

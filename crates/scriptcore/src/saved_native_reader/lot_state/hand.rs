@@ -89,12 +89,12 @@ pub(crate) fn show(visible: bool) -> bool {
 }
 
 /// Tool shutdown has already cleared the active slot.
-pub(crate) fn release() {
-    if let Ok(mut readers) = READERS.lock() {
-        if let Some(reader) = readers.active.as_mut() {
-            reader.hand = Hand::default();
-        }
-    }
+pub(crate) fn release() -> u64 {
+    READERS
+        .lock()
+        .ok()
+        .and_then(|mut readers| Some(std::mem::take(&mut readers.active.as_mut()?.hand).owner))
+        .unwrap_or_default()
 }
 
 pub(crate) fn replace(old: u64, new: u64) {

@@ -266,6 +266,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     presentation: world_weather::State,
     #[cfg(native_stubs)]
+    worth_products: lot_state::worth::Products,
+    #[cfg(native_stubs)]
     discovery: crate::route_search::swim::Discovery,
     #[cfg(native_stubs)]
     map_tag_lots: HashMap<u64, map_tag::Bounds>,
@@ -784,6 +786,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             presentation: Default::default(),
             #[cfg(native_stubs)]
+            worth_products: Default::default(),
+            #[cfg(native_stubs)]
             discovery: Default::default(),
             #[cfg(native_stubs)]
             map_tag_lots: HashMap::new(),
@@ -1032,6 +1036,8 @@ pub(super) fn set_play_mode(mode: crate::user_tools::PlayMode) {
     if !reader.play_mode.select(mode, has_view) {
         record_unimplemented_in(reader, crate::user_tools::GENERIC);
     }
+    drop(readers);
+    lot_state::modes::refresh_entrance();
 }
 
 #[cfg(native_stubs)]
@@ -4892,8 +4898,12 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
         return;
     }
 
-    // A changed kind 2 list must reach the scene. A changed kind 3 list only
-    // updates the lot's view mode and the room overlays drawn for it.
+    // Public-room seeds select apartment valuation and building restrictions.
+    let public_lot = if kind == 3 {
+        reader.locations.get(&guid).map(|p| p.lot)
+    } else {
+        None
+    };
     let changed_entry = (kind == 2).then_some("World_RoomMarkerRoomsChanged");
     let unsupported = if !crate::room_markers::MODELLED_KINDS.contains(&kind) {
         Some(if set {
@@ -4934,6 +4944,9 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
         }
         unresolved.then_some("World_ClearRoomMarkerSeed")
     };
+    if let Some(lot) = public_lot {
+        lot_state::worth::invalidate(reader, lot);
+    }
     if let Some(entry_point) = unsupported {
         let count = reader.unimplemented.entry(entry_point).or_default();
         *count = count.saturating_add(1);

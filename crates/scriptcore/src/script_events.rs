@@ -52,7 +52,6 @@ pub(crate) fn delegate(id: u32, callback: *mut c_void) {
 
 /// Managed queries may call back into the simulation. No reader or world
 /// lock may be held across this boundary.
-#[allow(dead_code)]
 pub(crate) fn depreciated_value(guid: u64) -> Option<i32> {
     let (_, query) = HANDLERS.get()?;
     let mut value = 0;

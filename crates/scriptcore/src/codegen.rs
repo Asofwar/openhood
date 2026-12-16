@@ -755,6 +755,15 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_EnableBuyDebugModeImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::lot_state::modes::buy_debug(_arg0)"),
+            ("ScriptCore.World", "World_EnableInGameAdsImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::lot_state::modes::ads(_arg0)"),
+            ("ScriptCore.World", "World_SetTestingCheatsEnabledImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::lot_state::modes::testing(_arg0)"),
+            ("ScriptCore.World", "World_RestrictBuildBuyInBuildingsImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::lot_state::modes::restrict(_arg0)"),
+            ("ScriptCore.World", "World_ExportInfoImpl") => (Void, &[], "crate::saved_native_reader::lot_state::modes::export_info()"),
+            ("ScriptCore.World", "World_GetLotWorth") => (Scalar("i32"), &[Scalar("u64")], "crate::saved_native_reader::lot_state::worth::get(_arg0, true)"),
+            ("ScriptCore.World", "World_GetUnfurnishedLotWorth") => (Scalar("i32"), &[Scalar("u64")], "crate::saved_native_reader::lot_state::worth::get(_arg0, false)"),
+            ("ScriptCore.World", "World_StaysAfterEvictImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::lot_state::worth::stays(_arg0))"),
+            ("ScriptCore.World", "World_IsLiveDraggingEnabledImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::lot_state::worth::live_drag(_arg0))"),
             ("ScriptCore.World", "World_BulldozeLotImpl") => (Void, &[Scalar("u64"), Scalar("i8"), Scalar("i8")], "crate::saved_native_reader::rooms::demolition::bulldoze(_arg0, _arg1 != 0, _arg2 != 0)"),
             ("ScriptCore.World", "World_LotIsEmptyImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::rooms::demolition::empty(_arg0))"),
             ("ScriptCore.World", "World_DoorLockStateChangedImpl") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::rooms::changes::door_lock(_arg0, _arg1 as u8 != 0)"),

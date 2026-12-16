@@ -34,15 +34,28 @@ pub fn preset_section(kind: u32) -> Option<u32> {
 }
 
 pub fn product(kind: u32, data: &[u8]) -> Result<Object, Error> {
-    read(kind, data, None)
+    read(kind, data, None, None)
 }
 pub fn presets_xml(kind: u32, data: &[u8]) -> Result<Vec<PresetXml>, Error> {
     let mut designs = Vec::new();
-    read(kind, data, Some(&mut designs))?;
+    read(kind, data, Some(&mut designs), None)?;
     Ok(designs)
 }
 
-fn read(kind: u32, data: &[u8], mut designs: Option<&mut Vec<PresetXml>>) -> Result<Object, Error> {
+/// The segment OBJD is the first of three object links in a fence product.
+/// Old catalogs store the key inline instead of an index into the key table.
+pub fn fence_segment(data: &[u8]) -> Result<(Option<oh_dbpf::Tgi>, Object), Error> {
+    let mut link = None;
+    let product = read(FENCE, data, None, Some(&mut link))?;
+    Ok((link, product))
+}
+
+fn read(
+    kind: u32,
+    data: &[u8],
+    mut designs: Option<&mut Vec<PresetXml>>,
+    segment: Option<&mut Option<oh_dbpf::Tgi>>,
+) -> Result<Object, Error> {
     let mut src = Reader(data);
     let version = src.word()?;
     let table_from = match kind {
@@ -110,7 +123,23 @@ fn read(kind: u32, data: &[u8], mut designs: Option<&mut Vec<PresetXml>>) -> Res
             fields.subcategory = body.word()?;
         }
         FENCE => {
-            body.skip(if version < 5 { 48 } else { 12 })?;
+            if let Some(link) = segment {
+                *link = if version < 5 {
+                    let key = oh_dbpf::Tgi {
+                        type_id: body.word()?,
+                        group: body.word()?,
+                        instance: body.long()?,
+                    };
+                    body.skip(32)?;
+                    (key.type_id != 0).then_some(key)
+                } else {
+                    let key = lookup(&keys, body.count()?)?;
+                    body.skip(8)?;
+                    key
+                };
+            } else {
+                body.skip(if version < 5 { 48 } else { 12 })?;
+            }
             body.skip(4 + usize::from(version >= 6) + usize::from(version >= 9))?;
             let extra = if version >= 10 {
                 body.skip(1 + 16)?;
@@ -177,6 +206,22 @@ mod tests {
         }
         let fields = product(FIREPLACE, &data).unwrap().build.unwrap();
         assert_eq!(fields.fireplace_object.unwrap().instance, 12);
+    }
+    #[test]
+    fn a_fence_segment_uses_the_serialized_index() {
+        let mut body = prefix();
+        body.extend(1u32.to_le_bytes());
+        body.extend([0; 12]);
+        let mut record = keyed(body, 5);
+        record[8..12].copy_from_slice(&36u32.to_le_bytes());
+        record.truncate(record.len() - 4);
+        record.extend(2u32.to_le_bytes());
+        for id in [11u64, 22] {
+            record.extend(types::OBJD.to_le_bytes());
+            record.extend(1u32.to_le_bytes());
+            record.extend(id.to_le_bytes());
+        }
+        assert_eq!(fence_segment(&record).unwrap().0.unwrap().instance, 22);
     }
     #[test]
     fn deck_kind_precedes_designs_and_subcategory_follows_geometry() {

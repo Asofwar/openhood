@@ -5,7 +5,9 @@ use crate::save_handles::LotKind;
 pub(crate) mod hand;
 pub(crate) mod houseboat;
 pub(crate) mod land;
+pub(crate) mod modes;
 pub(crate) mod tuning;
+pub(crate) mod worth;
 
 #[derive(Default)]
 pub(super) struct Lot {
@@ -18,6 +20,8 @@ pub(super) struct Lot {
     // Separate invalidation for ordinary structures, ordinary contents
     // and the two matching sets of apartment totals.
     worth_dirty: [bool; 4],
+    worth: worth::Cache,
+    entrance_effects: [u64; 2],
     build_revision: u64,
 }
 
@@ -190,7 +194,13 @@ fn subtype(kind: &mut LotKind, class: u32, value: u32) {
 }
 
 pub(crate) fn set_class(id: u64, class: u32) {
-    let _ = with_kind(id, "World_SetLotType", |kind, _, _| classify(kind, class));
+    let _ = with_kind(id, "World_SetLotType", |kind, dirty, revision| {
+        if kind.class != class {
+            classify(kind, class);
+            dirty.fill(true);
+            *revision = revision.wrapping_add(1);
+        }
+    });
 }
 
 pub(crate) fn set_subtype(id: u64, class: u32, value: u32) {
@@ -217,7 +227,7 @@ pub(crate) fn set_build_buy(id: u64, enabled: bool) {
 }
 
 pub(crate) fn mark_worth_dirty(id: u64) {
-    change(id, |lot| lot.worth_dirty.fill(true));
+    change(id, worth::dirty);
 }
 
 #[cfg(test)]

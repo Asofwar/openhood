@@ -204,6 +204,11 @@ fn resolve(key: Tgi) -> Result<Option<Product>> {
     }
 }
 
+/// Query a product by either catalog key, without retaining a managed handle.
+pub(crate) fn object_entry(key: Tgi) -> Option<Arc<objd::Object>> {
+    resolve(key).ok().flatten().map(|entry| entry.object)
+}
+
 pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32 {
     let key = Tgi {
         type_id,

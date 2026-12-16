@@ -31,7 +31,7 @@ fn rate(bytes: &[u8]) -> Option<f32> {
     result
 }
 
-fn installed_rate() -> f32 {
+pub(super) fn installed_rate() -> f32 {
     static RATE: OnceLock<f32> = OnceLock::new();
     if let Some(&price) = RATE.get() {
         return price;
@@ -43,7 +43,7 @@ fn installed_rate() -> f32 {
     *RATE.get_or_init(|| data.as_deref().and_then(rate).unwrap_or(1.0))
 }
 
-fn value([width, depth]: [u32; 2], price: f32) -> i32 {
+pub(super) fn value([width, depth]: [u32; 2], price: f32) -> i32 {
     let area = width.wrapping_mul(depth) as i32;
     let rounded = (area as f32 * price).round_ties_even();
     // FISTP stores the integer indefinite value on an invalid conversion.
