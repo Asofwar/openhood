@@ -123,6 +123,8 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustStringReturns(module, "ScriptCore.DataFactory", 1, "DataFactory_GetDataClassNameImpl",
+                    "DataFactory_GetDataClassAssemblyNameImpl", "DataFactory_GetXMLStringFromPrototypeResourceImpl");
                 // The installed declaration supplies the managed UInt32 element type
                 // but leaves the SafeArray subtype unspecified.
                 AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectHairColorsImpl", 4, 3,
@@ -884,7 +886,8 @@ namespace OpenHood.Compat
                 var variant = result.MarshalInfo as CustomMarshalInfo;
                 if (method.ReturnType.MetadataType != MetadataType.String || method.Parameters.Count > maxParameters
                     || variant == null || variant.ManagedType == null
-                    || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
+                    || variant.ManagedType.FullName != (typeName == "ScriptCore.DataFactory"
+                        ? "ScriptCore.StringFromAnsiPtrMarshaler" : "ScriptCore.StringFromVariantMarshaler"))
                     throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
 
                 result.MarshalInfo = new MarshalInfo(NativeType.LPWStr);

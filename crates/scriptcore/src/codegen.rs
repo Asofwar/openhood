@@ -329,6 +329,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DataFactory", "DataFactory_GetPrototypeResourceImpl") => (Pointer, &[Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::data_factory::prototype(_arg0,_arg1,_arg2)"),
+            ("ScriptCore.DataFactory", "DataFactory_GetDataClassResourceImpl") => (Pointer, &[Pointer], "crate::data_factory::data_class(_arg0)"),
+            ("ScriptCore.DataFactory", "DataFactory_ReleasePrototypeResourceImpl") => (Void, &[Pointer], "crate::data_factory::release(_arg0,true);"),
+            ("ScriptCore.DataFactory", "DataFactory_ReleaseDataClassResourceImpl") => (Void, &[Pointer], "crate::data_factory::release(_arg0,false);"),
+            ("ScriptCore.DataFactory", "DataFactory_GetDataClassNameImpl") => (Pointer, &[Pointer], "crate::data_factory::name(_arg0,false)"),
+            ("ScriptCore.DataFactory", "DataFactory_GetDataClassAssemblyNameImpl") => (Pointer, &[Pointer], "crate::data_factory::name(_arg0,true)"),
+            ("ScriptCore.DataFactory", "DataFactory_GetXMLStringFromPrototypeResourceImpl") => (Pointer, &[Pointer], "crate::data_factory::xml(_arg0)"),
             ("ScriptCore.CacheManager", "CacheManager_IsCachingAllowed") => (Scalar("i8"), &[AbiKind::WideString], "crate::database_cache::allowed(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
             ("ScriptCore.CacheManager", "CacheManager_ReadDatabaseChecksum") => (Scalar("i8"), &[AbiKind::WideString, Pointer, Pointer, Pointer], "unsafe { crate::database_cache::checksum(crate::native::read_string(_arg0,usize::MAX),_arg1,_arg2,_arg3) }"),
             ("ScriptCore.CacheManager", "CacheManager_ReadCachedData") => (Scalar("i8"), &[AbiKind::WideString, Pointer], "unsafe { crate::database_cache::read_array(crate::native::read_string(_arg0,usize::MAX),_arg1) }"),
