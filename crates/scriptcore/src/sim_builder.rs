@@ -11,6 +11,7 @@ pub(crate) mod apply_preset;
 pub(crate) mod blends;
 pub(crate) mod cache;
 mod hair;
+pub(crate) mod part_cache;
 pub(crate) mod parts;
 
 pub(crate) use hair::legacy_outfit_colors;
@@ -37,6 +38,7 @@ struct Builder {
     fur_map: [u8; 16],
     facial_blends: VecDeque<blends::Weight>,
     parts: Vec<parts::Part>,
+    part_cache: Option<part_cache::Cache>,
     material_seed: u32,
     object_id: u64,
     dirty: u32,

@@ -53,6 +53,14 @@ pub struct CharacterRequest {
 }
 
 impl CharacterRequest {
+    /// True while at least one part has not yet reached a terminal state.
+    /// A failed load is complete even when it will yield a scene issue.
+    pub fn is_pending(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|(_, part)| matches!(part.state(), AssetState::Loading))
+    }
+
     /// Combines decoded parts once all requests finish. Polling never blocks on a decoder.
     pub fn scene(&self) -> Option<CharacterScene> {
         let mut candidates = Vec::new();

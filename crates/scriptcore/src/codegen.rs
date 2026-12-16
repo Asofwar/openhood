@@ -299,6 +299,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderCachePartImpl") => (Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(16)], "i8::from(crate::sim_builder::part_cache::cache(_arg0, _arg1.0))"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderUncachePartImpl") => (Void, &[Scalar("u32"), AbiKind::Aggregate(16)], "crate::sim_builder::part_cache::uncache(_arg0, _arg1.0);"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetPartCompositorImpl") => (Void, &[Scalar("u32"), AbiKind::Aggregate(16), Scalar("u32"), Scalar("i8"), Scalar("u32"), Pointer, Pointer], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg5, |data| crate::sim_builder::apply_preset::set_compositor(_arg0, _arg1.0, _arg2, _arg3 != 0, _arg4, data)) };"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetPatternKeyImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), AbiKind::Aggregate(16), Scalar("u32"), Pointer], "NativeAggregate16(crate::sim_builder::apply_preset::pattern_key(_arg0, _arg1.0, _arg2))"),
             ("ScriptCore.CASUtils", "CASUtils_CompareCompositeTattooPresets") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "i8::from(crate::tattoo::compare(unsafe { crate::native::read_string(_arg0, usize::MAX) }, unsafe { crate::native::read_string(_arg1, usize::MAX) }))"),
