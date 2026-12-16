@@ -16,6 +16,7 @@ mod extents;
 mod neighbours;
 mod overlap;
 pub(crate) mod pair;
+pub(crate) mod social;
 pub(crate) use neighbours::overlapping_objects;
 
 pub(crate) fn instances<'a>(

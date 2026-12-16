@@ -165,6 +165,14 @@ pub(in crate::saved_native_reader) fn level_pose(reader: &mut Reader, guid: u64)
     apply(reader, guid, Edit::Level(levelled(current)?))
 }
 
+pub(in crate::saved_native_reader) fn place_pose(
+    reader: &mut Reader,
+    guid: u64,
+    pose: NativeTransform,
+) -> Option<()> {
+    apply(reader, guid, Edit::Matrix(pose))
+}
+
 pub(crate) fn set_object_transform(guid: u64, bytes: [u8; 64]) {
     let Ok(mut readers) = READERS.lock() else {
         return;
@@ -172,7 +180,7 @@ pub(crate) fn set_object_transform(guid: u64, bytes: [u8; 64]) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    if apply(reader, guid, Edit::Matrix(matrix(bytes))).is_none() {
+    if place_pose(reader, guid, matrix(bytes)).is_none() {
         record_unimplemented_in(reader, "Objects_SetTransform");
     }
 }

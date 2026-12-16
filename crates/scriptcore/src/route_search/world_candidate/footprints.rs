@@ -118,6 +118,63 @@ impl<'a> Footprint<'a> {
 }
 
 impl SavedSearchWorld<'_> {
+    /// Social jigs use a two-metre neighbourhood of the transformed slot
+    /// midpoint. Retain the level and the candidate handles until the next probe.
+    #[cfg(native_stubs)]
+    pub(crate) fn social_neighbours(&self, at: [f32; 3]) -> Result<Vec<u64>, Unsupported> {
+        let Some(view) = self.lot_containing(at[0], at[2])? else {
+            return Ok(Vec::new());
+        };
+        let level = view.point_level(at)?;
+        self.lot_footprints_at(
+            view.id,
+            &RoutePoint::at(at, level),
+            2.,
+            true,
+            &query_cache(0x100, 0),
+        )
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn social_room(&self, at: [f32; 3]) -> Result<u16, Unsupported> {
+        let Some(view) = self.lot_containing(at[0], at[2])? else {
+            return Ok(0);
+        };
+        let p = view.local(at);
+        let level = view.floor_level(p)?;
+        let region = self.grids(view.id)?.region(0, [p.x, p.z], level)?;
+        Ok(if region == u16::MAX { 0 } else { region })
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn social_collision(
+        &self,
+        owner: u64,
+        nearby: &[u64],
+        outline: &[[f32; 2]],
+    ) -> Result<bool, Unsupported> {
+        use crate::route_search::planner::world_grid::{bounds, overlap};
+        let Some(area) = bounds(outline) else {
+            return Ok(false);
+        };
+        for &id in nearby {
+            let hit = self.footprint(id)?;
+            if hit.owner()? == owner {
+                continue;
+            }
+            for part in 0..hit.parts()? {
+                if hit
+                    .contours(part)?
+                    .iter()
+                    .any(|p| bounds(p).is_some_and(|b| overlap(outline, area, p, b)))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Placement tests the centre against the lot's routing map only.
     #[cfg(native_stubs)]
     pub(crate) fn placement_centre_clear(

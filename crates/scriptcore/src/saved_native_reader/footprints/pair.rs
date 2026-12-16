@@ -26,7 +26,10 @@ enum Decision {
     Script([[f32; 4]; 4]),
 }
 
-fn state(reader: &Reader, id: u64) -> Result<Option<Cow<'_, FootprintState>>, Unsupported> {
+pub(super) fn state(
+    reader: &Reader,
+    id: u64,
+) -> Result<Option<Cow<'_, FootprintState>>, Unsupported> {
     let read = match reader.footprints.get(&id) {
         None => return Ok(None),
         Some(ObjectFootprint::Unavailable) => return Err(Unsupported),
