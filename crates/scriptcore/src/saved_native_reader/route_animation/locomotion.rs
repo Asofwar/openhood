@@ -282,6 +282,10 @@ fn table() -> Result<&'static Arc<Table>, Unsupported> {
         .map_err(|_| Unsupported)
 }
 
+pub(super) fn can_transition(from: u32, to: u32, mask: u32) -> Result<bool, Unsupported> {
+    Ok(table()?.connects(from, to, mask))
+}
+
 pub(super) fn minimum_distance(spec: [u32; 4]) -> Result<f32, Unsupported> {
     table()?.minimum_distance(spec, clip_speed::motion)
 }

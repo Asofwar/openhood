@@ -153,6 +153,13 @@ pub(super) fn decode_spec(spec: [u8; 16]) -> [u32; 4] {
     })
 }
 
+pub(crate) fn can_transition_walkstyle(from: u32, to: u32, mask: u32) -> bool {
+    locomotion::can_transition(from, to, mask).unwrap_or_else(|_| {
+        super::record_unimplemented("RouteManager_CanTransitionWalkstyle");
+        false
+    })
+}
+
 /// This query does not need an active route or mutate the current body.
 pub(crate) fn minimum_locomotion_distance(owner: u64, spec: [u8; 16]) -> f32 {
     let has_animation = super::READERS.lock().is_ok_and(|readers| {
