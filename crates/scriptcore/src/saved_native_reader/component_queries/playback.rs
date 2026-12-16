@@ -67,6 +67,16 @@ pub(crate) fn dispatch_finished(guid: u64) -> bool {
     }
 }
 
+/// A sequence stores the bit on the currently running node and on the
+/// last queued node. Setting it on an empty priority cannot affect future clips.
+pub(crate) fn set_interruptible(object: u64, priority: u32, enabled: bool) {
+    let _ = with_components(object, |c| {
+        if let Some(animation) = c.animation_mut() {
+            animation.mark_interruptible(priority, enabled);
+        }
+    });
+}
+
 pub(crate) fn play_animation(guid: u64, priority: u32, key: [u8; 16], speed: f32, yielding: bool) {
     let known = with_components(guid, |components| {
         let Some(tracks) = components.animation_mut() else {
@@ -148,6 +158,7 @@ struct Actor {
     seconds: f32,
     looping: bool,
     notify: bool,
+    interruptible: bool,
     procedural: Option<procedural::Motion>,
 }
 
@@ -163,6 +174,7 @@ impl Actor {
             seconds: 0.,
             looping,
             notify,
+            interruptible: true,
             procedural: None,
         })
     }
@@ -196,6 +208,7 @@ struct Track {
     // The SACS actor holds only a weak reference. Finishing or replacing
     // a clip releases its own waiter, including same-key replacements.
     sacs: Option<Arc<ActiveClip>>,
+    next_sacs: Option<Arc<ActiveClip>>,
 }
 
 impl Track {
@@ -313,6 +326,7 @@ impl AnimationTracks {
             if let Some(current) = &mut track.current {
                 current.looping = false;
             }
+            track.next_sacs = None;
             if let Some(previous) = track.next.replace(actor) {
                 self.playback.finished += usize::from(previous.notify);
             }
@@ -347,31 +361,59 @@ impl AnimationTracks {
         replace_sample(&mut self.samples, &mut self.occupied, priority, None);
     }
 
-    pub(super) fn start_sacs(
-        &mut self,
-        key: Tgi,
-        priority: u32,
-        speed: f32,
-        ticket: Arc<ActiveClip>,
-    ) -> bool {
-        // A looping JAZZ state selects another node after this clip
-        // completes. The individual controller plays through once.
-        if !self.start(key, priority, speed, false) {
-            return false;
+    fn mark_interruptible(&mut self, priority: u32, enabled: bool) {
+        if let Some(track) = self.playback.tracks.get_mut(&priority) {
+            for node in track.current.iter_mut().chain(&mut track.next) {
+                node.interruptible = enabled;
+            }
         }
-        let Some(track) = self.playback.tracks.get_mut(&priority) else {
-            return false;
-        };
+    }
+
+    fn queue_sacs(&mut self, priority: u32, actor: Actor, flags: u32, ticket: Arc<ActiveClip>) {
+        if let Some(track) = self.playback.tracks.get_mut(&priority) {
+            if flags & 1 != 0 && track.current.as_ref().is_some_and(|a| !a.interruptible) {
+                if let Some(previous) = track.next.replace(actor) {
+                    self.playback.finished += usize::from(previous.notify);
+                }
+                track.next_sacs = Some(ticket);
+                return;
+            }
+        }
+        let key = actor.contributes();
+        self.replace(priority, Some(actor), key);
+        if let Some(track) = self.playback.tracks.get_mut(&priority) {
+            Self::apply_mask(&mut self.samples, priority, &ticket);
+            track.sacs = Some(ticket);
+        }
+    }
+
+    fn apply_mask(samples: &mut Arc<[SimSampleV1]>, priority: u32, ticket: &ActiveClip) {
         if let Some(mask) = ticket.mask {
-            if let Some(sample) = Arc::make_mut(&mut self.samples)
+            if let Some(sample) = Arc::make_mut(samples)
                 .iter_mut()
                 .find(|s| s.priority == priority)
             {
                 sample.mask = mask.into();
             }
         }
-        track.sacs = Some(ticket);
-        true
+    }
+
+    pub(super) fn start_sacs(
+        &mut self,
+        key: Tgi,
+        priority: u32,
+        speed: f32,
+        flags: u32,
+        ticket: Arc<ActiveClip>,
+    ) -> bool {
+        // A looping JAZZ state selects another node after this clip
+        // completes. The individual controller plays through once.
+        let Ok(actor) = Actor::load(key, speed, false, false) else {
+            return false;
+        };
+        let resolved = actor.duration.is_some();
+        self.queue_sacs(priority, actor, flags, ticket);
+        resolved
     }
 
     pub(in crate::saved_native_reader) fn cancel_playback(&mut self) {
@@ -438,6 +480,10 @@ impl AnimationTracks {
                     next.contributes(),
                 );
                 track.current = Some(next);
+                track.sacs = track.next_sacs.take();
+                if let Some(ticket) = &track.sacs {
+                    Self::apply_mask(&mut self.samples, priority, ticket);
+                }
             }
             let Some(actor) = &mut track.current else {
                 continue;

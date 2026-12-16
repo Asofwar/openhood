@@ -329,6 +329,7 @@ mod tests {
                 seconds: 0.,
                 looping: false,
                 notify: false,
+                interruptible: true,
                 procedural: None,
             }),
         }

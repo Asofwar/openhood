@@ -209,9 +209,10 @@ impl SavedComponents {
                 priority,
                 speed,
                 ticket,
+                flags,
                 ..
             } => {
-                return tracks.start_sacs(clip, priority, speed, ticket);
+                return tracks.start_sacs(clip, priority, speed, flags, ticket);
             }
         }
         true
