@@ -174,6 +174,9 @@ fn paths(folder: &str, ext: &str) -> Vec<PathBuf> {
         };
         for item in entries.flatten() {
             let path = item.path();
+            if super::disk::removed(folder, &item.file_name()) {
+                continue;
+            }
             if path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case(ext))

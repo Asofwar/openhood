@@ -18,7 +18,7 @@ use crate::resources::{task_string, PRODUCT_PACKS};
 const SEPARATOR: u16 = 0x1a;
 const INSTALLED_LIBRARY: &str = "GameData/Shared/NonPackaged/Library";
 
-struct Source {
+pub(super) struct Source {
     path: PathBuf,
     product: Option<u32>,
 }
@@ -80,6 +80,9 @@ fn enumerate(sources: &[Source]) -> Vec<Entry> {
         };
         for file in files.flatten() {
             let path = file.path();
+            if source.product.is_none() && super::disk::removed("Library", &file.file_name()) {
+                continue;
+            }
             if !path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("package"))
@@ -153,23 +156,107 @@ fn hidden_names(bytes: &[u8]) -> BTreeSet<Vec<u16>> {
     names
 }
 
-static HIDDEN: LazyLock<BTreeSet<Vec<u16>>> = LazyLock::new(|| {
-    configured("OPENHOOD_USER_DIR")
-        .and_then(|p| std::fs::read(p.join("HiddenPackages.ini")).ok())
-        .map_or_else(BTreeSet::new, |bytes| hidden_names(&bytes))
+static HIDDEN: LazyLock<RwLock<BTreeSet<Vec<u16>>>> = LazyLock::new(|| {
+    RwLock::new(
+        super::disk::file("", OsStr::new("HiddenPackages.ini"))
+            .and_then(|p| std::fs::read(p).ok())
+            .map_or_else(BTreeSet::new, |bytes| hidden_names(&bytes)),
+    )
 });
 
-fn installed() -> Vec<Entry> {
-    enumerate(&libraries(
+fn hidden() -> std::sync::RwLockReadGuard<'static, BTreeSet<Vec<u16>>> {
+    HIDDEN.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn store_hidden(names: &BTreeSet<Vec<u16>>) {
+    let mut text = vec![0xfeffu16];
+    text.extend("[HiddenPackages]\r\n".encode_utf16());
+    for name in names {
+        if name.iter().any(|v| matches!(v, 0 | 10 | 13 | 61)) {
+            continue;
+        }
+        text.extend_from_slice(name);
+        text.extend("=1\r\n".encode_utf16());
+    }
+    let bytes = text
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    if let Err(e) = super::disk::write("", OsStr::new("HiddenPackages.ini"), &bytes) {
+        eprintln!("Cannot persist hidden package names: {e}");
+    }
+}
+
+pub(crate) fn hide(name: Option<Vec<u16>>) -> i32 {
+    let Some(name) = name else { return 0 };
+    let entries = ENTRIES.read().unwrap_or_else(PoisonError::into_inner);
+    if !entries
+        .iter()
+        .any(|entry| entry.info.name == name && entry.info.download_type & 7 == 0)
+    {
+        return 0;
+    }
+    let mut hidden = HIDDEN.write().unwrap_or_else(PoisonError::into_inner);
+    hidden.insert(name);
+    store_hidden(&hidden);
+    1
+}
+
+pub(crate) fn unhide_all() -> i32 {
+    let mut hidden = HIDDEN.write().unwrap_or_else(PoisonError::into_inner);
+    hidden.clear();
+    store_hidden(&hidden);
+    1
+}
+
+pub(crate) fn delete(name: Option<OsString>) -> i32 {
+    let Some(name) = name else { return 0 };
+    if !Path::new(&name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("package"))
+    {
+        return 0;
+    }
+    let mut entries = ENTRIES.write().unwrap_or_else(PoisonError::into_inner);
+    if !super::disk::remove("Library", &name) {
+        return 0;
+    }
+    let units: Vec<_> = name.encode_wide().collect();
+    entries.retain(|e| e.info.name != units);
+    let mut registry = super::packages::REGISTRY
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    registry
+        .imports
+        .retain(|_, (path, _)| path.file_name() != Some(name.as_os_str()));
+    1
+}
+
+pub(super) fn sources() -> Vec<Source> {
+    let mut items = libraries(
         configured("OPENHOOD_GAME_DIR").as_deref(),
         configured("OPENHOOD_USER_DIR").as_deref(),
-    ))
+    );
+    if let Some(root) = super::source::overlay() {
+        items.insert(
+            0,
+            Source {
+                path: root.join("Library"),
+                product: None,
+            },
+        );
+    }
+    items
+}
+
+fn installed() -> Vec<Entry> {
+    enumerate(&sources())
 }
 
 static ENTRIES: LazyLock<RwLock<Vec<Entry>>> = LazyLock::new(|| RwLock::new(installed()));
 
 pub(crate) fn has_hidden() -> bool {
-    !HIDDEN.is_empty()
+    !hidden().is_empty()
 }
 
 pub(crate) fn refresh() {
@@ -211,7 +298,7 @@ fn result(units: &[u16]) -> *mut c_void {
 
 pub(crate) fn list() -> *mut c_void {
     let entries = ENTRIES.read().unwrap_or_else(PoisonError::into_inner);
-    result(&descriptions(&entries, &HIDDEN))
+    result(&descriptions(&entries, &hidden()))
 }
 
 pub(crate) fn info(name: Option<OsString>) -> *mut c_void {
@@ -334,7 +421,8 @@ mod tests {
         let entries = enumerate(&sources);
         assert!(!entries.is_empty());
         assert_eq!(entries.len(), files.len());
-        let text = descriptions(&entries, &HIDDEN);
+        let names = hidden();
+        let text = descriptions(&entries, &names);
         let mut visible = 0;
         for record in text.split(|&c| c == SEPARATOR).filter(|r| !r.is_empty()) {
             use std::os::windows::ffi::OsStringExt;
@@ -346,7 +434,7 @@ mod tests {
         assert_eq!(
             entries
                 .iter()
-                .filter(|e| !HIDDEN.contains(&e.info.name))
+                .filter(|e| !names.contains(&e.info.name))
                 .count(),
             visible
         );
