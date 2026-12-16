@@ -253,6 +253,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ObjectGetProductKey") => (AbiKind::Aggregate(16), &[Scalar("u64")], "NativeAggregate16(crate::saved_native_reader::object_resource_key(_arg0))"),
+            ("ScriptCore.World", "World_ObjectSetModelKey") => (Void, &[Scalar("u64"), AbiKind::Aggregate(16)], "crate::saved_native_reader::object_set_model_key(_arg0, crate::resources::managed_key(_arg1.0));"),
             ("ScriptCore.Objects", "Objects_SetTransform") => (Void, &[Scalar("u64"), AbiKind::Aggregate(64)], "crate::saved_native_reader::set_object_transform(_arg0, _arg1.0);"),
             ("ScriptCore.Objects", "Objects_GetBoundingBox") => (AbiKind::Aggregate(24), &[Scalar("u64")], "NativeAggregate24(crate::saved_native_reader::map_tag::object_box(_arg0))"),
             // Containment queries leave the occupancy and animation flags alone.

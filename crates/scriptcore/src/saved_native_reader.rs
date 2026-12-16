@@ -1295,6 +1295,25 @@ pub(crate) fn object_set_model(guid: u64, hash: u32, group: u32) {
         crate::save_resource_scope::contains(key)
             || crate::resources::player_vfs().is_ok_and(|vfs| vfs.get(key).is_some())
     });
+    replace_model(reader, guid, key, "World_ObjectSetModel");
+}
+
+/// The key overload takes a complete TGI without hashing its instance
+/// or substituting the first expansion for a missing base-game model.
+#[cfg(native_stubs)]
+pub(crate) fn object_set_model_key(guid: u64, key: Tgi) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(reader) = readers.active.as_mut() {
+        if reader.world.model_draw_state(guid).is_some() {
+            replace_model(reader, guid, key, "World_ObjectSetModelKey");
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+fn replace_model(reader: &mut Reader, guid: u64, key: Tgi, entry: &'static str) {
     if reader.world.saved_model_source(guid) == Some(key) {
         return;
     }
@@ -1318,7 +1337,7 @@ pub(crate) fn object_set_model(guid: u64, hash: u32, group: u32) {
     }
     let bindings = crate::object_factory::read_model_bindings(key, read);
     if bounds.is_err() || bindings.is_err() {
-        record_unimplemented_in(reader, "World_ObjectSetModel");
+        record_unimplemented_in(reader, entry);
     }
     if let Err(error) = bounds {
         eprintln!("Cannot read model bounds {proxy} for {guid:016X}: {error:#}");
@@ -6798,10 +6817,49 @@ mod tests {
             let mut package = PackageWriter::new();
             package.add(key, b"invalid model", false)?;
             package.add(proxy, b"invalid bounds", false)?;
+            let alternate = Tgi {
+                instance: 0x8000_0bad_0102_0304,
+                group: 0,
+                ..key
+            };
+            package.add(alternate, b"invalid alternate", false)?;
+            package.add(
+                Tgi {
+                    type_id: oh_formats::types::VPXY,
+                    ..alternate
+                },
+                b"invalid alternate bounds",
+                false,
+            )?;
             let package = std::sync::Arc::new(Package::from_bytes(package.finish()?)?);
             let _mount = crate::save_resource_scope::mount_saved_world(package, None, None)?;
+            let catalog = object_resource_key(model);
+            let raw = crate::resources::managed_key_bytes(Some(alternate));
+            object_set_model_key(model, crate::resources::managed_key(raw));
+            object_set_model_key(model, alternate);
+            assert_eq!(
+                reader.unsupported_calls()?.get("World_ObjectSetModelKey"),
+                Some(&1)
+            );
+            assert_eq!(object_resource_key(model), catalog);
+            assert_eq!(
+                READERS
+                    .lock()
+                    .unwrap()
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .world
+                    .saved_model_source(model),
+                Some(alternate)
+            );
             object_set_model(model, 7, 0x0800_0000);
             object_set_model(model, 7, 0x0800_0000);
+            object_set_model_key(model, key);
+            assert_eq!(
+                reader.unsupported_calls()?.get("World_ObjectSetModelKey"),
+                Some(&1)
+            );
             assert_eq!(
                 reader.unsupported_calls()?.get("World_ObjectSetModel"),
                 Some(&1)
