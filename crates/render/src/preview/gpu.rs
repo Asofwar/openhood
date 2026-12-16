@@ -11,6 +11,7 @@ use super::{
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload};
 
+mod debug_lines;
 mod drop_shadow;
 mod heads;
 mod particle_jet;
@@ -607,6 +608,7 @@ pub struct PreviewRenderer {
     filled_billboards: RenderPipeline,
     drop_shadow: RenderPipeline,
     wire: RenderPipeline,
+    debug_lines: std::sync::OnceLock<RenderPipeline>,
     mirrors: MirrorPipeline,
     matrix: Buffer,
     view: BindGroup,
@@ -813,6 +815,7 @@ impl PreviewRenderer {
             filled_billboards,
             drop_shadow,
             wire,
+            debug_lines: Default::default(),
             mirrors,
             matrix,
             view,

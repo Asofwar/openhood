@@ -32,6 +32,7 @@ fn register(producer: Option<FrameProducer>) -> i32 {
     #[cfg(native_stubs)]
     if active.is_some() != producer.is_some() {
         crate::runtime_stats::frame_owner(producer.is_some());
+        crate::debug_frame::set_active(producer.is_some());
         crate::mood::set_active(producer.is_some());
     }
     *active = producer;

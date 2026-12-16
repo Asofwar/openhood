@@ -42,6 +42,7 @@ const ASSET_BUDGET: usize = 256 * 1024 * 1024;
 
 mod clocks;
 mod created_models;
+mod debug_lines;
 mod export_portrait;
 mod floor_marks;
 mod hud;
@@ -92,6 +93,7 @@ pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
     scene_draw: extern "system" fn() -> i32,
+    debug_lines: oh_scriptcore::debug_frame::VisitDebugFrameV1,
     sims: sims::Source,
     heads: sims::private::Source,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
@@ -172,6 +174,7 @@ impl LiveSceneSources {
         };
         Ok(Self {
             scene_draw,
+            debug_lines: debug_lines::load(library)?,
             sims: sims::load(library)?,
             heads: sims::private::load(library)?,
             // SAFETY: the scene library exposes a synchronous scalar query.
@@ -1100,6 +1103,11 @@ impl SavedSceneRenderer {
                 },
             ),
         );
+        if let Some((sources, Some(_))) = live.filter(|_| frame.is_ok() && scene_visible) {
+            let segments = debug_lines::read(sources.debug_lines, lot);
+            self.preview
+                .draw_debug_lines(&self.device, &self.queue, target, &camera, &segments);
+        }
         drop(submission);
         finish_gpu_work(&self.device, validation)?;
         let (status, _) = frame.context("draw the active saved lot")?;

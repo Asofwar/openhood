@@ -675,6 +675,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DebugDraw", "DebugDraw_DrawCircle") => (Void, &[AbiKind::Aggregate(12), Scalar("f32"), Scalar("u32")], "let _ = crate::debug_frame::circle(crate::native::read_vector3(_arg0.0), _arg1, _arg2, None);"),
+            ("ScriptCore.DebugDraw", "DebugDraw_DrawCircleTimed") => (Scalar("u64"), &[AbiKind::Aggregate(12), Scalar("f32"), Scalar("u32"), Scalar("f32")], "crate::debug_frame::circle(crate::native::read_vector3(_arg0.0), _arg1, _arg2, Some(_arg3))"),
+            ("ScriptCore.DebugDraw", "DebugDraw_DrawLine") => (Void, &[AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("u32")], "let _ = crate::debug_frame::line(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0), _arg2, None);"),
+            ("ScriptCore.DebugDraw", "DebugDraw_DrawLineTimed") => (Scalar("u64"), &[AbiKind::Aggregate(12), AbiKind::Aggregate(12), Scalar("u32"), Scalar("f32")], "crate::debug_frame::line(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0), _arg2, Some(_arg3))"),
+            ("ScriptCore.DebugDraw", "DebugDraw_RemoveTimedDebugDraw") => (Scalar("i8"), &[Scalar("u64")], "crate::debug_frame::remove(_arg0)"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_LoadChallengeData") => (Pointer, &[AbiKind::WideString], "crate::download_content::profile_data::Kind::Challenge.load(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_LoadPassportData") => (Pointer, &[AbiKind::WideString], "crate::download_content::profile_data::Kind::Passport.load(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
             ("ScriptCore.LoadSaveManager", "LoadSaveManager_SaveChallengeData") => (Scalar("u32"), &[AbiKind::WideString, Scalar("u32"), AbiKind::WideString], "crate::download_content::profile_data::Kind::Challenge.save(unsafe { crate::native::read_string(_arg0, usize::MAX) }, _arg1, unsafe { crate::native::read_string(_arg2, usize::MAX) })"),
