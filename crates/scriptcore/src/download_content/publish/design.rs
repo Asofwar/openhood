@@ -120,7 +120,8 @@ impl Directory {
         let inputs = objd::design_inputs(&data).ok()?;
         let mut rewrite = BTreeMap::new();
         for key in inputs.templates.into_iter().chain(inputs.textures) {
-            if key.instance == 0 {
+            // A local IMAG dependency can share a generated thumbnail key.
+            if key.instance == 0 || entries.contains_key(&key) {
                 continue;
             }
             let kind = source::source(resources::managed_key_bytes(Some(key)));
@@ -146,7 +147,20 @@ impl Directory {
         objd::encode_design_resource(&xml, subsort).ok()
     }
 
-    fn images(&mut self, entries: &mut Entries, product: Tgi, preset_id: u32) {
+    fn images(&mut self, entries: &mut Entries, product: Tgi, preset_id: u32, xml: &[u16]) {
+        // The renderer needs the exact local part and XML. The preset ID
+        // selects the destination key, including for an unsaved recolor.
+        let images = design::export_images(product, xml);
+        self.include_images(entries, product, preset_id, images);
+    }
+
+    fn include_images(
+        &mut self,
+        entries: &mut Entries,
+        product: Tgi,
+        preset_id: u32,
+        mut images: Vec<(u32, Vec<u8>)>,
+    ) {
         let (source, index) = if product.type_id == types::CASP {
             (product, preset_id as i32)
         } else {
@@ -158,7 +172,6 @@ impl Directory {
                 0,
             )
         };
-        let images = design::export_images();
         for size in [3, 1] {
             let direct = windows::portrait_target(source, index, size, 0, 0, 0).map(|p| p.0);
             let database = || windows::database_key(source, index, size as i32, 0, 0);
@@ -169,9 +182,9 @@ impl Directory {
                 continue;
             }
             let image = images
-                .iter()
-                .find(|(kind, _)| *kind == key.type_id)
-                .map(|(_, bytes)| bytes.clone())
+                .iter_mut()
+                .find(|(kind, bytes)| *kind == key.type_id && bytes.starts_with(b"\x89PNG"))
+                .map(|(_, bytes)| std::mem::take(bytes))
                 .or_else(|| windows::packed_image(database()?));
             if let Some(image) = image.filter(|v| v.starts_with(b"\x89PNG")) {
                 self.thumbnails.push(key);
@@ -209,9 +222,9 @@ fn export(
         }
     }
     let mut entries = Entries::new();
+    directory.images(&mut entries, product, id, &xml);
     let data = directory.assets(&mut entries, xml, subsort)?;
     entries.insert(key, data.into());
-    directory.images(&mut entries, product, id);
     output_archive("preset", entries, meta, "preset", Some(&directory))
 }
 
@@ -250,6 +263,65 @@ pub(crate) fn share(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cas_recolors_keep_the_local_part_for_rendering_and_the_id_for_image_keys() {
+        let product = Tgi {
+            type_id: types::CASP,
+            group: 0x8800_0000,
+            instance: 45,
+        };
+        let id = 0x0080_0009;
+        let large = windows::database_key(product, id, 3, 0, 0).unwrap();
+        let medium = windows::database_key(product, id, 1, 0, 0).unwrap();
+        let mut directory = Directory::default();
+        let mut entries = Entries::new();
+        // Synthetic markers stand in for the two renderer outputs.
+        let large_png = b"\x89PNG\r\n\x1a\nlarge";
+        let medium_png = b"\x89PNG\r\n\x1a\nmedium";
+        directory.include_images(
+            &mut entries,
+            product,
+            id as u32,
+            vec![
+                (medium.type_id, medium_png.to_vec()),
+                (large.type_id, large_png.to_vec()),
+            ],
+        );
+        assert_eq!(directory.thumbnails, [large, medium]);
+        assert_eq!(large.instance, product.instance);
+        assert_eq!(large.group, product.group | id as u32);
+        assert_eq!(entries[&large].as_ref(), large_png);
+        assert_eq!(entries[&medium].as_ref(), medium_png);
+    }
+
+    #[test]
+    fn a_single_foundation_image_keeps_the_first_render_when_sizes_share_a_key() {
+        let product = Tgi {
+            type_id: oh_formats::catalog_foundation::TYPE,
+            group: 0x2000_0000,
+            instance: 9,
+        };
+        let mut directory = Directory::default();
+        let mut entries = Entries::new();
+        let key = Tgi {
+            type_id: types::IMAG_PNG,
+            group: 0x2080_0045,
+            ..product
+        };
+        let first = b"\x89PNG\r\n\x1a\nfirst";
+        directory.include_images(
+            &mut entries,
+            product,
+            0x0080_0045,
+            vec![
+                (key.type_id, first.to_vec()),
+                (key.type_id, b"\x89PNG\r\n\x1a\nsecond".to_vec()),
+            ],
+        );
+        assert_eq!(directory.thumbnails, [key]);
+        assert_eq!(entries[&key].as_ref(), first);
+    }
 
     #[test]
     fn ordinals_use_the_original_product_and_deduplicate_its_owner() {
