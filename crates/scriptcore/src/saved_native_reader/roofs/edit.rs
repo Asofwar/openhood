@@ -44,10 +44,6 @@ pub(crate) fn curve() -> u32 {
         .unwrap_or(2)
 }
 
-fn default_style() -> Tgi {
-    key(crate::clouds::ini_instance("Hipped"), types::ROOF_STYLE)
-}
-
 pub(crate) fn style(id: u64, default: bool) -> [u8; 16] {
     let entry = if default {
         "World_LotGetDefaultAutoRoofStyleImpl"
@@ -56,7 +52,7 @@ pub(crate) fn style(id: u64, default: bool) -> [u8; 16] {
     };
     let selected = query(id, entry, |package, roof| {
         if default {
-            return Ok(default_style());
+            return Ok(oh_world::lot_roof::default_style_key());
         }
         let bytes =
             saved_resource(package, key(id, types::LOT_KEYS))?.context("missing roof keys")?;

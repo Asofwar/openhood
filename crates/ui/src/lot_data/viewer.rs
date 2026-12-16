@@ -2373,7 +2373,7 @@ impl OpenLot {
     pub fn refresh_roofs(
         &mut self,
         device: &wgpu::Device,
-        copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32) -> u64,
+        copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32, &[[u32; 3]], &mut [u8]) -> u64,
     ) -> Result<()> {
         if let Some((structures, gpu)) = &mut self.structures {
             structures.refresh_roofs(device, gpu, copy)?;

@@ -12,6 +12,8 @@ use oh_world::native_objects::NativeObjects;
 
 const ID: u64 = 0x77;
 
+mod removal;
+
 fn words(input: &[u32]) -> Vec<u8> {
     input.iter().flat_map(|n| n.to_le_bytes()).collect()
 }
@@ -52,10 +54,14 @@ fn package(kind: u32) -> Result<Package> {
 }
 
 fn with_world(kind: u32, test: impl FnOnce(&Package) -> Result<()>) -> Result<()> {
+    with_package(package(kind)?, test)
+}
+
+fn with_package(package: Package, test: impl FnOnce(&Package) -> Result<()>) -> Result<()> {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let original = Arc::new(package(kind)?);
+    let original = Arc::new(package);
     let _mount = mount_saved_world(original.clone(), None, None)?;
     let mut routing = routing_fixture(0, false);
     routing.extents = Some([0., 0., 16., 16.]);
@@ -155,18 +161,22 @@ fn pitch_and_curve_edit_the_active_construction_and_remove_updates_the_top_level
     with_world(5, |original| {
         let copy = |revision: u64, rises: &mut [f32; 2], curve: &mut u32| {
             let ids = [73_u32, 999];
+            let mut erased = [0; 1];
+            let tiles = [[1, 0, 0]];
+            let target = crate::lot_focus::RoofBuffersV1 {
+                count: ids.len(),
+                ids: ids.as_ptr(),
+                rises: rises.as_mut_ptr(),
+                curve,
+                floor_count: tiles.len(),
+                floor_tiles: tiles.as_ptr(),
+                erased: erased.as_mut_ptr(),
+            };
             // SAFETY: both arrays are disjoint, live and equally sized.
             // The separate ordinal is exclusively borrowed for this call.
             #[allow(unsafe_code)]
             unsafe {
-                oh_copy_roof_rises_v1(
-                    ID,
-                    revision,
-                    ids.len(),
-                    ids.as_ptr(),
-                    rises.as_mut_ptr(),
-                    curve,
-                )
+                oh_copy_roof_rises_v1(ID, revision, &target)
             }
         };
         let mut heights = [-1.; 2];

@@ -275,6 +275,9 @@ impl Structures {
         let eye = Vec2::new(eye[0], eye[2]);
         visible.clear();
         visible.extend(self.parts.iter().enumerate().filter_map(|(index, part)| {
+            if part.kind == StructureKind::Floor && self.roof_edits.erased(index) {
+                return None;
+            }
             if matches!(part.kind, StructureKind::Roof | StructureKind::Gable)
                 && self.roof_edits.removed(part.id)
             {
@@ -430,6 +433,8 @@ pub(super) struct RoofDetails {
     /// Original geometry and catalog curves for live slope changes.
     pub pieces: BTreeMap<u32, oh_world::lot_roof::Piece>,
     pub profiles: Option<oh_world::lot_roof::Profiles>,
+    /// Original flat covering by floor id, tile coordinates and sector mask.
+    pub flat: BTreeMap<u32, ([u32; 3], u8)>,
     pub surfaces: Vec<RoofSurface>,
     pub walls: Vec<RoofWalls>,
     /// Near gable ends drawn as finished walls with a sloped cap.
@@ -742,13 +747,19 @@ pub(super) fn prepare_with_openings(
             }
         }
     }
+    let mut roof_edits = roof_edits::RoofEdits::new(roofs);
     for floor in &lot.floors {
         let elevation = elevations[&floor.level];
         let detail = floor_details.get(&floor.id);
         let heights = detail
             .and_then(|detail| detail.elevations)
             .unwrap_or([elevation; 4]);
-        let sectors = detail.and_then(|detail| detail.sectors);
+        let flat = roofs.flat.get(&floor.id).copied();
+        // A deck or an object can protect only one sector even when all
+        // four sectors originally used the same flat-roof finish.
+        let sectors = detail
+            .and_then(|detail| detail.sectors)
+            .or_else(|| flat.map(|_| [Some(floor.material); 4]));
         let interior = room_surfaces.interior_floor(floor.level, floor.bounds);
         let min = grid_point(floor.bounds.min, lot.cell_size);
         let max = grid_point(floor.bounds.max, lot.cell_size);
@@ -756,7 +767,8 @@ pub(super) fn prepare_with_openings(
         let positions = std::array::from_fn::<_, 4, _>(|i| {
             xyz(min + (max - min) * Vec2::from_array(uv[i]), heights[i])
         });
-        let mut face = |positions: &[Vec3], uv: &[[f32; 2]], material| {
+        let mut face = |positions: &[Vec3], uv: &[[f32; 2]], material, sectors: u8| {
+            let ordinal = parts.len();
             let first = mesh.indices.len();
             floor_openings::push(&mut mesh, positions, uv, floor.level, openings);
             push_part(
@@ -775,23 +787,33 @@ pub(super) fn prepare_with_openings(
                     lighting: room_lighting(interior),
                 },
             );
+            if parts.len() > ordinal {
+                if let Some((tile, bits)) = flat.filter(|(_, bits)| sectors & *bits != 0) {
+                    roof_edits.watch_flat(ordinal, tile, sectors & bits);
+                }
+            }
         };
         if let Some(sectors) = sectors {
             let mut center = (positions[0] + positions[2]) * 0.5;
             if let Some(y) = detail.and_then(|item| item.center_elevation) {
                 center.y = y;
             }
-            for ([a, b], material) in [[3, 0], [2, 3], [1, 2], [0, 1]].into_iter().zip(sectors) {
+            for (sector, ([a, b], material)) in [[3, 0], [2, 3], [1, 2], [0, 1]]
+                .into_iter()
+                .zip(sectors)
+                .enumerate()
+            {
                 if let Some(material) = material {
                     face(
                         &[positions[a], positions[b], center],
                         &[uv[a], uv[b], [0.5, 0.5]],
                         material,
+                        1 << sector,
                     );
                 }
             }
         } else {
-            face(&positions, &uv, floor.material);
+            face(&positions, &uv, floor.material, 0xf);
         }
     }
     for roof in &lot.roofs {
@@ -922,7 +944,7 @@ pub(super) fn prepare_with_openings(
         materials,
         mesh: prepare_mesh(&mesh)?,
         parts,
-        roof_edits: roof_edits::RoofEdits::new(roofs),
+        roof_edits,
         cutaway: cutaway::WallGrid::new(lot),
         elevations,
         ground: lot

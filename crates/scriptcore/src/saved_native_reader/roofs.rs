@@ -244,44 +244,65 @@ pub extern "system" fn oh_lot_roof_draw_v1(id: u64) -> i8 {
 }
 
 /// # Safety
-/// The caller owns distinct initialized ids and writable rises for `len`
-/// pieces, and a writable ordinal. All three buffers outlive the callback.
+/// The renderer supplies a populated descriptor and nonoverlapping slices
+/// of its indicated lengths, including nonnull slice pointers for zero
+/// lengths. All buffers remain valid for this call.
 #[allow(unsafe_code)]
 #[no_mangle]
 pub unsafe extern "C" fn oh_copy_roof_rises_v1(
     id: u64,
     previous: u64,
-    len: usize,
-    ids: *const u32,
-    rises: *mut f32,
-    curve: *mut u32,
+    buffers: *const crate::lot_focus::RoofBuffersV1,
 ) -> u64 {
     let read_rises = || -> Result<u64> {
-        let (revision, package) = {
+        let (revision, removed, package) = {
             let readers = READERS.lock().map_err(|_| anyhow::anyhow!("reader lock"))?;
             let Some(state) = readers.active.as_ref().and_then(|r| r.lot_state.get(&id)) else {
                 return Ok(0);
             };
             let revision = state.roofs.revision;
-            if revision == 0 || revision == previous || len == 0 {
+            if revision == 0 || revision == previous {
                 return Ok(revision);
             }
             (
                 revision,
+                state.roofs.removed,
                 save_resource_scope::active_package()?.context("missing lot")?,
             )
         };
+        // SAFETY: this descriptor and all its buffers are borrowed for the call.
+        let target = unsafe { buffers.as_ref() }.context("missing roof descriptor")?;
         anyhow::ensure!(
-            !ids.is_null() && !rises.is_null() && !curve.is_null(),
+            !target.ids.is_null()
+                && !target.rises.is_null()
+                && !target.curve.is_null()
+                && !target.floor_tiles.is_null()
+                && !target.erased.is_null(),
             "missing roof buffers"
         );
         let roof = read(&package, id)?.context("missing roof")?;
         let edits: HashMap<_, _> = roof.pieces.iter().map(|p| (p.id, p.height)).collect();
         // SAFETY: the renderer provides matching, nonoverlapping slices.
-        let ids = unsafe { std::slice::from_raw_parts(ids, len) };
-        let rises = unsafe { std::slice::from_raw_parts_mut(rises, len) };
-        // SAFETY: the final pointer is a separate writable ordinal.
-        unsafe { curve.write(roof.pagoda_curve) };
+        let ids = unsafe { std::slice::from_raw_parts(target.ids, target.count) };
+        let rises = unsafe { std::slice::from_raw_parts_mut(target.rises, target.count) };
+        let tiles = unsafe { std::slice::from_raw_parts(target.floor_tiles, target.floor_count) };
+        let erased = unsafe { std::slice::from_raw_parts_mut(target.erased, target.floor_count) };
+        erased.fill(0);
+        if removed && !tiles.is_empty() {
+            let patterns = saved_resource(&package, lot::floors::floor_pattern_key(id))?
+                .context("missing flat roof grid")?;
+            let grid = lot::floors::PatternLayer::parse(&patterns)?;
+            for (&[layer, x, z], bits) in tiles.iter().zip(erased) {
+                let row = grid.tile([x, z], layer).context("invalid flat roof cell")?;
+                for (sector, pattern) in row.into_iter().enumerate() {
+                    if pattern == 0 {
+                        *bits |= 1 << sector;
+                    }
+                }
+            }
+        }
+        // SAFETY: this pointer is a separate writable ordinal.
+        unsafe { target.curve.write(roof.pagoda_curve) };
         for (piece, rise) in ids.iter().zip(rises) {
             *rise = edits.get(piece).copied().unwrap_or(-1.);
         }

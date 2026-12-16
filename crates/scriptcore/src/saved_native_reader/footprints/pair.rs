@@ -26,7 +26,7 @@ enum Decision {
     Script([[f32; 4]; 4]),
 }
 
-pub(super) fn state(
+pub(in crate::saved_native_reader) fn state(
     reader: &Reader,
     id: u64,
 ) -> Result<Option<Cow<'_, FootprintState>>, Unsupported> {

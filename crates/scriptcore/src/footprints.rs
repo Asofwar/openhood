@@ -31,6 +31,7 @@ pub(crate) struct AreaShape {
     pub(crate) level: i8,
     pub(crate) bounds: [f32; 4],
     intersection: u32,
+    surface_type: u32,
     surface_attributes: u32,
 }
 
@@ -93,6 +94,7 @@ impl FootprintState {
                         level: area.level_offset,
                         bounds: area.bounds,
                         intersection: area.intersection,
+                        surface_type: area.surface_type,
                         surface_attributes: area.surface_attributes,
                     })
                     .collect(),
@@ -272,6 +274,33 @@ impl FootprintState {
         any
     }
 
+    /// Removing a ground-level floor can expose terrain under any
+    /// placement area. Upstairs, every enabled placement area at the
+    /// affected offset must accept a surface other than the floor.
+    #[cfg(native_stubs)]
+    pub(crate) fn allows_floor_removal(&self, offset: Option<i32>) -> bool {
+        const ACTIVE: u32 = AREA_ENABLED | 1;
+        let mut any = false;
+        for list in &self.lists {
+            for (&flags, area) in list.states.iter().zip(&list.shapes) {
+                if flags & ACTIVE != ACTIVE {
+                    continue;
+                }
+                match offset {
+                    None if area.surface_type & 0x21 != 0 => return true,
+                    Some(level) if level == i32::from(area.level) => {
+                        if area.surface_type & 0x60 == 0 {
+                            return false;
+                        }
+                        any = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        any
+    }
+
     /// An intersection exemption on any active placement area applies
     /// to the owner's preliminary whole-tile check.
     #[cfg(native_stubs)]
@@ -425,6 +454,27 @@ mod tests {
             resources: [None; 2],
             states: [primary, secondary],
         }
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn removing_the_floor_needs_every_enabled_area_only_on_the_affected_upper_level() {
+        let mut a = area(1, 5);
+        a.surface_type = 0x40;
+        let mut b = area(2, 5);
+        b.surface_type = 1;
+        let mut c = area(3, 5);
+        c.level_offset = 1;
+        c.surface_attributes = 0x60;
+        let primary = resource(vec![a, b, c], vec![]);
+        let mut state = FootprintState::created([None; 2], [Some(&primary), None]).unwrap();
+        assert!(state.allows_floor_removal(None));
+        assert!(!state.allows_floor_removal(Some(0)));
+        assert!(!state.allows_floor_removal(Some(1)));
+        assert!(state.enable(2, false));
+        assert!(!state.allows_floor_removal(None));
+        assert!(state.allows_floor_removal(Some(0)));
+        assert!(!state.allows_floor_removal(Some(-1)));
     }
 
     #[test]

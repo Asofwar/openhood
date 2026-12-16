@@ -26,7 +26,7 @@ impl Curve {
             .split(['(', ')', ',', ' ', '\t'])
             .filter(|token| !token.is_empty())
             .map(|token| token.parse::<f32>().ok().filter(|v| v.is_finite()));
-        let mut pairs = Vec::new();
+        let mut pairs: Vec<[f32; 2]> = Vec::new();
         while let Some(x) = numbers.next() {
             let x = x?;
             let y = numbers.next()??;
@@ -62,16 +62,7 @@ pub struct Profiles {
 impl Profiles {
     /// Installation resource named Roofs, in the main INI group.
     pub fn key() -> Tgi {
-        let instance = b"roofs"
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(*byte)
-            });
-        Tgi {
-            type_id: 0x1f88_6ead,
-            group: 0,
-            instance,
-        }
+        super::catalog_key("Roofs", 0x1f88_6ead)
     }
 
     /// Read the case-insensitive sections in file order. Malformed

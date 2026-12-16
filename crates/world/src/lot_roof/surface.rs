@@ -145,7 +145,18 @@ fn grid_height(
     index: [i32; 2],
     profiles: Option<&Profiles>,
 ) -> Option<f32> {
-    let [x, z] = [0, 1].map(|i| index[i].min(grid.cells[i] - index[i]));
+    // Curved profiles fill a quadrant including the central row, then
+    // reflect it. When clipping leaves an even number of vertices, both
+    // central rows receive the last sample of the quadrant.
+    let [x, z] = [0, 1].map(|i| {
+        let n = grid.cells[i];
+        let edge = index[i].min(n - index[i]);
+        if edge == n / 2 {
+            (n + 1) / 2
+        } else {
+            edge
+        }
+    });
     let edge = x.min(z);
     let half = (grid.cells[0].min(grid.cells[1]) + 1) / 2;
     let across = 1 - grid.ridge;
@@ -169,8 +180,10 @@ fn grid_height(
         }
         21 | 26 => {
             let width = grid.cells[0].min(grid.cells[1]) + 1;
-            let half = (width + 1) / 2;
-            let span = half - edge;
+            // The distance from a hip to the middle of its face uses
+            // the length of that face, even on a long rectangular piece.
+            let face = if x > z { grid.cells[0] } else { grid.cells[1] };
+            let span = ((face + 1) / 2 - edge).min(9);
             let t = edge as f32 / (width / 2) as f32;
             let centre = profiles?.sample("PagodaHippedCenterCurves", t)?;
             let distance = (x - z).abs();
@@ -178,7 +191,8 @@ fn grid_height(
                 centre
             } else {
                 let corner = profiles?.sample("PagodaHippedCornerCurves", t)?;
-                centre + (corner - centre) * (1. - distance as f32 / span as f32).powi(2)
+                let weight = (1. - distance as f32 / span as f32).powi(2);
+                centre * (1. - weight) + corner * weight
             };
             return Some(grid.elevation(width as f32 * 0.5 * factor, 0.));
         }

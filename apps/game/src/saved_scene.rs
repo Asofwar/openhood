@@ -18,7 +18,7 @@ use oh_render::preview::{
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
-        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetLotFocusV1, LotFocusV1,
+        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetLotFocusV1, LotFocusV1, RoofBuffersV1,
         COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1, DRAW_LOT_ROOF_SYMBOL_V1,
         GET_LOT_FOCUS_SYMBOL_V1,
     },
@@ -1076,20 +1076,23 @@ impl SavedSceneRenderer {
             lot.refresh_build(&self.device, &self.queue, &self.preview, |previous| {
                 lot_build::read(sources.build, lot_id, previous)
             })?;
-            lot.refresh_roofs(&self.device, |previous, ids, rises, curve| {
-                // SAFETY: these disjoint slices have the same length and
-                // remain borrowed while the matching live DLL is loaded.
-                unsafe {
-                    (sources.roof_rises)(
-                        lot_id,
-                        previous,
-                        ids.len(),
-                        ids.as_ptr(),
-                        rises.as_mut_ptr(),
+            lot.refresh_roofs(
+                &self.device,
+                |previous, ids, rises, curve, tiles, erased| {
+                    let target = RoofBuffersV1 {
+                        count: ids.len(),
+                        ids: ids.as_ptr(),
+                        rises: rises.as_mut_ptr(),
                         curve,
-                    )
-                }
-            })?;
+                        floor_count: tiles.len(),
+                        floor_tiles: tiles.as_ptr(),
+                        erased: erased.as_mut_ptr(),
+                    };
+                    // SAFETY: each pair of slices has the same length and
+                    // remains borrowed while the matching live DLL is loaded.
+                    unsafe { (sources.roof_rises)(lot_id, previous, &target) }
+                },
+            )?;
             lot.refresh_terrain(&self.device, |previous, [width, depth], vertices| {
                 // SAFETY: the renderer supplies one float per vertex, including
                 // the far row and column, and keeps the DLL loaded for the call.

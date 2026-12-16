@@ -11,6 +11,8 @@ use oh_formats::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod protection;
+
 pub(super) fn companions(
     package: &Package,
     id: u64,
@@ -34,10 +36,7 @@ fn flat_roofs(
     keys: &lot::KeyTable<'_>,
     changes: &mut Replacements,
 ) -> Result<()> {
-    let product = key(
-        crate::clouds::ini_instance("FlatRoofFloor"),
-        catalog_wall::FINISH_TYPE,
-    );
+    let product = oh_world::lot_roof::flat_finish_key();
     if !keys.keys.values().any(|&k| k == product) {
         return Ok(());
     }
@@ -73,34 +72,59 @@ fn flat_roofs(
     let description = saved_resource(package, key(id, types::LDES))?.context("missing roof lot")?;
     let desc = lot::parse_description(&description)?;
     let [width, depth, layers] = floors::FloorMask::parse(&masks)?.dimensions();
-    let [nx, nz, n] = floors::FloorPatterns::parse(&patterns)?.dimensions();
+    let grid = floors::PatternLayer::parse(&patterns)?;
+    let [nx, nz, n] = grid.dimensions();
     ensure!(
         ([width, depth] == [nx - 1, nz - 1] || [width, depth] == [nx, nz])
             && layers == n
             && [width, depth] == desc.dimensions,
         "inconsistent roof floor sizes"
     );
-    let mut changed = false;
-    let start = desc.level_range[0].saturating_neg().max(0) as usize;
-    let (width, depth) = (width as usize, depth as usize);
-    for layer in start..layers as usize {
+    let mut cells = Vec::new();
+    let start = desc.level_range[0].saturating_neg().max(0) as u32;
+    for layer in start..layers {
+        let level = desc.level_range[0]
+            .checked_add(i32::try_from(layer)?)
+            .filter(|&l| l <= desc.level_range[1])
+            .context("invalid roof floor level")?;
         for x in 0..width {
             for z in 0..depth {
-                let mask = &mut masks[16 + (layer * width + x) * depth + z];
-                let offset = 16 + ((layer * nx as usize + x) * nz as usize + z) * 8;
-                for (i, part) in patterns[offset..offset + 8].chunks_exact_mut(2).enumerate() {
-                    let index = u16::from_le_bytes([part[0], part[1]]);
-                    if let Some(count) = use_counts.get_mut(&index) {
-                        part.fill(0);
-                        *mask &= !(1 << i);
-                        *count = count.saturating_sub(1);
-                        changed = true;
+                let records = grid
+                    .tile([x, z], layer)
+                    .context("invalid roof floor cell")?;
+                let mut sectors = 0;
+                for (sector, index) in records.into_iter().enumerate() {
+                    if use_counts.contains_key(&index) {
+                        sectors |= 1 << sector;
                     }
+                }
+                if sectors != 0 {
+                    cells.push(protection::Cell {
+                        tile: [i32::try_from(x)?, i32::try_from(z)?],
+                        level,
+                        sectors,
+                    });
                 }
             }
         }
     }
-    if changed {
+    protection::filter(package, id, &desc, &mut cells)?;
+    if !cells.is_empty() {
+        for cell in cells {
+            let layer = (cell.level - desc.level_range[0]) as usize;
+            let [x, z] = cell.tile.map(|v| v as usize);
+            let mask = &mut masks[16 + (layer * width as usize + x) * depth as usize + z];
+            let offset = 16 + ((layer * nx as usize + x) * nz as usize + z) * 8;
+            for (sector, part) in patterns[offset..offset + 8].chunks_exact_mut(2).enumerate() {
+                if cell.sectors & (1 << sector) != 0 {
+                    let index = u16::from_le_bytes([part[0], part[1]]);
+                    let count = use_counts.get_mut(&index).context("missing roof finish")?;
+                    part.fill(0);
+                    *mask &= !(1 << sector);
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
         // v4 floor palette: 24-byte header then four ordinals, index and count.
         for record in palette[24..].chunks_exact_mut(16) {
             let index = u16::from_le_bytes([record[8], record[9]]);

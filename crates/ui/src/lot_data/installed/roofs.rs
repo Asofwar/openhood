@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -31,6 +31,7 @@ pub(crate) struct UpperEdge {
 
 pub(crate) struct RoofResources {
     roof: lot::Roof,
+    flat: Result<BTreeMap<[u32; 3], u8>>,
     keys: BTreeMap<u16, Tgi>,
     instance: u64,
     world: PathBuf,
@@ -79,6 +80,7 @@ pub(crate) fn read(
         .collect();
     Ok(RoofResources {
         roof,
+        flat: flat_tiles(package, key, &keys, lowest_level),
         keys,
         instance: key.instance,
         world: world.to_path_buf(),
@@ -87,11 +89,67 @@ pub(crate) fn read(
     })
 }
 
+fn flat_tiles(
+    package: &Package,
+    lot: Tgi,
+    keys: &BTreeMap<u16, Tgi>,
+    low: i32,
+) -> Result<BTreeMap<[u32; 3], u8>> {
+    let mut result = BTreeMap::new();
+    let product = oh_world::lot_roof::flat_finish_key();
+    if !keys.values().any(|&key| key == product) {
+        return Ok(result);
+    }
+    let flat: BTreeSet<_> = super::finishes::floor_finish_palette(package, lot)?
+        .into_iter()
+        .filter_map(|(id, entry)| {
+            (id != 0 && keys.get(&entry.key_ordinals[0]) == Some(&product)).then_some(id)
+        })
+        .collect();
+    if flat.is_empty() {
+        return Ok(result);
+    }
+    let bytes = super::finishes::floor_pattern_data(package, lot)?;
+    let patterns = lot::floors::PatternLayer::parse(&bytes)?;
+    let [width, depth, layers] = patterns.dimensions();
+    for layer in low.saturating_neg().max(0) as u32..layers {
+        for x in 0..width {
+            for z in 0..depth {
+                let cell = patterns
+                    .tile([x, z], layer)
+                    .context("invalid flat roof tile")?;
+                let mut bits = 0;
+                for (sector, pattern) in cell.into_iter().enumerate() {
+                    if flat.contains(&pattern) {
+                        bits |= 1 << sector;
+                    }
+                }
+                if bits != 0 {
+                    result.insert([layer, x, z], bits);
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 impl RoofResources {
     /// Imports the supported roof shapes and identifies a gable with a verified atlas.
     pub(crate) fn apply(&self, world: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, RoofDetails) {
         let mut issues = Vec::new();
         let mut details = RoofDetails::default();
+        match &self.flat {
+            Ok(flat) => {
+                for floor in &world.floors {
+                    let [x, z] = floor.bounds.min;
+                    let tile = [floor.level, x, z];
+                    if let Some(&bits) = flat.get(&tile) {
+                        details.flat.insert(floor.id, (tile, bits));
+                    }
+                }
+            }
+            Err(error) => issues.push(format!("Flat roof: {error:#}")),
+        }
         let mut saved_surfaces = Vec::new();
         for (piece, elevation) in self.roof.pieces.iter().zip(&self.elevations) {
             let style = match self.style(vfs, piece) {

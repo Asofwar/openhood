@@ -19,6 +19,10 @@ pub(super) struct RoofEdits {
     offset: [f32; 2],
     original: BTreeMap<usize, Vertex>,
     removed: BTreeSet<u32>,
+    flat_tiles: Vec<[u32; 3]>,
+    flat_parts: Vec<(usize, usize, u8)>,
+    erased_bits: Vec<u8>,
+    erased_parts: BTreeSet<usize>,
 }
 
 impl RoofEdits {
@@ -32,11 +36,28 @@ impl RoofEdits {
             offset: [0.; 2],
             original: BTreeMap::new(),
             removed: BTreeSet::new(),
+            flat_tiles: Vec::new(),
+            flat_parts: Vec::new(),
+            erased_bits: Vec::new(),
+            erased_parts: BTreeSet::new(),
         }
     }
 
     pub(super) fn removed(&self, id: u32) -> bool {
         self.removed.contains(&id)
+    }
+
+    pub(super) fn watch_flat(&mut self, part: usize, tile: [u32; 3], bits: u8) {
+        if self.flat_tiles.last() != Some(&tile) {
+            self.flat_tiles.push(tile);
+            self.erased_bits.push(0);
+        }
+        self.flat_parts
+            .push((part, self.flat_tiles.len() - 1, bits));
+    }
+
+    pub(super) fn erased(&self, part: usize) -> bool {
+        self.erased_parts.contains(&part)
     }
 
     pub(super) fn translate(&mut self, [x, z]: [f32; 2]) {
@@ -81,7 +102,7 @@ impl Structures {
         &mut self,
         device: &wgpu::Device,
         gpu: &mut GpuMesh,
-        copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32) -> u64,
+        copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32, &[[u32; 3]], &mut [u8]) -> u64,
     ) -> Result<()> {
         let Some(next) = self.project_roofs(copy)? else {
             return Ok(());
@@ -93,19 +114,27 @@ impl Structures {
 
     fn project_roofs(
         &mut self,
-        copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32) -> u64,
+        copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32, &[[u32; 3]], &mut [u8]) -> u64,
     ) -> Result<Option<u64>> {
         let edits = &mut self.roof_edits;
-        if edits.ids.is_empty() {
+        if edits.ids.is_empty() && edits.flat_tiles.is_empty() {
             return Ok(None);
         }
         let mut curve = 0;
-        let next = copy(edits.revision, &edits.ids, &mut edits.rises, &mut curve);
+        let next = copy(
+            edits.revision,
+            &edits.ids,
+            &mut edits.rises,
+            &mut curve,
+            &edits.flat_tiles,
+            &mut edits.erased_bits,
+        );
         if next == edits.revision {
             return Ok(None);
         }
         ensure!(next != u64::MAX, "cannot read live roof heights");
         if next == 0 {
+            edits.erased_bits.fill(0);
             for (value, authored) in edits.rises.iter_mut().zip(&edits.initial) {
                 *value = authored.shape.rise;
             }
@@ -119,6 +148,12 @@ impl Structures {
         );
         let profiles = edits.profiles.as_ref().map(|p| p.select(curve));
         edits.removed.clear();
+        edits.erased_parts.clear();
+        for &(index, tile, mask) in &edits.flat_parts {
+            if edits.erased_bits[tile] & mask == mask {
+                edits.erased_parts.insert(index);
+            }
+        }
         let center = Vec3::from_array(self.mesh.center);
         for (part, range) in self.parts.iter().zip(&self.mesh.parts) {
             if !matches!(part.kind, StructureKind::Roof | StructureKind::Gable) {
@@ -191,6 +226,9 @@ impl Structures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lot_data::structures::{
+        prepare_structures_with_details, BuildingView, RoofSurface, RoofVisibility, RoomSurfaces,
+    };
 
     #[test]
     fn clipped_slopes_and_finished_gables_follow_the_same_grid() {
@@ -212,5 +250,105 @@ mod tests {
             repitch(floor, [3., 0.25], 0.75, true, true).position,
             floor.position
         );
+    }
+
+    #[test]
+    fn a_new_profile_reprojects_the_original_atlas_and_keeps_other_floor_sectors() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let floor = &lot.floors[0];
+        let profiles = Profiles::parse("[PagodaGableCurves]\na=(0,0) (1,1)\nb=(0,0) (1,0.5)\n", 0);
+        let shape = Piece::new(
+            oh_world::lot_roof::RoofShape {
+                kind: 18,
+                start: [6., 8.],
+                end: [18., 14.],
+                rise: 0.5,
+                square_ridge_x: true,
+            },
+            2,
+            3.,
+            [24., 20.],
+        )
+        .unwrap();
+        let positions = [[9., 10.], [9., 11.], [10., 10.]]
+            .map(|[x, z]| [x, shape.height([x, z], Some(&profiles)).unwrap(), z]);
+        let tile = [floor.level, floor.bounds.min[0], floor.bounds.min[1]];
+        let details = RoofDetails {
+            flat: BTreeMap::from([(floor.id, (tile, 0xf))]),
+            pieces: BTreeMap::from([(88, shape)]),
+            profiles: Some(profiles),
+            surfaces: vec![RoofSurface {
+                id: 88,
+                level: 2,
+                material: lot.roofs[0].material,
+                faces: vec![(positions, [[0., 0.], [0., 1.], [1., 0.]])],
+            }],
+            ..RoofDetails::default()
+        };
+        let mut structures = prepare_structures_with_details(
+            &lot,
+            &details,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &RoomSurfaces::default(),
+            &BTreeMap::new(),
+        )?
+        .unwrap();
+        let roof = structures
+            .parts
+            .iter()
+            .position(|part| part.kind == StructureKind::Roof && part.id == 88)
+            .unwrap();
+        let index = structures.mesh.triangles[structures.mesh.parts[roof].start as usize] as usize;
+        let original = structures.mesh.vertices[index];
+        let next = structures
+            .project_roofs(|revision, ids, rises, curve, tiles, erased| {
+                assert_eq!(revision, 0);
+                assert_eq!(ids, &[88]);
+                assert_eq!(tiles, &[tile]);
+                erased.fill(0);
+                rises[0] = 0.5;
+                *curve = 1;
+                5
+            })?
+            .unwrap();
+        structures.roof_edits.revision = next;
+        let edited = structures.mesh.vertices[index];
+        assert!(edited.position[1] < original.position[1]);
+        assert_ne!(edited.normal, original.normal);
+        assert_eq!(edited.uv, original.uv);
+        assert!(structures
+            .project_roofs(|prev, _, _, _, _, _| prev)?
+            .is_none());
+        let next = structures
+            .project_roofs(|_, _, rises, _, _, erased| {
+                rises.fill(-1.);
+                erased.fill(2);
+                6
+            })?
+            .unwrap();
+        structures.roof_edits.revision = next;
+        let mut visible = Vec::new();
+        structures.visible_parts(
+            [0., 20., 0.],
+            BuildingView::Exterior,
+            RoofVisibility::Always,
+            &mut visible,
+        )?;
+        assert!(!visible.contains(&roof));
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|&&i| {
+                    let part = &structures.parts[i];
+                    part.kind == StructureKind::Floor && part.id == floor.id
+                })
+                .count(),
+            3
+        );
+        assert_eq!(structures.project_roofs(|_, _, _, _, _, _| 0)?, Some(0));
+        assert_eq!(structures.mesh.vertices[index].position, original.position);
+        assert_eq!(structures.mesh.vertices[index].normal, original.normal);
+        Ok(())
     }
 }
