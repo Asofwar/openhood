@@ -14,6 +14,7 @@ use crate::lot_data::installed::vegetation;
 pub(crate) mod object_recipe;
 mod thumbnail;
 pub use thumbnail::load_thumbnail;
+mod thumbnail_design;
 
 /// One model search result.
 pub struct CatalogItem {

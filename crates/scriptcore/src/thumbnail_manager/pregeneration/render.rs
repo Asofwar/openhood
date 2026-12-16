@@ -1,12 +1,15 @@
 //! Produce an image for a single selected size. All input bytes come from
 //! the player's mount or from the current session's thumbnail cache.
-use std::io::Cursor;
+use std::{cell::OnceCell, io::Cursor};
 
+use anyhow::{Context, Result};
 use image::{imageops, ImageFormat, ImageReader, Limits, RgbaImage};
+use oh_assets::compositor::Raster;
 use oh_dbpf::Tgi;
 use oh_formats::{catalog_wall, compound_blend, objd, sim_presets, texture, types};
 
 use super::{catalog::COAT, Target};
+use crate::resources::user_presets;
 use crate::thumbnail_manager::{group_portrait, portraits, preparation::Scene};
 use crate::{object_factory::saved_or_catalog, resources, thumbnail_frame::PortraitV1, windows};
 
@@ -64,29 +67,51 @@ fn texture_image(key: Tgi) -> Option<RgbaImage> {
     pixels(&saved_or_catalog(key).ok()??)
 }
 
-fn diffuse(key: Tgi, data: &[u8]) -> Option<Tgi> {
+fn preset<'a>(
+    key: Tgi,
+    installed: &'a [objd::PresetXml],
+    custom: &'a [user_presets::Preset],
+) -> Result<Option<&'a [u16]>> {
     let id = key.group & 0x00ff_ffff;
-    let base = catalog_key(key);
-    let custom = resources::user_presets::for_product(base);
-    let values = if let Some(design) = custom.iter().find(|design| design.id == id) {
-        design.xml.clone()
+    if id == 0 && installed.is_empty() {
+        // A fixed-material model has no design to override its own textures.
+        return Ok(None);
+    }
+    let item = if id == 0 {
+        installed.first()
     } else {
-        let list = if key.type_id == catalog_wall::FINISH_TYPE {
-            objd::finish_presets_xml(data).ok()?
-        } else {
-            objd::build::presets_xml(key.type_id, data).ok()?
-        };
-        list.into_iter()
-            .find(|(preset, _)| id == 0 || *preset == id)?
-            .1?
+        installed
+            .iter()
+            .find(|(number, _)| number & 0x00ff_ffff == id)
     };
-    let xml: Vec<_> = values.into_iter().flat_map(u16::to_le_bytes).collect();
-    let material = objd::design_inputs(&xml).ok()?;
-    let vfs = resources::player_vfs().ok()?;
-    material
-        .diffuse
-        .into_iter()
-        .find(|key| matches!(key.type_id, types::DDS | types::IMAG_PNG) && vfs.get(key).is_some())
+    // Build products reserve the high preset bit for user designs. Objects
+    // can also have an installed id in that range, which takes precedence.
+    if id & 0x0080_0000 != 0 && (key.type_id != types::OBJD || item.is_none()) {
+        let design = custom
+            .iter()
+            .find(|design| design.id == id)
+            .context("unknown custom thumbnail preset")?;
+        return Ok(Some(&design.xml));
+    }
+    let (_, xml) = item.context("unknown catalog thumbnail preset")?;
+    Ok(Some(
+        xml.as_deref()
+            .context("unreadable catalog thumbnail preset")?,
+    ))
+}
+
+fn design(key: Tgi, data: &[u8]) -> Result<Option<Raster>> {
+    let installed = match key.type_id {
+        types::OBJD => objd::object_presets_xml(data)?,
+        catalog_wall::FINISH_TYPE => objd::finish_presets_xml(data)?,
+        kind => objd::build::presets_xml(kind, data)?,
+    };
+    let custom = user_presets::for_product(catalog_key(key));
+    preset(key, &installed, custom)?
+        .map(|xml| {
+            crate::design::preset_raster(xml, None).context("cannot compose thumbnail material")
+        })
+        .transpose()
 }
 
 fn product(target: Target) -> Option<Scene> {
@@ -107,7 +132,12 @@ fn product(target: Target) -> Option<Scene> {
         ..Default::default()
     };
     let model = match source.type_id {
-        types::OBJD | types::MODL => source,
+        types::MODL => source,
+        types::OBJD => {
+            let data = saved_or_catalog(catalog_key(source)).ok()??;
+            scene.object_design = design(source, &data).ok()?;
+            source
+        }
         objd::build::FENCE | objd::build::FIREPLACE => {
             let data = saved_or_catalog(catalog_key(source)).ok()??;
             if source.type_id == objd::build::FENCE {
@@ -117,7 +147,7 @@ fn product(target: Target) -> Option<Scene> {
                 } else {
                     "DefaultFence"
                 }));
-                scene.object_diffuse = diffuse(source, &data);
+                scene.object_design = design(source, &data).ok()?;
             }
             objd::build::preview_model(source.type_id, &data).ok()??
         }
@@ -125,14 +155,14 @@ fn product(target: Target) -> Option<Scene> {
             let data = saved_or_catalog(catalog_key(source)).ok()??;
             let model = objd::parse_modular_models(source.type_id, &data).ok()?;
             scene.camera = Some(name_hash("DefaultStairs"));
-            scene.object_diffuse = diffuse(source, &data);
+            scene.object_design = design(source, &data).ok()?;
             model.tile?
         }
         catalog_wall::FINISH_TYPE => {
             let data = saved_or_catalog(catalog_key(source)).ok()??;
             let finish = objd::finish_product(&data).ok()?;
             scene.camera = Some(name_hash("DefaultPattern"));
-            scene.object_diffuse = diffuse(source, &data);
+            scene.object_design = design(source, &data).ok()?;
             finish.model_link.filter(|key| key.type_id == types::VPXY)?
         }
         _ => return None,
@@ -210,7 +240,7 @@ pub(super) fn outfit(target: Target, scene: &Scene) -> Option<Vec<u8>> {
         return portraits::render(frame, &model.outfit_bytes, scene);
     }
     if target.source.type_id != types::SIMO {
-        return image(target);
+        return images()(target);
     }
     let bytes = resources::with_outfit(target.source, |data| Ok(data.to_vec())).ok()?;
     let frame = PortraitV1 {
@@ -225,7 +255,14 @@ pub(super) fn outfit(target: Target, scene: &Scene) -> Option<Vec<u8>> {
     portraits::render(frame, &bytes, scene)
 }
 
-pub(super) fn image(target: Target) -> Option<Vec<u8>> {
+// Each job expands one source, geometry and material into several sizes.
+// Keep its composed atlas alive only until the last size has been drawn.
+pub(super) fn images() -> impl Fn(Target) -> Option<Vec<u8>> {
+    let scene = OnceCell::new();
+    move |target| image(target, &scene)
+}
+
+fn image(target: Target, scene: &OnceCell<Option<Scene>>) -> Option<Vec<u8>> {
     // Explicit custom artwork is a source asset. Generated images of other
     // types must be rebuilt, even when a previous size exists in the cache.
     if target.key.type_id & !3 == 0x2e75_c764 {
@@ -245,13 +282,58 @@ pub(super) fn image(target: Target) -> Option<Vec<u8>> {
             let (texture, _) = catalog_wall::parse_terrain_brush(&data).ok()?;
             encode(texture_image(texture)?, target.extent)
         }
-        _ => group_portrait::render(&product(target)?, target.extent, 1),
+        _ => group_portrait::render(
+            scene.get_or_init(|| product(target)).as_ref()?,
+            target.extent,
+            1,
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn building_materials_select_design_ids_and_keep_the_product_group() {
+        let installed = [(17, Some(vec![1, 2])), (5, Some(vec![3, 4])), (7, None)];
+        let user = [user_presets::Preset {
+            id: 0x0080_0011,
+            xml: vec![5, 6],
+            content_type: 0,
+            subsort: 0,
+        }];
+        for type_id in [
+            objd::build::FENCE,
+            types::STAIR_STYLE,
+            types::RAILING_STYLE,
+            catalog_wall::FINISH_TYPE,
+            types::OBJD,
+        ] {
+            let base = Tgi {
+                type_id,
+                group: 0x2800_0000,
+                instance: 37,
+            };
+            let source = |id| Tgi {
+                group: base.group | id,
+                ..base
+            };
+            assert_eq!(catalog_key(source(user[0].id)), base);
+            assert_eq!(preset(base, &[], &user).unwrap(), None);
+            assert_eq!(preset(base, &installed, &user).unwrap(), Some(&[1, 2][..]));
+            assert_eq!(
+                preset(source(5), &installed, &user).unwrap(),
+                Some(&[3, 4][..])
+            );
+            assert_eq!(
+                preset(source(user[0].id), &installed, &user).unwrap(),
+                Some(&[5, 6][..])
+            );
+            assert!(preset(source(7), &installed, &user).is_err());
+            assert!(preset(source(8), &installed, &user).is_err());
+        }
+    }
 
     #[test]
     fn an_image_is_resized_to_the_requested_rectangle() {

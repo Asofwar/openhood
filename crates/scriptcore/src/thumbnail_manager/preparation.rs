@@ -12,7 +12,7 @@ use std::{
 pub(crate) struct Scene {
     pub object: Option<u64>,
     pub object_model: Option<Tgi>,
-    pub object_diffuse: Option<Tgi>,
+    pub object_design: Option<oh_assets::compositor::Raster>,
     pub geometry_id: u32,
     pub material_id: u32,
     pub(crate) copies: Vec<Preview>,

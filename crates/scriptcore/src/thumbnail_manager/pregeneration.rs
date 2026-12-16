@@ -228,7 +228,7 @@ fn step() -> i32 {
         });
         2
     } else {
-        finish(&batch, job, render::image);
+        finish(&batch, job, render::images());
         1
     }
 }
