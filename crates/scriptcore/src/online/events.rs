@@ -20,12 +20,25 @@ pub extern "system" fn oh_service_set_invoke_v1(callback: Option<Invoke>) -> i32
 }
 
 pub(crate) fn register(kind: i32, token: *mut c_void, entry: &'static str) {
-    if !INVOKE
-        .get()
-        .is_some_and(|f| f(-kind, token, 0, 0, 0, null(), 0) == 1)
-    {
+    if !register_token(INVOKE.get().copied(), kind, token) {
         crate::saved_native_reader::record_unimplemented(entry);
     }
+}
+
+fn register_token(invoke: Option<Invoke>, kind: i32, token: *mut c_void) -> bool {
+    (1..=4).contains(&kind) && invoke.is_some_and(|f| f(-kind, token, 0, 0, 0, null(), 0) == 1)
+}
+
+/// # Safety
+/// The original declaration lends a managed delegate interface or null.
+/// InvokeService stores a managed reference synchronously, never the lease.
+pub(crate) unsafe fn register_interface(kind: i32, interface: *mut c_void, entry: &'static str) {
+    // SAFETY: only the managed bridge resolves the borrowed COM pointer.
+    let Some(token) = (unsafe { crate::native::delegate::Token::borrow(interface) }) else {
+        crate::saved_native_reader::record_unimplemented(entry);
+        return;
+    };
+    register(kind, token.get() as *mut c_void, entry);
 }
 
 struct Notice {
@@ -176,6 +189,44 @@ pub(crate) fn advance() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_service_registration_borrows_its_own_token_and_accepts_removal() {
+        static MARKERS: [u8; 4] = [1, 2, 3, 4];
+        extern "system" fn receive(
+            kind: i32,
+            token: *mut c_void,
+            first: u32,
+            second: u32,
+            id: i64,
+            text: *const u16,
+            len: i32,
+        ) -> i32 {
+            let Some(marker) = MARKERS.get((-kind - 1) as usize) else {
+                return 0;
+            };
+            i32::from(
+                (token.is_null() || token == std::ptr::from_ref(marker).cast_mut().cast())
+                    && (first, second, id, len) == (0, 0, 0, 0)
+                    && text.is_null(),
+            )
+        }
+        for (index, marker) in MARKERS.iter().enumerate() {
+            let kind = index as i32 + 1;
+            let token = std::ptr::from_ref(marker).cast_mut().cast();
+            assert!(register_token(Some(receive), kind, token));
+            assert!(!register_token(None, kind, token));
+            let remove = unsafe { crate::native::delegate::Token::borrow(null_mut()) }.unwrap();
+            assert!(register_token(
+                Some(receive),
+                kind,
+                remove.get() as *mut c_void
+            ));
+        }
+        assert!(!register_token(Some(receive), 0, null_mut()));
+        assert!(!register_token(Some(receive), 5, null_mut()));
+    }
+
     #[test]
     fn a_response_completes_only_its_own_pending_prompt() {
         let mut q = Queue {

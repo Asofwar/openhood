@@ -36,6 +36,16 @@ pub(crate) fn list(request: List) -> *mut c_void {
     crate::slots::allocate_counted_words(&words).unwrap_or(null_mut())
 }
 
+/// The unredirected result carries UInt64 elements, not pairs of words.
+/// A present catalog with no matching items still supplies an empty array.
+pub(crate) fn original_list(request: List) -> *mut c_void {
+    original_ids(catalog(|store| store.list(request)).as_deref())
+}
+
+fn original_ids(values: Option<&[u64]>) -> *mut c_void {
+    values.map_or(null_mut(), crate::native::variant::ids)
+}
+
 pub(crate) fn should_show() -> i8 {
     i8::from(catalog(Catalog::should_show).unwrap_or(false))
 }
@@ -145,6 +155,21 @@ unsafe fn write_property(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_results_preserve_missing_catalog_empty_catalog_and_full_ids() {
+        use crate::native::{safearray, variant};
+        assert!(original_ids(None).is_null());
+        for items in [&[][..], &[0x8000_0000_ffff_ffff_u64, u64::MAX]] {
+            let result = original_ids(Some(items));
+            // SAFETY: the result is exclusively owned and read before cleanup.
+            unsafe {
+                let array = variant::payload(result, 0x2015);
+                assert_eq!(safearray::read::<u64>(array), Some(Some(items.to_vec())));
+                variant::destroy(result);
+            }
+        }
+    }
 
     #[test]
     fn dispatch_uses_the_offer_identifier_and_current_price_without_debiting() {
