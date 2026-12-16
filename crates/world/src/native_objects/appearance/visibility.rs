@@ -40,6 +40,7 @@ impl Appearance {
     pub fn with_saved_visibility(mut self, flags: u16) -> Self {
         if let Some(visual) = &mut self.visual {
             visual.visibility = Flags((flags & (OWN | PARENT | SCENE)) | 8 | 0x20);
+            visual.do_not_draw = flags & 0x8000 != 0;
         }
         self
     }

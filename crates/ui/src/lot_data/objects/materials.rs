@@ -82,11 +82,16 @@ impl Surface {
 #[derive(Clone, Default)]
 pub(super) struct Bindings {
     owners: Vec<u64>,
+    suppressed: std::collections::BTreeSet<u64>,
     selected: BTreeMap<(u64, Tgi), DiffuseMaps>,
     overlays: BTreeMap<u64, Arc<Overlays>>,
 }
 
 impl Bindings {
+    pub(super) fn suppressed(&self, owner: Option<u64>) -> bool {
+        owner.is_some_and(|id| self.suppressed.contains(&id))
+    }
+
     pub(super) fn surface(&self, placement: &Placement, lod: Tgi) -> Surface {
         Surface {
             diffuse: placement.diffuse,
@@ -103,6 +108,7 @@ impl Bindings {
 
     pub(super) fn bind(&mut self, owners: impl Iterator<Item = u64>) {
         self.owners.clear();
+        self.suppressed.clear();
         self.owners.extend(owners);
         self.owners.sort_unstable();
         self.owners.dedup();
@@ -112,6 +118,11 @@ impl Bindings {
 }
 
 impl LotObjects {
+    pub(in crate::lot_data) fn set_suppressed_models(&mut self, ids: &[u64]) {
+        self.materials.suppressed.clear();
+        self.materials.suppressed.extend(ids.iter().copied());
+    }
+
     pub(in crate::lot_data) fn material_owners(&self) -> &[u64] {
         &self.materials.owners
     }

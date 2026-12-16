@@ -1029,6 +1029,24 @@ pub(crate) fn object_set_ghost_state(guid: u64, ghost_type: u32, age_gender_spec
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn set_model_current_lot(guid: u64, on: bool) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.world.set_on_active_lot(guid, on);
+        }
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn set_model_suppressed(guid: u64, hidden: bool) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.world.set_model_suppressed(guid, hidden);
+        }
+    }
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn object_propagate_fade(guid: u64, enabled: bool) {
     let Ok(mut readers) = READERS.lock() else {
         return;
@@ -1914,7 +1932,7 @@ pub(super) fn has_scene_object(guid: u64) -> bool {
 pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let private = crate::windows::scene::attached_objects();
     sim_nodes(|reader, guid| {
-        if private.contains(&guid) || !scene_entry::visible(reader, guid) {
+        if private.contains(&guid) || !scene_entry::model_visible(reader, guid) {
             return None;
         }
         // Slot parents and global placement groups can change the rendering lot.
@@ -1930,7 +1948,14 @@ pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>
 #[cfg(native_stubs)]
 pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let origin = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
-    let mut nodes = sim_nodes(|_, guid| objects.contains(&guid).then_some((0, Some(origin))))?;
+    let mut nodes = sim_nodes(|reader, guid| {
+        (objects.contains(&guid)
+            && !reader
+                .world
+                .model_draw_state(guid)
+                .is_some_and(|m| m.do_not_draw))
+        .then_some((0, Some(origin)))
+    })?;
     nodes.sort_by_key(|node| objects.iter().position(|&guid| guid == node.guid));
     Some(nodes)
 }

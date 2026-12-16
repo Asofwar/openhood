@@ -20,6 +20,7 @@ enum SceneAction {
     Register(bool),
     Scratch(bool),
     Visibility(bool),
+    SuppressModel(bool),
     Blend {
         target: f32,
         duration: f32,
@@ -39,6 +40,8 @@ pub struct ModelDrawState {
     pub in_default_scene: bool,
     /// Visibility from the object, its parent and the scene gates, independent of registration.
     pub hidden: bool,
+    /// Suppress this mesh alone. Do not hide attached effects or children.
+    pub do_not_draw: bool,
     pub propagate_fade: bool,
     /// Scene model flag `0x20` keeps the model fully opaque during fades.
     pub never_fade: bool,
@@ -137,6 +140,7 @@ pub struct VisualState {
     /// VisualState bit `0x40`: the object lies on the world's active lot.
     /// The loader clears it. The lot object traversal sets it.
     pub on_active_lot: bool,
+    pub do_not_draw: bool,
     /// The ghost look last requested: its type, then the Sim's age, gender
     /// and species. A type above zero sets the ghost flag (`0x10000`).
     pub ghost: [u32; 2],
@@ -199,6 +203,7 @@ impl Appearance {
                 propagate_fade: false,
                 never_fade: false,
                 on_active_lot: false,
+                do_not_draw: false,
                 ghost: [0; 2],
                 snow_blockers: 0,
                 geometry,
@@ -340,6 +345,24 @@ impl NativeObjects {
         self.set_fade_flag(owner, enabled, FadeFlag::Propagate)
     }
 
+    /// A model-only gate. Visibility of the object for queries and slot
+    /// propagation is deliberately separate.
+    pub fn set_model_suppressed(&mut self, owner: u64, suppressed: bool) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let mut state = self.world.get_mut::<Appearance>(entity)?;
+        let visual = state.visual.as_mut()?;
+        if visual.do_not_draw == suppressed {
+            return Some(false);
+        }
+        visual.do_not_draw = suppressed;
+        self.material_messages.push_back(SceneMessage {
+            entity,
+            action: SceneAction::SuppressModel(suppressed),
+        });
+        self.bump_revision();
+        Some(true)
+    }
+
     /// Stores VisualState bit `0x40`. A change resends the object's visibility
     /// state to the scene. Returns `None` without a VisualState, otherwise
     /// whether the bit changed.
@@ -352,9 +375,11 @@ impl NativeObjects {
             return Some(false);
         }
         visual.on_active_lot = on;
-        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
-            draw.revision = draw.revision.wrapping_add(1);
-        }
+        let shown = visual.visibility.shown();
+        self.material_messages.push_back(SceneMessage {
+            entity,
+            action: SceneAction::Visibility(shown),
+        });
         Some(true)
     }
 
@@ -615,6 +640,7 @@ impl NativeObjects {
                 self.world.entity_mut(entity).insert(ModelDrawState {
                     in_default_scene: !self.dynamic.contains_key(&handle),
                     hidden: appearance.scene_hidden(),
+                    do_not_draw: appearance.visual.is_some_and(|v| v.do_not_draw),
                     color: appearance
                         .visual
                         .map(|v| ModelColor::new(v.argb))
@@ -830,7 +856,10 @@ impl NativeObjects {
                 }
                 if matches!(
                     message.action,
-                    SceneAction::Register(_) | SceneAction::Visibility(_) | SceneAction::Scratch(_)
+                    SceneAction::Register(_)
+                        | SceneAction::Visibility(_)
+                        | SceneAction::Scratch(_)
+                        | SceneAction::SuppressModel(_)
                 ) {
                     if let SceneAction::Visibility(shown) = message.action {
                         if let Some(mut effect) =
@@ -847,6 +876,7 @@ impl NativeObjects {
                             SceneAction::Register(active) => draw.in_default_scene = active,
                             SceneAction::Scratch(enabled) => draw.set_scratch(enabled),
                             SceneAction::Visibility(shown) => draw.hidden = !shown,
+                            SceneAction::SuppressModel(value) => draw.do_not_draw = value,
                             _ => unreachable!(),
                         }
                         // Re-entry revalidates the same node without replacing its model.
@@ -890,6 +920,7 @@ impl NativeObjects {
                     SceneAction::Blend { .. }
                     | SceneAction::Scratch(_)
                     | SceneAction::Visibility(_)
+                    | SceneAction::SuppressModel(_)
                     | SceneAction::Opacity(_)
                     | SceneAction::Tint(_)
                     | SceneAction::Register(_) => {

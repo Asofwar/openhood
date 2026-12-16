@@ -281,6 +281,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ObjectSetDoNotDrawModel") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::set_model_suppressed(_arg0, _arg1 as u8 != 0);"),
+            ("ScriptCore.World", "World_ObjectSetCurrentLotFlag") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::set_model_current_lot(_arg0, _arg1 as u8 != 0);"),
             ("ScriptCore.Route", "Route_FindObstaclesForSimAlongRoute") => (Pointer, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::find_route_obstacles(_arg0, _arg1)"),
             ("ScriptCore.Route", "Route_SetAGS") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::set_route_profile(_arg0, _arg1);"),
             ("ScriptCore.RouteManager", "RouteManager_SetPortalAgeGenderFlags") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::set_portal_permissions(_arg0, _arg1)"),

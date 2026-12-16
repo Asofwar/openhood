@@ -965,6 +965,11 @@ impl SavedSceneRenderer {
             .unwrap_or_default();
         lot.set_object_materials(&bound);
         lot.set_object_overlays(&overlays);
+        let suppressed = live
+            .map(|(sources, _)| sources.materials.suppressed(lot.material_owners()))
+            .transpose()?
+            .unwrap_or_default();
+        lot.set_suppressed_models(&suppressed);
         let jet_rate = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {
                 (sources.particle_jet)(guid)

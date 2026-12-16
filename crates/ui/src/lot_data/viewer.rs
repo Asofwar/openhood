@@ -2065,6 +2065,14 @@ impl OpenLot {
         }
     }
 
+    /// Replace the per-mesh suppression list without detaching an object's children.
+    pub fn set_suppressed_models(&mut self, ids: &[u64]) {
+        self.objects.set_suppressed_models(ids);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_suppressed_models(ids);
+        }
+    }
+
     /// Replace live scratch and selected material maps in both views of the lot.
     pub fn set_object_overlays(&mut self, overlays: &[ObjectOverlay]) {
         self.objects.set_object_overlays(overlays);

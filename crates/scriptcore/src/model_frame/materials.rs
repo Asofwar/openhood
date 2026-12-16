@@ -126,6 +126,36 @@ pub(crate) fn collect_overlays<'a>(
     Some(rows)
 }
 
+pub type SuppressedModelSinkV1 = extern "system" fn(*mut c_void, *const u64);
+pub type VisitSuppressedModelsV1 =
+    unsafe extern "system" fn(*const u64, usize, Option<SuppressedModelSinkV1>, *mut c_void) -> i32;
+
+/// Return the IDs of models with their individual draw gate closed.
+///
+/// # Safety
+/// The caller keeps the owner slice and callback context valid during this
+/// synchronous visit. The callback must copy each ID before returning.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_saved_visit_suppressed_models_v1(
+    ids: *const u64,
+    count: usize,
+    sink: Option<SuppressedModelSinkV1>,
+    context: *mut c_void,
+) -> i32 {
+    // SAFETY: the slice and sink obey the same contract as the material visitor.
+    unsafe {
+        visit(
+            ids,
+            count,
+            sink,
+            context,
+            crate::saved_native_reader::scene_entry::suppressed_models,
+        )
+    }
+}
+
 /// Visits a complete snapshot outside the reader lock.
 ///
 /// # Safety

@@ -2126,6 +2126,32 @@ mod tests {
     }
 
     #[test]
+    fn suppressing_the_model_keeps_other_visibility_gates_open() -> Result<()> {
+        use appearance::Appearance;
+        let mut world = NativeObjects::from_saved([object(1, None), object(2, Some(1))])?;
+        world.restore_appearance(
+            1,
+            Appearance::from_catalog(true, true).with_saved_visibility(0x8811),
+        );
+        world.restore_appearance(2, Appearance::from_catalog(true, true));
+        assert!(world.model_draw_state(1).unwrap().do_not_draw);
+        assert_eq!(world.set_model_suppressed(1, false), Some(true));
+        assert_eq!(world.set_model_suppressed(1, false), Some(false));
+        assert!(world.model_draw_state(1).unwrap().do_not_draw);
+        world.advance_material_blends(0.);
+        assert!(!world.model_draw_state(1).unwrap().do_not_draw);
+        world.set_model_suppressed(1, true);
+        world.set_on_active_lot(1, true);
+        world.advance_material_blends(0.);
+        assert!(world.model_draw_state(1).unwrap().do_not_draw);
+        assert!(!world.object_hidden(1));
+        assert!(!world.model_draw_state(2).unwrap().hidden);
+        assert!(!world.model_draw_state(2).unwrap().do_not_draw);
+        assert_eq!(world.set_model_suppressed(22, true), None);
+        Ok(())
+    }
+
+    #[test]
     fn the_active_lot_bit_lives_in_visual_state() -> Result<()> {
         use super::appearance::Appearance;
         let mut world = NativeObjects::from_saved([object(5, None), object(6, None)])?;

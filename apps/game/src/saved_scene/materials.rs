@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_scriptcore::model_frame::materials::{
     ObjectMaterialV1, ObjectOverlayV1, VisitObjectMaterialsV1, VisitObjectOverlaysV1,
+    VisitSuppressedModelsV1,
 };
 use oh_ui::lot_data::viewer::{CreatedModel, ObjectMaterial, ObjectOverlay};
 
@@ -12,6 +13,7 @@ use oh_ui::lot_data::viewer::{CreatedModel, ObjectMaterial, ObjectOverlay};
 pub(super) struct Source {
     colors: VisitObjectMaterialsV1,
     overlays: VisitObjectOverlaysV1,
+    suppressed: VisitSuppressedModelsV1,
 }
 
 pub(super) fn load(library: &libloading::Library) -> Result<Source> {
@@ -23,13 +25,40 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     let overlays =
         unsafe { library.get::<VisitObjectOverlaysV1>(b"oh_saved_visit_object_overlays_v1") }
             .context("find the object overlay visitor")?;
+    // SAFETY: the same DLL lends one model ID at a time during the call.
+    let suppressed =
+        unsafe { library.get::<VisitSuppressedModelsV1>(b"oh_saved_visit_suppressed_models_v1") }
+            .context("find the suppressed model visitor")?;
     Ok(Source {
         colors: *visit,
         overlays: *overlays,
+        suppressed: *suppressed,
     })
 }
 
 impl Source {
+    pub(super) fn suppressed(&self, owners: &[u64]) -> Result<Vec<u64>> {
+        extern "system" fn copy(context: *mut c_void, id: *const u64) {
+            // SAFETY: the synchronous callback receives a live ID and the output vector.
+            unsafe { (*context.cast::<Vec<u64>>()).push(*id) };
+        }
+        let mut result: Vec<u64> = Vec::new();
+        // SAFETY: both slices live through the entire synchronous call.
+        let n = unsafe {
+            (self.suppressed)(
+                owners.as_ptr(),
+                owners.len(),
+                Some(copy),
+                std::ptr::from_mut(&mut result).cast(),
+            )
+        };
+        ensure!(
+            usize::try_from(n).ok() == Some(result.len()),
+            "incomplete suppressed model frame"
+        );
+        Ok(result)
+    }
+
     pub(super) fn snapshot(
         &self,
         saved: &[u64],

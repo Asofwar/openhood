@@ -160,6 +160,33 @@ pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
     }
 }
 
+pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
+    visible(reader, guid)
+        && !reader
+            .world
+            .model_draw_state(guid)
+            .is_some_and(|m| m.do_not_draw)
+}
+
+pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    Some(
+        owners
+            .iter()
+            .copied()
+            .filter(|&guid| {
+                reader
+                    .world
+                    .model_draw_state(guid)
+                    .is_some_and(|m| m.do_not_draw)
+            })
+            .collect(),
+    )
+}
+
 pub(crate) fn particle_jet(guid: u64) -> crate::model_frame::ParticleJetFrameV1 {
     let seconds = crate::game_time::shader_seconds();
     let rate = READERS.lock().ok().and_then(|readers| {
@@ -213,7 +240,7 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
             let location = location(reader, guid).filter(|location| location.lot == lot)?;
             let handle = reader.world.handle_for_guid(guid)?;
             let object = reader.world.get(handle)?;
-            if object.spatial.sim || !object.spatial.model || !visible(reader, guid) {
+            if object.spatial.sim || !object.spatial.model || !model_visible(reader, guid) {
                 return None;
             }
             let key = reader.world.saved_model_source(guid)?;
@@ -270,7 +297,7 @@ pub(crate) fn slot_models(lot: u64) -> Option<Vec<SlotModelV1>> {
     for (actor, level) in actors {
         for child in world.children(actor) {
             let guid = child.guid;
-            if !child.spatial.model || child.spatial.sim || !visible(reader, guid) {
+            if !child.spatial.model || child.spatial.sim || !model_visible(reader, guid) {
                 continue;
             }
             let key = match reader.visual_bindings.get(&guid) {

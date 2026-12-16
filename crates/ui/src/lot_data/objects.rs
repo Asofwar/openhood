@@ -792,6 +792,7 @@ impl LotObjects {
             let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
                 || (self.hide_wall_objects && self.wall_objects.contains(&placement.id))
                 || (!self.focus_visible && placement.allow_hiding)
+                || self.materials.suppressed(placement.native_id)
             {
                 ObjectStatus::Hidden
             } else if let Some(model) = model {
