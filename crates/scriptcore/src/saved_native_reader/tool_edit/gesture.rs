@@ -167,6 +167,19 @@ impl Gesture {
                     work.deck(tile, level, 15, product)?;
                 }
             }
+            6 | 27 => {
+                ensure!(
+                    crate::saved_native_reader::roofs::allowed(id, true),
+                    "roof editing disabled"
+                );
+                if self.tool == 27 {
+                    work.pitch(points[0], self.end[1] - self.start[1])?;
+                } else if ctrl {
+                    work.remove_roof(points[1])?;
+                } else {
+                    work.roof(points, level, self.keys[0])?;
+                }
+            }
             12 | 50 if self.target == kind::WALL => {
                 let (a, b, _) = work.nearest_wall(points[1], level)?;
                 work.wall(a, b, level, None)?;
@@ -224,6 +237,38 @@ impl Gesture {
             change.publish(false)?;
         }
         Ok(false)
+    }
+}
+
+pub(crate) fn roof_selection(tool: u32, product: Tgi) {
+    use crate::saved_native_reader::roofs;
+    let Some(id) = lot() else {
+        return;
+    };
+    if !roofs::allowed(id, tool == 7) {
+        return;
+    }
+    if tool == 21 {
+        if product.type_id == oh_formats::types::ROOF_STYLE {
+            roofs::edit::set_style(id, crate::resources::managed_key_bytes(Some(product)));
+        }
+        roofs::auto_roof(id);
+        crate::user_tools::events::notify(3, 0, 0);
+    } else {
+        let apply = || -> Result<()> {
+            let mut work = Workspace::open(id)?;
+            work.roof_pattern(product)?;
+            if let Some(change) = work.finish()? {
+                ensure!(
+                    history::structure(change),
+                    "roof pattern publication failed"
+                );
+            }
+            Ok(())
+        };
+        if let Err(error) = apply() {
+            eprintln!("Cannot apply roof material. {error:#}");
+        }
     }
 }
 

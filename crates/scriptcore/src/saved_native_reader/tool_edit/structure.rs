@@ -2,6 +2,7 @@
 //! grids and their key ordinals in one snapshot throughout undo and redo.
 
 mod floors;
+mod roof;
 mod rooms;
 mod walls;
 
@@ -33,6 +34,7 @@ struct Stream {
 
 pub(super) struct Change {
     pub(super) lot: u64,
+    roof_tool: bool,
     streams: Vec<Stream>,
     rooms: BTreeSet<i32>,
 }
@@ -50,7 +52,7 @@ impl Change {
         let package = save_resource_scope::active_package()?.context("missing lot package")?;
         let mut edited = BTreeSet::new();
         let mut data = Vec::with_capacity(self.streams.len());
-        let mut roof = None;
+        let mut roof = self.roof_tool.then_some(false);
         for item in &self.streams {
             let expected = if redo {
                 item.before.as_deref()
@@ -128,6 +130,7 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
     !streams.is_empty()
         && super::history::structure(Change {
             lot,
+            roof_tool: true,
             streams,
             rooms: BTreeSet::new(),
         })
@@ -135,6 +138,7 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
 
 pub(super) struct Workspace {
     lot: u64,
+    roof_tool: bool,
     package: Arc<Package>,
     pub(super) plot: LotPlacement,
     pub(super) size: [u32; 2],
@@ -193,6 +197,7 @@ impl Workspace {
             .collect();
         Ok(Self {
             lot: id,
+            roof_tool: false,
             package,
             plot,
             size: desc.dimensions,
@@ -294,6 +299,7 @@ impl Workspace {
         }
         Ok((!streams.is_empty()).then_some(Change {
             lot: self.lot,
+            roof_tool: self.roof_tool,
             streams,
             rooms: self.rooms,
         }))

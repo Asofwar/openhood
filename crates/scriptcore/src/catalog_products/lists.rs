@@ -408,14 +408,21 @@ pub(crate) fn blueprint_key(key: Tgi) -> Option<Tgi> {
     objd::build::blueprint(&data).ok()?
 }
 
-pub(crate) fn tool_default(id: u32) -> Option<Tgi> {
-    let item = match id {
-        0 => structural(0)?.iter().find(|p| {
+pub(crate) fn wall_product(kind: u32) -> Option<Tgi> {
+    structural(0)?
+        .iter()
+        .find(|p| {
             resources::read_installed_resource(p.key)
                 .ok()
                 .and_then(|data| oh_formats::catalog_wall::parse(&data).ok())
-                .is_some_and(|wall| wall.kind == 1)
-        })?,
+                .is_some_and(|wall| wall.kind == kind)
+        })
+        .map(|p| p.key)
+}
+
+pub(crate) fn tool_default(id: u32) -> Option<Tgi> {
+    let item = match id {
+        0 => return wall_product(1),
         1 | 2 => surfaces()?
             .iter()
             .find(|p| p.object.finish.as_ref().is_some_and(|f| f.kind == 3 - id))?,
