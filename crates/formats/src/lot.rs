@@ -805,10 +805,10 @@ pub struct TerrainLayer {
 /// Terrain layer references and the uninterpreted words that follow them.
 #[derive(Debug)]
 pub struct TerrainLayers {
-    /// 12 in world files, 14 in saved neighborhoods.
+    /// 12 or 13 in world files, 14 in saved neighborhoods.
     pub version: u32,
     pub layers: Vec<TerrainLayer>,
-    /// The first and last words after the records, present in both versions.
+    /// The first and last words after the records, present in all three versions.
     pub trailer: [u32; 2],
     /// The word version 14 inserts between the trailer words.
     pub saved_word: Option<u32>,
@@ -818,7 +818,7 @@ pub struct TerrainLayers {
 pub fn parse_terrain_layers(bytes: &[u8]) -> Result<TerrainLayers, Error> {
     let mut reader = Reader::new(bytes, "lot terrain layer header");
     let version = reader.word()?;
-    if !matches!(version, 12 | 14) {
+    if !matches!(version, 12..=14) {
         return Err(Error::Version {
             kind: "lot terrain layers",
             version,

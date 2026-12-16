@@ -369,6 +369,50 @@ fn terrain_layers_preserve_texture_order() {
 }
 
 #[test]
+fn version_13_terrain_layers_keep_two_trailer_words_even_when_empty() {
+    let layers = [(31u16, 1700u32), (12, 52)];
+    for records in [&layers[..0], &layers[..]] {
+        let mut bytes = Vec::new();
+        let count = records.len() as u32;
+        words(&mut bytes, &[13, count]);
+        for &(texture, coverage) in records {
+            bytes.extend(texture.to_le_bytes());
+            words(&mut bytes, &[coverage]);
+        }
+        words(&mut bytes, &[u32::MAX, count]);
+        let parsed = lot::parse_terrain_layers(&bytes).unwrap();
+        assert_eq!(parsed.version, 13);
+        assert_eq!(parsed.saved_word, None);
+        assert_eq!(parsed.trailer, [u32::MAX, count]);
+        assert_eq!(
+            parsed
+                .layers
+                .iter()
+                .map(|layer| (layer.texture_ref, layer.coverage_count))
+                .collect::<Vec<_>>(),
+            records
+        );
+        for end in 0..bytes.len() {
+            assert!(lot::parse_terrain_layers(&bytes[..end]).is_err());
+        }
+        bytes.push(0);
+        assert!(lot::parse_terrain_layers(&bytes).is_err());
+    }
+}
+
+#[test]
+fn unknown_terrain_layer_versions_reject_an_otherwise_valid_header() {
+    for version in [11, 15] {
+        let mut bytes = Vec::new();
+        words(&mut bytes, &[version, 0, u32::MAX, 0]);
+        assert!(matches!(
+            lot::parse_terrain_layers(&bytes),
+            Err(lot::Error::Version { version: found, .. }) if found == version
+        ));
+    }
+}
+
+#[test]
 fn saved_terrain_layers_insert_one_word_between_the_trailer_words() {
     let mut bytes = Vec::new();
     words(&mut bytes, &[14, 1]);
@@ -383,7 +427,7 @@ fn saved_terrain_layers_insert_one_word_between_the_trailer_words() {
     for end in 0..bytes.len() {
         assert!(lot::parse_terrain_layers(&bytes[..end]).is_err());
     }
-    // A version-12 header cannot carry the extra word, and other versions are rejected.
+    // Neither world version can carry the extra word from a save.
     bytes[0] = 12;
     assert!(lot::parse_terrain_layers(&bytes).is_err());
     bytes[0] = 13;
