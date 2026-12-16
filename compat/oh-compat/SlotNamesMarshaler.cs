@@ -50,6 +50,26 @@ namespace OpenHood.Compat
                 throw new MarshalDirectiveException("Invalid pond ID block.");
         }
 
+        public static void AdoptRoadValues(ref float[] values, IntPtr data)
+        {
+            if (data == IntPtr.Zero)
+                return;
+            try
+            {
+                int n = Marshal.ReadInt32(data);
+                if (n < 0 || n > int.MaxValue / sizeof(float) - 1)
+                    throw new MarshalDirectiveException("Invalid road array count.");
+                var result = new float[n];
+                if (n > 0)
+                    Marshal.Copy(IntPtr.Add(data, sizeof(float)), result, 0, n);
+                values = result;
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(data);
+            }
+        }
+
         public static void AdoptPositions(ref float[] positions, IntPtr data)
         {
             if (data != IntPtr.Zero && !PuddleBridge.Take(data, ref positions))

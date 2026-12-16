@@ -128,6 +128,7 @@ impl SlotCategory {
 #[link(name = "ole32")]
 extern "system" {
     fn CoTaskMemAlloc(bytes: usize) -> *mut c_void;
+    fn CoTaskMemFree(block: *mut c_void);
 }
 
 pub(super) fn read_slot_resource<T>(key: Tgi, decode: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
@@ -394,6 +395,19 @@ pub(super) fn allocate_words(names: &[u32]) -> Result<*mut c_void> {
     allocate_counted_words(names)
 }
 
+/// Allocate both results before transferring either of them to Mono.
+pub(crate) fn allocate_word_pair(a: &[u32], b: &[u32]) -> Result<(*mut c_void, *mut c_void)> {
+    let first = allocate_counted_words(a)?;
+    match allocate_counted_words(b) {
+        Ok(second) => Ok((first, second)),
+        Err(error) => {
+            // SAFETY: the first block still belongs to us on this path.
+            unsafe { CoTaskMemFree(first) };
+            Err(error)
+        }
+    }
+}
+
 /// A primary footprint with no areas still returns an allocated zero count.
 pub(crate) fn allocate_counted_words(names: &[u32]) -> Result<*mut c_void> {
     ensure!(
@@ -414,10 +428,6 @@ pub(crate) fn allocate_counted_words(names: &[u32]) -> Result<*mut c_void> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    extern "system" {
-        fn CoTaskMemFree(block: *mut c_void);
-    }
 
     /// Builds a one-chunk RCOL holding one routing, containment or FX row.
     fn table(name: u32, bone: u32, counts: [u32; 3]) -> Vec<u8> {

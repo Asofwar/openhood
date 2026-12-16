@@ -200,6 +200,7 @@ impl ValidatedImport {
                             | "World_GetInsideRoomsAtLevelImpl"
                             | "World_GetTilesWithFloorFeaturesImpl"
                             | "World_GetAllPondIds"
+                            | "World_FindPlacesOnRoad"
                             | "World_FindPondRepresentativePositions"
                             | "World_GetRainPuddlesOnLotImpl"
                             | "World_ObjectGetFootprintNameHashes"
@@ -284,6 +285,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            // The array form accepts the GUID buffer but does not filter by it.
+            ("ScriptCore.World", "World_FindPlacesOnRoad") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer, Scalar("u32"), Scalar("u32"), Scalar("f32"), Pointer, Pointer], "unsafe { crate::saved_native_reader::road_places::arrays(_arg0, _arg2, _arg3, _arg4, _arg5, _arg6, _arg7) }"),
             ("ScriptCore.World", "World_GetAllPondIds") => (Scalar("i8"), &[Scalar("u64"), Pointer], "unsafe { crate::saved_native_reader::ponds::publish_array(_arg0, _arg1, crate::saved_native_reader::ponds::oh_world_pond_ids) }"),
             ("ScriptCore.World", "World_FindPondRepresentativePositions") => (Scalar("i8"), &[Scalar("u64"), Pointer], "unsafe { crate::saved_native_reader::ponds::publish_array(_arg0, _arg1, crate::saved_native_reader::ponds::oh_world_pond_positions) }"),
             ("ScriptCore.World", "World_GetRainPuddlesOnLotImpl") => (Scalar("i8"), &[Scalar("u64"), Pointer], "unsafe { crate::saved_native_reader::ponds::publish_array(_arg0, _arg1, crate::saved_native_reader::puddles::oh_world_rain_puddles) }"),

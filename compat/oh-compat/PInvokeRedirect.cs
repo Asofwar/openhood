@@ -150,6 +150,8 @@ namespace OpenHood.Compat
                     "System.Int32[]", VariantType.I4, typeof(RouteRoomMarshaler));
                 AdjustArrayParameter(module, "ScriptCore.RouteManager", "RouteManager_IsOkToIdleAtCurrentLocation", 4, 1,
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.World", "World_FindPlacesOnRoad", 8, 1,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustArrayParameter(module, "ScriptCore.World", "World_TestObjectPlacementPQI", 5, 2,
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustArrayParameter(module, "ScriptCore.World", "World_TestObjectPlacementPQEI", 9, 2,
@@ -396,6 +398,28 @@ namespace OpenHood.Compat
             if (module.Assembly.Name.Name != "ScriptCore" || method.DeclaringType.FullName != "ScriptCore.World"
                 || !IsEngineImportModule(import.Module.Name))
                 return;
+            if (import.EntryPoint == "World_FindPlacesOnRoad")
+            {
+                var parameters = method.Parameters;
+                if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.Boolean
+                    || parameters.Count != 8 || parameters[0].ParameterType.MetadataType != MetadataType.UInt64
+                    || parameters[1].ParameterType.FullName != "System.UInt64[]"
+                    || parameters[2].ParameterType.FullName != "Sims3.SimIFace.Vector3&"
+                    || parameters[3].ParameterType.MetadataType != MetadataType.UInt32
+                    || parameters[4].ParameterType.MetadataType != MetadataType.UInt32
+                    || parameters[5].ParameterType.MetadataType != MetadataType.Single)
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                var arrays = parameters.Skip(6).ToArray();
+                foreach (var result in arrays)
+                {
+                    var shape = result.MarshalInfo as SafeArrayMarshalInfo;
+                    if (result.ParameterType.FullName != "System.Single[]&"
+                        || shape == null || shape.ElementType != VariantType.R4)
+                        throw new InvalidOperationException("Unexpected result for " + method.FullName + ".");
+                }
+                AdoptArrayOutputs(method, arrays, "AdoptRoadValues");
+                return;
+            }
             bool ids = import.EntryPoint == "World_GetAllPondIds";
             if (ids || import.EntryPoint == "World_FindPondRepresentativePositions"
                 || import.EntryPoint == "World_GetRainPuddlesOnLotImpl")

@@ -377,7 +377,7 @@ pub(crate) mod ponds;
 #[cfg(native_stubs)]
 pub(crate) mod puddles;
 #[cfg(native_stubs)]
-mod road_places;
+pub(crate) mod road_places;
 #[cfg(native_stubs)]
 pub(crate) mod route_candidates;
 #[cfg(native_stubs)]
@@ -2937,36 +2937,18 @@ pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
     })
 }
 
-/// `World_FindPlaceOnRoad` without an object finds a place beside the nearest
-/// road. Ground height includes lots at level 0. `None` represents a native
-/// `false`. Placement of a specific object, a missing road network or an
-/// unknown ground height still count as unsupported.
+/// The one-place and array imports share the same object placement test.
 #[cfg(native_stubs)]
 pub(crate) fn place_on_road(
     object: u64,
     position: [f32; 3],
     kind: u32,
 ) -> Option<crate::road_network::RoadPlace> {
-    let find = || -> Result<Option<crate::road_network::RoadPlace>, ()> {
-        if object != 0 {
-            return Err(());
-        }
-        let package = crate::save_resource_scope::active_package().map_err(|_| ())?;
-        let readers = READERS.lock().map_err(|_| ())?;
-        let reader = readers.active.as_ref().ok_or(())?;
-        let roads = reader
-            .routing
-            .as_ref()
-            .and_then(|routing| routing.roads.as_ref())
-            .ok_or(())?;
-        roads.place_on_road(position, kind, |x, z| {
-            ground_height(reader, package.as_deref()?, x, z)
-        })
-    };
-    find().unwrap_or_else(|()| {
+    let Some((places, _)) = road_places::find(object, position, kind, 1, 0.) else {
         record_unimplemented("World_FindPlaceOnRoad");
-        None
-    })
+        return None;
+    };
+    places.into_iter().next()
 }
 
 /// The floor of the lot under the point on level 0: `Some(None)` off lots
