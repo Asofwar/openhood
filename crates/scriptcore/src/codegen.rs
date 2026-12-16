@@ -173,6 +173,9 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.PersistImports", "Serializer_LookupFieldOffsets")
+                    | ("ScriptCore.PersistImports", "Serializer_ReadFastFields")
+                    | ("ScriptCore.PersistImports", "Serializer_WriteFastFields")
                     | ("ScriptCore.Audio", "Audio_StartSoundArrayImpl")
                     | ("ScriptCore.Audio", "Audio_UpdateSoundArrayImpl")
                     | ("ScriptCore.Audio", "Audio_SoundFinishedCallbackImpl")
@@ -645,6 +648,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.PersistImports", "Serializer_LookupFieldOffsets") => (Scalar("u32"), &[Pointer], "crate::serializer::lookup(_arg0)"),
+            ("ScriptCore.PersistImports", "Serializer_ReadFastFields") => (Scalar("i32"), &[Pointer, Pointer, Scalar("u32")], "crate::serializer::fields(false, _arg0, _arg1, _arg2) as i32"),
+            ("ScriptCore.PersistImports", "Serializer_WriteFastFields") => (Scalar("u32"), &[Pointer, Pointer, Scalar("u32")], "crate::serializer::fields(true, _arg0, _arg1, _arg2)"),
+            ("ScriptCore.PersistImports", "Serializer_ReadPrimitiveArray") => (Scalar("i32"), &[Pointer, Scalar("u32"), Scalar("u8")], "crate::serializer::array(false, _arg0, _arg1, _arg2)"),
+            ("ScriptCore.PersistImports", "Serializer_WritePrimitiveArray") => (Scalar("i32"), &[Pointer, Scalar("u32"), Scalar("u8")], "crate::serializer::array(true, _arg0, _arg1, _arg2)"),
             ("ScriptCore.Audio", "Audio_StartSoundMP3Impl") => (Scalar("u32"), &[AbiKind::WideString], "crate::saved_native_reader::music::start(unsafe { crate::native::read_string(_arg0, 259) })"),
             ("ScriptCore.Audio", "Audio_StartSoundArrayImpl") => (Scalar("u32"), &[AbiKind::WideString, AbiKind::WideString, Pointer], "unsafe { crate::sound_arrays::start(_arg0,_arg1,_arg2) }"),
             ("ScriptCore.Audio", "Audio_UpdateSoundArrayImpl") => (Scalar("i8"), &[Scalar("u32"), AbiKind::WideString, Pointer], "unsafe { crate::sound_arrays::update(_arg0,_arg1,_arg2) }"),

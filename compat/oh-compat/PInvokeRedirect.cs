@@ -467,6 +467,20 @@ namespace OpenHood.Compat
                             arg.MarshalInfo = OpaqueMarshalInfo(module);
                             arg.HasFieldMarshal = true;
                         }
+                        if (method.DeclaringType.FullName == "ScriptCore.PersistImports"
+                            && IsEngineImportModule(import.Module.Name)
+                            && (import.EntryPoint == "Serializer_LookupFieldOffsets"
+                                || import.EntryPoint == "Serializer_ReadFastFields"
+                                || import.EntryPoint == "Serializer_WriteFastFields"))
+                        {
+                            int index = import.EntryPoint == "Serializer_LookupFieldOffsets" ? 0 : 1;
+                            var arg = method.Parameters.Count == (index == 0 ? 1 : 3) ? method.Parameters[index] : null;
+                            if (arg == null || arg.ParameterType.FullName != "ScriptCore.PersistFastField[]"
+                                || arg.MarshalInfo != null)
+                                throw new InvalidOperationException("Unexpected fast field table.");
+                            arg.MarshalInfo = OpaqueMarshalInfo(module);
+                            arg.HasFieldMarshal = true;
+                        }
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)

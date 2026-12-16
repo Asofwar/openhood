@@ -228,6 +228,9 @@ mod scene_ray;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod script_files;
+#[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod serializer;
 #[cfg(native_stubs)]
 mod sim_builder;
 #[cfg(any(native_stubs, test))]

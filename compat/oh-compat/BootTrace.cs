@@ -349,6 +349,7 @@ namespace OpenHood.Compat
         {
             Stage("mount installed resources for managed lookups");
             ResourceBridge.Enable();
+            SerializerBridge.Enable();
             Stage("bind script window events");
             UiEventBridge.Enable();
             SacsEventBridge.Enable();

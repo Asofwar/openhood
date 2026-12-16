@@ -343,6 +343,31 @@ namespace OpenHood.Compat
             if (persistedClass == null || imports == null)
                 return false;
 
+            var lookup = imports.Methods.SingleOrDefault(method => method.Name == "Serializer_LookupFieldOffsets"
+                && method.IsStatic && method.IsPInvokeImpl && method.Parameters.Count == 1
+                && method.Parameters[0].ParameterType.FullName == "ScriptCore.PersistFastField[]"
+                && method.Parameters[0].MarshalInfo is CustomMarshalInfo);
+            if (lookup != null)
+            {
+                var capture = module.ImportReference(typeof(SerializerBridge).GetMethod("Capture"));
+                bool captured = false;
+                foreach (var method in persistedClass.Methods.Where(m => m.HasBody
+                    && (m.Name == "Read" || m.Name == "InitFieldList")))
+                    foreach (var instruction in method.Body.Instructions)
+                    {
+                        var getter = instruction.Operand as MethodReference;
+                        if ((instruction.OpCode != OpCodes.Callvirt && instruction.OpCode != OpCodes.Call)
+                            || getter == null || getter.DeclaringType.FullName != "System.Reflection.FieldInfo"
+                            || getter.Name != "get_FieldHandle" || !getter.HasThis || getter.Parameters.Count != 0
+                            || getter.ReturnType.FullName != "System.RuntimeFieldHandle")
+                            continue;
+                        instruction.OpCode = OpCodes.Call;
+                        instruction.Operand = capture;
+                        captured = true;
+                    }
+                return captured;
+            }
+
             var read = persistedClass.Methods.SingleOrDefault(method => method.Name == "Read"
                 && method.HasBody && !method.IsStatic && method.ReturnType.MetadataType == MetadataType.Void
                 && method.Parameters.Count == 2
