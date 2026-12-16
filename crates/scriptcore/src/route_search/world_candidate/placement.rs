@@ -282,6 +282,37 @@ impl SavedSearchWorld<'_> {
         })
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn hypothetical_outline(
+        &self,
+        object: u64,
+        points: &[Point],
+        origin: Point,
+        angle: f32,
+        flags: u32,
+    ) -> Result<Vec<Point>, Unsupported> {
+        let offset = if diagonal_angle(angle) {
+            self.diagonal_pivot(object, flags)?
+        } else {
+            [0.; 2]
+        };
+        Ok(project(points, origin, angle, offset))
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn pair_outlines(
+        &self,
+        object: u64,
+        level: i32,
+    ) -> Result<Vec<(Vec<Point>, u32)>, Unsupported> {
+        Ok(self
+            .projection(object, level, 5, true)?
+            .areas
+            .into_iter()
+            .map(|a| (a.points, a.intersection))
+            .collect())
+    }
+
     pub(crate) fn placement_outlines(
         &self,
         object: u64,

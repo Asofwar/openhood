@@ -24,7 +24,7 @@ pub(in crate::saved_native_reader) struct PlacementTest<'a> {
 }
 
 impl PlacementTest<'_> {
-    fn outline(&self) -> [[f32; 2]; 8] {
+    pub(in crate::saved_native_reader) fn outline(&self) -> [[f32; 2]; 8] {
         let [x, z] = self.local;
         let (s, c) = f64::from(self.angle).sin_cos();
         let (s, c) = (s as f32, c as f32);
