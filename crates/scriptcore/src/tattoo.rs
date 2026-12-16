@@ -31,6 +31,43 @@ pub(crate) fn colors(units: Option<Vec<u16>>, layer: u32) -> *mut c_void {
     words(&preset.colors(layer), "CASUtils_ExtractTattooColors")
 }
 
+pub(crate) fn merge(base: Option<Vec<u16>>, layers: [Option<Vec<u16>>; 5]) -> *mut c_void {
+    let Some(base) = base.filter(|_| layers[0].is_some()) else {
+        return null_mut();
+    };
+    let mut result = TattooPreset::read(base);
+    result.merge_templates(
+        layers
+            .into_iter()
+            .map_while(|units| units.map(TattooPreset::read)),
+    );
+    text(result)
+}
+
+pub(crate) fn extract(
+    base: Option<Vec<u16>>,
+    composite: Option<Vec<u16>>,
+    layer: u32,
+) -> *mut c_void {
+    let (Some(base), Some(composite)) = (base, composite) else {
+        return null_mut();
+    };
+    let mut result = TattooPreset::read(base);
+    result.extract_template(&TattooPreset::read(composite), layer);
+    text(result)
+}
+
+pub(crate) fn index(
+    composite: Option<Vec<u16>>,
+    template: Option<Vec<u16>>,
+    match_colors: bool,
+) -> i32 {
+    let (Some(composite), Some(template)) = (composite, template) else {
+        return 0;
+    };
+    TattooPreset::read(composite).template_index(&TattooPreset::read(template), match_colors)
+}
+
 pub(crate) fn dimensions(units: Option<Vec<u16>>, primary: bool) -> *mut c_void {
     let Some(preset) = units.map(TattooPreset::read) else {
         return null_mut();

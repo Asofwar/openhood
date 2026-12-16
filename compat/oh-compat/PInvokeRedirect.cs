@@ -702,6 +702,8 @@ namespace OpenHood.Compat
             AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_DesignPresetReplaceHairColorsImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 3, "CASUtils_InjectTattooColors",
                 "CASUtils_InjectTattooOpacity", "CASUtils_InjectTattooDimensions");
+            AdjustStringReturns(module, "ScriptCore.CASUtils", 6, "CASUtils_DesignPresetMergeTattooTemplates");
+            AdjustStringReturns(module, "ScriptCore.CASUtils", 3, "CASUtils_DesignPresetExtractTattooTemplate");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 0, "DownloadContent_GetExportBinPackageNamesImpl");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 1, "DownloadContent_GetExportBinPackageInfoImpl");
             AdjustStringReturns(module, "ScriptCore.EAText", 4,

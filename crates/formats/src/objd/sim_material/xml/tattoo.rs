@@ -69,6 +69,67 @@ impl TattooPreset {
         self.replace(name, 2, bytes.to_vec(), format_numbers(&rgba(bytes)));
     }
 
+    fn mask(&self, layer: i32) -> Option<&Value> {
+        let value = self.first(&format!("Layer{layer}Mask"))?.1;
+        (value.bytes.len() == 16).then_some(value)
+    }
+
+    /// Copy only material channels. Position, enable flags and global
+    /// opacity belong to the destination.
+    fn copy_layer(&mut self, other: &Self, from: i32, to: i32) {
+        if let Some(mask) = other.mask(from) {
+            self.replace(
+                &format!("Layer{to}Mask"),
+                3,
+                mask.bytes.clone(),
+                mask.text.clone(),
+            );
+        }
+        for channel in CHANNELS {
+            if let Some(word) = other.word(&format!("Layer{from}Color{channel}")) {
+                self.color(&format!("Layer{to}Color{channel}"), word);
+            }
+        }
+    }
+
+    pub fn extract_template(&mut self, composite: &Self, index: u32) {
+        self.copy_layer(composite, index as i32, 1);
+    }
+
+    pub fn merge_templates(&mut self, templates: impl IntoIterator<Item = Self>) {
+        for (layer, source) in (1..=5).zip(templates) {
+            self.copy_layer(&source, 1, layer);
+            self.replace(
+                &format!("Layer{layer}Enabled"),
+                7,
+                vec![1],
+                "true".to_owned(),
+            );
+        }
+    }
+
+    /// Search even disabled layers. An absent value on either side
+    /// prevents a match, including when both are absent.
+    pub fn template_index(&self, template: &Self, match_colors: bool) -> i32 {
+        let Some(mask) = template.mask(1) else {
+            return -1;
+        };
+        (1..=5)
+            .find(|&layer| {
+                self.mask(layer)
+                    .is_some_and(|value| value.bytes == mask.bytes)
+                    && (!match_colors
+                        || CHANNELS.into_iter().all(|ch| {
+                            template
+                                .word(&format!("Layer1Color{ch}"))
+                                .is_some_and(|word| {
+                                    self.word(&format!("Layer{layer}Color{ch}")) == Some(word)
+                                })
+                        }))
+            })
+            .unwrap_or(-1)
+    }
+
     fn point(&self, name: &str) -> Option<[f32; 2]> {
         let bytes = self.first(name)?.1.bytes.first_chunk::<8>()?;
         Some(std::array::from_fn(|i| {
@@ -179,6 +240,36 @@ mod tests {
         assert_eq!(next.colors(5), [0xff00_ff00]);
         assert_eq!(next.opacity(), 0x4080_00ff);
         assert!(next.first("Layer5ColorG").is_none());
+    }
+
+    #[test]
+    fn templates_move_the_first_layer_without_overwriting_placement() {
+        fn layer(n: u32, id: u32, tint: u32) -> String {
+            let mut values = format!(
+                r#"<value key="Layer{n}Mask" value="key:00B2D882:00000003:{id:016x}"/><value key="Layer{n}Enabled" value="false"/>"#
+            );
+            for c in CHANNELS {
+                values.push_str(&format!(
+                    r#"<value key="Layer{n}Color{c}" value="{tint},0,0,1"/>"#
+                ));
+            }
+            values
+        }
+        let design = |body: String| read(&format!(r#"<complate name="A">{body}</complate>"#));
+        let base = || design(layer(1, 1, 0));
+        let second = || design(layer(1, 2, 1));
+        let mut composite = design(layer(1, 2, 0) + &layer(2, 3, 1) + &layer(3, 4, 1));
+        assert_eq!(composite.template_index(&second(), false), 1);
+        assert_eq!(composite.template_index(&second(), true), -1);
+        composite.merge_templates([base(), second()]);
+        let composite = TattooPreset::read(composite.into_units());
+        assert_eq!(composite.enabled_layers(), [0, 1]);
+        assert_eq!(composite.template_index(&second(), true), 2);
+        let mut extracted = base();
+        extracted.extract_template(&composite, 2);
+        assert!(extracted.enabled_layers().is_empty());
+        assert_eq!(extracted.template_index(&second(), true), 1);
+        assert_eq!(extracted.template_index(&read("<preset/>"), false), -1);
     }
 
     #[test]
