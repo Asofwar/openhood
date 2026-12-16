@@ -184,6 +184,7 @@ pub(super) struct Swatches {
     large: BTreeMap<u64, Recipe>,
     pub(super) hair: Option<Recipe>,
     images: BTreeMap<u64, Arc<Image>>,
+    hair_names: BTreeMap<[u32; 4], u64>,
     zoom: Option<Arc<Image>>,
     pending: BTreeMap<u64, Request>,
     pending_zoom: Option<Request>,
@@ -264,6 +265,7 @@ impl Swatches {
     }
 
     pub(super) fn hair(&mut self, name: u64, colors: [u32; 4]) -> u32 {
+        self.hair_names.insert(colors, name);
         if let Some(image) = self.images.get(&name) {
             return image.handle();
         }
@@ -271,6 +273,21 @@ impl Swatches {
             return 0;
         };
         self.queue(name, program, 256)
+    }
+
+    pub(super) fn export(&self, source: Tgi, data: &[u8]) -> Option<(Tgi, Arc<[u8]>)> {
+        let instance = match source.type_id {
+            0x0632_61da | 0x3a65_af29 => *self.hair_names.get(&hair_channels(data)?)?,
+            0x0632_6213 | 0x0632_61f0 => source.instance,
+            _ => return None,
+        };
+        let image = self.zoom.as_ref().or_else(|| self.images.get(&instance))?;
+        let key = Tgi {
+            type_id: 0xfcea_b65b,
+            group: 0,
+            instance,
+        };
+        Some((key, windows::composited_png(image.0)?))
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -291,10 +308,42 @@ impl Swatches {
     }
 }
 
+// ColorInfo stores an unsigned short usage followed by an ARGB vector.
+// An opaque override in the second group supersedes the base channel.
+fn hair_channels(data: &[u8]) -> Option<[u32; 4]> {
+    let count = u32::from_le_bytes(data.get(2..6)?.try_into().ok()?) as usize;
+    let data = data.get(6..6 + count.checked_mul(4)?)?;
+    let read = |i: usize| {
+        data.get(i * 4..i * 4 + 4)
+            .and_then(|raw| Some(u32::from_le_bytes(raw.try_into().ok()?)))
+    };
+    Some([0, 2, 3, 1].map(|i| {
+        read(i + 4)
+            .filter(|color| color >> 24 != 0)
+            .or_else(|| read(i))
+            .unwrap_or(0xff00_0000)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use oh_formats::character_materials::Step;
+
+    #[test]
+    fn exported_hair_matches_the_displayed_channels_and_active_overrides() {
+        let mut bytes = 0u16.to_le_bytes().to_vec();
+        bytes.extend(8u32.to_le_bytes());
+        for word in [1u32, 2, 3, 4, 0, 0xff00_0005, 0x77, 0x8800_0006] {
+            bytes.extend(word.to_le_bytes());
+        }
+        assert_eq!(
+            hair_channels(&bytes),
+            Some([1, 3, 0x8800_0006, 0xff00_0005])
+        );
+        bytes.pop();
+        assert!(hair_channels(&bytes).is_none());
+    }
 
     fn solid(color: u32) -> Recipe {
         Recipe {

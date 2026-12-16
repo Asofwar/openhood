@@ -130,7 +130,11 @@ pub(crate) fn resource(
             description,
             ..Default::default()
         };
-        output(kind, extract(key)?, meta, kind)
+        let mut records = extract(key)?;
+        if let Some((thumb, png)) = crate::design::color_thumbnail(key, records.get(&key)?) {
+            records.insert(thumb, png);
+        }
+        output(kind, records, meta, kind)
     })();
     i8::from(result.is_some())
 }

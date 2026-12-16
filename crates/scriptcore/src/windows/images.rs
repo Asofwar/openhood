@@ -462,6 +462,16 @@ pub(crate) fn retain_image(handle: u32) -> u32 {
     lock(&WINDOWS).retain_image(handle).unwrap_or_default()
 }
 
+/// A local export can retain the encoded image after its UI owner is released.
+#[cfg(native_stubs)]
+pub(crate) fn composited_png(handle: u32) -> Option<std::sync::Arc<[u8]>> {
+    let registry = lock(&WINDOWS);
+    match &registry.images.get(&handle)?.source {
+        ImageObject::Composited(_, data) if !data.is_empty() => Some(data.clone()),
+        _ => None,
+    }
+}
+
 /// Change the image's resource key with its content so a cached HUD
 /// texture can never hide a new recipe published under the same handle.
 #[cfg(native_stubs)]

@@ -327,6 +327,10 @@ pub(crate) fn export_images() -> Vec<(u32, Vec<u8>)> {
     editor().exports.clone()
 }
 
+pub(crate) fn color_thumbnail(key: Tgi, bytes: &[u8]) -> Option<(Tgi, Arc<[u8]>)> {
+    editor().swatches.export(key, bytes)
+}
+
 pub(crate) fn end(save: bool, xml: Option<Vec<u16>>) {
     let mut state = editor();
     state.end = Some((save, xml.unwrap_or_default()));
