@@ -33,6 +33,24 @@ pub fn bounds(spt2: &[u8], key: Tgi) -> Result<[[f32; 3]; 2], Error> {
     read_bounds(&mut reader)
 }
 
+/// Whether TREE has a nonempty canopy point array for ground leaf cover.
+/// Version 0x0202 stores point and coordinate counts at bytes 60 and 64,
+/// followed by 12 bytes per point. Version 0x0201 has no such array.
+pub fn drops_leaves(spt2: &[u8], key: Tgi) -> Result<bool, Error> {
+    let (mut reader, version) = tree(spt2, key)?;
+    if version == 0x0201 {
+        return Ok(false);
+    }
+    reader.skip(60 - 8)?;
+    let points = reader.word()?;
+    let coordinates = reader.word()?;
+    if points == 0 || points.checked_mul(3) != Some(coordinates) {
+        return Ok(false);
+    }
+    reader.skip_items(points as usize, 12)?;
+    Ok(true)
+}
+
 /// Dimensions used to insert a group of plants into the spatial index.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Collision {
@@ -353,6 +371,30 @@ mod tests {
             bytes.extend(kind.to_le_bytes());
         }
         (bytes, key)
+    }
+
+    #[test]
+    fn ground_leaves_require_complete_canopy_triples() {
+        let (legacy, key) = tree_sample(0x0201, 1, 0.);
+        assert!(!drops_leaves(&legacy, key).unwrap());
+        let (mut bytes, key) = tree_sample(0x0202, 1, 0.);
+        bytes[40..44].copy_from_slice(&80u32.to_le_bytes());
+        bytes.extend([0; 8]);
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend([0; 12]);
+        assert!(drops_leaves(&bytes, key).unwrap());
+        for end in 0..bytes.len() {
+            assert!(drops_leaves(&bytes[..end], key).is_err());
+        }
+        for (points, words) in [(0u32, 0u32), (2, 5), (u32::MAX, 3)] {
+            bytes[104..108].copy_from_slice(&points.to_le_bytes());
+            bytes[108..112].copy_from_slice(&words.to_le_bytes());
+            assert!(!drops_leaves(&bytes, key).unwrap());
+        }
+        bytes[104..108].copy_from_slice(&2u32.to_le_bytes());
+        bytes[108..112].copy_from_slice(&6u32.to_le_bytes());
+        assert!(drops_leaves(&bytes, key).is_err());
     }
 
     #[test]

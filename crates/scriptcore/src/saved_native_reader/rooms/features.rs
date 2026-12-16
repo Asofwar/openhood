@@ -10,12 +10,14 @@ use super::{query, resource, Lot, Reader, RoomGrid};
 use crate::saved_native_reader::puddles::TileRain;
 
 mod burns;
+pub(crate) mod leaves;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use burns::frame;
 const PUDDLE: u8 = 1;
 const BURNT: u8 = 2;
+const LEAVES: u8 = 8;
 const RAIN: i32 = 4;
 type Point = [i32; 3];
 
@@ -23,6 +25,7 @@ type Point = [i32; 3];
 struct Cell {
     flags: u8,
     coverage: u16,
+    leaves: u8,
 }
 
 pub(crate) struct Grid {
@@ -78,7 +81,14 @@ impl Grid {
                         if flags & BURNT != 0 {
                             grid.burns.restore(point);
                         }
-                        cells.insert(point, Cell { flags, coverage });
+                        cells.insert(
+                            point,
+                            Cell {
+                                flags,
+                                coverage,
+                                leaves: 0,
+                            },
+                        );
                     }
                 }
             }
@@ -124,6 +134,9 @@ impl Grid {
             };
             if flags & PUDDLE != 0 {
                 cell.coverage = u16::MAX;
+            }
+            if flags & LEAVES != 0 {
+                cell.leaves = 0;
             }
             cell.flags &= !flags;
             if cell.flags == 0 {

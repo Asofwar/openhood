@@ -10,6 +10,7 @@ use super::{footprints::PlantFrame, map_tag, transform_rows, READERS};
 pub(super) struct GroupBounds {
     pub(super) reach: Option<f32>,
     cluster: Option<Cluster>,
+    drops_leaves: bool,
 }
 
 #[cfg(native_stubs)]
@@ -24,6 +25,7 @@ struct Cluster {
 struct Centre {
     saved: [f32; 3],
     local: [f32; 3],
+    canopy_radius: i32,
 }
 
 #[cfg(native_stubs)]
@@ -42,7 +44,7 @@ pub(super) fn from_saved(
                 type_id: types::SPT2,
                 ..plants.model
             };
-            let &(collision, model) = shapes
+            let &(collision, model, drops_leaves) = shapes
                 .entry(key)
                 .or_insert_with(|| {
                     let vfs = crate::resources::player_vfs().ok()?;
@@ -50,6 +52,7 @@ pub(super) fn from_saved(
                     Some((
                         speedtree::collision(&bytes, key).ok(),
                         speedtree::bounds(&bytes, key).ok(),
+                        speedtree::drops_leaves(&bytes, key).unwrap_or(false),
                     ))
                 })
                 .as_ref()?;
@@ -63,7 +66,14 @@ pub(super) fn from_saved(
                     object.transform.as_ref()?,
                 )
             });
-            Some((object.guid, GroupBounds { reach, cluster }))
+            Some((
+                object.guid,
+                GroupBounds {
+                    reach,
+                    cluster,
+                    drops_leaves,
+                },
+            ))
         })
         .collect()
 }
@@ -96,13 +106,44 @@ pub(super) fn imported(
             },
         )
     });
-    Some(GroupBounds { reach, cluster })
+    Some(GroupBounds {
+        reach,
+        cluster,
+        drops_leaves: speedtree::drops_leaves(&bytes, key).unwrap_or(false),
+    })
 }
 
 #[cfg(native_stubs)]
 impl GroupBounds {
     pub(super) fn local_bounds(&self) -> Option<map_tag::Bounds> {
         self.cluster.as_ref().map(|cluster| cluster.bounds)
+    }
+
+    /// Use the authored translation until an edit moves the group, just
+    /// as the tree radius query does. Each instance has its own scale.
+    pub(super) fn leaf_centres(
+        &self,
+        world: &oh_world::native_objects::NativeObjects,
+        owner: u64,
+        mut emit: impl FnMut([f32; 3], i32),
+    ) {
+        if !self.drops_leaves {
+            return;
+        }
+        let (Some(cluster), Some(pose)) = (&self.cluster, world.world_pose(owner)) else {
+            return;
+        };
+        let unchanged = world.saved_world_transform(owner).is_some_and(|saved| {
+            saved.position == cluster.position && saved.rotation == cluster.rotation
+        });
+        for point in &cluster.points {
+            let centre = if unchanged {
+                point.saved
+            } else {
+                pose.transform_point(point.local)
+            };
+            emit(centre, point.canopy_radius);
+        }
     }
 }
 
@@ -132,6 +173,10 @@ impl Cluster {
             points.push(Centre {
                 saved: [x, y, z],
                 local,
+                canopy_radius: (0.25
+                    * ((model[1][0] - model[0][0]) + (model[1][2] - model[0][2]))
+                    * plant.instance_factor)
+                    .round() as i32,
             });
         }
         // Native group culling uses the first plant's scale on both corners.

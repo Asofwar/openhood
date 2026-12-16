@@ -717,6 +717,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_DecayLeavesImpl") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::rooms::features::leaves::decay(_arg0,_arg1)"),
+            ("ScriptCore.World", "World_DropLeavesFromTreesImpl") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::rooms::features::leaves::drop_from_trees(_arg0,_arg1)"),
             ("ScriptCore.World", "World_GetWorldNameKey") => (Pointer, &[], "crate::world_load::metadata::name_key()"),
             ("ScriptCore.World", "World_LoadTickImpl") => (Void, &[], "crate::world_load::metadata::load_tick()"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSaveUserOutfitImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), Scalar("u64")], "NativeAggregate16(crate::sim_builder::user_outfits::save(_arg0, _arg1))"),

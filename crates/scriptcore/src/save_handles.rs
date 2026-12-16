@@ -1300,6 +1300,23 @@ impl PuddleLot {
 }
 
 impl PuddleLot {
+    /// Falling leaves test the roof at and above the cell and all higher
+    /// floor sectors. The sea and the wetness map do not enter this test.
+    pub(super) fn uncovered_for_leaves(&self, part: crate::rain_puddles::Part) -> bool {
+        let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
+        !(part.level..=self.level_range[1]).any(|level| {
+            (level > part.level && self.floor_at(crate::rain_puddles::Part { level, ..part }))
+                || crate::roof_volumes::covers(
+                    &self.package,
+                    self.lot_id,
+                    self.dimensions,
+                    centre,
+                    level,
+                )
+                .is_ok_and(|covered| covered == Some(true))
+        })
+    }
+
     /// Snow may lie on the part: not below ground, not a ground sector sunk
     /// under the lot terrain, and not an outdoor floor sheltered by a roof
     /// on its level or above or by a floor above. On the ground floor only
