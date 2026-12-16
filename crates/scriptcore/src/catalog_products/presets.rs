@@ -60,6 +60,43 @@ impl<'a> List<'a> {
     }
 }
 
+fn select_index(list: &List<'_>, packed: u32) -> Option<usize> {
+    match packed & 0x00ff_ffff {
+        0 | 0x00ff_ffff => (!list.embedded.is_empty()).then_some(0),
+        id => list.index(id),
+    }
+}
+
+fn xml(type_id: u32, instance: u64, packed: u32) -> anyhow::Result<Option<Vec<u16>>> {
+    let Some(product) = resolve(Tgi {
+        type_id,
+        instance,
+        group: packed & 0xff00_0000,
+    })?
+    else {
+        return Ok(None);
+    };
+    let list = List::new(product.key, &product.object);
+    let Some(index) = select_index(&list, packed) else {
+        return Ok(None);
+    };
+    if let Some(i) = index.checked_sub(list.embedded.len()) {
+        return Ok(list.user.get(i).map(|p| p.xml.clone()));
+    }
+    let bytes = crate::resources::read_installed_resource(product.key)?;
+    Ok(objd::object_preset_xml(&bytes, index)?)
+}
+
+pub(crate) fn get_string(type_id: u32, instance: u64, packed: u32) -> *mut c_void {
+    let units = xml(type_id, instance, packed)
+        .unwrap_or_else(|_| {
+            record_unimplemented("UserToolUtils_GetPresetStringImpl");
+            None
+        })
+        .unwrap_or_default();
+    crate::resources::task_string(&units, 0u16).map_or(ptr::null_mut(), |v| v.cast())
+}
+
 pub(crate) fn ids(type_id: u32, instance: u64, group: u32) -> *mut c_void {
     let product = resolve(Tgi {
         type_id,
@@ -98,6 +135,14 @@ mod tests {
             rows.ids().collect::<Vec<_>>(),
             [12, USER_ID | 3, 1, USER_ID | 3, USER_ID | 4]
         );
+        assert_eq!(select_index(&rows, 0x0900_0000), Some(0));
+        assert_eq!(select_index(&rows, 0x09ff_ffff), Some(0));
+        assert_eq!(select_index(&rows, 0x0980_0004), Some(4));
+        let no_default = List {
+            embedded: &[],
+            user: &user,
+        };
+        assert_eq!(select_index(&no_default, 0), None);
         assert_eq!(rows.query(17, 0), 5);
         assert_eq!(rows.query(18, 0), 1);
         assert_eq!(rows.query(19, 1), u32::MAX);

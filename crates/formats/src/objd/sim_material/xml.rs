@@ -255,6 +255,32 @@ impl From<Node> for Material {
     }
 }
 
+pub(super) fn inputs(text: &str) -> Option<crate::objd::Material> {
+    use crate::{objd, types};
+    fn visit(node: &Material, out: &mut objd::Material) {
+        if node.resource.type_id == types::XML && !out.templates.contains(&node.resource) {
+            out.templates.push(node.resource)
+        }
+        for value in &node.values {
+            let Some(key) = resource_key(&value.text) else {
+                continue;
+            };
+            if matches!(key.type_id, types::DDS | types::IMAG_PNG | types::TXTC) {
+                out.textures.push(key);
+                if objd::is_diffuse_input(objd::ComplateString::Inline(value.name.as_bytes())) {
+                    out.diffuse.push(key);
+                }
+            }
+        }
+        for child in &node.patterns {
+            visit(child, out)
+        }
+    }
+    let mut out = objd::Material::default();
+    visit(&read(text)?, &mut out);
+    Some(out)
+}
+
 fn read(xml: &str) -> Option<Material> {
     read_with_names(xml, &mut Names::default())
 }

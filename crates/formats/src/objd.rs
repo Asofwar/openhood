@@ -247,7 +247,7 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
     let mut materials = Vec::new();
     let mut preset_ids = Vec::new();
     for _ in 0..material_count {
-        let (id, preset) = material_preset(&mut body)?;
+        let (id, preset) = material_preset(&mut body, version)?;
         preset_ids.push(id);
         if decode_presets {
             materials.push(parse_material(preset)?);
@@ -715,17 +715,52 @@ fn read_vpxy(data: &[u8]) -> Result<(Vec<VisualReference>, Reader<'_>), Error> {
     Ok((references, body))
 }
 
-fn material_preset<'a>(body: &mut Reader<'a>) -> Result<(u32, Reader<'a>), Error> {
-    if body.byte()? != 1 {
-        body.skip(4)?;
-    }
-    let size = body.count()?;
+fn material_preset<'a>(body: &mut Reader<'a>, version: u32) -> Result<(u32, Reader<'a>), Error> {
+    let binary = version >= 0x15 && body.byte()? != 0;
+    let length = body.count()?;
+    // The binary branch counts bytes. The text stream counts UTF-16 units.
+    let size = if binary {
+        length
+    } else {
+        length.checked_mul(2).ok_or(Error::Truncated)?
+    };
     let preset = Reader(body.take(size)?);
     let id = body.word()?;
     Ok((id, preset))
 }
 
+/// Render a single installed design. Decoding another preset is unnecessary.
+pub fn object_preset_xml(bytes: &[u8], index: usize) -> Result<Option<Vec<u16>>, Error> {
+    let (version, mut body, _) = keyed(bytes, false)?;
+    if index >= body.count()? {
+        return Ok(None);
+    }
+    for _ in 0..index {
+        material_preset(&mut body, version)?;
+    }
+    let (_, preset) = material_preset(&mut body, version)?;
+    design_xml(preset.0).map(Some)
+}
+
+/// Expand either a standalone binary design or the text form stored in
+/// older object resources.
+pub fn design_xml(bytes: &[u8]) -> Result<Vec<u16>, Error> {
+    if bytes.len() >= 2 && bytes.first() == Some(&b'B') {
+        let (block, keys) = key_section(Reader(&bytes[2..]), false)?;
+        let keys = keys
+            .into_iter()
+            .map(|key| (key.type_id != 0).then_some(key))
+            .collect::<Vec<_>>();
+        sim_material::object_xml(block, &keys)
+    } else {
+        Ok(material_xml(bytes))
+    }
+}
+
 fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {
+    if preset.0.first() != Some(&b'B') {
+        return sim_material::text_inputs(preset.0);
+    }
     preset.skip(2)?;
     let (block, keys) = key_section(preset, false)?;
     parse_complate(block, &keys, false)

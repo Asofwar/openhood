@@ -106,6 +106,17 @@ pub(crate) fn compiled_preset_xml(
     Ok(Some(xml::compiled(root)))
 }
 
+pub(super) fn object_xml(mut block: Reader<'_>, keys: &[Option<Tgi>]) -> Result<Vec<u16>, Error> {
+    let root = node(&mut block, keys, 0)?;
+    Ok(xml::compiled(root))
+}
+
+pub(super) fn text_inputs(data: &[u8]) -> Result<super::Material, Error> {
+    let units = material_xml(data);
+    let text = String::from_utf16(&units).map_err(|_| Error::Invalid("object material text"))?;
+    xml::inputs(&text).ok_or(Error::Invalid("object material XML"))
+}
+
 fn node(input: &mut Reader<'_>, keys: &[Option<Tgi>], depth: usize) -> Result<Node, Error> {
     if depth >= 32 {
         return Err(Error::Invalid("CAS pattern depth"));

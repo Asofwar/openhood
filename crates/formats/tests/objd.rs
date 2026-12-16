@@ -29,6 +29,34 @@ fn reads_localization_and_model_link_from_catalog_entry() {
 }
 
 #[test]
+fn both_preset_encodings_keep_the_following_id_aligned() {
+    let original =
+        r#"<preset><complate name="a" reskey="key:0333406c:00000000:0000000000000055"/></preset>"#;
+    let units: Vec<u16> = original.encode_utf16().collect();
+    let mut body = 2u32.to_le_bytes().to_vec();
+    body.push(0);
+    body.extend((units.len() as u32).to_le_bytes());
+    body.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+    body.extend(41u32.to_le_bytes());
+    let block = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut binary = 0x42u16.to_le_bytes().to_vec();
+    binary.extend(&keyed_resource(0, block, &[OBJK])[4..]);
+    body.push(1);
+    body.extend((binary.len() as u32).to_le_bytes());
+    body.extend(binary);
+    body.extend(99u32.to_le_bytes());
+    catalog_fields(&mut body, 0x21);
+    let bytes = keyed_resource(0x21, body, &[OBJK]);
+    let product = objd::catalog_entry(&bytes).unwrap();
+    assert_eq!(product.preset_ids, [41, 99]);
+    for i in 0..2 {
+        let text = objd::object_preset_xml(&bytes, i).unwrap().unwrap();
+        assert!(String::from_utf16(&text).unwrap().contains("<preset>"));
+    }
+    assert_eq!(objd::object_preset_xml(&bytes, 2).unwrap(), None);
+}
+
+#[test]
 fn reads_model_link_without_decoding_the_material_preset() {
     let mut body = 1u32.to_le_bytes().to_vec();
     body.push(1);
