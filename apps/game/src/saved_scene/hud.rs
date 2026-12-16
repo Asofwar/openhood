@@ -12,10 +12,10 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
 use oh_scriptcore::{
     ui_frame::{
-        QueueUiMouseV1, ResizeUiV1, TakeCursorPositionV1, UiCursorV1, UiWindowV1, VisitUiFontV1,
-        VisitUiFrameV1, VisitUiPointerFrameV1, QUEUE_UI_MOUSE_SYMBOL_V1, RESIZE_UI_SYMBOL_V1,
-        TAKE_CURSOR_POSITION_SYMBOL_V1, UI_FONT_SYMBOL_V1, UI_FRAME_SYMBOL_V1,
-        UI_POINTER_FRAME_SYMBOL_V1,
+        QueueUiKeyV1, QueueUiMouseV1, ResizeUiV1, TakeCursorPositionV1, UiCursorV1, UiWindowV1,
+        VisitUiFontV1, VisitUiFrameV1, VisitUiPointerFrameV1, QUEUE_UI_KEY_SYMBOL_V1,
+        QUEUE_UI_MOUSE_SYMBOL_V1, RESIZE_UI_SYMBOL_V1, TAKE_CURSOR_POSITION_SYMBOL_V1,
+        UI_FONT_SYMBOL_V1, UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
     },
     ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
 };
@@ -42,6 +42,7 @@ pub(super) struct Source {
     font: Option<VisitUiFontV1>,
     pointer: Option<VisitUiPointerFrameV1>,
     queue_mouse: Option<QueueUiMouseV1>,
+    queue_key: Option<QueueUiKeyV1>,
     take_cursor: Option<TakeCursorPositionV1>,
     images: VisitUiImageV1,
     bytes: VisitUiImageBytesV1,
@@ -78,6 +79,10 @@ impl Source {
                         .get::<QueueUiMouseV1>(QUEUE_UI_MOUSE_SYMBOL_V1)
                         .context("find the live UI mouse queue")?,
                 ),
+                queue_key: library
+                    .get::<QueueUiKeyV1>(QUEUE_UI_KEY_SYMBOL_V1)
+                    .ok()
+                    .map(|queue| *queue),
                 images: *library
                     .get::<VisitUiImageV1>(b"oh_visit_ui_image_v1")
                     .context("find the live drawable visitor")?,
@@ -184,6 +189,7 @@ impl Source {
             font: None,
             pointer: None,
             queue_mouse: None,
+            queue_key: None,
             take_cursor: None,
             images,
             bytes,
@@ -232,6 +238,7 @@ impl Layer {
         if !interactive {
             source.pointer = None;
             source.queue_mouse = None;
+            source.queue_key = None;
             source.take_cursor = None;
         }
         Self::new(source)

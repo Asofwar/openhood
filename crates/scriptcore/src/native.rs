@@ -246,14 +246,22 @@ pub(super) unsafe fn combo_box_generic(
 /// `UIManager_AddTriggerHookImpl` registers a named trigger for the window and mode.
 ///
 /// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
-pub(super) unsafe fn add_trigger_hook(handle: u32, name: *const u16, mode: i32) -> u32 {
+pub(super) unsafe fn add_trigger_hook(
+    handle: u32,
+    name: *const u16,
+    mode: i32,
+    priority: i32,
+    modal: i32,
+) -> u32 {
     let name =
         unsafe { read_string(name, usize::MAX) }.map(|units| String::from_utf16_lossy(&units));
-    name.and_then(|name| crate::windows::add_trigger_hook(handle, &name, mode))
-        .unwrap_or_else(|| {
-            crate::saved_native_reader::record_initialization_stub("UIManager_AddTriggerHookImpl");
-            0
-        })
+    name.and_then(|name| {
+        crate::windows::add_trigger_hook(handle, &name, mode, priority, modal != 0)
+    })
+    .unwrap_or_else(|| {
+        crate::saved_native_reader::record_initialization_stub("UIManager_AddTriggerHookImpl");
+        0
+    })
 }
 
 /// Records the two event names passed to native car locomotion.

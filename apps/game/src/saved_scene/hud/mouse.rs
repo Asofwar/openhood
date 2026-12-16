@@ -12,6 +12,7 @@ pub(super) struct State {
     hud_buttons: u32,
     modifiers: egui::Modifiers,
     position: Option<egui::Pos2>,
+    claimed: Vec<egui::Key>,
 }
 
 /// winit reports the signed high word of WM_MOUSEWHEEL divided by WHEEL_DELTA.
@@ -23,6 +24,48 @@ fn wheel_delta(lines: f32) -> Option<i32> {
 
 fn keyboard(m: egui::Modifiers) -> i32 {
     i32::from(m.shift) | (i32::from(m.ctrl) << 1) | (i32::from(m.alt) << 2)
+}
+
+/// Trigger maps use virtual key codes. Only key edges enter the queue, never
+/// text, paste contents, or other editor events.
+fn virtual_key(key: egui::Key) -> Option<i32> {
+    use egui::Key::*;
+    Some(match key {
+        Backspace => 8,
+        Tab => 9,
+        Enter => 13,
+        Escape => 27,
+        Space => 32,
+        PageUp => 33,
+        PageDown => 34,
+        End => 35,
+        Home => 36,
+        ArrowLeft => 37,
+        ArrowUp => 38,
+        ArrowRight => 39,
+        ArrowDown => 40,
+        Insert => 45,
+        Delete => 46,
+        Semicolon | Colon => 186,
+        Plus | Equals => 187,
+        Comma => 188,
+        Minus => 189,
+        Period => 190,
+        Slash | Questionmark => 191,
+        Backtick => 192,
+        OpenBracket | OpenCurlyBracket => 219,
+        Backslash | Pipe => 220,
+        CloseBracket | CloseCurlyBracket => 221,
+        Quote => 222,
+        _ => {
+            let name = key.name();
+            if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() {
+                return Some(i32::from(name.as_bytes()[0]));
+            }
+            let n = name.strip_prefix('F')?.parse::<u8>().ok()?;
+            return (1..=24).contains(&n).then_some(111 + i32::from(n));
+        }
+    })
 }
 
 fn key(button: PointerButton) -> (i32, i32) {
@@ -78,11 +121,50 @@ impl Layer {
         if ui.ctx().current_pass_index() != 0 {
             return Ok(hud_drag);
         }
-        ui.input(|input| {
+        ui.ctx().input_mut(|input| {
+            let mut consume = Vec::new();
             for event in &input.raw.events {
                 let (kind, pos, key, modifiers) = match *event {
                     Event::ModifiersChanged(modifiers) => {
+                        if let Some(send) = self.source.queue_key {
+                            let new = keyboard(modifiers);
+                            let changed = keyboard(self.mouse.modifiers) ^ new;
+                            for (mask, code) in [(1, 16), (2, 17), (4, 18)] {
+                                if changed & mask != 0 {
+                                    ensure!(
+                                        send(code, new, u8::from(new & mask != 0)) > 0,
+                                        "the UI manager rejected a modifier"
+                                    );
+                                }
+                            }
+                        }
                         self.mouse.modifiers = modifiers;
+                        continue;
+                    }
+                    Event::Key {
+                        key,
+                        physical_key,
+                        modifiers,
+                        pressed,
+                        repeat,
+                    } => {
+                        self.mouse.modifiers = modifiers;
+                        if !repeat {
+                            if let (Some(send), Some(code)) = (
+                                self.source.queue_key,
+                                virtual_key(physical_key.unwrap_or(key)),
+                            ) {
+                                let status = send(code, keyboard(modifiers), u8::from(pressed));
+                                ensure!(status > 0, "the UI manager rejected a key");
+                                self.mouse.claimed.retain(|&other| other != key);
+                                if pressed && status == 2 {
+                                    self.mouse.claimed.push(key);
+                                }
+                            }
+                        }
+                        if pressed && self.mouse.claimed.contains(&key) {
+                            consume.push((modifiers, key));
+                        }
                         continue;
                     }
                     Event::PointerMoved(pos) => (UiMouseV1::MOVE, pos, 0, self.mouse.modifiers),
@@ -124,7 +206,20 @@ impl Layer {
                         )
                     }
                     Event::PointerGone | Event::WindowFocused(false) => {
-                        self.mouse = State::default();
+                        if matches!(event, Event::WindowFocused(false)) {
+                            if let Some(send) = self.source.queue_key {
+                                ensure!(
+                                    send(0, 0, 0) == 1,
+                                    "the UI manager rejected a focus reset"
+                                );
+                            }
+                        }
+                        let mut next = State::default();
+                        if matches!(event, Event::PointerGone) {
+                            next.claimed = std::mem::take(&mut self.mouse.claimed);
+                            next.modifiers = self.mouse.modifiers;
+                        }
+                        self.mouse = next;
                         (
                             UiMouseV1::CANCEL,
                             viewport.min,
@@ -149,6 +244,9 @@ impl Layer {
                     _ => {}
                 }
                 hud_drag |= self.mouse.hud_buttons != 0;
+            }
+            for (modifiers, key) in consume {
+                input.consume_key(modifiers, key);
             }
             Ok(hud_drag)
         })

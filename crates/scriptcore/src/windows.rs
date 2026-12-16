@@ -23,6 +23,7 @@ pub(crate) mod scene;
 mod text;
 mod thumbnails;
 mod tick;
+mod triggers;
 pub(crate) mod world_metadata;
 
 pub(crate) use cursor::{
@@ -49,6 +50,7 @@ pub(crate) use thumbnails::{
 pub(crate) use thumbnails::{
     database_key, effect_thumbnail, image_exists, invalidate_images, packed_image, portrait_target,
 };
+pub(crate) use triggers::{activate_trigger_hook, add_trigger_hook, remove_trigger_hook};
 
 use grid::{
     grid_generic_events, GridState, GRID_CELL_GUTTER_PROPERTY, GRID_CLIP_GUTTER_PROPERTY,
@@ -252,6 +254,7 @@ struct Window {
     /// Icon buttons report the ordinary button class but paint three parts.
     icon_button: bool,
     camera_flash: bool,
+    trigger_dispatch: bool,
     cycle: Option<Box<cycling::Renderer>>,
     /// Scene windows report the custom window class but submit a 3D view.
     scene_manager: bool,
@@ -644,6 +647,7 @@ impl Window {
             class,
             icon_button: false,
             camera_flash: false,
+            trigger_dispatch: false,
             cycle: None,
             scene_manager: false,
             scene: None,
@@ -708,10 +712,7 @@ struct WindowRegistry {
     modals: Vec<u32>,
     /// Each registration holds the window until replacement or removal.
     cursors: BTreeMap<u32, (u32, [i32; 2])>,
-    /// The trigger manager stores the next id (`+0x3C8`, starting at 1) and
-    /// maps each hook id to its window and active state (`+0x10`).
-    next_hook: u32,
-    hooks: BTreeMap<u32, (u32, bool)>,
+    triggers: triggers::Manager,
     ticks: tick::TickList,
     effects: Effects,
     map_tags: Option<map_tags::Manager>,
@@ -727,6 +728,7 @@ impl WindowRegistry {
     fn new() -> Self {
         let mut main = Window::new(WINDOW_CLASS);
         main.attached = true;
+        main.trigger_dispatch = true;
         main.instance = 1;
         Self {
             scene_draw: SceneDraw {
@@ -745,8 +747,7 @@ impl WindowRegistry {
             input: input::Input::default(),
             modals: Vec::new(),
             cursors: BTreeMap::new(),
-            next_hook: 1,
-            hooks: BTreeMap::new(),
+            triggers: triggers::Manager::default(),
             ticks: tick::TickList::default(),
             effects: Effects::default(),
             map_tags: None,
@@ -1181,7 +1182,7 @@ impl WindowRegistry {
                 self.release_anchor(handle);
                 self.release_window_effects(handle, &window);
                 self.release_window_drawables(&mut window);
-                self.hooks.retain(|_, (owner, _)| *owner != handle);
+                self.triggers.forget(handle);
                 self.cursor.forget_window(handle);
                 self.input.forget(handle);
                 for child in window.children {
@@ -2733,98 +2734,6 @@ pub(crate) fn drawable_property(handle: u32, property: u32, index: u32) -> Optio
     drawable_property_with(&mut lock(&WINDOWS), handle, property, index)
 }
 
-/// Trigger table types in lookup order for the hashed name.
-const TRIGGER_TYPES: [u32; 2] = [0xf0ff_5598, 0x11c2_58c0];
-
-/// `UIManager_AddTriggerHookImpl` allocates a free id in `1..=u32::MAX`. A
-/// missing table consumes the id and returns 0. The manager hashes the
-/// lower-case name with FNV-64, loads the trigger table and stores the hook.
-/// Mode 0 activates it immediately. The window gets shared procedure `+0x3D0`.
-/// Mode 1 also adds `+0x3D4` to activate the hook when window manager slot
-/// `0x54(2)` names this window. OpenHood returns `None` for unsupported calls
-/// including mode 1.
-fn add_trigger_hook_with(
-    registry: &mut WindowRegistry,
-    handle: u32,
-    name: &str,
-    mode: i32,
-    table_exists: &dyn Fn(u64) -> Option<bool>,
-) -> Option<u32> {
-    if mode == 1 || !name.is_ascii() || !registry.windows.contains_key(&handle) {
-        return None;
-    }
-    let instance = name
-        .to_ascii_lowercase()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte)
-        });
-    let exists = table_exists(instance)?;
-    let mut id = registry.next_hook.max(1);
-    while registry.hooks.contains_key(&id) {
-        id = id.checked_add(1).unwrap_or(1);
-    }
-    registry.next_hook = id.wrapping_add(1);
-    if !exists {
-        return Some(0);
-    }
-    registry.hooks.insert(id, (handle, mode == 0));
-    let window = registry.windows.get_mut(&handle)?;
-    // Prepend the procedure only if the window lacks it.
-    let hook = LayoutProc::Hook { keys: false };
-    if !window.layouts.contains(&hook) {
-        window.layouts.insert(0, hook);
-        window.procedures = true;
-    }
-    Some(id)
-}
-
-pub(crate) fn add_trigger_hook(handle: u32, name: &str, mode: i32) -> Option<u32> {
-    add_trigger_hook_with(&mut lock(&WINDOWS), handle, name, mode, &|instance| {
-        let mut found = false;
-        for type_id in TRIGGER_TYPES {
-            let key = Tgi {
-                type_id,
-                group: 0,
-                instance,
-            };
-            found |= crate::resources::installed_bytes(key).ok()?.is_some();
-        }
-        Some(found)
-    })
-}
-
-/// `UIManager_ActivateTriggerHookImpl` and `DeactivateTriggerHookImpl` return
-/// true for known ids.
-pub(crate) fn activate_trigger_hook(id: u32, active: bool) -> bool {
-    activate_hook_with(&mut lock(&WINDOWS), id, active)
-}
-
-fn activate_hook_with(registry: &mut WindowRegistry, id: u32, active: bool) -> bool {
-    registry
-        .hooks
-        .get_mut(&id)
-        .map(|hook| hook.1 = active)
-        .is_some()
-}
-
-/// `UIManager_RemoveTriggerHookImpl` deactivates a known hook, removes both
-/// shared procedures from its window (slot `0x10C`), deletes the hook and
-/// returns true.
-pub(crate) fn remove_trigger_hook(id: u32) -> bool {
-    remove_hook_with(&mut lock(&WINDOWS), id)
-}
-
-fn remove_hook_with(registry: &mut WindowRegistry, id: u32) -> bool {
-    let Some((handle, _)) = registry.hooks.remove(&id) else {
-        return false;
-    };
-    if let Some(window) = registry.windows.get_mut(&handle) {
-        window.remove_trigger_procedures();
-    }
-    true
-}
-
 /// `UIManager_GridGenericImpl` passes `a`, `b`, `c` and `f` by reference.
 ///
 /// # Safety
@@ -4254,43 +4163,6 @@ mod tests {
     }
 
     #[test]
-    fn trigger_hooks_take_ids_in_turn_and_a_procedure() {
-        let mut registry = WindowRegistry::new();
-        let (dialog, _) = registry.create(WINDOW_CLASS).unwrap();
-        let ok_cancel = 0x7854_907e_233e_15a9;
-        let tables =
-            |instance: u64| Some(instance == ok_cancel || instance == 0x27a7_2f76_9021_3201);
-        let add = |registry: &mut WindowRegistry, handle, name: &str, mode| {
-            add_trigger_hook_with(registry, handle, name, mode, &tables)
-        };
-        assert_eq!(
-            add(&mut registry, MAIN_WINDOW, "script_gameflow", 0),
-            Some(1)
-        );
-        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 0), Some(2));
-        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 2), Some(3));
-        // A missing table uses up its id.
-        assert_eq!(add(&mut registry, dialog, "missing", 0), Some(0));
-        assert_eq!(add(&mut registry, dialog, "okcanceldialog", 2), Some(5));
-        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 1), None);
-        assert_eq!(add(&mut registry, 0xdead, "OKCancelDialog", 0), None);
-        assert_eq!(
-            registry.windows[&dialog].layouts,
-            vec![LayoutProc::Hook { keys: false }]
-        );
-        assert_eq!(registry.hooks[&2], (dialog, true));
-        assert_eq!(registry.hooks[&3], (dialog, false));
-        assert!(activate_hook_with(&mut registry, 3, true));
-        assert_eq!(registry.hooks[&3], (dialog, true));
-        assert!(!activate_hook_with(&mut registry, 4, true));
-        assert!(remove_hook_with(&mut registry, 2));
-        assert!(!remove_hook_with(&mut registry, 2));
-        // The shared procedure leaves even though hook 3 remains.
-        assert!(registry.windows[&dialog].layouts.is_empty());
-        assert_eq!(add(&mut registry, dialog, "OKCancelDialog", 0), Some(6));
-    }
-
-    #[test]
     fn setting_up_scroll_bars_names_them_and_adds_the_procedure() {
         let mut registry = WindowRegistry::new();
         let (list, _) = registry.create(WINDOW_CLASS).unwrap();
@@ -4710,8 +4582,9 @@ mod tests {
         // A window whose only procedure was a trigger hook has none left.
         let entry = registry.windows.get_mut(&window).unwrap();
         entry.layouts = vec![LayoutProc::Hook { keys: false }];
-        registry.hooks.insert(7, (window, true));
-        assert!(remove_hook_with(&mut registry, 7));
+        let hook =
+            triggers::register(&mut registry, window, 0, 0, false, Some(Vec::new())).unwrap();
+        assert!(triggers::remove_with(&mut registry, hook));
         assert!(!registry.windows[&window].procedures);
         assert!(!area_reaches_procedures(&registry, window));
     }
@@ -5570,13 +5443,7 @@ mod tests {
             let by_id = registry.child(outer, 0x10, true);
             assert_eq!(registry.retain_result(by_index), child);
             assert_eq!(registry.retain_result(by_id), child);
-            registry.hooks.insert(1, (child, true));
-            registry
-                .windows
-                .get_mut(&child)
-                .unwrap()
-                .layouts
-                .push(LayoutProc::Hook { keys: false });
+            triggers::register(&mut registry, child, 0, 0, false, Some(Vec::new())).unwrap();
         }
         let sent = RefCell::new(Vec::new());
         shutdown_with(
@@ -5597,7 +5464,7 @@ mod tests {
         shutdown_with(&windows, &|_| panic!("duplicate detach"), layout);
         let mut registry = lock(&windows);
         assert!(registry.windows[&MAIN_WINDOW].children.is_empty());
-        assert!(registry.hooks.is_empty());
+        assert!(registry.triggers.is_empty());
         assert_eq!(registry.exported_window(layout, 1), None);
         assert!(registry.destroy_layout(layout));
         assert!(!registry.destroy_layout(layout));

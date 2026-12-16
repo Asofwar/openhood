@@ -8,6 +8,7 @@ mod focus;
 mod hit;
 #[cfg(test)]
 mod tests;
+mod trigger_dispatch;
 
 pub(crate) use focus::{get_capture, get_focus, release_capture, set_capture, set_focus};
 pub(super) use hit::window_at;
@@ -42,11 +43,25 @@ struct Slot {
 #[derive(Default)]
 pub(super) struct Input {
     slots: [Slot; 10],
-    queue: Vec<UiMouseV1>,
+    queue: Vec<Packet>,
+    trigger_capture: Option<u32>,
     popup: Option<Box<combo_box::Popup>>,
 }
 
+enum Packet {
+    Mouse(UiMouseV1),
+    Key {
+        code: i32,
+        modifiers: i32,
+        pressed: bool,
+    },
+}
+
 impl Input {
+    pub(super) fn focused(&self, context: usize) -> Option<u32> {
+        self.slots.get(context)?.focus
+    }
+
     pub(super) fn cursor_owner(&self, under_pointer: u32) -> u32 {
         let mouse = self.slots[MOUSE];
         mouse
@@ -56,6 +71,9 @@ impl Input {
     }
 
     pub(super) fn forget(&mut self, handle: u32) {
+        if self.trigger_capture == Some(handle) {
+            self.trigger_capture = None;
+        }
         for slot in &mut self.slots {
             if slot.capture == Some(handle) {
                 slot.capture = None;
@@ -132,6 +150,8 @@ impl Router<'_> {
             self.focus(MOUSE, None);
             self.capture(MOUSE, None, false);
             let mut r = lock(self.windows);
+            r.triggers.cancel(true);
+            r.input.trigger_capture = None;
             r.cursor.clear_pointer();
             r.pointer_window(0);
             return;
@@ -207,7 +227,11 @@ impl Router<'_> {
                     false,
                 );
             }
-            if self.handled(event) || self.button(window, input.kind) || self.combo_control(event) {
+            if self.trigger_pointer(window, event)
+                || self.handled(event)
+                || self.button(window, input.kind)
+                || self.combo_control(event)
+            {
                 return;
             }
             let r = lock(self.windows);
@@ -245,7 +269,7 @@ fn queue_with(windows: &Mutex<WindowRegistry>, input: UiMouseV1) -> i32 {
     }
     let mut r = lock(windows);
     let hud_press = input.kind == DOWN && r.hud_press(input.position);
-    r.input.queue.push(input);
+    r.input.queue.push(Packet::Mouse(input));
     1 + i32::from(hud_press)
 }
 
@@ -268,7 +292,7 @@ pub(super) fn process() {
     let queue = std::mem::take(&mut lock(&WINDOWS).input.queue);
     let router = router();
     for input in queue {
-        router.pointer(input);
+        router.dispatch(input);
     }
 }
 

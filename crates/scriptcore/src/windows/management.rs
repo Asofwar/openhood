@@ -8,7 +8,10 @@ pub(crate) fn init_user_tool_helper() {
     init_tool_with(&WINDOWS, &send_to_script);
 }
 
-fn init_tool_with(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent)) -> Option<u32> {
+pub(super) fn init_tool_with(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+) -> Option<u32> {
     let handle = {
         let mut r = lock(windows);
         let area = r.windows.get(&MAIN_WINDOW)?.actual;
@@ -28,7 +31,9 @@ fn init_tool_with(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent)) -> 
     };
     events(load_event(LOAD_EVENT, handle));
     add_child(windows, events, MAIN_WINDOW, handle);
-    lock(windows).move_draw_order(handle, false);
+    let mut r = lock(windows);
+    r.move_draw_order(handle, false);
+    r.windows.get_mut(&handle)?.trigger_dispatch = true;
     Some(handle)
 }
 
@@ -110,6 +115,8 @@ fn destroy_children_with(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEven
             w.layouts.clear();
             w.procedures = false;
             w.camera_flash = false;
+            w.trigger_dispatch = false;
+            r.triggers.forget(child);
             w.cycle = None;
             w.events.clear();
             w.grid = GridState::default();
@@ -282,6 +289,7 @@ mod tests {
         assert_eq!(w.actual, r.windows[&MAIN_WINDOW].actual);
         assert_eq!(w.custom, TOOL_HELPER);
         assert_eq!(w.flags & 0x90, 0x90);
+        assert!(w.trigger_dispatch);
         assert!(!w.factory);
     }
 }

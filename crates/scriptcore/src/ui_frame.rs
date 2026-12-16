@@ -132,3 +132,9 @@ impl UiMouseV1 {
 /// and must not also begin a manual camera drag. Other accepted packets return one.
 pub type QueueUiMouseV1 = extern "C" fn(UiMouseV1) -> i32;
 pub const QUEUE_UI_MOUSE_SYMBOL_V1: &[u8] = b"oh_queue_ui_mouse_v1\0";
+
+/// Windows virtual key, modifier mask, pressed (0 or 1). Key zero on release
+/// cancels held keyboard triggers after a focus loss. Returns 0 on invalid
+/// input, 1 on admission, 2 when the live UI owns the key press.
+pub type QueueUiKeyV1 = extern "C" fn(i32, i32, u8) -> i32;
+pub const QUEUE_UI_KEY_SYMBOL_V1: &[u8] = b"oh_queue_ui_key_v1\0";

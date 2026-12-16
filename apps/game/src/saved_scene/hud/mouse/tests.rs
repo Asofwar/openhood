@@ -50,6 +50,42 @@ fn press(button: egui::PointerButton, pressed: bool, x: f32) -> egui::Event {
 }
 
 #[test]
+fn command_keys_follow_modifiers_and_repeat_is_ignored() -> Result<()> {
+    thread_local! {
+        static KEYS: RefCell<Vec<(i32, i32, u8)>> = const { RefCell::new(Vec::new()) };
+    }
+    extern "C" fn send(key: i32, modifiers: i32, pressed: u8) -> i32 {
+        KEYS.with(|keys| keys.borrow_mut().push((key, modifiers, pressed)));
+        1
+    }
+    let mut layer = layer(true);
+    layer.source.queue_key = Some(send);
+    let edge = |pressed, repeat| egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: Some(egui::Key::Q),
+        pressed,
+        repeat,
+        modifiers: egui::Modifiers::SHIFT,
+    };
+    submit(
+        &mut layer,
+        vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+            edge(true, false),
+            edge(true, true),
+            edge(false, false),
+            egui::Event::WindowFocused(false),
+        ],
+    )?;
+    assert_eq!(
+        KEYS.with(|keys| keys.take()),
+        [(16, 1, 1), (81, 1, 1), (81, 1, 0), (0, 0, 0)]
+    );
+    PACKETS.with(|packets| packets.take());
+    Ok(())
+}
+
+#[test]
 fn cursor_request_targets_only_the_active_client_and_is_consumed_once() -> Result<()> {
     thread_local! {
         static TARGET: std::cell::Cell<Option<[i32; 2]>> = const { std::cell::Cell::new(None) };

@@ -4251,7 +4251,7 @@ fn native_forwarder(
         ("ScriptCore.UIManager", "UIManager_AddTriggerHookImpl") => (
             Scalar("u32"),
             &[Scalar("u32"), AbiKind::WideString, Scalar("i32"), Scalar("i32"), Scalar("i32")],
-            "unsafe { crate::native::add_trigger_hook(_arg0, _arg1, _arg2) }",
+            "unsafe { crate::native::add_trigger_hook(_arg0, _arg1, _arg2, _arg3, _arg4) }",
         ),
         ("ScriptCore.UIManager", "UIManager_ActivateTriggerHookImpl") => (
             Scalar("i8"),
@@ -7638,7 +7638,7 @@ mod tests {
                     {"name": "b", "kind": "i32"},
                     {"name": "f", "kind": "i32"}
                 ]),
-                "unsafe { crate::native::add_trigger_hook(_arg0, _arg1, _arg2) }",
+                "unsafe { crate::native::add_trigger_hook(_arg0, _arg1, _arg2, _arg3, _arg4) }",
             ),
             (
                 "UIManager_ActivateTriggerHookImpl",

@@ -637,7 +637,7 @@ pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), 
     if let Some(window) = registry.windows.get_mut(&handle) {
         window.attached = false;
         if window.remove_trigger_procedures() {
-            registry.hooks.retain(|_, (owner, _)| *owner != handle);
+            registry.triggers.forget(handle);
         }
         registry.sync_tick(handle);
         registry.input.forget(handle);
@@ -2583,11 +2583,14 @@ mod tests {
             run(GRID_GET_FIRST_VISIBLE_CELL, 9, 9, 7),
             (Some(true), 1, 0, 7, 0.0)
         );
-        // Background colours start at zero; each has its own field.
-        assert_eq!(run(39, 0, 0, 7).3, 0);
+        // The constructor clears these fields before initializing the
+        // default format. Each state has its own background.
+        assert_eq!(run(35, 0, 0, 7).3, u32::MAX);
+        assert_eq!(run(37, 0, 0, 7).3, 0xff00_0000);
+        assert_eq!(run(39, 0, 0, 7).3, 0xff00_0000);
         assert_eq!(run(38, 0, 0, 7).0, Some(true));
         assert_eq!(run(39, 0, 0, 0).3, 7);
-        assert_eq!(run(41, 0, 0, 7).3, 0);
+        assert_eq!(run(41, 0, 0, 7).3, u32::MAX);
         assert_eq!(truncate_to_i32(f32::NAN), i32::MIN);
         assert_eq!(truncate_to_i32(-2.9), -2);
         assert_eq!(truncate_to_low_u32(-1.5), u32::MAX);
