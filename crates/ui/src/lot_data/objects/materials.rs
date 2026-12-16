@@ -31,6 +31,8 @@ struct Overlays {
 /// Bindings participate in grouping until the texture cache supplies the final keys.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Surface {
+    pub(super) burned_glass: bool,
+    pub(super) media: Option<u64>,
     pub(super) diffuse: Option<Tgi>,
     selected: Option<DiffuseMaps>,
     overlays: Option<Arc<Overlays>>,
@@ -95,6 +97,8 @@ impl Bindings {
 
     pub(super) fn surface(&self, placement: &Placement, lod: Tgi) -> Surface {
         Surface {
+            burned_glass: false,
+            media: None,
             diffuse: placement.diffuse,
             overlays: placement
                 .native_id

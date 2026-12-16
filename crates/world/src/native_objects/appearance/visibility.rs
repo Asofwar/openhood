@@ -9,6 +9,7 @@ const HIGHLIGHT: u16 = 2;
 const PARENT: u16 = 0x10;
 const INHERITED_MASK: u16 = OWN | 8 | PARENT | 0x20;
 const SCENE: u16 = 0x800;
+const SCULPTURE: u16 = 0x2000;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Flags(u16);
@@ -44,7 +45,8 @@ impl super::VisualState {
     }
 
     pub fn set_inventory_flags(&mut self, flags: u32) {
-        self.visibility = Flags(flags as u16 & (INHERITED_MASK | SCENE | HIGHLIGHT | 4 | 0x100));
+        self.visibility =
+            Flags(flags as u16 & (INHERITED_MASK | SCENE | HIGHLIGHT | SCULPTURE | 4 | 0x100));
         self.on_active_lot = flags & 0x40 != 0;
         self.never_fade = flags & 0x200 != 0;
         self.propagate_fade = flags & 0x400 != 0;
@@ -63,7 +65,7 @@ impl Appearance {
     /// Two other gates always open when the object loads.
     pub fn with_saved_visibility(mut self, flags: u16) -> Self {
         if let Some(visual) = &mut self.visual {
-            visual.visibility = Flags((flags & (OWN | PARENT | SCENE)) | 8 | 0x20);
+            visual.visibility = Flags((flags & (OWN | PARENT | SCENE | SCULPTURE)) | 8 | 0x20);
             visual.do_not_draw = flags & 0x8000 != 0;
         }
         self
@@ -92,6 +94,19 @@ impl NativeObjects {
         visual.visibility.0 ^= HIGHLIGHT;
         self.bump_revision();
         true
+    }
+
+    /// VisualState retains whether a sculpture technique is active. The
+    /// specific material belongs to the scene message, outside this bitfield.
+    pub fn set_sculpture_enabled(&mut self, owner: u64, enabled: bool) -> Option<()> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        {
+            let mut appearance = self.world.get_mut::<Appearance>(entity)?;
+            let flags = &mut appearance.visual.as_mut()?.visibility.0;
+            *flags = (*flags & !SCULPTURE) | if enabled { SCULPTURE } else { 0 };
+        }
+        self.bump_revision();
+        Some(())
     }
 
     fn visibility(&self, guid: u64) -> Option<Flags> {

@@ -157,6 +157,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     particle_scene: swarm::Scene,
     #[cfg(native_stubs)]
+    scene_media: scene_media::Media,
+    #[cfg(native_stubs)]
     applied_camera: Option<crate::saved_camera::SavedCameraView>,
     #[cfg(native_stubs)]
     camera_visibility: camera::Visibility,
@@ -693,6 +695,8 @@ impl SavedNativeReader {
             menu_state: menu::State::default(),
             #[cfg(native_stubs)]
             particle_scene: swarm::Scene::default(),
+            #[cfg(native_stubs)]
+            scene_media: scene_media::Media::default(),
             #[cfg(native_stubs)]
             applied_camera: None,
             #[cfg(native_stubs)]
@@ -3626,6 +3630,7 @@ pub(crate) fn process_sound_completions() {
     crate::recording::dispatch_status();
     let pointer_delta = crate::windows::take_camera_delta();
     let mut finished = Vec::new();
+    let mut completed_videos = Vec::new();
     let mut target_lost = false;
     let mut zoom_event = None;
     let mut flight_completed = None;
@@ -3654,6 +3659,7 @@ pub(crate) fn process_sound_completions() {
             ambience::update(reader, seconds);
             reader.scene_clock = now;
             report_unmanaged(reader);
+            completed_videos = scene_media::collect_finished(reader);
             finished = reader.sounds.take_finished();
         }
     }
@@ -3669,6 +3675,7 @@ pub(crate) fn process_sound_completions() {
     // The scripts' finished callbacks run on the host thread, outside the
     // reader lock: a callback may start the next sound.
     crate::sound_callbacks::deliver(&finished);
+    scene_media::deliver_finished(completed_videos);
 }
 
 /// `World_AddObjectToSceneImpl` posts event `0x0B` to the object's components,

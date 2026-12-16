@@ -11,7 +11,7 @@ use std::{
 
 static FORCED: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-static COVERAGE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static COVERAGE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 pub(crate) fn force(value: bool) {
     FORCED.store(value, Ordering::Release);
@@ -62,12 +62,30 @@ pub unsafe extern "system" fn oh_publish_coverage_v1(epoch: u64, data: *const u6
     // SAFETY: the caller retains the slice until we copy each pair.
     let pairs = unsafe { std::slice::from_raw_parts(data, len) };
     words.clear();
-    words.extend(pairs.iter().flat_map(|&id| [id as u32, (id >> 32) as u32]));
+    words.extend_from_slice(pairs);
 }
 
 pub(crate) fn coverage() -> *mut c_void {
-    let words = COVERAGE.lock().unwrap_or_else(PoisonError::into_inner);
-    crate::slots::allocate_counted_words(&words).unwrap_or_default()
+    let words: Vec<u32> = COVERAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flat_map(|&id| [id as u32, (id >> 32) as u32])
+        .collect();
+    crate::slots::allocate_counted_words(&words).unwrap_or_else(|error| {
+        eprintln!("Cannot marshal screen coverage to Mono: {error:#}");
+        std::ptr::null_mut()
+    })
+}
+
+/// The original import returns a caller-owned SAFEARRAY(VT_UI8). A
+/// successfully captured empty list still has a descriptor.
+pub(crate) fn coverage_array() -> *mut c_void {
+    let pairs = COVERAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    crate::native::safearray::allocate_allow_empty(&pairs[..]).unwrap_or_else(|error| {
+        eprintln!("Cannot allocate screen coverage SAFEARRAY: {error:#}");
+        std::ptr::null_mut()
+    })
 }
 
 #[cfg(test)]
@@ -85,14 +103,38 @@ mod tests {
         let publish = || unsafe { oh_publish_coverage_v1(epoch, data.as_ptr(), data.len()) };
         publish();
         enable(true);
-        assert_eq!(
-            *COVERAGE.lock().unwrap(),
-            [0x55667788, 0x11223344, 0x12345678, 0]
-        );
+        assert_eq!(*COVERAGE.lock().unwrap(), data);
         enable(false);
         enable(true);
         publish();
         assert!(COVERAGE.lock().unwrap().is_empty());
         reset();
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn raw_coverage_returns_an_owned_ui8_array_even_when_empty() {
+        use crate::native::safearray;
+        let _serial = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        reset();
+        let empty = coverage_array();
+        enable(true);
+        let data = [
+            0xfedcba9876543210u64,
+            0x08102040,
+            0x8000000000000001,
+            0x10203040,
+        ];
+        // SAFETY: the input slice lives through publication. We own both
+        // returned descriptors until their final destruction below.
+        unsafe {
+            oh_publish_coverage_v1(oh_coverage_epoch_v1(), data.as_ptr(), data.len());
+            let captured = coverage_array();
+            reset();
+            assert_eq!(safearray::read::<u64>(empty), Some(Some(Vec::new())));
+            assert_eq!(safearray::read::<u64>(captured), Some(Some(data.to_vec())));
+            safearray::destroy(empty);
+            safearray::destroy(captured);
+        }
     }
 }

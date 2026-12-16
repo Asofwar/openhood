@@ -140,6 +140,7 @@ pub(super) fn location(reader: &Reader, guid: u64) -> Option<&SavedPlacedLocatio
 }
 
 pub(super) fn forget(reader: &mut Reader, guid: u64) {
+    reader.scene_media.forget(guid);
     reader.look_at.forget(guid);
     crate::windows::scene::remove(guid);
     reader.spatial_guids.retain(|&candidate| candidate != guid);

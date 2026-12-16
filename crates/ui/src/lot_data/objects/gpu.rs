@@ -368,6 +368,19 @@ impl LotObjectGpu {
             .filter(|(key, _)| !self.images.contains_key(*key))
             .map(|(_, (bytes, _))| *bytes)
             .sum();
+        // Scene images carry a distinct revision in the high-bit namespace.
+        // Drop superseded video frames without waiting for budget pressure.
+        self.images.retain(|key, _| {
+            key.index & super::media::LIVE_BIT == 0 || shared.images.contains_key(key)
+        });
+        // Bind groups also retain references to their sampled images.
+        self.meshes.retain(|key, _| {
+            !key.colors
+                .iter()
+                .flatten()
+                .any(|image| image.index & super::media::LIVE_BIT != 0)
+                || shared.meshes.contains_key(key)
+        });
         if self
             .resident_bytes()
             .saturating_add(new_mesh_bytes)
@@ -446,6 +459,15 @@ impl LotObjectGpu {
                     None,
                 )
             };
+            if key.burned_glass {
+                // BurnedWindowGlass produces a degenerate clip position for
+                // every vertex. Retain the window frame around the opening.
+                for (part, slot) in lod.media_parts.iter().enumerate() {
+                    if slot.glass {
+                        mesh.suppress_part(part);
+                    }
+                }
+            }
             if !key.meteor && !lod.particle_jets.is_empty() {
                 renderer.set_mesh_particle_jets(device, &mut mesh, &lod.particle_jets, ramps)?;
             }

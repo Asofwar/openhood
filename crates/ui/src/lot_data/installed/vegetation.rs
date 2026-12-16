@@ -124,6 +124,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         ..Mesh::default()
     })?;
     Ok(ColorLod {
+        media_parts: Box::default(),
         source: model,
         id: 0,
         key: model,

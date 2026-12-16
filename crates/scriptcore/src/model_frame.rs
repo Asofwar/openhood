@@ -2,6 +2,7 @@
 use std::ffi::c_void;
 
 pub mod materials;
+pub mod media;
 
 /// A borrowed world-space transform and the current Model component resource.
 #[repr(C)]

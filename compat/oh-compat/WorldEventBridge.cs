@@ -104,8 +104,39 @@ namespace OpenHood.Compat
             }
         }
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void VideoStopped(ulong owner);
+        private static readonly VideoStopped onVideoStopped = DeliverVideoStopped;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_scene_video_events_v1", ExactSpelling = true)]
+        private static extern int EnableVideoStopped(IntPtr sink);
+
+        private static void DeliverVideoStopped(ulong owner)
+        {
+            try
+            {
+                const uint videoStopped = 20;
+                Notify(videoStopped, () =>
+                {
+                    var target = new Binding {
+                        TypeName = "Sims3.SimIFace.World",
+                        MethodName = "OnObjectVideoStopped"
+                    };
+                    MethodInfo method = target.Resolve();
+                    if (method == null) throw new MissingMethodException(target.TypeName, target.MethodName);
+                    method.Invoke(null, new object[] { owner });
+                }, owner);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Object video completion callback failed. " + error);
+            }
+        }
+
         internal static void Enable()
         {
+            if (EnableVideoStopped(Marshal.GetFunctionPointerForDelegate(onVideoStopped)) != 1)
+                throw new InvalidOperationException("Unable to bind object video completion.");
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(register), Marshal.GetFunctionPointerForDelegate(query)) != 1)
                 throw new InvalidOperationException("Unable to bind world events.");
             if (EnableLotEvent(Marshal.GetFunctionPointerForDelegate(lotEvent)) != 1)

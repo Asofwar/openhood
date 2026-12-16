@@ -119,6 +119,8 @@ fn prepare_preview(
 }
 
 pub(crate) struct ColorLod {
+    /// Which MATD or MLOD group accepts a live scene input.
+    pub media_parts: Box<[MediaPart]>,
     pub source: Tgi,
     pub id: u32,
     pub key: Tgi,
@@ -134,6 +136,51 @@ pub(crate) struct ColorLod {
     pub placement_diffuse: Vec<bool>,
     pub mirror_parts: Vec<usize>,
     pub vertical_billboard: Option<vegetation::VerticalBillboard>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MediaPart {
+    pub glass: bool,
+    pub video: bool,
+    pub painting: bool,
+}
+
+impl MediaPart {
+    fn from_mesh(mesh: &rcol::Mesh, index: usize) -> Self {
+        let Some(part) = mesh.parts.get(index) else {
+            return Self::default();
+        };
+        // The mesh name is FNV32, the external MATD instance FNV64.
+        let matches = |name: &str| {
+            let mut group = 0x811c_9dc5u32;
+            let mut material = 0xcbf2_9ce4_8422_2325u64;
+            for byte in name.bytes().map(|c| c.to_ascii_lowercase()) {
+                group = group.wrapping_mul(0x0100_0193) ^ u32::from(byte);
+                material = material.wrapping_mul(0x100_0000_01b3) ^ u64::from(byte);
+            }
+            part.name == group || part.materials.iter().any(|key| key.instance == material)
+        };
+        Self {
+            glass: mesh.part_shader(index) == Some(0x81dd_204d),
+            video: [
+                "tvScreen",
+                "tvScreenLOD",
+                "tvScreen_LOD1",
+                "tvScreenMesh",
+                "tvScreenMesh1",
+                "tvScreenMeshLOD",
+                "tvScreenMeshLOD1",
+                "tvScreen1",
+                "tvScreen2",
+                "monitorScreen",
+            ]
+            .into_iter()
+            .any(matches),
+            painting: matches("Painting")
+                || matches("PaintingCanvas")
+                || mesh.part_shader(index) == Some(0xaa49_5821),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -404,6 +451,9 @@ pub(crate) fn load_geometry(
             for jet in &lod.mesh.particle_jets {
                 colors[jet.part] = jet.material.texture.into_iter().collect();
             }
+            let media_parts = (0..mesh.parts.len())
+                .map(|part| MediaPart::from_mesh(&lod.mesh, part))
+                .collect();
             let vertex_colors = if fullbright_parts
                 .iter()
                 .flatten()
@@ -414,6 +464,7 @@ pub(crate) fn load_geometry(
                 Box::default()
             };
             lods.push(ColorLod {
+                media_parts,
                 source: model,
                 id: lod.id,
                 key: lod.key,

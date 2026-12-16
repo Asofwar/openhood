@@ -28,8 +28,8 @@ pub(crate) fn is_sculpture(key: &Tgi) -> bool {
 }
 
 pub(crate) fn delete(key: Tgi) {
-    if is_sculpture(&key) {
-        save_resource_scope::delete_photo(&key);
+    if is_sculpture(&key) && save_resource_scope::delete_photo(&key) {
+        saved_native_reader::scene_media::forget_mesh(key);
     }
 }
 

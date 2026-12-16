@@ -372,6 +372,7 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
             });
         }
         lods.push(ColorLod {
+            media_parts: Box::default(),
             source: resource,
             id,
             key: key(types::MLOD, resource.instance * 10 + u64::from(id)),

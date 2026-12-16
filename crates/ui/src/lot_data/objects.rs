@@ -31,9 +31,11 @@ use clocks::{ClockBindings, PosedClock};
 pub(super) use created::CreatedPlacement;
 mod gpu;
 mod materials;
+mod media;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
 pub use materials::{ObjectMaterial, ObjectOverlay};
+pub use media::{LiveMedia, MediaCommand};
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
@@ -132,6 +134,7 @@ fn register_decoders(
                     + std::mem::size_of_val(lod.mesh.parts.as_slice())
                     + std::mem::size_of_val(lod.source_groups.as_ref())
                     + std::mem::size_of_val(lod.overlay_slots.as_ref())
+                    + std::mem::size_of_val(lod.media_parts.as_ref())
                     + std::mem::size_of_val(lod.colors.as_slice())
                     + std::mem::size_of_val(lod.fullbright_parts.as_ref())
                     + std::mem::size_of_val(lod.particle_jets.as_slice())
@@ -266,6 +269,7 @@ struct TextureFrame {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
+    burned_glass: bool,
     clock: Option<(u64, Tgi, usize)>,
     meteor: bool,
     mesh: Tgi,
@@ -312,6 +316,7 @@ impl ObjectGroup {
                 })
         });
         BatchKey {
+            burned_glass: self.surface.burned_glass,
             meteor: self.meteor,
             clock: self
                 .clock
@@ -334,7 +339,8 @@ pub struct ObjectFrame {
     pub groups: Vec<ObjectGroup>,
     pub objects: BTreeMap<u32, ObjectStatus>,
     pub missing_textures: BTreeMap<Tgi, Arc<str>>,
-    models: BTreeMap<Tgi, AssetRef<ObjectModel>>,
+    models: BTreeMap<Tgi, media::FrameModel>,
+    live_images: BTreeMap<TextureFrame, Arc<PreparedTexture>>,
     images: BTreeMap<Tgi, SceneImage>,
     resident_images: BTreeMap<TextureFrame, u64>,
 }
@@ -366,6 +372,8 @@ impl ObjectFrame {
     fn planned_image(&self, frame: TextureFrame) -> (u64, Option<&PreparedTexture>) {
         if let Some(&bytes) = self.resident_images.get(&frame) {
             (bytes, None)
+        } else if let Some(image) = self.live_images.get(&frame) {
+            (image.srgb_upload_bytes(), Some(image))
         } else {
             let image = self.images[&frame.key].value.frame(frame.index);
             (image.srgb_upload_bytes(), Some(image))
@@ -383,6 +391,7 @@ impl ObjectFrame {
 /// Object placements, shared resource leases, and stable LOD state for one lot.
 #[derive(Clone)]
 pub struct LotObjects {
+    media: media::Bindings,
     clock_bindings: ClockBindings,
     materials: materials::Bindings,
     placements: Vec<Placement>,
@@ -418,6 +427,7 @@ impl LotObjects {
         );
         let mut result = Self {
             placements: Vec::new(),
+            media: media::Bindings::default(),
             created_count: 0,
             clock_bindings: ClockBindings::default(),
             materials: materials::Bindings::default(),
@@ -756,12 +766,11 @@ impl LotObjects {
     ) -> (ObjectFrame, BTreeSet<Tgi>) {
         let mut frame = ObjectFrame::default();
         let server = assets.server;
+        self.media.prepare(server, &mut frame);
         let mut distances: BTreeMap<Tgi, f32> = BTreeMap::new();
-        for placement in self
-            .placements
-            .iter()
-            .filter(|placement| !self.models.contains_key(&placement.key))
-        {
+        for placement in self.placements.iter().filter(|placement| {
+            !self.models.contains_key(&placement.key) && !frame.models.contains_key(&placement.key)
+        }) {
             distances
                 .entry(placement.key)
                 .and_modify(|distance| {
@@ -783,7 +792,10 @@ impl LotObjects {
                     missing_models.insert(key, error);
                 }
                 AssetState::Ready(model) => {
-                    frame.models.insert(key, model);
+                    frame
+                        .models
+                        .entry(key)
+                        .or_insert(media::FrameModel::Catalog(model));
                 }
             }
         }
@@ -881,7 +893,7 @@ impl LotObjects {
                         model,
                         lod,
                         distance,
-                        self.materials.surface(placement, model.lods[lod].key),
+                        self.surface(placement, model.lods[lod].key),
                         ObjectInstance {
                             id: placement.id,
                             model: placement.key,
@@ -907,7 +919,7 @@ impl LotObjects {
                         model,
                         lod,
                         eye.distance(placement.position),
-                        self.materials.surface(placement, model.lods[lod].key),
+                        self.surface(placement, model.lods[lod].key),
                         ObjectInstance {
                             id: placement.id,
                             model: placement.key,
@@ -928,6 +940,7 @@ impl LotObjects {
         for mut group in groups {
             let resolved = resolve_colors(
                 &mut group,
+                &self.media,
                 assets,
                 &mut frame,
                 &mut self.images,
@@ -986,7 +999,7 @@ impl LotObjects {
                             model,
                             previous,
                             eye.distance(placement.position),
-                            self.materials.surface(placement, model.lods[previous].key),
+                            self.surface(placement, model.lods[previous].key),
                             instance,
                         );
                     }
@@ -996,6 +1009,7 @@ impl LotObjects {
         for mut group in fallback.into_values() {
             if resolve_colors(
                 &mut group,
+                &self.media,
                 assets,
                 &mut frame,
                 &mut self.images,
@@ -1069,6 +1083,7 @@ fn add_to_group(
 
 fn resolve_colors(
     group: &mut ObjectGroup,
+    media: &media::Bindings,
     assets: FrameAssets<'_>,
     frame: &mut ObjectFrame,
     handles: &mut BTreeMap<Tgi, ImageRequest>,
@@ -1100,9 +1115,27 @@ fn resolve_colors(
     let base_count = lod.colors.len() + lod.particle_jets.len();
     let layers = overlays.iter().map(|key| (key.as_slice(), false));
     for (index, (candidates, placement_diffuse)) in parts.chain(ramps).chain(layers).enumerate() {
-        let sources = group
+        if index < lod.colors.len() {
+            if group.surface.burned_glass
+                && lod.media_parts.get(index).is_some_and(|part| part.glass)
+            {
+                group.colors.push(None);
+                continue;
+            }
+            if let Some((texture, image)) = media.texture(group.surface.media, lod, index) {
+                frame
+                    .live_images
+                    .entry(texture)
+                    .or_insert_with(|| Arc::clone(image));
+                group.colors.push(Some(texture));
+                continue;
+            }
+        }
+        let replacement = media.replacement(group.surface.media, lod, index);
+        let authored = group
             .surface
             .sources(lod, index, placement_diffuse, candidates);
+        let sources = replacement.into_iter().chain(authored);
         let mut color = None;
         for key in sources {
             active.insert(key);

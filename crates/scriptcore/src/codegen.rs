@@ -777,6 +777,16 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ObjectPlayVideo") => (Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("i8"), Scalar("u32")], "crate::saved_native_reader::scene_media::play_named(_arg0, unsafe { crate::native::effect_name(_arg1) }, _arg2 != 0, _arg3)"),
+            ("ScriptCore.World", "World_ObjectPlayVideoFromKey") => (Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(16), Scalar("i8")], "crate::saved_native_reader::scene_media::play(_arg0, crate::resources::managed_key(_arg1.0), _arg2 != 0)"),
+            ("ScriptCore.World", "World_ObjectStopVideo") => (Void, &[Scalar("u64")], "crate::saved_native_reader::scene_media::stop(_arg0)"),
+            ("ScriptCore.World", "World_BurninateWindowImpl") => (Void, &[Scalar("u64")], "crate::saved_native_reader::scene_media::burn(_arg0)"),
+            ("ScriptCore.World", "World_ObjectPreloadMaterial") => (Void, &[Scalar("u64"), AbiKind::WideString], "crate::saved_native_reader::scene_media::preload(_arg0, unsafe { crate::native::appearance_name(_arg1) })"),
+            ("ScriptCore.World", "World_ObjectSetPainting") => (Void, &[Scalar("u64"), AbiKind::Aggregate(16), Scalar("u32")], "crate::saved_native_reader::scene_media::paint(_arg0, crate::resources::managed_key(_arg1.0), _arg2)"),
+            ("ScriptCore.World", "World_ObjectSetSculptureType") => (Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::scene_media::sculpture(_arg0, _arg1)"),
+            ("ScriptCore.World", "World_SetIsPaintingTextureInUse") => (Void, &[AbiKind::Aggregate(16), Scalar("i8"), Scalar("i8")], "crate::saved_native_reader::scene_media::retain_painting(crate::resources::managed_key(_arg0.0), _arg1 != 0, _arg2 != 0)"),
+            ("ScriptCore.World", "World_RebuildLotCompositorsImpl") => (Void, &[Scalar("u64")], "crate::saved_native_reader::scene_media::rebuild(_arg0)"),
+            ("ScriptCore.World", "World_ObjectDetachAutoDestroyEffects") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::scene_media::detach(_arg0, _arg1 != 0)"),
             ("ScriptCore.World", "World_FindGoodLocationAtCustomDepth") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("i32"), Scalar("i32"), Scalar("u32"), Scalar("u32"), Scalar("i32"), Scalar("i32"), Pointer, Pointer, Scalar("f32"), Scalar("f32"), Pointer, Pointer, Scalar("i8"), Scalar("i32"), Scalar("f32")], "unsafe { crate::saved_native_reader::placement::find_at_depth(_arg0, crate::native::read_vector3(_arg1.0), _arg2, _arg3, _arg4, _arg5, _arg6, _arg7, _arg8, _arg9, crate::saved_native_reader::placement::PlacementCall::Mono([_arg10, _arg11]), _arg12, _arg13, _arg14 != 0, _arg15, _arg16) }"),
             ("ScriptCore.CASUtils", "CASUtils_CASCameraModeImpl") => (Void, &[Scalar("i8")], "crate::saved_native_reader::camera::cas::mode(_arg0 != 0);"),
             ("ScriptCore.CASUtils", "CASUtils_SetCameraOffsetImpl") => (Void, &[Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::camera::cas::offset([_arg0, _arg1, _arg2]);"),

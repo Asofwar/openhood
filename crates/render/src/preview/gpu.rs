@@ -212,6 +212,14 @@ impl GpuMesh {
         self.update_terrain_vertices(device, mesh)
     }
 
+    /// Omit one draw in this uploaded variant, retaining every other part's
+    /// ordinal for color, picking, shadow and reflection passes.
+    pub fn suppress_part(&mut self, part: usize) {
+        if let Some(range) = self.draws.get_mut(part) {
+            range.end = range.start;
+        }
+    }
+
     /// Refresh a fixed lot grid while retaining its indices, material bindings
     /// and terrain paint textures. The updated bounds also feed scene picking.
     pub fn update_terrain_vertices(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {

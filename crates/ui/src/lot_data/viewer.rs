@@ -1945,7 +1945,7 @@ mod indicators;
 mod photo;
 mod picking;
 mod terrain_update;
-pub use super::objects::{ClockPose, ObjectMaterial, ObjectOverlay};
+pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay};
 pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
@@ -2055,6 +2055,19 @@ impl OpenLot {
     /// IDs of the saved models in this lot, including linked placements.
     pub fn material_owners(&self) -> &[u64] {
         self.objects.material_owners()
+    }
+
+    /// Start a complete media snapshot. Its previous leases allow the visitor
+    /// to skip unchanged frames and meshes, even for large portraits.
+    pub fn begin_scene_media(&self) -> LiveMedia {
+        self.objects.begin_scene_media()
+    }
+
+    pub fn set_scene_media(&mut self, media: LiveMedia) {
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_scene_media(&media);
+        }
+        self.objects.set_scene_media(&media);
     }
 
     /// A complete snapshot. Absent entries resume using their saved color preset.

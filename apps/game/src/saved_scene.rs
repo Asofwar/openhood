@@ -51,6 +51,7 @@ mod hud;
 mod lot_build;
 mod lot_thumbnail;
 mod materials;
+mod media;
 mod particles;
 mod photo;
 mod photo_queue;
@@ -97,6 +98,8 @@ pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> 
 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
+    media: oh_scriptcore::model_frame::media::VisitSceneMediaV1,
+    compositor_revision: extern "system" fn(u64) -> u64,
     coverage_epoch: extern "system" fn() -> u64,
     publish_coverage: unsafe extern "system" fn(u64, *const u64, usize),
     scene_draw: extern "system" fn() -> i32,
@@ -209,6 +212,9 @@ impl LiveSceneSources {
             roof_rises: *unsafe { library.get::<CopyRoofRisesV1>(COPY_ROOF_RISES_SYMBOL_V1) }
                 .context("find the live roof pitch getter")?,
             created_models: created_models::load(library)?,
+            // SAFETY: both versioned exports belong to the loaded world runtime.
+            media: *unsafe { library.get(b"oh_saved_visit_scene_media_v1\0") }?,
+            compositor_revision: *unsafe { library.get(b"oh_saved_lot_compositor_revision_v1\0") }?,
             slot_models: created_models::load_slots(library)?,
             particle_jet,
             floor_marks,
@@ -971,6 +977,7 @@ struct SavedSceneRenderer {
     target: RenderTarget,
     detail_target: Option<RenderTarget>,
     lots: BTreeMap<u64, (u64, OpenLot, sims::Scene)>,
+    compositor_revisions: BTreeMap<u64, u64>,
     live_shadows: Option<bool>,
     particles: particles::SceneParticles,
     frames: u64,
@@ -1004,6 +1011,7 @@ impl SavedSceneRenderer {
             target,
             detail_target: None,
             lots: BTreeMap::new(),
+            compositor_revisions: BTreeMap::new(),
             live_shadows: None,
             particles: Default::default(),
             frames: 0,
@@ -1018,7 +1026,12 @@ impl SavedSceneRenderer {
         live: Option<(LiveSceneSources, Option<f32>)>,
     ) -> Result<CompletedSavedFrame> {
         let lot_id = selection.key.instance;
-        if !matches!(self.lots.get(&lot_id), Some((current, ..)) if *current == revision) {
+        // Finishes and object recipes share this lot's asset server. Rebind
+        // them together, leaving unrelated lots and their caches untouched.
+        let generation = live.map_or(0, |(sources, _)| (sources.compositor_revision)(lot_id));
+        if self.compositor_revisions.get(&lot_id) != Some(&generation)
+            || !matches!(self.lots.get(&lot_id), Some((current, ..)) if *current == revision)
+        {
             let path = selection
                 .world
                 .to_str()
@@ -1043,6 +1056,7 @@ impl SavedSceneRenderer {
                     sims::Scene::default(),
                 ),
             );
+            self.compositor_revisions.insert(lot_id, generation);
         }
         let scene_visible = live.map_or(true, |(sources, _)| (sources.scene_draw)() != 0);
         let focus = match live {
@@ -1151,6 +1165,9 @@ impl SavedSceneRenderer {
         slots.retain(|slot| sims.particle_anchors.contains_key(&slot.actor));
         lot.set_slot_models(&self.device, &self.preview, &slots, &mut created)?;
         lot.set_created_models(&self.device, &created)?;
+        if let Some((sources, _)) = live {
+            media::publish(sources.media, lot, &created)?;
+        }
         let (bound, overlays) = live
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?
