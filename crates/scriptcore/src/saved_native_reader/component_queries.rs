@@ -319,6 +319,15 @@ fn with_components<R>(guid: u64, read: impl FnOnce(&mut SavedComponents) -> R) -
     }
 }
 
+pub(crate) fn measure_displacement(id: u64, bytes: [u8; 16]) -> [f32; 3] {
+    let component = with_components(id, |c| c.has_animation_component());
+    if !matches!(component, Known::Saved(true)) {
+        return [0.; 3];
+    }
+    // Resource resolution is outside READERS and does not install a track.
+    super::route_animation::displacement(key_from_bytes(bytes)).unwrap_or([0.; 3])
+}
+
 /// `Animation_HasAnimation`: a present controller on the track with this priority.
 pub(crate) fn has_animation(guid: u64, priority: u32) -> u8 {
     match with_components(guid, |components| {

@@ -155,6 +155,14 @@ fn squared_length([x, y, z]: Point) -> f32 {
     (z * z + y * y) + x * x
 }
 
+pub(super) fn displacement(clip: &Clip<'_>) -> Result<[f32; 3], Unsupported> {
+    let end = (f32::from(clip.frame_count) - 1.) * clip.seconds_per_frame;
+    if end <= 0. {
+        return Ok([0.; 3]);
+    }
+    Ok(interval(clip, false, 0., end)?.position)
+}
+
 pub(super) fn evaluate(clip: &Clip<'_>, mirror: bool) -> Result<Motion, Unsupported> {
     let duration = (f32::from(clip.frame_count) - 1.) * clip.seconds_per_frame;
     if !duration.is_finite() {

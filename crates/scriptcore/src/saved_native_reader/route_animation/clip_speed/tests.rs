@@ -50,6 +50,21 @@ fn stationary_and_zero_duration_cycles_have_different_speeds() {
 }
 
 #[test]
+fn measured_position_keeps_sign_vertical_motion_and_subcentimetre_detail() {
+    let mut clip = cycle(vec![Values::Translation(vec![
+        key(0, [4., 2., -3.]),
+        key(2, [2., 40., 14.]),
+        key(4, [1.125, 2.004, -1.]),
+    ])]);
+    let vector = displacement(&clip).unwrap();
+    for (got, expected) in vector.into_iter().zip([-2.875, 0.004, 2.]) {
+        assert!((got - expected).abs() < 1e-5);
+    }
+    clip.frame_count = 1;
+    assert_eq!(displacement(&clip).unwrap(), [0.; 3]);
+}
+
+#[test]
 fn speed_uses_the_whole_displacement_and_ignores_the_intermediate_path() {
     let clip = cycle(vec![Values::Translation(vec![
         key(0, [2., -4., 1.]),

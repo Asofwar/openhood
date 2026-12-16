@@ -8,6 +8,17 @@ mod clip_speed;
 mod locomotion;
 pub(super) use locomotion::{Request, Timeline};
 
+/// The script receives the full vector before the speed estimator rounds
+/// its length to centimetres. Take no ownership of the playing controller.
+pub(super) fn displacement(key: oh_dbpf::Tgi) -> Option<[f32; 3]> {
+    if key.type_id != oh_formats::types::CLIP {
+        return None;
+    }
+    let bytes = crate::object_factory::saved_or_catalog(key).ok()??;
+    let clip = oh_formats::clip::parse_root_motion(&bytes).ok()?;
+    clip_speed::displacement(&clip).ok()
+}
+
 const ROUTE_BACKWARDS: u32 = 1 << 2;
 const KEEP_REAR_OFFSET: u64 = 1 << 45;
 
