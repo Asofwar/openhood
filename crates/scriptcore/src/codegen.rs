@@ -173,6 +173,30 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetFeaturedCASItemsListFilteredImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetFeaturedItemsListFilteredImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetFeaturedItemsListImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetFeaturedMainMenuItemsListImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetTNSFeatureItemImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetTNSListFeatureItemsImpl"
+                    )
                     | ("ScriptCore.UIManager", "UIManager_PickPixelImpl")
                     | (
                         "ScriptCore.UIManager",
@@ -723,6 +747,20 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UserToolUtils", "UserToolUtils_FeaturedItemGenericImpl") => (Pointer, &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Pointer, Pointer, Pointer, Pointer, Pointer, Pointer], "unsafe { crate::online::storefront::generic(_arg0, _arg1, _arg2, [_arg3, _arg4, _arg5, _arg6, _arg8]) }"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetFeaturedCASItemsListFilteredImpl") => (Pointer, &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("i32")], "crate::online::storefront::list(crate::storefront::List::Cas { part: _arg0, outfits: _arg1, age_gender: _arg2, limit: _arg3, hat: _arg4 as u8 != 0 })"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetFeaturedItemsListFilteredImpl") => (Pointer, &[Scalar("u32"), Scalar("u32"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::online::storefront::list(crate::storefront::List::Filtered { include: crate::storefront::Categories { buy: _arg0, build: _arg1, functions: [_arg2, _arg3], room_types: _arg4, rooms: _arg6 }, excluded_types: _arg5, excluded_rooms: _arg7 })"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetFeaturedItemsListImpl") => (Pointer, &[Scalar("u32")], "crate::online::storefront::list(crate::storefront::List::Product(_arg0))"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetFeaturedMainMenuItemsListImpl") => (Pointer, &[], "crate::online::storefront::list(crate::storefront::List::MainMenu)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetSimPointBalanceImpl") => (Scalar("u32"), &[], "crate::online::storefront::balance()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetTNSFeatureItemImpl") => (Pointer, &[], "crate::online::storefront::list(crate::storefront::List::Single)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetTNSListFeatureItemsImpl") => (Pointer, &[], "crate::online::storefront::list(crate::storefront::List::Multiple)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_IncViewCountStoreFeaturedItemImpl") => (Void, &[Scalar("u64")], "crate::online::storefront::viewed(_arg0)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_MainMenuFeaturedSetUpdateImpl") => (Void, &[Scalar("u64")], "crate::online::storefront::request(_arg0, crate::online::storefront::Request::MainMenuUpdate)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_SaveViewCountStoreFeaturedItemImpl") => (Void, &[], "crate::online::storefront::save_views()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_ShouldShowFeaturedItemTNSImpl") => (Scalar("i8"), &[], "crate::online::storefront::should_show()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_ShouldShowSingleFeaturedItemTNSFirstImpl") => (Scalar("i8"), &[], "crate::online::storefront::single_first()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_TryBuyingStoreFeaturedItemImpl") => (Void, &[Scalar("u64")], "crate::online::storefront::request(_arg0, crate::online::storefront::Request::Purchase)"),
             ("ScriptCore.UIManager", "UIManager_GetWorldMetadataImpl") => (Pointer, &[AbiKind::WideString, Pointer, Pointer, Pointer, Pointer, Pointer], "unsafe { crate::windows::world_metadata::details(crate::wide_path(_arg0).as_deref().unwrap_or_default(), _arg1.cast(), _arg2.cast(), _arg3.cast(), _arg4.cast(), _arg5.cast()) }"),
             ("ScriptCore.UIManager", "UIManager_GetWorldNameMetadataImpl") => (Pointer, &[AbiKind::WideString], "crate::windows::world_metadata::name(unsafe { crate::wide_path(_arg0) }.as_deref().unwrap_or_default())"),
             ("ScriptCore.UIManager", "UIManager_PickPixelImpl") => (Pointer, &[AbiKind::Aggregate(16), Scalar("f32"), Scalar("f32")], "crate::windows::image_services::pick(_arg0.0, _arg1, _arg2)"),

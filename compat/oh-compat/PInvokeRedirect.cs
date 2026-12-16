@@ -783,8 +783,27 @@ namespace OpenHood.Compat
             const string u = "System.UInt32";
             const string wide = "System.UInt64";
             string[] expected;
+            bool featured = false;
             switch (import.EntryPoint)
             {
+                case "UserToolUtils_GetFeaturedMainMenuItemsListImpl":
+                case "UserToolUtils_GetTNSFeatureItemImpl":
+                case "UserToolUtils_GetTNSListFeatureItemsImpl":
+                    featured = true;
+                    expected = new string[0];
+                    break;
+                case "UserToolUtils_GetFeaturedItemsListImpl":
+                    featured = true;
+                    expected = new[] { u };
+                    break;
+                case "UserToolUtils_GetFeaturedItemsListFilteredImpl":
+                    featured = true;
+                    expected = new[] { u, u, wide, wide, wide, wide, u, u };
+                    break;
+                case "UserToolUtils_GetFeaturedCASItemsListFilteredImpl":
+                    featured = true;
+                    expected = new[] { u, u, u, u, "System.Boolean" };
+                    break;
                 case "UserToolUtils_GetWallPatternProductListByTypeImpl":
                     expected = new[] { u };
                     break;
@@ -828,7 +847,7 @@ namespace OpenHood.Compat
             }
             var result = method.MethodReturnType;
             var variant = result.MarshalInfo as CustomMarshalInfo;
-            if (method.ReturnType.FullName != "System.UInt32[]"
+            if (method.ReturnType.FullName != (featured ? "System.UInt64[]" : "System.UInt32[]")
                 || !method.Parameters.Select(p => p.ParameterType.FullName).SequenceEqual(expected)
                 || variant == null || variant.ManagedType == null
                 || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
@@ -837,7 +856,7 @@ namespace OpenHood.Compat
             {
                 UnmanagedType = string.Empty,
                 ManagedType = method.Module.ImportReference(typeof(SlotNamesMarshaler)),
-                Cookie = string.Empty
+                Cookie = featured ? "featured-items" : string.Empty
             };
             result.HasFieldMarshal = true;
         }
@@ -1314,6 +1333,7 @@ namespace OpenHood.Compat
             AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName", "World_GetWorldNameKey");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 3, "UserToolUtils_GetPresetStringImpl");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 0, "UserToolUtils_GetCollectionListImpl");
+            AdjustStringReturns(module, "ScriptCore.UserToolUtils", 9, "UserToolUtils_FeaturedItemGenericImpl");
             AdjustStringReturns(module, "ScriptCore.Simulator", 1, "Simulator_CreateScriptErrorFileImpl",
                 "Simulator_CreateDnPExportFileImpl");
             AdjustStringReturns(module, "ScriptCore.Simulator", 2, "Simulator_CreateExportFileImpl");

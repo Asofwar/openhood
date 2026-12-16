@@ -278,6 +278,8 @@ mod sound_modifiers;
 mod special_lot_placement;
 #[cfg(native_stubs)]
 mod stopwatch;
+#[cfg(any(native_stubs, test))]
+mod storefront;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod tasks;

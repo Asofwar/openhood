@@ -23,6 +23,8 @@ pub(crate) mod disk;
 #[cfg(native_stubs)]
 pub(crate) mod export_bin;
 #[cfg(native_stubs)]
+pub(crate) mod featured;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod household;
 #[cfg(native_stubs)]

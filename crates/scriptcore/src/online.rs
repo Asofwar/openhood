@@ -4,6 +4,7 @@
 pub(crate) mod events;
 pub(crate) mod launcher;
 pub(crate) mod share;
+pub(crate) mod storefront;
 pub(crate) mod telemetry;
 use serde::Deserialize;
 use serde_json::json;
@@ -42,6 +43,7 @@ struct Report {
     downloading: std::collections::BTreeSet<u64>,
     patch_available: bool,
     patch_ignored: bool,
+    storefront: Option<crate::storefront::Catalog>,
 }
 
 impl Report {
@@ -146,20 +148,32 @@ pub unsafe extern "system" fn oh_online_snapshot_v1(bytes: *const u8, len: usize
         return 1;
     }
     // SAFETY: the host lends the immutable buffer only through this call.
-    let Some(report) = (unsafe { read_report::<Report>(bytes, len) }) else {
+    let Some(mut report) = (unsafe { read_report::<Report>(bytes, len) }) else {
         return 0;
     };
     if report.info > 2 || report.sharing.len() > 32 || report.sharing.iter().any(|s| s.status > 2) {
         return 0;
     }
     let mut state = lock();
-    if state
+    let changed = state
         .report
         .as_ref()
-        .is_some_and(|r| r.user_id != report.user_id || (r.logged_in && !report.logged_in))
-    {
+        .is_some_and(|r| r.user_id != report.user_id || (r.logged_in && !report.logged_in));
+    if changed {
         state.cookies.clear();
         crate::download_content::challenges::reset();
+    }
+    if let Some(catalog) = &mut report.storefront {
+        if let Some(previous) = state
+            .report
+            .as_mut()
+            .filter(|_| !changed)
+            .and_then(|r| r.storefront.as_mut())
+        {
+            catalog.inherit(previous);
+        } else {
+            catalog.views = crate::download_content::featured::views().unwrap_or_default();
+        }
     }
     state.report = Some(report);
     state.pending = false;
