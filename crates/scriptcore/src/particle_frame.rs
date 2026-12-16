@@ -142,6 +142,13 @@ pub const SYMBOL_V6: &[u8] = b"openhood_visit_particle_frame_v6\0";
 /// Image and model packet layouts, lifetimes and return codes are unchanged.
 pub type ParticleVisitorV6 =
     extern "C" fn(*mut c_void, *const ParticlePacketV4, *const ParticleImageV1, i32);
-pub type VisitParticleFrameV7 =
-    extern "C" fn(Option<ParticleVisitorV6>, Option<TimedModelVisitorV1>, *mut c_void) -> isize;
+/// Target of a privacy material. Zero means that no actor is bound yet.
+pub type MosaicVisitorV1 = extern "C" fn(*mut c_void, u64);
+/// Includes each active mosaic in the visit count, even with no sprite images.
+pub type VisitParticleFrameV7 = extern "C" fn(
+    Option<ParticleVisitorV6>,
+    Option<TimedModelVisitorV1>,
+    Option<MosaicVisitorV1>,
+    *mut c_void,
+) -> isize;
 pub const SYMBOL_V7: &[u8] = b"openhood_visit_particle_frame_v7\0";

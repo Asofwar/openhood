@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, ops::Range};
 use wgpu::{util::DeviceExt, *};
 
 pub(super) mod models;
+mod mosaic;
 pub use models::{ParticleModel, ParticleModelDraw};
 
 type TextureKey = (u32, u32, u64);
@@ -116,6 +117,7 @@ impl ParticleSprite {
 
 /// Prepared GPU draws for the particle layer of the main color pass.
 pub struct ParticlePass {
+    mosaic: mosaic::Pass,
     models: models::Models,
     alpha: RenderPipeline,
     additive: RenderPipeline,
@@ -235,6 +237,7 @@ impl ParticlePass {
             ..Default::default()
         });
         Self {
+            mosaic: mosaic::Pass::default(),
             models: models::Models::default(),
             alpha: pipeline("Swarm alpha particles", BlendFactor::OneMinusSrcAlpha),
             additive: pipeline("Swarm additive particles", BlendFactor::One),

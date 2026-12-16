@@ -14,6 +14,52 @@ use oh_world::native_objects::{
 
 const PARENT: u64 = 42;
 
+#[test]
+fn mosaic_follows_both_guid_words_without_loading_images() -> Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut actor = pet(Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    });
+    let id = 0x4321_abcd_fedc_ba98_u64;
+    actor.guid = id;
+    actor.slot_resource = None;
+    actor.spatial.slots = false;
+    let _reader = SavedNativeReader::mount(
+        NativeObjects::from_saved([actor])?,
+        [],
+        vec![],
+        7,
+        vec![],
+        HashMap::new(),
+        None,
+    )?;
+    let effect = create(Some("simCensorFX".into()));
+    ensure!(effect != 0);
+    let start = EffectCommand::Start {
+        transition: 0,
+        notify: false,
+    };
+    ensure!(transition(effect, start) == 1);
+    let pending = snapshot_frame().context("unbound mosaic")?;
+    assert_eq!(pending.mosaics, [0]);
+    assert!(pending.sprites.is_empty() && pending.models.is_empty() && !pending.incomplete);
+    let bind =
+        |id: u64| parameters::integers(effect, 9, Some(Some(vec![id as i32, (id >> 32) as i32])));
+    assert_eq!(bind(id), 1);
+    assert_eq!(snapshot_frame().unwrap().mosaics, [id]);
+    assert_eq!(transition(effect, EffectCommand::Stop { transition: 1 }), 1);
+    assert!(snapshot_frame().unwrap().mosaics.is_empty());
+    assert_eq!(transition(effect, start), 1);
+    assert_eq!(snapshot_frame().unwrap().mosaics, [id]);
+    assert_eq!(bind(u64::MAX), 1);
+    assert_eq!(snapshot_frame().unwrap().mosaics, [0]);
+    Ok(())
+}
+
 fn pet(slots: Tgi) -> NativeObjectState {
     NativeObjectState {
         guid: PARENT,

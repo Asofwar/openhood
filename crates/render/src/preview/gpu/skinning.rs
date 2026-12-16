@@ -31,6 +31,14 @@ impl Influence {
         Some(point.truncate().to_array())
     }
 
+    /// Joints contributing to this vertex's position, including a rigid binding.
+    pub fn active_joints(&self) -> impl Iterator<Item = usize> {
+        self.joints
+            .into_iter()
+            .zip(self.weights)
+            .filter_map(|(slot, weight)| (weight > 0.).then_some(slot as usize))
+    }
+
     /// Validates every slot and normalizes positive weights. All zeros preserve the vertex.
     pub fn new(joints: [u32; 4], weights: [f32; 4], joint_count: usize) -> Result<Self> {
         ensure!(

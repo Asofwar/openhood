@@ -81,6 +81,17 @@ impl OpenLot {
         (y + self.world_origin?[1] > 0.).then_some(y)
     }
 
+    /// Projection shared by the scene and the photograph's privacy layer.
+    pub fn photo_camera(&self, view: &PhotoView) -> Result<CameraView> {
+        self.start.project(
+            view.eye,
+            view.target,
+            view.eye.distance(view.target),
+            [4, 3],
+            Some(view.horizontal_fov),
+        )
+    }
+
     /// Keep the camera's four-to-three projection when writing square storage.
     pub fn draw_photo(
         &mut self,
@@ -90,13 +101,7 @@ impl OpenLot {
         target: &RenderTarget,
         view: &PhotoView,
     ) -> Result<()> {
-        let camera = self.start.project(
-            view.eye,
-            view.target,
-            view.eye.distance(view.target),
-            [4, 3],
-            Some(view.horizontal_fov),
-        )?;
+        let camera = self.photo_camera(view)?;
         let options = LotFrameOptions {
             view: view
                 .level

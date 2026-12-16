@@ -2,7 +2,7 @@
 use super::{finish_gpu_work, sims, wgpu, OpenLot, RenderTarget, SavedSceneRenderer};
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Vec3};
-use oh_render::preview::Vertex;
+use oh_render::preview::{ParticlePass, Vertex};
 use oh_scriptcore::photo_frame::{PhotoRaysV1, TracePhotoV1, PHOTO_BYTES};
 
 mod camera;
@@ -171,6 +171,10 @@ impl SavedSceneRenderer {
             let view = camera::frame(lot, &actors, table, trace)?;
             let target = RenderTarget::new(&self.device, [512; 2]);
             lot.draw_photo(gpu, &self.preview, &self.renderer, &target, &view)?;
+            let mosaics = self.particles.photo_mosaics(sims);
+            if !mosaics.is_empty() {
+                ParticlePass::cover_photo(gpu, &target.color, &lot.photo_camera(&view)?, mosaics);
+            }
             let pixels = sims::portrait::readback(gpu, &target)?;
             ensure!(pixels.len() == PHOTO_BYTES, "invalid photo dimensions");
             Ok(pixels)

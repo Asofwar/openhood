@@ -25,6 +25,7 @@ use oh_world::lot::CharacterFrame;
 
 mod materials;
 mod model;
+mod mosaic;
 pub(super) mod portrait;
 mod pose;
 pub(super) mod private;
@@ -329,6 +330,7 @@ impl Pipelines {
         )?;
         let actor = Actor {
             guid,
+            coverage: mosaic::Coverage::new(&model.mesh.vertices, &model.influences),
             outfit: model.appearance.character.outfit_key,
             center: Vec3::from_array(model.mesh.center),
             rig: model.rig,
@@ -341,6 +343,7 @@ impl Pipelines {
 
 struct Actor {
     guid: u64,
+    coverage: mosaic::Coverage,
     outfit: Tgi,
     center: Vec3,
     rig: pose::Rig,
@@ -503,6 +506,7 @@ impl Scene {
             let (guid, world_level) = (input.guid, signature.level);
             let world_y = signature.world[3][1];
             if let Some(palette) = palette {
+                actor.coverage.update(&palette);
                 pipelines
                     .skinning
                     .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;

@@ -78,6 +78,7 @@ impl Source {
 #[derive(Default)]
 pub(super) struct SceneParticles {
     gpu: Option<ParticlePass>,
+    mosaic_targets: BTreeSet<u64>,
     models: models::Cache,
     images: images::Cache,
     telemetry: FrameTelemetry,
@@ -95,6 +96,10 @@ struct FrameTelemetry {
 }
 
 impl SceneParticles {
+    pub(super) fn photo_mosaics(&self, sims: &super::sims::Scene) -> Vec<Option<[[f32; 3]; 2]>> {
+        sims.mosaic_bounds(&self.mosaic_targets)
+    }
+
     pub(super) fn prepare(
         &mut self,
         source: Source,
@@ -134,23 +139,32 @@ impl SceneParticles {
                     .0
             },
         };
-        let Some(mut frame) = Frame::read(
+        let mut frame = match Frame::read(
             source.reader,
             lot_id,
             trace,
             projection,
             &|world, require_inside| lot.particle_position(world, require_inside),
-        )?
-        else {
-            self.telemetry = FrameTelemetry::default();
-            return Ok(None);
+        )? {
+            Some(frame) => frame,
+            None if !self.mosaic_targets.is_empty() => Frame {
+                mosaic_targets: self.mosaic_targets.clone(),
+                unresolved_emitters: true,
+                ..Default::default()
+            },
+            None => {
+                self.telemetry = FrameTelemetry::default();
+                return Ok(None);
+            }
         };
         self.images
             .resolve(&mut frame, lot, sims, (device, queue, preview))?;
         let draws = self
             .models
             .prepare(lot.asset_vfs(), (device, queue, preview), &mut frame)?;
-        let submitted = frame.sprites.len() + frame.masks.len() + draws.len();
+        self.mosaic_targets = frame.mosaic_targets;
+        let mosaics = sims.mosaic_bounds(&self.mosaic_targets);
+        let submitted = frame.sprites.len() + frame.masks.len() + draws.len() + mosaics.len();
         self.telemetry = FrameTelemetry {
             available: true,
             submitted,
@@ -177,6 +191,7 @@ impl SceneParticles {
             return Ok(None);
         }
         let gpu = self.gpu.get_or_insert_with(|| ParticlePass::new(device));
+        gpu.set_mosaics(mosaics);
         gpu.prepare_models(device, queue, draws)?;
         gpu.prepare_with_masks(
             device,
@@ -209,6 +224,7 @@ impl SceneParticles {
 #[derive(Default)]
 struct Frame {
     traced: BTreeMap<(u64, u64, bool), usize>,
+    mosaic_targets: BTreeSet<u64>,
     sprites: Vec<ParticleSprite>,
     masks: Vec<(u64, ParticleSprite)>,
     models: Vec<models::Placed>,
@@ -253,7 +269,12 @@ impl Frame {
             Reader::V4(read) => read(Some(visit_v4), context),
             Reader::V5(read) => read(Some(visit_v4), Some(models::visit), context),
             Reader::V6(read) => read(Some(visit_v5), Some(models::visit), context),
-            Reader::V7(read) => read(Some(visit_v6), Some(models::visit), context),
+            Reader::V7(read) => read(
+                Some(visit_v6),
+                Some(models::visit),
+                Some(visit_mosaic),
+                context,
+            ),
         };
         if let Some(error) = collector.error {
             return Err(error);
@@ -271,6 +292,13 @@ impl Frame {
         );
         Ok(Some(collector.frame))
     }
+}
+
+extern "C" fn visit_mosaic(context: *mut c_void, actor: u64) {
+    receive(context, |state| {
+        state.frame.mosaic_targets.insert(actor);
+        Ok(())
+    });
 }
 
 extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
@@ -676,6 +704,7 @@ mod tests {
         extern "C" fn mixed(
             visitor: Option<oh_scriptcore::particle_frame::ParticleVisitorV6>,
             _: Option<oh_scriptcore::particle_frame::TimedModelVisitorV1>,
+            mosaic: Option<oh_scriptcore::particle_frame::MosaicVisitorV1>,
             context: *mut c_void,
         ) -> isize {
             let visit = visitor.unwrap();
@@ -699,10 +728,15 @@ mod tests {
             }
             packet.base.base.base.flags = 0x80;
             visit(context, &packet, std::ptr::null(), 17);
-            3
+            mosaic.unwrap()(context, 0x8765_4321_fedc_ba98);
+            4
         }
         let frame =
             Frame::read(Reader::V7(mixed), 1, false, projection(), &|p, _| Some(p))?.unwrap();
+        assert_eq!(
+            frame.mosaic_targets,
+            BTreeSet::from([0x8765_4321_fedc_ba98])
+        );
         assert_eq!(frame.sprites.len(), 2);
         assert_eq!(frame.sprites[0].key, frame.sprites[1].key);
         assert_eq!(

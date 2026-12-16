@@ -211,6 +211,15 @@ fn store<T: Copy>(slots: &mut BTreeMap<i32, Box<[T]>>, id: i32, values: &[T]) ->
 }
 
 impl Block {
+    /// Each signed array word contributes its own 32 bits of the actor ID.
+    pub(super) fn mosaic_actor(&self) -> Option<u64> {
+        let [lo, hi, ..] = self.integers.get(&9)?.as_ref() else {
+            return None;
+        };
+        let actor = u64::from(*lo as u32) | (u64::from(*hi as u32) << 32);
+        (!matches!(actor, 0 | u64::MAX)).then_some(actor)
+    }
+
     pub(super) fn apply(&self, graph: &mut Graph) {
         for (&id, values) in &self.floats {
             graph.float_parameter(id, values);

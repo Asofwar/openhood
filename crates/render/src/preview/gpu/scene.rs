@@ -707,6 +707,9 @@ impl SceneRenderer {
                 particles.draw(&mut pass);
             }
         }
+        if let Some(particles) = effects.particles {
+            particles.draw_mosaics(device, &mut encoder, color, camera);
+        }
         if let Some(gamma) = gamma {
             gamma.draw(device, &mut encoder, &target.color, bloom);
         }

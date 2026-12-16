@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -311,6 +311,9 @@ pub(super) struct Scene {
     instances: BTreeMap<u64, Instance>,
     textures: BTreeMap<u64, textures::Overrides>,
     parameters: BTreeMap<u64, parameters::Block>,
+    /// The privacy material is a scene operation. It uses neither a particle
+    /// image nor an emitter's lifetime, and stays active during asset loads.
+    mosaics: BTreeSet<u64>,
     targets: BTreeMap<u64, target::Target>,
     failed_starts: HashMap<u64, String>,
     sources: Sources,
@@ -407,6 +410,17 @@ impl Scene {
         pose: Option<oh_world::particles::ParticlePose>,
     ) -> Result<()> {
         if name.is_empty() {
+            return Ok(());
+        }
+        if name.eq_ignore_ascii_case("simcensorfx") {
+            match command {
+                EffectCommand::Start { .. } => {
+                    self.mosaics.insert(guid);
+                }
+                EffectCommand::Stop { .. } => {
+                    self.mosaics.remove(&guid);
+                }
+            }
             return Ok(());
         }
         match command {
@@ -507,6 +521,7 @@ impl Scene {
         self.failed_starts.remove(&guid);
         self.textures.remove(&guid);
         self.parameters.remove(&guid);
+        self.mosaics.remove(&guid);
         self.targets.remove(&guid);
     }
 
@@ -609,7 +624,7 @@ pub extern "C" fn openhood_visit_particle_frame_v5(
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(sprite) = sprite else { return -1 };
-    visit_combined(|packet, _, _| sprite(context, packet), model, context)
+    visit_combined(|packet, _, _| sprite(context, packet), model, None, context)
 }
 
 #[allow(unsafe_code)]
@@ -623,6 +638,7 @@ pub extern "C" fn openhood_visit_particle_frame_v6(
     visit_combined(
         |packet, image, _| sprite(context, packet, image),
         model,
+        None,
         context,
     )
 }
@@ -632,12 +648,15 @@ pub extern "C" fn openhood_visit_particle_frame_v6(
 pub extern "C" fn openhood_visit_particle_frame_v7(
     sprite: Option<crate::particle_frame::ParticleVisitorV6>,
     model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    mosaic: Option<crate::particle_frame::MosaicVisitorV1>,
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(sprite) = sprite else { return -1 };
+    let Some(mosaic) = mosaic else { return -1 };
     visit_combined(
         |packet, image, batch| sprite(context, packet, image, batch),
         model,
+        Some(mosaic),
         context,
     )
 }
@@ -649,13 +668,27 @@ fn visit_combined(
         i32,
     ),
     model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    mosaic: Option<crate::particle_frame::MosaicVisitorV1>,
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(model) = model else { return -1 };
     let seconds = crate::game_time::shader_seconds();
-    let Some((sprites, models, incomplete)) = particle_frame() else {
+    let Some(PublishedFrame {
+        sprites,
+        models,
+        mosaics,
+        incomplete,
+    }) = snapshot_frame()
+    else {
         return -1;
     };
+    let mut count = sprites.len() + models.len();
+    if let Some(visit) = mosaic {
+        for actor in mosaics {
+            visit(context, actor);
+            count += 1;
+        }
+    }
     for packet in &models {
         model(context, packet, seconds);
     }
@@ -669,7 +702,7 @@ fn visit_combined(
     if incomplete {
         -2
     } else {
-        (sprites.len() + models.len()) as isize
+        count as isize
     }
 }
 
@@ -745,17 +778,51 @@ fn particle_frame() -> Option<(
     Vec<crate::particle_frame::ParticleModelPacketV1>,
     bool,
 )> {
+    let snapshot = snapshot_frame()?;
+    Some((snapshot.sprites, snapshot.models, snapshot.incomplete))
+}
+
+struct PublishedFrame {
+    sprites: SpritePackets,
+    models: Vec<crate::particle_frame::ParticleModelPacketV1>,
+    mosaics: Vec<u64>,
+    incomplete: bool,
+}
+
+fn snapshot_frame() -> Option<PublishedFrame> {
     use crate::particle_frame::{
         ParticleModelPacketV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3,
         ParticlePacketV4,
     };
     let mut snapshot = Vec::new();
     let mut models = Vec::new();
+    let mut mosaics = Vec::new();
     let mut incomplete = false;
     let mut groups = None;
     {
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
+        for guid in &reader.particle_scene.mosaics {
+            let actor = reader
+                .particle_scene
+                .parameters
+                .get(guid)
+                .and_then(parameters::Block::mosaic_actor)
+                .filter(|id| {
+                    reader
+                        .world
+                        .handle_for_guid(*id)
+                        .and_then(|handle| reader.world.get(handle))
+                        .is_some_and(|actor| actor.spatial.sim)
+                })
+                .or_else(|| {
+                    let handle = reader.world.handle_for_guid(*guid)?;
+                    let parent = reader.world.get(handle)?.transform?.parent?.guid;
+                    let target = reader.world.get(reader.world.handle_for_guid(parent)?)?;
+                    target.spatial.sim.then_some(parent)
+                });
+            mosaics.push(actor.unwrap_or_default());
+        }
         incomplete |= reader
             .particle_scene
             .failed_starts
@@ -892,7 +959,12 @@ fn particle_frame() -> Option<(
         trace::report(groups);
     }
     snapshot.sort_by_key(|(_, _, order, ..)| *order);
-    Some((snapshot, models, incomplete))
+    Some(PublishedFrame {
+        sprites: snapshot,
+        models,
+        mosaics,
+        incomplete,
+    })
 }
 
 #[cfg(test)]
@@ -1181,8 +1253,15 @@ mod tests {
             let ok = unsafe { &mut *context.cast::<bool>() };
             *ok &= batch_id == -27;
         }
+        extern "C" fn no_mosaics(_: *mut std::ffi::c_void, _: u64) {}
         ensure!(
-            openhood_visit_particle_frame_v7(Some(sprite_v7), Some(no_models), ctx) == count && ok
+            openhood_visit_particle_frame_v7(
+                Some(sprite_v7),
+                Some(no_models),
+                Some(no_mosaics),
+                ctx
+            ) == count
+                && ok
         );
         ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == count && ok);
         ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);
