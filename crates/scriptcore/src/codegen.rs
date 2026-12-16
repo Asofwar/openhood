@@ -557,6 +557,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_GetStoreManifestFile") => (Scalar("i32"), &[], "crate::online::launcher::manifest()"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_PostPipeMessage") => (Scalar("i8"), &[Scalar("i32"), Scalar("i32"), AbiKind::WideString], "crate::online::launcher::pipe(_arg0,_arg1,unsafe { crate::native::read_string(_arg2, usize::MAX) })"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_StartLauncher") => (Void, &[Scalar("i32")], "crate::online::launcher::launch(_arg0);"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_OverrideInGameBrowserUrl") => (Void, &[AbiKind::WideString], "crate::online::launcher::browser(unsafe { crate::native::read_string(_arg0, usize::MAX) },false);"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_OverrideInGameBrowserUrlXroads") => (Void, &[AbiKind::WideString], "crate::online::launcher::browser(unsafe { crate::native::read_string(_arg0, usize::MAX) },true);"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_FunctionProxy") => (AbiKind::WideString, &[Scalar("i32")], "crate::online::launcher::proxy(_arg0)"),
+            ("ScriptCore.GameUtils", "GameUtils_StartLauncherImpl") => (Void, &[], "crate::online::launcher::launch(1);"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_ClearOfflineTNSMessages") => (Void, &[], "crate::social::wall::clear_offline();"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumOfflineTNSMessages") => (Scalar("i32"), &[], "crate::social::wall::offline_count()"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetOfflineTNSMessageId") => (Scalar("i64"), &[Scalar("i32")], "crate::social::wall::offline_id(_arg0)"),

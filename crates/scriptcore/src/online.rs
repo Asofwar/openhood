@@ -2,6 +2,7 @@
 //! social session. No account secrets or game installation data are persisted.
 
 pub(crate) mod events;
+pub(crate) mod launcher;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -35,6 +36,9 @@ struct Report {
     unavailable_message: String,
     unreachable: bool,
     check_domain: bool,
+    launcher_running: bool,
+    patch_available: bool,
+    patch_ignored: bool,
 }
 
 impl Report {
@@ -80,6 +84,7 @@ struct State {
     report: Option<Report>,
     pending: bool,
     cookies: BTreeMap<i32, Vec<u16>>,
+    launcher: launcher::Launcher,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
