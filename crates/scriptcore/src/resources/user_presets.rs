@@ -1,4 +1,4 @@
-//! Read-only extensions to CASP variant lists. See docs/scriptcore/UserPresets.md.
+//! Ordered, section-specific design lists for CAS and catalog products.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -8,15 +8,18 @@ use oh_vfs::{ResourceRef, Vfs};
 
 const USER_PRESETS: u32 = 0x0591_b1af;
 const CAS_SECTION: u32 = 3;
+const OBJECT_SECTION: u32 = 1;
 
-pub(super) struct Preset {
-    pub(super) id: u32,
-    pub(super) xml: Vec<u16>,
+pub(crate) struct Preset {
+    pub(crate) id: u32,
+    pub(crate) xml: Vec<u16>,
+    pub(crate) content_type: u32,
 }
 
 struct Entry {
     resource: ResourceRef,
     variants: OnceLock<Vec<Preset>>,
+    objects: OnceLock<Vec<Preset>>,
 }
 
 struct Catalog<'a> {
@@ -34,6 +37,7 @@ impl<'a> Catalog<'a> {
                     Entry {
                         resource,
                         variants: OnceLock::new(),
+                        objects: OnceLock::new(),
                     },
                 )
             })
@@ -42,6 +46,10 @@ impl<'a> Catalog<'a> {
     }
 
     fn for_part(&self, part: Tgi) -> &[Preset] {
+        self.for_section(part, CAS_SECTION)
+    }
+
+    fn for_section(&self, part: Tgi, section: u32) -> &[Preset] {
         let mut key = Tgi {
             type_id: USER_PRESETS,
             ..part
@@ -56,23 +64,33 @@ impl<'a> Catalog<'a> {
         }) else {
             return &[];
         };
-        entry.variants.get_or_init(|| {
+        let cache = if section == CAS_SECTION {
+            &entry.variants
+        } else {
+            &entry.objects
+        };
+        cache.get_or_init(|| {
             self.vfs
                 .read(&entry.resource)
                 .ok()
-                .and_then(|bytes| decode(&bytes))
+                .and_then(|bytes| decode_section(&bytes, section))
                 .unwrap_or_default()
         })
     }
 }
 
-/// Only the additional variants, in the same order as in the mounted resource.
-pub(super) fn for_part(key: Tgi) -> &'static [Preset] {
+fn installed() -> Option<&'static Catalog<'static>> {
     static CATALOG: OnceLock<Catalog<'static>> = OnceLock::new();
-    let Ok(vfs) = crate::resources::player_vfs() else {
-        return &[];
-    };
-    CATALOG.get_or_init(|| Catalog::new(vfs)).for_part(key)
+    let vfs = crate::resources::player_vfs().ok()?;
+    Some(CATALOG.get_or_init(|| Catalog::new(vfs)))
+}
+
+pub(super) fn for_part(key: Tgi) -> &'static [Preset] {
+    installed().map_or(&[], |catalog| catalog.for_part(key))
+}
+
+pub(crate) fn for_object(key: Tgi) -> &'static [Preset] {
+    installed().map_or(&[], |catalog| catalog.for_section(key, OBJECT_SECTION))
 }
 
 fn word(bytes: &mut &[u8]) -> Option<u32> {
@@ -81,7 +99,12 @@ fn word(bytes: &mut &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(*value))
 }
 
-fn decode(mut bytes: &[u8]) -> Option<Vec<Preset>> {
+#[cfg(test)]
+fn decode(bytes: &[u8]) -> Option<Vec<Preset>> {
+    decode_section(bytes, CAS_SECTION)
+}
+
+fn decode_section(mut bytes: &[u8], wanted: u32) -> Option<Vec<Preset>> {
     let version = word(&mut bytes)?;
     if !(1..=3).contains(&version) {
         return None;
@@ -97,29 +120,33 @@ fn decode(mut bytes: &[u8]) -> Option<Vec<Preset>> {
             return None;
         }
         let count = word(&mut bytes)?;
-        if section == CAS_SECTION && count != 0 {
+        if section == wanted && count != 0 {
             variants.clear();
         }
         for _ in 0..count {
             let units = word(&mut bytes)? as usize;
             let (text, tail) = bytes.split_at_checked(units.checked_mul(2)?)?;
             bytes = tail;
-            let id = if version == 3 {
+            let (id, content_type) = if version == 3 {
                 let id = word(&mut bytes)?;
-                // An extra word and a byte follow the ID, with no alignment.
-                bytes = bytes.get(5..)?;
-                id
+                let content = word(&mut bytes)?;
+                bytes = bytes.get(1..)?;
+                (id, content)
             } else {
                 let id = 0x0080_0000 | (sequence & 0x007f_ffff);
                 sequence = sequence.wrapping_add(1);
-                id
+                (id, 0)
             };
-            if section == CAS_SECTION {
+            if section == wanted {
                 let xml = text
                     .chunks_exact(2)
                     .map(|b| u16::from_le_bytes([b[0], b[1]]))
                     .collect();
-                variants.push(Preset { id, xml });
+                variants.push(Preset {
+                    id,
+                    xml,
+                    content_type,
+                });
             }
         }
         if version == 2 {
@@ -161,6 +188,10 @@ mod tests {
         assert_eq!(presets.len(), 2);
         assert_eq!(presets[0].id, 0x1234_abcd);
         assert_eq!(presets[0].xml, [0xd834, 0]);
+        assert_eq!(presets[0].content_type, u32::MAX);
+        assert!(decode_section(&current(), OBJECT_SECTION)
+            .unwrap()
+            .is_empty());
         assert_eq!(presets[1].id, 0x1234_abcd);
         assert_eq!(presets[1].xml, [0x03bb]);
     }

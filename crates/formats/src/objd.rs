@@ -62,6 +62,8 @@ pub struct Object {
     /// The sole nonzero SpeedTree key in the catalog record, if present.
     pub speedtree: Option<Tgi>,
     pub materials: Vec<Material>,
+    /// Stable ids in material order, available without decoding payloads.
+    pub preset_ids: Vec<u32>,
     pub wall_cutouts: Vec<DirectedWallCutout>,
     /// Wall placement word: the fourth u32 from the end of the placement block after the
     /// OBJK index (word 1 of 5 before version `0x1A`, word 2 of 6 from it).
@@ -243,8 +245,10 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
     let (version, mut body, keys) = keyed(data, false)?;
     let material_count = body.count()?;
     let mut materials = Vec::new();
+    let mut preset_ids = Vec::new();
     for _ in 0..material_count {
-        let preset = material_preset(&mut body)?;
+        let (id, preset) = material_preset(&mut body)?;
+        preset_ids.push(id);
         if decode_presets {
             materials.push(parse_material(preset)?);
         }
@@ -367,6 +371,7 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
         ambience,
         speedtree,
         materials,
+        preset_ids,
         wall_cutouts,
         wall_placement,
         movement_flags,
@@ -710,14 +715,14 @@ fn read_vpxy(data: &[u8]) -> Result<(Vec<VisualReference>, Reader<'_>), Error> {
     Ok((references, body))
 }
 
-fn material_preset<'a>(body: &mut Reader<'a>) -> Result<Reader<'a>, Error> {
+fn material_preset<'a>(body: &mut Reader<'a>) -> Result<(u32, Reader<'a>), Error> {
     if body.byte()? != 1 {
         body.skip(4)?;
     }
     let size = body.count()?;
     let preset = Reader(body.take(size)?);
-    body.skip(4)?; // Preset trailer.
-    Ok(preset)
+    let id = body.word()?;
+    Ok((id, preset))
 }
 
 fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {

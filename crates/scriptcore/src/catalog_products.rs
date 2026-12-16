@@ -14,6 +14,8 @@ use oh_vfs::Vfs;
 
 use crate::{resources, saved_native_reader::record_unimplemented};
 
+pub(crate) mod presets;
+
 const GET: &str = "UserToolUtils_GetProductImpl";
 const GENERIC: &str = "UserToolUtils_ProductGenericImpl";
 const CHECK_PLACEMENT: &str = "UserToolUtils_CheckObjectPlacementImpl";
@@ -147,17 +149,8 @@ pub(crate) fn refund_rate() -> f32 {
     refund(resources::catalog_index().is_some())
 }
 
-pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32 {
-    if category != OBJECT_PRODUCT {
-        record_unimplemented(GET);
-        return 0;
-    }
-    let key = Tgi {
-        type_id,
-        group,
-        instance,
-    };
-    let result = match type_id {
+fn resolve(key: Tgi) -> Result<Option<Product>> {
+    match key.type_id {
         types::OBJD => find_product(key, |key| {
             let Some(data) = resources::find_installed_resource(key)? else {
                 return Ok(None);
@@ -169,8 +162,21 @@ pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32
             let links = LINKS.get_or_init(|| index_object_links(vfs));
             find_product(key, |key| Ok(links.get(&key).cloned()))
         }),
-        _ => return 0,
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32 {
+    if category != OBJECT_PRODUCT {
+        record_unimplemented(GET);
+        return 0;
+    }
+    let key = Tgi {
+        type_id,
+        group,
+        instance,
     };
+    let result = resolve(key);
     match result {
         Ok(None) => 0,
         Ok(Some(found)) => PRODUCTS
@@ -254,6 +260,16 @@ pub(crate) unsafe fn generic(
                 .cast::<f32>()
                 .write_unaligned(object.environment_score)
         },
+        17..=21 if !word.is_null() => {
+            drop(products);
+            let input = if operation >= 19 {
+                unsafe { word.cast::<u32>().read_unaligned() }
+            } else {
+                0
+            };
+            let answer = presets::List::new(key, &object).query(operation, input);
+            unsafe { word.cast::<u32>().write_unaligned(answer) };
+        }
         13 | 14 | 36 | 39 if !instance.is_null() => {
             let mask = match operation {
                 13 => object.first_subcategories,

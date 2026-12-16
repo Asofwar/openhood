@@ -185,6 +185,7 @@ namespace OpenHood.Compat
                         AdjustColorArrayReturn(method, import);
                         AdjustTattooDimensionsReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
+                        AdjustProductArrayReturn(method, import);
                         AdjustWorldArrayReturn(method, import);
                         AdjustWorldArrayOutputs(method, import);
                         AdjustStreamBuffer(method, import);
@@ -385,6 +386,33 @@ namespace OpenHood.Compat
                 Cookie = wide ? "chars" : "bytes"
             };
             data.HasFieldMarshal = true;
+        }
+
+        private static void AdjustProductArrayReturn(MethodDefinition method, PInvokeInfo import)
+        {
+            if (method.Module.Assembly.Name.Name != "ScriptCore"
+                || method.DeclaringType.FullName != "ScriptCore.UserToolUtils"
+                || !IsEngineImportModule(import.Module.Name))
+                return;
+            bool presetIds = import.EntryPoint == "UserToolUtils_GetObjectProductPresetIdListImpl";
+            if (!presetIds)
+                return;
+            var result = method.MethodReturnType;
+            var variant = result.MarshalInfo as CustomMarshalInfo;
+            if (method.ReturnType.FullName != "System.UInt32[]" || method.Parameters.Count != 3
+                || method.Parameters[0].ParameterType.FullName != "System.UInt32"
+                || method.Parameters[1].ParameterType.FullName != "System.UInt64"
+                || method.Parameters[2].ParameterType.FullName != "System.UInt32"
+                || variant == null || variant.ManagedType == null
+                || variant.ManagedType.FullName != "ScriptCore.StringFromVariantMarshaler")
+                throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+            result.MarshalInfo = new CustomMarshalInfo
+            {
+                UnmanagedType = string.Empty,
+                ManagedType = method.Module.ImportReference(typeof(SlotNamesMarshaler)),
+                Cookie = string.Empty
+            };
+            result.HasFieldMarshal = true;
         }
 
         private static void AdjustSlotArrayReturn(MethodDefinition method, PInvokeInfo import)

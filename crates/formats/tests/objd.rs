@@ -34,10 +34,14 @@ fn reads_model_link_without_decoding_the_material_preset() {
     body.push(1);
     body.extend(1u32.to_le_bytes()); // Declared preset size.
     body.push(0); // Preset payload too short for a Complate.
-    body.extend(0u32.to_le_bytes()); // Preset trailer.
+    body.extend(0x0004_0001u32.to_le_bytes()); // Stable preset ID.
     catalog_fields(&mut body, 0x21);
     let bytes = keyed_resource(0x21, body, &[OBJK]);
     assert!(objd::parse(&bytes).is_err());
+    assert_eq!(
+        objd::catalog_entry(&bytes).unwrap().preset_ids,
+        [0x0004_0001]
+    );
     assert_eq!(objd::model_link(&bytes), Ok(Some(OBJK)));
     assert_eq!(
         objd::model_link_and_routing(&bytes),
