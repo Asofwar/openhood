@@ -61,9 +61,9 @@ fn resize_with(
         let [tw, th] = if caption.is_empty() {
             [0.; 2]
         } else {
-            measure(font, &caption).map_or([0.; 2], |[w, h]| {
-                [w + border[0] + border[2], h + border[1] + border[3]]
-            })
+            // A missing style or glyph leaves the last usable area intact.
+            let [w, h] = measure(font, &caption)?;
+            [w + border[0] + border[2], h + border[1] + border[3]]
         };
         let width = if flags & 2 == 0 {
             iw.max(tw)
@@ -98,6 +98,11 @@ mod tests {
         ]);
         let windows = Mutex::new(r);
         add_child(&windows, &|_| {}, MAIN_WINDOW, handle);
+        assert_eq!(
+            resize_with(&windows, &|_| {}, handle, |_| None, |_, _| None),
+            None
+        );
+        assert_eq!(lock(&windows).requested(handle), Some([9., 2., 16., 12.]));
         for (flags, kind, width) in [(0, 1, 25.), (2, 2, 37.), (2, 3, 12.)] {
             lock(&windows)
                 .windows

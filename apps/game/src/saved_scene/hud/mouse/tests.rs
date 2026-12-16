@@ -86,6 +86,36 @@ fn command_keys_follow_modifiers_and_repeat_is_ignored() -> Result<()> {
 }
 
 #[test]
+fn a_reserved_command_does_not_reach_manual_camera_controls() -> Result<()> {
+    extern "C" fn reserve(_: i32, _: i32, _: u8) -> i32 {
+        2
+    }
+    let mut layer = layer(true);
+    layer.source.queue_key = Some(reserve);
+    let key = egui::Key::PageUp;
+    let mut result = None;
+    let mut output = egui::Context::default().run_ui(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            result = Some(layer.begin_frame(ui, ui.max_rect()));
+            assert!(!ui.input(|i| i.key_pressed(key)));
+        },
+    );
+    output.textures_delta.clear();
+    result.unwrap()?;
+    Ok(())
+}
+
+#[test]
 fn cursor_request_targets_only_the_active_client_and_is_consumed_once() -> Result<()> {
     thread_local! {
         static TARGET: std::cell::Cell<Option<[i32; 2]>> = const { std::cell::Cell::new(None) };
