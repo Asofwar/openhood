@@ -11,6 +11,7 @@ pub(crate) mod apply_preset;
 pub(crate) mod blends;
 pub(crate) mod cache;
 mod hair;
+pub(crate) mod model;
 pub(crate) mod part_cache;
 pub(crate) mod parts;
 
@@ -39,6 +40,7 @@ struct Builder {
     facial_blends: VecDeque<blends::Weight>,
     parts: Vec<parts::Part>,
     part_cache: Option<part_cache::Cache>,
+    model: model::Pipeline,
     material_seed: u32,
     object_id: u64,
     dirty: u32,
@@ -249,7 +251,7 @@ pub(crate) fn clear_facial_blends(handle: u32) {
 }
 
 pub(crate) fn is_dirty(handle: u32) -> bool {
-    with(handle, |b| b.dirty != 0)
+    with(handle, |b| b.dirty != 0 || b.model.pending())
 }
 
 pub(crate) fn is_rig_dirty(handle: u32) -> bool {

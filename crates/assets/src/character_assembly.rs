@@ -22,21 +22,32 @@ pub fn register(server: &mut AssetServer) -> Result<()> {
 
 /// Queues the selected parts. Each worker resolves a part without waiting on other workers.
 pub fn request(server: &AssetServer, spec: &CharacterSpec, lod: u8) -> Result<CharacterRequest> {
-    request_parts(server, spec, Some(lod))
+    request_parts(server, spec, Some(lod), false)
 }
 
 /// Queues an installed outfit at the highest available detail per part.
 pub fn request_installed(server: &AssetServer, spec: &CharacterSpec) -> Result<CharacterRequest> {
-    request_parts(server, spec, None)
+    request_parts(server, spec, None, true)
+}
+
+/// Use the installed category and overlay rules at a requested level of detail.
+pub fn request_builder(
+    server: &AssetServer,
+    spec: &CharacterSpec,
+    lod: u8,
+) -> Result<CharacterRequest> {
+    request_parts(server, spec, Some(lod), true)
 }
 
 fn request_parts(
     server: &AssetServer,
     spec: &CharacterSpec,
     lod: Option<u8>,
+    installed: bool,
 ) -> Result<CharacterRequest> {
     spec.validate()?;
     Ok(CharacterRequest {
+        installed,
         lod,
         parts: spec
             .parts
@@ -48,6 +59,7 @@ fn request_parts(
 
 /// An in-flight request that pins the shared parts to the cache.
 pub struct CharacterRequest {
+    installed: bool,
     lod: Option<u8>,
     parts: Vec<(PartSelection, Handle<Part>)>,
 }
@@ -73,13 +85,15 @@ impl CharacterRequest {
                     reason,
                 }),
                 AssetState::Ready(part) => {
-                    if let Some(candidate) = select(selection, part, self.lod, &mut issues) {
+                    if let Some(candidate) =
+                        select(selection, part, self.lod, self.installed, &mut issues)
+                    {
                         candidates.push(candidate);
                     }
                 }
             }
         }
-        Some(combine(candidates, issues, self.lod.is_some()))
+        Some(combine(candidates, issues, !self.installed))
     }
 }
 
@@ -457,11 +471,11 @@ fn select(
     selection: &PartSelection,
     part: AssetRef<Part>,
     requested: Option<u8>,
+    installed: bool,
     issues: &mut Vec<AssemblyIssue>,
 ) -> Option<ScenePart> {
     let key = selection.key;
     issues.extend(part.issues.iter().cloned());
-    let installed = requested.is_none();
     if !(if installed {
         part.category.name().is_some()
     } else {

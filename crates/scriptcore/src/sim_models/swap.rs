@@ -15,7 +15,7 @@ use callbacks::Callback;
 
 /// Geometry crosses the DLL boundary under an opaque, nonzero cache handle.
 /// The placement handle and GUID stay unchanged when the outfit changes.
-pub(super) fn next_frame_handle() -> u32 {
+pub(crate) fn next_frame_handle() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .expect("Sim frame handle space exhausted")

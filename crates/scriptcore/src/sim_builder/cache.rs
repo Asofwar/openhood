@@ -34,15 +34,14 @@ fn catalog_category(key: Tgi) -> Option<u32> {
     (part[..4] != [0; 4]).then(|| u32::from_le_bytes(part[20..24].try_into().expect("body type")))
 }
 
-fn publish(
-    handle: u32,
-    name: Vec<u16>,
-    uniform_components: u64,
-    sim_save: bool,
-    category: impl Fn(Tgi) -> Option<u32>,
-) -> Result<Option<Tgi>> {
-    // Keep resource lookups and registration outside the builder lock.
-    let Some((surface, mut parts, face_blends, _preset_refs)) = with(handle, |b| {
+pub(super) struct Snapshot {
+    surface: Outfit<'static>,
+    pub(super) parts: Vec<Part>,
+    face_blends: Vec<(Tgi, f32)>,
+}
+
+impl Snapshot {
+    pub(super) fn capture(b: &super::Builder, uniform_components: u64) -> Result<Self> {
         let surface = hair::resolve(b.hair_colors).map(|hair_colors| Outfit {
             uniform_components,
             age_gender_species: b.age_gender_species & 0xff7f,
@@ -77,6 +76,32 @@ fn publish(
             })
             .map(|w| (w.key, w.amount))
             .collect::<Vec<_>>();
+        Ok(Self {
+            surface: surface?,
+            parts,
+            face_blends: blends,
+        })
+    }
+
+    pub(super) fn outfit(&self) -> Outfit<'_> {
+        Outfit {
+            parts: &self.parts,
+            face_blends: &self.face_blends,
+            ..self.surface
+        }
+    }
+}
+
+fn publish(
+    handle: u32,
+    name: Vec<u16>,
+    uniform_components: u64,
+    sim_save: bool,
+    category: impl Fn(Tgi) -> Option<u32>,
+) -> Result<Option<Tgi>> {
+    // Keep resource lookups and registration outside the builder lock.
+    let Some((snapshot, _preset_refs)) = with(handle, |b| {
+        let snapshot = Snapshot::capture(b, uniform_components);
         // Transfer all temporary references, even those of excluded parts.
         // Drop them after storing this snapshot, never those of a later edit.
         let preset_refs = b
@@ -84,12 +109,12 @@ fn publish(
             .iter_mut()
             .map(|p| p.release_preset_refs())
             .collect::<Vec<_>>();
-        Some((surface, parts, blends, preset_refs))
+        Some((snapshot, preset_refs))
     }) else {
         return Ok(None);
     };
-    let surface = surface?;
-    parts.retain_mut(|part| {
+    let mut snapshot = snapshot?;
+    snapshot.parts.retain_mut(|part| {
         let Some(index) = category(part.key) else {
             return false;
         };
@@ -104,14 +129,7 @@ fn publish(
     ) else {
         return Ok(None);
     };
-    outfit_cache::store(
-        key,
-        Outfit {
-            parts: &parts,
-            face_blends: &face_blends,
-            ..surface
-        },
-    )?;
+    outfit_cache::store(key, snapshot.outfit())?;
     Ok(Some(key))
 }
 

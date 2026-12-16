@@ -90,6 +90,10 @@ pub(crate) fn init(handle: u32, callback: *mut c_void) {
     } else {
         valid && initialize()
     };
+    deliver_result(callback, caller, ready, "CASUtils_InitSceneImpl");
+}
+
+pub(crate) fn deliver_result(callback: *mut c_void, caller: u64, ready: bool, entry: &'static str) {
     // Borrow the COM wrapper only during the resumed P/Invoke. The script
     // may access the window again while handling the boxed result.
     if !callback.is_null()
@@ -97,7 +101,7 @@ pub(crate) fn init(handle: u32, callback: *mut c_void) {
             .get()
             .is_some_and(|send| send(callback, caller, i32::from(ready)) == 1)
     {
-        saved_native_reader::record_unimplemented("CASUtils_InitSceneImpl");
+        saved_native_reader::record_unimplemented(entry);
     }
 }
 

@@ -1,0 +1,305 @@
+//! Detached SimBuilder assemblies. The live model survives while a newer
+//! request resolves. Only the latest request may publish into a builder.
+use std::{ffi::c_void, sync::Arc};
+
+use anyhow::{Context, Result};
+use oh_assets::{
+    character_assembly::{self, CharacterRequest},
+    game_character, AssetServer,
+};
+use oh_dbpf::Tgi;
+use oh_formats::{
+    casp::{self, Role},
+    sim_presets, types,
+};
+use oh_vfs::Vfs;
+
+use super::{
+    cache::Snapshot,
+    part_cache::{self, Request},
+    with, Builder,
+};
+use crate::{
+    resource_handle,
+    sim_models::{swap, Model},
+    tasks,
+    windows::scene,
+};
+
+const GEOMETRY: u32 = 0x400;
+const RIG: u32 = 0x2000;
+
+#[derive(Default)]
+pub(super) struct Pipeline {
+    lod: u8,
+    work: Option<Work>,
+    active: Option<Arc<Model>>,
+    handle: u32,
+}
+
+struct Work {
+    token: Arc<()>,
+    changes: u32,
+    waiting: Option<Box<Waiting>>,
+}
+
+struct Waiting {
+    server: Arc<AssetServer>,
+    frame_handle: u32,
+    character: game_character::GameCharacter,
+    outfit_bytes: Vec<u8>,
+    dependencies: Vec<Request>,
+    geometry: CharacterRequest,
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.release_handle();
+    }
+}
+
+impl Pipeline {
+    pub(super) fn pending(&self) -> bool {
+        self.work.is_some()
+    }
+
+    fn release_handle(&mut self) {
+        if self.handle != 0 {
+            resource_handle::release(std::mem::take(&mut self.handle));
+        }
+    }
+
+    fn publish(&mut self, model: Option<Arc<Model>>, changes: u32) {
+        if changes & GEOMETRY != 0 || model.is_none() {
+            self.release_handle();
+        }
+        self.active = model;
+    }
+}
+
+pub(crate) fn get_handle(handle: u32) -> u32 {
+    with(handle, |b| {
+        if b.model.active.is_some() && b.model.handle == 0 {
+            b.model.handle = resource_handle::allocate();
+        }
+        b.model.handle
+    })
+}
+
+// The canonical CASP supplies the category and any unassigned texture
+// channels. Explicit compositor bindings always win over packaged defaults.
+fn resolve_parts(vfs: &Vfs, snapshot: &mut Snapshot) {
+    snapshot.parts.retain_mut(|part| {
+        part.key.group &= 0xff00_0000;
+        let Some(resource) = vfs.get(&part.key) else {
+            return false;
+        };
+        let Ok(bytes) = vfs.read(&resource) else {
+            return false;
+        };
+        let Ok(casp) = casp::parse(&bytes) else {
+            return false;
+        };
+        part.category = casp.category.0;
+        for (channel, role) in [Role::Diffuse, Role::Specular].into_iter().enumerate() {
+            let keys = casp.links.iter().filter(|link| link.role == role);
+            for (atlas, link) in part.materials.iter_mut().zip(keys) {
+                if let Some(key) = link.target.filter(|_| atlas[channel].type_id == 0) {
+                    atlas[channel] = key;
+                }
+            }
+        }
+        true
+    });
+}
+
+impl Waiting {
+    fn new(handle: u32, server: Arc<AssetServer>, lod: u8, mut snapshot: Snapshot) -> Result<Self> {
+        resolve_parts(server.vfs(), &mut snapshot);
+        let outfit_bytes = snapshot.outfit().encode()?;
+        let outfit = sim_presets::parse_simo(&outfit_bytes)?;
+        let frame_handle = swap::next_frame_handle();
+        // Local identity for the frame visitor. No transient outfit is
+        // registered with the installed resources or the saved world.
+        let key = Tgi {
+            type_id: types::SIMO,
+            group: 0,
+            instance: (u64::from(handle) << 32) | u64::from(frame_handle),
+        };
+        let character = game_character::from_outfit(server.vfs(), key, outfit)?;
+        let dependencies = character
+            .spec
+            .parts
+            .iter()
+            .map(|part| Request::start(&server, part.key))
+            .collect::<Result<Vec<_>>>()?;
+        let geometry = character_assembly::request_builder(&server, &character.spec, lod)?;
+        Ok(Self {
+            server,
+            frame_handle,
+            character,
+            outfit_bytes,
+            dependencies,
+            geometry,
+        })
+    }
+
+    fn loading(&mut self) -> bool {
+        let mut loading = self.geometry.is_pending();
+        for part in &mut self.dependencies {
+            loading |= !part.complete(&self.server);
+        }
+        loading
+    }
+
+    fn finish(self) -> Option<Arc<Model>> {
+        let scene = self.geometry.scene()?;
+        scene.bounds?;
+        Some(Arc::new(Model {
+            frame_handle: self.frame_handle,
+            outfit_bytes: self.outfit_bytes,
+            character: self.character,
+            scene,
+        }))
+    }
+}
+
+fn begin(handle: u32, lod: u8, server: Arc<AssetServer>) -> Result<()> {
+    let token = Arc::new(());
+    let Some(snapshot) = with(handle, |b| {
+        b.ensure_cache(server.clone());
+        b.model.lod = lod;
+        if b.dirty == 0 {
+            return None;
+        }
+        let mut changes = std::mem::take(&mut b.dirty);
+        if let Some(previous) = b.model.work.take() {
+            changes |= previous.changes;
+        }
+        b.dirty_atlases = [0; 2];
+        b.model.work = Some(Work {
+            token: token.clone(),
+            changes,
+            waiting: None,
+        });
+        Some(Snapshot::capture(b, u64::MAX))
+    }) else {
+        return Ok(());
+    };
+    let prepared = snapshot.and_then(|snapshot| Waiting::new(handle, server, lod, snapshot));
+    // No builder lock while resolving CASP, opening an outfit or reading
+    // its templates. A concurrent free or restart invalidates this token.
+    with(handle, |b| {
+        let Some(work) = b
+            .model
+            .work
+            .as_mut()
+            .filter(|w| Arc::ptr_eq(&w.token, &token))
+        else {
+            return None;
+        };
+        match prepared {
+            Ok(job) => {
+                work.waiting = Some(Box::new(job));
+                None
+            }
+            Err(error) => {
+                let changes = work.changes;
+                b.model.work = None;
+                if changes & GEOMETRY != 0 {
+                    b.model.publish(None, changes);
+                }
+                Some(Err(error))
+            }
+        }
+    })
+    .unwrap_or(Ok(()))
+}
+
+fn step(b: &mut Builder) -> bool {
+    let Some(work) = b.model.work.as_mut() else {
+        return false;
+    };
+    let Some(waiting) = work.waiting.as_mut() else {
+        return true;
+    };
+    if waiting.loading() {
+        return true;
+    }
+    let model = work.waiting.take().expect("ready").finish();
+    let changes = work.changes;
+    b.model.work = None;
+    if model.is_some() && changes & RIG != 0 {
+        b.rig_dirty = true;
+    }
+    b.model.publish(model, changes);
+    b.dirty != 0
+}
+
+fn advance(handle: u32, lod: Option<u8>) -> Result<bool> {
+    let Some((server, previous, pending, dirty)) = with(handle, |b| {
+        Some((
+            b.part_cache.as_ref().map(|c| c.server()),
+            b.model.lod,
+            b.model.pending(),
+            b.dirty != 0,
+        ))
+    }) else {
+        return Ok(false);
+    };
+    if lod.is_some() || (!pending && (dirty || server.is_none())) {
+        let server = match server {
+            Some(server) => server,
+            None => part_cache::shared_server().context("open CAS builder assets")?,
+        };
+        begin(handle, lod.unwrap_or(previous), server)?;
+    }
+    // Build runs a bounded burst. Process reports whether the script
+    // should call it again, and advances only one stage per invocation.
+    for _ in 0..if lod.is_some() { 100 } else { 1 } {
+        if !with(handle, step) {
+            return Ok(false);
+        }
+        std::thread::yield_now();
+    }
+    Ok(true)
+}
+
+fn invoke(handle: u32, lod: Option<u8>, callback: *mut c_void, entry: &'static str) {
+    let task = tasks::oh_task_current();
+    let run = || advance(handle, lod);
+    let result = if task == 0 {
+        Some(run())
+    } else {
+        tasks::external(run)
+    };
+    let Some(result) = result else {
+        return;
+    };
+    let more = result.unwrap_or_else(|error| {
+        eprintln!("{entry}({handle:08X}): {error:#}");
+        false
+    });
+    scene::deliver_result(callback, task, lod.is_none() && more, entry);
+}
+
+pub(crate) fn build(handle: u32, lod: i32, callback: *mut c_void) {
+    invoke(
+        handle,
+        Some((lod as u32).min(3) as u8),
+        callback,
+        "CASUtils_SimBuilderBuildModelImpl",
+    );
+}
+
+pub(crate) fn process(handle: u32, callback: *mut c_void) {
+    invoke(
+        handle,
+        None,
+        callback,
+        "CASUtils_SimBuilderProcessModelImpl",
+    );
+}
+
+#[cfg(test)]
+mod tests;

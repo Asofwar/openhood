@@ -27,7 +27,7 @@ pub(super) struct Cache {
     entries: BTreeMap<Tgi, Request>,
 }
 
-struct Request {
+pub(super) struct Request {
     geometry: CharacterRequest,
     pending: BTreeSet<Tgi>,
     leases: BTreeMap<Tgi, Handle<Input>>,
@@ -99,7 +99,7 @@ fn decode(vfs: &Vfs, key: Tgi) -> Result<LoadedAsset<Input>> {
     ))
 }
 
-fn mount(vfs: Vfs) -> Result<Arc<AssetServer>> {
+pub(super) fn mount(vfs: Vfs) -> Result<Arc<AssetServer>> {
     let mut server = AssetServer::new(vfs, 3, 256 * 1024 * 1024)?;
     character_assembly::register(&mut server)?;
     server.register(decode)?;
@@ -118,7 +118,7 @@ pub(super) fn shared_server() -> Result<Arc<AssetServer>> {
 }
 
 impl Request {
-    fn start(server: &AssetServer, mut key: Tgi) -> Result<Self> {
+    pub(super) fn start(server: &AssetServer, mut key: Tgi) -> Result<Self> {
         // The cache identity includes the design, the resource lookup does not.
         key.group &= 0xff00_0000;
         let spec = CharacterSpec::new(
@@ -136,7 +136,7 @@ impl Request {
         })
     }
 
-    fn complete(&mut self, server: &AssetServer) -> bool {
+    pub(super) fn complete(&mut self, server: &AssetServer) -> bool {
         // Poll one frontier. Never block the script task or resubmit a
         // missing resource indefinitely. The geometry has its own loader.
         for key in std::mem::take(&mut self.pending) {
@@ -173,6 +173,10 @@ impl Builder {
 }
 
 impl Cache {
+    pub(super) fn server(&self) -> Arc<AssetServer> {
+        self.server.clone()
+    }
+
     fn poll(&mut self, key: Tgi) -> bool {
         use std::collections::btree_map::Entry;
         let request = match self.entries.entry(key) {
