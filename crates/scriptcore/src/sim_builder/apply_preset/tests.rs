@@ -55,6 +55,35 @@ fn preset(text: &str) -> Vec<u16> {
 }
 
 #[test]
+#[allow(unsafe_code)]
+fn automation_recipes_borrow_only_byte_arrays() -> anyhow::Result<()> {
+    use crate::native::{cas, safearray};
+    let h = create();
+    let key = managed_key_bytes(Some(PART));
+    assert!(parts::add(h, key));
+    with(h, |b| b.dirty = 0);
+    let bytes = 1u64.to_le_bytes();
+    let wrong_kind = safearray::allocate(&[1u64])?;
+    let valid = safearray::allocate(&bytes)?;
+    // SAFETY: the test retains each descriptor through its use and releases
+    // both before inspecting the recipe retained by the builder.
+    unsafe {
+        cas::set_compositor(h, key, 2, true, 3, wrong_kind);
+        safearray::destroy(wrong_kind);
+        assert!(!with(h, |b| b.parts[0].bindings.contains_key(&3)));
+        cas::set_compositor(h, key, 2, true, 4, valid);
+        assert_eq!(safearray::read::<u8>(valid), Some(Some(bytes.to_vec())));
+        safearray::destroy(valid);
+    }
+    with(h, |b| {
+        assert!(b.parts[0].bindings[&4].recipe.is_some());
+        assert_eq!(b.dirty_atlases, [0, 2]);
+    });
+    free(h);
+    Ok(())
+}
+
+#[test]
 fn byte_stream_reuses_fabric_and_binds_by_argument_mask() {
     let h = create();
     let key = managed_key_bytes(Some(PART));

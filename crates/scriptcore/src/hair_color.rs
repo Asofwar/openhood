@@ -9,7 +9,7 @@ const CHANNELS: [&str; 4] = [
 
 const BROW: &str = "Tint Color";
 
-fn brow(units: &[u16]) -> u32 {
+pub(crate) fn brow(units: &[u16]) -> u32 {
     String::from_utf16(units)
         .ok()
         .and_then(|xml| oh_formats::objd::material_value_words(&xml, [BROW])[0])

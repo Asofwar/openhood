@@ -5376,7 +5376,7 @@ mod tests {
     }
 
     #[test]
-    fn hair_color_injection_forwards_the_builder_part_preset_and_counted_words() {
+    fn hair_color_injection_uses_automation_only_on_the_original_export() {
         let mut row = import(
             0x0600_0012,
             "Sims3Common.dll",
@@ -5390,10 +5390,18 @@ mod tests {
             {"name":"preset","kind":"wstr"}, {"name":"colors","kind":"ptr"}
         ]);
         let generated = generate_stubs(&json!([row]).to_string()).unwrap();
-        let source = generated.rust_source;
-        assert!(source.contains("crate::hair_color::inject(_arg0, _arg1.0,"));
-        assert!(source.contains("crate::native::read_string(_arg2, usize::MAX)"));
-        assert!(source.contains("crate::native::color_words(_arg3)"));
+        assert_eq!(generated.aliases.len(), 1);
+        let (original, alias) = generated
+            .rust_source
+            .split_once(generated.aliases[0].symbol.as_str())
+            .unwrap();
+        assert!(original.contains("crate::native::cas::inject_hair(_arg0, _arg1.0,"));
+        assert!(!original.contains("crate::native::color_words(_arg3)"));
+        assert!(alias.contains("crate::hair_color::inject(_arg0, _arg1.0,"));
+        assert!(alias.contains("crate::native::color_words(_arg3)"));
+        for body in [original, alias] {
+            assert!(body.contains("crate::native::read_string(_arg2, usize::MAX)"));
+        }
     }
 
     #[test]
