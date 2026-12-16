@@ -119,7 +119,8 @@ namespace OpenHood.Compat
                 if (assembly.Name.HasPublicKey || (module.Attributes & ModuleAttributes.StrongNameSigned) != 0)
                     throw new InvalidOperationException("Cannot redirect P/Invoke in a strong-named image.");
 
-                AdjustSimulatorSleep(module);
+                AdjustSimulatorSleep(module, "ScriptCore.Simulator");
+                AdjustSimulatorSleep(module, "ScriptCore.UTFConnectorSimulator");
                 AdjustStringReturns(module, "ScriptCore.Simulator", 1, "Simulator_GetSimulationObjectNameImpl");
                 AdjustYieldAnalysis(module);
                 AdjustStringReturns(module, "ScriptCore.CommandSystem", 1,
@@ -365,8 +366,8 @@ namespace OpenHood.Compat
                     if (entry.Value.Alias.Length != 0)
                     {
                         AdjustVideoSettingsReturn(method, import);
-                        AdjustColorArrayReturn(method, import);
                         AdjustUIImageResult(method, import);
+                        AdjustColorArrayReturn(method, import);
                         AdjustFloatArrayReturn(method, import);
                         AdjustSlotArrayReturn(method, import);
                         AdjustProductArrayReturn(method, import);
@@ -386,9 +387,10 @@ namespace OpenHood.Compat
                         if (method.DeclaringType.FullName == "ScriptCore.TaskControl"
                             && IsEngineImportModule(import.Module.Name))
                             AdjustTaskControl(method, import.EntryPoint);
-                        bool simulationKeys = method.DeclaringType.FullName == "ScriptCore.Simulator"
+                        bool simulationKeys = IsBinding(method, "ScriptCore.Simulator")
                             && import.EntryPoint == "Simulator_GetAllSimulationObjectKeysImpl";
                         bool coverage = method.DeclaringType.FullName == "ScriptCore.World"
+                            && IsEngineImportModule(import.Module.Name)
                             && import.EntryPoint == "World_GetObjectScreenCoverageData";
                         if ((simulationKeys || coverage || (method.DeclaringType.FullName == "ScriptCore.DeviceConfig"
                             && import.EntryPoint == "DeviceConfig_GetResolutionList"))
@@ -460,9 +462,8 @@ namespace OpenHood.Compat
                                 AdjustArrayParameter(module, "ScriptCore.CacheManager", import.EntryPoint, 3, 1,
                                     "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
                         }
-                        if (method.DeclaringType.FullName == "ScriptCore.Simulator"
-                            && import.EntryPoint == "Simulator_AppendToScriptErrorFileImpl"
-                            && IsEngineImportModule(import.Module.Name))
+                        if (IsBinding(method, "ScriptCore.Simulator")
+                            && import.EntryPoint == "Simulator_AppendToScriptErrorFileImpl")
                         {
                             if (!method.IsStatic || method.Parameters.Count != 2
                                 || method.ReturnType.FullName != "System.Boolean"
@@ -635,18 +636,36 @@ namespace OpenHood.Compat
 
         private static void AdjustUIImageResult(MethodDefinition method, PInvokeInfo import)
         {
-            if (method.Module.Assembly.Name.Name != "ScriptCore"
-                || method.DeclaringType.FullName != "ScriptCore.UIManager"
-                || !IsEngineImportModule(import.Module.Name))
+            if (!IsBinding(method, "ScriptCore.UIManager"))
                 return;
+            bool connector = method.DeclaringType.FullName == "ScriptCore.UTFConnectorUIManager";
+            var args = method.Parameters;
+            // Both trailing slots are i32 in the lowered ABI. The connector
+            // places liveUpdate first. The generated native alias swaps them.
+            if (connector && import.EntryPoint == "UIManager_GetCASThumbnailImageImpl")
+            {
+                if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.UInt32
+                    || args.Count != 6 || args[0].ParameterType.FullName != "Sims3.SimIFace.ResourceKey"
+                    || args[1].ParameterType.MetadataType != MetadataType.Int32
+                    || args[2].ParameterType.MetadataType != MetadataType.UInt32
+                    || args[3].ParameterType.MetadataType != MetadataType.UInt32
+                    || args[4].ParameterType.MetadataType != MetadataType.Boolean || args[4].HasMarshalInfo
+                    || args[5].ParameterType.FullName != "Sims3.SimIFace.ThumbnailSize")
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                return;
+            }
             bool pixel = import.EntryPoint == "UIManager_PickPixelImpl";
             if (!pixel && import.EntryPoint != "UIManager_GetColorPickerSwatchesImpl")
                 return;
             var result = method.MethodReturnType;
             var array = result.MarshalInfo as SafeArrayMarshalInfo;
-            var args = method.Parameters;
-            // The swatch import declares VT_UINT (23), distinct from VT_UI4.
-            if (array == null || array.ElementType != (pixel ? VariantType.R4 : (VariantType)23)
+            var variant = result.MarshalInfo as CustomMarshalInfo;
+            // Only the primary swatch declaration uses VT_UINT (23).
+            bool validMarshal = !pixel && connector
+                ? variant != null && variant.ManagedType != null
+                    && variant.ManagedType.FullName == "ScriptCore.StringFromVariantMarshaler"
+                : array != null && array.ElementType == (pixel ? VariantType.R4 : (VariantType)23);
+            if (!method.IsStatic || !validMarshal
                 || method.ReturnType.FullName != (pixel ? "System.Single[]" : "System.UInt32[]")
                 || args.Count != (pixel ? 3 : 1)
                 || args[0].ParameterType.FullName != (pixel ? "Sims3.SimIFace.ResourceKey" : "System.UInt64")
@@ -1263,19 +1282,12 @@ namespace OpenHood.Compat
             result.HasFieldMarshal = true;
         }
 
-        // The original interpreter can interrupt a suspended call before its
-        // caller continues. On Mono this boundary is the return from P/Invoke.
         private static void AdjustYieldAnalysis(ModuleDefinition module)
         {
-            var simulator = module.Assembly.Name.Name == "ScriptCore" ? module.GetType("ScriptCore.Simulator") : null;
-            if (simulator == null)
-                return;
             string[] names = { "Task", "Method", "Call" };
-            foreach (var method in simulator.Methods)
+            foreach (var method in BindingMethods(module, "ScriptCore.Simulator"))
             {
-                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
-                if (import == null || import.EntryPoint != "Simulator_EnableYieldAnalysis"
-                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                if (method.PInvokeInfo.EntryPoint != "Simulator_EnableYieldAnalysis")
                     continue;
                 if (method.Parameters.Count != names.Length)
                     throw new InvalidOperationException("Unexpected yield analysis signature.");
@@ -1359,36 +1371,56 @@ namespace OpenHood.Compat
             parameter.HasFieldMarshal = true;
         }
 
-        private static void AdjustSimulatorSleep(ModuleDefinition module)
+        // The original interpreter can interrupt a suspended call before its
+        // caller continues. On Mono this boundary is the return from P/Invoke.
+        private static void AdjustSimulatorSleep(ModuleDefinition module, string owner)
         {
-            var simulator = module.Assembly.Name.Name == "ScriptCore" ? module.GetType("ScriptCore.Simulator") : null;
+            var simulator = module.Assembly.Name.Name == "ScriptCore" ? module.GetType(owner) : null;
             if (simulator == null)
                 return;
-            var import = simulator.Methods.SingleOrDefault(method => method.IsPInvokeImpl
-                && method.PInvokeInfo.EntryPoint == "Simulator_SleepImpl"
-                && IsEngineImportModule(method.PInvokeInfo.Module.Name));
+            var import = simulator.Methods.SingleOrDefault(method => IsBinding(method, "ScriptCore.Simulator")
+                && method.PInvokeInfo.EntryPoint == "Simulator_SleepImpl");
             if (import == null)
                 return;
             var sleep = simulator.Methods.SingleOrDefault(method => method.HasBody && method.Name == "Sleep"
                 && !method.IsStatic && method.ReturnType.MetadataType == MetadataType.Void
                 && method.Parameters.Count == 1 && method.Parameters[0].ParameterType.MetadataType == MetadataType.UInt32);
-            var facade = module.GetTypeReferences().SingleOrDefault(type => type.FullName == "Sims3.SimIFace.Simulator");
             var code = sleep == null ? null : sleep.Body.Instructions;
+            bool connector = owner == "ScriptCore.UTFConnectorSimulator";
             if (!import.IsStatic || import.ReturnType.MetadataType != MetadataType.Boolean
                 || !import.MethodReturnType.HasMarshalInfo || import.MethodReturnType.MarshalInfo.NativeType != NativeType.I1
                 || import.Parameters.Count != 1 || import.Parameters[0].ParameterType.MetadataType != MetadataType.UInt32
-                || facade == null || code == null || code.Count != 4 || sleep.Body.HasExceptionHandlers
-                || code[0].OpCode != OpCodes.Ldarg_1 || code[1].OpCode != OpCodes.Call || code[1].Operand != import
-                || code[2].OpCode != OpCodes.Pop || code[3].OpCode != OpCodes.Ret)
-                throw new InvalidOperationException("Unexpected ScriptCore.Simulator.Sleep adapter.");
+                || code == null || code.Count != (connector ? 6 : 4) || sleep.Body.HasExceptionHandlers
+                || code[0].OpCode != OpCodes.Ldarg_1 || code[1].OpCode != OpCodes.Call || code[1].Operand != import)
+                throw new InvalidOperationException("Unexpected " + owner + ".Sleep adapter.");
 
+            var interrupt = module.ImportReference(typeof(ManagedTaskBridge).GetMethod("InterruptRemovedSleep"));
+            if (connector)
+            {
+                // The original branch already skips reset on false. Deliver the
+                // exact exception tracked by the worker, only on task removal.
+                var ctor = code[3].Operand as MethodReference;
+                if ((code[2].OpCode != OpCodes.Brfalse_S && code[2].OpCode != OpCodes.Brfalse)
+                    || code[2].Operand != code[5] || code[3].OpCode != OpCodes.Newobj
+                    || ctor == null || ctor.Name != ".ctor" || ctor.Parameters.Count != 0
+                    || ctor.DeclaringType.FullName != "Sims3.SimIFace.ResetException"
+                    || code[4].OpCode != OpCodes.Throw || code[5].OpCode != OpCodes.Ret)
+                    throw new InvalidOperationException("Unexpected " + owner + ".Sleep reset branch.");
+                code[3].OpCode = OpCodes.Ldtoken;
+                code[3].Operand = ctor.DeclaringType;
+                code[4].OpCode = OpCodes.Call;
+                code[4].Operand = interrupt;
+                return;
+            }
+            var facade = module.GetTypeReferences().SingleOrDefault(type => type.FullName == "Sims3.SimIFace.Simulator");
+            if (facade == null || code[2].OpCode != OpCodes.Pop || code[3].OpCode != OpCodes.Ret)
+                throw new InvalidOperationException("Unexpected " + owner + ".Sleep adapter.");
             var done = code[3];
             code[2].OpCode = OpCodes.Brtrue_S;
             code[2].Operand = done;
             var il = sleep.Body.GetILProcessor();
             il.InsertBefore(done, il.Create(OpCodes.Ldtoken, facade));
-            il.InsertBefore(done, il.Create(OpCodes.Call, module.ImportReference(
-                typeof(ManagedTaskBridge).GetMethod("InterruptRemovedSleep"))));
+            il.InsertBefore(done, il.Create(OpCodes.Call, interrupt));
         }
 
         private static void AdjustGameUtilsStringReturns(ModuleDefinition module)
@@ -1521,15 +1553,9 @@ namespace OpenHood.Compat
         private static void AdjustStringReturns(ModuleDefinition module, string typeName, int maxParameters,
             params string[] entryPoints)
         {
-            var type = module.GetType(typeName);
-            if (type == null)
-                return;
-
-            foreach (var method in type.Methods)
+            foreach (var method in BindingMethods(module, typeName))
             {
-                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
-                if (import == null || import.Module == null || !IsEngineImportModule(import.Module.Name)
-                    || Array.IndexOf(entryPoints, import.EntryPoint) < 0)
+                if (Array.IndexOf(entryPoints, method.PInvokeInfo.EntryPoint) < 0)
                     continue;
                 var result = method.MethodReturnType;
                 var variant = result.MarshalInfo as CustomMarshalInfo;
@@ -1558,17 +1584,9 @@ namespace OpenHood.Compat
             int parameterCount, int index, string arrayType, VariantType elementType, Type marshaler,
             string cookie = "")
         {
-            if (module.Assembly.Name.Name != "ScriptCore")
-                return;
-            var type = module.GetType(typeName);
-            if (type == null)
-                return;
-
-            foreach (var method in type.Methods)
+            foreach (var method in BindingMethods(module, typeName))
             {
-                var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
-                if (import == null || import.EntryPoint != entryPoint
-                    || import.Module == null || !IsEngineImportModule(import.Module.Name))
+                if (method.PInvokeInfo.EntryPoint != entryPoint)
                     continue;
                 var values = method.Parameters.Count == parameterCount ? method.Parameters[index] : null;
                 var array = values == null ? null : values.MarshalInfo as SafeArrayMarshalInfo;
@@ -1721,6 +1739,50 @@ namespace OpenHood.Compat
                 ManagedType = module.ImportReference(typeof(OpaqueReferenceMarshaler)),
                 Cookie = string.Empty
             };
+        }
+
+        private static string ConnectorType(string owner)
+        {
+            if (owner == "ScriptCore.UIManager")
+                return "ScriptCore.UTFConnectorUIManager";
+            if (owner == "ScriptCore.Simulator")
+                return "ScriptCore.UTFConnectorSimulator";
+            return null;
+        }
+
+        // Match the declaring class and original module before changing the
+        // entry point. A similarly named import on any other class is unrelated.
+        private static bool IsBinding(MethodDefinition method, string owner)
+        {
+            var import = method.IsPInvokeImpl ? method.PInvokeInfo : null;
+            if (import == null || import.Module == null || method.Module.Assembly.Name.Name != "ScriptCore")
+                return false;
+            bool common = IsEngineImportModule(import.Module.Name);
+            if (method.DeclaringType.FullName == owner)
+                return common;
+            if (method.DeclaringType.FullName != ConnectorType(owner) || !IsRedirectedModule(import.Module.Name))
+                return false;
+            if (owner == "ScriptCore.UIManager")
+                return !common && import.EntryPoint.StartsWith("UIManager_", StringComparison.Ordinal);
+            bool file = import.EntryPoint == "Simulator_CreateDnPExportFileImpl"
+                || import.EntryPoint == "Simulator_CreateExportFileImpl";
+            return common == file && import.EntryPoint.StartsWith("Simulator_", StringComparison.Ordinal)
+                && import.EntryPoint != "Simulator_DoCPPProfile";
+        }
+
+        private static IEnumerable<MethodDefinition> BindingMethods(ModuleDefinition module, string owner)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                yield break;
+            for (string name = owner; name != null; name = ConnectorType(name))
+            {
+                var type = module.GetType(name);
+                if (type == null)
+                    continue;
+                foreach (var method in type.Methods)
+                    if (IsBinding(method, owner))
+                        yield return method;
+            }
         }
 
         private static bool IsEngineImportModule(string name)

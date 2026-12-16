@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Xml;
 using Mono.Cecil;
+using OpCodes = Mono.Cecil.Cil.OpCodes;
 using OpenHood.Compat;
 
 internal static class PInvokeRedirectTests
@@ -117,6 +118,15 @@ internal static class PInvokeRedirectTests
         CheckPuddleBuffer();
         CheckPondIdBuffer();
         CheckRoadPlacesBuffer();
+        CheckWideStringResult("UTFConnectorUIManager", "UIManager_GetStringPropertyImpl", 2, "UTFConnector.dll");
+        CheckWideStringResult("UTFConnectorUIManager", "UIManager_ComboBoxGetValueImpl", 2, "utfconnector");
+        CheckWideStringResult("UTFConnectorSimulator", "Simulator_CreateScriptErrorFileImpl", 1, "UTFConnector");
+        CheckWideStringResult("UTFConnectorSimulator", "Simulator_CreateDnPExportFileImpl", 1);
+        CheckWideStringResult("UTFConnectorSimulator", "Simulator_CreateExportFileImpl", 2);
+        CheckConnectorAdapters(null);
+        CheckConnectorAdapters("palette");
+        CheckConnectorAdapters("thumbnail");
+        CheckConnectorAdapters("reset");
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
     }
@@ -214,7 +224,140 @@ internal static class PInvokeRedirectTests
             && !Sims3.SimIFace.CameraController.MaxZoom, "camera leaves normal zoom limit");
     }
 
-    private static void CheckWideStringResult(string typeName, string entryPoint, int arguments)
+    private static MethodDefinition ConnectorMethod(TypeDefinition owner, ModuleReference library, string entry,
+        TypeReference result, params TypeReference[] arguments)
+    {
+        var method = new MethodDefinition(entry, Mono.Cecil.MethodAttributes.Static
+            | Mono.Cecil.MethodAttributes.PInvokeImpl, result);
+        method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvWinapi, entry, library);
+        foreach (var argument in arguments)
+            method.Parameters.Add(new ParameterDefinition(argument));
+        owner.Methods.Add(method);
+        return method;
+    }
+
+    private static void CheckConnectorAdapters(string invalid)
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var ts = module.TypeSystem;
+            var native = new ModuleReference("UTFConnector.dll");
+            var common = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            module.ModuleReferences.Add(common);
+            var facade = new AssemblyNameReference("SimIFace", new Version(1, 0));
+            module.AssemblyReferences.Add(facade);
+            Func<string, TypeReference> face = name => new TypeReference("Sims3.SimIFace", name, module, facade);
+            var ui = new TypeDefinition("ScriptCore", "UTFConnectorUIManager", Mono.Cecil.TypeAttributes.Public, ts.Object);
+            var sim = new TypeDefinition("ScriptCore", "UTFConnectorSimulator", Mono.Cecil.TypeAttributes.Public, ts.Object);
+            var variant = new TypeDefinition("ScriptCore", "StringFromVariantMarshaler", Mono.Cecil.TypeAttributes.Public, ts.Object);
+            module.Types.Add(ui);
+            module.Types.Add(sim);
+            module.Types.Add(variant);
+            var palette = ConnectorMethod(ui, native, "UIManager_GetColorPickerSwatchesImpl",
+                new ArrayType(ts.UInt32), ts.UInt64);
+            palette.MethodReturnType.MarshalInfo = invalid == "palette"
+                ? (MarshalInfo)new SafeArrayMarshalInfo { ElementType = (VariantType)23 }
+                : new CustomMarshalInfo { ManagedType = variant };
+            palette.MethodReturnType.HasFieldMarshal = true;
+            var pixel = ConnectorMethod(ui, native, "UIManager_PickPixelImpl",
+                new ArrayType(ts.Single), face("ResourceKey"), ts.Single, ts.Single);
+            pixel.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.R4 };
+            pixel.MethodReturnType.HasFieldMarshal = true;
+            ConnectorMethod(ui, native, "UIManager_GetCASThumbnailImageImpl", ts.UInt32,
+                face("ResourceKey"), ts.Int32, ts.UInt32, ts.UInt32,
+                invalid == "thumbnail" ? face("ThumbnailSize") : ts.Boolean,
+                invalid == "thumbnail" ? ts.Boolean : face("ThumbnailSize"));
+            var wrongDll = ConnectorMethod(ui, common, "UIManager_GetStringPropertyImpl", ts.String, ts.UInt32, ts.UInt32);
+            wrongDll.MethodReturnType.MarshalInfo = new CustomMarshalInfo { ManagedType = variant };
+            wrongDll.MethodReturnType.HasFieldMarshal = true;
+
+            var create = ConnectorMethod(sim, native, "Simulator_CreateObjectImpl",
+                ts.UInt64, ts.UInt64, ts.UInt32, ts.UInt32, new ArrayType(ts.Byte));
+            create.Parameters[3].MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.None };
+            create.Parameters[3].HasFieldMarshal = true;
+            var keys = ConnectorMethod(sim, native, "Simulator_GetAllSimulationObjectKeysImpl", new ArrayType(ts.UInt64));
+            keys.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI8 };
+            keys.MethodReturnType.HasFieldMarshal = true;
+            ConnectorMethod(sim, native, "Simulator_AppendToScriptErrorFileImpl", ts.Boolean, ts.UInt32, new ArrayType(ts.Char));
+            var yield = ConnectorMethod(sim, native, "Simulator_EnableYieldAnalysis", ts.Void,
+                face("YieldAnalysisTaskHandler"), face("YieldAnalysisMethodHandler"), face("YieldAnalysisCallHandler"));
+            foreach (var arg in yield.Parameters)
+            {
+                arg.MarshalInfo = new MarshalInfo(NativeType.IntF);
+                arg.HasFieldMarshal = true;
+            }
+            var task = ConnectorMethod(sim, native, "Simulator_GetTaskImpl", face("ITask"), ts.UInt64, ts.Boolean);
+            var wait = ConnectorMethod(sim, native, "Simulator_SleepImpl", ts.Boolean, ts.UInt32);
+            wait.MethodReturnType.MarshalInfo = new MarshalInfo(NativeType.I1);
+            wait.MethodReturnType.HasFieldMarshal = true;
+            var sleep = new MethodDefinition("Sleep", Mono.Cecil.MethodAttributes.Public, ts.Void);
+            sleep.Parameters.Add(new ParameterDefinition(ts.UInt32));
+            sim.Methods.Add(sleep);
+            var il = sleep.Body.GetILProcessor();
+            var done = il.Create(OpCodes.Ret);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Call, wait);
+            il.Emit(invalid == "reset" ? OpCodes.Brtrue_S : OpCodes.Brfalse_S, done);
+            il.Emit(OpCodes.Newobj, new MethodReference(".ctor", ts.Void, face("ResetException")) { HasThis = true });
+            il.Emit(OpCodes.Throw);
+            il.Append(done);
+            fixture.Write(image);
+            var aliases = new StringBuilder();
+            foreach (var owner in new[] { ui, sim })
+                foreach (var method in owner.Methods)
+                    if (method.IsPInvokeImpl)
+                        aliases.Append("ScriptCore\t").Append(method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture))
+                            .Append("\toh_").Append(method.Name).Append(method == task ? "\t0\t" : "\t\t")
+                            .Append(method.PInvokeInfo.Module.Name).Append('\t').Append(method.PInvokeInfo.EntryPoint).Append('\n');
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(aliases.ToString()));
+            if (invalid != null)
+            {
+                Require(Throws<InvalidOperationException>(() => PInvokeRedirect.Rewrite(image.ToArray())),
+                    "reject malformed connector " + invalid);
+                Require(!PInvokeRedirect.Clear(), "malformed connector aliases unconsumed");
+                return;
+            }
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "all connector aliases consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var images = output.MainModule.GetType(ui.FullName).Methods;
+                var simulation = output.MainModule.GetType(sim.FullName).Methods;
+                var swatches = (CustomMarshalInfo)images[0].MethodReturnType.MarshalInfo;
+                var rgba = (CustomMarshalInfo)images[1].MethodReturnType.MarshalInfo;
+                Require(swatches.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName
+                    && string.IsNullOrEmpty(swatches.Cookie), "connector variant swatches use counted words");
+                Require(rgba.ManagedType.FullName == typeof(FloatArrayMarshaler).FullName
+                    && rgba.Cookie == "result", "connector pixel values use counted floats");
+                Require(images[2].Parameters[4].ParameterType.MetadataType == MetadataType.Boolean
+                    && images[2].Parameters[5].ParameterType.FullName == "Sims3.SimIFace.ThumbnailSize",
+                    "the native alias receives the original managed thumbnail order");
+                Require(((CustomMarshalInfo)images[3].MethodReturnType.MarshalInfo).ManagedType.FullName == variant.FullName,
+                    "a connector UI declaration on the wrong module is not adapted");
+                Require(((CustomMarshalInfo)simulation[0].Parameters[3].MarshalInfo).Cookie == "bytes", "connector creation bytes");
+                Require(((CustomMarshalInfo)simulation[1].MethodReturnType.MarshalInfo).Cookie == "simulation-keys",
+                    "connector resource keys");
+                Require(((CustomMarshalInfo)simulation[2].Parameters[1].MarshalInfo).Cookie == "chars", "connector error text");
+                foreach (var arg in simulation[3].Parameters)
+                    Require(IsOpaque(arg.MarshalInfo), "connector yield delegate");
+                Require(IsOpaque(simulation[4].MethodReturnType.MarshalInfo), "connector task result");
+                Require(simulation[5].PInvokeInfo.EntryPoint == "oh_Simulator_SleepImpl"
+                    && simulation[5].PInvokeInfo.Module.Name == native.Name, "connector sleep keeps module and token alias");
+                var code = simulation[6].Body.Instructions;
+                Require(code[2].OpCode == OpCodes.Brfalse_S && code[2].Operand == code[5]
+                    && code[3].OpCode == OpCodes.Ldtoken && ((TypeReference)code[3].Operand).FullName == "Sims3.SimIFace.ResetException"
+                    && code[4].OpCode == OpCodes.Call && ((MethodReference)code[4].Operand).Name == "InterruptRemovedSleep"
+                    && code[5].OpCode == OpCodes.Ret, "connector sleep checks worker removal on true only");
+            }
+        }
+    }
+
+    private static void CheckWideStringResult(string typeName, string entryPoint, int arguments,
+        string originalModule = "Sims3Common.dll")
     {
         using (var fixture = AssemblyDefinition.CreateAssembly(
             new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
@@ -226,7 +369,7 @@ internal static class PInvokeRedirectTests
             var variant = new TypeDefinition("ScriptCore", "StringFromVariantMarshaler",
                 Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
             module.Types.Add(variant);
-            var native = new ModuleReference("Sims3Common.dll");
+            var native = new ModuleReference(originalModule);
             module.ModuleReferences.Add(native);
             var getter = new MethodDefinition("Get", Mono.Cecil.MethodAttributes.Static
                 | Mono.Cecil.MethodAttributes.PInvokeImpl, module.TypeSystem.String);

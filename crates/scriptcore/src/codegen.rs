@@ -65,6 +65,33 @@ struct Import {
     error: Option<String>,
 }
 
+impl Import {
+    // Only the handler lookup is shared. The original MethodDef, owner, module,
+    // argument names and trace policy still describe the actual caller.
+    fn binding_class(&self, common: bool) -> Option<&str> {
+        if self.assembly != "ScriptCore" {
+            return None;
+        }
+        match self.class.as_str() {
+            "ScriptCore.UTFConnectorUIManager" => (!common
+                && self.entry_point.starts_with("UIManager_"))
+            .then_some("ScriptCore.UIManager"),
+            "ScriptCore.UTFConnectorSimulator" => {
+                // These two declarations really do import Sims3Common.
+                let file = matches!(
+                    self.entry_point.as_str(),
+                    "Simulator_CreateDnPExportFileImpl" | "Simulator_CreateExportFileImpl"
+                );
+                (common == file
+                    && self.entry_point.starts_with("Simulator_")
+                    && self.entry_point != "Simulator_DoCPPProfile")
+                    .then_some("ScriptCore.Simulator")
+            }
+            class => common.then_some(class),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Argument {
     name: String,
@@ -192,10 +219,9 @@ impl ValidatedImport {
     }
 
     fn requires_abi_alias(&self) -> bool {
-        self.trace
-            && self.row.assembly == "ScriptCore"
-            && matches!(
-                (self.row.class.as_str(), self.row.entry_point.as_str()),
+        self.row.binding_class(self.trace).is_some_and(|class| {
+            matches!(
+                (class, self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.UserToolUtils",
@@ -750,6 +776,7 @@ impl ValidatedImport {
                         "RouteManager_FootprintSetLockKeys"
                     )
             )
+        })
     }
 
     fn new(row: Import, trace: bool) -> Result<Self, String> {
@@ -791,6 +818,17 @@ impl ValidatedImport {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let native_body = native_forwarder(&row, trace, result, &arguments)?;
+        // A default-marshaled Boolean and ThumbnailSize both lower to i32.
+        // Reject unknown argument orders instead of interpreting a size as a flag.
+        if native_body.is_some()
+            && row.class == "ScriptCore.UTFConnectorUIManager"
+            && row.entry_point == "UIManager_GetCASThumbnailImageImpl"
+            && (row.arguments.len() != 6
+                || row.arguments[4].name != "liveUpdate"
+                || row.arguments[5].name != "size")
+        {
+            return Err("unexpected UTFConnector CAS thumbnail argument order".to_owned());
+        }
         Ok(Self {
             row,
             trace,
@@ -809,11 +847,11 @@ fn native_forwarder(
 ) -> Result<Option<&'static str>, String> {
     use AbiKind::{Pointer, Scalar, Void};
 
-    if !trace || row.assembly != "ScriptCore" {
+    let Some(class) = row.binding_class(trace) else {
         return Ok(None);
-    }
+    };
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
-        match (row.class.as_str(), row.entry_point.as_str()) {
+        match (class, row.entry_point.as_str()) {
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_GetPregenerationStatus") => (Scalar("u64"), &[], "crate::thumbnail_manager::pregeneration::status()"),
             ("ScriptCore.GameUtils", "GameUtils_RegisterCheats") => (Void, &[], "crate::commands::cheats::register(true);"),
             ("ScriptCore.GameUtils", "GameUtils_UnregisterCheats") => (Void, &[], "crate::commands::cheats::register(false);"),
@@ -4688,7 +4726,8 @@ fn native_forwarder(
 
 /// Generates Windows x64 extern-system exports for Sims3Common and UTFConnector.
 ///
-/// The latter exports return the same typed defaults without logging a call.
+/// UTFConnector imports are silent in the Sims3Common trace. Only verified
+/// ScriptCore UI and simulator pairs share native handlers across modules.
 /// Import declarations with an ambiguous export name each receive a distinct alias.
 pub fn generate_stubs(json: &str) -> Result<GeneratedStubs, GenerateError> {
     let rows: Vec<Import> = serde_json::from_str(json).map_err(GenerateError::Json)?;
@@ -4804,7 +4843,12 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         .map(|(index, kind)| format!("_arg{index}: {}", kind.rust_type()))
         .collect::<Vec<_>>()
         .join(", ");
-    let reads_strings = import.trace
+    let body = if import.requires_abi_alias() && symbol == import.row.entry_point {
+        import.original_array_body()
+    } else {
+        import.native_body
+    };
+    let reads_strings = (import.trace || body.is_some())
         && import
             .arguments
             .iter()
@@ -4973,13 +5017,19 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         )
         .unwrap();
     }
-    let body = if import.requires_abi_alias() && symbol == import.row.entry_point {
-        import.original_array_body()
-    } else {
-        import.native_body
-    };
     if let Some(body) = body {
-        writeln!(output, "    {body}").unwrap();
+        match (import.row.class.as_str(), import.row.entry_point.as_str()) {
+            ("ScriptCore.UTFConnectorUIManager", "UIManager_GetCASThumbnailImageImpl") => {
+                writeln!(output, "    let (_arg4, _arg5) = (_arg5, _arg4);").unwrap();
+                writeln!(output, "    {body}").unwrap();
+            }
+            ("ScriptCore.UTFConnectorSimulator", "Simulator_SleepImpl") => {
+                // The connector wrapper branches to reset on true. The shared
+                // scheduler reports the opposite: true grants a permit.
+                writeln!(output, "    i8::from(({body}) == 0)").unwrap();
+            }
+            _ => writeln!(output, "    {body}").unwrap(),
+        }
     } else {
         if import.trace
             && matches!(
@@ -8695,6 +8745,162 @@ mod tests {
 
         declaration["arguments"][1]["kind"] = json!("u64");
         assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
+    }
+
+    fn connector_import(class: &str, entry: &str, result: &str, args: &[&str]) -> Value {
+        let mut row = import(0x0600_0001, "UTFConnector.dll", entry, result);
+        row["assembly"] = json!("ScriptCore");
+        row["class"] = json!(format!("ScriptCore.UTFConnector{class}"));
+        row["arguments"] = json!(args
+            .iter()
+            .map(|kind| { json!({"name": "value", "kind": kind}) })
+            .collect::<Vec<_>>());
+        row
+    }
+
+    #[test]
+    fn connector_reuses_verified_ui_handlers_without_inheriting_common_logging() {
+        let mut ui = connector_import(
+            "UIManager",
+            "UIManager_SetStringPropertyImpl",
+            "void",
+            &["u32", "u32", "wstr"],
+        );
+        ui["module"] = json!("UtfConnector");
+        let mut primary = ui.clone();
+        primary["token"] = json!(0x0600_0002);
+        primary["module"] = json!("Sims3Common.dll");
+        primary["class"] = json!("ScriptCore.UIManager");
+        let pair = generate_stubs(&json!([ui.clone(), primary]).to_string()).unwrap();
+        assert_eq!(pair.aliases.len(), 2);
+        assert!(pair.rust_source.contains(
+            "oh-scriptcore::ScriptCore.UTFConnectorUIManager::UIManager_SetStringPropertyImpl"
+        ));
+        assert_eq!(
+            pair.rust_source
+                .matches("crate::record_native_call(")
+                .count(),
+            1
+        );
+        assert_eq!(
+            pair.rust_source
+                .matches("crate::native::set_window_string(")
+                .count(),
+            3
+        );
+        assert_eq!(pair.rust_source.matches("pub unsafe extern").count(), 3);
+        assert!(!pair.rust_source.contains("record_initialization_stub"));
+
+        let mut wrong = ui.clone();
+        wrong["arguments"][2]["kind"] = json!("cstr");
+        assert!(generate_stubs(&json!([wrong]).to_string()).is_err());
+        for (field, value) in [
+            ("module", "Sims3Common"),
+            ("class", "ScriptCore.UIManager"),
+            ("class", "ScriptCore.UTFConnectorEATrace"),
+            ("assembly", "Other"),
+            ("entry_point", "UIManager_UnrecognizedImpl"),
+        ] {
+            let mut other = ui.clone();
+            other[field] = json!(value);
+            let stub = generate_stubs(&json!([other]).to_string()).unwrap();
+            assert!(!stub
+                .rust_source
+                .contains("crate::native::set_window_string("));
+            assert!(stub.rust_source.contains("record_initialization_stub"));
+        }
+    }
+
+    #[test]
+    fn connector_keeps_array_adapters_on_token_aliases_even_without_a_sibling() {
+        let row = connector_import(
+            "Simulator",
+            "Simulator_GetAllSimulationObjectKeysImpl",
+            "ptr",
+            &[],
+        );
+        let generated = generate_stubs(&json!([row]).to_string()).unwrap();
+        assert_eq!(generated.aliases.len(), 1);
+        let (original, alias) = generated
+            .rust_source
+            .split_once(&format!(
+                "#[export_name = {:?}]",
+                generated.aliases[0].symbol
+            ))
+            .unwrap();
+        assert!(original.contains("record_initialization_stub"));
+        assert!(!original.contains("crate::resources::simulation_keys()"));
+        assert!(alias.contains("crate::resources::simulation_keys()"));
+        assert!(!alias.contains("crate::record_native_call("));
+    }
+
+    #[test]
+    fn connector_file_exports_use_common_module_and_their_own_trace_identity() {
+        for (entry, kinds) in [
+            ("Simulator_CreateDnPExportFileImpl", &["ptr"][..]),
+            ("Simulator_CreateExportFileImpl", &["ptr", "wstr"][..]),
+        ] {
+            let mut row = connector_import("Simulator", entry, "ptr", kinds);
+            let wrong = generate_stubs(&json!([row.clone()]).to_string()).unwrap();
+            assert!(!wrong.rust_source.contains("crate::script_files::create("));
+            row["module"] = json!("sImS3CoMmOn");
+            let file = generate_stubs(&json!([row]).to_string()).unwrap();
+            assert!(file.rust_source.contains("crate::script_files::create("));
+            assert!(file.rust_source.contains(&format!(
+                "crate::record_native_call(\"ScriptCore.UTFConnectorSimulator\", {entry:?},"
+            )));
+        }
+    }
+
+    #[test]
+    fn connector_distinguishes_equal_width_cas_positions() {
+        let mut row = connector_import(
+            "UIManager",
+            "UIManager_GetCASThumbnailImageImpl",
+            "u32",
+            &["aggregate:16", "i32", "u32", "u32", "i32", "i32"],
+        );
+        row["arguments"][4]["name"] = json!("liveUpdate");
+        row["arguments"][5]["name"] = json!("size");
+        let mut primary = row.clone();
+        primary["class"] = json!("ScriptCore.UIManager");
+        primary["module"] = json!("Sims3Common");
+        primary["arguments"][4]["name"] = json!("size");
+        primary["arguments"][5]["name"] = json!("liveUpdate");
+        row["token"] = json!(0x0600_0002);
+        let pair = generate_stubs(&json!([primary, row.clone()]).to_string()).unwrap();
+        assert_eq!(pair.aliases.len(), 2);
+        assert_eq!(
+            pair.rust_source
+                .matches("let (_arg4, _arg5) = (_arg5, _arg4);")
+                .count(),
+            1
+        );
+        assert!(pair.rust_source.contains("::cas_thumbnail("));
+        row["arguments"][4]["name"] = json!("size");
+        row["arguments"][5]["name"] = json!("liveUpdate");
+        assert!(generate_stubs(&json!([row]).to_string()).is_err());
+    }
+
+    #[test]
+    fn connector_sleep_reports_interruption_instead_of_a_permit() {
+        let row = connector_import("Simulator", "Simulator_SleepImpl", "i8", &["u32"]);
+        let mut primary = row.clone();
+        primary["class"] = json!("ScriptCore.Simulator");
+        primary["module"] = json!("Sims3Common.dll");
+        primary["token"] = json!(0x0600_0002);
+        let pair = generate_stubs(&json!([row, primary]).to_string()).unwrap();
+        let (_, connector) = pair
+            .rust_source
+            .split_once(&format!("#[export_name = {:?}]", pair.aliases[0].symbol))
+            .unwrap();
+        let (connector, normal) = connector
+            .split_once(&format!("#[export_name = {:?}]", pair.aliases[1].symbol))
+            .unwrap();
+        assert!(connector.contains("i8::from((crate::tasks::legacy_sleep(_arg0)) == 0)"));
+        assert!(!connector.contains("record_native_call"));
+        assert!(normal.contains("crate::tasks::legacy_sleep(_arg0)"));
+        assert!(!normal.contains("== 0"));
     }
 
     #[test]
