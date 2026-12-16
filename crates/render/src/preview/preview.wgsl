@@ -11,6 +11,7 @@ struct VertexOutput {
     // Per-vertex Phong light and the instance's room membership.
     @location(8) interior_light: vec3<f32>,
     @location(9) @interpolate(flat) interior_flag: f32,
+    @location(10) @interpolate(flat) waterline: f32,
 }
 
 @group(0) @binding(0) var<uniform> view_projection: mat4x4<f32>;
@@ -44,6 +45,7 @@ fn transform_vertex(
         0.0,
         vec3(0.0),
         0.0,
+        -3.4028234e38,
     );
 }
 
@@ -62,8 +64,10 @@ fn vertex(
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
     @location(10) interior_light: vec4<f32>,
     @location(11) direct: vec3<f32>, @location(12) direction: vec3<f32>,
+    @location(13) waterline: f32,
 ) -> VertexOutput {
     var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    output.waterline = waterline;
     output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
     output.interior_flag = interior_light.w;
     return output;

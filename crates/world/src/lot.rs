@@ -58,6 +58,44 @@ impl LotScene {
         &self.world
     }
 
+    /// An opening edit keeps the lot root, terrain and actors alive.
+    pub fn update_wall_openings(&mut self, walls: &[WallSpec]) {
+        let rows: BTreeMap<_, _> = walls
+            .iter()
+            .map(|wall| ((wall.level, wall.id), &wall.openings))
+            .collect();
+        for mut wall in self
+            .world
+            .query::<&mut WallSpec>()
+            .iter_mut(&mut self.world)
+        {
+            if let Some(holes) = rows.get(&(wall.level, wall.id)) {
+                wall.openings.clone_from(holes);
+            }
+        }
+    }
+
+    /// Despawn materialized structures and saved furniture only. Character
+    /// frames and the underlying lot survive a bulldoze operation.
+    pub fn clear_building(&mut self) {
+        use bevy_ecs::query::{Or, With};
+        type Structure = Or<(
+            With<WallSpec>,
+            With<FloorSpec>,
+            With<RoofSpec>,
+            With<RoomSpec>,
+            With<ObjectSpec>,
+        )>;
+        let entities: Vec<_> = self
+            .world
+            .query_filtered::<Entity, Structure>()
+            .iter(&self.world)
+            .collect();
+        for entity in entities {
+            self.world.despawn(entity);
+        }
+    }
+
     /// Update the ground lattice without replacing the level or its actors.
     pub fn set_ground_heights(&mut self, size: [u32; 2], heights: &[f32]) -> Result<()> {
         let mut lot = self

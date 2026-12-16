@@ -13,6 +13,7 @@ pub mod clock_frame;
 pub mod codegen;
 pub mod debug_frame;
 pub mod floor_marks;
+pub mod lot_build;
 pub mod lot_focus;
 pub mod lot_terrain;
 pub mod lot_thumbnail_frame;

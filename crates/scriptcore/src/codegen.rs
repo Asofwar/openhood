@@ -755,6 +755,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_DoorLockStateChangedImpl") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::rooms::changes::door_lock(_arg0, _arg1 as u8 != 0)"),
+            ("ScriptCore.World", "World_LotSetForceDoorVisibilityCheckImpl") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::rooms::changes::force_doors(_arg0, _arg1 != 0)"),
+            ("ScriptCore.World", "World_SetFloorCutoutStateForObjectImpl") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::rooms::changes::floor(_arg0, _arg1 as u8 != 0)"),
+            ("ScriptCore.World", "World_SetIsSimInPool") => (Void, &[Scalar("u64"), Scalar("i8"), Scalar("f32")], "crate::sim_models::set_in_pool(_arg0, _arg1 != 0, _arg2)"),
+            ("ScriptCore.World", "World_SetWallCutoutStateForObjectImpl") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::rooms::changes::wall(_arg0, _arg1 as u8 != 0)"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_AuthenticateDisc") => (Scalar("i32"), &[], "crate::device_config::media::installed_media()"),
             ("ScriptCore.Simulator", "Simulator_DidSecuritySystemFailImpl") => (Scalar("i32"), &[], "crate::device_config::media::failed()"),
             ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastVideoKey") => (AbiKind::Aggregate(16), &[], "NativeAggregate16(crate::recording::key())"),

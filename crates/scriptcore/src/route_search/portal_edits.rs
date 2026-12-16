@@ -137,6 +137,16 @@ impl PortalEdits {
     }
 
     #[cfg(native_stubs)]
+    pub(crate) fn lock_changed(&mut self, lot: u64, sides: &[u16]) {
+        if sides.is_empty() {
+            return;
+        }
+        let edits = self.lots.entry(lot).or_default();
+        edits.rebuilt = None;
+        edits.dirty_areas.extend(sides.iter().copied());
+    }
+
+    #[cfg(native_stubs)]
     pub(crate) fn editing(&self) -> Option<u64> {
         self.editing.filter(|&lot| lot != 0)
     }

@@ -41,7 +41,7 @@ const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
-const INSTANCE_ATTRIBUTES: [VertexAttribute; 5] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3];
+const INSTANCE_ATTRIBUTES: [VertexAttribute; 6] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3, 13 => Float32];
 const BILLBOARD_ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x2];
 const FULLBRIGHT_ATTRIBUTES: [VertexAttribute; 1] = vertex_attr_array![8 => Float32x3];
@@ -101,8 +101,8 @@ impl OrbitCamera {
 /// Model geometry and material bindings resident on the GPU.
 pub struct GpuMesh {
     vertex: Buffer,
-    /// Identity transform with room illumination for already skinned vertices.
-    room_instance: Option<([[f32; 3]; 3], Buffer)>,
+    /// Lighting and waterline for a character already skinned into lot space.
+    room_instance: Option<(InstanceTransform, Buffer)>,
     vertex_count: usize,
     triangles: Buffer,
     lines: Buffer,
@@ -185,6 +185,27 @@ pub enum MirrorMode {
 }
 
 impl GpuMesh {
+    /// Restore the terrain cells exposed by demolition while preserving
+    /// the lot's material and terrain paint bindings.
+    pub fn restore_ground_cells(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
+        ensure!(
+            mesh.parts.len() == self.draws.len(),
+            "mismatched terrain materials"
+        );
+        let buffer = |label: &str, data: &[u32]| {
+            device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: BufferUsages::INDEX,
+            })
+        };
+        self.triangles = buffer("Restored ground triangles", &mesh.triangles);
+        self.lines = buffer("Restored ground lines", &mesh.lines);
+        self.draws.clone_from(&mesh.parts);
+        self.vertex_count = mesh.vertices.len();
+        self.update_terrain_vertices(device, mesh)
+    }
+
     /// Refresh a fixed lot grid while retaining its indices, material bindings
     /// and terrain paint textures. The updated bounds also feed scene picking.
     pub fn update_terrain_vertices(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
@@ -217,23 +238,43 @@ impl GpuMesh {
         queue: &Queue,
         light: Option<[[f32; 3]; 3]>,
     ) -> Result<()> {
-        let Some(light) = light else {
+        self.set_character_light(device, queue, light, None)
+    }
+
+    /// Update illumination and the optional pool clip plane together so
+    /// exterior characters can have a waterline without room lighting.
+    pub fn set_character_light(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        light: Option<[[f32; 3]; 3]>,
+        waterline: Option<f32>,
+    ) -> Result<()> {
+        if light.is_none() && waterline.is_none() {
             self.room_instance = None;
             return Ok(());
-        };
-        ensure!(
-            light.iter().flatten().all(|x| x.is_finite()),
-            "invalid room light"
-        );
-        let [ambient, direct, direction] = light;
-        let transform = Instance::IDENTITY
-            .with_object_light(ambient, direct, direction)
-            .transform;
+        }
+        let mut instance = Instance::IDENTITY;
+        if let Some([ambient, direct, direction]) = light {
+            ensure!(
+                [ambient, direct, direction]
+                    .iter()
+                    .flatten()
+                    .all(|x| x.is_finite()),
+                "invalid room light"
+            );
+            instance = instance.with_object_light(ambient, direct, direction);
+        }
+        let mut transform = instance.transform;
+        if let Some(y) = waterline {
+            ensure!(y.is_finite(), "invalid pool plane");
+            transform.waterline = y;
+        }
         let bytes = bytemuck::bytes_of(&transform);
         if let Some((prev, buffer)) = &mut self.room_instance {
-            if *prev != light {
+            if *prev != transform {
                 queue.write_buffer(buffer, 0, bytes);
-                *prev = light;
+                *prev = transform;
             }
         } else {
             let buffer = device.create_buffer_init(&util::BufferInitDescriptor {
@@ -241,7 +282,7 @@ impl GpuMesh {
                 contents: bytes,
                 usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
             });
-            self.room_instance = Some((light, buffer));
+            self.room_instance = Some((transform, buffer));
         }
         Ok(())
     }

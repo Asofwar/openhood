@@ -269,6 +269,7 @@ pub(super) type ParticleAnchors = BTreeMap<u64, (u32, [f32; 3])>;
 #[derive(Default)]
 pub(super) struct Scene {
     actors: BTreeMap<u32, Actor>,
+    pub(super) pool_surface: Option<oh_scriptcore::sim_frame::GetPoolSurfaceV1>,
     private: private::Cache,
     pub(super) particle_anchors: ParticleAnchors,
     pipelines: Option<Pipelines>,
@@ -500,6 +501,7 @@ impl Scene {
                 stats.posed += 1;
             }
             let (guid, world_level) = (input.guid, signature.level);
+            let world_y = signature.world[3][1];
             if let Some(palette) = palette {
                 pipelines
                     .skinning
@@ -528,9 +530,14 @@ impl Scene {
                     lot.interior_light_at(level, center)
                         .map(|ambient| [ambient, [0.; 3], [0.; 3]])
                 });
+            let waterline = self
+                .pool_surface
+                .map(|get| get(guid))
+                .filter(|height| height.is_finite())
+                .map(|height| height - world_y + placement.w_axis.y);
             lot.actor_mesh_mut(id)
                 .context("missing Sim GPU geometry")?
-                .set_room_light(gpu.0, gpu.1, light)?;
+                .set_character_light(gpu.0, gpu.1, light, waterline)?;
             lot.set_actor_pick_owner(id, guid, world_level);
             lot.set_actor_visible(id, true);
         }

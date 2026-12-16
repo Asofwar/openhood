@@ -1829,7 +1829,7 @@ pub(super) struct DoorRoomPose {
 
 /// Rotates a cutout segment by the object's eighth turns. Odd turns mirror one
 /// coordinate according to the segment direction and add the caller's pair index.
-fn rotate_door_segment([a, b]: [[f32; 2]; 2], octant: i32, index: u32) -> [[f32; 2]; 2] {
+pub(super) fn rotate_door_segment([a, b]: [[f32; 2]; 2], octant: i32, index: u32) -> [[f32; 2]; 2] {
     let t = index as f32;
     let [[ax, az], [bx, bz]] = [a, b];
     let flip = (bx > ax) != (az > 0.0);

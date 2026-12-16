@@ -525,7 +525,7 @@ pub struct Instance {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct InstanceTransform {
     position_scale: [f32; 4],
     sin_cos: [f32; 2],
@@ -534,6 +534,7 @@ pub(super) struct InstanceTransform {
     interior_light: [f32; 4],
     interior_direct: [f32; 3],
     interior_direction: [f32; 3],
+    pub(super) waterline: f32,
 }
 
 #[repr(C)]
@@ -552,6 +553,7 @@ impl Instance {
             interior_light: [0.; 4],
             interior_direct: [0.; 3],
             interior_direction: [0.; 3],
+            waterline: f32::MIN,
         },
         billboard: BillboardInstance {
             primary_uv: [0., 0., 1., 1.],

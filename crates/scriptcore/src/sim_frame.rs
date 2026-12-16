@@ -12,6 +12,11 @@ pub use crate::clip_ids::clip_instance_from_name;
 pub(crate) use model::with_adjustments;
 pub use model::with_model;
 
+/// Returns the active pool surface in world coordinates, or NaN for a
+/// scene node without a pool clip plane.
+pub type GetPoolSurfaceV1 = extern "system" fn(u64) -> f32;
+pub const GET_POOL_SURFACE_V1: &[u8] = b"oh_sim_pool_surface_v1\0";
+
 /// The CAS compositor's per-frame index uniforms and body slot map.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]

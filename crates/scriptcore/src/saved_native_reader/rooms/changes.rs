@@ -1,0 +1,343 @@
+//! Live wall and floor openings and the two separate door notifications.
+
+use anyhow::{anyhow, Result};
+use oh_formats::{
+    objd::{self, Cutout},
+    types,
+};
+use oh_world::lot_build::{Opening, Snapshot};
+use std::collections::BTreeMap;
+
+use super::{portals, query, record_unimplemented, READERS};
+use crate::saved_native_reader::{manager_of_object, Reader};
+
+#[derive(Default)]
+struct Changes {
+    revision: u64,
+    force: bool,
+    cleared: bool,
+    // A wall and a floor owned by the same object have independent lifetimes.
+    rows: BTreeMap<(u64, u32), Vec<Opening>>,
+}
+
+impl Changes {
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
+    fn replace(&mut self, owner: u64, kind: Cutout, mut rows: Vec<Opening>) {
+        let clear = match kind {
+            Cutout::Wall => Opening::CLEAR_WALL,
+            Cutout::Floor => Opening::CLEAR_FLOOR,
+        };
+        if rows.is_empty() {
+            rows.push(Opening {
+                owner,
+                kind: clear,
+                ..Opening::default()
+            });
+        }
+        let key = (owner, clear);
+        if self.rows.get(&key) != Some(&rows) {
+            self.rows.insert(key, rows);
+            self.changed();
+        }
+    }
+
+    fn snapshot(&self, previous: u64) -> Option<Snapshot> {
+        (previous != self.revision).then(|| Snapshot {
+            revision: self.revision,
+            cleared: self.cleared,
+            force_door_check: self.force,
+            openings: self.rows.values().flatten().copied().collect(),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct State(BTreeMap<u64, Changes>);
+
+impl State {
+    pub(super) fn bulldozed(&mut self, id: u64) {
+        let lot = self.0.entry(id).or_default();
+        lot.rows.clear();
+        lot.cleared = true;
+        lot.changed();
+    }
+}
+
+pub(crate) fn frame(id: u64, previous: u64) -> Option<Snapshot> {
+    let readers = READERS.lock().ok()?;
+    let state = &readers.active.as_ref()?.build_changes;
+    state.0.get(&id)?.snapshot(previous)
+}
+
+pub(crate) fn force_doors(id: u64, enabled: bool) {
+    query(
+        "World_LotSetForceDoorVisibilityCheckImpl",
+        id,
+        |reader, _| {
+            let lot = reader.build_changes.0.entry(id).or_default();
+            if lot.force != enabled {
+                lot.force = enabled;
+                lot.changed();
+            }
+            Ok(())
+        },
+    );
+}
+
+/// A false argument suppresses the notification. It does not unlock the door.
+pub(crate) fn door_lock(guid: u64, notify: bool) {
+    if !notify {
+        return;
+    }
+    let Some(id) = READERS
+        .lock()
+        .ok()
+        .and_then(|r| manager_of_object(r.active.as_ref()?, guid))
+    else {
+        return;
+    };
+    query("World_DoorLockStateChangedImpl", id, |reader, package| {
+        let sides = portals(reader, package, id, |map| {
+            Ok(map
+                .lot
+                .connectivity
+                .portal_list
+                .iter()
+                .filter(|p| p.owner == guid)
+                .flat_map(|p| p.sides)
+                .collect::<Vec<_>>())
+        })?;
+        if !sides.is_empty() {
+            reader.portal_edits.lock_changed(id, &sides);
+            reader.routes.cache = Default::default();
+        }
+        Ok(())
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Placement {
+    owner: u64,
+    lot: u64,
+    xz: [f32; 2],
+    level: i32,
+    yaw: f32,
+    flags: u32,
+}
+
+impl Placement {
+    fn read(reader: &Reader, owner: u64) -> Option<Self> {
+        let lot = manager_of_object(reader, owner)?;
+        if !reader.lot_ids.contains(&lot) {
+            return None;
+        }
+        let obj = reader.world.get(reader.world.handle_for_guid(owner)?)?;
+        let location = obj.location?;
+        let frame = reader
+            .routing
+            .as_ref()?
+            .lots
+            .iter()
+            .find(|l| l.id() == lot)?;
+        let pose = reader.world.world_pose(owner)?;
+        let front = frame.world_to_local(pose.transform_point([0., 0., 1.]));
+        let centre = frame.world_to_local(pose.position);
+        let yaw = (front[0] - centre[0]).atan2(front[2] - centre[2]);
+        let xz = [location.x, location.z];
+        (xz.into_iter().all(f32::is_finite) && yaw.is_finite()).then_some(Self {
+            lot,
+            owner,
+            xz,
+            level: location.level,
+            yaw,
+            flags: location.flags,
+        })
+    }
+
+    fn wall(self, cuts: &[objd::DirectedWallCutout]) -> Vec<Opening> {
+        let octant =
+            ((self.yaw / std::f32::consts::FRAC_PI_4).round_ties_even() as i32).rem_euclid(8);
+        let mut rows = Vec::new();
+        for (index, cut) in cuts.iter().enumerate() {
+            let Some(mask) = cut.mask.filter(|_| cut.mode == 0) else {
+                continue;
+            };
+            if cuts[..index].iter().any(|prev| {
+                prev.mask == cut.mask
+                    && prev.mode == cut.mode
+                    && prev.start == cut.end
+                    && prev.end == cut.start
+            }) {
+                continue;
+            }
+            let [a, b] = crate::save_handles::rotate_door_segment(
+                [cut.start, cut.end],
+                octant,
+                (index / 2) as u32,
+            )
+            .map(|p| std::array::from_fn(|axis| (p[axis] + self.xz[axis]).round_ties_even()));
+            if a != b {
+                rows.push(
+                    Opening {
+                        owner: self.owner,
+                        level: self.level,
+                        kind: Opening::WALL,
+                        a,
+                        b,
+                        ..Opening::default()
+                    }
+                    .with_mask(mask),
+                );
+            }
+        }
+        rows
+    }
+
+    fn floor(self, cut: objd::FloorCutout) -> Option<Opening> {
+        let (s, c) = self.yaw.sin_cos();
+        let [x, z] = cut.offset;
+        let a = [self.xz[0] + c * x + s * z, self.xz[1] + c * z - s * x];
+        Some(
+            Opening {
+                owner: self.owner,
+                level: self.level.checked_add(cut.storey)?,
+                kind: Opening::FLOOR,
+                a,
+                b: cut.size,
+                yaw: self.yaw,
+                ..Opening::default()
+            }
+            .with_mask(cut.mask?),
+        )
+    }
+}
+
+fn update(reader: &mut Reader, guid: u64, explicit: Option<Cutout>, on: bool) -> Result<()> {
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return Ok(());
+    };
+    if explicit == Some(Cutout::Floor) {
+        reader.world.set_floor_cutout_enabled(handle, on);
+    }
+    let Some(pose) = Placement::read(reader, guid) else {
+        return Ok(());
+    };
+    let Some(key) = reader
+        .world
+        .get(handle)
+        .and_then(|o| o.catalog)
+        .filter(|k| k.type_id == types::OBJD)
+    else {
+        return Ok(());
+    };
+    let Some(bytes) = crate::object_factory::saved_or_catalog(key)? else {
+        return Ok(());
+    };
+    let product = objd::catalog_entry(&bytes)?;
+    let Some(kind) = explicit.or(product.cutout) else {
+        return Ok(());
+    };
+    let rows = match kind {
+        Cutout::Wall if on => pose.wall(&product.wall_cutouts),
+        Cutout::Floor if on && pose.flags & (1 << 11) == 0 => objd::floor_cutout(&bytes)?
+            .and_then(|c| pose.floor(c))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    reader
+        .build_changes
+        .0
+        .entry(pose.lot)
+        .or_default()
+        .replace(guid, kind, rows);
+    Ok(())
+}
+
+fn apply(guid: u64, explicit: Option<Cutout>, enabled: bool, name: &'static str) {
+    let run = || -> Result<()> {
+        let mut readers = READERS
+            .lock()
+            .map_err(|_| anyhow!("saved reader lock poisoned"))?;
+        if let Some(reader) = readers.active.as_mut() {
+            update(reader, guid, explicit, enabled)?;
+        }
+        Ok(())
+    };
+    if run().is_err() {
+        record_unimplemented(name);
+    }
+}
+
+pub(crate) fn wall(guid: u64, enabled: bool) {
+    apply(
+        guid,
+        Some(Cutout::Wall),
+        enabled,
+        "World_SetWallCutoutStateForObjectImpl",
+    );
+}
+
+pub(crate) fn floor(guid: u64, enabled: bool) {
+    apply(
+        guid,
+        Some(Cutout::Floor),
+        enabled,
+        "World_SetFloorCutoutStateForObjectImpl",
+    );
+}
+
+pub(crate) fn spatial(guid: u64, entry: &'static str) {
+    apply(
+        guid,
+        None,
+        entry == "Objects_DoPostReachingValidSpatialConfiguration",
+        entry,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutout_is_relative_to_its_owner_and_disabled_rows_are_stable() {
+        let p = Placement {
+            owner: 123,
+            lot: 17,
+            xz: [5., 7.],
+            level: -1,
+            yaw: std::f32::consts::FRAC_PI_2,
+            flags: 0,
+        };
+        let mask = super::super::build::key(55, 9, 7);
+        let open = p
+            .floor(objd::FloorCutout {
+                mask: Some(mask),
+                storey: 1,
+                size: [3., 2.],
+                offset: [0., 2.],
+            })
+            .unwrap();
+        assert_eq!(open.level, 0);
+        assert!((open.a[0] - 7.).abs() < 1e-5);
+        assert_eq!(open.mask(), Some(mask));
+        let mut change = Changes::default();
+        change.replace(123, Cutout::Floor, vec![open]);
+        let current = change.revision;
+        change.replace(123, Cutout::Floor, vec![open]);
+        assert!(change.snapshot(current).is_none());
+        change.replace(123, Cutout::Wall, vec![]);
+        let frame = change.snapshot(current).unwrap();
+        assert!(frame.openings.contains(&open));
+        assert_eq!(frame.openings[0].kind, Opening::CLEAR_WALL);
+        change.replace(123, Cutout::Floor, vec![]);
+        assert_eq!(
+            change.snapshot(current).unwrap().openings[1].kind,
+            Opening::CLEAR_FLOOR
+        );
+    }
+}

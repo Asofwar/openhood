@@ -1244,6 +1244,25 @@ impl NativeObjects {
         true
     }
 
+    /// An explicit floor opening override persists across a spatial move.
+    pub fn set_floor_cutout_enabled(&mut self, handle: u32, enabled: bool) {
+        let Some(entity) = self.entity_for_handle(handle) else {
+            return;
+        };
+        let Some(mut object) = self.world.get_mut::<NativeObjectState>(entity) else {
+            return;
+        };
+        let Some(location) = object.location.as_mut() else {
+            return;
+        };
+        const DISABLED: u32 = 1 << 11;
+        let old = location.flags;
+        location.flags = (old & !DISABLED) | if enabled { 0 } else { DISABLED };
+        if location.flags != old {
+            self.bump_revision();
+        }
+    }
+
     /// Sets bits in the Location flags of a dynamic object that has a Location.
     pub fn set_dynamic_location_flags(&mut self, handle: u32, bits: u32) -> bool {
         self.bump_revision();

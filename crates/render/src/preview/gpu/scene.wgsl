@@ -95,6 +95,7 @@ fn shade_scene_material(
     let lit = shade_material_linear(
         input, color, front, sunlight.toward_light.xyz, visibility, handedness, vec3(0.0),
     );
+    if input.world.y < input.waterline { discard; }
     return encode_scene_lighting(lit, bloom_alpha);
 }
 
@@ -161,6 +162,7 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
     } else {
         lit = shade_exterior_material(input, color, front, visibility, vec3(0.0));
     }
+    if input.world.y < input.waterline { discard; }
     return encode_scene_lighting(lit, bloom_alpha);
 }
 

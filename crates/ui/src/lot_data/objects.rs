@@ -396,6 +396,7 @@ pub struct LotObjects {
     world_heading: f32,
     /// Placement IDs of objects hidden with lowered walls.
     wall_objects: BTreeSet<u32>,
+    hidden_doors: BTreeSet<u32>,
     hide_wall_objects: bool,
     focus_visible: bool,
 }
@@ -426,6 +427,7 @@ impl LotObjects {
             lod_distance,
             world_heading: 0.,
             wall_objects: BTreeSet::new(),
+            hidden_doors: BTreeSet::new(),
             hide_wall_objects: false,
             focus_visible: true,
         };
@@ -568,6 +570,20 @@ impl LotObjects {
     /// sliding wall objects such as sconces, doors and windows with the walls they belong to.
     pub(super) fn hide_wall_objects(&mut self, hide: bool) {
         self.hide_wall_objects = hide;
+    }
+
+    pub(super) fn set_hidden_doors(&mut self, ids: BTreeSet<u32>) {
+        self.hidden_doors = ids;
+    }
+
+    /// The dynamically published tail has its own lifetime. Discard
+    /// saved placements when the lot manager has removed the building.
+    pub(super) fn clear_saved_placements(&mut self) {
+        let end = self.placements.len().saturating_sub(self.created_count);
+        self.placements.drain(..end);
+        self.wall_objects.clear();
+        self.hidden_doors.clear();
+        self.switching_lods.clear();
     }
 
     pub(super) fn set_clock_poses(&mut self, poses: &[ClockPose]) {
@@ -792,6 +808,7 @@ impl LotObjects {
             }
             let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
                 || (self.hide_wall_objects && self.wall_objects.contains(&placement.id))
+                || self.hidden_doors.contains(&placement.id)
                 || (!self.focus_visible && placement.allow_hiding)
                 || self.materials.suppressed(placement.native_id)
             {

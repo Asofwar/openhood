@@ -100,6 +100,75 @@ pub enum Cutout {
     Floor,
 }
 
+/// A textured opening in a floor, located relative to the owner's Location.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorCutout {
+    pub mask: Option<Tgi>,
+    pub storey: i32,
+    pub size: [f32; 2],
+    pub offset: [f32; 2],
+}
+
+/// Reads the rectangle and mask without interpreting unrelated object presets.
+pub fn floor_cutout(data: &[u8]) -> Result<Option<FloorCutout>, Error> {
+    let (product, version, mut body) = catalog_parts(data, false)?;
+    if product.object_flags & (1 << 25) == 0 || version < 0x17 {
+        return Ok(None);
+    }
+    let (_, _, keys) = keyed(data, false)?;
+    body.skip(4)?;
+    let mask = lookup(&keys, body.count()?)?;
+    floor_rect(version, mask, body).map(Some)
+}
+
+fn floor_rect(version: u32, mask: Option<Tgi>, mut body: Reader<'_>) -> Result<FloorCutout, Error> {
+    let storey = body.word()? as i32;
+    let length = f32::from_bits(body.word()?);
+    let width = if version >= 0x20 {
+        f32::from_bits(body.word()?)
+    } else {
+        length
+    };
+    let size = [length, width];
+    let offset = if version >= 0x21 {
+        [f32::from_bits(body.word()?), f32::from_bits(body.word()?)]
+    } else {
+        [0.; 2]
+    };
+    if !size.into_iter().all(|x| x.is_finite() && x > 0.) || !offset.into_iter().all(f32::is_finite)
+    {
+        return Err(Error::Invalid("floor cutout bounds"));
+    }
+    Ok(FloorCutout {
+        mask,
+        storey,
+        size,
+        offset,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn floor_mask_size_and_offset_follow_catalog_version() {
+    let bytes: Vec<_> = [
+        1u32,
+        3f32.to_bits(),
+        4f32.to_bits(),
+        (-1f32).to_bits(),
+        2f32.to_bits(),
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let square = floor_rect(26, None, Reader(&bytes[..8])).unwrap();
+    assert_eq!(square.size, [3., 3.]);
+    assert_eq!(square.offset, [0.; 2]);
+    let rect = floor_rect(33, None, Reader(&bytes)).unwrap();
+    assert_eq!(rect.size, [3., 4.]);
+    assert_eq!(rect.offset, [-1., 2.]);
+    assert!(floor_rect(33, None, Reader(&bytes[..12])).is_err());
+}
+
 /// One directed wall cutout segment in catalog coordinates.
 ///
 /// TS3W reads the fifth word as a mode, not as a level offset: the cutout applies on

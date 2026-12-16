@@ -39,8 +39,8 @@ use super::{
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain_with_holes,
     structures::{
-        self, prepare_structures_with_details, BuildingView, RoofDetails, RoofVisibility,
-        StructureKind, Structures,
+        self, prepare_with_openings, BuildingView, RoofDetails, RoofVisibility, StructureKind,
+        Structures,
     },
 };
 use crate::viewer_data::{
@@ -453,6 +453,7 @@ pub struct OpenLot {
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
+    build: Option<build_update::Building>,
     wall_geometry: LotDetailStatus,
     lot_lighting: Option<oh_world::lot_lighting_job::LotLightingJob>,
     /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
@@ -690,6 +691,8 @@ fn prepare_open_lot(
     let mut terrain_openings = Vec::new();
     let mut lot_lighting_display_level = 0;
     let mut on_wall = BTreeSet::new();
+    let mut saved_openings = installed::openings::Saved::default();
+    let mut geometry = installed::openings::Geometry::default();
     let installed_settings = installed_parts
         .as_ref()
         .map(|_| TerrainLod::from_user_dir());
@@ -760,12 +763,16 @@ fn prepare_open_lot(
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
-        let (opening_issues, hanging) = installed::openings::apply(
-            &mut lot,
+        let (saved, hanging, mut opening_issues) = installed::openings::collect(
+            &lot,
             &vfs,
             parts.lowest_level,
             &object_appearance.wall_locations,
+            &object_appearance.native_ids,
         );
+        saved_openings = saved;
+        geometry = saved_openings.apply(&mut lot, &vfs, parts.lowest_level, &[]);
+        opening_issues.append(&mut geometry.issues);
         if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
@@ -817,31 +824,7 @@ fn prepare_open_lot(
         )?
     };
     let load_texture = |key, options: TextureOptions| {
-        if let Some((atlas, image)) = &roof_details.gable_atlas {
-            if key == *atlas {
-                anyhow::ensure!(
-                    image.size.iter().all(|&side| side <= options.max_dimension),
-                    "texture exceeds the GPU limit"
-                );
-                return Ok(PreparedTexture {
-                    size: image.size,
-                    row_pitch: image.row_pitch,
-                    layout: image.layout,
-                    data: image.data.clone(),
-                });
-            }
-        }
-        if let Some((atlas, bytes)) = &roof_details.atlas {
-            if key == *atlas {
-                return decode_image(bytes, options);
-            }
-        }
-        match finishes.recipes.get(&key) {
-            Some(recipe) => {
-                crate::viewer_data::object_recipe::compose_program(assets.vfs(), recipe, options)
-            }
-            None => objects::read_image(assets.vfs(), key, options),
-        }
+        build_update::material(&roof_details, &finishes, assets.vfs(), key, options)
     };
     let mut paint_blends = BTreeMap::new();
     // Ground under coplanar floors would share their depth; the floors replace it.
@@ -1297,13 +1280,14 @@ fn prepare_open_lot(
             }
         }
     }
-    let structures = prepare_structures_with_details(
+    let structures = prepare_with_openings(
         &lot,
         &roof_details,
         &finishes.walls,
         &finishes.floors,
         &room_surfaces,
         &wall_heights,
+        &geometry.floors,
     )?
     .map(|structures| -> Result<_> {
         // Room light maps follow on the first frame, see `OpenLot::refresh_interior_lightmaps`.
@@ -1446,6 +1430,19 @@ fn prepare_open_lot(
         interior_lightmaps: interior_lightmaps::UploadedLightmaps::new(
             interior_lightmaps::LightmapRooms::new(&room_surfaces),
         ),
+        build: installed_lot_instance.map(|_| build_update::Building {
+            roof_details,
+            finishes,
+            room_surfaces,
+            wall_heights,
+            textures,
+            saved: saved_openings,
+            doors: geometry.doors,
+            revision: 0,
+            force: false,
+            overrides: Vec::new(),
+            cleared: false,
+        }),
         objects,
         assets,
         object_gpu,
@@ -1941,6 +1938,7 @@ fn read_live_paint(
     Ok((mask_size, mips))
 }
 
+mod build_update;
 mod created_models;
 mod floor_marks;
 mod indicators;
@@ -2904,6 +2902,11 @@ impl OpenLot {
         } else {
             self.objects
                 .hide_wall_objects(matches!(options.view, BuildingView::WallsDown(_)));
+            if let Some(build) = &self.build {
+                self.objects.set_hidden_doors(
+                    build.hidden_doors(self.structures.as_ref().map(|s| &s.0), &self.visible_parts),
+                );
+            }
             self.objects.update_with_terrain_shadow(
                 &self.assets,
                 camera,

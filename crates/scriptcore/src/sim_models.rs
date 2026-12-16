@@ -81,6 +81,8 @@ impl State {
 struct Registry {
     owner: u32,
     nodes: BTreeMap<u64, State>,
+    #[cfg(native_stubs)]
+    pool_surfaces: BTreeMap<u64, f32>,
     /// Outstanding copies by destination. Only the initial worker result
     /// flows to a copy. Swaps and cancellation stay local to each node.
     #[cfg(native_stubs)]
@@ -167,6 +169,8 @@ fn register(owner: u32, nodes: impl IntoIterator<Item = (u64, State)>) -> mpsc::
         copies: BTreeMap::new(),
         owner,
         nodes,
+        #[cfg(native_stubs)]
+        pool_surfaces: BTreeMap::new(),
         #[cfg(native_stubs)]
         delayed: BTreeMap::new(),
         #[cfg(native_stubs)]
@@ -329,6 +333,51 @@ pub(crate) fn abort_delayed(owner: u32, guid: u64) {
     }
 }
 
+/// The pool notification is directed to a scene node, never a replacement
+/// model or an object which has not joined the scene yet.
+#[cfg(native_stubs)]
+pub(crate) fn set_in_pool(guid: u64, enabled: bool, height: f32) {
+    let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(scene) = models.as_mut().filter(|r| r.nodes.contains_key(&guid)) else {
+        return;
+    };
+    if enabled && height.is_finite() {
+        scene.pool_surfaces.insert(guid, height);
+    } else {
+        scene.pool_surfaces.remove(&guid);
+    }
+}
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_sim_pool_surface_v1(guid: u64) -> f32 {
+    MODELS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|r| r.pool_surfaces.get(&guid))
+        .copied()
+        .unwrap_or(f32::NAN)
+}
+
+#[cfg(all(test, native_stubs))]
+#[test]
+fn pool_surface_follows_scene_node_lifetime() {
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let _receiver = begin(721, [88]);
+    set_in_pool(80, true, 13.);
+    assert!(oh_sim_pool_surface_v1(80).is_nan());
+    set_in_pool(88, true, 1.5);
+    assert_eq!(oh_sim_pool_surface_v1(88), 1.5);
+    set_in_pool(88, false, 1.5);
+    assert!(oh_sim_pool_surface_v1(88).is_nan());
+    set_in_pool(88, true, -1.5);
+    forget(88);
+    assert!(oh_sim_pool_surface_v1(88).is_nan());
+    clear(721);
+}
+
 /// Drops the node of an object that left the world; its scene node goes with it.
 pub(crate) fn forget(guid: u64) {
     if let Some(registry) = MODELS
@@ -343,6 +392,7 @@ pub(crate) fn forget(guid: u64) {
         {
             registry.delayed.remove(&guid);
             registry.activating.remove(&guid);
+            registry.pool_surfaces.remove(&guid);
         }
     }
 }

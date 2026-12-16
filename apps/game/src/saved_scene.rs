@@ -48,6 +48,7 @@ mod debug_lines;
 mod export_portrait;
 mod floor_marks;
 mod hud;
+mod lot_build;
 mod lot_thumbnail;
 mod materials;
 mod particles;
@@ -102,6 +103,7 @@ struct LiveSceneSources {
     debug_lines: oh_scriptcore::debug_frame::VisitDebugFrameV1,
     present_recording: oh_scriptcore::recording_frame::PresentSceneV1,
     sims: sims::Source,
+    pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
@@ -114,6 +116,7 @@ struct LiveSceneSources {
     draw_roof: DrawLotRoofV1,
     roof_rises: CopyRoofRisesV1,
     terrain: CopyLotTerrainV1,
+    build: oh_scriptcore::lot_build::VisitBuildV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
     materials: materials::Source,
@@ -189,6 +192,13 @@ impl LiveSceneSources {
             publish_coverage: *unsafe { library.get(b"oh_publish_coverage_v1\0") }?,
             present_recording: recording::load_present(library)?,
             sims: sims::load(library)?,
+            // SAFETY: the versioned symbol takes the node GUID and returns one float.
+            pool_surface: *unsafe {
+                library.get::<oh_scriptcore::sim_frame::GetPoolSurfaceV1>(
+                    oh_scriptcore::sim_frame::GET_POOL_SURFACE_V1,
+                )
+            }
+            .context("find the Sim pool clip plane")?,
             heads: sims::private::load(library)?,
             // SAFETY: the scene library exposes a synchronous scalar query.
             dark_lot: *unsafe { library.get::<GetDarkLotV1>(DARK_LOT_SYMBOL_V1) }
@@ -206,6 +216,13 @@ impl LiveSceneSources {
             pick: pick::Source::load(library)?,
             focus,
             terrain,
+            // SAFETY: the synchronous callback copies the versioned opening rows.
+            build: *unsafe {
+                library.get::<oh_scriptcore::lot_build::VisitBuildV1>(
+                    oh_scriptcore::lot_build::VISIT_BUILD_V1,
+                )
+            }
+            .context("find the live lot geometry visitor")?,
             clocks,
             positions,
             materials: materials::load(library)?,
@@ -1056,6 +1073,9 @@ impl SavedSceneRenderer {
         }));
         if let Some((sources, _)) = live {
             lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
+            lot.refresh_build(&self.device, &self.queue, &self.preview, |previous| {
+                lot_build::read(sources.build, lot_id, previous)
+            })?;
             lot.refresh_roofs(&self.device, |previous, ids, rises, curve| {
                 // SAFETY: these disjoint slices have the same length and
                 // remain borrowed while the matching live DLL is loaded.
@@ -1098,6 +1118,7 @@ impl SavedSceneRenderer {
             _ => None,
         };
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        sims.pool_surface = live.map(|(sources, _)| sources.pool_surface);
         let focus = sims.prepare(
             live.map(|(sources, _)| sources.sims),
             lot_id,

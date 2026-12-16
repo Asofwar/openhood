@@ -50,13 +50,28 @@ fn pool_table(package: &Package, id: u64) -> Result<BTreeMap<i16, u64>> {
     Ok(managers::pool_rooms(&bytes)?)
 }
 
-pub(crate) fn pool_rooms(id: u64) -> *mut c_void {
+fn room_ids(id: u64) -> Vec<i32> {
     query("World_GetPoolRoomsImpl", id, |_, package| {
-        let rooms: Vec<_> = pool_table(package, id)?
+        Ok(pool_table(package, id)?
             .into_keys()
-            .map(|k| i32::from(k) as u32)
-            .collect();
-        crate::slots::allocate_words(&rooms)
+            .map(i32::from)
+            .collect())
+    })
+}
+
+fn export_rooms(ids: &[i32], original: bool) -> Result<*mut c_void> {
+    if original {
+        crate::native::safearray::allocate(ids)
+    } else {
+        let words: Vec<_> = ids.iter().map(|&room| room as u32).collect();
+        crate::slots::allocate_words(&words)
+    }
+}
+
+pub(crate) fn pool_rooms(id: u64, original: bool) -> *mut c_void {
+    export_rooms(&room_ids(id), original).unwrap_or_else(|_| {
+        super::record_unimplemented("World_GetPoolRoomsImpl");
+        std::ptr::null_mut()
     })
 }
 
@@ -299,6 +314,21 @@ mod tests {
         assert_eq!(stack_member(&stacks, 6, false), Some(5));
         assert_eq!(stack_member(&stacks, 9, false), None);
         assert_eq!(stack_member(&stacks, 99, true), None);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn original_pool_rooms_owns_a_signed_i4_safearray() -> Result<()> {
+        use crate::native::safearray;
+        assert!(export_rooms(&[], true)?.is_null());
+        let ids = [i32::from(i16::MIN), -3, 7, i32::from(i16::MAX)];
+        let array = export_rooms(&ids, true)?;
+        // SAFETY: this test owns the returned VT_I4 array until destroy.
+        let copied = unsafe { safearray::read::<i32>(array) };
+        // SAFETY: the caller releases its owned array exactly once.
+        unsafe { safearray::destroy(array) };
+        assert_eq!(copied, Some(Some(ids.to_vec())));
+        Ok(())
     }
 
     #[test]

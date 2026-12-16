@@ -6,6 +6,8 @@
 pub mod action;
 /// Authored lot documents and transactional ECS scene loading.
 pub mod lot;
+/// Lot-local geometry changes shared between the simulation and viewer.
+pub mod lot_build;
 /// Detailed lot requests and published frame readiness.
 pub mod lot_detail;
 /// Room lighting readiness of detailed lots.

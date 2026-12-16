@@ -10,6 +10,7 @@ use oh_render::preview::{
 use oh_world::lot::{Axis, GridRect, LotSpec, MaterialSpec, RoofShape, WallSpec};
 
 mod cutaway;
+pub(super) mod floor_openings;
 mod gables;
 mod roof_edits;
 mod walls;
@@ -518,6 +519,26 @@ pub(super) fn prepare_structures_with_details(
     room_surfaces: &RoomSurfaces,
     wall_heights: &BTreeMap<u32, WallHeights>,
 ) -> Result<Option<Structures>> {
+    prepare_with_openings(
+        lot,
+        roofs,
+        wall_finishes,
+        floor_details,
+        room_surfaces,
+        wall_heights,
+        &[],
+    )
+}
+
+pub(super) fn prepare_with_openings(
+    lot: &LotSpec,
+    roofs: &RoofDetails,
+    wall_finishes: &BTreeMap<u32, [u32; 2]>,
+    floor_details: &BTreeMap<u32, FloorDetail>,
+    room_surfaces: &RoomSurfaces,
+    wall_heights: &BTreeMap<u32, WallHeights>,
+    openings: &[floor_openings::Rectangle],
+) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
         .levels
@@ -737,7 +758,7 @@ pub(super) fn prepare_structures_with_details(
         });
         let mut face = |positions: &[Vec3], uv: &[[f32; 2]], material| {
             let first = mesh.indices.len();
-            push_face(&mut mesh, positions, uv);
+            floor_openings::push(&mut mesh, positions, uv, floor.level, openings);
             push_part(
                 &mut mesh,
                 &mut parts,

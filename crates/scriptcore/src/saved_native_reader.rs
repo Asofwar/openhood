@@ -200,6 +200,8 @@ pub(crate) struct Reader {
     /// `Some(refreshed)` per saved group; `None` when the result is unknown.
     #[cfg(native_stubs)]
     refreshed_lots: HashMap<u64, Option<bool>>,
+    #[cfg(native_stubs)]
+    build_changes: rooms::changes::State,
     /// Ocean object the world route manager stores at `+0x988`; route planning
     /// compares candidate owners with it.
     #[cfg(native_stubs)]
@@ -729,6 +731,8 @@ impl SavedNativeReader {
             components: HashMap::new(),
             #[cfg(native_stubs)]
             refreshed_lots: HashMap::new(),
+            #[cfg(native_stubs)]
+            build_changes: Default::default(),
             #[cfg(native_stubs)]
             ocean_portal_owner: None,
             #[cfg(native_stubs)]
@@ -5063,46 +5067,7 @@ pub(crate) fn object_location(guid: u64) -> Option<(u64, i32, i32)> {
 /// Both spatial transitions reach the same catalog-selected wall or floor cutout service.
 #[cfg(native_stubs)]
 pub(crate) fn spatial_cutout_transition(guid: u64, entry: &'static str) {
-    let key = {
-        let Ok(readers) = READERS.lock() else {
-            return;
-        };
-        let Some(reader) = readers.active.as_ref() else {
-            return;
-        };
-        let Some(object) = reader
-            .world
-            .handle_for_guid(guid)
-            .and_then(|handle| reader.world.get(handle))
-        else {
-            return;
-        };
-        // Both cutout services stop at an absent Location or an unregistered owner.
-        if object.location.is_none()
-            || reader
-                .dynamic
-                .get(&guid)
-                .is_some_and(|dynamic| dynamic.manager.is_none())
-        {
-            return;
-        }
-        object.catalog
-    };
-    let result = (|| -> Result<bool> {
-        let key = key
-            .filter(|key| key.type_id == oh_formats::types::OBJD)
-            .context("unknown spatial catalog key")?;
-        if let Some(cutout) = crate::save_resource_scope::with_resource(&key, |bytes| {
-            Ok(oh_formats::objd::spatial_cutout(bytes)?)
-        })? {
-            return Ok(cutout.is_some());
-        }
-        let bytes = crate::resources::read_installed_resource(key)?;
-        Ok(oh_formats::objd::spatial_cutout(&bytes)?.is_some())
-    })();
-    if !matches!(result, Ok(false)) {
-        record_unimplemented(entry);
-    }
+    rooms::changes::spatial(guid, entry);
 }
 
 /// Writes the physical world transform and checks the separate Location update.

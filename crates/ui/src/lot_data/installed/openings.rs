@@ -15,87 +15,207 @@ const GRID_EPSILON: f32 = 0.001;
 // Matches the alpha-test threshold in the object and shadow preview shaders.
 const ALPHA_CUTOFF: u8 = 77;
 
-/// Cuts door and window openings into the lot's walls, at the saved Location of
-/// objects that have one. Returns the issues and the
-/// objects hidden with lowered walls (see [`objd::Object::hidden_by_lowered_walls`]).
-pub(in crate::lot_data) fn apply(
-    lot: &mut LotSpec,
+use crate::lot_data::structures::floor_openings::Rectangle;
+use oh_world::lot_build::Opening as Live;
+
+struct Definition {
+    walls: Vec<DirectedWallCutout>,
+    floor: Option<objd::FloorCutout>,
+    hangs: bool,
+    door: bool,
+}
+
+fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
+    let entry = vfs
+        .get(&key)
+        .with_context(|| format!("missing OBJD {key}"))?;
+    let bytes = vfs.read(&entry)?;
+    let object = objd::catalog_entry(&bytes)?;
+    let floor = if object.object_flags & (1 << 25) != 0 {
+        objd::floor_cutout(&bytes)?
+    } else {
+        None
+    };
+    Ok(Definition {
+        hangs: object.hidden_by_lowered_walls(),
+        door: !object.wall_cutouts.is_empty() && object.build_categories & (4 | 8 | 0x100) == 0,
+        walls: object.wall_cutouts,
+        floor,
+    })
+}
+
+/// Retain only the resolved initial placements. An owner's live rows
+/// supersede its own saved rows of the same kind.
+#[derive(Default)]
+pub(in crate::lot_data) struct Saved {
+    initial: Vec<Live>,
+    original: BTreeMap<(u32, u32), Vec<Opening>>,
+    doors: BTreeMap<u64, u32>,
+}
+
+#[derive(Default)]
+pub(in crate::lot_data) struct Geometry {
+    pub issues: Vec<String>,
+    pub floors: Vec<Rectangle>,
+    pub doors: BTreeMap<u32, BTreeSet<(u32, u32)>>,
+}
+
+pub(in crate::lot_data) fn collect(
+    lot: &LotSpec,
     vfs: &Vfs,
-    lowest_level: i32,
+    lowest: i32,
     locations: &BTreeMap<u32, PlacementLocation>,
-) -> (Vec<String>, BTreeSet<u32>) {
+    owners: &BTreeMap<u32, u64>,
+) -> (Saved, BTreeSet<u32>, Vec<String>) {
+    let mut saved = Saved::default();
+    for w in &lot.walls {
+        if !w.openings.is_empty() {
+            saved.original.insert((w.level, w.id), w.openings.clone());
+        }
+    }
     let mut definitions = BTreeMap::new();
-    let mut masks = BTreeMap::new();
     let mut issues = Vec::new();
     let mut on_wall = BTreeSet::new();
     for object in &lot.objects {
         let key = object.model.0;
-        let definition = definitions
+        let Ok(def) = definitions
             .entry(key)
-            .or_insert_with(|| read_cutouts(vfs, key));
-        let (cuts, hangs) = match definition {
-            Ok(definition) => (&definition.0, definition.1),
-            Err(_) => continue, // The shared object loader reports missing definitions.
+            .or_insert_with(|| read_cutouts(vfs, key))
+        else {
+            continue;
         };
-        if hangs {
+        let owner = owners.get(&object.id).copied().unwrap_or_default();
+        let location = locations.get(&object.id).copied();
+        if def.hangs {
             on_wall.insert(object.id);
         }
-        for (index, cut) in cuts.iter().enumerate() {
-            let Some(texture) = cut.mask else {
-                continue;
-            };
-            // The same mask stored in both directions cuts the wall once.
-            if cuts[..index].iter().any(|earlier| {
-                earlier.mask == cut.mask
-                    && earlier.mode == cut.mode
-                    && earlier.start == cut.end
-                    && earlier.end == cut.start
+        if def.door && owner != 0 {
+            saved.doors.insert(owner, object.id);
+        }
+        if let (Some(cut), Some(loc)) = (def.floor, location.filter(|l| l.flags & (1 << 11) == 0)) {
+            if let (Some(texture), Some(level)) = (cut.mask, loc.level.checked_add(cut.storey)) {
+                let rotation = Mat2::from_angle(-object.yaw);
+                let origin = Vec2::new(loc.x, loc.z) + rotation * Vec2::from_array(cut.offset);
+                saved.initial.push(
+                    Live {
+                        owner,
+                        kind: Live::FLOOR,
+                        level,
+                        a: origin.to_array(),
+                        b: cut.size,
+                        yaw: object.yaw,
+                        ..Live::default()
+                    }
+                    .with_mask(texture),
+                );
+            }
+        }
+        for (i, cut) in def.walls.iter().enumerate() {
+            let Some(texture) = cut.mask else { continue };
+            if def.walls[..i].iter().any(|e| {
+                e.mask == cut.mask && e.mode == cut.mode && e.start == cut.end && e.end == cut.start
             }) {
                 continue;
             }
-            let location = locations.get(&object.id).copied();
-            let Some((level, a, b)) = cut_line(object, location, lowest_level, cut) else {
+            let Some((level, a, b)) = cut_line(object, location, lowest, cut) else {
                 issues.push(format!(
                     "Object {}: unsupported wall mask placement {texture}",
                     object.id
                 ));
                 continue;
             };
-            let mask = masks
+            saved.initial.push(
+                Live {
+                    owner,
+                    kind: Live::WALL,
+                    level: level as i32 + lowest,
+                    a: a.to_array(),
+                    b: b.to_array(),
+                    ..Live::default()
+                }
+                .with_mask(texture),
+            );
+        }
+    }
+    (saved, on_wall, issues)
+}
+
+impl Saved {
+    pub(in crate::lot_data) fn apply(
+        &self,
+        lot: &mut LotSpec,
+        vfs: &Vfs,
+        lowest: i32,
+        live: &[Live],
+    ) -> Geometry {
+        let mut result = Geometry::default();
+        for wall in &mut lot.walls {
+            wall.openings = self
+                .original
+                .get(&(wall.level, wall.id))
+                .cloned()
+                .unwrap_or_default();
+        }
+        let overridden: BTreeSet<_> = live
+            .iter()
+            .map(|row| (row.owner, matches!(row.kind, Live::WALL | Live::CLEAR_WALL)))
+            .collect();
+        let initial = self
+            .initial
+            .iter()
+            .filter(|row| !overridden.contains(&(row.owner, row.kind == Live::WALL)));
+        let mut masks = BTreeMap::new();
+        for row in initial.chain(live) {
+            let Some(texture) = row.mask() else { continue };
+            let Some(level) = row
+                .level
+                .checked_sub(lowest)
+                .and_then(|l| u32::try_from(l).ok())
+            else {
+                continue;
+            };
+            let runs = match masks
                 .entry(texture)
-                .or_insert_with(|| read_mask(vfs, texture));
-            let runs = match mask {
+                .or_insert_with(|| read_mask(vfs, texture))
+            {
                 Ok(runs) => runs,
                 Err(error) => {
-                    issues.push(format!("Wall mask {texture}: {error:#}"));
+                    result
+                        .issues
+                        .push(format!("Opening mask {texture}: {error:#}"));
                     continue;
                 }
             };
+            if row.kind == Live::FLOOR {
+                result
+                    .floors
+                    .extend(runs.iter().map(|span| Rectangle::new(level, row, span)));
+                continue;
+            }
+            let [a, b] = [row.a, row.b].map(Vec2::from_array);
             let mut matched = false;
-            for wall in lot.walls.iter_mut().filter(|wall| wall.level == level) {
+            for wall in lot.walls.iter_mut().filter(|w| w.level == level) {
                 if let Some(along) = wall_coordinates(wall, lot.cell_size, a, b) {
                     matched = true;
                     append_openings(wall, along, runs);
+                    if let Some(&id) = self.doors.get(&row.owner) {
+                        result
+                            .doors
+                            .entry(id)
+                            .or_default()
+                            .insert((wall.level, wall.id));
+                    }
                 }
             }
             if !matched {
-                issues.push(format!(
+                result.issues.push(format!(
                     "Object {}: no wall segment for mask {texture}",
-                    object.id
+                    row.owner
                 ));
             }
         }
+        result
     }
-    (issues, on_wall)
-}
-
-fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<(Vec<DirectedWallCutout>, bool)> {
-    let entry = vfs
-        .get(&key)
-        .with_context(|| format!("missing OBJD {key}"))?;
-    let object = objd::parse(&vfs.read(&entry)?)?;
-    let on_wall = object.hidden_by_lowered_walls();
-    Ok((object.wall_cutouts, on_wall))
 }
 
 fn cut_line(
@@ -284,11 +404,22 @@ mod tests {
         let mut sources = install.sources().to_vec();
         sources.push(oh_vfs::Source::new(world, 0));
         let vfs = Vfs::new(sources)?;
-        let (issues, _) = apply(
-            &mut installed.spec,
+        let (saved, _, mut issues) = collect(
+            &installed.spec,
             &vfs,
             installed.catalog.lowest_level,
             &installed.catalog.object_appearance.wall_locations,
+            &installed.catalog.object_appearance.native_ids,
+        );
+        issues.extend(
+            saved
+                .apply(
+                    &mut installed.spec,
+                    &vfs,
+                    installed.catalog.lowest_level,
+                    &[],
+                )
+                .issues,
         );
         let opened = installed
             .spec
