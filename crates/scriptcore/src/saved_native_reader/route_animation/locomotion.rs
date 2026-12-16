@@ -20,6 +20,8 @@ use crate::clip_ids;
 
 mod animated;
 mod cycle;
+mod estimate;
+pub(crate) use estimate::estimated_travel_time;
 mod fit;
 mod timeline;
 pub(super) use animated::Animated;

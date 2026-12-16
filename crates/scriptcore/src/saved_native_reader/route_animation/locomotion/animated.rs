@@ -63,7 +63,7 @@ pub(in super::super) struct Animated {
 }
 
 impl Variant {
-    fn scales(&self) -> (f32, f32) {
+    pub(super) fn scales(&self) -> (f32, f32) {
         if self.fixed_pose {
             (0.001, 2.)
         } else {
@@ -115,7 +115,12 @@ impl Table {
             || self.progression(to, mask, None).contains(&from)
     }
 
-    fn progression(&self, style: u32, mask: u32, previous: Option<&Animated>) -> Vec<u32> {
+    pub(super) fn progression(
+        &self,
+        style: u32,
+        mask: u32,
+        previous: Option<&Animated>,
+    ) -> Vec<u32> {
         if let Some(body) = previous.filter(|old| old.progression.iter().any(|p| p.style == style))
         {
             return body.progression.iter().map(|p| p.style).collect();

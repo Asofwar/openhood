@@ -18,6 +18,7 @@ mod tests;
 
 mod members;
 mod schedule;
+pub(super) use schedule::turn_time;
 
 type Measure = fn(Tgi, bool) -> Result<Motion, Unsupported>;
 type Load = fn(Tgi) -> Result<Clip<'static>, Unsupported>;

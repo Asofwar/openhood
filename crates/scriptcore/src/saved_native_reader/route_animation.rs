@@ -6,7 +6,22 @@ use oh_world::native_objects::vehicle::{RouteGroup, RouteMember};
 
 mod clip_speed;
 mod locomotion;
+pub(crate) use locomotion::estimated_travel_time;
 pub(super) use locomotion::{Request, Timeline};
+
+pub(super) fn angle([x, _, z]: [f32; 3], [dx, _, dz]: [f32; 3]) -> f32 {
+    let norm = ((x * x + z * z) * (dx * dx + dz * dz)).sqrt();
+    if norm <= f32::EPSILON {
+        return 0.;
+    }
+    let cos = ((z * dz + x * dx) / norm).clamp(-1., 1.);
+    let radians = f64::from(cos).acos() as f32;
+    if z * dx - x * dz < 0. {
+        -radians
+    } else {
+        radians
+    }
+}
 
 /// The script receives the full vector before the speed estimator rounds
 /// its length to centimetres. Take no ownership of the playing controller.

@@ -5,7 +5,7 @@ use super::{
     Unsupported,
 };
 use crate::{
-    saved_native_reader::route_animation::{Request, Timeline},
+    saved_native_reader::route_animation::{angle, Request, Timeline},
     sim_frame::SimSampleV1,
 };
 use oh_world::native_objects::{rotate_vector, NativeTransform};
@@ -25,20 +25,6 @@ pub(super) struct Animated {
     pub(super) prediction: Prediction,
     rear: f32,
     options: u64,
-}
-
-fn angle([x, _, z]: Point, [dx, _, dz]: Point) -> f32 {
-    let norm = ((x * x + z * z) * (dx * dx + dz * dz)).sqrt();
-    if norm <= f32::EPSILON {
-        return 0.;
-    }
-    let cos = ((z * dz + x * dx) / norm).clamp(-1., 1.);
-    let radians = f64::from(cos).acos() as f32;
-    if z * dx - x * dz < 0. {
-        -radians
-    } else {
-        radians
-    }
 }
 
 fn face(from: Rotation, dir: Point, seconds: f32, limited: bool) -> Rotation {

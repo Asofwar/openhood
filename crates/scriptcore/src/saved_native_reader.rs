@@ -361,7 +361,9 @@ pub(crate) mod rooms;
 #[cfg(native_stubs)]
 mod route_animation;
 #[cfg(native_stubs)]
-pub(crate) use route_animation::{can_transition_walkstyle, minimum_locomotion_distance};
+pub(crate) use route_animation::{
+    can_transition_walkstyle, estimated_travel_time, minimum_locomotion_distance,
+};
 #[cfg(native_stubs)]
 pub(crate) mod menu;
 #[cfg(native_stubs)]

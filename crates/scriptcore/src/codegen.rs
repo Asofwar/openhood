@@ -658,6 +658,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Route", "Route_GetEstimatedTravelTime") => (Scalar("f32"), &[Scalar("u32"), Scalar("u32"), Scalar("u64"), AbiKind::Aggregate(16)], "crate::saved_native_reader::estimated_travel_time(_arg0, _arg1, _arg2, _arg3.0)"),
             ("ScriptCore.Route", "Route_SmoothenSubPathConnections") => (Void, &[Scalar("u32")], "crate::saved_native_reader::route_lists::smooth(_arg0);"),
             ("ScriptCore.Animation", "Animation_StartRandomClipController") => (Scalar("u32"), &[Scalar("u64"), Scalar("u32"), Scalar("f32"), AbiKind::Aggregate(16), Pointer, Pointer, Pointer], "crate::saved_native_reader::component_queries::playback::random::start(_arg0,_arg1,_arg2,_arg3.0,unsafe { crate::native::object_ids(_arg4) },unsafe { crate::native::float_array(_arg5) },unsafe { crate::native::float_array(_arg6) })"),
             ("ScriptCore.Animation", "Animation_StopRandomClipController") => (Void, &[Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::component_queries::playback::random::stop(_arg0,_arg1,_arg2);"),
