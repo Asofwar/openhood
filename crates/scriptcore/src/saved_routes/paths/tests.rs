@@ -43,6 +43,47 @@ fn route() -> SavedRoute {
 }
 
 #[test]
+fn append_projects_before_connecting_and_preserves_requested_groups() {
+    let mut source = route();
+    let path = &mut Arc::make_mut(&mut source.plan.subpaths)[0];
+    for (i, node) in path.nodes.iter_mut().enumerate() {
+        node.point = [i as f32 * 2., 0., 4., i as f32 * 2.];
+        node.direction = [1., 0., 0., 1.];
+        node.length = 2.;
+    }
+    path.interests = vec![InterestPoint::on(0), InterestPoint::on(1)];
+    path.rotation = [0., 1., 0., 0.];
+    path.finalize();
+    let source = source.continuation(Some([3., 0., 4.])).unwrap();
+    for preserve in [true, false] {
+        let mut dst = route();
+        assert!(dst.append_path(&source, preserve, Some([1., 0., 0.])));
+        assert_eq!(dst.num_nodes(), 5);
+        assert_eq!(dst.path_length(0), 9.);
+        assert_eq!(dst.path_length(1), 6.);
+        assert_eq!(dst.num_segments(), if preserve { 4 } else { 3 });
+        assert_eq!(dst.interest_count(), 2);
+        let path = dst.current_path().unwrap();
+        assert_eq!(path.nodes[3].point, [3., 0., 4., 3.]);
+        assert_eq!(path.nodes[3].length, 1.);
+        assert_eq!(path.end_point(), Some([6., 0., 4.]));
+        assert_eq!(path.rotation, [0., 1., 0., 0.]);
+        assert_eq!(path.interests[1].segment, if preserve { 3 } else { 2 });
+        assert_eq!(dst.route.routing_words[1], 15f32.to_bits());
+        assert_eq!(dst.route.routing_words[2], 15f32.to_bits());
+    }
+}
+
+#[test]
+fn append_at_the_same_tip_skips_the_duplicate_node() {
+    let mut r = route();
+    let tail = r.continuation(Some([3., 0., 4.])).unwrap();
+    assert!(r.append_path(&tail, true, None));
+    assert_eq!(r.num_nodes(), 3);
+    assert_eq!(r.path_length(0), 6.);
+}
+
+#[test]
 fn editing_segment_groups_keeps_other_legs_and_existing_vertices() {
     let mut r = route();
     assert_eq!(r.edit_segment(Edit::Split(1)), 1);

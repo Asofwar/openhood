@@ -72,6 +72,35 @@ fn splice(
     Ok(())
 }
 
+pub(crate) fn append(handle: u32, other: u32, preserve: bool) -> bool {
+    let Ok(mut readers) = READERS.lock() else {
+        return false;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return false;
+    };
+    let Some(&slot) = reader.object_handles.get(&handle) else {
+        return false;
+    };
+    let Some(route) = at(reader, slot) else {
+        return false;
+    };
+    let guid = route.follower();
+    let plan = route.plan_state();
+    let Some(index) = plan.current_index() else {
+        return false;
+    };
+    let join = plan.subpaths[index].end_point();
+    let Some(source) = super::update_path(reader, other, |r| r.continuation(join)).flatten() else {
+        return false;
+    };
+    let position = reader.world.world_pose(guid).map(|p| p.position);
+    super::update_path(reader, handle, |r| {
+        r.append_path(&source, preserve, position)
+    })
+    .unwrap_or_default()
+}
+
 pub(crate) fn subdivide(handle: u32) {
     let Ok(mut readers) = READERS.lock() else {
         return;
