@@ -253,6 +253,26 @@ fn replace_sample(
     *samples = updated.into();
 }
 
+#[cfg(native_stubs)]
+impl super::SavedComponents {
+    pub(in crate::saved_native_reader) fn active_clip_samples(&self) -> Option<Vec<SimSampleV1>> {
+        let t = self.animation.as_ref()?;
+        let mut samples = t
+            .samples
+            .iter()
+            .filter(|s| {
+                t.occupied.contains(&s.priority)
+                    && t.playback.tracks.get(&s.priority).map_or(true, |track| {
+                        track.current.is_some() || track.random.is_some() || track.route.is_some()
+                    })
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        samples.sort_by_key(|s| s.priority);
+        Some(samples)
+    }
+}
+
 impl AnimationTracks {
     pub(super) fn has_live_pose(&self) -> bool {
         self.transform.is_some()

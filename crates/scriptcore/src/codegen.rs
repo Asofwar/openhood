@@ -662,6 +662,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.SACS", "SACS_GetActiveClipCountImpl") => (Scalar("i32"), &[Scalar("u64"), Pointer], "crate::saved_native_reader::sacs::clips::count(_arg0,_arg1)"),
+            ("ScriptCore.SACS", "SACS_GetActiveClipInfoImpl") => (Pointer, &[Pointer, Scalar("u32"), Pointer], "unsafe { crate::saved_native_reader::sacs::clips::info(_arg0,_arg1,_arg2) }"),
+            ("ScriptCore.SACS", "SACS_DestroyClipInfoHandleImpl") => (Void, &[Pointer], "crate::saved_native_reader::sacs::clips::destroy(_arg0)"),
             ("ScriptCore.SACS", "SACS_GetParamNameImpl") => (Pointer, &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::sacs::strings::name(_arg0,_arg1)"),
             ("ScriptCore.SACS", "SACS_GetParamStringImpl") => (Pointer, &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::sacs::strings::value(_arg0,_arg1)"),
             ("ScriptCore.SACS", "SACS_GetDebugStringImpl") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::sacs::strings::debug(_arg0)"),

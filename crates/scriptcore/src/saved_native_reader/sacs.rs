@@ -9,6 +9,9 @@ use crate::saved_sacs::{Bridge, Frame, SavedDriver};
 
 #[cfg(any(native_stubs, test))]
 pub(crate) mod acquire;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod clips;
 #[cfg_attr(native_stubs, allow(unsafe_code))]
 pub(crate) mod composite;
 #[cfg(native_stubs)]
