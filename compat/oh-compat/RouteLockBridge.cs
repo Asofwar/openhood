@@ -42,6 +42,12 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the routing callback.");
         }
 
+        internal static Delegate BindRouteMethod(uint id, System.Reflection.MethodInfo method)
+        {
+            return method == null ? null : Delegate.CreateDelegate(
+                id == 57 ? typeof(RouteListener) : typeof(PortalListener), method);
+        }
+
         /// <summary>Accepts the current invocation list for OnRoutingEvent and OnPortalLocked.</summary>
         public static bool TryRegisterRouteCallback(uint eventId, Delegate handler)
         {

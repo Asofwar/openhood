@@ -1,0 +1,40 @@
+//! World registrations live for the managed domain, including the period
+//! before a save reader exists. Never retain a pointer into a Mono string.
+use std::{ffi::c_void, sync::OnceLock};
+
+type Register = extern "system" fn(u32, u32, usize, usize);
+type Query = extern "system" fn(u32, u64, &mut i32) -> i32;
+static HANDLERS: OnceLock<(Register, Query)> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn oh_script_events_enable_v1(
+    register: Option<Register>,
+    query: Option<Query>,
+) -> i32 {
+    i32::from(
+        register
+            .zip(query)
+            .is_some_and(|handlers| HANDLERS.set(handlers).is_ok()),
+    )
+}
+
+pub(crate) fn method(id: u32, ty: *const u16, name: *const u16) {
+    if let Some((register, _)) = HANDLERS.get().filter(|_| id < 76) {
+        register(0, id, ty as usize, name as usize);
+    }
+}
+
+pub(crate) fn delegate(id: u32, callback: *mut c_void) {
+    if let Some((register, _)) = HANDLERS.get().filter(|_| id < 76) {
+        register(1, id, callback as usize, 0);
+    }
+}
+
+/// Managed queries may call back into the simulation. No reader or world
+/// lock may be held across this boundary.
+#[allow(dead_code)]
+pub(crate) fn depreciated_value(guid: u64) -> Option<i32> {
+    let (_, query) = HANDLERS.get()?;
+    let mut value = 0;
+    (query(48, guid, &mut value) == 1).then_some(value)
+}

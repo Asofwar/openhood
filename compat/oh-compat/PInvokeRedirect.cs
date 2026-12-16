@@ -495,6 +495,17 @@ namespace OpenHood.Compat
                                 method.Parameters[0].HasFieldMarshal = true;
                             }
                         }
+                        if (method.DeclaringType.FullName == "ScriptCore.World"
+                            && import.EntryPoint == "World_RegisterCallbackDelegateImpl"
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            var arg = method.Parameters.Count == 2 ? method.Parameters[1] : null;
+                            if (arg == null || arg.ParameterType.FullName != "System.Delegate"
+                                || arg.MarshalInfo == null || arg.MarshalInfo.NativeType != NativeType.IntF)
+                                throw new InvalidOperationException("Unexpected world event delegate.");
+                            arg.MarshalInfo = OpaqueMarshalInfo(module);
+                            arg.HasFieldMarshal = true;
+                        }
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)

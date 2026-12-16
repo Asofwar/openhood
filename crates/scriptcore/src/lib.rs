@@ -229,6 +229,9 @@ mod saved_world_routing;
 mod scene_ray;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
+mod script_events;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
 mod script_files;
 #[cfg(any(native_stubs, test))]
 #[allow(unsafe_code)]

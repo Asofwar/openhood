@@ -350,6 +350,7 @@ namespace OpenHood.Compat
             Stage("mount installed resources for managed lookups");
             ResourceBridge.Enable();
             SerializerBridge.Enable();
+            WorldEventBridge.Enable();
             Stage("bind script window events");
             UiEventBridge.Enable();
             SacsEventBridge.Enable();
@@ -451,11 +452,11 @@ namespace OpenHood.Compat
                 byte events = TakeNativeEvents();
                 if ((events & StartupComplete) != 0 && !startupSent)
                 {
-                    Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp");
+                    WorldEventBridge.Notify(0, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp"));
                     startupSent = true;
                 }
                 if ((events & EnterNotInWorld) != 0)
-                    Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld");
+                    WorldEventBridge.Notify(1, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld"));
             }
 
             if (!string.IsNullOrEmpty(selectedSave)
@@ -601,13 +602,13 @@ namespace OpenHood.Compat
             if (!scope.Activation.Notify(scope.Readiness, payload, producer,
                 count =>
                 {
-                    SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) }).Invoke(null, new object[] { count });
+                    WorldEventBridge.Notify(10, () => SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) }).Invoke(null, new object[] { count }), count);
                     CheckSavedActivationCallbacks(scope);
                     Stage("delivered original World.OnFinishedLoadingSaveGame (" + count + ")");
                 },
                 () =>
                 {
-                    SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes).Invoke(null, null);
+                    WorldEventBridge.Notify(7, () => SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes).Invoke(null, null));
                     CheckSavedActivationCallbacks(scope);
                     Stage("delivered original World.OnWorldLoadFinished");
                 }))
@@ -687,7 +688,7 @@ namespace OpenHood.Compat
                 Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
                 if (nativeReaderHandle != 0)
                 {
-                    Invoke(simInterface, "Sims3.SimIFace.World", "OnWorldLoadStarted");
+                    WorldEventBridge.Notify(5, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnWorldLoadStarted"));
                     PrepareSavedLots(simInterface, gameplay, globalGroup, savedLots, savedLotCount);
                     readiness.Block();
                     readiness.ObserveDeferredCatalogChanges(deferredCatalogChanges);
@@ -776,7 +777,7 @@ namespace OpenHood.Compat
             VerifyRegisteredLot(getLot, ulong.MaxValue, false);
             foreach (var lot in lots)
             {
-                lotAdded.Invoke(null, new object[] { lot.Key, lot.Value });
+                WorldEventBridge.Notify(13, () => lotAdded.Invoke(null, new object[] { lot.Key, lot.Value }), lot.Key, lot.Value);
                 VerifyRegisteredLot(getLot, lot.Key, lot.Value);
             }
             ManagedTaskBridge.CheckFailures();

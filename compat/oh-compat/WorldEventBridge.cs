@@ -1,0 +1,119 @@
+using System;
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+namespace OpenHood.Compat
+{
+    internal static class WorldEventBridge
+    {
+        private sealed class Binding
+        {
+            internal string TypeName, MethodName;
+            internal Delegate Handler;
+
+            internal MethodInfo Resolve()
+            {
+                if (string.IsNullOrEmpty(TypeName) || string.IsNullOrEmpty(MethodName)) return null;
+                int sep = TypeName.IndexOf(',');
+                string fullName = sep < 0 ? TypeName : TypeName.Substring(0, sep).Trim();
+                string owner = sep < 0 ? null : TypeName.Substring(sep + 1).Split(',')[0].Trim();
+                foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (!string.IsNullOrEmpty(owner) && assembly.GetName().Name != owner) continue;
+                    Type type = assembly.GetType(fullName, false);
+                    if (type != null)
+                        return type.GetMethod(MethodName, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                }
+                return null;
+            }
+        }
+
+        private static readonly Binding[] world = new Binding[76];
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void RegisterEvent(uint operation, uint id, IntPtr a, IntPtr b);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int QueryEvent(uint id, ulong guid, out int result);
+        private static readonly RegisterEvent register = Register;
+        private static readonly QueryEvent query = Query;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_script_events_enable_v1", ExactSpelling = true)]
+        private static extern int EnableNative(IntPtr apply, IntPtr read);
+
+        internal static void Enable()
+        {
+            if (EnableNative(Marshal.GetFunctionPointerForDelegate(register), Marshal.GetFunctionPointerForDelegate(query)) != 1)
+                throw new InvalidOperationException("Unable to bind world events.");
+        }
+
+        // Replace a snapshot. Script code may register or remove handlers
+        // from inside the notification currently being delivered.
+        private static void Register(uint operation, uint id, IntPtr a, IntPtr b)
+        {
+            try
+            {
+                if (operation > 1 || id >= world.Length) return;
+                lock (world)
+                {
+                    var binding = world[id] ?? new Binding();
+                    var next = operation == 0
+                        ? new Binding { TypeName = Marshal.PtrToStringUni(a), MethodName = Marshal.PtrToStringUni(b),
+                            Handler = binding.Handler }
+                        : new Binding { TypeName = binding.TypeName, MethodName = binding.MethodName,
+                            Handler = (Delegate)OpaqueReferenceMarshaler.GetInstance(string.Empty).MarshalNativeToManaged(a) };
+                    if (id == 57 || id == 59)
+                    {
+                        Delegate callback = next.Handler;
+                        if (callback == null)
+                            callback = RouteLockBridge.BindRouteMethod(id, next.Resolve());
+                        RouteLockBridge.TryRegisterRouteCallback(id, callback);
+                    }
+                    world[id] = next;
+                }
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("World event registration failed. " + error.Message);
+            }
+        }
+
+        private static bool Invoke(uint id, object[] args, out object result)
+        {
+            result = null;
+            Binding slot;
+            lock (world) slot = id < world.Length ? world[id] : null;
+            if (slot == null) return false;
+            if (slot.Handler != null)
+                result = slot.Handler.DynamicInvoke(args);
+            else
+            {
+                MethodInfo method = slot.Resolve();
+                if (method != null) result = method.Invoke(null, args);
+            }
+            return true;
+        }
+
+        internal static void Notify(uint id, Action original, params object[] args)
+        {
+            object result;
+            if (!Invoke(id, args, out result)) original();
+        }
+
+        private static int Query(uint id, ulong guid, out int result)
+        {
+            result = 0;
+            try
+            {
+                object value;
+                if (!Invoke(id, new object[] { guid }, out value) || !(value is int)) return 0;
+                result = (int)value;
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("World query failed. " + error.Message);
+                return 0;
+            }
+        }
+    }
+}

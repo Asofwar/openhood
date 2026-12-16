@@ -37,7 +37,7 @@ $shim = Join-Path $shimOut 'oh-compat.dll'
 $test = Join-Path $shimOut 'oh-compat-tests.exe'
 $sources = @(
     'AssemblyRewriter.cs', 'MemoryAssemblyResolver.cs', 'PriorityQueue.cs',
-    'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'SerializerBridge.cs', 'NativeProbe.cs',
+    'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'SerializerBridge.cs', 'WorldEventBridge.cs', 'NativeProbe.cs',
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs', 'UiEventBridge.cs',
     'CameraFollowBridge.cs', 'PhotoBridge.cs', 'SacsEventBridge.cs', 'AnimationPlaybackBridge.cs', 'CasModelBridge.cs',
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
