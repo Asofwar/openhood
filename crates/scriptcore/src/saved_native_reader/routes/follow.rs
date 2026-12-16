@@ -15,6 +15,7 @@ const EPSILON: f32 = 1.0 / 65536.0;
 
 mod advance;
 mod companions;
+pub(crate) mod lists;
 mod motion;
 mod placement;
 
@@ -512,6 +513,7 @@ fn update_path<T>(
     // Queries share the controller's preferred edge at a turn. A controller
     // holding a previous plan must retain its own list and cursor.
     let current = route.plan_state();
+    let before = (!current.shared_paths.is_empty()).then(|| Arc::clone(&current.subpaths));
     let active = reader
         .routes
         .followers
@@ -527,6 +529,10 @@ fn update_path<T>(
             .copied()
             .unwrap_or_default()
             .cursor;
+    }
+    if let Some(previous) = before.filter(|old| !Arc::ptr_eq(old, &route.plan_state().subpaths)) {
+        let changed = route.plan_state().clone();
+        lists::share_edits(reader, &changed, &previous);
     }
     Some(result)
 }

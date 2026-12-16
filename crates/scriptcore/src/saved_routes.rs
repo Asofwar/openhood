@@ -10,6 +10,8 @@ use crate::route_plan::{FollowerPose, ReplanRoute, RouteSearch, Unsupported};
 mod create;
 mod follower;
 #[cfg(native_stubs)]
+pub(crate) mod lists;
+#[cfg(native_stubs)]
 pub(crate) mod paths;
 #[cfg(native_stubs)]
 pub(crate) mod progress;

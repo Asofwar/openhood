@@ -76,6 +76,7 @@ impl SavedRoute {
         self.plan.subpaths = Arc::default();
         self.plan.following = None;
         self.plan.progress.clear();
+        self.plan.shared_paths.clear();
     }
 
     /// A route slot cannot also be a saved goal. Use it as the lookup key of a
@@ -98,7 +99,6 @@ impl SavedRoute {
         self.goal = Some(Arc::clone(goal));
     }
 
-    #[cfg(test)]
     pub(crate) fn script_goal(&self) -> Option<&RouteGoal> {
         self.goal.as_deref()
     }
