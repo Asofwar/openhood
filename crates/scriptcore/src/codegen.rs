@@ -267,6 +267,17 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteEvent", "RouteEvent_CreateRouteEvent") => (Scalar("u32"), &[], "crate::saved_native_reader::route_events::create()"),
+            ("ScriptCore.RouteEvent", "RouteEvent_DestroyRouteEvent") => (Void, &[Scalar("u32")], "crate::saved_native_reader::route_events::destroy(_arg0);"),
+            ("ScriptCore.RouteEvent", "RouteEvent_GetRouteEventType") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::route_events::lookup(_arg0).map(|e| u32::from(e.kind)).unwrap_or_default()"),
+            ("ScriptCore.RouteEvent", "RouteEvent_GetRouteEventDistanceRemaining") => (Scalar("f32"), &[Scalar("u32")], "crate::saved_native_reader::route_events::lookup(_arg0).map(|e| e.remaining).unwrap_or_default()"),
+            ("ScriptCore.RouteEvent", "RouteEvent_GetRouteEventDistanceTravelled") => (Scalar("f32"), &[Scalar("u32")], "crate::saved_native_reader::route_events::lookup(_arg0).map(|e| e.travelled).unwrap_or_default()"),
+            ("ScriptCore.RouteEvent", "RouteEvent_GetObjectID") => (Scalar("u64"), &[Scalar("u32")], "crate::saved_native_reader::route_events::lookup(_arg0).map(|e| e.object).unwrap_or_default()"),
+            ("ScriptCore.RouteEvent", "RouteEvent_GetData") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::route_events::lookup(_arg0).map(|e| e.data[0]).unwrap_or_default()"),
+            ("ScriptCore.RouteEvent", "RouteEvent_GetData2") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::route_events::lookup(_arg0).map(|e| e.data[1]).unwrap_or_default()"),
+            ("ScriptCore.RouteEvent", "RouteEvent_GetRouteEventPosition") => (Scalar("u32"), &[Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::route_event_bridge::write_coordinates(crate::saved_native_reader::route_events::lookup(_arg0).map(|e| e.position), [_arg1, _arg2, _arg3]) }"),
+            ("ScriptCore.RouteEvent", "RouteEvent_GetRouteEventSource") => (Scalar("u32"), &[Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::route_event_bridge::write_coordinates(crate::saved_native_reader::route_events::lookup(_arg0).map(|e| e.source), [_arg1, _arg2, _arg3]) }"),
+            ("ScriptCore.RouteEvent", "RouteEvent_GetRouteEventDirection") => (Scalar("u32"), &[Scalar("u32"), Pointer, Pointer, Pointer], "unsafe { crate::route_event_bridge::write_coordinates(crate::saved_native_reader::route_events::lookup(_arg0).map(|e| e.direction), [_arg1, _arg2, _arg3]) }"),
             ("ScriptCore.StreamHost", "StreamHost_WriteStringUTF8") => (Scalar("i32"), &[Scalar("u32"), AbiKind::BString], "unsafe { crate::save_stream_bridge::write_string(_arg0, _arg1) }"),
             ("ScriptCore.StreamHost", "StreamHost_WriteCharUTF8") => (Scalar("i32"), &[Scalar("u32"), Scalar("u16")], "crate::save_stream::utf8::write_one(_arg0, _arg1)"),
             ("ScriptCore.StreamHost", "StreamHost_ReadCharArrayUTF8") => (Scalar("i32"), &[Scalar("u32"), Pointer, Scalar("i32"), Scalar("i32")], "unsafe { crate::save_stream_bridge::buffers::read_chars(_arg0, _arg1, _arg2, _arg3) }"),

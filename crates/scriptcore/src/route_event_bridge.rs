@@ -31,15 +31,34 @@ pub extern "system" fn oh_save_enable_route_event(callback: Option<Callback>) ->
 
 use crate::route_plan::Unsupported;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Event {
     pub(crate) follower: u64,
-    pub(crate) kind: u32,
+    pub(crate) kind: u16,
+    pub(crate) object: u64,
+    pub(crate) source: [f32; 3],
     pub(crate) position: [f32; 3],
     pub(crate) direction: [f32; 3],
     pub(crate) travelled: f32,
     pub(crate) remaining: f32,
     pub(crate) data: [u32; 2],
+}
+
+/// # Safety
+/// Each non-null destination must accept a float. Managed byrefs may alias.
+pub(crate) unsafe fn write_coordinates(
+    value: Option<[f32; 3]>,
+    out: [*mut core::ffi::c_void; 3],
+) -> u32 {
+    let Some(value) = value else { return 0 };
+    if out.iter().any(|p| p.is_null()) {
+        return 0;
+    }
+    for (ptr, coordinate) in out.into_iter().zip(value) {
+        // SAFETY: the caller supplies three writable outputs, written in XYZ order.
+        unsafe { ptr.cast::<f32>().write_unaligned(coordinate) };
+    }
+    1
 }
 
 impl Event {
@@ -51,17 +70,17 @@ impl Event {
         let [x, y, z] = self.position;
         let [dx, dy, dz] = self.direction;
         let [first, second] = self.data;
-        // These notices have no separate source object or source point.
+        let [sx, sy, sz] = self.source;
         let status = callback.ok_or(Unsupported)?(
             self.follower,
-            0,
-            self.kind,
+            self.object,
+            u32::from(self.kind),
             x,
             y,
             z,
-            0.,
-            0.,
-            0.,
+            sx,
+            sy,
+            sz,
             dx,
             dy,
             dz,
@@ -81,6 +100,19 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_and_aliased_event_vectors_follow_the_output_contract() {
+        let mut out = 19.5_f32;
+        let ptr = std::ptr::addr_of_mut!(out).cast();
+        // SAFETY: all three writes target the same live float in sequence.
+        unsafe {
+            assert_eq!(write_coordinates(None, [ptr; 3]), 0);
+            assert_eq!(out, 19.5);
+            assert_eq!(write_coordinates(Some([5., 6., 7.]), [ptr; 3]), 1);
+            assert_eq!(out, 7.);
+        }
+    }
 
     #[test]
     fn registration_rejects_an_empty_delegate_without_consuming_the_slot() {
@@ -121,6 +153,8 @@ mod tests {
         }
         let mut e = Event {
             follower: u64::MAX,
+            source: [0.; 3],
+            object: 0,
             kind: 4,
             position: [1., 2., 3.],
             direction: [-1., 0., 0.],
