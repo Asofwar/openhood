@@ -10,6 +10,8 @@ use oh_formats::{
 use super::{query, resource, Lot, LotView};
 use crate::{route_search::world_lot::LotPoint, save_handles::WALL_QUERY_GRAPH_GROUP};
 
+pub(crate) mod coverage;
+
 pub(crate) fn height_data(load: bool, flag: bool) {
     let Ok(mut readers) = super::READERS.lock() else {
         return;

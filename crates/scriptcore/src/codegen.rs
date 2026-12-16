@@ -750,6 +750,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_GetPercentageOfWallsCoveredImpl") => (Scalar("f32"), &[Scalar("u64"), Scalar("i32"), Scalar("i32")], "crate::saved_native_reader::rooms::build::coverage::ratio(_arg0, _arg1, _arg2)"),
             ("ScriptCore.World", "World_FindPlacesOnShoreline") => (Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Scalar("i8"), Pointer, Pointer], "unsafe { crate::saved_native_reader::shore_places::arrays(_arg0, _arg1, _arg2, Some(_arg3 != 0), _arg4, _arg5) }"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateHouseholdThumbnail") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "crate::thumbnail_manager::snapshots::household(_arg0,_arg1,_arg2,_arg3)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateLotThumbnails") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "crate::thumbnail_manager::snapshots::lots(_arg0,_arg1,_arg2,None,_arg3)"),

@@ -108,6 +108,10 @@ impl Reader<'_> {
 /// Reads the wall version and, from version 2, the reference table header.
 /// The build product follows with its common product block.
 pub fn parse(bytes: &[u8]) -> Result<CatalogWall, Error> {
+    Ok(structural(bytes)?.0)
+}
+
+fn structural(bytes: &[u8]) -> Result<(CatalogWall, Reader<'_>), Error> {
     let mut r = Reader { bytes };
     let version = r.u32()?;
     if version >= 2 && r.u32()? == 0 {
@@ -126,15 +130,54 @@ pub fn parse(bytes: &[u8]) -> Result<CatalogWall, Error> {
     }
     let shape = r.u32()?;
     let tail = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
-    Ok(CatalogWall {
-        version,
-        name,
-        kind,
-        field_8c,
-        flags,
-        shape,
-        tail,
-    })
+    Ok((
+        CatalogWall {
+            version,
+            name,
+            kind,
+            field_8c,
+            flags,
+            shape,
+            tail,
+        },
+        r,
+    ))
+}
+
+/// Get the original wall finish. Product data may have further fields
+/// before the reference table, so use the header offset to locate it.
+pub fn default_finish(bytes: &[u8]) -> Result<Option<oh_dbpf::Tgi>, Error> {
+    let (wall, mut body) = structural(bytes)?;
+    let mut record = if wall.version >= 2 {
+        let index = body.u32()?;
+        if index == u32::MAX {
+            return Ok(None);
+        }
+        let mut header = Reader { bytes: &bytes[4..] };
+        let offset = (header.u32()? as usize)
+            .checked_add(8)
+            .ok_or(Error::Truncated)?;
+        let size = header.u32()? as usize;
+        let mut table = Reader {
+            bytes: bytes
+                .get(offset..)
+                .and_then(|b| b.get(..size))
+                .ok_or(Error::Truncated)?,
+        };
+        let count = table.u32()?;
+        if index >= count || (count as usize).checked_mul(16) != Some(table.bytes.len()) {
+            return Err(Error::NoReferences);
+        }
+        table.skip(index as usize * 16)?;
+        table
+    } else {
+        body
+    };
+    Ok(Some(oh_dbpf::Tgi {
+        type_id: record.u32()?,
+        group: record.u32()?,
+        instance: u64::from_le_bytes(record.take()?),
+    }))
 }
 
 fn common_product(r: &mut Reader<'_>) -> Result<String, Error> {
@@ -300,6 +343,31 @@ mod tests {
             b.extend(v.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn default_finish_selects_the_referenced_entry_and_checks_the_table() {
+        let mut bytes = wall(2, 12);
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        let offset = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&offset.to_le_bytes());
+        bytes[8..12].copy_from_slice(&36u32.to_le_bytes());
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend([0; 16]);
+        bytes.extend(FINISH_TYPE.to_le_bytes());
+        bytes.extend(7u32.to_le_bytes());
+        bytes.extend(91u64.to_le_bytes());
+        assert_eq!(
+            default_finish(&bytes),
+            Ok(Some(oh_dbpf::Tgi {
+                type_id: FINISH_TYPE,
+                group: 7,
+                instance: 91
+            }))
+        );
+        bytes.pop();
+        assert_eq!(default_finish(&bytes), Err(Error::Truncated));
     }
 
     #[test]
