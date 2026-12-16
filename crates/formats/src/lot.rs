@@ -87,6 +87,8 @@ pub struct Description<'a> {
     pub subtype: Option<u32>,
     /// The lot's Beautiful Vista value, stored independently of its price.
     pub beautiful_vista: f32,
+    /// Property adjustment before truncation in the final furnished total.
+    pub additional_property_value: f32,
     /// Whether build and buy modes are allowed on the lot (true before version 34).
     pub build_buy_enabled: bool,
     pub houseboat: bool,
@@ -149,7 +151,8 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         None
     };
     let beautiful_vista = f32::from_bits(reader.word()?);
-    reader.skip(8)?;
+    let additional_property_value = f32::from_bits(reader.word()?);
+    reader.skip(4)?;
     let tail = reader.remaining();
     let mut flags = Reader::new(tail, "LDES lot flags");
     let build_buy_enabled = version < 34 || flags.take(1)?[0] != 0;
@@ -173,6 +176,7 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         class,
         subtype,
         beautiful_vista,
+        additional_property_value,
         build_buy_enabled,
         houseboat,
         text_ids,

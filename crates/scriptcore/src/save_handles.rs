@@ -1652,6 +1652,8 @@ pub(super) struct LotKind {
     pub(super) class: u32,
     pub(super) subtype: u32,
     pub(super) beautiful_vista: f32,
+    pub(super) dimensions: [u32; 2],
+    pub(super) additional_property_value: f32,
     pub(super) build_buy_enabled: bool,
     pub(super) houseboat: bool,
 }
@@ -1693,6 +1695,8 @@ pub(super) fn lot_kind(package: &oh_dbpf::Package, lot_id: u64) -> Result<LotKin
         class: desc.class,
         subtype: desc.subtype.unwrap_or(0),
         beautiful_vista: desc.beautiful_vista,
+        dimensions: desc.dimensions,
+        additional_property_value: desc.additional_property_value,
         build_buy_enabled: desc.build_buy_enabled,
         houseboat: desc.houseboat,
     })

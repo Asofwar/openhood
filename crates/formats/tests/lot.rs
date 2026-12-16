@@ -113,6 +113,7 @@ fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
         assert_eq!(lot.class, 1);
         assert_eq!(lot.subtype, (version >= 35).then_some(9));
         assert_eq!(lot.beautiful_vista, 7.25);
+        assert_eq!(lot.additional_property_value, 0.75);
         assert_eq!(lot.build_buy_enabled, version < 34);
         assert_eq!(lot.houseboat, version >= 62);
         assert!(lot.tail.ends_with(&[7, 8]));

@@ -775,14 +775,11 @@ pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<Vec<u16>> {
 
 /// The native query returns the stored float directly, or zero for an unknown lot.
 pub(crate) fn lot_beautiful_vista(lot: u64) -> f32 {
-    match known_lot_value(lot, crate::save_handles::lot_kind) {
-        Some(Some(kind)) => kind.beautiful_vista,
-        None => 0.0,
-        Some(None) => {
-            record_unimplemented("World_GetLotBeautifulVistaBuf");
-            0.0
-        }
-    }
+    super::lot_state::kind(lot, "World_GetLotBeautifulVistaBuf", |kind| {
+        kind.beautiful_vista
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 /// Which descriptor value a lot query returns.
@@ -1007,7 +1004,8 @@ mod tests {
         {
             let id = entry.tgi.instance;
             let data = package.read(entry)?;
-            let expected = lot::parse_description(&data)?.beautiful_vista;
+            let description = lot::parse_description(&data)?;
+            let expected = description.beautiful_vista;
             READERS
                 .lock()
                 .unwrap()
@@ -1017,6 +1015,10 @@ mod tests {
                 .lot_ids
                 .insert(id);
             assert_eq!(lot_beautiful_vista(id), expected);
+            assert_eq!(
+                super::super::lot_state::additional(id).to_bits(),
+                description.additional_property_value.to_bits()
+            );
             positive |= expected > 0.0;
         }
         assert!(positive);

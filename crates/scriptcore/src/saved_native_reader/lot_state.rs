@@ -2,6 +2,8 @@
 use super::READERS;
 use crate::save_handles::LotKind;
 
+pub(crate) mod land;
+
 #[derive(Default)]
 pub(super) struct Lot {
     dark: bool,
@@ -109,12 +111,20 @@ fn with_kind<T>(
     )))
 }
 
-pub(super) fn kind(
+pub(super) fn kind<T>(
     id: u64,
     entry: &'static str,
-    get: impl FnOnce(&LotKind) -> u32,
-) -> Option<Option<u32>> {
+    get: impl FnOnce(&LotKind) -> T,
+) -> Option<Option<T>> {
     with_kind(id, entry, |kind, _, _| get(kind))
+}
+
+pub(crate) fn additional(id: u64) -> f32 {
+    kind(id, "World_GetLotAdditionalPropertyValue", |k| {
+        k.additional_property_value
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 fn classify(kind: &mut LotKind, class: u32) {
@@ -171,6 +181,8 @@ mod tests {
             class: 0,
             subtype: 4,
             beautiful_vista: 3.0,
+            dimensions: [12, 24],
+            additional_property_value: -1.125,
             build_buy_enabled: false,
             houseboat: true,
         };

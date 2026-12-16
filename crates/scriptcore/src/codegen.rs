@@ -300,6 +300,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_GetLotAdditionalPropertyValue") => (Scalar("f32"), &[Scalar("u64")], "crate::saved_native_reader::lot_state::additional(_arg0)"),
+            ("ScriptCore.World", "World_GetEmptyLotWorth") => (Scalar("i32"), &[Scalar("u64")], "crate::saved_native_reader::lot_state::land::worth(_arg0)"),
             ("ScriptCore.World", "World_GetLotAddress") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::Address)"),
             ("ScriptCore.World", "World_GetLotDescription") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::Description)"),
             ("ScriptCore.World", "World_GetLotDescriptionKey") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::component_queries::lot_text_string(_arg0, crate::saved_native_reader::component_queries::LotText::DescriptionKey)"),
