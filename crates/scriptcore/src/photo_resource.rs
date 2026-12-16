@@ -13,7 +13,17 @@ const SIDE: usize = 512;
 const GROUP: u32 = 0x0269_d005;
 
 pub(crate) fn is_photo(key: &Tgi) -> bool {
-    key.type_id == types::DDS && key.group == GROUP
+    key.type_id == types::DDS
+        && matches!(
+            key.group,
+            GROUP
+                | 0x0272_2299
+                | 0x0276_a838
+                | 0x024b_9fca
+                | 0x0e99_28a8
+                | 0x0233_c64c
+                | 0x02bd_69a0
+        )
 }
 
 /// World_DeleteTravelDBResource accepts a managed key and returns a one-byte boolean.
@@ -70,48 +80,57 @@ fn encode(rgba: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn encode_image(rgba: &[u8], [width, height]: [usize; 2]) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        matches!(width, 256 | 512) && matches!(height, 256 | 512),
+        "invalid scene picture dimensions"
+    );
+    encode_bc1(rgba, [width as u32, height as u32])
+}
+
+/// Encode the same texture format for the size selected by ThumbnailManager.
+pub(crate) fn encode_bc1(rgba: &[u8], [width, height]: [u32; 2]) -> Result<Vec<u8>> {
     ensure!(
-        matches!(width, 256 | 512)
-            && matches!(height, 256 | 512)
-            && rgba.len() == width * height * 4,
-        "invalid scene picture"
+        (1..=512).contains(&width)
+            && (1..=512).contains(&height)
+            && rgba.len() == (width * height * 4) as usize,
+        "invalid photo texture size"
     );
     let levels = width.max(height).ilog2() + 1;
     let mut header = [0u32; 32];
     header[0] = u32::from_le_bytes(*b"DDS ");
     header[1] = 124;
     header[2] = 0x000a_1007; // Required fields, linear size and mip count
-    header[3] = height as u32;
-    header[4] = width as u32;
-    header[5] = (width * height / 2) as u32;
+    header[3] = height;
+    header[4] = width;
+    header[5] = width.div_ceil(4) * height.div_ceil(4) * 8;
     header[6] = 1;
     header[7] = levels;
     header[19] = 32;
     header[20] = 4; // DDPF_FOURCC
     header[21] = u32::from_le_bytes(*b"DXT1");
     header[27] = 0x0040_1000; // DDSCAPS_TEXTURE | DDSCAPS_MIPMAP
-    let mut result = Vec::with_capacity(128 + width * height * 2 / 3 + 32);
+    let mut result = Vec::with_capacity(128 + (width * height) as usize * 2 / 3 + 16);
     for word in header {
         result.extend(word.to_le_bytes());
     }
     let mut pixels = rgba.to_vec();
     for level in 0..levels {
-        let w = (width >> level).max(1);
-        let h = (height >> level).max(1);
-        for y in (0..h).step_by(4) {
-            for x in (0..w).step_by(4) {
+        let width = (width >> level).max(1) as usize;
+        let height = (height >> level).max(1) as usize;
+        for y in (0..height).step_by(4) {
+            for x in (0..width).step_by(4) {
                 // Partial blocks repeat the last column and row of the image.
                 let colors = std::array::from_fn(|i| {
-                    let u = (x + i % 4).min(w - 1);
-                    let v = (y + i / 4).min(h - 1);
-                    let from = (v * w + u) * 4;
+                    let u = (x + i % 4).min(width - 1);
+                    let v = (y + i / 4).min(height - 1);
+                    let from = (v * width + u) * 4;
                     [pixels[from], pixels[from + 1], pixels[from + 2]]
                 });
                 result.extend(bc1::block(colors));
             }
         }
         if level + 1 < levels {
-            reduce(&mut pixels, w, h);
+            reduce(&mut pixels, width, height);
         }
     }
     Ok(result)
@@ -120,19 +139,19 @@ fn encode_image(rgba: &[u8], [width, height]: [usize; 2]) -> Result<Vec<u8>> {
 /// Reduce in place. Round up horizontal pairs before averaging vertically.
 fn reduce(pixels: &mut [u8], width: usize, height: usize) {
     let average = |a: u8, b: u8| (u16::from(a) + u16::from(b)).div_ceil(2) as u8;
-    let w = (width / 2).max(1);
-    let dx = usize::from(width > 1) * 4;
-    let dy = usize::from(height > 1) * 4 * width;
+    let next_width = (width / 2).max(1);
+    let right = usize::from(width > 1) * 4;
+    let below = usize::from(height > 1) * 4 * width;
     for y in 0..(height / 2).max(1) {
-        for x in 0..w {
+        for x in 0..next_width {
             let offset = (y * width + x) * 8;
-            let output = (y * w + x) * 4;
+            let output = (y * next_width + x) * 4;
             for channel in 0..3 {
                 let first = offset + channel;
-                let second = first + dy;
+                let second = first + below;
                 pixels[output + channel] = average(
-                    average(pixels[first], pixels[first + dx]),
-                    average(pixels[second], pixels[second + dx]),
+                    average(pixels[first], pixels[first + right]),
+                    average(pixels[second], pixels[second + right]),
                 );
             }
         }

@@ -2781,7 +2781,7 @@ pub(crate) unsafe fn grid_generic_from(
 }
 
 /// Image types with dedicated readers. The lookup ignores the two low bits.
-const READER_IMAGE_TYPES: [u32; 24] = [
+const READER_IMAGE_TYPES: [u32; 27] = [
     0x0580_a2b4,
     0x0589_dc44,
     0x0580_a2cc,
@@ -2806,6 +2806,9 @@ const READER_IMAGE_TYPES: [u32; 24] = [
     0xdc0f_b990,
     0x85aa_4520,
     0x7461_adb0,
+    0x56fe_4680,
+    0x0e99_21f0,
+    0x7aed_2fc0,
 ];
 /// The UI image factory accepts DDS, PNG, JPEG and TGA.
 const FACTORY_IMAGE_TYPES: [u32; 4] = [0x00b2_d882, 0x2f7d_0004, 0x2f7d_0002, 0x2f7d_0006];

@@ -9,6 +9,9 @@ use oh_formats::{saved_outfits, types};
 
 use crate::{sky_time::SkyTimes, world_name::WorldIdentity};
 
+#[cfg(native_stubs)]
+pub(crate) mod pictures;
+
 #[derive(Clone)]
 enum Resource {
     Bytes(Arc<[u8]>),

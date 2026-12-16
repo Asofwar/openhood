@@ -46,6 +46,9 @@ unsafe extern "system" fn visit(
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: capture lends this Scene to a synchronous producer only.
         let scene = unsafe { context.cast::<Scene>().as_ref() }?;
+        if scene.models.is_empty() {
+            return Some(0);
+        }
         let vfs = crate::resources::player_vfs().ok()?;
         for (i, model) in scene.models.iter().enumerate() {
             let rig = scene
@@ -87,7 +90,7 @@ unsafe extern "system" fn visit(
     }))
     .ok()
     .flatten()
-    .unwrap_or_default()
+    .unwrap_or(-1)
 }
 
 pub(super) struct Frame {
@@ -97,7 +100,7 @@ pub(super) struct Frame {
 
 pub(super) fn capture(scene: &Scene, extent: [u32; 2], kind: u32) -> Option<Frame> {
     let count = scene.models.len();
-    if count == 0
+    if (count == 0 && (kind != 1 || scene.object_model.is_none()))
         || extent.iter().any(|n| !(1..=512).contains(n))
         || (!scene.poses.is_empty() && scene.poses.len() < count)
         || (!scene.rigs.is_empty() && scene.rigs.len() < count)
@@ -105,46 +108,46 @@ pub(super) fn capture(scene: &Scene, extent: [u32; 2], kind: u32) -> Option<Fram
     {
         return None;
     }
-    let operation = || {
-        let guard = PRODUCER.read().ok()?;
-        let produce = (*guard)?;
-        let request = GroupPortraitV1 {
-            kind,
-            camera: scene.camera.unwrap_or_default(),
-            extent,
-            backdrop: scene.object_model.map(Into::into).unwrap_or_default(),
-            placement: placement(scene, count),
-            context: std::ptr::from_ref(scene).cast(),
-            visit,
-        };
-        let mut pixels = vec![0; (extent[0] * extent[1] * 4) as usize];
-        let mut png = vec![0; pixels.len() * 2 + 65536];
-        // SAFETY: Both outputs are disjoint. The scene and registration read
-        // guard remain live through model capture, rendering and encoding.
-        let written = unsafe {
-            produce(
-                &request,
-                pixels.as_mut_ptr(),
-                pixels.len(),
-                png.as_mut_ptr(),
-                png.len(),
-            )
-        };
-        if !(1..=png.len()).contains(&written) {
-            return None;
-        }
-        png.truncate(written);
-        Some(Frame { pixels, png })
+    let guard = PRODUCER.read().ok()?;
+    let produce = (*guard)?;
+    let request = GroupPortraitV1 {
+        kind,
+        camera: scene.camera.unwrap_or_default(),
+        extent,
+        backdrop: scene.object_model.map(Into::into).unwrap_or_default(),
+        geometry_id: scene.geometry_id,
+        material_id: scene.material_id,
+        placement: placement(scene, count),
+        context: std::ptr::from_ref(scene).cast(),
+        visit,
     };
+    let mut pixels = vec![0; (extent[0] * extent[1] * 4) as usize];
+    let mut png = vec![0; pixels.len() * 2 + 65536];
+    // SAFETY: Both outputs are disjoint. The scene and registration read
+    // guard remain live through model capture, rendering and encoding.
+    let written = unsafe {
+        produce(
+            &request,
+            pixels.as_mut_ptr(),
+            pixels.len(),
+            png.as_mut_ptr(),
+            png.len(),
+        )
+    };
+    if !(1..=png.len()).contains(&written) {
+        return None;
+    }
+    png.truncate(written);
+    Some(Frame { pixels, png })
+}
+
+pub(crate) fn render(scene: &Scene, extent: [u32; 2], kind: u32) -> Option<Vec<u8>> {
+    let operation = || capture(scene, extent, kind).map(|frame| frame.png);
     if tasks::oh_task_current() != 0 {
         tasks::external(operation)?
     } else {
         operation()
     }
-}
-
-pub(crate) fn render(scene: &Scene, extent: [u32; 2], kind: u32) -> Option<Vec<u8>> {
-    capture(scene, extent, kind).map(|frame| frame.png)
 }
 
 #[cfg(test)]

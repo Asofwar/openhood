@@ -750,6 +750,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GeneratePhotoBoothPicture") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "{ crate::thumbnail_manager::pictures::Picture::Booth.generate(_arg0, _arg1, _arg2, _arg3); }"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GeneratePromPicture") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "{ crate::thumbnail_manager::pictures::Picture::Prom.generate(_arg0, _arg1, _arg2, _arg3); }"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateSculpture") => (Scalar("i8"), &[AbiKind::Aggregate(16), Pointer], "crate::thumbnail_manager::pictures::sculpture(_arg0.0, _arg1)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateSelfPhotoPicture") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "{ crate::thumbnail_manager::pictures::Picture::SelfPhoto.generate(_arg0, _arg1, _arg2, _arg3); }"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateServoBotArenaPicture") => (Scalar("i8"), &[Scalar("u64"), Scalar("u32"), Pointer], "crate::thumbnail_manager::pictures::Picture::Arena.generate(_arg0, 0, _arg1, _arg2)"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateThumbnailForSimsUsingObject") => (Void, &[Scalar("u64"), Scalar("u32"), Pointer], "{ crate::thumbnail_manager::pictures::Picture::Object.generate(_arg0, 0, _arg1, _arg2); }"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_StitchPhotoboothPictures") => (Void, &[AbiKind::Aggregate(16), AbiKind::Aggregate(16), AbiKind::Aggregate(16), AbiKind::Aggregate(16), Scalar("u32"), Pointer], "crate::thumbnail_manager::pictures::stitch([_arg0.0, _arg1.0, _arg2.0, _arg3.0], _arg4, _arg5)"),
             ("ScriptCore.UIManager", "UIManager_ToggleDebugLayoutNamesVisibleImpl") => (Void, &[], "crate::windows::debug_layout::toggle();"),
             ("ScriptCore.UIManager", "UIManager_FrameDrawableGenericImpl") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::windows::frame_border::access(_arg0, _arg1, _arg2, _arg3)"),
             ("ScriptCore.CASUtils", "CASUtils_BuildSimForTCCImpl") => (Void, &[Scalar("u32")], "crate::resources::tcc::build(_arg0);"),
