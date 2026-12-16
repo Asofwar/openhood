@@ -10,6 +10,9 @@ use quick_xml::{Reader, XmlVersion};
 
 use super::{Node, Property};
 
+mod tattoo;
+pub use tattoo::TattooPreset;
+
 const FNV_PRIME: u32 = 0x0100_0193;
 const NULL_KEY: Tgi = Tgi {
     type_id: 0,
@@ -72,7 +75,7 @@ pub fn material_value_words<const N: usize>(xml: &str, keys: [&str; N]) -> [Opti
             .iter()
             .filter(|value| value.name == key)
             .min_by_key(|value| value.order)
-            .and_then(|value| value.word)
+            .and_then(Value::word)
     })
 }
 
@@ -137,7 +140,7 @@ fn replace_colors<'a, const N: usize>(
             .min_by_key(|(_, v)| v.order);
         if !changed
             && first
-                .and_then(|(_, v)| v.word)
+                .and_then(|(_, v)| v.word())
                 .map_or(target != ColorTarget::Required, |word| word == color)
         {
             continue;
@@ -155,7 +158,7 @@ fn replace_colors<'a, const N: usize>(
                 order,
                 name: name.to_owned(),
                 text: format_numbers(&rgba(color.to_le_bytes())),
-                word: Some(color),
+                bytes: color.to_le_bytes().to_vec(),
             });
         }
         changed = true;
@@ -215,7 +218,7 @@ struct Value {
     name: String,
     text: String,
     // Preserve the typed input for queries before XML formatting rounds it.
-    word: Option<u32>,
+    bytes: Vec<u8>,
 }
 
 impl From<Node> for Material {
@@ -238,7 +241,7 @@ impl From<Node> for Material {
                     order: index as u32,
                     name,
                     text,
-                    word: None,
+                    bytes: Vec::new(),
                 }
             })
             .collect();
@@ -450,6 +453,10 @@ fn value_id(key: u32, kind: u32, payload: &[u8]) -> u32 {
 }
 
 impl Value {
+    fn word(&self) -> Option<u32> {
+        self.bytes.first_chunk().copied().map(u32::from_le_bytes)
+    }
+
     fn parse(name: String, value: String, names: &mut Names) -> Option<Self> {
         let key = names.intern(&name);
         let mut payload = Vec::new();
@@ -471,16 +478,12 @@ impl Value {
         };
         // Value IDs use FNV-1 seeded with one, over the type byte, the
         // interned key and the in-memory bytes of the typed value.
-        let word = payload
-            .get(..4)
-            .and_then(|raw| raw.try_into().ok())
-            .map(u32::from_le_bytes);
         let order = value_id(key, kind, &payload);
         Some(Self {
             order,
             name,
             text,
-            word,
+            bytes: payload,
         })
     }
 }

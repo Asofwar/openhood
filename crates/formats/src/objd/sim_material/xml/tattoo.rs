@@ -1,0 +1,152 @@
+//! The tattoo operations address root properties, one-based layer numbers
+//! and up to four color channels. They share the design preset codec.
+use super::{format_numbers, read_with_names, rgba, serialize, value_id, Material, Names, Value};
+
+const CHANNELS: [char; 4] = ['R', 'G', 'B', 'A'];
+const OPACITY: &str = "ColorAlphaMultiply";
+
+/// A parsed design or the uncooked text retained when XML decoding failed.
+pub struct TattooPreset {
+    data: Result<Material, Vec<u16>>,
+    names: Names,
+}
+
+impl TattooPreset {
+    pub fn read(units: Vec<u16>) -> Self {
+        let mut names = Names::default();
+        let data = String::from_utf16(&units)
+            .ok()
+            .and_then(|text| read_with_names(&text, &mut names))
+            .ok_or(units);
+        Self { data, names }
+    }
+
+    pub fn into_units(self) -> Vec<u16> {
+        match self.data {
+            Ok(material) => serialize(material),
+            Err(original) => original,
+        }
+    }
+
+    fn first(&self, name: &str) -> Option<(usize, &Value)> {
+        self.data
+            .as_ref()
+            .ok()?
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value.name == name)
+            .min_by_key(|(_, value)| value.order)
+    }
+
+    fn word(&self, name: &str) -> Option<u32> {
+        self.first(name)?.1.word()
+    }
+
+    fn flag(&self, name: &str) -> Option<bool> {
+        self.first(name)?.1.bytes.first().map(|&v| v != 0)
+    }
+
+    fn replace(&mut self, name: &str, kind: u32, bytes: Vec<u8>, text: String) {
+        let Some((index, _)) = self.first(name) else {
+            return;
+        };
+        let Ok(root) = &mut self.data else { return };
+        root.values.remove(index);
+        let order = value_id(self.names.intern(name), kind, &bytes);
+        if !root.values.iter().any(|v| v.order == order) {
+            root.values.push(Value {
+                name: name.to_owned(),
+                order,
+                text,
+                bytes,
+            });
+        }
+    }
+
+    fn color(&mut self, name: &str, color: u32) {
+        let bytes = color.to_le_bytes();
+        self.replace(name, 2, bytes.to_vec(), format_numbers(&rgba(bytes)));
+    }
+
+    pub fn opacity(&self) -> u32 {
+        self.word(OPACITY).unwrap_or_default()
+    }
+
+    pub fn set_opacity(&mut self, value: u32) {
+        self.color(OPACITY, value);
+    }
+
+    pub fn enabled_layers(&self) -> Vec<u32> {
+        (0..5)
+            .filter(|i| self.flag(&format!("Layer{}Enabled", i + 1)) == Some(true))
+            .collect()
+    }
+
+    /// The enable flags form a prefix. An absent flag defaults to on and
+    /// the first explicitly disabled channel ends the list.
+    pub fn colors(&self, layer: u32) -> Vec<u32> {
+        CHANNELS
+            .into_iter()
+            .take_while(|ch| self.flag(&format!("Color{ch}Enabled")) != Some(false))
+            .map(|ch| {
+                self.word(&format!("Layer{}Color{ch}", layer as i32))
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    pub fn set_colors(&mut self, layer: u32, colors: &[u32]) {
+        for (ch, &color) in CHANNELS.into_iter().zip(colors) {
+            self.color(&format!("Layer{}Color{ch}", layer as i32), color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(xml: &str) -> TattooPreset {
+        TattooPreset::read(xml.encode_utf16().collect())
+    }
+
+    #[test]
+    fn layer_flags_return_zero_based_indices_but_color_keys_use_literal_numbers() {
+        let mut p = read(
+            r#"<complate name="A">
+            <value key="Layer1Enabled" value="true"/>
+            <value key="Layer3Enabled" value="false"/>
+            <value key="Layer5Enabled" value="true"/>
+            <value key="Layer1ColorR" value="1,0,0,1"/>
+            <value key="Layer5ColorR" value="0,0,1,1"/>
+            <value key="ColorGEnabled" value="false"/>
+            <value key="ColorBEnabled" value="true"/>
+            <value key="ColorAlphaMultiply" value="1,1,1,0.5"/>
+        </complate>"#,
+        );
+        assert_eq!(p.enabled_layers(), [0, 4]);
+        assert_eq!(p.colors(1), [0xffff_0000]);
+        assert_eq!(p.colors(5), [0xff00_00ff]);
+        assert_eq!(p.opacity(), 0x80ff_ffff);
+        p.set_colors(5, &[0xff00_ff00, 7, 8, 9]);
+        p.set_opacity(0x4080_00ff);
+        let next = TattooPreset::read(p.into_units());
+        assert_eq!(next.colors(1), [0xffff_0000]);
+        assert_eq!(next.colors(5), [0xff00_ff00]);
+        assert_eq!(next.opacity(), 0x4080_00ff);
+        assert!(next.first("Layer5ColorG").is_none());
+    }
+
+    #[test]
+    fn absence_produces_zero_and_invalid_text_is_retained() {
+        let p = read(r#"<complate name="A"><value key="ColorREnabled" value="false"/></complate>"#);
+        assert!(p.colors(1).is_empty());
+        let mut p = read("invalid");
+        assert!(p.enabled_layers().is_empty());
+        assert_eq!(p.colors(2), [0; 4]);
+        p.set_opacity(0xff00_0000);
+        assert_eq!(p.opacity(), 0);
+        assert_eq!(String::from_utf16(&p.into_units()).unwrap(), "invalid");
+    }
+}

@@ -151,6 +151,8 @@ mod save_handles;
 #[cfg(any(native_stubs, test))]
 mod save_resource_scope;
 mod save_slot;
+#[cfg(native_stubs)]
+mod tattoo;
 #[cfg(any(native_stubs, test))]
 mod weather;
 pub use save_slot::SavedLotSelection;

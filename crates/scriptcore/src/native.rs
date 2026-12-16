@@ -300,6 +300,15 @@ pub(crate) unsafe fn color_words(buffer: *const core::ffi::c_void) -> Option<[u3
     })
 }
 
+/// A color preset exposes four named channels. The managed caller may
+/// supply a prefix of those channels but there is no fifth property.
+pub(crate) unsafe fn tattoo_colors(buffer: *const core::ffi::c_void) -> Option<Vec<u32>> {
+    if buffer.is_null() || !(1..=4).contains(&unsafe { buffer.cast::<i32>().read_unaligned() }) {
+        return None;
+    }
+    unsafe { counted_array(buffer) }.flatten()
+}
+
 /// A missing hash list, like an invalid count, cannot define a slot goal.
 pub(crate) unsafe fn route_slot_hashes(buffer: *const core::ffi::c_void) -> Option<Vec<u32>> {
     unsafe { counted_array(buffer) }.flatten()

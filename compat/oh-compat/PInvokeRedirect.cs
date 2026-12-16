@@ -129,6 +129,8 @@ namespace OpenHood.Compat
                     "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
                 AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_DesignPresetReplaceHairColorsImpl", 2, 1,
                     "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
+                AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectTattooColors", 3, 1,
+                    "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
                 AdjustFloatArrayParameter(module, "ScriptCore.World", "World_ObjectSetVisualOverride", 3, 2);
                 AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_LoadTuning", 3, 1);
                 for (int i = 1; i <= 4; ++i)
@@ -214,28 +216,31 @@ namespace OpenHood.Compat
         private static void AdjustColorArrayReturn(MethodDefinition method, PInvokeInfo import)
         {
             var module = method.Module;
-            bool hair = import.EntryPoint == "CASUtils_ExtractHairColorImpl"
+            bool tattoo = import.EntryPoint == "CASUtils_ExtractTattooColors";
+            bool words = tattoo || import.EntryPoint == "CASUtils_ExtractEnabledLayerIndices"
+                || import.EntryPoint == "CASUtils_ExtractHairColorImpl"
                 || import.EntryPoint == "CASUtils_ExtractEyebrowColorImpl";
             if (module.Assembly.Name.Name != "ScriptCore"
                 || method.DeclaringType.FullName != "ScriptCore.CASUtils"
-                || (!hair && import.EntryPoint != "CASUtils_GetColorInfoBytesImpl")
+                || (!words && import.EntryPoint != "CASUtils_GetColorInfoBytesImpl")
                 || !IsEngineImportModule(import.Module.Name))
                 return;
             var result = method.MethodReturnType;
             var array = result.MarshalInfo as SafeArrayMarshalInfo;
-            if (method.ReturnType.FullName != (hair ? "System.UInt32[]" : "System.Byte[]")
-                || method.Parameters.Count != 1
-                || method.Parameters[0].ParameterType.FullName != (hair ? "System.String" : "Sims3.SimIFace.ResourceKey")
-                || (hair && (!method.Parameters[0].HasMarshalInfo
+            if (method.ReturnType.FullName != (words ? "System.UInt32[]" : "System.Byte[]")
+                || method.Parameters.Count != (tattoo ? 2 : 1)
+                || (tattoo && method.Parameters[1].ParameterType.FullName != "System.UInt32")
+                || method.Parameters[0].ParameterType.FullName != (words ? "System.String" : "Sims3.SimIFace.ResourceKey")
+                || (words && (!method.Parameters[0].HasMarshalInfo
                     || method.Parameters[0].MarshalInfo.NativeType != NativeType.LPWStr))
-                || array == null || array.ElementType != (hair ? VariantType.UI4 : VariantType.UI1))
+                || array == null || array.ElementType != (words ? VariantType.UI4 : VariantType.UI1))
                 throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
 
             result.MarshalInfo = new CustomMarshalInfo
             {
                 UnmanagedType = string.Empty,
                 ManagedType = module.ImportReference(typeof(SlotNamesMarshaler)),
-                Cookie = hair ? string.Empty : "color-bytes"
+                Cookie = words ? string.Empty : "color-bytes"
             };
             result.HasFieldMarshal = true;
         }
@@ -670,6 +675,8 @@ namespace OpenHood.Compat
             AdjustStringReturns(module, "ScriptCore.CASUtils", 4, "CASUtils_InjectHairColorsImpl",
                 "CASUtils_InjectEyebrowColorImpl");
             AdjustStringReturns(module, "ScriptCore.CASUtils", 2, "CASUtils_DesignPresetReplaceHairColorsImpl");
+            AdjustStringReturns(module, "ScriptCore.CASUtils", 3, "CASUtils_InjectTattooColors",
+                "CASUtils_InjectTattooOpacity");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 0, "DownloadContent_GetExportBinPackageNamesImpl");
             AdjustStringReturns(module, "ScriptCore.DownloadContent", 1, "DownloadContent_GetExportBinPackageInfoImpl");
             AdjustStringReturns(module, "ScriptCore.EAText", 4,
