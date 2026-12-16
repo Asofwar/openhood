@@ -343,6 +343,7 @@ pub(crate) mod tests {
             sea_level: None,
             ponds: Vec::new(),
             roads: None,
+            rails: Default::default(),
             lots: Vec::new(),
             portals: Default::default(),
             portal_locks: Default::default(),

@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod blocker;
+mod rails;
 mod shape_spaces;
 mod stairs;
 #[cfg(test)]
@@ -44,6 +45,7 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) ponds: Vec<world_pond::WorldPond>,
     /// The world's road network, when it has one.
     pub(crate) roads: Option<crate::road_network::Roads>,
+    pub(crate) rails: rails::Rails,
     pub(crate) lots: Vec<lot_routing::LotPlacement>,
     portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
     /// Portal lock flag of each lot routing record (`LotRouting+0x8F`).
@@ -448,6 +450,7 @@ impl SavedWorldRouting {
         Ok(Self {
             grid: Default::default(),
             stairs: stairs::read(saved),
+            rails: rails::Rails::load(saved, installed),
             graph,
             components,
             bounds,

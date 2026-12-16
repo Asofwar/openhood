@@ -198,6 +198,9 @@ struct SteeringDebugIdentifier(Vec<u8>);
 #[derive(Component)]
 struct WeatherOverride(u16);
 
+#[derive(Component)]
+struct RailIndices([u8; 2]);
+
 /// Placement state retained on a materialized entity.
 #[derive(Component, Clone, Debug, PartialEq)]
 pub struct NativeObjectState {
@@ -1119,6 +1122,28 @@ impl NativeObjects {
     fn footprint_lock(&self, owner: u64) -> Option<&FootprintLock> {
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
         self.world.get::<FootprintLock>(entity)
+    }
+
+    /// Steering records the original low bytes before path selection clamps either station.
+    pub fn set_rail_indices(&mut self, id: u64, indices: [u8; 2]) {
+        let Some(entity) = self
+            .handle_for_guid(id)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return;
+        };
+        if self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|o| o.spatial.steering)
+        {
+            self.world.entity_mut(entity).insert(RailIndices(indices));
+        }
+    }
+
+    pub fn rail_indices(&self, id: u64) -> Option<[u8; 2]> {
+        let entity = self.entity_for_handle(self.handle_for_guid(id)?)?;
+        self.world.get::<RailIndices>(entity).map(|r| r.0)
     }
 
     /// Route effects resolve the override at the next animation event. The

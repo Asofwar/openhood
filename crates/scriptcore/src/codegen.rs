@@ -662,6 +662,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteManager", "RouteManager_GetPositionAndOrientationForRailPathImpl") => (Void, &[Scalar("u64"), Scalar("i32"), Scalar("i32"), Pointer, Pointer], "unsafe { crate::native::write_rail_pose(_arg0,_arg1,_arg2,_arg3,_arg4) }"),
             ("ScriptCore.RouteManager", "RouteManager_AddPoolPortals") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::refresh_slot_portals(_arg0,0)"),
             ("ScriptCore.RouteManager", "RouteManager_AddPlatformPortals") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::refresh_slot_portals(_arg0,4)"),
             ("ScriptCore.RouteManager", "RouteManager_AddDivingBoardPortals") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::refresh_slot_portals(_arg0,5)"),

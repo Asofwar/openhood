@@ -4422,6 +4422,16 @@ pub(crate) fn detach_from_parent(guid: u64) -> u8 {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn rail_pose(owner: u64, start: i32, end: i32) -> Option<[[f32; 3]; 2]> {
+    let mut readers = READERS.lock().ok()?;
+    let reader = readers.active.as_mut()?;
+    reader
+        .world
+        .set_rail_indices(owner, [start as u8, end as u8]);
+    reader.routing.as_ref()?.rails.start(start, end)
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn add_stair_portals(guid: u64) -> i8 {
     refresh_slot_portals(guid, 3)
 }

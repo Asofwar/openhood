@@ -589,6 +589,24 @@ pub(super) unsafe fn place_destination_point(
     0
 }
 
+/// The two output vectors remain untouched when the world has no matching rail.
+/// Non-null pointers are writable, possibly unaligned Vector3 buffers.
+pub(super) unsafe fn write_rail_pose(
+    owner: u64,
+    start: i32,
+    end: i32,
+    pos: *mut core::ffi::c_void,
+    dir: *mut core::ffi::c_void,
+) {
+    if let Some([p, d]) = crate::saved_native_reader::rail_pose(owner, start, end) {
+        for (out, value) in [(pos, p), (dir, d)] {
+            if !out.is_null() {
+                unsafe { out.cast::<[f32; 3]>().write_unaligned(value) }
+            }
+        }
+    }
+}
+
 /// `Route_GetDestPoint` returns true for a valid subpath and writes its
 /// endpoint if the output pointer is non-null. An unknown route or a route
 /// without a valid subpath returns false and leaves the output untouched.
