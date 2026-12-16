@@ -30,6 +30,8 @@ impl WindowRegistry {
         match &self.images.get(&cell.image?)?.source {
             ImageObject::Bitmap(_) => cell.bitmap_size,
             ImageObject::Encoded(bytes) => dimensions(bytes),
+            #[cfg(native_stubs)]
+            ImageObject::Composited(_, bytes) => dimensions(bytes),
             ImageObject::Thumbnail(image) => Some(image.variants.first()?.extent.map(|n| n as f32)),
             ImageObject::HitMask(_) | ImageObject::CaptureFailed => None,
         }
@@ -122,7 +124,11 @@ pub(super) fn set_image(
         let bitmap = match registry.images.get(&image).map(|entry| &entry.source) {
             Some(ImageObject::Bitmap(key)) => Some(*key),
             Some(ImageObject::Encoded(_) | ImageObject::Thumbnail(_)) => None,
-            _ => return Some(false),
+            #[cfg(native_stubs)]
+            Some(ImageObject::Composited(..)) => None,
+            None | Some(ImageObject::HitMask(_) | ImageObject::CaptureFailed) => {
+                return Some(false)
+            }
         };
         let window = registry.grid_window(handle)?;
         let key = window.grid.resolve_cell(column, row);
@@ -163,6 +169,36 @@ pub(super) fn set_image(
     }
     mark_dirty(windows, events, handle);
     Some(true)
+}
+
+#[cfg(all(test, native_stubs))]
+#[test]
+fn a_composited_cell_measures_the_current_pixels_under_the_retained_handle() {
+    let image = |instance, width| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(width, 9)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        ImageObject::Composited(
+            oh_dbpf::Tgi {
+                type_id: oh_formats::types::IMAG_PNG,
+                group: 0,
+                instance,
+            },
+            png.into_inner().into(),
+        )
+    };
+    let mut registry = WindowRegistry::new();
+    let (grid, _) = registry.create(GRID_CLASS).unwrap();
+    let handle = registry.register_image(image(1, 15)).unwrap();
+    let windows = Mutex::new(registry);
+    assert_eq!(set_image(&windows, &|_| {}, grid, 0, 0, handle), Some(true));
+    let mut registry = lock(&windows);
+    registry.release_image(handle);
+    let cell = registry.windows[&grid].grid.cells[&(0, 0)];
+    assert_eq!(registry.grid_image_size(&cell), Some([15., 9.]));
+    registry.images.get_mut(&handle).unwrap().source = image(2, 21);
+    assert_eq!(registry.grid_image_size(&cell), Some([21., 9.]));
 }
 
 pub(super) fn set_color(

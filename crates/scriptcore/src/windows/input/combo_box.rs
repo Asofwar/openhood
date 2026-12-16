@@ -264,7 +264,7 @@ impl Popup {
                 grid::Cell {
                     window: Some(row),
                     stretch: [true, true],
-                    data: 0,
+                    ..Default::default()
                 },
             );
             w.grid.rows.insert(

@@ -107,7 +107,7 @@ fn design(key: Tgi, data: &[u8]) -> Result<Option<Raster>> {
         kind => objd::build::presets_xml(kind, data)?,
     };
     let custom = user_presets::for_product(catalog_key(key));
-    preset(key, &installed, custom)?
+    preset(key, &installed, &custom)?
         .map(|xml| {
             crate::design::preset_raster(xml, None).context("cannot compose thumbnail material")
         })

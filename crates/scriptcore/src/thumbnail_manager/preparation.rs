@@ -26,10 +26,6 @@ pub(crate) struct Scene {
     pub namespaces: Vec<u32>,
     pub occult: Vec<u32>,
     pub camera: Option<u32>,
-    pub object: Option<u64>,
-    pub object_model: Option<Tgi>,
-    pub geometry_id: u32,
-    pub material_id: u32,
     pub lot_view: Option<[f32; 3]>,
 }
 

@@ -97,7 +97,6 @@ impl Sizes {
             0x4638_d6d0 => 0x37bf_840d,
             0x85aa_4520 => 0xd510_1efc,
             0x0e99_21f0 => 0x0e98_d566,
-            0x7aed_2fc0 => 0x7a28_a359,
             0x7461_adb0 => 0x6912_f019,
             0x0cc0_ec90 => return [200; 2],
             0xdc0_fb990 => return [64 << size; 2],
