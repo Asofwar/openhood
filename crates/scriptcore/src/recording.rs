@@ -122,6 +122,29 @@ impl Recorder {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn settings() -> *mut std::ffi::c_void {
+    let words = recorder().settings().0;
+    crate::slots::allocate_counted_words(&words).unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn set_settings(data: *const std::ffi::c_void) {
+    // SAFETY: SlotNamesMarshaler owns a signed count and the subsequent words.
+    if data.is_null() || unsafe { data.cast::<i32>().read_unaligned() } != 8 {
+        return;
+    }
+    let words = unsafe {
+        data.cast::<u32>()
+            .add(1)
+            .cast::<[u32; 8]>()
+            .read_unaligned()
+    };
+    let mut state = recorder();
+    state.settings = Some(profile::Settings::from_words(words));
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn set_name(value: Option<OsString>, snapshot: bool) {
     let mut state = recorder();
     let index = usize::from(snapshot);

@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.VideoRecorder", "VideoRecorder_SetSettings")
                     | ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastPath")
                     | (
                         "ScriptCore.VideoRecorder",
@@ -716,6 +717,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.VideoRecorder", "VideoRecorder_SetSettings") => (Void, &[Pointer], "unsafe { crate::recording::set_settings(_arg0) }"),
             ("ScriptCore.AutomationUtils", "Automation_TakeSnapShot") => (Void, &[AbiKind::WideString], "crate::recording::automation_snapshot(unsafe { crate::native::wide_path(_arg0) })"),
             ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastPath") => (Pointer, &[], "crate::recording::path(false)"),
             ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastSnapshotPath") => (Pointer, &[], "crate::recording::path(true)"),
@@ -4363,8 +4365,7 @@ fn native_forwarder(
                 (Scalar("i32"), &[], "crate::social::passport::available()")
             }
             ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings") => {
-                // The compat marshaler interprets this value as a token, never an address.
-                (Pointer, &[], "1usize as *mut core::ffi::c_void")
+                (Pointer, &[], "crate::recording::settings()")
             }
             _ => return Ok(None),
         };
@@ -9010,7 +9011,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_video_settings_use_a_nonnull_result_token() {
+    fn video_settings_use_an_owned_array_only_for_the_managed_alias() {
         let mut declaration = import(
             0x0600_0001,
             "Sims3Common.dll",
@@ -9030,8 +9031,8 @@ mod tests {
             ))
             .unwrap();
         assert!(original.contains("core::ptr::null_mut()"));
-        assert!(!original.contains("1usize as *mut core::ffi::c_void"));
-        assert!(alias.contains("1usize as *mut core::ffi::c_void"));
+        assert!(!original.contains("crate::recording::settings()"));
+        assert!(alias.contains("crate::recording::settings()"));
 
         declaration["module"] = json!("UTFConnector.dll");
         let silent = generate_stubs(&json!([declaration]).to_string()).unwrap();

@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
-    /// <summary>Converts the offline recorder result token to a fresh settings array.</summary>
+    /// <summary>Copies and releases the recorder's eight signed words.</summary>
     public sealed class VideoSettingsMarshaler : ICustomMarshaler
     {
         private static readonly VideoSettingsMarshaler instance = new VideoSettingsMarshaler();
@@ -17,13 +17,22 @@ namespace OpenHood.Compat
             return instance;
         }
 
-        public object MarshalNativeToManaged(IntPtr token)
+        public object MarshalNativeToManaged(IntPtr buffer)
         {
-            if (token != new IntPtr(1))
-                throw new MarshalDirectiveException("Unexpected offline video settings token.");
-
-            // Low, small, AVI, main scene only, seconds, audio, virtual timing, and database recording.
-            return new[] { 0, 0, 0, 0, 60, 0, 0, 0 };
+            if (buffer == IntPtr.Zero)
+                return null;
+            try
+            {
+                if (Marshal.ReadInt32(buffer) != 8)
+                    throw new MarshalDirectiveException("Invalid video settings count.");
+                var settings = new int[8];
+                Marshal.Copy(IntPtr.Add(buffer, sizeof(int)), settings, 0, settings.Length);
+                return settings;
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(buffer);
+            }
         }
 
         public IntPtr MarshalManagedToNative(object value)
