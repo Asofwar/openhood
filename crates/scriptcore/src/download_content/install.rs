@@ -22,6 +22,7 @@ const WORLDS: &str = "InstalledWorlds";
 const SIM: u32 = 0x04f8_8964;
 const WORLD: u32 = 0x06bc_1f92;
 static SERIAL: Mutex<()> = Mutex::new(());
+mod design;
 
 fn target(kind: u32, id: Id) -> (&'static str, OsString) {
     let (folder, ext) = match kind {
@@ -155,7 +156,11 @@ impl<'a> Item<'a> {
     }
 }
 
-fn add(item: Item<'_>, sims: &mut Vec<source::SimIndex>) -> Result<(Id, u32), u32> {
+fn add(
+    item: Item<'_>,
+    sims: &mut Vec<source::SimIndex>,
+    designs: &mut Vec<design::Pending>,
+) -> Result<(Id, u32), u32> {
     let Item { bytes, pkg, meta } = item;
     let id = meta.id;
     let (folder, name) = target(meta.kind, id);
@@ -168,6 +173,9 @@ fn add(item: Item<'_>, sims: &mut Vec<source::SimIndex>) -> Result<(Id, u32), u3
     }
     if disk::file(folder, &name).is_some() {
         return Err(8);
+    }
+    if let Some(design) = design::Pending::read(&pkg, &meta)? {
+        designs.push(design);
     }
     let sim = if meta.kind == SIM {
         Some(
@@ -244,10 +252,11 @@ fn open(path: &Path) -> Result<u32, u32> {
     let mut sims = source::sim_index().unwrap_or_default();
     let count = sims.len();
     let mut committed = Vec::new();
+    let mut designs = Vec::new();
     let mut status = OK;
     for item in items {
         let kind = item.meta.kind;
-        match add(item, &mut sims) {
+        match add(item, &mut sims, &mut designs) {
             Ok((id, result)) => {
                 if result == OK {
                     committed.push((id, kind));
@@ -260,10 +269,18 @@ fn open(path: &Path) -> Result<u32, u32> {
             }
         }
     }
+    let inserted = match design::Insertions::apply(designs) {
+        Ok(inserted) => inserted,
+        Err(error) => {
+            rollback(&committed);
+            return Err(error);
+        }
+    };
     if sims.len() != count && sim_storage::write_index(&sims).is_none() {
         rollback(&committed);
         return Err(8);
     }
+    inserted.commit();
     if committed
         .iter()
         .any(|(_, kind)| matches!(*kind, 0x0b3a_415e | 0x436f_ee4c))
@@ -319,6 +336,14 @@ fn remove(id: Id) -> Option<u32> {
         return Some(11);
     }
     let (folder, name) = target(meta.kind, id);
+    let removal = if meta.kind == super::publish::design::PRESET {
+        match design::Removal::prepare(&registry, id) {
+            Ok(removal) => removal,
+            Err(()) => return Some(0),
+        }
+    } else {
+        None
+    };
     if registry.paths.contains_key(&id) {
         if !disk::remove(folder, &name) {
             return Some(0);
@@ -326,7 +351,17 @@ fn remove(id: Id) -> Option<u32> {
     } else if disk::hide(CONTENT, &name).is_err() {
         return Some(0);
     }
+    if let Some(row) = &removal {
+        if !row.apply() {
+            let _ = disk::write(folder, &name, &row.archive);
+            return Some(0);
+        }
+    }
     forget(&mut registry, id);
+    drop(registry);
+    if removal.is_some() {
+        crate::design_presets::reset_thumbnails();
+    }
     Some(OK)
 }
 

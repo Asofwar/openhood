@@ -15,7 +15,7 @@ use std::{cell::Cell, collections::BTreeMap, fmt::Write};
 
 pub(in crate::download_content) const PRESET: u32 = 0x044a_e110;
 
-fn section(key: Tgi) -> Option<u32> {
+pub(in crate::download_content) fn section(key: Tgi) -> Option<u32> {
     if key.type_id == types::CASP {
         Some(3)
     } else {
@@ -36,7 +36,7 @@ fn resource(mode: u16) -> Tgi {
     }
 }
 
-fn installed_owner(key: Tgi) -> Option<Id> {
+pub(in crate::download_content) fn installed_owner(key: Tgi) -> Option<Id> {
     let vfs = resources::player_vfs().ok()?;
     // An overriding mod does not change the identity of a product from a pack.
     let owner = Cell::new(None);
