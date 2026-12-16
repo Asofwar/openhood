@@ -173,6 +173,64 @@ pub(crate) fn attach(id: u64, pose: NativeTransform) {
     }
 }
 
+/// Preserve the imported quaternion and parent link. Adding a new world
+/// pose here would detach slot children and discard their stored offsets.
+pub(crate) fn register_lot(lot: u64, ids: &[u64]) -> Option<()> {
+    let mut readers = READERS.lock().ok()?;
+    let reader = readers
+        .active
+        .as_mut()
+        .filter(|r| r.lot_ids.contains(&lot))?;
+    for &guid in ids {
+        let handle = reader.world.handle_for_guid(guid)?;
+        if reader.dynamic.get(&guid)?.manager.is_none() {
+            super::register_created_object(reader, handle, guid, lot, None)?;
+        }
+    }
+    Some(())
+}
+
+pub(crate) fn finish_lot(lot: u64, ids: &[u64]) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut().filter(|r| r.lot_ids.contains(&lot)) else {
+        return;
+    };
+    reader.lot_state.remove(&lot);
+    reader.terrain_edits.remove(&lot);
+    reader.floor_features.remove(&lot);
+    reader.map_tag_lots.remove(&lot);
+    reader.terrain_surfaces = Default::default();
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    let world = reader.handle;
+    let pending = ids
+        .iter()
+        .map(|&guid| {
+            reader.unmanaged.remove(&guid);
+            (
+                guid,
+                super::scene_entry::enter(reader, guid, "DownloadContent_ImportLotContentsImpl"),
+            )
+        })
+        .collect::<Vec<_>>();
+    drop(readers);
+    for (guid, sounds) in pending {
+        super::resume_object_sounds(world, guid, sounds);
+    }
+}
+
+pub(crate) fn sea_level() -> Option<f32> {
+    READERS
+        .lock()
+        .ok()?
+        .active
+        .as_ref()?
+        .routing
+        .as_ref()?
+        .sea_level
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn from_placement(
     placement: &oh_formats::lot::Placement<'_>,

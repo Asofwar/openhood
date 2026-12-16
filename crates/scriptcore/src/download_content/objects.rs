@@ -102,6 +102,16 @@ pub(super) fn restore(
     transfer: &mut Transfer,
     local: &[Tgi],
 ) -> Option<Vec<u64>> {
+    restore_at(owner, data, transfer, local, |_| {})
+}
+
+pub(super) fn restore_at(
+    owner: &Arc<Package>,
+    data: &[u8],
+    transfer: &mut Transfer,
+    local: &[Tgi],
+    place: impl Fn(&mut native::State),
+) -> Option<Vec<u64>> {
     let tree = Read::new(data)?;
     let mut used = HashSet::new();
     for id in &mut transfer.ids {
@@ -142,6 +152,7 @@ pub(super) fn restore(
             item.catalog = key;
             replaced = true;
         }
+        place(&mut item);
         let pose = item.pose;
         if native::install(guid, item, replaced).is_none() {
             object_factory::destroy(guid);

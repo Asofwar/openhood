@@ -3,7 +3,10 @@
 //! Exporting a lot preserves the original scratch content until deletion.
 
 mod block;
+mod fit;
 mod header;
+mod layers;
+mod place;
 mod store;
 use super::{
     bins::{self, Entries},
@@ -14,6 +17,7 @@ use super::{
 };
 pub(super) use block::{key, Block, HEADER, KEYS, OBJECTS, SCRIPT};
 use oh_dbpf::{PackageWriter, Tgi};
+pub(crate) use place::place;
 use std::{
     collections::BTreeSet,
     ffi::{c_void, OsStr, OsString},

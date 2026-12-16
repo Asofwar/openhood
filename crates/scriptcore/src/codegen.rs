@@ -175,6 +175,10 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.DownloadContent",
+                        "DownloadContent_ImportLotContentsImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
                         "DownloadContent_StoreLotContentsImpl"
                     )
                     | (
@@ -617,6 +621,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_ImportLotContentsImpl") => (Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Pointer, Pointer, Pointer, Pointer, Pointer], "unsafe { crate::download_content::lot_bin::place(_arg0,_arg1,_arg2,_arg3,_arg4,_arg5,_arg6) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_StoreLotContentsImpl") => (Scalar("u64"), &[Scalar("u64"), Pointer, Pointer, Pointer, Scalar("i64")], "unsafe { crate::download_content::lot_bin::store(_arg0,_arg1,_arg2,_arg3,_arg4) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_ImportLotContentsFromExportBinImpl") => (Scalar("u64"), &[AbiKind::WideString, Pointer], "unsafe { crate::download_content::lot_bin::from_library(crate::wide_path(_arg0),_arg1) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_ExportLotContentsToExportBinImpl") => (Pointer, &[Scalar("u64")], "crate::download_content::lot_bin::to_library(_arg0)"),

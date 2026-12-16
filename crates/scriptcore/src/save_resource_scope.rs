@@ -435,6 +435,39 @@ pub(crate) fn active_package() -> Result<Option<Arc<Package>>> {
     Ok(mounted.as_ref().map(|world| Arc::clone(&world.package)))
 }
 
+/// Install a precomputed resource snapshot after the caller has reserved
+/// all output buffers. Update only the keys touched by this edit, retaining
+/// thumbnail deletions and cached local resources.
+#[cfg(native_stubs)]
+pub(crate) fn install_lot(
+    previous: &Arc<Package>,
+    next: Package,
+    changed: &std::collections::BTreeSet<Tgi>,
+    allocate: impl FnOnce() -> Option<()>,
+) -> Option<()> {
+    let mut mounted = SAVED_WORLD.lock().ok()?;
+    let world = mounted.as_mut()?;
+    if !Arc::ptr_eq(previous, &world.package) || !previous.shares_backing(&next) {
+        return None;
+    }
+    let next = Arc::new(next);
+    allocate()?;
+    for (i, entry) in next
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| changed.contains(&e.tgi))
+    {
+        if entry.has_stream() {
+            world.entries.insert(entry.tgi, i);
+        } else {
+            world.entries.remove(&entry.tgi);
+        }
+    }
+    world.package = next;
+    Some(())
+}
+
 /// Publish related grid edits in a single snapshot. Concurrent readers may
 /// finish on their previous snapshot without locking or remapping the file.
 #[cfg(native_stubs)]

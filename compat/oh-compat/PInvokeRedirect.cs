@@ -299,6 +299,8 @@ namespace OpenHood.Compat
                         {
                             if (import.EntryPoint == "DownloadContent_GetImportedSimResourceKeys")
                                 AdjustContentOutputs(method, 2, 0);
+                            else if (import.EntryPoint == "DownloadContent_ImportLotContentsImpl")
+                                AdjustContentOutputs(method, 7, 4, 5, 6);
                             else if (import.EntryPoint == "DownloadContent_ImportHouseholdContentsImpl")
                                 AdjustContentOutputs(method, 4, 1, 2, 3);
                             else if (import.EntryPoint == "DownloadContent_ImportInventoryImpl")
