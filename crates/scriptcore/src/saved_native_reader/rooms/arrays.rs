@@ -2,7 +2,7 @@
 //! aliases pass the same words directly to the counted-buffer allocator.
 
 use crate::native::safearray;
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use core::ffi::c_void;
 
 pub(crate) type Writer = fn(&[u32]) -> Result<*mut c_void>;
@@ -12,14 +12,7 @@ pub(crate) fn ids(words: &[u32]) -> Result<*mut c_void> {
     safearray::allocate(&signed)
 }
 
-pub(crate) fn tiles(words: &[u32]) -> Result<*mut c_void> {
-    ensure!(words.len() % 2 == 0, "incomplete floor tile");
-    let tiles: Vec<_> = words
-        .chunks_exact(2)
-        .map(|pair| u64::from(pair[0]) | (u64::from(pair[1]) << 32))
-        .collect();
-    safearray::allocate(&tiles)
-}
+pub(crate) use safearray::allocate_pairs as tiles;
 
 #[cfg(test)]
 #[allow(unsafe_code)]

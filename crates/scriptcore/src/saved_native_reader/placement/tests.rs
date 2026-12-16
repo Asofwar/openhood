@@ -340,7 +340,7 @@ fn probe_created_model(flags: u32) {
 }
 
 #[cfg(native_stubs)]
-fn with_rider<T>(obstacles: bool, run: impl FnOnce(&oh_dbpf::Package) -> T) -> T {
+pub(super) fn with_rider<T>(obstacles: bool, run: impl FnOnce(&oh_dbpf::Package) -> T) -> T {
     use crate::{
         route_search::height::terrain::Terrain,
         saved_native_reader::{

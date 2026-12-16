@@ -16,7 +16,7 @@ mod platform;
 #[cfg(native_stubs)]
 mod subject;
 #[cfg(native_stubs)]
-pub(crate) use interop::{find_at_depth, find_good_location};
+pub(crate) use interop::{find_at_depth, find_good_location, PlacementCall};
 #[cfg(native_stubs)]
 pub(crate) use platform::is_on_platform;
 #[cfg(native_stubs)]
