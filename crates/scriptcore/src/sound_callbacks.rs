@@ -78,12 +78,14 @@ pub(crate) unsafe fn register_original(sound: Option<u32>, interfaces: [*mut std
         "Audio_SetEventModifiersImpl"
     };
     if REGISTER.get().is_none() {
-        return crate::saved_native_reader::record_unimplemented(entry);
+        eprintln!("{entry}: managed audio registration is unavailable");
+        return;
     }
     // SAFETY: The original import and caller retain the four borrowed interfaces.
     let [Some(a), Some(b), Some(c), Some(d)] = interfaces.map(|p| unsafe { Token::borrow(p) })
     else {
-        return crate::saved_native_reader::record_unimplemented(entry);
+        eprintln!("{entry}: cannot borrow the managed delegate");
+        return;
     };
     if let Some(id) = sound {
         finished(id, a.get());

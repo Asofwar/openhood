@@ -1,6 +1,9 @@
 //! Script cache package. Only the isolated profile can be modified. Named
 //! database checksums refer to the resource database, not this writable file.
-use crate::{game_locale::string_key, resources, save_stream::memory, save_stream_bridge::buffers};
+use crate::{
+    game_locale::string_key, native::safearray, resources, save_stream::memory,
+    save_stream_bridge::buffers,
+};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, PackageWriter, Tgi};
 use std::{
@@ -231,6 +234,30 @@ pub(crate) unsafe fn read_array(name: Option<Vec<u16>>, out: *mut c_void) -> i8 
     i8::from(!data.is_null())
 }
 
+/// The original Byte[]& is out-only. Never inspect or free the old slot.
+pub(crate) unsafe fn read_original(name: Option<Vec<u16>>, out: *mut c_void) -> i8 {
+    if out.is_null() {
+        return 0;
+    }
+    let slot = out.cast::<*mut c_void>();
+    // SAFETY: the caller supplies one writable SAFEARRAY*.
+    unsafe { slot.write_unaligned(null_mut()) };
+    let Some(bytes) = read(name) else {
+        return 0;
+    };
+    match safearray::allocate_allow_empty(&bytes) {
+        Ok(array) => {
+            // SAFETY: a hit transfers the descriptor, including empty records.
+            unsafe { slot.write_unaligned(array) };
+            1
+        }
+        Err(error) => {
+            eprintln!("Cannot return script cache data: {error:#}");
+            0
+        }
+    }
+}
+
 pub(crate) fn read_stream(name: Option<Vec<u16>>) -> u32 {
     read(name)
         .filter(|v| !v.is_empty())
@@ -243,12 +270,25 @@ fn save(key: Tgi, data: Vec<u8>) {
     }
 }
 
+fn prefix(bytes: &[u8], length: u32) -> Vec<u8> {
+    bytes[..bytes.len().min(length as usize)].to_vec()
+}
+
 pub(crate) fn write_array(name: Option<Vec<u16>>, bytes: &[u8], length: u32) {
     if let Some(name) = name {
-        save(
-            tag(&name),
-            bytes[..bytes.len().min(length as usize)].to_vec(),
-        );
+        save(tag(&name), prefix(bytes, length));
+    }
+}
+
+/// Store at most the requested byte count from a borrowed Automation array.
+pub(crate) unsafe fn write_original(name: Option<Vec<u16>>, array: *mut c_void, length: u32) {
+    let Some(name) = name else { return };
+    // SAFETY: borrow the input only for the copy, never across file I/O.
+    let data = unsafe { safearray::with_ref::<u8, _>(array, |bytes| prefix(bytes, length)) };
+    if let Some(bytes) = data {
+        save(tag(&name), bytes);
+    } else if !array.is_null() {
+        eprintln!("Cannot borrow script cache byte array");
     }
 }
 pub(crate) fn write_stream(name: Option<Vec<u16>>, id: u32) {
@@ -267,6 +307,20 @@ pub(crate) fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_miss_clears_the_out_slot_and_writes_clamp_to_the_input() {
+        let mut slot = std::ptr::NonNull::<u8>::dangling()
+            .as_ptr()
+            .cast::<c_void>();
+        // SAFETY: only the slot is supplied. Its previous value is not an input.
+        let status = unsafe { read_original(None, std::ptr::from_mut(&mut slot).cast()) };
+        assert_eq!(status, 0);
+        assert!(slot.is_null());
+        assert_eq!(prefix(&[3, 7, 11], 2), [3, 7]);
+        assert_eq!(prefix(&[3, 7, 11], u32::MAX), [3, 7, 11]);
+        assert!(prefix(&[1], 0).is_empty());
+    }
+
     #[test]
     fn metadata_survives_clear_but_content_does_not_survive_version_changes() -> Result<()> {
         let temp = tempfile::tempdir()?;

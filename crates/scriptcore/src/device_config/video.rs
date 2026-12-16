@@ -92,7 +92,7 @@ pub(super) fn adapter() -> Option<&'static Adapter> {
     ADAPTER.get_or_init(enumerate).as_ref()
 }
 
-fn packed(modes: &[[u32; 3]]) -> Vec<u32> {
+fn sorted_modes(modes: &[[u32; 3]]) -> Vec<u64> {
     let mut list: Vec<_> = modes
         .iter()
         .copied()
@@ -100,9 +100,25 @@ fn packed(modes: &[[u32; 3]]) -> Vec<u32> {
         .map(|[w, h, hz]| (u64::from(w) << 32) | u64::from(h << 16 | hz))
         .collect();
     list.sort_unstable();
-    list.into_iter()
+    list
+}
+
+fn packed(modes: &[[u32; 3]]) -> Vec<u32> {
+    sorted_modes(modes)
+        .into_iter()
         .flat_map(|n| [n as u32, (n >> 32) as u32])
         .collect()
+}
+
+/// The caller owns an Automation UInt64 array with one entry per mode.
+pub(crate) fn original_resolutions() -> *mut c_void {
+    let Some(adapter) = adapter() else {
+        return ptr::null_mut();
+    };
+    crate::native::safearray::allocate(&sorted_modes(&adapter.modes)).unwrap_or_else(|error| {
+        eprintln!("Cannot return display modes: {error:#}");
+        ptr::null_mut()
+    })
 }
 
 pub(crate) fn resolutions() -> *mut c_void {
@@ -201,6 +217,22 @@ pub(crate) fn is_new() -> i8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn original_modes_are_unsigned_64_bit_values() {
+        use crate::native::safearray;
+        let modes = sorted_modes(&[[900, 700, 75], [640, 480, 0]]);
+        let array = safearray::allocate(&modes).unwrap();
+        // SAFETY: this test owns the descriptor until its final release.
+        unsafe {
+            assert_eq!(safearray::read::<u32>(array), None);
+            let values = safearray::read::<u64>(array).unwrap().unwrap();
+            assert_eq!(values.len(), 4);
+            assert_eq!(values[0], values[1]);
+            assert_eq!(values[3], (900u64 << 32) | (700 << 16) | 75);
+            safearray::release(array).unwrap();
+        }
+    }
+
     #[test]
     fn sorted_packed_modes_keep_repeats_and_the_two_extra_modes() {
         assert_eq!(

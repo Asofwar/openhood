@@ -1,6 +1,8 @@
 //! Array and numeric adapters for the memory stream imports.
 //! The managed array stays pinned until the import returns.
 
+pub(crate) mod original;
+
 use super::{
     save_stream::{self, memory},
     write_value, NULL_REFERENCE, OUT_OF_RANGE,

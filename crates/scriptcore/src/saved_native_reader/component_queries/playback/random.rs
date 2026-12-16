@@ -313,6 +313,43 @@ pub(crate) fn stop(owner: u64, priority: u32, id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(native_stubs)]
+    #[allow(unsafe_code)]
+    #[test]
+    fn automation_clip_inputs_use_unsigned_ids_and_float_channels() {
+        use crate::native::safearray;
+        let ids = safearray::allocate(&[u64::MAX, 1u64 << 32]).unwrap();
+        let weights = safearray::allocate(&[0.25f32]).unwrap();
+        let repeats = safearray::allocate_allow_empty::<f32>(&[]).unwrap();
+        let wrong = safearray::allocate(&[0u32]).unwrap();
+        // SAFETY: the caller owns all four arrays. Reject a wrong VARTYPE
+        // before querying the reader or trying to resolve installed clips.
+        unsafe {
+            assert_eq!(
+                start(
+                    0,
+                    0,
+                    0.,
+                    [0; 16],
+                    safearray::read::<u64>(ids),
+                    safearray::read::<f32>(weights),
+                    safearray::read::<f32>(wrong),
+                ),
+                0
+            );
+            let nodes = safearray::read::<u64>(ids).unwrap().unwrap();
+            let gains = safearray::read::<f32>(weights).unwrap().unwrap();
+            let loops = safearray::read::<f32>(repeats).unwrap().unwrap();
+            for array in [ids, weights, repeats, wrong] {
+                safearray::release(array).unwrap();
+            }
+            assert_eq!(nodes, [u64::MAX, 1u64 << 32]);
+            assert_eq!(gains, [0.25]);
+            let settings = Settings::read(0., key_from_bytes([0; 16]), nodes, gains, loops);
+            assert!(settings.choices.is_empty());
+        }
+    }
+
     fn choice(instance: u64, total: f32) -> Choice {
         let key = Tgi {
             type_id: oh_formats::types::CLIP,
