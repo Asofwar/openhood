@@ -10,6 +10,7 @@ pub(crate) mod tuning;
 #[derive(Default)]
 pub(super) struct Lot {
     dark: bool,
+    pub(super) roofs: super::roofs::State,
     attachment: Option<houseboat::Attachment>,
     kind: Option<LotKind>,
     text: [Option<(u64, Vec<u16>)>; 2],

@@ -677,6 +677,16 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_HasAnyRoofAtPosImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::roofs::at_position(crate::native::read_vector3(_arg0.0)))"),
+            ("ScriptCore.World", "World_HasAnyRoofImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::roofs::has_any(_arg0))"),
+            ("ScriptCore.World", "World_HasAnyRoofWithAdjustableSlopeImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::roofs::adjustable(_arg0))"),
+            ("ScriptCore.World", "World_HasPagodaRoofsImpl") => (Scalar("i8"), &[], "i8::from(crate::saved_native_reader::roofs::has_pagoda())"),
+            ("ScriptCore.World", "World_HasRoofsWhoseSlopesCantBeChangedImpl") => (Scalar("i8"), &[], "i8::from(crate::saved_native_reader::roofs::has_fixed())"),
+            ("ScriptCore.World", "World_LotAreRoofChangesAllowedImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::roofs::allowed(_arg0, true))"),
+            ("ScriptCore.World", "World_LotDoAutoRoofImpl") => (Void, &[Scalar("u64")], "crate::saved_native_reader::roofs::auto_roof(_arg0)"),
+            ("ScriptCore.World", "World_LotGetIsAutoRoofEnabledImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::roofs::allowed(_arg0, false))"),
+            ("ScriptCore.World", "World_LotRoofVisibleImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::roofs::visible(_arg0))"),
+            ("ScriptCore.World", "World_LotShowRoofImpl") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::roofs::show(_arg0, _arg1 != 0)"),
             ("ScriptCore.World", "World_ArePointsConnectedByLand") => (Scalar("i8"), &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::terrain::connected(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0)))"),
             ("ScriptCore.World", "World_BuildRoutingDataImpl") => (Void, &[], "crate::saved_native_reader::terrain::build()"),
             ("ScriptCore.CASUtils", "CASUtils_FrameAllImpl") => (Void, &[Scalar("u32"), Pointer], "crate::windows::scene::frame(_arg0, crate::sim_frame::UI_FRAME_ALL, [[0.; 3]; 2]);"),

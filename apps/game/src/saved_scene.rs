@@ -18,7 +18,8 @@ use oh_render::preview::{
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
-        GetDarkLotV1, GetLotFocusV1, LotFocusV1, DARK_LOT_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
+        DrawLotRoofV1, GetDarkLotV1, GetLotFocusV1, LotFocusV1, DARK_LOT_SYMBOL_V1,
+        DRAW_LOT_ROOF_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
@@ -104,6 +105,7 @@ struct LiveSceneSources {
     pick: pick::Source,
     focus: GetLotFocusV1,
     dark_lot: GetDarkLotV1,
+    draw_roof: DrawLotRoofV1,
     terrain: CopyLotTerrainV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
@@ -180,6 +182,9 @@ impl LiveSceneSources {
             // SAFETY: the scene library exposes a synchronous scalar query.
             dark_lot: *unsafe { library.get::<GetDarkLotV1>(DARK_LOT_SYMBOL_V1) }
                 .context("find the lot ambient switch")?,
+            // SAFETY: the script host owns this synchronous per-lot query.
+            draw_roof: *unsafe { library.get::<DrawLotRoofV1>(DRAW_LOT_ROOF_SYMBOL_V1) }
+                .context("find the lot roof visibility switch")?,
             created_models: created_models::load(library)?,
             slot_models: created_models::load_slots(library)?,
             particle_jet,
@@ -1094,7 +1099,11 @@ impl SavedSceneRenderer {
             (
                 &LotFrameOptions {
                     view,
-                    roofs: RoofVisibility::ExteriorOnly,
+                    roofs: if live.is_some_and(|(sources, _)| (sources.draw_roof)(lot_id) == 0) {
+                        RoofVisibility::Hidden
+                    } else {
+                        RoofVisibility::ExteriorOnly
+                    },
                     light,
                 },
                 LotParticles {

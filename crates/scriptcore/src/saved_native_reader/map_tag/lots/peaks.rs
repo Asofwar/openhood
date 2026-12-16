@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 /// Very small mansards are built as their untruncated counterparts. For a
 /// diamond, the shorter side is the distance between two adjacent tips of
 /// the outline after extending each tip by one metre.
-fn constructed_kind(shape: RoofShape) -> u32 {
+pub(in crate::saved_native_reader) fn constructed_kind(shape: RoofShape) -> u32 {
     let [x, z] = [0, 1].map(|i| (shape.end[i] - shape.start[i]).abs());
     match shape.kind {
         4 | 27 if x.min(z) < 7. => {
@@ -58,7 +58,7 @@ fn round_peak(shape: RoofShape, base: f32, lot: [f32; 2]) -> f32 {
     (f64::from(base) + f64::from(radius) * f64::from(rise) * f64::from(factor)) as f32
 }
 
-pub(super) fn height(
+pub(in crate::saved_native_reader) fn height(
     mut shape: RoofShape,
     base: f32,
     lot: [f32; 2],
@@ -121,10 +121,10 @@ pub(super) fn height(
 }
 
 /// Only curved pieces need the profiles, shared across every roof on a lot.
-pub(super) struct Profiles(BTreeMap<String, oh_audio::ResponseCurve>);
+pub(in crate::saved_native_reader) struct Profiles(BTreeMap<String, oh_audio::ResponseCurve>);
 
 impl Profiles {
-    pub(super) fn load(ordinal: u32) -> Result<Self> {
+    pub(in crate::saved_native_reader) fn load(ordinal: u32) -> Result<Self> {
         let ini = crate::object_factory::saved_or_catalog(oh_dbpf::Tgi {
             type_id: crate::clouds::SKY_INI_TYPE,
             group: 0,
@@ -170,7 +170,7 @@ impl Profiles {
         )
     }
 
-    fn sample(&self, section: &str, t: f32) -> Option<f32> {
+    pub(in crate::saved_native_reader) fn sample(&self, section: &str, t: f32) -> Option<f32> {
         Some(self.0.get(&section.to_ascii_lowercase())?.evaluate(t))
     }
 

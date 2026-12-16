@@ -363,6 +363,8 @@ mod query_index;
 #[cfg(native_stubs)]
 pub(crate) mod roof_above;
 #[cfg(native_stubs)]
+pub(crate) mod roofs;
+#[cfg(native_stubs)]
 pub(crate) mod rooms;
 #[cfg(native_stubs)]
 mod route_animation;

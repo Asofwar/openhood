@@ -13,7 +13,7 @@ use oh_formats::{
 };
 use std::borrow::Cow;
 
-mod peaks;
+pub(in crate::saved_native_reader) mod peaks;
 #[cfg(test)]
 mod tests;
 

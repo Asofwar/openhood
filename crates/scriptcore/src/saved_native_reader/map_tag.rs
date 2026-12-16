@@ -8,7 +8,7 @@ use oh_dbpf::Tgi;
 use oh_formats::lot::ModelBounds;
 use std::ffi::c_void;
 
-mod lots;
+pub(super) mod lots;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;

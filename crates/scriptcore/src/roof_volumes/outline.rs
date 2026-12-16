@@ -104,7 +104,7 @@ fn style_kind(
 
 type Point = [f32; 2];
 
-fn contains(mut shape: RoofShape, lot: Point, point: Point, eaves: bool) -> bool {
+pub(crate) fn contains(mut shape: RoofShape, lot: Point, point: Point, eaves: bool) -> bool {
     let kind = shape.kind;
     match kind {
         1..=6 | 18..=21 | 27 => {

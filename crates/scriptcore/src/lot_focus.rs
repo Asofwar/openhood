@@ -29,6 +29,11 @@ pub const GET_LOT_FOCUS_SYMBOL_V1: &[u8] = b"openhood_get_lot_focus_v1\0";
 pub type GetDarkLotV1 = extern "system" fn(u64) -> i8;
 pub const DARK_LOT_SYMBOL_V1: &[u8] = b"oh_dark_lot_v1\0";
 
+/// Nonzero if the saved roof mesh is still present and enabled on this lot.
+pub type DrawLotRoofV1 = extern "system" fn(u64) -> i8;
+/// Resolve the per-lot roof display query in the live host.
+pub const DRAW_LOT_ROOF_SYMBOL_V1: &[u8] = b"oh_lot_roof_draw_v1\0";
+
 #[cfg(test)]
 mod tests {
     use super::*;
