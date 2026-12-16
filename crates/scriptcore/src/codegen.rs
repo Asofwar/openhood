@@ -917,7 +917,7 @@ fn native_forwarder(
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateTravelSimThumbnail") => (Scalar("i8"), &[AbiKind::Aggregate(16), Scalar("u64"), Scalar("u32"), Scalar("u8")], "crate::thumbnail_manager::database::travel(_arg0.0,_arg1,_arg2,_arg3)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_IsCheatSaveSimFaceEnabled") => (Scalar("i8"), &[], "i8::from(crate::thumbnail_manager::RETAIL_FACE_EXPORT)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_SaveSimFaceThumbnail") => (Scalar("i8"), &[AbiKind::Aggregate(16), Scalar("u32"), Scalar("u32"), AbiKind::WideString, AbiKind::WideString, AbiKind::WideString], "i8::from(crate::thumbnail_manager::RETAIL_FACE_EXPORT)"),
-            ("ScriptCore.ThumbnailManager", "ThumbnailManager_SetCheatSaveSimFace") => (Void, &[Scalar("i32")], "()"),
+            ("ScriptCore.ThumbnailManager", "ThumbnailManager_SetCheatSaveSimFace") => (Void, &[Scalar("i32")], "{}"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddModel") => (Scalar("u64"), &[Scalar("u32")], "crate::thumbnail_manager::preparation::model(_arg0)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddSimBuilder") => (Scalar("u64"), &[Scalar("u32")], "crate::thumbnail_manager::preparation::builder(_arg0)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_AddBoneDeltaFromBuilder") => (Scalar("u64"), &[Scalar("u32")], "crate::thumbnail_manager::preparation::bones(_arg0)"),
@@ -8753,9 +8753,11 @@ mod tests {
                 generated.aliases[0].symbol
             ))
             .unwrap();
-        assert!(original.contains("record_initialization_stub"));
+        assert!(!generated.rust_source.contains("record_initialization_stub"));
+        assert!(original.contains("crate::resources::simulation_keys_array()"));
         assert!(!original.contains("crate::resources::simulation_keys()"));
         assert!(alias.contains("crate::resources::simulation_keys()"));
+        assert!(!alias.contains("crate::resources::simulation_keys_array()"));
         assert!(!alias.contains("crate::record_native_call("));
     }
 
