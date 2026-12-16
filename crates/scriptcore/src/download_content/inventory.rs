@@ -7,7 +7,7 @@ use oh_dbpf::Tgi;
 
 const INVENTORY: u32 = 0xb4dd_716b;
 
-fn key(instance: u64) -> Tgi {
+pub(super) fn key(instance: u64) -> Tgi {
     Tgi {
         type_id: INVENTORY,
         group: 0,
@@ -77,7 +77,7 @@ use std::{ffi::c_void, sync::PoisonError};
 /// Four absolute offsets point to the full resource table, the local
 /// table, the object identifiers, and the start of the managed stream.
 /// The native property tree immediately follows this header.
-fn encode(transfer: &Transfer, objects: &[u8], local: &[Tgi]) -> Option<Vec<u8>> {
+pub(super) fn encode(transfer: &Transfer, objects: &[u8], local: &[Tgi]) -> Option<Vec<u8>> {
     let mut data = vec![0; 16];
     data.extend(objects);
     let script = data.len();

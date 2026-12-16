@@ -116,6 +116,15 @@ impl Description {
     }
 }
 
+pub(super) fn export_description(transfer: Transfer) -> Option<Vec<u8>> {
+    Description {
+        transfer,
+        flags: 0,
+        bin: Vec::new(),
+    }
+    .encode()
+}
+
 fn append_materials(
     key: Tgi,
     keys: &mut Vec<Tgi>,

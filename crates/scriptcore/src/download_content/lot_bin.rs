@@ -75,7 +75,7 @@ pub(crate) fn delete(id: u64) -> i8 {
     1
 }
 
-fn snapshot(id: u64, new_id: u64) -> Option<Entries> {
+pub(super) fn snapshot(id: u64, new_id: u64) -> Option<Entries> {
     let (mut out, dependencies) = {
         let bin = bins::scratch();
         if !bin.records.contains_key(&key(HEADER, id))

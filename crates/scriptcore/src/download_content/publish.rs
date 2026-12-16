@@ -12,6 +12,7 @@ use std::{
     sync::Mutex,
 };
 use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+pub(crate) mod items;
 mod meta;
 use meta::{escape, Meta};
 
@@ -101,7 +102,8 @@ fn encode(kind: &str, mut records: Entries, meta: &Meta) -> Option<Vec<u8>> {
     let thumb = records
         .iter()
         .filter(|(k, data)| {
-            matches!(k.type_id,0xd84e_7fc4..=0xd84e_7fc7|0x6b6d_837c..=0x6b6d_837f)
+            (kind == "sim"
+                || matches!(k.type_id,0xd84e_7fc4..=0xd84e_7fc7|0x6b6d_837c..=0x6b6d_837f))
                 && data.starts_with(b"\x89PNG")
         })
         .max_by_key(|(_, v)| v.len())
