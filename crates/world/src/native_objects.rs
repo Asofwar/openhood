@@ -401,6 +401,47 @@ pub struct NativeObjects {
 }
 
 impl NativeObjects {
+    /// A copy for transfer. No borrow into the world survives a managed callback.
+    pub fn inventory_appearance(&self, guid: u64) -> Option<appearance::Appearance> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world.get::<appearance::Appearance>(entity).copied()
+    }
+
+    /// Restore the detached pose before resolving references to other imported
+    /// objects. The parent pass uses normal slot and joint bookkeeping.
+    pub fn import_detached(
+        &mut self,
+        guid: u64,
+        pose: Option<NativeTransform>,
+        preset: Option<Tgi>,
+        appearance: appearance::Appearance,
+    ) -> Option<()> {
+        let handle = self.handle_for_guid(guid)?;
+        let entity = self.dynamic.get(&handle)?.entity;
+        if let Some(mut pose) =
+            pose.filter(|_| self.get(handle).is_some_and(|o| o.transform.is_some()))
+        {
+            pose.parent = None;
+            if !pose
+                .position
+                .iter()
+                .chain(&pose.rotation)
+                .all(|v| v.is_finite())
+            {
+                return None;
+            }
+            self.replace_subtree(handle, pose, SavedPose::root(pose))?;
+        }
+        if let Some(mut object) = self.world.get_mut::<NativeObjectState>(entity) {
+            object.preset = preset;
+            if appearance.model_source.is_some() {
+                object.visual = appearance.model_source
+            }
+        }
+        self.restore_appearance(guid, appearance);
+        Some(())
+    }
+
     /// A counter that grows on every call that may change the registry.
     /// Derived data computed at one revision stays valid while it is the same.
     pub fn revision(&self) -> u64 {

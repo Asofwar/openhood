@@ -11,7 +11,7 @@ mod clearance;
 #[cfg(native_stubs)]
 mod placement;
 #[cfg(native_stubs)]
-pub(super) use attach::{advance, refresh_owner, Joint};
+pub(super) use attach::{advance, refresh_owner, restore_attachment, Joint};
 #[cfg(native_stubs)]
 pub(crate) use attach::{attach_bone, attach_to_slot};
 #[cfg(native_stubs)]

@@ -217,7 +217,7 @@ pub(crate) fn attach_to_slot(
         slot_hash: name,
         flags: [u8::from(occupy != 0), 0],
     };
-    match attach(reader, child, link, force_bind_pose != 0) {
+    match attach(reader, child, link, force_bind_pose != 0, None) {
         Ok(code) => code,
         Err(error) => {
             record_unimplemented_in(reader, "Slots_AttachToSlotImpl");
@@ -230,7 +230,27 @@ pub(crate) fn attach_to_slot(
     }
 }
 
-fn attach(reader: &mut Reader, child: u64, link: NativeParent, force_bind: bool) -> Result<i32> {
+pub(in crate::saved_native_reader) fn restore_attachment(
+    reader: &mut Reader,
+    child: u64,
+    local: NativeTransform,
+) -> Result<i32> {
+    attach(
+        reader,
+        child,
+        local.parent.context("imported slot has no parent")?,
+        false,
+        Some(local),
+    )
+}
+
+fn attach(
+    reader: &mut Reader,
+    child: u64,
+    link: NativeParent,
+    force_bind: bool,
+    offset: Option<NativeTransform>,
+) -> Result<i32> {
     let parent = link.guid;
     let name = link.slot_hash;
     let world = &reader.world;
@@ -286,10 +306,13 @@ fn attach(reader: &mut Reader, child: u64, link: NativeParent, force_bind: bool)
         frame.iter().flatten().all(|v| v.is_finite()),
         "invalid slot frame"
     );
-    let status = reader
-        .world
-        .attach_to_slot(child, link, frame, containment)
-        .context("unresolved attachment hierarchy")?;
+    let status = match offset {
+        Some(local) => reader
+            .world
+            .attach_with_offset(child, local, frame, containment),
+        None => reader.world.attach_to_slot(child, link, frame, containment),
+    }
+    .context("unresolved attachment hierarchy")?;
     if status == SlotAttachment::Attached {
         attached(reader, child, parent, joint);
     }

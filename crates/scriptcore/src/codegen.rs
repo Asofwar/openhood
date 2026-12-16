@@ -175,6 +175,14 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.DownloadContent",
+                        "DownloadContent_ImportInventoryImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
+                        "DownloadContent_StoreInventoryImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
                         "DownloadContent_SaveCustomSim"
                     )
                     | (
@@ -593,6 +601,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_StoreInventoryImpl") => (Scalar("u64"), &[Pointer, Pointer, Pointer], "unsafe { crate::download_content::inventory::store(_arg0,_arg1,_arg2) }"),
+            ("ScriptCore.DownloadContent", "DownloadContent_ImportInventoryImpl") => (Scalar("i8"), &[Scalar("u64"), Pointer, Pointer, Pointer], "unsafe { crate::download_content::inventory::import(_arg0,_arg1,_arg2,_arg3) }"),
             ("ScriptCore.DownloadContent", "DownloadContent_DeleteInventoryImpl") => (Scalar("i8"), &[Scalar("u64")], "crate::download_content::inventory::delete(_arg0)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateHouseholdSimThumbnail") => (Void, &[AbiKind::Aggregate(16), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u8"), Scalar("i8"), Scalar("u32"), Pointer], "crate::thumbnail_manager::generation::Sim{outfit:_arg0.0, group:_arg2,sizes:_arg3, technique:_arg4, invalidate:_arg5!=0,age_gender:_arg6}.generate(_arg7)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_KeyExistsInDB") => (Scalar("i8"), &[AbiKind::Aggregate(16), Scalar("u64"), Scalar("i32"), Scalar("i32"), Scalar("i32"), Scalar("i32")], "crate::thumbnail_manager::database::Query{source:_arg0.0,template:_arg1,index:_arg2,size:_arg3,camera:_arg4,technique:_arg5}.exists()"),

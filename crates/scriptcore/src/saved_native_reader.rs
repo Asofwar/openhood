@@ -331,6 +331,8 @@ mod motion;
 #[cfg(native_stubs)]
 pub(crate) use motion::{set_object_forward, set_object_rotation, set_object_transform};
 #[cfg(native_stubs)]
+pub(crate) mod inventory;
+#[cfg(native_stubs)]
 pub(crate) mod object_clone;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod outside_lot;
@@ -2153,11 +2155,24 @@ pub(super) fn stage_catalog_object(
     model: CatalogModel,
     animation: CatalogAnimation,
 ) -> Result<StagedObject> {
+    stage_import(catalog, model, animation, None)
+}
+
+#[cfg(any(native_stubs, test))]
+pub(super) fn stage_import(
+    catalog: Tgi,
+    model: CatalogModel,
+    animation: CatalogAnimation,
+    reserved: Option<u64>,
+) -> Result<StagedObject> {
     let mut readers = READERS
         .lock()
         .map_err(|_| anyhow!("native reader lock was poisoned"))?;
     let reader = readers.active.as_mut().context("no saved native world")?;
-    stage_catalog_object_in(reader, catalog, model, animation)
+    if reserved.is_none() {
+        return stage_catalog_object_in(reader, catalog, model, animation);
+    }
+    stage_identified_object(reader, catalog, model, animation, reserved)
 }
 
 #[cfg(any(native_stubs, test))]
@@ -2167,6 +2182,17 @@ fn stage_catalog_object_in(
     model: CatalogModel,
     animation: CatalogAnimation,
 ) -> Result<StagedObject> {
+    stage_identified_object(reader, catalog, model, animation, None)
+}
+
+#[cfg(any(native_stubs, test))]
+fn stage_identified_object(
+    reader: &mut Reader,
+    catalog: Tgi,
+    model: CatalogModel,
+    animation: CatalogAnimation,
+    reserved: Option<u64>,
+) -> Result<StagedObject> {
     let CatalogModel {
         visual,
         slots,
@@ -2174,9 +2200,19 @@ fn stage_catalog_object_in(
         has_transform,
         appearance,
     } = model;
-    let guid =
-        crate::download_content::object_guid(|id| reader.world.handle_for_guid(id).is_some())
-            .context("cannot obtain an unused dynamic object GUID")?;
+    let guid = match reserved {
+        Some(id) => {
+            ensure!(
+                id != 0 && reader.world.handle_for_guid(id).is_none(),
+                "duplicate import identifier"
+            );
+            id
+        }
+        None => {
+            crate::download_content::object_guid(|id| reader.world.handle_for_guid(id).is_some())
+                .context("cannot obtain an unused dynamic object GUID")?
+        }
+    };
     let standalone = matches!(
         catalog.type_id,
         oh_world::native_objects::effect::EFFECT_OBJECT | oh_formats::types::OBJK

@@ -253,9 +253,34 @@ impl<'a> CatalogOverrides<'a> {
 }
 
 fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
-    let callbacks = CALLBACKS
-        .get()
-        .context("managed object factory is unavailable")?;
+    create_catalog(key, CatalogOverrides::parse(bytes)?, None)
+}
+
+pub(crate) fn import_object(
+    id: u64,
+    key: Tgi,
+    script_class: Option<&str>,
+    outfit: Option<Tgi>,
+) -> bool {
+    let overrides = CatalogOverrides {
+        script_class,
+        outfit,
+        ..Default::default()
+    };
+    create_catalog(key, overrides, Some(id)).is_ok_and(|result| result == Some(id))
+}
+
+fn create_catalog(
+    key: Tgi,
+    overrides: CatalogOverrides<'_>,
+    reserved: Option<u64>,
+) -> Result<Option<u64>> {
+    if reserved.is_none() {
+        ensure!(
+            CALLBACKS.get().is_some(),
+            "managed object factory is unavailable"
+        );
+    }
     ensure!(
         key.type_id == types::OBJD,
         "unsupported object catalog key {key}"
@@ -263,13 +288,18 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     let Some(catalog) = catalog_resource(key)? else {
         return Ok(None);
     };
-    let overrides = CatalogOverrides::parse(bytes)?;
     let objk = objd::parse(&catalog)?
         .model_link
         .filter(|key| key.type_id == types::OBJK)
         .context("catalog object has no OBJK link")?;
     let object_key = catalog_resource(objk)?.context("missing catalog OBJK")?;
-    let script = overrides.script(objd::parse_objk_script_class(&object_key)?)?;
+    let class = objd::parse_objk_script_class(&object_key)?;
+    let script =
+        if reserved.is_some() && overrides.script_class.or(class).map_or(true, str::is_empty) {
+            None
+        } else {
+            Some(overrides.script(class)?)
+        };
     let (model, receivers, mut components) = catalog_parts(
         &object_key,
         overrides.realtime,
@@ -304,10 +334,12 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     if sim.is_some() {
         components = reader::CatalogAnimation::default();
     }
-    let object = reader::stage_catalog_object(key, model, components)?;
-    if let Err(error) = reader::stage_script(object, script.clone()) {
-        reader::rollback_object(object);
-        return Err(error);
+    let object = reader::stage_import(key, model, components, reserved)?;
+    if let Some(script) = &script {
+        if let Err(error) = reader::stage_script(object, script.clone()) {
+            reader::rollback_object(object);
+            return Err(error);
+        }
     }
     if let Some(sim) = sim {
         if let Err(error) = reader::stage_sim(object, sim) {
@@ -322,11 +354,9 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     if let Some(materials) = visual.and_then(|visual| catalog_materials(visual).ok()) {
         reader::bind_catalog_materials(object, materials);
     }
-    if (callbacks.create)(
-        object.guid,
-        script.class_name.as_ptr(),
-        script.class_name.len(),
-    ) != 1
+    if script
+        .as_ref()
+        .is_some_and(|s| !create_clone_proxy(object.guid, s))
     {
         reader::rollback_object(object);
         return Ok(None);
@@ -334,7 +364,9 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     if reader::publish_object(object) {
         return Ok(Some(object.guid));
     }
-    (callbacks.remove)(object.guid);
+    if script.is_some() {
+        remove_managed_proxy(object.guid, "Simulator_CreateObjectImpl");
+    }
     reader::rollback_object(object);
     anyhow::bail!("object scope changed while creating {key}")
 }

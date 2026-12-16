@@ -69,6 +69,37 @@ pub(super) fn from_saved(
 }
 
 #[cfg(native_stubs)]
+pub(super) fn imported(
+    plants: &oh_formats::lot::PlantGroup,
+    tree: &super::route_candidates::Tree,
+    pose: Option<oh_world::native_objects::NativeTransform>,
+) -> Option<GroupBounds> {
+    use oh_formats::{speedtree, types};
+    let key = oh_dbpf::Tgi {
+        type_id: types::SPT2,
+        ..plants.model
+    };
+    let vfs = crate::resources::player_vfs().ok()?;
+    let bytes = vfs.read(&vfs.get(&key)?).ok()?;
+    let reach = speedtree::collision(&bytes, key)
+        .ok()
+        .and_then(|shape| bound(&plants.instances, shape));
+    let cluster = pose.and_then(|pose| {
+        Cluster::new(
+            &plants.instances,
+            tree.footprint.as_deref()?,
+            speedtree::bounds(&bytes, key).ok()?,
+            &oh_formats::lot::PlacementTransform {
+                position: pose.position,
+                rotation: pose.rotation,
+                parent: None,
+            },
+        )
+    });
+    Some(GroupBounds { reach, cluster })
+}
+
+#[cfg(native_stubs)]
 impl GroupBounds {
     pub(super) fn local_bounds(&self) -> Option<map_tag::Bounds> {
         self.cluster.as_ref().map(|cluster| cluster.bounds)

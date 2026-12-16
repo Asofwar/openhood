@@ -166,6 +166,8 @@ pub struct Placement<'a> {
     pub model_preset: Option<CompositorPreset<'a>>,
     /// Selected Model material-state hash, including zero when explicitly stored.
     pub model_material: Option<u32>,
+    /// Combined model selector bits, kept when transferring this component.
+    pub model_flags: u32,
     /// Model component resource ordinals loaded into native +8, +0x18 and +0x28.
     pub model_keys: Option<[u16; 3]>,
     /// Bounds saved with the Model component, including a point at the origin.
@@ -363,6 +365,7 @@ impl<'a> Placements<'a> {
             let mut texture_recipes = Vec::new();
             let mut model_preset = None;
             let mut model_material = None;
+            let mut model_flags = 0;
             let mut model_keys = None;
             let mut model_bounds = None;
             let mut animation_ref = None;
@@ -395,6 +398,7 @@ impl<'a> Placements<'a> {
                         read_model(&mut reader, version, keys, &mut texture_recipes).map(|model| {
                             model_preset = model.preset;
                             model_material = Some(model.material);
+                            model_flags = model.flags;
                             model_keys = Some(model.keys);
                             model_bounds = Some(model.bounds);
                         })
@@ -500,6 +504,7 @@ impl<'a> Placements<'a> {
                 steering_kind,
                 texture_recipes,
                 model_preset,
+                model_flags,
                 model_material,
                 model_keys,
                 model_bounds,
@@ -814,6 +819,7 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
 struct PlacementModel<'a> {
     preset: Option<CompositorPreset<'a>>,
     material: u32,
+    flags: u32,
     keys: [u16; 3],
     bounds: ModelBounds,
 }
@@ -858,7 +864,7 @@ fn read_model<'a>(
         .then(|| read_inline_preset(reader, preset, None))
         .transpose()?
         .filter(|preset| !preset.material.is_empty());
-    reader.skip(4)?;
+    let flags = reader.word()?;
     let material = reader.word()?;
     let [proxy_state] = reader.array()?;
     let mut corners = [[0.; 3]; 2];
@@ -869,6 +875,7 @@ fn read_model<'a>(
     Ok(PlacementModel {
         preset: model_preset,
         material,
+        flags,
         keys: model_keys,
         bounds: ModelBounds {
             proxy_state,
@@ -1309,6 +1316,7 @@ mod tests {
             texture_recipes: vec![(specular, &second), (fabric, &nested), (diffuse, &first)],
             model_preset: None,
             model_material: None,
+            model_flags: 0,
             model_keys: None,
             model_bounds: None,
             animation_ref: None,

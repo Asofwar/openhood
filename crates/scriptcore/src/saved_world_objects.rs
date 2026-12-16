@@ -86,6 +86,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) model_material: Option<u32>,
     pub(crate) model_source: Option<Tgi>,
     #[cfg(native_stubs)]
+    pub(crate) transfer: Option<Box<crate::saved_native_reader::inventory::Extras>>,
+    #[cfg(native_stubs)]
     pub(crate) model_bounds: Option<lot::ModelBounds>,
     #[cfg(native_stubs)]
     pub(crate) animation_rig: Option<Tgi>,
@@ -326,6 +328,8 @@ fn join_placement(
     group_id: u64,
     placement: Placement<'_>,
 ) -> Result<SavedWorldObject> {
+    #[cfg(native_stubs)]
+    let transfer = crate::saved_native_reader::inventory::from_placement(&placement, keys);
     let prefix = placement.prefix;
     ensure!(prefix.id != 0, "saved object GUID is null");
     ensure!(
@@ -406,6 +410,8 @@ fn join_placement(
         sim_component: prefix.components.contains(&0x2270_6efa),
         lighting_dimmer: placement.lighting_dimmer,
         model_material: placement.model_material,
+        #[cfg(native_stubs)]
+        transfer,
         #[cfg(native_stubs)]
         model_bounds: placement.model_bounds,
         #[cfg(native_stubs)]

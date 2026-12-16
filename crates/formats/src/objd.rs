@@ -214,6 +214,26 @@ pub fn catalog_blocks_water(data: &[u8]) -> Result<bool, Error> {
         && object.first_subcategories & EXCLUDED == 0)
 }
 
+/// Replacement object used when a catalog product cannot be imported.
+/// Only version 19 and later have the two selectors and their
+/// counted pairs between audio names and the fallback resource ordinal.
+pub fn fallback_object(data: &[u8]) -> Result<Option<Tgi>, Error> {
+    let (version, _, keys) = keyed(data, false)?;
+    if version < 0x12 {
+        return Ok(None);
+    }
+    let mut body = placement_tail(data)?.1;
+    body.skip(4)?;
+    body.catalog_string()?;
+    body.catalog_string()?;
+    if version >= 0x13 {
+        body.skip(8)?;
+        let count = body.count()?;
+        body.skip(count.checked_mul(8).ok_or(Error::Truncated)?)?;
+    }
+    lookup(&keys, body.count()?)
+}
+
 /// The containment mask is serialized after optional cutout, shell and
 /// blueprint fields. Prefix-only queries do not need this part of the record.
 pub fn slot_placement_flags(data: &[u8]) -> Result<u32, Error> {

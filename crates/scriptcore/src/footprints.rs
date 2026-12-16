@@ -56,6 +56,10 @@ pub(crate) struct FootprintState {
 }
 
 impl FootprintState {
+    #[cfg(native_stubs)]
+    pub(crate) fn area_states(&self) -> [Vec<u32>; 2] {
+        self.lists.each_ref().map(|list| list.states.clone())
+    }
     /// Joins saved flags with the placement areas of the first resource and
     /// the slot areas of the second. Returns `None` when a list cannot be matched.
     ///

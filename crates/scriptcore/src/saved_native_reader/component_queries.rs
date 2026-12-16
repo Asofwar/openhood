@@ -86,7 +86,8 @@ pub(crate) struct SavedComponents {
     /// Present when the placement has an Animation component.
     animation: Option<AnimationTracks>,
     /// Present when the placement has a Sim component; `None` inside is a null outfit key.
-    sim_outfit: Option<Option<Tgi>>,
+    pub(super) sim_outfit: Option<Option<Tgi>>,
+    pub(super) transfer: Option<Box<super::inventory::Extras>>,
     /// Kept independently of the active outfit, including across save/load.
     delayed_outfit: Option<Tgi>,
 }
@@ -98,6 +99,7 @@ impl SavedComponents {
         let mut fresh = Self {
             elevation: self.elevation,
             tree: self.tree.clone(),
+            transfer: self.transfer.clone(),
             sim_outfit: self.sim_outfit,
             ..Self::created_object(self.animation.is_some())
         };
@@ -155,6 +157,7 @@ impl SavedComponents {
             delayed_outfit: object.delayed_outfit,
             elevation: object.elevation,
             script_class: object.script_class.clone(),
+            transfer: object.transfer.clone(),
             tree: object
                 .plants
                 .as_ref()

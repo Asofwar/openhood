@@ -153,6 +153,7 @@ impl NativeObjects {
         guid: u64,
         parent: NativeParent,
         frame: super::Affine,
+        containment: bool,
     ) -> Option<SlotAttachment> {
         if parent.flags[1] != 0 {
             return None;

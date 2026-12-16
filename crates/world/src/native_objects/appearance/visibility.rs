@@ -30,6 +30,29 @@ impl Flags {
     }
 }
 
+impl super::VisualState {
+    /// Export includes transient gates that are reset when loading an OBJN.
+    pub fn inventory_flags(&self) -> u32 {
+        u32::from(self.visibility.0)
+            | u32::from(self.on_active_lot) << 6
+            | u32::from(self.never_fade) << 9
+            | u32::from(self.propagate_fade) << 10
+            | u32::from(self.do_not_draw) << 15
+            | u32::from(self.ghost[0] != 0) << 16
+            | self.snow_blockers
+    }
+
+    pub fn set_inventory_flags(&mut self, flags: u32) {
+        self.visibility = Flags(flags as u16 & (INHERITED_MASK | SCENE | 4 | 0x100));
+        self.on_active_lot = flags & 0x40 != 0;
+        self.never_fade = flags & 0x200 != 0;
+        self.propagate_fade = flags & 0x400 != 0;
+        self.do_not_draw = flags & 0x8000 != 0;
+        self.ghost[0] = u32::from(flags & 0x10000 != 0);
+        self.snow_blockers = flags & 0x1e0000;
+    }
+}
+
 impl Appearance {
     pub(in crate::native_objects) fn scene_hidden(&self) -> bool {
         self.visual.is_some_and(|v| !v.visibility.shown())
