@@ -270,6 +270,15 @@ impl IndexedSaveSlot {
     }
 
     #[cfg(native_stubs)]
+    pub(crate) fn companion_packages(
+        &self,
+    ) -> impl Iterator<Item = (std::ffi::OsString, Arc<Package>)> + '_ {
+        self.companions
+            .iter()
+            .filter_map(|item| Some((item.path.file_name()?.to_owned(), Arc::clone(&item.package))))
+    }
+
+    #[cfg(native_stubs)]
     pub(crate) fn travel_database(&self) -> Option<Arc<Package>> {
         let entry = self.companions.iter().find(|entry| {
             entry

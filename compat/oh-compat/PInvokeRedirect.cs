@@ -128,6 +128,12 @@ namespace OpenHood.Compat
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_SaveTravelSim", 5, 0,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_SaveTravelSim", 5, 1,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.DownloadContent", "DownloadContent_SaveTravelSim", 5, 2,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
                 AdjustStringReturns(module, "ScriptCore.DownloadContent", 1,
                     "DownloadContent_GetPackageNameImpl");
                 AdjustStringReturns(module, "ScriptCore.DownloadContent", 1,

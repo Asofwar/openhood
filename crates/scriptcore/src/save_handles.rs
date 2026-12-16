@@ -325,6 +325,14 @@ fn read_saved_objects(id: u32) -> Result<()> {
         mount.add_travel_photos(travel)?;
     }
     save_resource_scope::set_file_name(slot.active_world_file_name());
+    if let (Some(db), Some(name)) = (
+        save_resource_scope::companions(),
+        slot.active_world_file_name(),
+    ) {
+        db.write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mount(&name, slot.companion_packages());
+    }
     if let Some(staged) = &native_reader {
         if let Err(error) = staged
             .reader

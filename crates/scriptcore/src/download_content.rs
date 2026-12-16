@@ -28,6 +28,8 @@ pub(crate) mod source;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod streams;
+#[cfg(native_stubs)]
+pub(crate) mod travel;
 
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

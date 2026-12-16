@@ -3,7 +3,7 @@
 
 use super::{packages, source::Reader};
 use crate::{resources, save_resource_scope};
-use oh_dbpf::{Package, Tgi};
+use oh_dbpf::Tgi;
 use oh_formats::types::{SIMO, TXTC, TXTF};
 use std::{
     collections::BTreeMap,
@@ -80,7 +80,7 @@ pub(super) fn replace_table(ty: u32, bytes: &mut [u8], map: &BTreeMap<Tgi, Tgi>)
     Some(())
 }
 
-pub(super) fn sim(keys: &mut [Tgi], source: &Package) -> Option<()> {
+pub(super) fn sim(keys: &mut [Tgi], source: &super::travel::Layer) -> Option<()> {
     let owner = save_resource_scope::active_package().ok()??;
     let mut map = BTreeMap::new();
     let mut resources = BTreeMap::new();
@@ -88,16 +88,12 @@ pub(super) fn sim(keys: &mut [Tgi], source: &Package) -> Option<()> {
         if !matches!(key.type_id, SIMO | TXTC | TXTF) || map.contains_key(&key) {
             continue;
         }
-        let Some(entry) = source
-            .entries()
-            .iter()
-            .find(|row| row.tgi == key && row.has_stream())
-        else {
+        let Some(data) = source.read(&key) else {
             map.insert(key, crate::resources::managed_key([0; 16]));
             continue;
         };
         let local = fresh(key, |candidate| resources.contains_key(candidate))?;
-        resources.insert(local, source.read(entry).ok()?.into_owned());
+        resources.insert(local, data);
         map.insert(key, local);
     }
     for (key, data) in &mut resources {

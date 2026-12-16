@@ -14,7 +14,6 @@ use std::{
 
 pub(super) static EDIT: Mutex<()> = Mutex::new(());
 use super::{remap, source::Reader, streams::Transfer};
-use oh_dbpf::Package;
 use std::os::windows::ffi::OsStringExt;
 
 /// SIME uses IGT keys and short table sizes. Earlier records included an
@@ -88,9 +87,197 @@ impl Description {
     }
 }
 
+fn append_materials(
+    key: Tgi,
+    keys: &mut Vec<Tgi>,
+    entries: &mut std::collections::BTreeMap<Tgi, Vec<u8>>,
+) {
+    use oh_formats::types::{TXTC, TXTF};
+    let mut stack = vec![key];
+    while let Some(key) = stack.pop() {
+        if !matches!(key.type_id, TXTC | TXTF) {
+            continue;
+        }
+        if entries.contains_key(&key) {
+            keys.push(key);
+            continue;
+        }
+        let Some(data) = resource(&key) else { continue };
+        keys.push(key);
+        if key.type_id == TXTC {
+            if let Ok(recipe) = oh_formats::character_materials::parse_recipe(&data) {
+                for step in recipe
+                    .steps
+                    .iter()
+                    .rev()
+                    .filter(|s| s.id == Some(0x0342_10a5))
+                {
+                    stack.extend(
+                        step.references
+                            .iter()
+                            .rev()
+                            .filter(|r| r.property == 0xdcff_6d7b)
+                            .filter_map(|r| r.key),
+                    );
+                }
+            }
+        }
+        entries.insert(key, data);
+    }
+}
+
+pub(super) fn collect_resources(
+    keys: &mut Vec<Tgi>,
+    outfit: Tgi,
+) -> std::collections::BTreeMap<Tgi, Vec<u8>> {
+    let mut entries = std::collections::BTreeMap::new();
+    let selected = keys
+        .iter()
+        .any(|k| k.type_id == oh_formats::types::SIMO && k.instance == outfit.instance);
+    for index in 0..keys.len() {
+        let key = keys[index];
+        if entries.contains_key(&key) {
+            continue;
+        }
+        if key.type_id == oh_formats::types::SIMO {
+            if selected && key.instance != outfit.instance {
+                continue;
+            }
+        } else if source::source(resources::managed_key_bytes(Some(key))) != 0
+            && !matches!(
+                key.type_id,
+                oh_formats::types::TXTC | oh_formats::types::TXTF
+            )
+        {
+            continue;
+        }
+        if let Some(bytes) = resource(&key) {
+            if key.type_id == oh_formats::types::SIMO {
+                if let Ok(simo) = oh_formats::sim_presets::parse_simo(&bytes) {
+                    for part in simo.parts {
+                        for pair in part.material_pairs {
+                            for material in pair.into_iter().flatten() {
+                                append_materials(material, keys, &mut entries)
+                            }
+                        }
+                    }
+                }
+            }
+            entries.insert(key, bytes);
+        }
+    }
+    entries
+}
+
+pub(super) fn resource(key: &Tgi) -> Option<Vec<u8>> {
+    if let Some(value) = save_resource_scope::with_resource(key, |data| Ok(data.to_vec())).ok()? {
+        return Some(value);
+    }
+    let vfs = resources::player_vfs().ok()?;
+    Some(vfs.read(&vfs.get(key)?).ok()?.into_owned())
+}
+
+fn save_trip(mut transfer: Transfer, outfit: Tgi, mut key: Tgi) -> Option<Tgi> {
+    use super::travel::{active, TRAVEL};
+    use std::os::windows::ffi::OsStrExt;
+    let data = active()?;
+    let files = data.read().unwrap_or_else(PoisonError::into_inner);
+    let name = files.export.clone();
+    if name.is_empty() {
+        return None;
+    }
+    if key.instance == 0 {
+        key = remap::fresh(
+            Tgi {
+                type_id: SIME,
+                group: 1,
+                instance: 0,
+            },
+            |candidate| {
+                files
+                    .get(OsStr::new(TRAVEL))
+                    .is_some_and(|f| f.contains(candidate))
+            },
+        )?;
+    }
+    drop(files);
+    let resources = collect_resources(&mut transfer.keys, outfit);
+    let bin = name.encode_wide().collect();
+    let description = Description {
+        transfer,
+        flags: 0,
+        bin,
+    }
+    .encode()?;
+    let mut files = data.write().unwrap_or_else(PoisonError::into_inner);
+    if !std::sync::Arc::ptr_eq(&data, &active()?) {
+        return None;
+    }
+    let export = files.update(&name);
+    for (k, bytes) in resources {
+        export.put(k, bytes)
+    }
+    files.update(OsStr::new(TRAVEL)).put(key, description);
+    Some(key)
+}
+
+/// # Safety
+/// The function pointer is the SimSavedCallback delegate rooted by ScriptCore.
+fn saved(key: Tgi) {
+    let callback = super::SIM_SAVED_CALLBACK.load(std::sync::atomic::Ordering::Acquire);
+    if !callback.is_null() {
+        // SAFETY: SetSimSavedCallback registers this exact ABI. Do not hold
+        // the package registry or a writer lock across managed reentry.
+        let notify: unsafe extern "system" fn(u64, u32, u32) =
+            unsafe { std::mem::transmute(callback) };
+        unsafe { notify(key.instance, key.type_id, key.group) };
+    }
+}
+
+/// # Safety
+/// The first three parameters follow Transfer::input. The final parameter
+/// points at a managed ResourceKey, which may already identify a stored Sim.
+pub(crate) unsafe fn travel(
+    keys: *const c_void,
+    ids: *const c_void,
+    script: *const c_void,
+    outfit: [u8; 16],
+    output: *mut c_void,
+) -> i8 {
+    if output.is_null() {
+        return 0;
+    }
+    // SAFETY: the alias pins both byte arrays and supplies a counted id list.
+    let Some(data) = (unsafe { Transfer::input(keys, ids, script) }) else {
+        return 0;
+    };
+    let current = unsafe { output.cast::<[u8; 16]>().read_unaligned() };
+    let guard = EDIT.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(key) = save_trip(
+        data,
+        resources::managed_key(outfit),
+        resources::managed_key(current),
+    ) else {
+        return 0;
+    };
+    drop(guard);
+    saved(key);
+    // SAFETY: the caller owns the in/out ResourceKey.
+    unsafe {
+        output
+            .cast::<[u8; 16]>()
+            .write_unaligned(resources::managed_key_bytes(Some(key)))
+    };
+    1
+}
 fn lookup(key: Tgi) -> Option<Description> {
     if key.type_id != SIME {
         return None;
+    }
+    if key.group & 1 != 0 {
+        if let Some(data) = super::travel::read_sim(&key) {
+            return Description::read(&data);
+        }
     }
     if let Ok(Some(value)) =
         save_resource_scope::with_resource(&key, |bytes| Ok(Description::read(bytes)))
@@ -122,9 +309,10 @@ pub(crate) unsafe fn description(
     }
     if key.group & 1 != 0 && !item.bin.is_empty() {
         let name = std::ffi::OsString::from_wide(&item.bin);
-        if let Some(path) = disk::file("SavedSims", &name) {
-            if let Ok(pkg) = Package::open(path) {
-                let _ = remap::sim(&mut item.transfer.keys, &pkg);
+        if let Some(files) = super::travel::active() {
+            let files = files.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(layer) = files.get(&name) {
+                let _ = remap::sim(&mut item.transfer.keys, layer);
             }
         }
     }
@@ -160,6 +348,9 @@ pub(crate) unsafe fn imported(out: *mut c_void, travel: i32) -> i32 {
         keys.extend(vfs.iter_type(SIME).map(|r| r.tgi()));
     }
     keys.extend(source::saved_sims().into_keys());
+    if travel as u8 != 0 {
+        keys.extend(super::travel::sim_keys())
+    }
     let keys = select(keys, travel as u8 != 0);
     let Ok(count) = i32::try_from(keys.len()) else {
         return 0;

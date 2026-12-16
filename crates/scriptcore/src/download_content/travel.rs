@@ -1,0 +1,150 @@
+//! The current save owns all its companion databases. Travelling Sim
+//! descriptions live in TravelDB. Their dependencies stay in the exporting
+//! world's ExportDB and are copied into the target world on import.
+
+use oh_dbpf::{Package, Tgi};
+use oh_formats::types::SIME;
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    sync::{Arc, PoisonError, RwLock},
+};
+
+pub(super) const TRAVEL: &str = "TravelDB.package";
+
+#[derive(Default)]
+pub(super) struct Layer {
+    original: Option<Arc<Package>>,
+    updates: BTreeMap<Tgi, Option<Vec<u8>>>,
+}
+
+impl Layer {
+    pub(super) fn read(&self, key: &Tgi) -> Option<Vec<u8>> {
+        if let Some(value) = self.updates.get(key) {
+            return value.clone();
+        }
+        let package = self.original.as_ref()?;
+        let entry = package
+            .entries()
+            .iter()
+            .find(|r| r.tgi == *key && r.has_stream())?;
+        Some(package.read(entry).ok()?.into_owned())
+    }
+    pub(super) fn contains(&self, key: &Tgi) -> bool {
+        self.updates.get(key).map_or_else(
+            || {
+                self.original
+                    .iter()
+                    .any(|p| p.entries().iter().any(|r| r.tgi == *key && r.has_stream()))
+            },
+            Option::is_some,
+        )
+    }
+    pub(super) fn keys(&self, ty: u32) -> Vec<Tgi> {
+        let mut keys: std::collections::BTreeSet<Tgi> = self
+            .original
+            .iter()
+            .flat_map(|p| p.entries())
+            .filter(|r| r.tgi.type_id == ty && r.has_stream())
+            .map(|r| r.tgi)
+            .collect();
+        for (key, bytes) in &self.updates {
+            if key.type_id != ty {
+                continue;
+            }
+            if bytes.is_some() {
+                keys.insert(*key);
+            } else {
+                keys.remove(key);
+            }
+        }
+        keys.into_iter().collect()
+    }
+    pub(super) fn put(&mut self, key: Tgi, data: Vec<u8>) {
+        self.updates.insert(key, Some(data));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Companions {
+    files: BTreeMap<OsString, Layer>,
+    pub(super) export: OsString,
+}
+
+impl Companions {
+    pub(crate) fn mount(
+        &mut self,
+        world: &str,
+        files: impl Iterator<Item = (OsString, Arc<Package>)>,
+    ) {
+        self.export = format!(
+            "{}ExportDB.package",
+            world.rsplit_once('.').map_or(world, |(name, _)| name)
+        )
+        .into();
+        for (name, package) in files {
+            self.files.entry(name).or_default().original = Some(package);
+        }
+    }
+    pub(super) fn get(&self, name: &OsStr) -> Option<&Layer> {
+        self.files.get(name).or_else(|| {
+            self.files
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        })
+    }
+    pub(super) fn update(&mut self, name: &OsStr) -> &mut Layer {
+        let key = self
+            .files
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name))
+            .map_or_else(|| name.to_owned(), Clone::clone);
+        self.files.entry(key).or_default()
+    }
+}
+
+pub(super) fn active() -> Option<Arc<RwLock<Companions>>> {
+    crate::save_resource_scope::companions()
+}
+
+pub(super) fn sim_keys() -> Vec<Tgi> {
+    active()
+        .and_then(|files| {
+            files
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(OsStr::new(TRAVEL))
+                .map(|db| db.keys(SIME))
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn read_sim(key: &Tgi) -> Option<Vec<u8>> {
+    let files = active()?;
+    let files = files.read().unwrap_or_else(PoisonError::into_inner);
+    files.get(OsStr::new(TRAVEL))?.read(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn companion_names_preserve_dots_and_fold_ascii_case() {
+        let mut db = Companions::default();
+        db.mount("Town.v2_0x12345678.nhd", std::iter::empty());
+        assert_eq!(db.export, OsStr::new("Town.v2_0x12345678ExportDB.package"));
+        let key = Tgi {
+            type_id: SIME,
+            group: 1,
+            instance: 2,
+        };
+        db.update(OsStr::new(TRAVEL)).put(key, vec![1]);
+        db.update(OsStr::new("TRAVELDB.package")).put(key, vec![2]);
+        assert_eq!(db.files.len(), 1);
+        assert_eq!(
+            db.get(OsStr::new(TRAVEL)).unwrap().read(&key),
+            Some(vec![2])
+        );
+    }
+}

@@ -22,6 +22,8 @@ struct SavedWorld {
     household_thumbnails: crate::household_thumbnails::Index,
     photos: HashMap<Tgi, Resource>,
     imported: HashMap<Tgi, Resource>,
+    #[cfg(native_stubs)]
+    companions: Arc<std::sync::RwLock<crate::download_content::travel::Companions>>,
     identity: Option<WorldIdentity>,
     sky_times: Option<SkyTimes>,
     /// File name of the package the world was read from, as TS3W's resource
@@ -110,6 +112,8 @@ pub(crate) fn mount_saved_world(
             household_thumbnails,
             photos: HashMap::new(),
             imported: HashMap::new(),
+            #[cfg(native_stubs)]
+            companions: Arc::default(),
             identity,
             sky_times,
             file_name: None,
@@ -145,6 +149,13 @@ pub(crate) fn household_image_evicted(key: Tgi) -> bool {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_some_and(|world| world.household_thumbnails.evicted(&key))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn companions(
+) -> Option<Arc<std::sync::RwLock<crate::download_content::travel::Companions>>> {
+    let guard = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.as_ref().map(|w| Arc::clone(&w.companions))
 }
 
 /// Records the file name of the mounted world package.
