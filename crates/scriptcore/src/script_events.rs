@@ -24,6 +24,12 @@ pub(crate) fn method(id: u32, ty: *const u16, name: *const u16) {
     }
 }
 
+pub(crate) fn camera_method(id: u32, ty: *const u16, name: *const u16) {
+    if let Some((register, _)) = HANDLERS.get().filter(|_| id < 5) {
+        register(2, id, ty as usize, name as usize);
+    }
+}
+
 pub(crate) fn delegate(id: u32, callback: *mut c_void) {
     if let Some((register, _)) = HANDLERS.get().filter(|_| id < 76) {
         register(1, id, callback as usize, 0);

@@ -29,6 +29,7 @@ namespace OpenHood.Compat
         }
 
         private static readonly Binding[] world = new Binding[76];
+        private static readonly Binding[] camera = new Binding[5];
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void RegisterEvent(uint operation, uint id, IntPtr a, IntPtr b);
@@ -52,6 +53,13 @@ namespace OpenHood.Compat
         {
             try
             {
+                if (operation == 2)
+                {
+                    if (id < camera.Length)
+                        lock (camera) camera[id] = new Binding { TypeName = Marshal.PtrToStringUni(a),
+                            MethodName = Marshal.PtrToStringUni(b) };
+                    return;
+                }
                 if (operation > 1 || id >= world.Length) return;
                 lock (world)
                 {
@@ -77,11 +85,17 @@ namespace OpenHood.Compat
             }
         }
 
-        private static bool Invoke(uint id, object[] args, out object result)
+        internal static bool Camera(uint id, params object[] args)
+        {
+            object result;
+            return Invoke(camera, id, args, out result);
+        }
+
+        private static bool Invoke(Binding[] events, uint id, object[] args, out object result)
         {
             result = null;
             Binding slot;
-            lock (world) slot = id < world.Length ? world[id] : null;
+            lock (events) slot = id < events.Length ? events[id] : null;
             if (slot == null) return false;
             if (slot.Handler != null)
                 result = slot.Handler.DynamicInvoke(args);
@@ -96,7 +110,7 @@ namespace OpenHood.Compat
         internal static void Notify(uint id, Action original, params object[] args)
         {
             object result;
-            if (!Invoke(id, args, out result)) original();
+            if (!Invoke(world, id, args, out result)) original();
         }
 
         private static int Query(uint id, ulong guid, out int result)
@@ -105,7 +119,7 @@ namespace OpenHood.Compat
             try
             {
                 object value;
-                if (!Invoke(id, new object[] { guid }, out value) || !(value is int)) return 0;
+                if (!Invoke(world, id, new object[] { guid }, out value) || !(value is int)) return 0;
                 result = (int)value;
                 return 1;
             }

@@ -53,6 +53,17 @@ namespace OpenHood.Compat
         {
             try
             {
+                if (kind == 1 || kind == 2)
+                {
+                    if (!WorldEventBridge.Camera(kind, enabled))
+                    {
+                        var name = kind == 1 ? "OnCameraFlyThroughFinished" : "OnCameraControllerSwitch";
+                        ((Action<uint>)Bind(name, typeof(Action<uint>), typeof(uint)))(enabled);
+                    }
+                    return 1;
+                }
+                if ((kind == 3 || kind == 4) && WorldEventBridge.Camera(kind, enabled != 0))
+                    return 1;
                 switch (kind)
                 {
                     case 3:
@@ -81,6 +92,7 @@ namespace OpenHood.Compat
         {
             try
             {
+                if (WorldEventBridge.Camera(0, owner, enabled != 0)) return;
                 if (notify == null)
                     notify = (Action<ulong, bool>)Bind("OnCameraFollowEnabled",
                         typeof(Action<ulong, bool>), typeof(ulong), typeof(bool));

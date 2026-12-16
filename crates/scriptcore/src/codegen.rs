@@ -653,6 +653,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CameraController", "Camera_RegisterCallbackMethod") => (Void, &[Scalar("u32"), AbiKind::WideString, AbiKind::WideString], "crate::script_events::camera_method(_arg0, _arg1, _arg2);"),
             ("ScriptCore.World", "World_RegisterCallbackMethodImpl") => (Void, &[Scalar("u32"), AbiKind::WideString, AbiKind::WideString], "crate::script_events::method(_arg0, _arg1, _arg2);"),
             ("ScriptCore.World", "World_RegisterCallbackDelegateImpl") => (Void, &[Scalar("u32"), Pointer], "crate::script_events::delegate(_arg0, _arg1);"),
             ("ScriptCore.PersistImports", "Serializer_GetAssemblyHashCode") => (Pointer, &[Pointer], "crate::serializer::assembly_hash(_arg0)"),
