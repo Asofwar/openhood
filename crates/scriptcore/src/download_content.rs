@@ -15,6 +15,8 @@ mod bins;
 #[allow(unsafe_code)]
 pub(crate) mod challenges;
 #[cfg(native_stubs)]
+pub(crate) mod collections;
+#[cfg(native_stubs)]
 mod directory;
 #[cfg(native_stubs)]
 pub(crate) mod disk;

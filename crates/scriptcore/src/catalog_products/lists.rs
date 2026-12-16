@@ -336,6 +336,57 @@ fn structural(category: u32) -> Option<&'static [Product]> {
     }))
 }
 
+pub(crate) fn collection_key(key: Tgi) -> Tgi {
+    if key.type_id == types::OBJD {
+        if let Some(product) = structural(19).and_then(|items| {
+            items.iter().find(|item| {
+                item.object.build.and_then(|fields| fields.fireplace_object) == Some(key)
+            })
+        }) {
+            return product.key;
+        }
+    }
+    key
+}
+
+fn collection_product(key: Tgi) -> Option<&'static Product> {
+    use oh_formats::{catalog_wall::FINISH_TYPE, objd::build};
+    let rows = match key.type_id {
+        types::OBJD => objects()?,
+        FINISH_TYPE => surfaces()?,
+        build::FENCE => structural(8)?,
+        types::STAIR_STYLE => structural(16)?,
+        types::RAILING_STYLE => structural(17)?,
+        build::FIREPLACE => structural(19)?,
+        _ => return None,
+    };
+    let find = |k| {
+        rows.binary_search_by_key(&key_order(k), |p| key_order(p.key))
+            .ok()
+            .map(|i| &rows[i])
+    };
+    find(key).or_else(|| match key.type_id {
+        types::OBJD if key.group & 0xf000_0000 == 0 => find(Tgi {
+            group: key.group ^ 0x0800_0000,
+            ..key
+        }),
+        types::STAIR_STYLE | types::RAILING_STYLE | build::FIREPLACE => rows.first(),
+        _ => None,
+    })
+}
+
+/// Unlike a category query the script already chose the display order.
+pub(crate) fn collection(items: &[(Tgi, u32)]) -> *mut c_void {
+    let rows: Vec<_> = items
+        .iter()
+        .filter_map(|&(key, preset)| Some((collection_product(key)?, Some(preset))))
+        .collect();
+    transfer(
+        rows.into_iter(),
+        "UserToolUtils_GetCollectionPresetListImpl",
+    )
+}
+
 pub(super) fn lookup(category: u32, key: Tgi) -> Option<Product> {
     let index = structural(category)?;
     let result = index

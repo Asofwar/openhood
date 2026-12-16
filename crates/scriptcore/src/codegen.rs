@@ -174,6 +174,22 @@ impl ValidatedImport {
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetCollectionListImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_GetCollectionPresetListImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_SetCollectionOrderImpl"
+                    )
+                    | (
+                        "ScriptCore.UserToolUtils",
+                        "UserToolUtils_SetItemOrderInCollectionImpl"
+                    )
+                    | (
                         "ScriptCore.World",
                         "World_ObjectDesigner_AddColorInfoPresetImpl"
                     )
@@ -689,6 +705,14 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetCollectionListImpl") => (Pointer, &[], "crate::download_content::collections::list()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetCollectionPresetListImpl") => (Pointer, &[Scalar("u64")], "crate::download_content::collections::presets(_arg0)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_CreateNewCollectionImpl") => (Scalar("u64"), &[AbiKind::WideString, Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::download_content::collections::create(unsafe { crate::native::read_string(_arg0, usize::MAX) }, _arg1, oh_dbpf::Tgi { instance: _arg2, group: _arg3, type_id: _arg4 })"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_ModifyCollectionInfoImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::WideString, Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "i8::from(crate::download_content::collections::modify(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) }, _arg2, oh_dbpf::Tgi { instance: _arg3, group: _arg4, type_id: _arg5 }))"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_DeleteCollectionImpl") => (Void, &[Scalar("u64")], "crate::download_content::collections::delete(_arg0)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_UpdateItemInCollectionImpl") => (Void, &[Scalar("i32"), Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::download_content::collections::update(_arg0 != 0, _arg1, oh_dbpf::Tgi { instance: _arg2, group: _arg3, type_id: _arg4 }, _arg5)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_SetCollectionOrderImpl") => (Void, &[Pointer], "crate::download_content::collections::order(unsafe { crate::native::object_ids(_arg0) }.flatten())"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_SetItemOrderInCollectionImpl") => (Void, &[Scalar("u64"), Pointer, Pointer], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg1, |keys| crate::download_content::collections::item_order(_arg0, keys, crate::native::route_slot_hashes(_arg2))) }"),
             ("ScriptCore.World", "World_ObjectDesigner_AddColorInfoPresetImpl") => (Void, &[AbiKind::Aggregate(16), Pointer], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg1, |bytes| { crate::resources::user_presets::put_color(crate::resources::managed_key(_arg0.0), bytes.to_vec()); }) };"),
             ("ScriptCore.World", "World_ObjectDesigner_AddDesignPresetImpl") => (Scalar("u32"), &[AbiKind::WideString, Scalar("u32")], "crate::design_presets::add(unsafe { crate::native::read_string(_arg0, usize::MAX) }, _arg1)"),
             ("ScriptCore.World", "World_ObjectDesigner_ClearObjectDesignPresetImpl") => (Void, &[Scalar("u64")], "crate::design::set_object_preset(_arg0, None);"),

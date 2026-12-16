@@ -128,6 +128,12 @@ namespace OpenHood.Compat
                     "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
                 AdjustGameUtilsStringReturns(module);
                 AdjustProductGenericReturn(module);
+                AdjustArrayParameter(module, "ScriptCore.UserToolUtils", "UserToolUtils_SetCollectionOrderImpl", 1, 0,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.UserToolUtils", "UserToolUtils_SetItemOrderInCollectionImpl", 3, 1,
+                    "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.UserToolUtils", "UserToolUtils_SetItemOrderInCollectionImpl", 3, 2,
+                    "System.UInt32[]", VariantType.UI4, typeof(SlotNamesMarshaler), "slot-input");
                 AdjustLocalizedStringReturns(module);
                 AdjustArrayParameter(module, "ScriptCore.World", "World_SetGameObjTuningDataImpl", 2, 1,
                     "System.Byte[]", VariantType.UI1, typeof(StreamBufferMarshaler), "bytes");
@@ -769,6 +775,9 @@ namespace OpenHood.Compat
                 case "UserToolUtils_GetMoodletEffectTextValuesImpl":
                     expected = new[] { u, wide, u };
                     break;
+                case "UserToolUtils_GetCollectionPresetListImpl":
+                    expected = new[] { wide };
+                    break;
                 case "UserToolUtils_GetObjectProductListFilteredImpl":
                     expected = new[] { u, u, wide, wide, wide, wide, u, u };
                     break;
@@ -1256,6 +1265,7 @@ namespace OpenHood.Compat
                 "UIManager_GetStringPropertyImpl", "UIManager_ComboBoxGetValueImpl");
             AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 3, "UserToolUtils_GetPresetStringImpl");
+            AdjustStringReturns(module, "ScriptCore.UserToolUtils", 0, "UserToolUtils_GetCollectionListImpl");
             AdjustStringReturns(module, "ScriptCore.Simulator", 1, "Simulator_CreateScriptErrorFileImpl",
                 "Simulator_CreateDnPExportFileImpl");
             AdjustStringReturns(module, "ScriptCore.Simulator", 2, "Simulator_CreateExportFileImpl");

@@ -17,6 +17,8 @@ pub struct BuildFields {
     pub half_wall: bool,
     pub diagonal: bool,
     pub foundation_id: u32,
+    /// The catalog object representing this fireplace in the hand tool.
+    pub fireplace_object: Option<oh_dbpf::Tgi>,
 }
 
 pub fn preset_section(kind: u32) -> Option<u32> {
@@ -91,6 +93,10 @@ fn read(kind: u32, data: &[u8], mut designs: Option<&mut Vec<PresetXml>>) -> Res
     let mut object = common_product(&mut body, String::new())?;
     object.preset_ids = ids;
     match kind {
+        FIREPLACE if version >= 2 => {
+            body.skip(1)?;
+            fields.fireplace_object = lookup(&keys, body.count()?)?;
+        }
         catalog_foundation::TYPE => {
             if version < 4 {
                 fields.kind = body.word()?;
@@ -153,6 +159,24 @@ mod tests {
         record.extend(body);
         record.extend(0u32.to_le_bytes());
         record
+    }
+    #[test]
+    fn fireplace_links_the_body_not_the_chimney() {
+        let mut body = prefix();
+        body.push(2);
+        body.extend(1u32.to_le_bytes());
+        body.extend([0; 24]);
+        let mut data = keyed(body, 2);
+        data[8..12].copy_from_slice(&36u32.to_le_bytes());
+        data.truncate(data.len() - 4);
+        data.extend(2u32.to_le_bytes());
+        for id in [11u64, 12] {
+            data.extend(types::OBJD.to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+            data.extend(id.to_le_bytes());
+        }
+        let fields = product(FIREPLACE, &data).unwrap().build.unwrap();
+        assert_eq!(fields.fireplace_object.unwrap().instance, 12);
     }
     #[test]
     fn deck_kind_precedes_designs_and_subcategory_follows_geometry() {
