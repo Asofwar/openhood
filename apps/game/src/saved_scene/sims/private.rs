@@ -12,12 +12,20 @@ mod tests;
 
 pub(in crate::saved_scene) type Images = BTreeMap<u32, wgpu::TextureView>;
 
-pub(in crate::saved_scene) fn load(library: &libloading::Library) -> Result<VisitUiSimFrameV1> {
-    // SAFETY: the scene worker keeps this versioned, synchronous visitor mapped.
-    Ok(
-        *unsafe { library.get::<VisitUiSimFrameV1>(abi::UI_SIM_SYMBOL_V1) }
+#[derive(Clone, Copy)]
+pub(in crate::saved_scene) struct Source {
+    frame: VisitUiSimFrameV1,
+    light: abi::ReadLightRigV1,
+}
+
+pub(in crate::saved_scene) fn load(library: &libloading::Library) -> Result<Source> {
+    // SAFETY: the scene worker holds the library for both synchronous calls.
+    Ok(Source {
+        frame: *unsafe { library.get::<VisitUiSimFrameV1>(abi::UI_SIM_SYMBOL_V1) }
             .context("find the private Sim frame visitor")?,
-    )
+        light: *unsafe { library.get::<abi::ReadLightRigV1>(abi::LIGHT_RIG_SYMBOL_V1) }
+            .context("find object lighting")?,
+    })
 }
 
 extern "system" fn accept_head(
@@ -33,6 +41,7 @@ struct Stamp {
     handle: u32,
     guid: u64,
     head: UiSimHeadV1,
+    light: u32,
     samples: Vec<SimSampleV1>,
 }
 
@@ -46,6 +55,7 @@ pub(super) struct Cache {
     actors: BTreeMap<u32, (Actor, GpuMesh)>,
     windows: BTreeMap<u32, Window>,
     pipeline: Option<HeadPipeline>,
+    lights: BTreeMap<u32, Option<wgpu::BindGroup>>,
 }
 
 fn camera(head: Vec3, fit: UiSimCameraV1, size: [f32; 2]) -> Result<CameraView> {
@@ -70,13 +80,14 @@ fn camera(head: Vec3, fit: UiSimCameraV1, size: [f32; 2]) -> Result<CameraView> 
 impl Scene {
     pub(in crate::saved_scene) fn prepare_heads(
         &mut self,
-        source: VisitUiSimFrameV1,
+        source: Source,
         vfs: &Vfs,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<Images> {
         self.prepare_heads_with(
-            |need, sink, context| source(Some(need), Some(sink), context),
+            |need, sink, context| (source.frame)(Some(need), Some(sink), context),
+            |guid| (source.light)(guid),
             vfs,
             gpu,
             preview,
@@ -86,6 +97,7 @@ impl Scene {
     fn prepare_heads_with(
         &mut self,
         source: impl FnOnce(abi::NeedSimModelV1, abi::UiSimSinkV1, *mut c_void) -> i32,
+        light_for: impl Fn(u64) -> u32,
         vfs: &Vfs,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
@@ -147,7 +159,17 @@ impl Scene {
                     let built = pipelines.upload(input.guid, model, vfs, gpu, preview)?;
                     cache.actors.insert(handle, built);
                 }
+                let light = light_for(input.guid);
+                if light != 0 {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        cache.lights.entry(light)
+                    {
+                        let profile = oh_ui::lot_data::installed::custom_head_lights(vfs, light)?;
+                        entry.insert(profile.map(|v| pipeline.bind_lights(gpu.0, &v)));
+                    }
+                }
                 stamp.push(Stamp {
+                    light,
                     handle,
                     guid: input.guid,
                     head,
@@ -193,6 +215,7 @@ impl Scene {
                         .skinning
                         .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;
                     draws.push(HeadDraw {
+                        lights: cache.lights.get(&item.light).and_then(Option::as_ref),
                         mesh,
                         skin: &actor.skin,
                         radius: pie.radius,

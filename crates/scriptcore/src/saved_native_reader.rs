@@ -181,6 +181,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     cas_scene: cas_scene::Scene,
     #[cfg(native_stubs)]
+    light_updates_disabled: bool,
+    #[cfg(native_stubs)]
     look_bindings: std::cell::RefCell<HashMap<u64, look_target::Target>>,
     #[cfg(native_stubs)]
     slot_joints: BTreeMap<u64, slot_links::Joint>,
@@ -290,6 +292,8 @@ pub(crate) mod cas_scene;
 pub(crate) mod component_queries;
 #[cfg(native_stubs)]
 mod created_sim;
+#[cfg(native_stubs)]
+pub(crate) mod light_rigs;
 #[cfg(native_stubs)]
 pub(crate) use crate::resources::{sim_outfit_rig_key, sim_rig_key};
 #[cfg(native_stubs)]
@@ -666,6 +670,8 @@ impl SavedNativeReader {
             animation_rigs: HashMap::new(),
             #[cfg(native_stubs)]
             cas_scene: Default::default(),
+            #[cfg(native_stubs)]
+            light_updates_disabled: false,
             #[cfg(native_stubs)]
             look_bindings: Default::default(),
             #[cfg(native_stubs)]

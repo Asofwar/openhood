@@ -300,6 +300,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ObjectSetCustomLightRig") => (Void, &[Scalar("u64"), AbiKind::WideString], "crate::saved_native_reader::light_rigs::assign(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
+            ("ScriptCore.World", "World_GetUpdateLightRigsImpl") => (Scalar("i8"), &[], "i8::from(crate::saved_native_reader::light_rigs::enabled())"),
+            ("ScriptCore.World", "World_SetUpdateLightRigsImpl") => (Void, &[Scalar("i8")], "crate::saved_native_reader::light_rigs::enable(_arg0 != 0)"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetHighlightModeImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::sim_builder::picking::mode(_arg0, _arg1);"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetHighlightIndexImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::sim_builder::picking::index(_arg0, false, _arg1);"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetSelectionIndexImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::sim_builder::picking::index(_arg0, true, _arg1);"),

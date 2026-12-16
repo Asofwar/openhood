@@ -274,5 +274,8 @@ pub type VisitUiSimFrameV1 =
     extern "system" fn(Option<NeedSimModelV1>, Option<UiSimSinkV1>, *mut c_void) -> i32;
 pub const UI_SIM_SYMBOL_V1: &[u8] = b"oh_visit_ui_sim_frame_v1\0";
 
+pub type ReadLightRigV1 = extern "system" fn(u64) -> u32;
+pub const LIGHT_RIG_SYMBOL_V1: &[u8] = b"oh_object_light_rig_v1\0";
+
 #[cfg(any(native_stubs, test))]
 pub(crate) mod publish;

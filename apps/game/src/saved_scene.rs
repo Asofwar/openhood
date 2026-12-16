@@ -90,7 +90,7 @@ pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> 
 struct LiveSceneSources {
     scene_draw: extern "system" fn() -> i32,
     sims: sims::Source,
-    heads: oh_scriptcore::sim_frame::VisitUiSimFrameV1,
+    heads: sims::private::Source,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,

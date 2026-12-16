@@ -70,6 +70,10 @@ pub(crate) fn attach(guid: u64) -> Option<u32> {
     reader
         .cas_scene
         .update(guid, WORLD, SIM | CAS | WORLD, SIM | CAS);
+    reader.world.set_light_rig(
+        guid,
+        oh_world::lot_lighting::light_rig_id("CAS".encode_utf16()),
+    );
     Some(reader.handle)
 }
 

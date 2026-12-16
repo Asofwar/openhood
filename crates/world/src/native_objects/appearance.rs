@@ -133,6 +133,8 @@ pub struct Appearance {
 
 #[derive(Clone, Copy, Debug)]
 pub struct VisualState {
+    /// Zero means use the scene's lighting.
+    pub light_rig: u32,
     visibility: visibility::Flags,
     pub propagate_fade: bool,
     /// VisualState bit `0x200`, set by `World_ObjectSetNeverFade`.
@@ -199,6 +201,7 @@ impl Appearance {
             bounds_source: None,
             material,
             visual: visual.map(|(geometry, argb)| VisualState {
+                light_rig: 0,
                 visibility: visibility::Flags::catalog(),
                 propagate_fade: false,
                 never_fade: false,
@@ -326,6 +329,25 @@ impl NativeObjects {
             .and_then(|h| self.entity_for_handle(h))
             .and_then(|e| self.world.get::<Appearance>(e))
             .is_some_and(|a| a.visual.is_some())
+    }
+
+    /// An explicit rig survives a model replacement on this object.
+    pub fn light_rig(&self, owner: u64) -> Option<u32> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        Some(self.world.get::<Appearance>(entity)?.visual?.light_rig)
+    }
+
+    /// Only a changed rig publishes a new draw state.
+    pub fn set_light_rig(&mut self, owner: u64, id: u32) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let mut appearance = self.world.get_mut::<Appearance>(entity)?;
+        let visual = appearance.visual.as_mut()?;
+        if visual.light_rig == id {
+            return Some(false);
+        }
+        visual.light_rig = id;
+        self.bump_revision();
+        Some(true)
     }
 
     /// `World_ObjectSetGhostState` stores the ghost look in VisualState.

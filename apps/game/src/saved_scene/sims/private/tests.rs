@@ -78,6 +78,7 @@ fn head_mask_uses_rest_positions_and_follows_a_moving_skin() -> Result<()> {
             &[Mat4::from_translation(Vec3::X * dx)],
         )?;
         let draw = HeadDraw {
+            lights: None,
             mesh: &mesh,
             skin: &skin,
             radius,
@@ -122,6 +123,7 @@ fn head_mask_uses_rest_positions_and_follows_a_moving_skin() -> Result<()> {
         )?;
         skinning.dispatch(&device, &queue, &bind, &[Mat4::IDENTITY])?;
         let draw = HeadDraw {
+            lights: None,
             mesh: &cutout,
             skin: &bind,
             radius: 0.2,

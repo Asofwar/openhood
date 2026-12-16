@@ -106,6 +106,7 @@ fn menu_actor_moves_without_reloading_the_model() -> Result<()> {
                         sink(ctx, &actor, &params);
                         1
                     },
+                    |_| 0,
                     vfs,
                     gpu,
                     &render.preview,
@@ -135,7 +136,7 @@ fn menu_actor_moves_without_reloading_the_model() -> Result<()> {
     );
     assert!(changes > 0 && visible(&still) > 0 && visible(&still) < 256 * 256);
     assert!(visible(&moved) > visible(&masked));
-    let images = scene.prepare_heads_with(|_, _, _| 0, vfs, gpu, &render.preview)?;
+    let images = scene.prepare_heads_with(|_, _, _| 0, |_| 0, vfs, gpu, &render.preview)?;
     assert!(
         images.is_empty() && scene.private.actors.is_empty() && scene.private.windows.is_empty()
     );

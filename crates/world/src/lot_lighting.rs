@@ -887,6 +887,18 @@ impl RoomLight {
     }
 }
 
+/// Case-insensitive wide FNV-1 over UTF-16 units. The C locale folds
+/// only the basic Latin range. Surrogates are independent input units.
+pub fn light_rig_id(name: impl IntoIterator<Item = u16>) -> u32 {
+    name.into_iter().fold(0x811c_9dc5u32, |hash, unit| {
+        let lower = match unit {
+            65..=90 => unit + 32,
+            _ => unit,
+        };
+        hash.wrapping_mul(0x0100_0193) ^ u32::from(lower)
+    })
+}
+
 /// A directional component of an installed light rig.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RigLight {
@@ -3154,6 +3166,14 @@ impl SpotCone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rig_ids_fold_wide_names_without_converting_to_utf8() {
+        assert_eq!(light_rig_id("CAS".encode_utf16()), 0x3a97_a3bc);
+        assert_eq!(light_rig_id("PieMenu".encode_utf16()), 0x8ed0_d624);
+        assert_eq!(light_rig_id([]), 0x811c_9dc5);
+        assert_eq!(light_rig_id([0xd801]), 0x050c_5d1f ^ 0xd801);
+    }
 
     #[test]
     fn rooms_above_the_shown_level_and_lower_ordinary_rooms_need_no_solve() {
