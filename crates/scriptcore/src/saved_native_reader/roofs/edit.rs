@@ -181,6 +181,11 @@ fn apply(id: u64, edit: Edit, entry: &'static str) {
         if crate::user_tools::submit_roof(&previous, id, changes.clone()) {
             return Ok(());
         }
+        // A style can grow the key table, a curve can upgrade the roof
+        // header, and removal can shrink several streams in one edit.
+        let changed = changes.iter().map(|(key, _)| *key).collect();
+        let next =
+            previous.with_overlay(changes.into_iter().map(|(key, bytes)| (key, Some(bytes))))?;
         let mut readers = READERS.lock().map_err(|_| anyhow::anyhow!("reader lock"))?;
         let Some(reader) = readers.active.as_mut() else {
             return Ok(());
@@ -189,7 +194,8 @@ fn apply(id: u64, edit: Edit, entry: &'static str) {
             reader.lot_ids.contains(&id),
             "lot changed while editing roof"
         );
-        save_resource_scope::replace_grids(&previous, changes)?;
+        save_resource_scope::install_lot(&previous, next, &changed, || Some(()))
+            .context("lot changed while publishing roof")?;
         if !matches!(edit, Edit::Style(_)) {
             super::invalidate(reader, id, matches!(edit, Edit::Remove));
             drop(readers);
