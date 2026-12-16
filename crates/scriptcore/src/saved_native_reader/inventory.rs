@@ -13,6 +13,8 @@ pub(crate) struct Extras {
     pub auxiliary: [Option<Tgi>; 2],
     pub model_flags: u32,
     pub design: Option<Tgi>,
+    /// Rebuild the inline material and texture references on the next OBJN write.
+    pub design_dirty: bool,
     pub model_override: bool,
     pub compositors: Vec<Tgi>,
     pub inline: BTreeMap<Tgi, Vec<u8>>,

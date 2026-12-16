@@ -72,6 +72,62 @@ pub(crate) struct Companions {
 }
 
 impl Companions {
+    /// Flush both export overlays and the in-memory photo index into the
+    /// unpublished copy of a save. A retained photo uses its original stream.
+    pub(crate) fn write_files(
+        &self,
+        dir: &std::path::Path,
+        photos: &BTreeMap<Tgi, Option<Arc<[u8]>>>,
+    ) -> anyhow::Result<()> {
+        let missing = Layer::default();
+        let travel = OsStr::new(TRAVEL);
+        let extra = (self.get(travel).is_none() && photos.values().any(Option::is_some))
+            .then_some((travel, &missing));
+        for (name, layer) in self
+            .files
+            .iter()
+            .map(|(name, data)| (name.as_os_str(), data))
+            .chain(extra)
+        {
+            let db = name.eq_ignore_ascii_case(travel);
+            if !db && layer.updates.is_empty() {
+                continue;
+            }
+            anyhow::ensure!(super::disk::valid(name), "invalid companion file name");
+            let mut writer = oh_dbpf::PackageWriter::new();
+            if let Some(package) = &layer.original {
+                for (i, entry) in package.entries().iter().enumerate() {
+                    let key = &entry.tgi;
+                    if layer.updates.contains_key(key)
+                        || (db
+                            && entry.has_stream()
+                            && crate::photo_resource::is_photo(key)
+                            && !matches!(photos.get(key), Some(None)))
+                    {
+                        continue;
+                    }
+                    writer.copy_entry(package, i)?;
+                }
+            }
+            for (&key, change) in &layer.updates {
+                if let Some(bytes) = change {
+                    writer.add(key, bytes, true)?;
+                }
+            }
+            if db {
+                for (&key, image) in photos {
+                    if let Some(bytes) = image {
+                        if !layer.updates.contains_key(&key) {
+                            writer.add(key, bytes, true)?;
+                        }
+                    }
+                }
+            }
+            std::fs::write(dir.join(name), writer.finish()?)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn mount(
         &mut self,
         world: &str,

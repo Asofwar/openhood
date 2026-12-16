@@ -1,0 +1,338 @@
+//! Synchronous saved-world serialization. A managed save can call back into
+//! the native writer and query or even release the active save selection.
+use super::{Name, PREPARED_SAVE, SAVES};
+use crate::{
+    native_writer::{self, Session},
+    save_changes,
+    save_resource_scope::{self, Changes},
+    save_slot::{IndexedSaveSlot, SAVE_OBJECTS_KEY},
+};
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::{Package, PackageWriter, Tgi};
+use oh_formats::{
+    save_metadata::{self, WORLD_FILE_KEY},
+    save_native::NATIVE_PAYLOAD_KEY,
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::{c_void, OsStr, OsString},
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError, TryLockError},
+};
+
+static SAVING: Mutex<()> = Mutex::new(());
+
+struct Active {
+    reader: u32,
+    generation: u64,
+    guid: u64,
+    name: Option<Name>,
+    source: PathBuf,
+    file: String,
+    package: Arc<Package>,
+}
+
+impl Active {
+    fn capture() -> Result<Self> {
+        let (generation, guid, name) = {
+            let saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+            (saves.generation, saves.guid, saves.current.clone())
+        };
+        let (reader, source) = {
+            let prepared = PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+            let world = prepared.as_ref().context("no active save")?;
+            (world.reader.handle(), world.source.clone())
+        };
+        let package = save_resource_scope::active_package()?.context("no mounted world")?;
+        let file = save_resource_scope::file_name().context("missing world package name")?;
+        ensure!(
+            save_changes::component(&file)
+                && Path::new(&file)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("nhd")),
+            "invalid saved world file"
+        );
+        Ok(Self {
+            reader,
+            generation,
+            guid,
+            name,
+            source,
+            file,
+            package,
+        })
+    }
+
+    /// During a trip the working directory may contain additional worlds
+    /// absent from the last named save. Normal saves also pick up any menu
+    /// metadata committed since the previous snapshot.
+    fn source(&self, traveling: bool) -> PathBuf {
+        if traveling && self.source.file_name() == Some(OsStr::new(save_changes::CURRENT)) {
+            return self.source.clone();
+        }
+        self.name
+            .as_ref()
+            .and_then(|n| save_changes::resolve(n))
+            .unwrap_or_else(|| self.source.clone())
+    }
+
+    fn resource(&self, key: Tgi) -> Result<Option<std::borrow::Cow<'_, [u8]>>> {
+        let Some(entry) = self
+            .package
+            .entries()
+            .iter()
+            .find(|e| e.tgi == key && e.has_stream())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.package.read(entry)?))
+    }
+
+    fn serialize(&self, stage: &mut u32) -> Result<Changes> {
+        *stage = 10;
+        let mut header = self
+            .resource(WORLD_FILE_KEY)?
+            .context("missing saved world header")?
+            .into_owned();
+        save_metadata::set_game_guid(&mut header, self.guid)?;
+        *stage = 11;
+        let original = self.resource(NATIVE_PAYLOAD_KEY)?;
+        let session = Session::begin(self.reader, original.as_deref())?;
+        let mut groups = BTreeMap::new();
+        *stage = 12;
+        let objects =
+            native_writer::placements::graph(&self.package, self.reader, &session, &mut groups)?;
+        let native = session.finish()?;
+        *stage = 13;
+        let mut changes = save_resource_scope::changes(&self.package)?;
+        changes.resources.append(&mut groups);
+        changes.resources.insert(WORLD_FILE_KEY, header);
+        changes.resources.insert(NATIVE_PAYLOAD_KEY, native);
+        changes.resources.insert(SAVE_OBJECTS_KEY, objects);
+        Ok(changes)
+    }
+
+    fn check_package(&self) -> Result<()> {
+        ensure!(
+            save_resource_scope::active_package()?.is_some_and(|p| Arc::ptr_eq(&p, &self.package)),
+            "mounted world changed during save"
+        );
+        Ok(())
+    }
+
+    fn save_slot(
+        &self,
+        target: Name,
+        travel: bool,
+        traveling: bool,
+        stage: &mut u32,
+    ) -> Result<()> {
+        *stage = 4;
+        ensure!(
+            save_changes::slot_name(&target)
+                .is_some_and(|n| travel || !n.eq_ignore_ascii_case(save_changes::CURRENT)),
+            "invalid destination"
+        );
+        let source = self.source(traveling);
+        *stage = 9;
+        ensure!(
+            source.join(&self.file).is_file(),
+            "missing active world in source slot"
+        );
+        let changes = self.serialize(stage)?;
+        let companions = save_resource_scope::companions().context("lost companion databases")?;
+        *stage = 15;
+        let bytes = encode_world(&self.package, None, &changes)?;
+        *stage = 16;
+        // The CLR callback has returned. Pin the generation across publication
+        // and select the new name only after its index update has succeeded.
+        let mut prepared = PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+        let world = prepared
+            .as_mut()
+            .filter(|w| w.reader.handle() == self.reader)
+            .context("saved reader was released")?;
+        let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+        ensure!(
+            saves.generation == self.generation,
+            "save selection changed during save"
+        );
+        self.check_package()?;
+        let path = save_changes::save_game(&source, &target, |dir| {
+            *stage = 15;
+            let mut output = File::create(dir.join(&self.file))?;
+            output.write_all(&bytes)?;
+            output.sync_all()?;
+            drop(output);
+            *stage = 13;
+            companions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .write_files(dir, &changes.photos)?;
+            self.check_package()?;
+            *stage = 16;
+            Ok(())
+        })?;
+        world.source = path;
+        if !travel {
+            saves.current = Some(target);
+            saves.generation = saves.generation.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    fn save_base(&self) -> Result<()> {
+        let source = IndexedSaveSlot::open(&self.source)?;
+        let base = source.installed_base()?;
+        let mut phase = 0;
+        let changes = self.serialize(&mut phase)?;
+        let name = save_metadata::parse_world_file_name(&changes.resources[&WORLD_FILE_KEY])?;
+        let bytes = encode_world(&self.package, Some(base), &changes)?;
+        let prepared = PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+        ensure!(
+            prepared
+                .as_ref()
+                .is_some_and(|w| w.reader.handle() == self.reader)
+                && SAVES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .generation
+                    == self.generation,
+            "world changed while saving base package"
+        );
+        self.check_package()?;
+        save_changes::publish_world(&name, &bytes)
+    }
+}
+
+/// Preserve original DBPF order and compressed bodies. Insert replacements
+/// at the old key's first occurrence. Base-only entries follow the live NHD.
+fn encode_world(package: &Package, base: Option<&Package>, changes: &Changes) -> Result<Vec<u8>> {
+    let mut output = PackageWriter::new();
+    let mut seen = HashSet::new();
+    for source in std::iter::once(package).chain(base) {
+        for (i, entry) in source.entries().iter().enumerate() {
+            let key = entry.tgi;
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Some(bytes) = changes.resources.get(&key) {
+                output.add(key, bytes, true)?;
+            } else if !changes.omitted.contains(&key) {
+                output.copy_entry(source, i)?;
+            }
+        }
+    }
+    for (&key, bytes) in &changes.resources {
+        if !seen.contains(&key) {
+            output.add(key, bytes, true)?;
+        }
+    }
+    Ok(output.finish()?)
+}
+
+fn reserve() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match SAVING.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+pub(crate) fn save_game(handle: u32, travel: bool, traveling: bool) -> u32 {
+    let name = if travel {
+        Arc::new(OsString::from(save_changes::CURRENT))
+    } else {
+        let saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(target) = saves.names.get(&handle) else {
+            return 1;
+        };
+        target.clone()
+    };
+    let Some(_guard) = reserve() else { return 16 };
+    let mut phase = 2;
+    let result =
+        Active::capture().and_then(|active| active.save_slot(name, travel, traveling, &mut phase));
+    if let Err(error) = result {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "SaveGame failed at stage {phase}: {error:#}"
+        );
+        return phase;
+    }
+    0
+}
+
+/// # Safety
+/// The non-null argument must be a live SaveWorldDelegate thunk for the
+/// duration of the call. The delegate belongs to the calling managed task.
+pub(crate) unsafe fn save_world(callback: *mut c_void) {
+    let caller = crate::tasks::oh_task_current();
+    if caller != 0
+        && (!crate::tasks::requests::report_pass() || crate::tasks::oh_task_current() != caller)
+    {
+        return;
+    }
+    crate::windows::process_thumbnails();
+    let result = std::panic::catch_unwind(|| -> Result<()> {
+        let _guard = reserve().context("another save in progress")?;
+        Active::capture()?.save_base()
+    });
+    let success = match result {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            let _ = writeln!(std::io::stderr().lock(), "SaveWorld failed: {error:#}");
+            false
+        }
+        Err(_) => false,
+    };
+    if !callback.is_null() {
+        // SAFETY: Mono marshals this delegate as a function pointer with a
+        // four-byte Boolean argument. No task or save lock spans the call.
+        let complete: extern "system" fn(i32) = unsafe { std::mem::transmute(callback) };
+        complete(i32::from(success));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_export_preserves_overrides_and_excludes_deleted_resources() -> Result<()> {
+        let key = |instance| Tgi {
+            type_id: 7,
+            group: 0,
+            instance,
+        };
+        let mut base = PackageWriter::new();
+        base.add(key(3), b"shadowed", true)?;
+        base.add(key(4), b"installed", false)?;
+        base.add(key(2), b"deleted", true)?;
+        let base = Package::from_bytes(base.finish()?)?;
+        let mut world = PackageWriter::new();
+        world.add(key(1), b"before", true)?;
+        world.add(key(2), b"removed", true)?;
+        world.add(key(3), b"live", true)?;
+        let world = Package::from_bytes(world.finish()?)?;
+        let changes = Changes {
+            resources: BTreeMap::from([(key(1), b"updated".to_vec()), (key(5), b"added".to_vec())]),
+            omitted: [key(2)].into_iter().collect(),
+            photos: Default::default(),
+        };
+        let result = Package::from_bytes(encode_world(&world, Some(&base), &changes)?)?;
+        let entries = result.entries();
+        assert_eq!(
+            entries.iter().map(|e| e.tgi.instance).collect::<Vec<_>>(),
+            [1, 3, 4, 5]
+        );
+        for (entry, expected) in entries
+            .iter()
+            .zip(["updated", "live", "installed", "added"])
+        {
+            assert_eq!(result.read(entry)?.as_ref(), expected.as_bytes());
+        }
+        Ok(())
+    }
+}

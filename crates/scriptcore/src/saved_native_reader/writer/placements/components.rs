@@ -1,0 +1,479 @@
+//! Re-encode live placement fields, carrying forward unmodified component
+//! data. Moving a placement between managers also moves its local key references.
+use super::{Id, Keys, Ordinals, Reader, SourceRow, Writer, SCRIPT};
+use crate::saved_native_reader::footprints::ObjectFootprint;
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::Tgi;
+use oh_formats::{lot::SACS_COMPONENT, types};
+use oh_world::native_objects::{appearance::Appearance, NativeObjectState};
+use std::collections::BTreeMap;
+
+const TRANSFORM: u32 = 0x54cb_7ebb;
+const LOCATION: u32 = 0x4619_22c8;
+const MODEL: u32 = 0x2954_e734;
+const VISUAL: u32 = 0x50b3_d17c;
+const SLOTS: u32 = 0x2ef1_e401;
+const ANIMATION: u32 = 0xee17_c6ad;
+const SIM: u32 = 0x2270_6efa;
+const LIGHT: u32 = 0xda6c_50fd;
+pub(super) const FOOTPRINT: u32 = 0xc807_312a;
+const PHYSICS: u32 = 0x1a8f_eb14;
+const TREE: u32 = 0xc602_cd31;
+const STEERING: u32 = 0x61bd_317c;
+const AUDIO: u32 = 0x3fc4_0859;
+const EFFECT: u32 = 0x80d9_1e9e;
+
+fn word(bytes: &[u8], offset: usize) -> Result<usize> {
+    Ok(u32::from_le_bytes(
+        *bytes
+            .get(offset..)
+            .and_then(|s| s.first_chunk())
+            .context("truncated component")?,
+    ) as usize)
+}
+
+fn remap(data: &mut [u8], offset: usize, source: &Ordinals, keys: &mut Keys) -> Result<Tgi> {
+    let field = data
+        .get_mut(offset..)
+        .and_then(|s| s.first_chunk_mut::<2>())
+        .context("truncated placement key")?;
+    let key = *source
+        .get(&u16::from_le_bytes(*field))
+        .context("missing placement key")?;
+    *field = keys.index(Some(key))?.to_le_bytes();
+    Ok(key)
+}
+
+fn move_model(bytes: &mut [u8], source: &Ordinals, keys: &mut Keys) -> Result<()> {
+    for offset in [0, 2, 4] {
+        remap(bytes, offset, source, keys)?;
+    }
+    let count = word(bytes, 6)?;
+    let mut offset = 10;
+    for _ in 0..count {
+        let key = remap(bytes, offset, source, keys)?;
+        offset += 2;
+        if matches!(key.type_id, types::TXTC | types::TXTF) {
+            offset += 8 + word(bytes, offset + 4)?;
+            let n = *bytes
+                .get(offset)
+                .context("missing inline recipe references")?;
+            offset += 1 + 16 * usize::from(n);
+        }
+    }
+    if remap(bytes, offset, source, keys)?.type_id != 0 {
+        offset += 2;
+        let len = word(bytes, offset + 8)?;
+        if (word(bytes, offset)?, word(bytes, offset + 4)?, len) != (2, 2, 0) {
+            offset += 12 + len;
+            let n = *bytes.get(offset).context("missing model references")?;
+            for i in 0..usize::from(n) {
+                remap(bytes, offset + 1 + 2 * i, source, keys)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn transform(obj: &NativeObjectState) -> Result<Vec<u8>> {
+    let pose = obj.transform.context("missing transform")?;
+    let mut data = Vec::new();
+    data.extend(
+        pose.position
+            .into_iter()
+            .chain(pose.rotation)
+            .flat_map(f32::to_le_bytes),
+    );
+    data.extend(pose.parent.map_or(0, |p| p.guid).to_le_bytes());
+    if let Some(parent) = pose.parent {
+        data.extend(parent.slot_hash.to_le_bytes());
+        data.extend(parent.flags);
+    }
+    Ok(data)
+}
+
+fn location(reader: &Reader, obj: &NativeObjectState, version: u16, old: &[u8]) -> Result<Vec<u8>> {
+    let location = obj.location.context("missing location")?;
+    let mut data = location.flags.to_le_bytes().to_vec();
+    data.extend(location.x.to_le_bytes());
+    data.extend(location.z.to_le_bytes());
+    data.extend(location.level.to_le_bytes());
+    let stored = |at: usize| {
+        old.get(at..at + 4)
+            .map_or(0., |p| f32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+    };
+    data.extend(
+        reader
+            .components
+            .get(&obj.guid)
+            .map_or_else(|| stored(16), |p| p.elevation)
+            .to_le_bytes(),
+    );
+    if version == 4 {
+        let angle = match reader.footprints.get(&obj.guid) {
+            Some(ObjectFootprint::Saved(f)) => f.angle,
+            Some(ObjectFootprint::Loaded(f)) => f.angle,
+            _ => None,
+        }
+        .unwrap_or_else(|| stored(20));
+        data.extend(angle.to_le_bytes());
+    }
+    Ok(data)
+}
+
+fn footprint(reader: &Reader, id: u64, keys: &mut Keys, old: &[u8]) -> Result<Option<Vec<u8>>> {
+    let (registered, resources, states) = match reader.footprints.get(&id) {
+        Some(ObjectFootprint::Saved(f)) => (f.registered, f.resources, f.states.clone()),
+        Some(ObjectFootprint::Loaded(f)) => (f.registered, f.resources, f.area_states()),
+        Some(ObjectFootprint::Created(resources, active)) => {
+            let state =
+                crate::footprints::load_created(*resources)?.context("cannot resolve footprint")?;
+            (*active, *resources, state.area_states())
+        }
+        _ => return Ok(None),
+    };
+    let mut data = vec![old.first().copied().unwrap_or(0) & !1 | u8::from(registered)];
+    for (key, states) in resources.into_iter().zip(states) {
+        data.extend(keys.index(key)?.to_le_bytes());
+        data.extend(u32::try_from(states.len())?.to_le_bytes());
+        data.extend(states.into_iter().flat_map(u32::to_le_bytes));
+    }
+    if old.len() >= 5 {
+        data.extend(&old[old.len() - 5..]);
+    } else {
+        data.extend([0; 5]);
+    }
+    Ok(Some(data))
+}
+
+fn drivers(reader: &Reader, writer: &mut Writer, id: u64, old: &[u8]) -> Result<Vec<u8>> {
+    let mut handles: Vec<_> = reader
+        .runtime_driver_hosts
+        .iter()
+        .filter_map(|(&h, &owner)| (owner == id).then_some(h))
+        .collect();
+    handles.sort_unstable();
+    let original = reader.sacs_drivers.get(&id).map_or(&[][..], Vec::as_slice);
+    let count = original.len() + handles.len();
+    let columns = old.get(2).copied().unwrap_or(0);
+    let (columns, start) = if columns == u8::MAX {
+        (*old.get(3).context("short driver list")?, 8)
+    } else {
+        (columns, 4)
+    };
+    let mut out = old.get(..2).unwrap_or(&[0, 0]).to_vec();
+    if columns == u8::MAX || count > 255 {
+        out.extend([255, columns]);
+        out.extend(u32::try_from(count)?.to_le_bytes());
+    } else {
+        out.extend([columns, count as u8]);
+    }
+    let width = usize::from(columns) * 4;
+    for (i, ordinal) in original.iter().enumerate() {
+        let p = start + (width + 4) * i;
+        out.extend(old.get(p..p + width).context("missing driver metadata")?);
+        out.extend(ordinal.to_le_bytes());
+    }
+    for handle in handles {
+        let index = writer
+            .snapshot(reader, Id::Runtime(handle))
+            .context("missing runtime driver")?;
+        out.resize(out.len() + width, 0);
+        out.extend(index.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn model(
+    reader: &Reader,
+    id: u64,
+    keys: &mut Keys,
+    version: u16,
+    look: Appearance,
+) -> Result<Vec<u8>> {
+    let extra = reader
+        .components
+        .get(&id)
+        .and_then(|p| p.transfer.as_deref());
+    let mut data = keys.index(look.model_source)?.to_le_bytes().to_vec();
+    for key in extra.map_or([None, None], |x| x.auxiliary) {
+        data.extend(keys.index(key)?.to_le_bytes());
+    }
+    let recipes = extra.map_or(&[][..], |x| x.compositors.as_slice());
+    data.extend(u32::try_from(recipes.len())?.to_le_bytes());
+    for &key in recipes {
+        data.extend(keys.index(Some(key))?.to_le_bytes());
+        if matches!(key.type_id, types::TXTC | types::TXTF) {
+            data.extend(
+                extra
+                    .and_then(|x| x.inline.get(&key))
+                    .context("unavailable model recipe")?,
+            );
+        }
+    }
+    let design = extra.and_then(|x| x.design);
+    data.extend(keys.index(design)?.to_le_bytes());
+    if let Some(key) = design {
+        let bytes = extra
+            .and_then(|x| x.inline.get(&key))
+            .context("unavailable model design")?;
+        let (body, references) = crate::design::inline_design(bytes)?;
+        ensure!(
+            body.len() == 12 + word(&body, 8)?,
+            "invalid inline model design"
+        );
+        data.extend_from_slice(&body);
+        if (word(&body, 0)?, word(&body, 4)?, body.len()) != (2, 2, 12) {
+            data.push(u8::try_from(references.len())?);
+            for key in references {
+                data.extend(keys.index(Some(key))?.to_le_bytes());
+            }
+        }
+    }
+    data.extend(extra.map_or(0, |e| e.model_flags).to_le_bytes());
+    data.extend(look.material.unwrap_or_default().to_le_bytes());
+    if let Some(bounds) = look.saved_model_bounds {
+        data.push(bounds.proxy_state);
+        data.extend(
+            bounds
+                .corners
+                .into_iter()
+                .flatten()
+                .flat_map(f32::to_le_bytes),
+        );
+    } else {
+        data.extend([0; 25]);
+    }
+    data.resize(data.len() + if version == 14 { 3 } else { 4 }, 0);
+    Ok(data)
+}
+
+fn script(class: &str, allow_update: bool) -> Result<Vec<u8>> {
+    let mut data = 6u32.to_le_bytes().to_vec();
+    data.extend(u32::try_from(class.len())?.to_le_bytes());
+    data.extend(class.as_bytes());
+    data.push(u8::from(allow_update));
+    data.extend([0; 8]);
+    Ok(data)
+}
+
+pub(super) fn encode(
+    reader: &Reader,
+    writer: &mut Writer,
+    obj: &NativeObjectState,
+    original: Option<SourceRow>,
+    keys: &mut Keys,
+    versions: &BTreeMap<u32, u16>,
+) -> Result<Vec<(u32, Vec<u8>)>> {
+    let id = obj.guid;
+    let live = reader.components.get(&id);
+    let look = reader.world.inventory_appearance(id);
+    let dynamic = reader.dynamic.get(&id);
+    let original = original.unwrap_or_else(|| SourceRow {
+        keys: keys.input.clone(),
+        parts: Vec::new(),
+        script: None,
+        sequence: 0,
+    });
+    let moved = !std::sync::Arc::ptr_eq(&original.keys, &keys.input);
+    let mut parts = original.parts;
+    let class = dynamic
+        .and_then(|d| {
+            d.script
+                .as_ref()
+                .map(|s| (s.class_name.as_ref(), s.allow_catalog_class_update))
+        })
+        .or_else(|| {
+            original
+                .script
+                .as_ref()
+                .map(|(name, update)| (name.as_str(), *update))
+        })
+        .filter(|_| !reader.disabled_scripts.contains(&id));
+    let add = [
+        (TRANSFORM, obj.transform.is_some()),
+        (LOCATION, obj.location.is_some()),
+        (MODEL, obj.spatial.model),
+        (ANIMATION, live.is_some_and(|x| x.has_animation_component())),
+        (SCRIPT, class.is_some()),
+        (
+            SIM,
+            obj.spatial.sim || live.is_some_and(|p| p.sim_outfit.is_some()),
+        ),
+        (SLOTS, obj.has_slots()),
+        (SACS_COMPONENT, obj.sacs),
+        (FOOTPRINT, obj.spatial.footprint),
+        (VISUAL, look.is_some_and(|s| s.visual.is_some())),
+        (PHYSICS, obj.spatial.physics_visible_for_los.is_some()),
+        (AUDIO, obj.audio),
+        (STEERING, obj.spatial.steering),
+        (EFFECT, obj.spatial.effect),
+        (TREE, obj.spatial.tree),
+    ];
+    for (kind, needed) in add {
+        if needed && !parts.iter().any(|(tag, _)| *tag == kind) {
+            parts.push((kind, Vec::new()));
+        }
+    }
+    if class.is_none() {
+        parts.retain(|(tag, _)| *tag != SCRIPT);
+    }
+    for (kind, bytes) in &mut parts {
+        let version = *versions
+            .get(kind)
+            .context("unsupported placement manager")?;
+        match *kind {
+            SCRIPT => {
+                let (name, update) = class.context("script has no class")?;
+                *bytes = script(
+                    live.and_then(|p| p.script_class.as_deref()).unwrap_or(name),
+                    update,
+                )?;
+            }
+            TRANSFORM => *bytes = transform(obj)?,
+            LOCATION => *bytes = location(reader, obj, version, bytes)?,
+            SLOTS => *bytes = keys.index(obj.slot_resource)?.to_le_bytes().to_vec(),
+            SIM => {
+                if let Some(current) = live.and_then(|p| p.sim_outfit) {
+                    *bytes = keys.index(current)?.to_le_bytes().to_vec();
+                    bytes.extend(
+                        keys.index(live.and_then(|p| p.delayed_outfit))?
+                            .to_le_bytes(),
+                    );
+                } else if moved {
+                    for at in [0, 2] {
+                        remap(bytes, at, &original.keys, keys)?;
+                    }
+                } else if bytes.is_empty() {
+                    let empty = keys.index(None)?.to_le_bytes();
+                    bytes.extend(empty);
+                    bytes.extend(empty);
+                }
+            }
+            MODEL => {
+                if bytes.is_empty()
+                    || live
+                        .and_then(|p| p.transfer.as_deref())
+                        .is_some_and(|extra| extra.design_dirty)
+                {
+                    let mut updated = model(
+                        reader,
+                        id,
+                        keys,
+                        version,
+                        look.context("missing model state")?,
+                    )?;
+                    let trailing = if version == 14 { 3 } else { 4 };
+                    if bytes.len() >= trailing {
+                        let start = updated.len() - trailing;
+                        updated[start..].copy_from_slice(&bytes[bytes.len() - trailing..]);
+                    }
+                    *bytes = updated;
+                } else {
+                    if moved {
+                        move_model(bytes, &original.keys, keys)?;
+                    }
+                    if let Some(look) = look {
+                        if let Some(source) = look.model_source {
+                            bytes[..2].copy_from_slice(&keys.index(Some(source))?.to_le_bytes());
+                        }
+                        if let Some(material) = look.material {
+                            let at = bytes
+                                .len()
+                                .checked_sub(if version == 14 { 32 } else { 33 })
+                                .context("truncated model")?;
+                            bytes[at..at + 4].copy_from_slice(&material.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            VISUAL => {
+                if let Some(visual) = look.and_then(|v| v.visual) {
+                    *bytes = (visual.inventory_flags() as u16).to_le_bytes().to_vec();
+                    bytes.extend(visual.geometry.to_le_bytes());
+                    bytes.extend(visual.argb.to_le_bytes());
+                }
+            }
+            LIGHT => {
+                if moved {
+                    remap(bytes, 0, &original.keys, keys)?;
+                }
+                if let Some(value) = obj.lighting_dimmer {
+                    bytes[2..6].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            ANIMATION => {
+                if bytes.is_empty() {
+                    bytes.extend(
+                        keys.index(reader.animation_rigs.get(&id).map(|&(rig, _)| rig))?
+                            .to_le_bytes(),
+                    );
+                    bytes.push(0);
+                } else if moved {
+                    remap(bytes, 0, &original.keys, keys)?;
+                }
+            }
+            PHYSICS if version == 1 => {
+                *bytes = vec![u8::from(
+                    obj.spatial.physics_visible_for_los.unwrap_or(false),
+                )]
+            }
+            FOOTPRINT => {
+                ensure!(version == 3, "unavailable footprint format");
+                if let Some(data) = footprint(reader, id, keys, bytes)? {
+                    *bytes = data;
+                } else {
+                    ensure!(!bytes.is_empty(), "no footprint state");
+                    if moved {
+                        let secondary = 7 + word(bytes, 3)? * 4;
+                        for at in [1, secondary] {
+                            remap(bytes, at, &original.keys, keys)?;
+                        }
+                    }
+                }
+            }
+            SACS_COMPONENT => {
+                ensure!(version == 0x101, "unavailable SACS format");
+                *bytes = drivers(reader, writer, id, bytes)?;
+            }
+            STEERING => {
+                if bytes.is_empty()
+                    || (version == 1 && bytes.len() != 4)
+                    || (version == 6 && bytes.len() < 25)
+                {
+                    *bytes = obj.spatial.steering_kind.to_le_bytes().to_vec();
+                    if version == 6 {
+                        bytes.extend([0; 8]);
+                    }
+                    if version >= 2 {
+                        bytes.push(0);
+                    }
+                    if version == 6 {
+                        bytes.extend([0; 12]);
+                    }
+                }
+            }
+            TREE if bytes.is_empty() => {
+                let extra = live
+                    .and_then(|p| p.transfer.as_deref())
+                    .context("tree data not mounted")?;
+                bytes.extend(keys.index(look.and_then(|a| a.model_source))?.to_le_bytes());
+                bytes.extend((id as u32).to_le_bytes());
+                bytes.extend(u32::try_from(extra.plants.len())?.to_le_bytes());
+                for (columns, scale) in &extra.plants {
+                    bytes.extend(columns.iter().flatten().copied().flat_map(f32::to_le_bytes));
+                    bytes.extend(scale.to_le_bytes());
+                }
+            }
+            EFFECT if bytes.is_empty() => {
+                bytes.extend(keys.index(None)?.to_le_bytes());
+                bytes.extend(0u32.to_be_bytes());
+            }
+            TREE | EFFECT if moved => {
+                remap(bytes, 0, &original.keys, keys)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(parts)
+}

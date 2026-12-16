@@ -12,6 +12,9 @@ use oh_dbpf::Tgi;
 
 use crate::sim_presets::Error;
 
+mod write;
+pub use write::OutfitWriter;
+
 /// Type of the Sim service stream resources.
 pub const STREAM_TYPE: u32 = 0x3427_79A7;
 /// Instance of the first outfit chunk; later chunks follow without gaps.
@@ -264,6 +267,25 @@ mod tests {
             out.extend_from_slice(&id.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn streaming_rewrite_keeps_old_key_ids_and_the_table_footer() -> Result<(), Error> {
+        for wide in [false, true] {
+            let mut original = key_table(wide, &[(PART, 73)]);
+            original.truncate(original.len() - 4);
+            original.extend([1, 0, 0, 0, 7, 0]);
+            let mut writer = OutfitWriter::new(Some(&original))?;
+            let outfit = standalone(&saved_block(&outfit_body()), &[PART, PART])?;
+            let chunk = writer.chunk([(OUTFIT, outfit.as_slice())])?;
+            let table = writer.finish();
+            let ids = parse_key_ids(&table)?;
+            assert!(table.ends_with(&[1, 0, 0, 0, 7, 0]));
+            assert_eq!(ids.key(73)?, PART);
+            assert_eq!(ids.key(74)?, OUTFIT);
+            assert_eq!(parse_outfit_chunk(&chunk, &ids)?, [(OUTFIT, outfit)]);
+        }
+        Ok(())
     }
 
     #[test]

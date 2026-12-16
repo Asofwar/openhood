@@ -457,6 +457,157 @@ pub(crate) fn active_package() -> Result<Option<Arc<Package>>> {
     Ok(mounted.as_ref().map(|world| Arc::clone(&world.package)))
 }
 
+#[cfg(native_stubs)]
+pub(crate) struct Changes {
+    pub(crate) resources: std::collections::BTreeMap<Tgi, Vec<u8>>,
+    pub(crate) omitted: std::collections::BTreeSet<Tgi>,
+    pub(crate) photos: std::collections::BTreeMap<Tgi, Option<Arc<[u8]>>>,
+}
+
+/// Capture cached changes without holding the mount across a DBPF decode.
+#[cfg(native_stubs)]
+pub(crate) fn changes(owner: &Arc<Package>) -> Result<Changes> {
+    let (mut state, imported, outfits, thumbnails) = {
+        let mount = SAVED_WORLD
+            .lock()
+            .map_err(|_| anyhow!("saved world lock poisoned"))?;
+        let world = mount
+            .as_ref()
+            .filter(|w| Arc::ptr_eq(owner, &w.package))
+            .context("stale package snapshot")?;
+        let state = Changes {
+            resources: Default::default(),
+            omitted: owner
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    (!world.entries.contains_key(&entry.tgi) && entry.has_stream())
+                        .then_some(entry.tgi)
+                })
+                .collect(),
+            photos: world
+                .photos
+                .iter()
+                .map(|(&key, resource)| {
+                    let data = match resource {
+                        Resource::Bytes(bytes) => Some(Arc::clone(bytes)),
+                        // A retained DBPF entry is copied directly by the companion writer.
+                        Resource::Entry(_, _) => None,
+                    };
+                    (key, data)
+                })
+                .chain(
+                    world
+                        .entries
+                        .keys()
+                        .filter(|key| crate::photo_resource::is_photo(key))
+                        .map(|&key| (key, None)),
+                )
+                .collect(),
+        };
+        (
+            state,
+            world.imported.clone(),
+            Arc::clone(&world.outfits),
+            world.household_thumbnails.clone(),
+        )
+    };
+    let validation = crate::household_thumbnails::VALIDATION;
+    if let Some(entry) = owner
+        .entries()
+        .iter()
+        .find(|e| e.tgi == validation && e.has_stream())
+    {
+        if let Some(bytes) = thumbnails.updated_validation(&owner.read(entry)?) {
+            state.resources.insert(validation, bytes);
+        }
+    }
+    for (key, record) in imported {
+        let bytes = match record {
+            Resource::Bytes(bytes) => bytes.to_vec(),
+            Resource::Entry(package, index) => {
+                package.read(&package.entries()[index])?.into_owned()
+            }
+        };
+        state.resources.insert(key, bytes);
+    }
+    if let Some(cache) = outfits.get() {
+        let original = read_saved_outfits(owner)?;
+        let cached: std::collections::BTreeMap<_, _> = cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(&key, item)| (key, Arc::clone(&item.bytes)))
+            .collect();
+        if original.len() != cached.len()
+            || cached
+                .iter()
+                .any(|(key, bytes)| original.get(key) != Some(bytes))
+        {
+            rewrite_outfits(owner, cached, &mut state)?;
+        }
+    }
+    crate::design::save_resources(owner, &mut state.resources)?;
+    Ok(state)
+}
+
+/// Retain existing chunk boundaries where possible. A new outfit can refer
+/// to an old world key, even when that key belongs to another service.
+#[cfg(native_stubs)]
+fn rewrite_outfits(
+    package: &Package,
+    mut cached: std::collections::BTreeMap<Tgi, Arc<[u8]>>,
+    changes: &mut Changes,
+) -> Result<()> {
+    let entries = package
+        .entries()
+        .iter()
+        .map(|entry| (entry.tgi, entry))
+        .collect::<HashMap<_, _>>();
+    let table = entries
+        .get(&saved_outfits::KEY_TABLE)
+        .map(|entry| package.read(entry))
+        .transpose()?;
+    let mut writer = saved_outfits::OutfitWriter::new(table.as_deref())?;
+    let mut next = saved_outfits::FIRST_OUTFIT_CHUNK;
+    let chunk_key = |instance| Tgi {
+        type_id: saved_outfits::STREAM_TYPE,
+        group: 0,
+        instance,
+    };
+    if let Some(table) = table {
+        let ids = saved_outfits::parse_key_ids(&table)?;
+        while let Some(entry) = entries.get(&chunk_key(next)) {
+            let data = package.read(entry)?;
+            let old = saved_outfits::parse_outfit_chunk(&data, &ids)?;
+            let mut dirty = false;
+            let mut kept = Vec::with_capacity(old.len());
+            for (key, previous) in old {
+                match cached.remove(&key) {
+                    Some(bytes) => {
+                        dirty |= bytes.as_ref() != previous.as_slice();
+                        kept.push((key, bytes));
+                    }
+                    None => dirty = true,
+                }
+            }
+            if dirty {
+                let bytes = writer.chunk(kept.iter().map(|(key, value)| (*key, value.as_ref())))?;
+                changes.resources.insert(chunk_key(next), bytes);
+            }
+            next = next.checked_add(1).context("outfit stream exhausted")?;
+        }
+    }
+    if !cached.is_empty() {
+        let data = writer.chunk(cached.iter().map(|(key, value)| (*key, value.as_ref())))?;
+        changes.resources.insert(chunk_key(next), data);
+    }
+    changes
+        .resources
+        .insert(saved_outfits::KEY_TABLE, writer.finish());
+    Ok(())
+}
+
 /// Install a precomputed resource snapshot after the caller has reserved
 /// all output buffers. Update only the keys touched by this edit, retaining
 /// thumbnail deletions and cached local resources.

@@ -8,11 +8,15 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
+
+#[allow(unsafe_code)]
+mod write;
 use oh_dbpf::Tgi;
 use oh_formats::{lot, save_objects, types};
 use oh_world::native_objects::{
     NativeGroupFrame, NativeObjectState, NativeObjects, NativeParent, NativeTransform,
 };
+pub(crate) use write::{save_game, save_world};
 
 use crate::{
     resources,
@@ -113,6 +117,7 @@ pub(crate) fn household_lot() -> u64 {
 }
 
 struct PreparedSave {
+    source: std::path::PathBuf,
     household_lot: u64,
     managed: ManagedSaveLease,
     reader: SavedNativeReader,
@@ -265,6 +270,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         .cloned()
         .context("invalid save handle")?;
     let indexed = index(&name)?;
+    let source = crate::save_changes::resolve(&name).context("selected slot was removed")?;
     let slot = &indexed;
     let household = slot
         .active_household()
@@ -373,6 +379,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         if let Some(managed) = managed {
             let handle = reader.handle();
             *PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedSave {
+                source,
                 household_lot: household.lot_id,
                 managed,
                 reader,

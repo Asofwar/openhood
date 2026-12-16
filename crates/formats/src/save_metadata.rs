@@ -156,6 +156,25 @@ pub fn parse_game_guid(bytes: &[u8]) -> Result<Option<u64>, Error> {
     }))
 }
 
+/// Replace a save's game identifier after ResetSaveLocation. Older headers
+/// do not carry this field. Leave both their version and their body intact.
+pub fn set_game_guid(bytes: &mut [u8], guid: u64) -> Result<(), Error> {
+    let (_, version, little, rest) = world_header_fields(bytes)?;
+    if version >= 4 {
+        let start = bytes.len() - rest.len() + 1;
+        let id = if little {
+            guid.to_le_bytes()
+        } else {
+            guid.to_be_bytes()
+        };
+        bytes
+            .get_mut(start..start + 8)
+            .ok_or(Error::Truncated)?
+            .copy_from_slice(&id);
+    }
+    Ok(())
+}
+
 fn world_header_fields(mut bytes: &[u8]) -> Result<(String, u32, bool, &[u8]), Error> {
     let [order @ (0 | 1), b'S', b'3', 0] = take(&mut bytes)? else {
         return Err(Error::WorldHeader);
@@ -335,6 +354,9 @@ mod tests {
             });
             bytes.extend([9; 3]);
             assert_eq!(parse_game_guid(&bytes), Ok(Some(id)));
+            set_game_guid(&mut bytes, !id).unwrap();
+            assert_eq!(parse_game_guid(&bytes), Ok(Some(!id)));
+            assert!(bytes.ends_with(&[9; 3]));
             assert_eq!(
                 parse_game_guid(&world_header(3, little, "x.world")),
                 Ok(None)

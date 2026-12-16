@@ -18,7 +18,7 @@ const SAVE_METADATA_FILE: &str = "Meta.data";
 const MAX_WORLD_MARKER_BYTES: usize = 1024;
 const MAX_HOUSEHOLD_METADATA_BYTES: u32 = 1024 * 1024;
 #[cfg(any(native_stubs, test))]
-const SAVE_OBJECTS_KEY: Tgi = Tgi {
+pub(crate) const SAVE_OBJECTS_KEY: Tgi = Tgi {
     type_id: save_objects::RESOURCE_TYPE,
     group: 0,
     instance: 1,
@@ -83,9 +83,15 @@ impl SavedLotSelection {
 impl IndexedSaveSlot {
     /// Opens the direct world and companion containers and resolves the active world.
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        #[cfg(native_stubs)]
+        let private_revision = crate::save_changes::old_revision(path);
+        #[cfg(not(native_stubs))]
+        let private_revision = false;
         ensure!(
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("sims3")),
+            private_revision
+                || path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("sims3")),
             "expected a .sims3 save directory"
         );
         let mut worlds = Vec::new();

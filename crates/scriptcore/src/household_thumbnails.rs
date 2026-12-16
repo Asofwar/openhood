@@ -57,7 +57,7 @@ pub(crate) fn reset() {
 
 /// The mounted world selects the original package for validated images.
 /// Other keys refer to images generated in the world itself.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Index {
     valid: HashSet<Tgi>,
     evicted: HashSet<Tgi>,
@@ -65,6 +65,34 @@ pub(crate) struct Index {
 }
 
 impl Index {
+    /// Entries not owned by the household thumbnail service, and any
+    /// trailing data, remain byte-for-byte identical to the saved index.
+    pub(crate) fn updated_validation(&self, data: &[u8]) -> Option<Vec<u8>> {
+        if self.revisions.is_empty() || data.get(..4)? != 0x100u32.to_le_bytes() {
+            return None;
+        }
+        let count = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+        let records = data[8..].get(..count.checked_mul(16)?)?;
+        let mut out = data[..8].to_vec();
+        for record in records.chunks_exact(16) {
+            let key = Tgi {
+                type_id: u32::from_le_bytes(record[..4].try_into().ok()?),
+                group: u32::from_le_bytes(record[4..8].try_into().ok()?),
+                instance: u64::from_le_bytes(record[8..].try_into().ok()?),
+            };
+            if !is_image(key) || self.valid.contains(&key) {
+                out.extend(record);
+            }
+        }
+        let kept = u32::try_from((out.len() - 8) / 16).ok()?;
+        if kept as usize == count {
+            return None;
+        }
+        out[4..8].copy_from_slice(&kept.to_le_bytes());
+        out.extend(&data[8 + records.len()..]);
+        Some(out)
+    }
+
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         let [version, count] = [
             u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?),

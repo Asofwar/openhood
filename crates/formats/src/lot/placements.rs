@@ -347,6 +347,25 @@ impl<'a> Placements<'a> {
         keys: &KeyTable<'_>,
         mut visit: impl FnMut(Placement<'a>),
     ) -> Result<(), Error> {
+        self.read_parts::<false>(keys, |record, _| visit(record))
+    }
+
+    /// Yields validated component boundaries for a lossless rewrite, in the
+    /// same order as the component identifiers in the record prefix.
+    pub fn read_record_parts(
+        &self,
+        keys: &KeyTable<'_>,
+        visit: impl FnMut(Placement<'a>, &[&'a [u8]]),
+    ) -> Result<(), Error> {
+        self.read_parts::<true>(keys, visit)
+    }
+
+    fn read_parts<const KEEP: bool>(
+        &self,
+        keys: &KeyTable<'_>,
+        mut visit: impl FnMut(Placement<'a>, &[&'a [u8]]),
+    ) -> Result<(), Error> {
+        let mut parts = Vec::new();
         let mut records = self.records;
         for record in 0..self.record_count {
             let (prefix, components) = parse_placement_prefix(records)?;
@@ -378,7 +397,9 @@ impl<'a> Placements<'a> {
             let mut visual_state_flags = None;
             let mut script = None;
             let mut footprint = None;
+            parts.clear();
             for hash in &prefix.components {
+                let start = reader.remaining();
                 let version = self
                     .component_versions
                     .get(hash)
@@ -488,38 +509,44 @@ impl<'a> Placements<'a> {
                     version,
                     source: Box::new(source),
                 })?;
+                if KEEP {
+                    parts.push(&start[..start.len() - reader.remaining().len()]);
+                }
             }
-            visit(Placement {
-                prefix,
-                transform,
-                location,
-                location_angle,
-                location_elevation,
-                physics_visible_for_los,
-                lighting_dimmer,
-                lighting_ref,
-                lighting_color,
-                plants,
-                slots_ref,
-                steering_kind,
-                texture_recipes,
-                model_preset,
-                model_flags,
-                model_material,
-                model_keys,
-                model_bounds,
-                animation_ref,
-                animation_controller_count,
-                animation_tracks,
-                animation_samples,
-                sacs_drivers,
-                sim_outfit_refs,
-                visual_state,
-                visual_state_flags,
-                script,
-                footprint,
-                record_bytes: &records[..records.len() - reader.remaining().len()],
-            });
+            visit(
+                Placement {
+                    prefix,
+                    transform,
+                    location,
+                    location_angle,
+                    location_elevation,
+                    physics_visible_for_los,
+                    lighting_dimmer,
+                    lighting_ref,
+                    lighting_color,
+                    plants,
+                    slots_ref,
+                    steering_kind,
+                    texture_recipes,
+                    model_preset,
+                    model_flags,
+                    model_material,
+                    model_keys,
+                    model_bounds,
+                    animation_ref,
+                    animation_controller_count,
+                    animation_tracks,
+                    animation_samples,
+                    sacs_drivers,
+                    sim_outfit_refs,
+                    visual_state,
+                    visual_state_flags,
+                    script,
+                    footprint,
+                    record_bytes: &records[..records.len() - reader.remaining().len()],
+                },
+                &parts,
+            );
             records = reader.remaining();
         }
         if records.len() != 4 {

@@ -9,7 +9,7 @@ use std::{
     io::{self, Write},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -26,7 +26,7 @@ struct Slots {
     entries: BTreeMap<String, Entry>,
 }
 
-fn component(name: &str) -> bool {
+pub(crate) fn component(name: &str) -> bool {
     crate::game_strings::valid(&name.encode_utf16().collect::<Vec<_>>())
         && !name.contains(['\0', '\n', '\r'])
         && !name.ends_with(['.', ' '])
@@ -106,7 +106,12 @@ impl Slots {
             };
             let dir = self.root.join(format!("version-{rev}"));
             ensure!(kind(&dir)? == Some(true), "missing saved revision");
-            dir.join("data")
+            let data = dir.join("data.sims3");
+            if kind(&data)?.is_some() {
+                data
+            } else {
+                dir.join("data")
+            }
         } else if let Some(installed) = &self.installed {
             installed.join(name)
         } else {
@@ -135,6 +140,10 @@ impl Slots {
 
     fn snapshot(&self, name: &str) -> Result<u64> {
         let source = self.lookup(name)?.context("slot not found")?;
+        self.snapshot_from(&source)
+    }
+
+    fn snapshot_from(&self, source: &Path) -> Result<u64> {
         fs::create_dir_all(&self.root)?;
         ensure!(
             !self
@@ -156,13 +165,74 @@ impl Slots {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 result => result?,
             }
-            let data = dir.join("data");
-            if let Err(e) = duplicate(&source, &data, 0) {
+            let data = dir.join("data.sims3");
+            if let Err(e) = duplicate(source, &data, 0) {
                 let _ = fs::remove_dir_all(dir);
                 return Err(e);
             }
             return Ok(revision);
         }
+    }
+
+    fn publish_slot(
+        &mut self,
+        source: &Path,
+        name: &str,
+        backup: bool,
+        change: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
+        ensure!(component(name) && is_slot(name), "invalid save destination");
+        ensure!(kind(source)? == Some(true), "missing input world directory");
+        let revision = self.snapshot_from(source)?;
+        let dir = self.root.join(format!("version-{revision}"));
+        let staged = dir.join("data.sims3");
+        let result = (|| -> Result<PathBuf> {
+            change(&staged)?;
+            if name.eq_ignore_ascii_case(CURRENT) {
+                let current = self.root.join(CURRENT);
+                let old = dir.join("previous.sims3");
+                if let Some(is_dir) = kind(&current)? {
+                    ensure!(is_dir, "unexpected current-game file");
+                    fs::rename(&current, &old)?;
+                }
+                if let Err(error) = fs::rename(&staged, &current) {
+                    if kind(&old)?.is_some() {
+                        fs::rename(&old, &current).context("restore previous current game")?;
+                    }
+                    return Err(error.into());
+                }
+                return Ok(current);
+            }
+            let previous_entries = self.entries.clone();
+            if backup {
+                // The explicitly opened slot can live outside UserDir/Saves.
+                let previous = if !self.entries.contains_key(&name.to_lowercase())
+                    && source
+                        .file_name()
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
+                {
+                    Some(self.snapshot_from(source)?)
+                } else if self.lookup(name)?.is_some() {
+                    Some(self.revision(name)?)
+                } else {
+                    None
+                };
+                if let Some(previous) = previous {
+                    self.map(&format!("{name}.backup"), Some(previous));
+                }
+            }
+            self.map(name, Some(revision));
+            if let Err(error) = self.publish() {
+                self.entries = previous_entries;
+                return Err(error);
+            }
+            Ok(staged.clone())
+        })();
+        // The staging directory may also contain the sole recovery copy.
+        if result.is_err() && matches!(kind(&dir.join("previous.sims3")), Ok(None)) {
+            let _ = fs::remove_dir_all(dir);
+        }
+        result
     }
 
     fn map(&mut self, name: &str, revision: Option<u64>) {
@@ -333,21 +403,190 @@ pub(crate) fn merge(names: &mut Vec<OsString>) {
     }
 }
 
-pub(crate) fn resolve(name: &OsStr) -> Option<PathBuf> {
-    if crate::save_handles::configured_slot_matches(name) {
-        return Some(name.into());
+pub(crate) const CURRENT: &str = "CurrentGame.sims3";
+
+/// World Builder publishes an entire base package in scratch. Keep the
+/// installation read-only, including when the source is an installed world
+/// from the user's content directory.
+fn world_path(name: &str) -> Result<PathBuf> {
+    ensure!(
+        component(name)
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("world")),
+        "invalid world name"
+    );
+    let root = std::env::var_os("OPENHOOD_BOOT_SCRATCH")
+        .filter(|s| !s.is_empty())
+        .context("missing scratch for World Builder")?;
+    let dir = PathBuf::from(root).join("Worlds");
+    ensure!(
+        kind(&dir)? != Some(false),
+        "invalid World Builder directory"
+    );
+    let file = dir.join(name);
+    ensure!(kind(&file)? != Some(true), "invalid World Builder file");
+    Ok(file)
+}
+
+pub(crate) fn edited_world(original: &Path) -> Result<PathBuf> {
+    if std::env::var_os("OPENHOOD_BOOT_SCRATCH").is_some_and(|s| !s.is_empty()) {
+        let path = world_path(
+            original
+                .file_name()
+                .and_then(OsStr::to_str)
+                .context("invalid world file name")?,
+        )?;
+        if kind(&path)? == Some(false) {
+            return Ok(path);
+        }
     }
-    let name = name.to_str()?;
-    if !component(name) || !Path::new(name).extension()?.eq_ignore_ascii_case("sims3") {
+    Ok(original.to_path_buf())
+}
+
+pub(crate) fn publish_world(name: &str, bytes: &[u8]) -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let dest = world_path(name)?;
+    let dir = dest.parent().context("missing world directory")?;
+    fs::create_dir_all(dir)?;
+    let temporary = dir.join(format!("world-{}.tmp", std::process::id()));
+    let mut stream = fs::File::create_new(&temporary)?;
+    let result = (|| -> Result<()> {
+        stream.write_all(bytes)?;
+        stream.sync_all()?;
+        drop(stream);
+        fs::rename(&temporary, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn is_slot(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("sims3"))
+}
+
+pub(crate) fn slot_name(name: &OsStr) -> Option<std::borrow::Cow<'_, str>> {
+    let value = if crate::save_handles::configured_slot_matches(name) {
+        Path::new(name).file_name()?.to_str()?
+    } else {
+        name.to_str()?
+    };
+    if !component(value) {
         return None;
     }
-    let slots = Slots::load().ok()?;
-    slots.lookup(name).ok()?
+    if is_slot(value) {
+        return Some(value.into());
+    }
+    let file = format!("{value}.sims3");
+    component(&file).then_some(file.into())
+}
+
+pub(crate) fn resolve(name: &OsStr) -> Option<PathBuf> {
+    let configured = crate::save_handles::configured_slot_matches(name);
+    let leaf = slot_name(name)?;
+    let slots = match Slots::load() {
+        Ok(slots) => slots,
+        Err(_) if configured => return Some(name.into()),
+        Err(_) => return None,
+    };
+    if configured && !slots.entries.contains_key(&leaf.to_lowercase()) {
+        return Some(name.into());
+    }
+    if leaf.eq_ignore_ascii_case(CURRENT) {
+        let path = slots.root.join(CURRENT);
+        return (kind(&path).ok()? == Some(true)).then_some(path);
+    }
+    slots.lookup(&leaf).ok()?
+}
+
+/// A pre-extension revision is accepted only inside the private slot index.
+pub(crate) fn old_revision(path: &Path) -> bool {
+    path.file_name() == Some(OsStr::new("data"))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix("version-"))
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+        && Slots::load()
+            .is_ok_and(|slots| path.parent().and_then(Path::parent) == Some(slots.root.as_path()))
+}
+
+pub(crate) fn save_game(
+    source: &Path,
+    name: &OsStr,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let name = slot_name(name).context("invalid destination slot")?;
+    Slots::load()?.publish_slot(source, &name, true, write)
+}
+
+/// Metadata arrives after the world save. Preserve the world backup and
+/// publish a second private revision with the updated menu information.
+pub(crate) fn metadata(name: &OsStr, change: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let source = resolve(name).context("save metadata has no destination")?;
+    let name = slot_name(name).context("invalid metadata slot")?;
+    Slots::load()?.publish_slot(&source, &name, false, change)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_and_travel_revisions_commit_only_after_complete_writes() -> Result<()> {
+        assert_eq!(slot_name(OsStr::new("Live")).as_deref(), Some("Live.sims3"));
+        assert_eq!(
+            slot_name(OsStr::new("Live.SIMS3")).as_deref(),
+            Some("Live.SIMS3")
+        );
+        assert!(slot_name(OsStr::new("../outside")).is_none());
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("Live.sims3");
+        fs::create_dir(&source)?;
+        fs::write(source.join("local.nhd"), b"original")?;
+        let root = tmp.path().join("private");
+        let mut slots = Slots::open(None, root.clone())?;
+        let revision = slots.publish_slot(&source, "Live.sims3", true, |dir| {
+            fs::write(dir.join("local.nhd"), b"current")?;
+            Ok(())
+        })?;
+        assert_eq!(revision.extension(), Some(OsStr::new("sims3")));
+        let updated = slots.publish_slot(&revision, "Live.sims3", false, |dir| {
+            fs::write(dir.join("Meta.data"), b"menu")?;
+            Ok(())
+        })?;
+        let travel = slots.publish_slot(&updated, CURRENT, true, |dir| {
+            fs::write(dir.join("away.nhd"), b"travel")?;
+            Ok(())
+        })?;
+        assert_eq!(fs::read(travel.join("Meta.data"))?, b"menu");
+        for name in ["Live.sims3", CURRENT] {
+            assert!(slots
+                .publish_slot(&travel, name, true, |dir| {
+                    fs::write(dir.join("local.nhd"), b"incomplete")?;
+                    anyhow::bail!("interrupted export")
+                })
+                .is_err());
+        }
+        let slots = Slots::open(Some(tmp.path().to_owned()), root)?;
+        assert_eq!(slots.lookup("live.sims3")?, Some(updated));
+        let backup = slots.lookup("Live.sims3.backup")?.unwrap();
+        assert_eq!(fs::read(backup.join("local.nhd"))?, b"original");
+        assert_eq!(fs::read(source.join("local.nhd"))?, b"original");
+        assert_eq!(fs::read(travel.join("local.nhd"))?, b"current");
+        assert_eq!(fs::read(travel.join("away.nhd"))?, b"travel");
+        Ok(())
+    }
+
     #[test]
     fn copying_and_renaming_preserve_the_real_slot_and_hide_deleted_names() -> Result<()> {
         let tmp = tempfile::tempdir()?;

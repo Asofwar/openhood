@@ -19,6 +19,7 @@ namespace OpenHood.Compat
         private const byte StartupComplete = 1;
         private const byte EnterNotInWorld = 2;
         private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
+        private static readonly WriteSavedObjects savedObjectWriter = WriteObjects;
         private static readonly ReleaseSavedObjectReader releaseSavedObjectReader = ReleaseSavedObjects;
         private static readonly LookupSavedProxy savedProxyLookup = FindSavedProxy;
         private static readonly LookupSavedQuery savedQueryLookup = FindSavedQuery;
@@ -88,6 +89,12 @@ namespace OpenHood.Compat
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int ReleaseSavedObjectReader(uint nativeReaderHandle);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int WriteSavedObjects(uint reader, uint writer, uint stream, IntPtr links, int count);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_object_writer", ExactSpelling = true)]
+        private static extern int EnableSavedObjectWriter(IntPtr write);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr LookupSavedProxy(ulong guid, int preInit);
@@ -506,6 +513,8 @@ namespace OpenHood.Compat
             if (EnableSavedObjectReader(Marshal.GetFunctionPointerForDelegate(savedObjectReader),
                 Marshal.GetFunctionPointerForDelegate(releaseSavedObjectReader)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved object reader.");
+            if (EnableSavedObjectWriter(Marshal.GetFunctionPointerForDelegate(savedObjectWriter)) != 1)
+                throw new InvalidOperationException("Unable to initialize the object graph writer.");
 
             Stage("open selected save through LoadSaveManager");
             uint handle = CreateLoadSaveFileInfo(selectedSave);
@@ -672,6 +681,61 @@ namespace OpenHood.Compat
             {
                 Stage("saved calendar snapshot unavailable (" + error.GetType().Name + ")");
             }
+        }
+
+        // Every row is a GUID followed by two signed 32-bit ordinals. Groups
+        // start a run of objects. The managed writer owns the new OBJS indices.
+        private static int WriteObjects(uint reader, uint writer, uint stream, IntPtr links, int count)
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            if (reader == 0 || scope == null || scope.Reader != reader || Volatile.Read(ref scope.Prepared)
+                || links == IntPtr.Zero || count <= 0 || count > int.MaxValue / 16)
+                return 0;
+            try
+            {
+                Type manager = beginLoadObjects.DeclaringType;
+                var begin = SaveDelegate<Action<uint>>(manager, "BeginSaveObjects", typeof(uint));
+                var group = SaveDelegate<Func<ulong, int>>(manager, "SaveObjectGroup", typeof(ulong));
+                var save = SaveDelegate<Func<ulong, int>>(manager, "SaveObject", typeof(ulong));
+                var stack = SaveDelegate<Func<ulong, int>>(manager, "SaveObjectStack", typeof(ulong));
+                var end = SaveDelegate<Func<uint, bool>>(manager, "EndSaveObjects", typeof(uint));
+                bool complete = false;
+                begin(writer);
+                try
+                {
+                    for (int index = 0; index < count; ++index)
+                    {
+                        int offset = 16 * index;
+                        ulong id = unchecked((ulong)Marshal.ReadInt64(links, offset));
+                        bool header = Marshal.ReadInt32(links, offset + 8) == -2;
+                        int record = header ? group(id) : save(id);
+                        if (record < 0)
+                            throw new InvalidOperationException("Missing managed object during save.");
+                        int task = header ? -1 : stack(id);
+                        Marshal.WriteInt32(links, offset + 8, record);
+                        Marshal.WriteInt32(links, offset + 12, task);
+                    }
+                }
+                finally
+                {
+                    complete = end(stream);
+                }
+                return complete && ReferenceEquals(scope, Volatile.Read(ref postLoadProxyScope)) ? 1 : 0;
+            }
+            catch (Exception error)
+            {
+                Stage("Managed save failed (" + error.GetType().Name + ")");
+                return 0;
+            }
+        }
+
+        private static T SaveDelegate<T>(Type type, string method, Type argument) where T : class
+        {
+            var target = type.GetMethod(method, BindingFlags.Static | BindingFlags.NonPublic
+                | BindingFlags.Public | BindingFlags.ExactBinding, null, new[] { argument }, null);
+            if (target == null)
+                throw new MissingMethodException(type.FullName, method);
+            return (T)(object)Delegate.CreateDelegate(typeof(T), target);
         }
 
         private static int ReadObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord, ulong householdId,

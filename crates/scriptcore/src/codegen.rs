@@ -750,6 +750,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_SaveGame_Impl") => (Scalar("u32"), &[Scalar("u32"), Scalar("i32"), Scalar("i32")], "crate::save_handles::save_game(_arg0, _arg1 != 0, _arg2 != 0)"),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_SaveWorld") => (Void, &[Pointer], "unsafe { crate::save_handles::save_world(_arg0) }"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderShareOutfitImpl") => (Scalar("i8"), &[Scalar("u32"), AbiKind::WideString, AbiKind::WideString, Scalar("u64")], "i8::from(crate::sim_builder::user_outfits::share(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) }, unsafe { crate::native::read_string(_arg2, usize::MAX) }, _arg3))"),
             ("ScriptCore.World", "World_ObjectDesigner_ShareDesignPresetImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString, AbiKind::WideString, Scalar("u32"), Scalar("u32")], "crate::download_content::publish::design::share(unsafe { crate::native::read_string(_arg0, usize::MAX) }, unsafe { crate::native::read_string(_arg1, usize::MAX) }, unsafe { crate::native::read_string(_arg2, usize::MAX) }, _arg3, _arg4)"),
             ("ScriptCore.World", "World_CaptureMeshForSculpture") => (Void, &[Scalar("u64"), Pointer], "crate::sculpture::capture(_arg0, _arg1)"),

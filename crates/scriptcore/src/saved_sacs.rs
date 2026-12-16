@@ -596,7 +596,7 @@ mod tests {
     fn persisted_driver_includes_rebound_actors_and_replaced_parameters() -> Result<()> {
         use oh_formats::save_native::{sacs, write, NativePayload};
         let mut driver = fixture()?;
-        driver.set_actor(23, 925);
+        let _ = driver.set_actor(23, 925);
         driver.set_param(11, 58);
         let state = driver.persisted(|_| None).unwrap();
         let bytes = write::driver(&state)?;

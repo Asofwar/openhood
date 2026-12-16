@@ -46,7 +46,10 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
     // finished stale world while this request is still resolving.
     store(None);
     #[cfg(native_stubs)]
-    let selected_save = crate::save_changes::resolve(name).is_some();
+    let selected_save = Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sims3"))
+        && crate::save_changes::resolve(name).is_some();
     #[cfg(not(native_stubs))]
     let selected_save = false;
     if selected_save {
@@ -155,6 +158,8 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
         path.starts_with(root),
         "world source is outside the installation"
     );
+    #[cfg(native_stubs)]
+    let path = crate::save_changes::edited_world(&path)?;
     let package =
         Package::open(&path).with_context(|| format!("open world package {}", path.display()))?;
     let lots = index_lots(&package)?;
@@ -217,7 +222,7 @@ pub(crate) fn installed_world_path(name: &str) -> Result<PathBuf> {
         path.starts_with(&root) || user_worlds.is_some_and(|dir| path.starts_with(dir)),
         "saved world source is outside the configured world directories"
     );
-    Ok(path)
+    crate::save_changes::edited_world(&path)
 }
 
 /// Counts lot locations and validates each lot descriptor in a world package.

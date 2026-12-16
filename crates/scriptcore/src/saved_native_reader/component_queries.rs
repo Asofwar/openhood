@@ -98,7 +98,7 @@ pub(crate) struct SavedComponents {
     pub(super) sim_outfit: Option<Option<Tgi>>,
     pub(super) transfer: Option<Box<super::inventory::Extras>>,
     /// Kept independently of the active outfit, including across save/load.
-    delayed_outfit: Option<Tgi>,
+    pub(super) delayed_outfit: Option<Tgi>,
 }
 
 impl SavedComponents {

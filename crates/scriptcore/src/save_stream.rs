@@ -17,12 +17,16 @@ pub(crate) const OUT_OF_RANGE: i32 = -7;
 const MAX_UTF8_BYTES: usize = 0x10000;
 
 struct Streams {
+    #[cfg(native_stubs)]
+    output: Option<(u32, Option<Vec<u8>>)>,
     last_id: u32,
     graph: Option<u32>,
     handles: BTreeMap<u32, Stream>,
 }
 
 static STREAMS: Mutex<Streams> = Mutex::new(Streams {
+    #[cfg(native_stubs)]
+    output: None,
     last_id: 0,
     graph: None,
     handles: BTreeMap::new(),
@@ -72,7 +76,57 @@ pub(crate) fn close(id: u32) {
     if streams.graph == Some(id) {
         streams.graph = None;
     }
-    streams.handles.remove(&id);
+    let _stream = streams.handles.remove(&id);
+    #[cfg(native_stubs)]
+    if let (Some(stream), Some((owner, bytes))) = (_stream, streams.output.as_mut()) {
+        if *owner == id {
+            *bytes = Some(stream.cursor.into_inner());
+        }
+    }
+}
+
+/// EndSaveObjects disposes the stream before returning to its caller.
+/// Keep only this writer's closed bytes until its native owner takes them.
+#[cfg(native_stubs)]
+pub(crate) struct GraphOutput(u32);
+
+#[cfg(native_stubs)]
+impl GraphOutput {
+    pub(crate) fn create() -> Option<Self> {
+        let mut streams = STREAMS.lock().ok()?;
+        if streams.output.is_some() {
+            return None;
+        }
+        let id = streams.insert(Vec::new(), Kind::Growable).ok()?;
+        streams.output = Some((id, None));
+        Some(Self(id))
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.0
+    }
+
+    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+        close(self.0);
+        let mut streams = STREAMS.lock().ok()?;
+        streams
+            .output
+            .as_mut()
+            .filter(|(id, _)| *id == self.0)?
+            .1
+            .take()
+    }
+}
+
+#[cfg(native_stubs)]
+impl Drop for GraphOutput {
+    fn drop(&mut self) {
+        let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.handles.remove(&self.0);
+        if streams.output.as_ref().is_some_and(|(id, _)| *id == self.0) {
+            streams.output = None;
+        }
+    }
 }
 
 /// Reads a fixed-width value as its serialized bytes.
@@ -117,6 +171,24 @@ mod tests {
     use std::panic::catch_unwind;
 
     use super::*;
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn object_writer_retains_only_its_own_closed_stream() {
+        let stream = GraphOutput::create().unwrap();
+        let id = stream.id();
+        assert!(GraphOutput::create().is_none());
+        assert_eq!(memory::write(id, b"managed"), 0);
+        close(id);
+        assert_eq!(size(id), Err(CLOSED));
+        close(id);
+        assert_eq!(stream.finish().unwrap(), b"managed");
+        let cancelled = GraphOutput::create().unwrap();
+        let id = cancelled.id();
+        drop(cancelled);
+        assert_eq!(size(id), Err(CLOSED));
+        assert!(GraphOutput::create().is_some());
+    }
 
     #[test]
     fn reads_seeks_and_closes_only_the_current_stream() -> Result<(), i32> {

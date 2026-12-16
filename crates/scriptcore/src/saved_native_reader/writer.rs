@@ -22,6 +22,8 @@ use std::{
 
 static WRITERS: Mutex<Table<Writer>> = Mutex::new(Table::new());
 
+pub(crate) mod placements;
+
 #[derive(Eq, Hash, PartialEq, Copy, Clone)]
 enum Id {
     Saved(usize),
@@ -86,6 +88,9 @@ impl Writer {
         };
         let n = if let Some(index) = previous
             .and_then(|n| self.ids.get(&Id::Saved(n)).copied())
+            // Two routes that now own different copies may still remember
+            // the same source ordinal. Only one can reuse its directory slot.
+            .filter(|n| !self.goals.iter().any(|(_, used)| used == n))
             .filter(|&n| {
                 self.slots[n as usize]
                     .as_ref()
@@ -363,6 +368,9 @@ mod tests {
         let goal = goal.unwrap();
         let index = writer.goal(goal, None).unwrap();
         assert_eq!(writer.goal(goal, None), Some(index));
+        writer.ids.insert(Id::Saved(0), index);
+        let separate = Arc::new((**goal).clone());
+        assert_eq!(writer.goal(&separate, Some(0)), Some(index + 1));
         assert_eq!(
             parse_goal(&writer.slots[0].as_ref().unwrap().data).unwrap(),
             **goal

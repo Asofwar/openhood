@@ -5,6 +5,9 @@ use crate::{refpack, IndexEntry, Tgi, FILE_SIZE_MASK, HEADER_SIZE};
 /// Failure to encode a DBPF 2.0 package.
 #[derive(Debug, Error)]
 pub enum PackageWriteError {
+    /// The selected input stream could not be read.
+    #[error("invalid source package: {0}")]
+    Source(#[from] crate::DbpfError),
     /// An offset, length, or count exceeds its DBPF field width.
     #[error("size exceeds DBPF 2.0 limits")]
     SizeLimit,
@@ -50,6 +53,41 @@ impl PackageWriter {
         } else {
             bytes
         };
+        self.append(tgi, data, mem_size, compress)
+    }
+
+    /// Copy an entry from an immutable package snapshot without decompressing
+    /// unchanged bodies. An edited resource takes precedence over its backing.
+    pub fn copy_entry(
+        &mut self,
+        package: &crate::Package,
+        index: usize,
+    ) -> Result<(), PackageWriteError> {
+        let entry = package
+            .entries()
+            .get(index)
+            .ok_or(crate::DbpfError::OutOfBounds("copy index"))?;
+        if let Some(bytes) = package.replacements.get(&(entry.offset, entry.tgi)) {
+            return self.add(entry.tgi, bytes, false);
+        }
+        if !entry.has_stream() {
+            return self.append(entry.tgi, &[0], u32::MAX, false);
+        }
+        self.append(
+            entry.tgi,
+            package.raw(entry)?,
+            entry.mem_size,
+            entry.compressed,
+        )
+    }
+
+    fn append(
+        &mut self,
+        tgi: Tgi,
+        data: &[u8],
+        mem_size: u32,
+        compress: bool,
+    ) -> Result<(), PackageWriteError> {
         let file_size = u32::try_from(data.len()).map_err(|_| PackageWriteError::SizeLimit)?;
         let offset = u32::try_from(self.bytes.len()).map_err(|_| PackageWriteError::SizeLimit)?;
         if file_size > FILE_SIZE_MASK || offset.checked_add(file_size).is_none() {
