@@ -14,6 +14,7 @@ pub(in crate::saved_native_reader) struct State {
     pub(super) tutorial: bool,
     pub(super) motion: super::motion::Motion,
     pub(super) tether: Option<super::tether::Tether>,
+    pub(in crate::saved_native_reader) boat: Option<super::super::lot_state::houseboat::Tracking>,
 }
 
 impl State {
@@ -108,6 +109,8 @@ pub(in crate::saved_native_reader) fn advance(
     if reader.camera_controller_type != super::MAIN_CONTROLLER {
         return (false, None);
     }
+    let changing = reader.camera_transition.active();
+    super::super::lot_state::houseboat::step(reader, changing);
     let lost = super::update_follow(reader);
     let moved = super::travel::advance(reader, seconds);
     let zoom = map::advance(reader, seconds).or(moved);

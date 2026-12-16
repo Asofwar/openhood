@@ -1,5 +1,6 @@
 //! The tether limits the horizontal orbit centre. The camera can still turn,
 //! zoom, and move within the region while the attached object moves.
+use super::super::lot_state::houseboat;
 use super::{apply_pose, map, travel, Reader, READERS};
 
 #[derive(Clone, Copy)]
@@ -98,12 +99,12 @@ pub(super) fn constrain(r: &mut Reader) {
             else {
                 return;
             };
-            let local = frame.world_to_local(centre);
+            let local = frame.world_to_local(houseboat::to_world(r, id, centre));
             let edge = nearest(local, size);
             if edge == local {
                 return;
             }
-            (frame.local_to_world(edge), 67)
+            (houseboat::to_display(r, id, frame.local_to_world(edge)), 67)
         }
     };
     let radius = t[start] + (t[start + 1] - t[start]) * u;
@@ -140,13 +141,14 @@ pub(crate) fn focus(id: u64, zoom: f32, pitch: f32, seconds: f32, build: Option<
         let Some(frame) = world.lots.iter().find(|l| l.id() == id) else {
             return;
         };
-        let local = frame.world_to_local(r.camera_transition.centre(view));
+        let local =
+            frame.world_to_local(houseboat::to_world(r, id, r.camera_transition.centre(view)));
         if correction(local, nearest(local, size), build.unwrap_or(0.)).is_some() {
             let mut p = frame.local_to_world([size[0] * 0.5, 0., size[1] * 0.5]);
             if let Some(y) = world.heightmap.sample_height(p[0], p[2]) {
                 p[1] = y;
             }
-            Some(p)
+            Some(houseboat::to_display(r, id, p))
         } else {
             if build.is_some()
                 && r.camera_tuning

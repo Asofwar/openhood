@@ -653,6 +653,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ParentLotToHouseboatImpl") => (Void, &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::lot_state::houseboat::bind(_arg0,_arg1);"),
+            ("ScriptCore.World", "World_GetHouseboatParentImpl") => (AbiKind::Aggregate(8), &[Scalar("u64")], "NativeAggregate8(crate::saved_native_reader::lot_state::houseboat::parent(_arg0).to_le_bytes())"),
+            ("ScriptCore.World", "World_GetHouseboatDisplayToWorldPositionImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), Pointer], "unsafe { crate::saved_native_reader::lot_state::houseboat::transform(_arg0,crate::native::read_vector3(_arg1.0),None,_arg2,core::ptr::null_mut(),true) }"),
+            ("ScriptCore.World", "World_GetHouseboatDisplayToWorldPositionAndForwardImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Pointer, Pointer], "unsafe { crate::saved_native_reader::lot_state::houseboat::transform(_arg0,crate::native::read_vector3(_arg1.0),Some(crate::native::read_vector3(_arg2.0)),_arg3,_arg4,true) }"),
+            ("ScriptCore.World", "World_GetWorldToHouseboatDisplayPositionImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), Pointer], "unsafe { crate::saved_native_reader::lot_state::houseboat::transform(_arg0,crate::native::read_vector3(_arg1.0),None,_arg2,core::ptr::null_mut(),false) }"),
+            ("ScriptCore.World", "World_GetWorldToHouseboatDisplayPositionAndForwardImpl") => (Scalar("i8"), &[Scalar("u64"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Pointer, Pointer], "unsafe { crate::saved_native_reader::lot_state::houseboat::transform(_arg0,crate::native::read_vector3(_arg1.0),Some(crate::native::read_vector3(_arg2.0)),_arg3,_arg4,false) }"),
+            ("ScriptCore.CameraController", "Camera_EnableHouseboatFollow") => (Void, &[Scalar("u64")], "crate::saved_native_reader::lot_state::houseboat::follow(_arg0);"),
             ("ScriptCore.CameraController", "Camera_Lock") => (Void, &[Scalar("u64"), AbiKind::Aggregate(12), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::camera::lock(_arg0, crate::native::read_vector3(_arg1.0),_arg2,_arg3,_arg4,_arg5);"),
             ("ScriptCore.CameraController", "Camera_Unlock") => (Void, &[], "crate::saved_native_reader::camera::unlock();"),
             ("ScriptCore.CameraController", "Camera_TetherToLot") => (Void, &[Scalar("u64"), Scalar("i8")], "crate::saved_native_reader::camera::tether::lot(_arg0,_arg1!=0);"),

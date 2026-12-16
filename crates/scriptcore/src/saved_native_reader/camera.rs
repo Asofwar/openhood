@@ -225,7 +225,7 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
     false
 }
 
-fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -> bool {
+pub(super) fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -> bool {
     let forward = std::array::from_fn(|axis| target[axis] - eye[axis]);
     if !reader.particle_scene.set_view(eye, forward) {
         return false;

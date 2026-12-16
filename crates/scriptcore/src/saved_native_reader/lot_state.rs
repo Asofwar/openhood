@@ -2,11 +2,13 @@
 use super::READERS;
 use crate::save_handles::LotKind;
 
+pub(crate) mod houseboat;
 pub(crate) mod land;
 
 #[derive(Default)]
 pub(super) struct Lot {
     dark: bool,
+    attachment: Option<houseboat::Attachment>,
     kind: Option<LotKind>,
     text: [Option<(u64, Vec<u16>)>; 2],
     // Separate invalidation for ordinary structures, ordinary contents
