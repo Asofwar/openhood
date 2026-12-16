@@ -67,6 +67,7 @@
   - В WIP добавлены Route_SelfIntersectionTest и Route_SubdividePathsWithSelfIntersections. [Самопересечения](scriptcore/Route.md).
   - В WIP добавлен Route_Append. [Соединение путей](scriptcore/Route.md).
   - В WIP перенесена замена сегмента Route_Replace с выбором начала и продолжения через проекцию. [Соединение путей](scriptcore/Route.md).
+  - В WIP прямые импорты Route_SetLockKeys и RouteManager_FootprintSetLockKeys передают ключи через алиасы. [Фильтрация ключей](scriptcore/Route.md).
   - При досрочном завершении [профилирования](perf/mono-profiling.md#профиль-сохранённой-игры-p01) сохраняется отдельная диагностика Tracy. Для сравнения оптимизаций по-прежнему нужны все 50 часов.
 - [ ] P02 LLVM AOT сборок игры в локальный кэш пользователя
 - [ ] P03 Подмена горячих методов своими реализациями с дифференциальными тестами. Механизм и четыре замены проверены на запуске мира (−17% времени запуска); выбор по 50-часовому профилю P01 впереди. [Итоги](perf/replacements/README.md)

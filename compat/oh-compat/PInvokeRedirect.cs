@@ -179,6 +179,18 @@ namespace OpenHood.Compat
                         AdjustWorldArrayOutputs(method, import);
                         AdjustStreamBuffer(method, import);
                         AdjustRoutePoints(method, import);
+                        if (import.EntryPoint == "Route_SetLockKeys" || import.EntryPoint == "RouteManager_FootprintSetLockKeys")
+                        {
+                            bool route = import.EntryPoint == "Route_SetLockKeys";
+                            string owner = route ? "ScriptCore.Route" : "ScriptCore.RouteManager";
+                            if (assembly.Name.Name != "ScriptCore" || method.DeclaringType.FullName != owner
+                                || !IsEngineImportModule(import.Module.Name) || !method.IsStatic
+                                || method.ReturnType.FullName != "System.Void")
+                                throw new InvalidOperationException("Unexpected route lock key import.");
+                            int count = route ? 2 : 3;
+                            AdjustArrayParameter(module, owner, import.EntryPoint, count, count - 1,
+                                "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                        }
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)

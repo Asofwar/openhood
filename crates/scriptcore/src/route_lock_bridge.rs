@@ -34,6 +34,19 @@ fn call_lock_event(query: PortalQuery, callback: Option<PortalLocked>) -> Result
     (status == 1).then_some(answer).ok_or(Unsupported)
 }
 
+/// A null SAFEARRAY and an empty one both clear the selected list.
+/// An invalid marshaled length leaves the previous filter intact.
+pub(crate) fn set_keys(
+    keys: Option<Option<Vec<u64>>>,
+    name: &'static str,
+    apply: impl FnOnce(&[u64]),
+) {
+    match keys {
+        Some(keys) => apply(keys.as_deref().unwrap_or_default()),
+        None => saved_native_reader::record_unimplemented(name),
+    }
+}
+
 /// The caller keeps the one-dimensional UInt64 array readable for this call.
 unsafe fn with_keys(pointer: *const u64, count: i32, apply: impl FnOnce(&[u64])) -> bool {
     if count == 0 {
@@ -92,6 +105,22 @@ pub unsafe extern "system" fn oh_footprint_set_lock_keys(
 mod tests {
     use super::*;
     use std::ptr;
+
+    #[test]
+    fn direct_keys_clear_and_retain_order_duplicates_and_full_width() {
+        let mut received = vec![3];
+        set_keys(Some(None), "Route_SetLockKeys", |keys| {
+            received = keys.to_vec()
+        });
+        assert!(received.is_empty());
+        let expected = vec![u64::MAX, 0, 42, 42, 1 << 44];
+        set_keys(
+            Some(Some(expected.clone())),
+            "RouteManager_FootprintSetLockKeys",
+            |keys| received = keys.to_vec(),
+        );
+        assert_eq!(received, expected);
+    }
 
     #[test]
     fn portal_event_separates_a_zero_answer_from_a_missing_callback() {

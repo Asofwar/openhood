@@ -181,6 +181,7 @@ impl ValidatedImport {
                             | "Route_BeginFollowingRouteAnimationSpecMult"
                             | "Route_UpdateRouteAnimationSpecMult"
                             | "Route_InsertCustomPathAtIndex"
+                            | "Route_SetLockKeys"
                     )
                     | (
                         "ScriptCore.StreamHost",
@@ -210,6 +211,10 @@ impl ValidatedImport {
                             | "Slots_GetChildrenImpl"
                     )
                     | ("ScriptCore.CASUtils", "CASUtils_ExtractHairColorImpl")
+                    | (
+                        "ScriptCore.RouteManager",
+                        "RouteManager_FootprintSetLockKeys"
+                    )
             )
     }
 
@@ -275,6 +280,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Route", "Route_SetLockKeys") => (Void, &[Scalar("u32"), Pointer], "crate::route_lock_bridge::set_keys(unsafe { crate::native::object_ids(_arg1) }, \"Route_SetLockKeys\", |keys| crate::saved_native_reader::set_route_lock_keys(_arg0, keys));"),
+            ("ScriptCore.RouteManager", "RouteManager_FootprintSetLockKeys") => (Void, &[Scalar("u64"), Scalar("u32"), Pointer], "crate::route_lock_bridge::set_keys(unsafe { crate::native::object_ids(_arg2) }, \"RouteManager_FootprintSetLockKeys\", |keys| crate::saved_native_reader::set_footprint_lock_keys(_arg0, _arg1, keys));"),
             ("ScriptCore.Route", "Route_Replace") => (Void, &[Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::route_lists::replace(_arg0, _arg1, _arg2);"),
             ("ScriptCore.Route", "Route_Append") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::route_lists::append(_arg0, _arg1, _arg2 != 0) as u32"),
             ("ScriptCore.Route", "Route_SelfIntersectionTest") => (Scalar("i32"), &[Scalar("u32")], "crate::saved_native_reader::with_route(_arg0, |route| route.self_intersects()).unwrap_or_default() as i32"),
@@ -7672,6 +7679,40 @@ mod tests {
         assert!(alias.contains(
             "crate::hair_color::extract(unsafe { crate::native::read_string(_arg0, usize::MAX) })"
         ));
+    }
+
+    #[test]
+    fn lock_key_arrays_are_read_only_through_counted_aliases() {
+        for (class, entry, kinds) in [
+            ("ScriptCore.Route", "Route_SetLockKeys", &["u32", "ptr"][..]),
+            (
+                "ScriptCore.RouteManager",
+                "RouteManager_FootprintSetLockKeys",
+                &["u64", "u32", "ptr"][..],
+            ),
+        ] {
+            let mut decl = import(0x0600_0001, "Sims3Common.dll", entry, "void");
+            decl["assembly"] = json!("ScriptCore");
+            decl["class"] = json!(class);
+            decl["arguments"] = Value::Array(
+                kinds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, kind)| json!({"name":format!("a{i}"),"kind":kind}))
+                    .collect(),
+            );
+            let generated = generate_stubs(&json!([decl]).to_string()).unwrap();
+            assert_eq!(generated.aliases.len(), 1);
+            let (bare, alias) = generated
+                .rust_source
+                .split_once(&format!(
+                    "#[export_name = {:?}]",
+                    generated.aliases[0].symbol
+                ))
+                .unwrap();
+            assert!(!bare.contains("crate::native::object_ids"));
+            assert!(alias.contains("crate::route_lock_bridge::set_keys"));
+        }
     }
 
     #[test]
