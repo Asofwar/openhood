@@ -45,19 +45,23 @@ fn free_frame(
     None
 }
 
+fn free_id(reader: &Reader) -> Option<u64> {
+    crate::download_content::object_guid(|id| {
+        id == 0
+            || id == u64::MAX
+            || reader.global_object_group == id
+            || reader.lot_ids.contains(&id)
+            || reader.world.handle_for_guid(id).is_some()
+    })
+}
+
 fn reserve(class: u32, subtype: u32, size: [u32; 2]) -> Option<(u32, deck::Deck)> {
     let expanded = crate::resources::installed_product_flags() & 0x40000 != 0;
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
     let routing = reader.routing.as_ref()?;
     let origin = free_frame(routing.extents?, routing.sea_level, expanded, &routing.lots)?;
-    let id = crate::download_content::object_guid(|id| {
-        id == 0
-            || id == u64::MAX
-            || reader.global_object_group == id
-            || reader.lot_ids.contains(&id)
-            || reader.world.handle_for_guid(id).is_some()
-    })?;
+    let id = free_id(reader)?;
     Some((
         reader.handle,
         deck::Deck {
@@ -73,8 +77,51 @@ fn reserve(class: u32, subtype: u32, size: [u32; 2]) -> Option<(u32, deck::Deck)
 fn install(width: u32, depth: u32, class: u32, subtype: u32) -> Option<u64> {
     let package = scope::active_package().ok()??;
     let (owner, deck) = reserve(class, subtype, dimensions(width, depth))?;
-    let id = deck.id;
     let resources = deck.resources();
+    publish(&package, owner, deck, resources)
+}
+
+/// The world editor supplies samples from the active height map. Keep the
+/// checked package identity and reader handle up to the publication point.
+pub(crate) fn create_land(
+    package: &std::sync::Arc<oh_dbpf::Package>,
+    owner: u32,
+    origin: [f32; 3],
+    size: [u32; 2],
+    [class, subtype]: [u32; 2],
+    heading: f32,
+    heights: &[f32],
+) -> Option<u64> {
+    if size != dimensions(size[0], size[1])
+        || !heading.is_finite()
+        || heights.len() != ((size[0] + 1) * (size[1] + 1)) as usize
+        || !heights.iter().chain(origin.iter()).all(|n| n.is_finite())
+    {
+        return None;
+    }
+    let id = {
+        let readers = READERS.lock().ok()?;
+        free_id(readers.active.as_ref().filter(|r| r.handle == owner)?)?
+    };
+    let plot = deck::Deck {
+        id,
+        origin,
+        size,
+        class,
+        subtype,
+    };
+    let resources = plot.ground_resources(heading, heights);
+    publish(package, owner, plot, resources)
+}
+
+fn publish(
+    package: &std::sync::Arc<oh_dbpf::Package>,
+    owner: u32,
+    deck: deck::Deck,
+    resources: BTreeMap<Tgi, Vec<u8>>,
+) -> Option<u64> {
+    let id = deck.id;
+    let class = deck.class;
     // No installed deck or base floor product means the lot would be
     // missing a required layer. Leave the previous package untouched.
     resources.get(&oh_formats::lot::floors::floor_pattern_key(id))?;
@@ -97,7 +144,7 @@ fn install(width: u32, depth: u32, class: u32, subtype: u32) -> Option<u64> {
             .active
             .as_mut()
             .filter(|r| r.handle == owner && !r.lot_ids.contains(&id))?;
-        scope::install_lot(&package, next, &changed, || {
+        scope::install_lot(package, next, &changed, || {
             reader.routing.as_mut()?.add_lot(&routing).ok()?;
             reader.lot_ids.insert(id);
             reader.lot_state.entry(id).or_default().kind = Some(kind);
