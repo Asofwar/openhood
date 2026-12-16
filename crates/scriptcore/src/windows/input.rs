@@ -156,6 +156,7 @@ impl Router<'_> {
                 root_size,
                 scene,
             });
+            r.cursor.recenter();
         }
         if self.combo_pointer(input, point, hit) {
             return;

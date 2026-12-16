@@ -98,6 +98,7 @@ pub(super) struct Manager {
     pub(super) pending_position: Option<[i32; 2]>,
     pub(super) rotation_origin: Option<[f32; 2]>,
     pub(super) rotation_last: Option<[f32; 2]>,
+    freeze_origin: Option<[f32; 2]>,
     base: u32,
     override_id: u32,
     active: Option<UiCursorV1>,
@@ -105,6 +106,27 @@ pub(super) struct Manager {
 }
 
 impl Manager {
+    pub(super) fn freeze(&mut self, on: bool) {
+        if on {
+            let Some(pointer) = self.pointer else { return };
+            self.freeze_origin.get_or_insert(pointer.position);
+            self.recenter();
+        } else if let Some(origin) = self.freeze_origin.take() {
+            self.request_position(origin);
+        }
+    }
+
+    pub(super) fn recenter(&mut self) {
+        if self.freeze_origin.is_some() {
+            if let Some(pointer) = self.pointer {
+                let center = pointer.root_size.map(|size| (size * 0.5).round_ties_even());
+                if center != pointer.position {
+                    self.request_position(center);
+                }
+            }
+        }
+    }
+
     /// A platform request changes the observed position only when the host
     /// supplies its next pointer event. Keep the last target for this frame.
     pub(super) fn request_position(&mut self, point: [f32; 2]) {
@@ -115,6 +137,7 @@ impl Manager {
 
     pub(super) fn clear_pointer(&mut self) {
         self.pointer = None;
+        self.freeze_origin = None;
         self.rotation_origin = None;
         self.rotation_last = None;
         self.pending_position = None;
@@ -197,7 +220,7 @@ impl WindowRegistry {
     }
 
     pub(super) fn pointer_window(&mut self, handle: u32) -> UiCursorV1 {
-        if self.cursor.rotation_origin.is_some() {
+        if self.cursor.rotation_origin.is_some() || self.cursor.freeze_origin.is_some() {
             return UiCursorV1::default();
         }
         let hover = self.windows.contains_key(&handle).then_some(handle);
@@ -290,6 +313,28 @@ mod tests {
             .unwrap()
             .properties
             .insert(CURSOR_PROPERTY, PropertyValue::Unsigned(id));
+    }
+
+    #[test]
+    fn freeze_keeps_the_first_origin_until_release_or_focus_loss() {
+        let mut cursor = Manager::default();
+        cursor.freeze(true);
+        assert_eq!(cursor.pending_position, None);
+        cursor.pointer = Some(crate::ui_frame::LivePointerV1 {
+            position: [26., 14.],
+            root_size: [1280., 720.],
+            ..Default::default()
+        });
+        cursor.freeze(true);
+        assert_eq!(cursor.pending_position.take(), Some([640, 360]));
+        cursor.pointer.as_mut().unwrap().position = [629., 352.];
+        cursor.freeze(true);
+        cursor.freeze(false);
+        assert_eq!(cursor.pending_position.take(), Some([26, 14]));
+        cursor.freeze(true);
+        cursor.clear_pointer();
+        cursor.freeze(false);
+        assert_eq!(cursor.pending_position, None);
     }
 
     #[test]

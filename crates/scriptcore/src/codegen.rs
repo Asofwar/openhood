@@ -718,6 +718,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UIManager", "UIManager_FreezeMouseImpl") => (Void, &[Scalar("i32")], "crate::windows::freeze_mouse(_arg0 != 0);"),
+            ("ScriptCore.UIManager", "UIManager_WinAttachToCycleImpl") => (Void, &[Scalar("u32"), Scalar("f32")], "crate::windows::cycling::set(_arg0, Some(_arg1));"),
+            ("ScriptCore.UIManager", "UIManager_WinDetachFromCycleImpl") => (Void, &[Scalar("u32")], "crate::windows::cycling::set(_arg0, None);"),
+            ("ScriptCore.UIManager", "UIManager_AttachCameraFlashWinProcImpl") => (Void, &[Scalar("u32")], "crate::windows::cycling::attach_flash(_arg0);"),
             ("ScriptCore.UIManager", "UIManager_GridGetCellTextValueImpl") => (Pointer, &[Scalar("u32"), Scalar("i32"), Scalar("i32")], "crate::windows::grid::cell_text::get(_arg0, _arg1, _arg2)"),
             ("ScriptCore.UIManager", "UIManager_GridSetCellTextValueImpl") => (Void, &[Scalar("u32"), Scalar("i32"), Scalar("i32"), AbiKind::WideString], "crate::windows::grid::cell_text::set(_arg0, _arg1, _arg2, unsafe { crate::native::read_string(_arg3, usize::MAX) });"),
             ("ScriptCore.UIManager", "UIManager_ButtonAutoSizeImpl") => (Void, &[Scalar("u32")], "crate::windows::button_size::auto_size(_arg0);"),

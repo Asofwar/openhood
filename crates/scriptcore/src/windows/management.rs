@@ -107,6 +107,8 @@ fn destroy_children_with(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEven
             r.grid_text.remove(&child);
             w.layouts.clear();
             w.procedures = false;
+            w.camera_flash = false;
+            w.cycle = None;
             w.events.clear();
             w.grid = GridState::default();
             r.windows.insert(child, w);

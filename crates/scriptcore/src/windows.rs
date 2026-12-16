@@ -4,6 +4,7 @@ pub(crate) mod button_size;
 pub(crate) mod combo;
 mod cursor;
 mod custom;
+pub(crate) mod cycling;
 mod effects;
 pub(crate) mod grid;
 mod hud;
@@ -246,6 +247,8 @@ struct Window {
     class: u32,
     /// Icon buttons report the ordinary button class but paint three parts.
     icon_button: bool,
+    camera_flash: bool,
+    cycle: Option<Box<cycling::Renderer>>,
     /// Scene windows report the custom window class but submit a 3D view.
     scene_manager: bool,
     scene: Option<Box<scene::Scene>>,
@@ -636,6 +639,8 @@ impl Window {
                 },
             class,
             icon_button: false,
+            camera_flash: false,
+            cycle: None,
             scene_manager: false,
             scene: None,
             custom: 0,
@@ -3522,6 +3527,10 @@ fn set_flag(window: &mut Window, handle: u32, bit: u32, on: bool, sent: &mut Vec
 
 /// A headless or profiling run receives no external pointer input.
 pub(crate) const HEADLESS_CURSOR: [f32; 2] = [0.0, 0.0];
+
+pub(crate) fn freeze_mouse(freeze: bool) {
+    lock(&WINDOWS).cursor.freeze(freeze);
+}
 
 /// The script starts a drag at the last published client coordinate.
 /// Losing the pointer releases the drag without warping on focus regain.

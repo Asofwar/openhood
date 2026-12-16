@@ -120,6 +120,7 @@ impl Layer {
 struct Item {
     window: UiWindowV1,
     caption: String,
+    flash: bool,
 }
 
 fn button_color(window: &Window, buttons: u32) -> u32 {
@@ -185,7 +186,8 @@ impl Window {
             }
             _ => "",
         };
-        if !self.scene_manager && fill == 0 && !drawable && caption.is_empty() {
+        if !self.scene_manager && !self.camera_flash && fill == 0 && !drawable && caption.is_empty()
+        {
             return None;
         }
         let (local_clip, clip) = layer.clips(ancestors, screen)?;
@@ -253,6 +255,7 @@ impl Window {
         Some(Item {
             window,
             caption: caption.to_owned(),
+            flash: self.camera_flash,
         })
     }
 }
@@ -295,6 +298,7 @@ pub(super) fn head_windows(registry: &WindowRegistry) -> Vec<scene::HeadWindow> 
         screen,
         None,
         None,
+        true,
         |handle, window, layer, ancestors| {
             let Some(scene) = &window.scene else { return };
             let Some(item) = window.hud_item(registry, handle, layer, ancestors, screen) else {
@@ -368,6 +372,7 @@ fn pointer_snapshot(
                 .is_some_and(|w| w.custom == SCENE_CUSTOM_CONTROL),
         ),
     });
+    registry.cursor.recenter();
     if let Some([x, y]) = point.filter(|_| cursor.window != 0 && cursor.window != MAIN_WINDOW) {
         let [dx, dy] = cursor.hotspot;
         let origin = [x - dx as f32, y - dy as f32];
@@ -394,6 +399,7 @@ fn collect_windows(
         screen,
         pointer,
         cursor,
+        items.is_some(),
         |handle, window, layer, ancestors| {
             if let Some(output) = &mut items {
                 if let Some(item) = window.hud_item(registry, handle, layer, ancestors, screen) {
@@ -412,6 +418,7 @@ fn walk_windows(
     screen: Rect,
     pointer: Option<[f32; 2]>,
     cursor: Option<(u32, [f32; 2])>,
+    painting: bool,
     mut visit: impl FnMut(u32, &Window, Layer, &[Layer]),
 ) -> u32 {
     let mut hover = 0;
@@ -482,6 +489,12 @@ fn walk_windows(
         visit(handle, window, layer, &ancestors);
         ancestors.push(layer);
         // The first child is foremost. Popping this stack starts at the back.
+        if let Some(renderer) = window.cycle.as_ref().filter(|_| painting) {
+            if let Some(child) = renderer.child(registry, window, std::time::Instant::now()) {
+                stack.push((child, depth + 1));
+            }
+            continue;
+        }
         stack.extend(window.children.iter().map(|&child| (child, depth + 1)));
     }
     hover
@@ -502,7 +515,7 @@ fn publish<'a>(
     style: &dyn Fn(u32) -> Option<text::TextMetrics<'a>>,
     send: &dyn Fn(&UiWindowV1),
 ) -> i32 {
-    let Ok(count) = i32::try_from(frame.len()) else {
+    let Ok(mut count) = i32::try_from(frame.len()) else {
         return -1;
     };
     // The sink can resolve the drawable by window handle or call the UI
@@ -510,8 +523,13 @@ fn publish<'a>(
     for Item {
         mut window,
         caption,
+        flash,
     } in frame
     {
+        if flash && crate::recording::camera_flash() {
+            count -= 1;
+            continue;
+        }
         window.text = caption.as_ptr();
         if !caption.is_empty() {
             if let Some(style) = style(window.font_id) {

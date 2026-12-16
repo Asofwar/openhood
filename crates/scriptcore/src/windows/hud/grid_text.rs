@@ -86,6 +86,7 @@ pub(super) fn append(
         output.push(Item {
             window,
             caption: label.value.clone(),
+            flash: false,
         });
     }
 }
