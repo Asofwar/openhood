@@ -13,6 +13,7 @@ use crate::{
 
 pub(crate) mod contains;
 mod extents;
+pub(crate) mod group;
 mod neighbours;
 mod overlap;
 pub(crate) mod pair;

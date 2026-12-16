@@ -118,6 +118,97 @@ impl<'a> Footprint<'a> {
 }
 
 impl SavedSearchWorld<'_> {
+    #[cfg(native_stubs)]
+    pub(crate) fn social_free(
+        &self,
+        at: [f32; 3],
+        radius: f32,
+        ignore: &[u64],
+    ) -> Result<bool, Unsupported> {
+        let Some(view) = self.lot_containing(at[0], at[2])? else {
+            let nav = self.routing.ok_or(Unsupported)?;
+            return Ok(nav
+                .blockers
+                .point_overlaps([at[0], at[2]], radius, true, 0, 0x100, |_| {
+                    nav.sea_level.map(|sea| at[1] > sea).ok_or(Unsupported)
+                })?
+                .iter()
+                .all(|(_, id)| ignore.contains(id)));
+        };
+        let point = RoutePoint::at(at, view.point_level(at)?);
+        for id in self.lot_footprints_at(view.id, &point, radius, true, &query_cache(0x100, 0))? {
+            let hit = self.footprint(id)?;
+            match hit.kind()? {
+                1 if !ignore.contains(&hit.owner()?) => return Ok(false),
+                2 | 4 | 9 | 12 | 13 | 16 | 17 | 21 | 23 | 29 => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn social_link(&self, a: [f32; 3], b: [f32; 3]) -> Result<bool, Unsupported> {
+        let mut previous = None;
+        for p in [a, b] {
+            let Some(lot) = self.lot_containing(p[0], p[2])? else {
+                continue;
+            };
+            if previous == Some(lot.id) {
+                continue;
+            }
+            previous = Some(lot.id);
+            let level = lot.point_level(p)?;
+            let start = RoutePoint::at(a, level);
+            let end = RoutePoint::at(b, level);
+            if !self
+                .lot_footprints_between(lot.id, &start, &end, 0.01, true, &query_cache(0x100, 0))?
+                .is_empty()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn social_near_portal(
+        &self,
+        centre: [f32; 3],
+        radius: f32,
+    ) -> Result<bool, Unsupported> {
+        let Some(view) = self.lot_containing(centre[0], centre[2])? else {
+            return Ok(false);
+        };
+        let Some(portals) = self.lot_portals(view.id, None) else {
+            return Ok(false);
+        };
+        let p = view.local(centre);
+        let room = self.social_room(centre)?;
+        let area = if room == 0 {
+            let level = view.point_level(centre)?;
+            let Ok(id) = u16::try_from(level + 4) else {
+                return Ok(false);
+            };
+            id
+        } else {
+            room
+        };
+        for portal in portals.lot.area_portals(area) {
+            for (side, end) in portal.ends.iter().enumerate() {
+                if portal.sides[side] != area && portal.sides[1 - side] == area {
+                    continue;
+                }
+                let dx = p.x - end.x;
+                let dz = p.z - end.z;
+                if dx * dx + dz * dz < radius {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Social jigs use a two-metre neighbourhood of the transformed slot
     /// midpoint. Retain the level and the candidate handles until the next probe.
     #[cfg(native_stubs)]

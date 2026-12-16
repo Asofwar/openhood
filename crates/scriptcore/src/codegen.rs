@@ -174,6 +174,10 @@ impl ValidatedImport {
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
+                        "ScriptCore.RouteManager",
+                        "RouteManager_PlaceGroupSocialImpl"
+                    )
+                    | (
                         "ScriptCore.Animation",
                         "Animation_StartRandomClipController"
                     )
@@ -658,6 +662,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteManager", "RouteManager_PlaceGroupSocialImpl") => (Scalar("i8"), &[Pointer, Pointer, Pointer, Pointer, Scalar("f32")], "unsafe { crate::saved_native_reader::footprints::group::arrays(_arg0, _arg1, _arg2, _arg3, _arg4) }"),
             ("ScriptCore.RouteManager", "RouteManager_PlaceDestinationPointImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12), Pointer], "unsafe { crate::native::place_destination_point(_arg0.0, _arg1) }"),
             ("ScriptCore.Route", "Route_PlaceSocialFootprint") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32"), AbiKind::Aggregate(12), Scalar("u32"), Scalar("u64")], "crate::saved_native_reader::footprints::social::from_route(_arg0, _arg1, crate::native::read_vector3(_arg2.0), _arg3, _arg4)"),
             ("ScriptCore.RouteManager", "RouteManager_PlaceSocialFootprintObjectImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12), Scalar("u32"), AbiKind::Aggregate(12), Scalar("u32"), Scalar("u64")], "crate::saved_native_reader::footprints::social::from_positions(crate::native::read_vector3(_arg0.0), _arg1, crate::native::read_vector3(_arg2.0), _arg3, _arg4)"),

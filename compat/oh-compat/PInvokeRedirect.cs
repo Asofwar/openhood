@@ -371,6 +371,26 @@ namespace OpenHood.Compat
                         }
                         AdjustWorldArrayReturn(method, import);
                         AdjustWorldArrayOutputs(method, import);
+                        if (method.DeclaringType.FullName == "ScriptCore.RouteManager"
+                            && import.EntryPoint == "RouteManager_PlaceGroupSocialImpl" && IsEngineImportModule(import.Module.Name))
+                        {
+                            var args = method.Parameters;
+                            if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.Boolean || args.Count != 5
+                                || args[4].ParameterType.MetadataType != MetadataType.Single)
+                                throw new InvalidOperationException("Unexpected signature for " + method.FullName + ".");
+                            for (int i=0; i<2; ++i)
+                                AdjustArrayParameter(module,"ScriptCore.RouteManager",import.EntryPoint,5,i,
+                                    "System.UInt64[]",VariantType.UI8,typeof(SlotNamesMarshaler),"object-ids");
+                            var outputs = new[] { args[2], args[3] };
+                            foreach (var result in outputs)
+                            {
+                                var shape = result.MarshalInfo as SafeArrayMarshalInfo;
+                                if (result.ParameterType.FullName != "System.Single[]&"
+                                    || shape == null || shape.ElementType != VariantType.R4)
+                                    throw new InvalidOperationException("Unexpected result for " + method.FullName + ".");
+                            }
+                            AdoptArrayOutputs(method, outputs, "AdoptRoadValues", args[4]);
+                        }
                         AdjustStreamBuffer(method, import);
                         if (method.DeclaringType.FullName == "ScriptCore.CacheManager"
                             && IsEngineImportModule(import.Module.Name))
@@ -952,7 +972,7 @@ namespace OpenHood.Compat
             }
         }
 
-        private static void AdoptArrayOutputs(MethodDefinition method, ParameterDefinition[] outputs, string consumer)
+        private static void AdoptArrayOutputs(MethodDefinition method, ParameterDefinition[] outputs, string consumer, ParameterDefinition trailing = null)
         {
             var module = method.Module;
             int length = outputs.Length;
@@ -967,6 +987,13 @@ namespace OpenHood.Compat
                     var targets = outputs.Select(o => new VariableDefinition(o.ParameterType)).ToArray();
                     var blocks = outputs.Select(o => new VariableDefinition(module.TypeSystem.IntPtr)).ToArray();
                     var il = code.GetILProcessor();
+                    VariableDefinition lastArgument = null;
+                    if (trailing != null)
+                    {
+                        lastArgument = new VariableDefinition(trailing.ParameterType);
+                        code.Variables.Add(lastArgument);
+                        il.InsertBefore(call, il.Create(OpCodes.Stloc, lastArgument));
+                    }
                     // Pop reference arguments from right to left. Push pointers in declaration order.
                     for (int i = length - 1; i >= 0; --i)
                     {
@@ -981,6 +1008,8 @@ namespace OpenHood.Compat
                         il.InsertBefore(call, il.Create(OpCodes.Stloc, block));
                         il.InsertBefore(call, il.Create(OpCodes.Ldloca, block));
                     }
+                    if (lastArgument != null)
+                        il.InsertBefore(call, il.Create(OpCodes.Ldloc, lastArgument));
                     // Preserve the Boolean result under each adoption call.
                     var last = call;
                     for (int i = 0; i < length; ++i)
