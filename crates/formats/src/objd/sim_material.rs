@@ -10,9 +10,9 @@ use crate::character_materials::{Complate, Pattern};
 
 mod xml;
 pub use xml::design_presets_equal;
-pub use xml::remap_design_keys;
 pub use xml::resource_key as material_key;
 pub use xml::TattooPreset;
+pub use xml::{encode_inline_design, remap_design_keys};
 pub use xml::{material_value_words, material_xml, replace_material_colors};
 pub use xml::{replace_preset_colors, replace_required_color};
 

@@ -53,7 +53,7 @@ pub(super) struct Material {
     pub(super) xml: Arc<[u16]>,
     pub(super) subsort: u32,
     pub(super) diffuse: Arc<Texture>,
-    programs: Programs,
+    pub(super) programs: Programs,
 }
 
 impl Material {
@@ -64,8 +64,13 @@ impl Material {
             Programs::from_xml(&xml).unwrap_or_default()
         };
         for (hash, key) in [DIFFUSE, SPECULAR].into_iter().zip(keys) {
-            if key.type_id == types::TXTC && !programs.channels.contains_key(&hash) {
+            if programs.channels.contains_key(&hash) {
+                continue;
+            }
+            if key.type_id == types::TXTC {
                 programs.channel(hash, &read_data(key)?);
+            } else if matches!(key.type_id, types::DDS | types::IMAG_PNG) {
+                programs.image(hash, key)?;
             }
         }
         let diffuse = if let Some(channel) = programs.channels.get(&DIFFUSE) {
@@ -109,7 +114,7 @@ impl Material {
         let entries: BTreeMap<_, _> = self
             .programs
             .entries()
-            .filter_map(|p| Some((p.key, p.bytes.as_deref()?.to_vec())))
+            .map(|p| (p.key, p.bytes.to_vec()))
             .collect();
         let channels = [DIFFUSE, SPECULAR].map(|hash| {
             let key = self.programs.channels.get(&hash)?.key;
@@ -173,11 +178,16 @@ pub(crate) fn object_preset(guid: u64) -> Option<Vec<u16>> {
 /// A Model inline preset uses external keys instead of a private key table.
 /// The inventory snapshot stores the resolved TGI triplets after the node data.
 fn embedded(bytes: &[u8]) -> Option<Vec<u16>> {
+    let (body, keys) = embedded_parts(bytes)?;
+    objd::inline_design_xml(&body[12..], &keys).ok()
+}
+
+fn embedded_parts(bytes: &[u8]) -> Option<(&[u8], Vec<Tgi>)> {
     let length = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
     let end = 12usize.checked_add(length)?;
-    let body = bytes.get(12..end)?;
-    if !body.starts_with(&[b'B', 0]) {
-        return None;
+    let body = bytes.get(..end)?;
+    if body == [2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0] && end == bytes.len() {
+        return Some((body, Vec::new()));
     }
     let (&count, data) = bytes.get(end..)?.split_first()?;
     if data.len() != usize::from(count) * 16 {
@@ -191,7 +201,27 @@ fn embedded(bytes: &[u8]) -> Option<Vec<u16>> {
             type_id: u32::from_le_bytes(chunk[12..].try_into().ok()?),
         });
     }
-    objd::inline_design_xml(body, &keys).ok()
+    Some((body, keys))
+}
+
+/// Return the Model envelope and a separate list of TGI references. Retain
+/// opaque legacy versions byte-for-byte when moving an existing object.
+pub(crate) fn inline_design(bytes: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<Tgi>)> {
+    if let Some((body, keys)) = embedded_parts(bytes) {
+        return Ok((body.to_vec(), keys));
+    }
+    let (xml, flags) = objd::design_resource(bytes)?;
+    inline_xml(&xml, flags)
+}
+
+pub(super) fn inline_xml(xml: &[u16], flags: u32) -> anyhow::Result<(Vec<u8>, Vec<Tgi>)> {
+    let (tree, keys) = objd::encode_inline_design(xml)?;
+    let mut body = Vec::with_capacity(tree.len() + 12);
+    body.extend(2u32.to_le_bytes());
+    body.extend(flags.to_le_bytes());
+    body.extend(u32::try_from(tree.len())?.to_le_bytes());
+    body.extend(tree);
+    Ok((body, keys))
 }
 
 pub(crate) fn set_object_preset(guid: u64, xml: Option<Vec<u16>>) {
@@ -312,4 +342,40 @@ pub(crate) fn image_bytes(key: Tgi) -> Option<Vec<u8>> {
     }
     .or_else(|| swap::texture(key))?;
     images::png(&texture.raster)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_preserves_legacy_envelopes_and_local_reference_order() {
+        let mut bytes: Vec<_> = [7u32, 0x80, 3]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        bytes.extend([1, 2, 3]);
+        let body = bytes.clone();
+        bytes.push(2);
+        for instance in [2u64, 1u64] {
+            bytes.extend(instance.to_le_bytes());
+            bytes.extend(8u32.to_le_bytes());
+            bytes.extend(types::DDS.to_le_bytes());
+        }
+        let (encoded, keys) = inline_design(&bytes).unwrap();
+        assert_eq!(encoded, body);
+        assert_eq!(keys.iter().map(|k| k.instance).collect::<Vec<_>>(), [2, 1]);
+        bytes.pop();
+        assert!(inline_design(&bytes).is_err());
+    }
+
+    #[test]
+    fn edited_model_subsort_and_complate_survive_index_remapping() {
+        let xml:Vec<_> = r#"<preset><complate name="Body"><value key="Color" value="0,0,1,1"/></complate></preset>"#.encode_utf16().collect();
+        let encoded = objd::encode_design_resource(&xml, 128).unwrap();
+        let (body, keys) = inline_design(&encoded).unwrap();
+        assert_eq!(body[4..8], 128u32.to_le_bytes());
+        let decoded = objd::inline_design_xml(&body[12..], &keys).unwrap();
+        assert!(objd::design_presets_equal(Some(&xml), Some(&decoded)));
+    }
 }

@@ -301,28 +301,22 @@ pub(crate) fn preset(kind: u32, product: Tgi, preset_id: u32) -> Option<PaintPre
     Some(([product, EMPTY, EMPTY], Some(xml)))
 }
 
-pub(crate) fn paint(
-    kind: u32,
-    point: [f32; 3],
-    keys: [Tgi; 3],
-    xml: Option<Vec<u16>>,
-    flood: bool,
-) -> bool {
+pub(in crate::design) fn saved() -> Vec<(Target, Tgi, Arc<Material>)> {
+    surfaces()
+        .iter()
+        .map(|(&target, finish)| (target, finish.product, finish.material.clone()))
+        .collect()
+}
+
+fn paint_material(kind: u32, keys: [Tgi; 3], xml: Option<Vec<u16>>) -> Option<Arc<Material>> {
     let [product, diffuse, specular] = keys;
     if !matches!(kind, 2 | 3 | 8) || product.type_id != catalog_wall::FINISH_TYPE {
-        return false;
+        return None;
     }
-    let Some(source) = geometry::locate(kind, point, flood, true) else {
-        return false;
-    };
-    let Some(data) = read_data(product) else {
-        return false;
-    };
-    let Ok(finish) = catalog_wall::parse_finish(&data) else {
-        return false;
-    };
+    let data = read_data(product)?;
+    let finish = catalog_wall::parse_finish(&data).ok()?;
     if (kind == 3 && finish.kind != 2) || (matches!(kind, 2 | 8) && finish.kind != 1) {
-        return false;
+        return None;
     }
     let xml = xml
         .filter(|s| !s.is_empty())
@@ -333,14 +327,80 @@ pub(crate) fn paint(
             preset(kind, product, u32::MAX)?.1
         })
         .unwrap_or_default();
-    let Some(material) = Material::paint(xml, [diffuse, specular]) else {
+    Some(Arc::new(Material::paint(xml, [diffuse, specular])?))
+}
+
+pub(crate) fn paint(
+    kind: u32,
+    point: [f32; 3],
+    keys: [Tgi; 3],
+    xml: Option<Vec<u16>>,
+    flood: bool,
+) -> bool {
+    let Some(source) = geometry::locate(kind, point, flood, true) else {
         return false;
     };
-    let Some(change) = commit(source, Some(product), Arc::new(material)) else {
+    let Some(material) = paint_material(kind, keys, xml) else {
+        return false;
+    };
+    let Some(change) = commit(source, Some(keys[0]), material) else {
         return false;
     };
     crate::user_tools::submit_finish(change);
     true
+}
+
+type BlueprintFace = (u32, [f32; 3], [Tgi; 3], Option<Vec<u16>>);
+
+/// The caller has already mounted the blueprint geometry. Stage the full set
+/// before publishing any face. A duplicate face keeps the last paint but its
+/// original value appears only once in the blueprint's undo command.
+pub(crate) fn apply_blueprint(faces: Vec<BlueprintFace>) -> Option<FinishChange> {
+    let mut materials = BTreeMap::new();
+    let mut painted = Map::new();
+    let mut owner = None;
+    for (kind, point, keys, xml) in faces {
+        let source = geometry::locate(kind, point, false, true)?;
+        if *owner.get_or_insert(source.target.lot) != source.target.lot {
+            return None;
+        }
+        let material = match materials.entry((kind, keys, xml)) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let material = paint_material(kind, keys, entry.key().2.clone())?;
+                entry.insert(material)
+            }
+        };
+        for target in source.targets {
+            painted.insert(
+                target,
+                Finish {
+                    product: keys[0],
+                    material: Arc::clone(material),
+                },
+            );
+        }
+    }
+    let lot = owner?;
+    if painted.is_empty() {
+        return None;
+    }
+    let mut map = surfaces();
+    let edits = painted
+        .into_iter()
+        .map(|(target, after)| {
+            let before = map.insert(target, after.clone());
+            (target, Edit { before, after })
+        })
+        .collect();
+    changed();
+    drop(map);
+    native::lot_state::mark_worth_dirty(lot);
+    Some(FinishChange {
+        lot,
+        kind: 0,
+        edits,
+    })
 }
 
 #[cfg(test)]

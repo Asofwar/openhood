@@ -24,14 +24,16 @@ mod materials;
 mod programs;
 #[allow(unsafe_code)]
 pub(crate) mod raw;
+mod save;
+pub(crate) use save::save_resources;
 pub(crate) mod swap;
 
 pub(crate) use crate::windows::retain_image;
 pub(crate) use images::{preview, update_preview};
 use images::{Image, Swatches};
 pub(crate) use materials::{
-    build_buy_preset, forget, image_bytes, material_subsort, material_xml, object_preset,
-    object_textures, reset_object_texture, set_material_subsort, set_object_preset,
+    build_buy_preset, forget, image_bytes, inline_design, material_subsort, material_xml,
+    object_preset, object_textures, reset_object_texture, set_material_subsort, set_object_preset,
 };
 use programs::Programs;
 

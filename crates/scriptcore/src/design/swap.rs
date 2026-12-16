@@ -15,11 +15,12 @@ use super::{
 };
 
 mod finishes;
-pub(super) use finishes::{applied, texture};
-pub(crate) use finishes::{finish_key, has_finish, snapshot};
+pub(super) use finishes::{applied, saved, texture};
 pub(crate) use finishes::{
-    floor_product, has_floor_changes, paint, pick, preset, wall_product, FinishChange,
+    apply_blueprint, floor_product, has_floor_changes, paint, pick, preset, wall_product,
+    FinishChange,
 };
+pub(crate) use finishes::{finish_key, has_finish, snapshot};
 
 #[derive(Clone, Copy)]
 enum Destination {

@@ -1063,16 +1063,28 @@ pub struct CompositorPreset<'a> {
 
 /// Reads the inline design-preset section of a wall/floor compositor.
 pub fn parse_compositor_presets(bytes: &[u8]) -> Result<Vec<CompositorPreset<'_>>, Error> {
+    // A v2 flags=2 empty entry usually ends after the size field. Some
+    // records include a reference count even for that empty form. Accept
+    // either layout only if it consumes the entire bounded preset section.
+    preset_section(bytes, true).or_else(|_| preset_section(bytes, false))
+}
+
+fn preset_section(bytes: &[u8], compact_empty: bool) -> Result<Vec<CompositorPreset<'_>>, Error> {
     let (mut reader, _, _) = compositor_sections(bytes)?;
     read_compositor_directory(&mut reader)?;
     let count = reader.count()?;
-    if count > reader.remaining().len() / 15 {
+    if count > reader.remaining().len() / 14 {
         return Err(Error::Invalid("compositor preset count"));
     }
     let mut presets = Vec::with_capacity(count);
     for _ in 0..count {
         let external_ordinal = u16::from_le_bytes(reader.array()?);
-        presets.push(read_inline_preset(&mut reader, external_ordinal, Some(2))?);
+        let preset =
+            read_inline_preset(&mut reader, external_ordinal, (!compact_empty).then_some(2))?;
+        if preset.version != 2 {
+            return Err(Error::Invalid("compositor preset version"));
+        }
+        presets.push(preset);
     }
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("compositor preset trailing bytes"));
@@ -1093,7 +1105,7 @@ fn read_inline_preset<'a>(
     let length = reader.count()?;
     let material = reader.take(length)?;
     let references = if expected_version.is_none() && (version, flags, length) == (2, 2, 0) {
-        // An empty Model preset ends at the material length, unlike a surface preset.
+        // Compact empty presets end at the material length itself.
         Vec::new()
     } else {
         let [count] = reader.array()?;

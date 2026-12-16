@@ -10,7 +10,9 @@ use quick_xml::{Reader, XmlVersion};
 
 use super::{Node, Property};
 
+mod inline;
 mod tattoo;
+pub use inline::encode_inline_design;
 pub use tattoo::TattooPreset;
 
 const FNV_PRIME: u32 = 0x0100_0193;
@@ -155,6 +157,7 @@ fn replace_colors<'a, const N: usize>(
         material.values.remove(index);
         if !material.values.iter().any(|v| v.order == order) {
             material.values.push(Value {
+                kind: 2,
                 order,
                 name: name.to_owned(),
                 text: format_numbers(&rgba(color.to_le_bytes())),
@@ -214,6 +217,7 @@ struct Material {
 }
 
 struct Value {
+    kind: u32,
     order: u32,
     name: String,
     text: String,
@@ -238,6 +242,8 @@ impl From<Node> for Material {
                     Property::Flag(flag) => (flag != 0).to_string(),
                 };
                 Value {
+                    // A presentation-only value, never sent to the binary writer.
+                    kind: 0,
                     order: index as u32,
                     name,
                     text,
@@ -527,6 +533,7 @@ impl Value {
         // interned key and the in-memory bytes of the typed value.
         let order = value_id(key, kind, &payload);
         Some(Self {
+            kind,
             order,
             name,
             text,

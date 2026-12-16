@@ -56,6 +56,7 @@ impl TattooPreset {
         let order = value_id(self.names.intern(name), kind, &bytes);
         if !root.values.iter().any(|v| v.order == order) {
             root.values.push(Value {
+                kind,
                 name: name.to_owned(),
                 order,
                 text,
