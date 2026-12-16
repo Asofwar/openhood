@@ -1749,10 +1749,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn authored_path_requires_a_motion_mode_and_follow_path_samples_it() -> Result<()> {
+        let mut host = host();
+        let mut m = row(0, "child");
+        m.path = [0., 2.]
+            .map(|time| PathPoint {
+                position: [time, 3., 0.],
+                velocity: [1., 0., 0.],
+                time,
+            })
+            .to_vec();
+        assert!(validate(&m, &placement()).is_err());
+        m.flags = FOLLOW_PATH;
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        let particle = meta.spawn(&FRAME, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(particle.position, [0., 3., 0.]);
+        assert_eq!(particle.lifetime, 2.);
+        meta.particles.push(particle);
+        assert!(meta.step(0, 1., &mut rng)?);
+        assert_eq!(meta.particles[0].position, [1., 3., 0.]);
+        assert!(!meta.step(0, 1., &mut rng)?);
+        Ok(())
+    }
+
+    #[test]
     fn unreproduced_features_are_rejected() {
         let mut host = host();
         let edits: [fn(&mut Metaparticle); 4] = [
-            |m| m.flags |= 1 << 26,
+            |m| m.flags |= 1 << 13,
             |m| m.align_mode = 1,
             |m| m.environment.bloom[0] = 1,
             |m| m.wind = 1.,

@@ -79,7 +79,7 @@ impl Controls {
 
     pub(super) fn integers(&mut self, id: i32, values: &[i32], set: u8) {
         match (id, values) {
-            (0, [model, ..]) if values.get(1).is_none_or(|v| *v == i32::from(set)) => {
+            (0, [model, ..]) if values.get(1).map_or(true, |v| *v == i32::from(set)) => {
                 self.model = Some(i64::from(*model) as u64);
             }
             (2, [first, ..]) => self.first_frame = Some(*first as u8),
