@@ -195,6 +195,9 @@ pub struct FootprintRouteContext<'a> {
 #[derive(Component)]
 struct SteeringDebugIdentifier(Vec<u8>);
 
+#[derive(Component)]
+struct WeatherOverride(u16);
+
 /// Placement state retained on a materialized entity.
 #[derive(Component, Clone, Debug, PartialEq)]
 pub struct NativeObjectState {
@@ -1116,6 +1119,39 @@ impl NativeObjects {
     fn footprint_lock(&self, owner: u64) -> Option<&FootprintLock> {
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
         self.world.get::<FootprintLock>(entity)
+    }
+
+    /// Route effects resolve the override at the next animation event. The
+    /// setter stores the complete mask, even for combinations unknown here.
+    pub fn force_weather(&mut self, guid: u64, weather: u16) {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return;
+        };
+        if !self
+            .world
+            .get::<NativeObjectState>(entity)
+            .is_some_and(|obj| obj.spatial.steering)
+        {
+            return;
+        }
+        if weather == 0 {
+            self.world.entity_mut(entity).remove::<WeatherOverride>();
+        } else {
+            self.world
+                .entity_mut(entity)
+                .insert(WeatherOverride(weather));
+        }
+    }
+
+    /// The surface layer is consulted only when Steering has no forced weather.
+    pub fn steering_weather(&self, guid: u64, surface: impl FnOnce() -> u16) -> u16 {
+        self.handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+            .and_then(|entity| self.world.get::<WeatherOverride>(entity))
+            .map_or_else(surface, |v| v.0)
     }
 
     /// Replaces the diagnostic label of the object's native Steering component.
@@ -2654,6 +2690,25 @@ mod tests {
         assert!(world.world_pose(2).is_none());
         assert!(world.remove_dynamic(effect));
         assert!(world.handle_for_guid(2).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn weather_override_has_the_same_lifetime_as_steering() -> Result<()> {
+        let mut native = NativeObjects::from_saved([object(1, None)])?;
+        let mut actor = object(2, None);
+        actor.spatial.steering = true;
+        let handle = native.insert_dynamic(actor.clone())?;
+        native.force_weather(1, 4);
+        assert_eq!(native.steering_weather(1, || 1), 1);
+        native.force_weather(2, 2);
+        assert_eq!(native.steering_weather(2, || panic!()), 2);
+        native.force_weather(2, 0);
+        assert_eq!(native.steering_weather(2, || 4), 4);
+        native.force_weather(2, u16::MAX);
+        assert!(native.remove_dynamic(handle));
+        native.insert_dynamic(actor)?;
+        assert_eq!(native.steering_weather(2, || 0), 0);
         Ok(())
     }
 

@@ -1570,6 +1570,15 @@ pub(super) fn set_route_lock_keys(handle: u32, keys: &[u64]) {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn force_weather(guid: u64, weather: u16) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.world.force_weather(guid, weather);
+        }
+    }
+}
+
+#[cfg(native_stubs)]
 pub(super) fn set_steering_debug_identifier(guid: u64, identifier: Vec<u8>) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
