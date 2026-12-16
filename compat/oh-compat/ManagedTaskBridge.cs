@@ -24,6 +24,8 @@ namespace OpenHood.Compat
         private static readonly Queue<ulong> pendingIdleRemovals = new Queue<ulong>();
         private static readonly Dictionary<Thread, Removal> removals = new Dictionary<Thread, Removal>();
         private static readonly TickPublisher tickPublisher = PublishSimClockTick;
+        private static readonly HeapSize heapSize = () => GC.GetTotalMemory(false);
+        private static readonly ClearReflection clearReflection = BootTrace.ClearReflectionCache;
         private static TickFields tickFields;
         private static Func<float?> sampleCalendar;
         private static Exception firstClockFailure;
@@ -48,6 +50,12 @@ namespace OpenHood.Compat
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int TickPublisher(ulong tick);
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate long HeapSize();
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void ClearReflection();
+
         /// <summary>Registers the managed callback used to accept locally loaded task proxies.</summary>
         public static bool EnableLegacyRegistration()
         {
@@ -57,6 +65,8 @@ namespace OpenHood.Compat
                 "bind legacy removal");
             RequireSuccess(Native.SetLegacyLookup(Marshal.GetFunctionPointerForDelegate(legacyLookup)),
                 "bind legacy lookup");
+            RequireSuccess(Native.SetManagedObservers(Marshal.GetFunctionPointerForDelegate(heapSize),
+                Marshal.GetFunctionPointerForDelegate(clearReflection)), "bind managed runtime observations");
             return true;
         }
 
@@ -920,6 +930,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_set_legacy_lookup", ExactSpelling = true)]
             internal static extern int SetLegacyLookup(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_task_set_managed_observers", ExactSpelling = true)]
+            internal static extern int SetManagedObservers(IntPtr size, IntPtr clear);
 
             [DllImport(Module, EntryPoint = "oh_task_set_tick_publisher", ExactSpelling = true)]
             internal static extern int SetTickPublisher(IntPtr callback);

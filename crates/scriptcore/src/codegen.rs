@@ -327,6 +327,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Simulator", "Simulator_GetUsedBytesImpl") => (Scalar("i64"), &[], "crate::tasks::managed_bytes()"),
+            ("ScriptCore.Simulator", "Simulator_ClearReflectionCache") => (Void, &[], "crate::tasks::clear_reflection_cache();"),
+            ("ScriptCore.Simulator", "Simulator_IsInitDoneImpl") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::initialization_complete(_arg0)"),
+            ("ScriptCore.Simulator", "Simulator_SetYieldingDisabledImpl") => (Void, &[Scalar("i8")], "crate::tasks::disable_yielding(_arg0!=0);"),
             ("ScriptCore.Simulator", "Simulator_GetAllSimulationObjectKeysImpl") => (Pointer, &[], "crate::resources::simulation_keys()"),
             ("ScriptCore.Simulator", "Simulator_LoadNthXmlAsDocument") => (Pointer, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::resources::nth_document(_arg0,_arg1,_arg2,_arg3)"),
             ("ScriptCore.Simulator", "Simulator_LoadNthXmlAsString") => (AbiKind::AnsiString, &[Scalar("u32"), Scalar("u64"), Scalar("u32"), Scalar("u32")], "crate::resources::nth_string(_arg0,_arg1,_arg2,_arg3)"),

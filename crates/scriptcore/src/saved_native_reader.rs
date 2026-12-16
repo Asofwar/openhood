@@ -2266,6 +2266,21 @@ pub(super) fn stage_script(object: StagedObject, script: CreatedScript) -> Resul
 }
 
 #[cfg(any(native_stubs, test))]
+pub(crate) fn initialization_complete(guid: u64) -> i8 {
+    // Missing and already-published proxies have no outstanding creation.
+    // The creator can query its own GUID while Init(false) is re-entering.
+    let Ok(readers) = READERS.lock() else {
+        return 0;
+    };
+    let pending = readers
+        .active
+        .as_ref()
+        .and_then(|reader| reader.dynamic.get(&guid))
+        .is_some_and(|object| !object.published);
+    i8::from(!pending)
+}
+
+#[cfg(any(native_stubs, test))]
 pub(super) fn publish_object(object: StagedObject) -> bool {
     let Ok(mut readers) = READERS.lock() else {
         return false;
@@ -7302,7 +7317,19 @@ mod tests {
             assert_eq!(matrix[15], 1.);
             assert!(replacement.unsupported_calls()?.is_empty());
         }
+        assert_eq!(
+            crate::saved_native_reader::initialization_complete(first.guid),
+            1
+        );
+        assert_eq!(
+            crate::saved_native_reader::initialization_complete(created.guid),
+            0
+        );
         assert!(publish_object(created));
+        assert_eq!(
+            crate::saved_native_reader::initialization_complete(created.guid),
+            1
+        );
         assert_eq!(detach_from_parent(created.guid), 0);
         assert_eq!(
             with_object(created.guid, |object| object.slot_resource),

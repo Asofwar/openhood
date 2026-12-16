@@ -2079,15 +2079,40 @@ namespace OpenHood.Compat
             heads[bucket] = row;
         }
 
+        [ThreadStatic]
+        private static Dictionary<Type, Dictionary<string, FieldInfo>> reflectionFields;
+
+        internal static void ClearReflectionCache()
+        {
+            reflectionFields = null;
+        }
+
         internal static object ReadField(object owner, string name)
         {
             const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Instance
                 | BindingFlags.Public | BindingFlags.NonPublic;
-            for (Type type = owner == null ? null : owner.GetType(); type != null; type = type.BaseType)
+            var runtime = owner == null ? null : owner.GetType();
+            if (runtime != null)
             {
-                FieldInfo field = type.GetField(name, flags);
-                if (field != null)
+                if (reflectionFields == null)
+                    reflectionFields = new Dictionary<Type, Dictionary<string, FieldInfo>>();
+                Dictionary<string, FieldInfo> fields;
+                if (!reflectionFields.TryGetValue(runtime, out fields))
+                {
+                    fields = new Dictionary<string, FieldInfo>(StringComparer.Ordinal);
+                    reflectionFields.Add(runtime, fields);
+                }
+                FieldInfo field;
+                if (fields.TryGetValue(name, out field))
                     return field.GetValue(owner);
+                for (Type type = runtime; type != null; type = type.BaseType)
+                {
+                    field = type.GetField(name, flags);
+                    if (field == null)
+                        continue;
+                    fields.Add(name, field);
+                    return field.GetValue(owner);
+                }
             }
             throw new InvalidOperationException("A required managed field is unavailable: " + name);
         }

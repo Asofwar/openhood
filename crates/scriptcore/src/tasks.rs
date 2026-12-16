@@ -21,6 +21,45 @@ type LegacyRemoval = extern "system" fn(u64) -> i32;
 static LEGACY_REMOVAL: OnceLock<LegacyRemoval> = OnceLock::new();
 type LegacyLookup = extern "system" fn(u64) -> *mut c_void;
 static LEGACY_LOOKUP: OnceLock<LegacyLookup> = OnceLock::new();
+type HeapSize = extern "system" fn() -> i64;
+type ClearReflection = extern "system" fn();
+static OBSERVERS: OnceLock<(HeapSize, ClearReflection)> = OnceLock::new();
+static YIELDING_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Both thunks remain rooted until the host unloads.
+#[no_mangle]
+pub extern "system" fn oh_task_set_managed_observers(
+    size: Option<HeapSize>,
+    clear: Option<ClearReflection>,
+) -> i32 {
+    match size.zip(clear) {
+        Some(callbacks) if OBSERVERS.set(callbacks).is_ok() => 1,
+        _ => ERROR,
+    }
+}
+
+pub(crate) fn managed_bytes() -> i64 {
+    OBSERVERS.get().map_or_else(
+        || {
+            crate::saved_native_reader::record_unimplemented("Simulator_GetUsedBytesImpl");
+            0
+        },
+        |(size, _)| size() as u32 as i64,
+    )
+}
+
+pub(crate) fn clear_reflection_cache() {
+    if let Some((_, clear)) = OBSERVERS.get() {
+        clear();
+    } else {
+        crate::saved_native_reader::record_unimplemented("Simulator_ClearReflectionCache");
+    }
+}
+
+pub(crate) fn disable_yielding(disabled: bool) {
+    YIELDING_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 type TickPublisher = extern "system" fn(u64) -> i32;
 static TICK_PUBLISHER: OnceLock<TickPublisher> = OnceLock::new();
 
@@ -544,6 +583,11 @@ pub extern "system" fn oh_task_wait_scene_readiness(mask: u32) -> i8 {
 /// The original adapter uses zero for a yield and reserves the upper delay range for a wake.
 pub(crate) fn legacy_sleep(delay: u32) -> i8 {
     const PARKED_SLEEP: u32 = 0xffff_fc17;
+    // This is a gate on script yields. Scheduler coordination such as
+    // releasing a permit for a frame or retiring a worker is independent.
+    if YIELDING_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return 1;
+    }
     match delay {
         0 => oh_task_yield_pass(),
         PARKED_SLEEP.. => suspend(RunningTask::wait),
