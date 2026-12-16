@@ -16,6 +16,23 @@ fn check(lot: Fixture, test: impl FnOnce(&mut SavedSearchWorld<'_>)) {
 }
 
 #[test]
+fn point_query_filters_both_owner_types_and_distinguishes_an_empty_lot_from_outside() {
+    let mut lot = Fixture::on_floor(0);
+    let other = lot.outlined_shape(9, &SQUARE);
+    let object = lot.outlined_shape(1, &SQUARE);
+    let sim = lot.outlined_shape(20, &SQUARE);
+    lot.leaf(0, &[sim, object, other].map(|id| (id, u64::MAX)));
+    check(lot, |world| {
+        assert_eq!(world.lot_obstruction(HERE, 0, 0), Ok(Some(102)));
+        world.filter.end_turn_ignored = vec![103];
+        assert_eq!(world.lot_obstruction(HERE, 102, 0), Ok(Some(103)));
+        world.filter.ignored = vec![103];
+        assert_eq!(world.lot_obstruction(HERE, 102, 0), Ok(Some(0)));
+        assert_eq!(world.lot_obstruction([20., 5., 0.5], 0, 0), Ok(None));
+    });
+}
+
+#[test]
 fn sim_occupation_checks_contours_on_the_supporting_floor() {
     let mut lot = Fixture::on_floor(0);
     let sim = lot.outlined_shape(20, &SQUARE);

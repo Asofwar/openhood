@@ -170,6 +170,7 @@ impl WorldBlockers {
             self.insert(Blocker {
                 key,
                 source: shape.owner,
+                selector: shape.selector(),
                 mask,
                 lot: placement.id(),
                 subject,

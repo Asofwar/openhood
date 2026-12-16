@@ -17,6 +17,7 @@ pub(super) mod tests;
 enum Query {
     Routable([f32; 3]),
     Sim([f32; 3]),
+    WorldOrLot([f32; 3]),
     Point([f32; 3]),
     Destination,
 }
@@ -103,6 +104,14 @@ fn resolve(reader: &Reader, handle: u32, query: Query) -> Result<u64, Unsupporte
         Query::Sim(position) => {
             return query_world(reader, route.filter_copy(), |world| {
                 world.sim_obstruction(position, route.follower(), plan.path_type)
+            });
+        }
+        Query::WorldOrLot(position) => {
+            if reader.routing.is_none() {
+                return Ok(0);
+            }
+            return query_world(reader, route.filter_copy(), |world| {
+                world.world_or_lot_obstruction(position, route.follower(), plan.path_type)
             });
         }
         Query::Point(position) => position,
@@ -225,6 +234,14 @@ pub(crate) fn route_point_routable(handle: u32, position: [f32; 3]) -> bool {
 
 pub(crate) fn route_sim_obstruction(handle: u32, position: [f32; 3]) -> u64 {
     run(handle, Query::Sim(position), "Route_IsPointObstructedBySim")
+}
+
+pub(crate) fn obstruction_at_world_or_lot_point(handle: u32, position: [f32; 3]) -> u64 {
+    run(
+        handle,
+        Query::WorldOrLot(position),
+        "Route_GetObstructionAtWorldOrLotPoint",
+    )
 }
 
 pub(crate) fn route_point_obstruction(handle: u32, position: [f32; 3]) -> u64 {

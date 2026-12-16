@@ -11,6 +11,7 @@ fn example() -> Blocker {
         lot: 5,
         mask: u64::MAX,
         owner_kind: ShapeOwner::Object,
+        selector: 1,
         subject: 0,
         contours: vec![square(254.0, 20.0, 4.0)],
         bounds: [254.0, 20.0, 258.0, 24.0],
@@ -342,6 +343,28 @@ fn rebuilt_contours_replace_the_cached_bounds() {
             .unwrap();
         assert_eq!(world.outlines().count(), count);
     }
+}
+
+#[test]
+fn the_outside_owner_must_be_registered_outside_the_lot() {
+    let mut world = registry(example());
+    let at = |world: &WorldBlockers, ignored: &[u64]| {
+        world.outside_obstruction([256., 21.], 0.25, 8, 0x101, ignored, unknown)
+    };
+    assert_eq!(at(&world, &[]), Ok(0));
+    world.insert(Blocker {
+        lot: 0,
+        selector: 9,
+        ..example()
+    });
+    assert_eq!(at(&world, &[]), Ok(0));
+    world.insert(Blocker {
+        lot: 0,
+        selector: 20,
+        ..example()
+    });
+    assert_eq!(at(&world, &[]), Ok(17));
+    assert_eq!(at(&world, &[17]), Ok(0));
 }
 
 #[test]
