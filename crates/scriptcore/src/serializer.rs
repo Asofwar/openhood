@@ -8,6 +8,31 @@ use std::{ffi::c_void, sync::OnceLock};
 type Visit = extern "system" fn(u32, usize, usize, u32, u32) -> u32;
 static VISIT: OnceLock<Visit> = OnceLock::new();
 
+type AssemblyHash = extern "system" fn(usize) -> usize;
+static ASSEMBLY_HASH: OnceLock<AssemblyHash> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn oh_serializer_enable_hash_v1(f: Option<AssemblyHash>) -> i32 {
+    i32::from(f.is_some_and(|f| ASSEMBLY_HASH.set(f).is_ok()))
+}
+
+pub(crate) fn assembly_hash(assembly: *mut c_void) -> *mut c_void {
+    ASSEMBLY_HASH.get().map_or(std::ptr::null_mut(), |f| {
+        f(assembly as usize) as *mut c_void
+    })
+}
+
+/// # Safety
+/// The caller pins an immutable assembly image of `length` bytes throughout.
+#[no_mangle]
+pub unsafe extern "system" fn oh_serializer_hash_image_v1(image: *const u8, length: i32) -> u64 {
+    if image.is_null() || length <= 0 {
+        return 0;
+    }
+    // SAFETY: the managed callback holds the entire image pinned.
+    crate::crc64::crc(unsafe { std::slice::from_raw_parts(image, length as usize) })
+}
+
 #[no_mangle]
 pub extern "system" fn oh_serializer_enable_v1(visit: Option<Visit>) -> i32 {
     i32::from(visit.is_some_and(|f| VISIT.set(f).is_ok()))

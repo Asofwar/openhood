@@ -481,6 +481,20 @@ namespace OpenHood.Compat
                             arg.MarshalInfo = OpaqueMarshalInfo(module);
                             arg.HasFieldMarshal = true;
                         }
+                        if (method.DeclaringType.FullName == "ScriptCore.PersistImports"
+                            && import.EntryPoint == "Serializer_GetAssemblyHashCode"
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            if (method.Parameters.Count != 1
+                                || method.Parameters[0].ParameterType.FullName != "System.Reflection.Assembly"
+                                || method.ReturnType.FullName != "System.Object")
+                                throw new InvalidOperationException("Unexpected assembly hash signature.");
+                            if (!entry.Value.OpaquePositions.Contains(1))
+                            {
+                                method.Parameters[0].MarshalInfo = OpaqueMarshalInfo(module);
+                                method.Parameters[0].HasFieldMarshal = true;
+                            }
+                        }
                         import.EntryPoint = entry.Value.Alias;
                     }
                     foreach (int position in entry.Value.OpaquePositions)
@@ -1364,6 +1378,7 @@ namespace OpenHood.Compat
             {
                 case "System.Type":
                 case "System.Array":
+                case "System.Reflection.Assembly":
                 case "System.Object":
                 case "System.Xml.XmlDocument":
                 case "Sims3.SimIFace.ITask":

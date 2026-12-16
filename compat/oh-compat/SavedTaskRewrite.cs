@@ -39,9 +39,11 @@ namespace OpenHood.Compat
 
         internal static void TrackOriginal(byte[] image, ReaderParameters reader)
         {
+            // Assembly signatures also need the original bytes when
+            // resuming saved task stacks is disabled.
+            SavedTaskLayout.Register(image);
             if (!enabled)
                 return;
-            SavedTaskLayout.Register(image);
             using (var stream = new MemoryStream(image, false))
             using (var assembly = AssemblyDefinition.ReadAssembly(stream, reader))
                 images[assembly.Name.Name] = image;

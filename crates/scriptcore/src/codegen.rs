@@ -173,6 +173,10 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | (
+                        "ScriptCore.PersistImports",
+                        "Serializer_GetAssemblyHashCode"
+                    )
                     | ("ScriptCore.PersistImports", "Serializer_LookupFieldOffsets")
                     | ("ScriptCore.PersistImports", "Serializer_ReadFastFields")
                     | ("ScriptCore.PersistImports", "Serializer_WriteFastFields")
@@ -648,6 +652,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.PersistImports", "Serializer_GetAssemblyHashCode") => (Pointer, &[Pointer], "crate::serializer::assembly_hash(_arg0)"),
             ("ScriptCore.PersistImports", "Serializer_LookupFieldOffsets") => (Scalar("u32"), &[Pointer], "crate::serializer::lookup(_arg0)"),
             ("ScriptCore.PersistImports", "Serializer_ReadFastFields") => (Scalar("i32"), &[Pointer, Pointer, Scalar("u32")], "crate::serializer::fields(false, _arg0, _arg1, _arg2) as i32"),
             ("ScriptCore.PersistImports", "Serializer_WriteFastFields") => (Scalar("u32"), &[Pointer, Pointer, Scalar("u32")], "crate::serializer::fields(true, _arg0, _arg1, _arg2)"),

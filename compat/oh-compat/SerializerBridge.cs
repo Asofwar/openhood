@@ -30,9 +30,43 @@ namespace OpenHood.Compat
             CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern int FieldOffset(IntPtr field);
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr HashCallback(IntPtr token);
+        private static readonly HashCallback hashCallback = AssemblyHash;
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_serializer_enable_hash_v1", ExactSpelling = true)]
+        private static extern int RegisterHash(IntPtr callback);
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_serializer_hash_image_v1", ExactSpelling = true)]
+        private static extern ulong HashImage(IntPtr bytes, int length);
+
+        private static IntPtr AssemblyHash(IntPtr token)
+        {
+            try
+            {
+                var assembly = OpaqueReferenceMarshaler.GetInstance(string.Empty).MarshalNativeToManaged(token) as Assembly;
+                if (assembly == null || assembly.IsDynamic) return IntPtr.Zero;
+                byte[] bytes = SavedTaskLayout.OriginalImage(assembly.GetName().Name);
+                if (bytes == null && !string.IsNullOrEmpty(assembly.Location))
+                    bytes = System.IO.File.ReadAllBytes(assembly.Location);
+                if (bytes == null || bytes.Length == 0) return IntPtr.Zero;
+                var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                try
+                {
+                    ulong hash = HashImage(pin.AddrOfPinnedObject(), bytes.Length);
+                    return OpaqueReferenceMarshaler.TransferResult(hash);
+                }
+                finally { pin.Free(); }
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Could not hash the assembly image. " + error.Message);
+                return IntPtr.Zero;
+            }
+        }
+
         internal static void Enable()
         {
-            if (Register(Marshal.GetFunctionPointerForDelegate(visitor)) != 1)
+            if (Register(Marshal.GetFunctionPointerForDelegate(visitor)) != 1
+                || RegisterHash(Marshal.GetFunctionPointerForDelegate(hashCallback)) != 1)
                 throw new InvalidOperationException("Could not register the serializer.");
         }
 

@@ -28,6 +28,15 @@ namespace OpenHood.Compat
                 images[name] = image;
         }
 
+        internal static byte[] OriginalImage(string name)
+        {
+            lock (sync)
+            {
+                byte[] image;
+                return images.TryGetValue(name, out image) ? image : null;
+            }
+        }
+
         /// <summary>Finds the original definition of a loaded method, or null.</summary>
         internal static MethodDefinition Find(MethodBase method)
         {
