@@ -40,6 +40,34 @@ fn route() -> SavedRoute {
 }
 
 #[test]
+fn metadata_is_applied_to_every_path_but_rotation_belongs_to_one_leg() {
+    let mut route = route();
+    let original = Arc::clone(&route.plan.subpaths);
+    route.set_path_end_orientation(3, [0.; 4]);
+    assert!(Arc::ptr_eq(&original, &route.plan.subpaths));
+    let owner = [u32::MAX, 0x8273_4501];
+    route.set_path_data(123, owner, [-1., 2., 3.]);
+    let rotation = [1., 0., 0., 0.];
+    route.set_path_end_orientation(1, rotation);
+    for (i, path) in route.plan.subpaths.iter().enumerate() {
+        assert_eq!(path.hash, 123);
+        assert_eq!(path.fields, owner);
+        assert_eq!(path.vector, [-1., 2., 3., -1.]);
+        assert_eq!(path.nodes, original[i].nodes);
+        assert_eq!(
+            path.rotation,
+            if i == 1 {
+                rotation
+            } else {
+                original[i].rotation
+            }
+        );
+    }
+    assert_eq!(original[1].hash, 42);
+    assert_eq!(route.path_data(0), route.path_data(2));
+}
+
+#[test]
 fn distances_use_node_lengths_and_stop_before_the_target_group() {
     let mut route = route();
     assert_eq!(route.num_nodes(), 3);

@@ -405,15 +405,29 @@ fn segment_before(
     .unwrap_or(0)
 }
 
-pub(crate) fn create_segment_before_route_end(handle: u32, distance: f32) {
+fn edit_paths(handle: u32, action: impl FnOnce(&mut crate::saved_routes::SavedRoute)) {
     let Ok(mut readers) = READERS.lock() else {
         return;
     };
     if let Some(reader) = readers.active.as_mut() {
-        update_path(reader, handle, |route| {
-            route.create_segment_before_route_end(distance)
-        });
+        update_path(reader, handle, action);
     }
+}
+
+pub(crate) fn set_path_data(handle: u32, hash: u32, owner: [u32; 2], point: [f32; 3]) {
+    edit_paths(handle, |route| route.set_path_data(hash, owner, point));
+}
+
+pub(crate) fn set_path_end_orientation(handle: u32, index: u32, matrix: [u8; 64]) {
+    edit_paths(handle, |route| {
+        route.set_path_end_orientation(index, super::super::motion::matrix(matrix).rotation)
+    });
+}
+
+pub(crate) fn create_segment_before_route_end(handle: u32, distance: f32) {
+    edit_paths(handle, |route| {
+        route.create_segment_before_route_end(distance)
+    });
 }
 
 pub(crate) fn route_sample(

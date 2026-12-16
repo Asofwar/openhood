@@ -86,6 +86,21 @@ impl SavedRoute {
         data
     }
 
+    pub(crate) fn set_path_data(&mut self, hash: u32, owner: [u32; 2], [x, y, z]: [f32; 3]) {
+        for path in std::sync::Arc::make_mut(&mut self.plan.subpaths) {
+            path.hash = hash;
+            path.fields = owner;
+            path.vector = [x, y, z, x];
+        }
+    }
+
+    pub(crate) fn set_path_end_orientation(&mut self, index: u32, rotation: [f32; 4]) {
+        let i = index as usize;
+        if i < self.plan.subpaths.len() {
+            std::sync::Arc::make_mut(&mut self.plan.subpaths)[i].rotation = rotation;
+        }
+    }
+
     pub(crate) fn num_segments(&self) -> u32 {
         self.current_path().map_or(0, segments)
     }

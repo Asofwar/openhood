@@ -115,6 +115,25 @@ pub(super) fn read_vector3(bytes: [u8; 12]) -> [f32; 3] {
     })
 }
 
+/// # Safety
+/// A non-null pointer refers to a managed PathData passed by reference.
+/// The alignment holes before the object ID and after the vector may be uninitialized.
+pub(super) unsafe fn set_route_path_data(handle: u32, data: *mut core::ffi::c_void) {
+    if data.is_null() {
+        return;
+    }
+    let words = data.cast::<u32>();
+    // SAFETY: read the fields individually so neither padding word is touched.
+    let (hash, owner, point) = unsafe {
+        (
+            words.read_unaligned(),
+            words.add(2).cast::<[u32; 2]>().read_unaligned(),
+            words.add(4).cast::<[f32; 3]>().read_unaligned(),
+        )
+    };
+    crate::saved_native_reader::set_path_data(handle, hash, owner, point);
+}
+
 pub(super) fn write_vector3(components: [f32; 3]) -> [u8; 12] {
     let mut bytes = [0; 12];
     for (target, component) in bytes.chunks_exact_mut(4).zip(components) {

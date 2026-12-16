@@ -11,7 +11,7 @@ enum Edit {
     Position([f32; 3]),
 }
 
-fn matrix(bytes: [u8; 64]) -> NativeTransform {
+pub(in crate::saved_native_reader) fn matrix(bytes: [u8; 64]) -> NativeTransform {
     let row = |i: usize| {
         std::array::from_fn(|axis| {
             let start = i * 16 + axis * 4;
