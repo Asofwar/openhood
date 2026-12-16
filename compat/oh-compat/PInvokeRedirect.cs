@@ -218,6 +218,25 @@ namespace OpenHood.Compat
                         AdjustWorldArrayReturn(method, import);
                         AdjustWorldArrayOutputs(method, import);
                         AdjustStreamBuffer(method, import);
+                        if (method.DeclaringType.FullName == "ScriptCore.CacheManager"
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            if (import.EntryPoint == "CacheManager_ReadCachedData")
+                            {
+                                if (!method.IsStatic || method.Parameters.Count != 2
+                                    || method.ReturnType.FullName != "System.Boolean"
+                                    || method.Parameters[0].ParameterType.FullName != "System.String"
+                                    || method.Parameters[1].ParameterType.FullName != "System.Byte[]&")
+                                    throw new InvalidOperationException("Invalid cache output for " + method.FullName + ".");
+                                var shape = method.Parameters[1].MarshalInfo as SafeArrayMarshalInfo;
+                                if (shape == null || shape.ElementType != VariantType.None)
+                                    throw new InvalidOperationException("Invalid cache array type.");
+                                AdoptArrayOutputs(method, new[] { method.Parameters[1] }, "AdoptCachedBytes");
+                            }
+                            else if (import.EntryPoint == "CacheManager_WriteCachedData")
+                                AdjustArrayParameter(module, "ScriptCore.CacheManager", import.EntryPoint, 3, 1,
+                                    "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
+                        }
                         if (method.DeclaringType.FullName == "ScriptCore.Simulator"
                             && import.EntryPoint == "Simulator_AppendToScriptErrorFileImpl"
                             && IsEngineImportModule(import.Module.Name))

@@ -173,6 +173,8 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.CacheManager", "CacheManager_ReadCachedData")
+                    | ("ScriptCore.CacheManager", "CacheManager_WriteCachedData")
                     | (
                         "ScriptCore.Simulator",
                         "Simulator_GetAllSimulationObjectKeysImpl"
@@ -327,6 +329,13 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CacheManager", "CacheManager_IsCachingAllowed") => (Scalar("i8"), &[AbiKind::WideString], "crate::database_cache::allowed(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
+            ("ScriptCore.CacheManager", "CacheManager_ReadDatabaseChecksum") => (Scalar("i8"), &[AbiKind::WideString, Pointer, Pointer, Pointer], "unsafe { crate::database_cache::checksum(crate::native::read_string(_arg0,usize::MAX),_arg1,_arg2,_arg3) }"),
+            ("ScriptCore.CacheManager", "CacheManager_ReadCachedData") => (Scalar("i8"), &[AbiKind::WideString, Pointer], "unsafe { crate::database_cache::read_array(crate::native::read_string(_arg0,usize::MAX),_arg1) }"),
+            ("ScriptCore.CacheManager", "CacheManager_ReadCachedDataAsStream") => (Scalar("u32"), &[AbiKind::WideString], "crate::database_cache::read_stream(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
+            ("ScriptCore.CacheManager", "CacheManager_WriteCachedData") => (Void, &[AbiKind::WideString, Pointer, Scalar("u32")], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg1,|bytes|crate::database_cache::write_array(crate::native::read_string(_arg0,usize::MAX),bytes,_arg2)) };"),
+            ("ScriptCore.CacheManager", "CacheManager_WriteCachedDataFromStream") => (Void, &[AbiKind::WideString, Scalar("u32")], "crate::database_cache::write_stream(unsafe { crate::native::read_string(_arg0, usize::MAX) },_arg1);"),
+            ("ScriptCore.CacheManager", "CacheManager_ClearCache") => (Void, &[], "crate::database_cache::clear();"),
             ("ScriptCore.Simulator", "Simulator_GetUsedBytesImpl") => (Scalar("i64"), &[], "crate::tasks::managed_bytes()"),
             ("ScriptCore.Simulator", "Simulator_ClearReflectionCache") => (Void, &[], "crate::tasks::clear_reflection_cache();"),
             ("ScriptCore.Simulator", "Simulator_IsInitDoneImpl") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::initialization_complete(_arg0)"),

@@ -41,6 +41,8 @@ fn higher_priority_wins_and_types_are_indexed() {
     .unwrap();
     assert_eq!(vfs.len(), 2);
     assert_eq!(vfs.overrides(), 1);
+    assert!(vfs.package_wins_all(&KEY).unwrap());
+    assert!(!vfs.package_wins_all(&OTHER).unwrap());
     assert_eq!(
         vfs.iter_type(KEY.type_id)
             .map(|entry| entry.tgi())

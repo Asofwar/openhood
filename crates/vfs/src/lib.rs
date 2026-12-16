@@ -276,6 +276,26 @@ impl Vfs {
         Ok(&rows[first..end])
     }
 
+    /// A database checksum can cover all its resources only if its
+    /// own source still supplies every complete key in that package.
+    pub fn package_wins_all(&self, key: &Tgi) -> Result<bool> {
+        let Some(owner) = self.get(key) else {
+            return Ok(false);
+        };
+        let file = &self.files[owner.package as usize];
+        let opened;
+        let archive = if let Some(value) = file.package.get() {
+            value
+        } else {
+            opened = file.open()?;
+            &opened
+        };
+        Ok(archive
+            .entries()
+            .iter()
+            .all(|e| self.get(&e.tgi).is_some_and(|r| r.package == owner.package)))
+    }
+
     /// Number of mounted packages containing this complete key. A deletion
     /// marker has an index entry even though there is no readable stream.
     pub fn copy_count(&self, key: &Tgi) -> Result<usize> {

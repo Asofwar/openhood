@@ -166,6 +166,10 @@ pub(crate) fn to_array(id: u32) -> *mut c_void {
     let Ok(bytes) = memory::to_array(id) else {
         return ptr::null_mut();
     };
+    byte_block(&bytes)
+}
+
+pub(crate) fn byte_block(bytes: &[u8]) -> *mut c_void {
     if bytes.len() > i32::MAX as usize - size_of::<i32>() {
         return ptr::null_mut();
     }
