@@ -9213,9 +9213,11 @@ mod tests {
                     generated.aliases[0].symbol
                 ))
                 .unwrap();
-            assert!(original.contains("core::ptr::null_mut()"));
+            assert!(original.contains("crate::slots::native_slot_names("));
+            assert!(!original.contains("record_initialization_stub"));
             assert!(!original.contains("crate::slots::slot_names("));
             assert!(alias.contains("crate::slots::slot_names("));
+            assert!(!alias.contains("crate::slots::native_slot_names("));
         }
     }
 
@@ -9326,9 +9328,12 @@ mod tests {
             ))
             .unwrap();
         let call = "crate::saved_native_reader::slot_links::children(_arg0, _arg1)";
-        assert!(original.contains("core::ptr::null_mut()"));
+        let direct = "crate::saved_native_reader::slot_links::native_children(_arg0, _arg1)";
+        assert!(original.contains(direct));
+        assert!(!original.contains("record_initialization_stub"));
         assert!(!original.contains(call));
         assert!(alias.contains(call));
+        assert!(!alias.contains(direct));
         declaration["arguments"][1]["kind"] = json!("u64");
         assert!(generate_stubs(&json!([declaration]).to_string()).is_err());
     }

@@ -28,14 +28,29 @@ fn child_words(world: &NativeObjects, owner: u64, name: u32) -> Vec<u32> {
 /// The Mono result marshaler consumes a word count and pairs of little-endian words.
 #[cfg(native_stubs)]
 pub(crate) fn children(owner: u64, name: u32) -> *mut core::ffi::c_void {
+    with_children(|world| crate::slots::allocate_words(&child_words(world, owner, name)))
+}
+
+/// The original engine ABI counts GUIDs, not individual 32-bit words.
+#[cfg(native_stubs)]
+pub(crate) fn native_children(owner: u64, name: u32) -> *mut core::ffi::c_void {
+    with_children(|world| {
+        let ids = world.slot_children(owner, name).collect::<Vec<_>>();
+        crate::native::safearray::allocate(&ids)
+    })
+}
+
+#[cfg(native_stubs)]
+fn with_children(
+    encode: impl FnOnce(&NativeObjects) -> anyhow::Result<*mut core::ffi::c_void>,
+) -> *mut core::ffi::c_void {
     let Ok(mut readers) = READERS.lock() else {
         return core::ptr::null_mut();
     };
     let Some(reader) = readers.active.as_mut() else {
         return core::ptr::null_mut();
     };
-    let words = child_words(&reader.world, owner, name);
-    crate::slots::allocate_words(&words).unwrap_or_else(|_| {
+    encode(&reader.world).unwrap_or_else(|_| {
         super::record_unimplemented_in(reader, "Slots_GetChildrenImpl");
         core::ptr::null_mut()
     })

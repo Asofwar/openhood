@@ -609,6 +609,17 @@ fn detach_updates_script_queries_and_removes_inherited_state() -> anyhow::Result
         let world = &readers.active.as_ref().unwrap().world;
         assert_eq!(super::child_words(world, 1, SEAT), [3, 0x8000_0001]);
     }
+    #[cfg(native_stubs)]
+    {
+        use crate::native::safearray;
+        let array = super::native_children(1, SEAT);
+        assert!(!array.is_null());
+        // SAFETY: This caller owns the returned SAFEARRAY until destruction.
+        let children = unsafe { safearray::read::<u64>(array) };
+        unsafe { safearray::destroy(array) };
+        assert_eq!(children, Some(Some(vec![RIDER])));
+        assert!(super::native_children(1, 0).is_null());
+    }
     assert_eq!(detach_from_parent(RIDER), 1);
     assert_eq!(parent_id(RIDER), 0);
     assert_eq!(parent_id(3), RIDER);
@@ -621,6 +632,7 @@ fn detach_updates_script_queries_and_removes_inherited_state() -> anyhow::Result
             0
         );
         assert!(super::children(1, SEAT).is_null());
+        assert!(super::native_children(1, SEAT).is_null());
     }
     {
         let readers = READERS.lock().unwrap();

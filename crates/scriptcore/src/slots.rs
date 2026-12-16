@@ -157,21 +157,38 @@ pub(crate) fn find_slot_resource<T>(
 ///
 /// A saved component can name an RSLT key that no package provides. Such a
 /// component has no static rows, so the result is the same `null` as an empty table.
-fn slot_name_words(category: &SlotCategory, resource: Option<&[u8]>) -> Result<*mut c_void> {
+fn name_array(
+    category: &SlotCategory,
+    resource: Option<&[u8]>,
+    allocate: fn(&[u32]) -> Result<*mut c_void>,
+) -> Result<*mut c_void> {
     match resource {
-        Some(bytes) => allocate_words(&category.parse_names(bytes)?),
+        Some(bytes) => allocate(&category.parse_names(bytes)?),
         None => Ok(ptr::null_mut()),
     }
 }
 
 /// Returns a count-prefixed uint32 array owned by the custom Mono result marshaler.
 pub(super) fn slot_names(guid: u64, category: SlotCategory) -> *mut c_void {
+    names_with(guid, category, allocate_words)
+}
+
+/// The original engine import transfers a SAFEARRAY(VT_UI4) to its caller.
+pub(super) fn native_slot_names(guid: u64, category: SlotCategory) -> *mut c_void {
+    names_with(guid, category, crate::native::safearray::allocate)
+}
+
+fn names_with(
+    guid: u64,
+    category: SlotCategory,
+    allocate: fn(&[u32]) -> Result<*mut c_void>,
+) -> *mut c_void {
     let Some(key) = saved_native_reader::object_slot_resource(guid) else {
         return ptr::null_mut();
     };
     // An absent table is not a failure: the component simply has no static slots.
-    let result = find_slot_resource(key, |bytes| slot_name_words(&category, Some(bytes)))
-        .and_then(|buffer| buffer.map_or_else(|| slot_name_words(&category, None), Ok));
+    let result = find_slot_resource(key, |bytes| name_array(&category, Some(bytes), allocate))
+        .map(|buffer| buffer.unwrap_or(ptr::null_mut()));
     match result {
         Ok(buffer) => buffer,
         Err(error) => {
@@ -681,25 +698,47 @@ mod tests {
 
     #[test]
     fn absent_slot_table_yields_no_names() {
-        let buffer = slot_name_words(&SlotCategory::Containment, None).unwrap();
+        let buffer = name_array(&SlotCategory::Containment, None, allocate_words).unwrap();
         assert!(buffer.is_null());
     }
 
     #[test]
     fn present_slot_table_yields_counted_names() {
         let bytes = table(0x0123_4567, 0, [0, 1, 0]);
-        let buffer = slot_name_words(&SlotCategory::Containment, Some(&bytes)).unwrap();
+        let buffer = name_array(&SlotCategory::Containment, Some(&bytes), allocate_words).unwrap();
         assert!(!buffer.is_null());
         let words = unsafe { std::slice::from_raw_parts(buffer.cast::<u32>(), 2) }.to_vec();
         unsafe { CoTaskMemFree(buffer) };
         assert_eq!(words, [1, 0x0123_4567]);
-        assert!(slot_name_words(&SlotCategory::Routing, Some(&bytes))
-            .unwrap()
-            .is_null());
+        assert!(
+            name_array(&SlotCategory::Routing, Some(&bytes), allocate_words)
+                .unwrap()
+                .is_null()
+        );
     }
 
     #[test]
     fn malformed_slot_table_is_still_an_error() {
-        assert!(slot_name_words(&SlotCategory::Containment, Some(b"RCOL")).is_err());
+        assert!(name_array(&SlotCategory::Containment, Some(b"RCOL"), allocate_words).is_err());
+    }
+
+    #[test]
+    fn direct_slot_exports_transfer_unsigned_name_arrays() -> Result<()> {
+        use crate::native::safearray;
+        for (category, rows) in [
+            (SlotCategory::Routing, [1, 0, 0]),
+            (SlotCategory::Containment, [0, 1, 0]),
+        ] {
+            let bytes = table(0x8123_4567, 0, rows);
+            let array = name_array(&category, Some(&bytes), safearray::allocate)?;
+            assert!(!array.is_null());
+            // SAFETY: The original result belongs to this caller until destruction.
+            let names = unsafe { safearray::read::<u32>(array) };
+            unsafe { safearray::destroy(array) };
+            assert_eq!(names, Some(Some(vec![0x8123_4567])));
+            assert!(name_array(&category, None, safearray::allocate)?.is_null());
+            assert!(name_array(&category, Some(b"RCOL"), safearray::allocate).is_err());
+        }
+        Ok(())
     }
 }
