@@ -24,14 +24,14 @@ fn header(format: &Format, frames: u32, movi_len: u32, riff_len: u32) -> Result<
     let [width, height] = format.size;
     let rate = (format.fps * 1000.).round() as u32;
     let audio = format.sample_rate;
-    let compressed = format.encoding == Encoding::Mjpeg;
+    let compressed = matches!(format.encoding, Encoding::Mjpeg | Encoding::Vp6Avi);
     let depth = if format.encoding == Encoding::Rgb32 {
         32
     } else {
         24
     };
     let buffer = (width * (depth / 8)).next_multiple_of(4) * height;
-    let handler = if compressed { *b"MJPG" } else { *b"DIB " };
+    let handler = format.handler;
     let mut avih = Vec::new();
     words(
         &mut avih,
@@ -191,7 +191,7 @@ impl Index {
     ) -> Result<()> {
         self.packet(
             out,
-            if encoding == Encoding::Mjpeg {
+            if matches!(encoding, Encoding::Mjpeg | Encoding::Vp6Avi) {
                 b"00dc"
             } else {
                 b"00db"
@@ -291,11 +291,45 @@ fn list<'a>(bytes: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     })
 }
 
-pub(super) fn decode(bytes: &[u8], ms: u64) -> Option<(Frame, u64)> {
+fn body(bytes: &[u8]) -> Option<&[u8]> {
     let length = usize::try_from(le(bytes, 4)?).ok()?;
-    let body = bytes
+    bytes
         .get(8..8usize.checked_add(length)?)?
-        .strip_prefix(b"AVI ")?;
+        .strip_prefix(b"AVI ")
+}
+
+pub(super) fn vp6_info(bytes: &[u8]) -> Option<super::StreamInfo> {
+    let body = body(bytes)?;
+    let hdrl = list(body, b"hdrl")?;
+    let (info, bitmap) = chunks(hdrl).find_map(|(id, data)| {
+        let stream = (id == b"LIST").then_some(data)?.strip_prefix(b"strl")?;
+        let info = find(stream, b"strh")?;
+        info.starts_with(b"vids")
+            .then_some((info, find(stream, b"strf")?))
+    })?;
+    let vp6 = |tag: &[u8]| {
+        [b"VP60", b"VP61", b"VP62", b"VP6F", b"VP6A"]
+            .iter()
+            .any(|id| tag.eq_ignore_ascii_case(*id))
+    };
+    if !vp6(info.get(4..8)?) && !vp6(bitmap.get(16..20)?) {
+        return None;
+    }
+    let width = le(bitmap, 4)?;
+    let height = (le(bitmap, 8)? as i32).unsigned_abs();
+    let scale = f64::from(le(info, 20)?);
+    let rate = f64::from(le(info, 24)?);
+    let frames = match le(info, 32)? {
+        0 => le(find(hdrl, b"avih")?, 16)?,
+        n => n,
+    };
+    let fps = rate / scale;
+    let duration = (1000. * f64::from(frames) / fps).round() as u64;
+    Some(("avi", width, height, fps, duration))
+}
+
+pub(super) fn decode(bytes: &[u8], ms: u64) -> Option<(Frame, u64)> {
+    let body = body(bytes)?;
     let hdrl = list(body, b"hdrl")?;
     let video = list(hdrl, b"strl")?;
     let info = find(video, b"strh")?;

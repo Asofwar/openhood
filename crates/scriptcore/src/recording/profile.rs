@@ -10,9 +10,7 @@ impl Settings {
 
     pub(super) fn from_words(mut words: [u32; 8]) -> Self {
         for (value, limit) in words.iter_mut().zip([3, 2, 1, 1]) {
-            if *value > limit {
-                *value = 0;
-            }
+            *value = (*value).min(limit);
         }
         for word in &mut words[5..] {
             *word = u32::from(*word != 0);
@@ -57,10 +55,22 @@ impl Settings {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Encoding {
+    Vp6Avi,
+    Vp6Flv,
     Mjpeg,
     Rgb24,
     Rgb32,
     ScreenVideo,
+}
+
+impl Encoding {
+    pub(super) fn vp6(self) -> bool {
+        matches!(self, Self::Vp6Avi | Self::Vp6Flv)
+    }
+
+    pub(super) fn flv(self) -> bool {
+        matches!(self, Self::Vp6Flv | Self::ScreenVideo)
+    }
 }
 
 pub(super) struct Profile {
@@ -135,21 +145,21 @@ impl Profile {
             .parse::<u32>()?
             .checked_mul(1000)
             .context("video bitrate overflow")?;
-        let encoding = if settings.flv() {
-            Encoding::ScreenVideo
-        } else if settings.database() {
-            Encoding::Mjpeg
+        let video = field("video").unwrap_or_default().to_ascii_lowercase();
+        let encoding = if settings.database() {
+            Encoding::Vp6Avi
+        } else if settings.flv() {
+            match video.as_str() {
+                "vp6" => Encoding::Vp6Flv,
+                "rgb24" | "rgb32" | "screenvideo" => Encoding::ScreenVideo,
+                _ => anyhow::bail!("unknown FLV video profile"),
+            }
         } else {
-            match field("video")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str()
-            {
+            match video.as_str() {
                 "rgb24" => Encoding::Rgb24,
                 "rgb32" => Encoding::Rgb32,
-                // The compatible AVI writer uses independent JPEG pictures
-                // instead of requiring a proprietary system compressor.
-                "vp6" => Encoding::Mjpeg,
+                "mjpeg" => Encoding::Mjpeg,
+                "vp6" => Encoding::Vp6Avi,
                 _ => anyhow::bail!("unknown video compression profile"),
             }
         };
@@ -184,6 +194,17 @@ impl Profile {
             height = ((f64::from(width) * f64::from(h) / f64::from(w)).round() as u32).max(1);
         }
         ensure!(height < 4096, "unsupported video aspect ratio");
+        if self.encoding.vp6() {
+            // The capture surface is rounded to the nearest two-by-one
+            // macroblock boundary before resampling the entire scene.
+            let width = ((width + 16) / 32) * 32;
+            let height = ((height + 8) / 16) * 16;
+            ensure!(
+                (32..4096).contains(&width) && (16..4096).contains(&height),
+                "invalid VP6 capture dimensions"
+            );
+            return Ok([width, height]);
+        }
         Ok([width, height])
     }
 }
@@ -196,11 +217,30 @@ mod tests {
     #[test]
     fn settings_preserve_limit_and_reduce_flags() {
         let s = Settings::from_words([20, 3, 3, u32::MAX, 120, 9, 5, 0]);
-        assert_eq!(s.0, [0, 0, 0, 0, 120, 1, 1, 0]);
-        let profile = Profile::parse(INI, s).unwrap();
+        assert_eq!(s.0, [3, 2, 1, 1, 120, 1, 1, 0]);
+        let profile =
+            Profile::parse(INI, Settings::from_words([0, 0, 0, 0, 120, 1, 1, 0])).unwrap();
         assert_eq!(profile.dimensions([160, 120]).unwrap(), [80, 60]);
         assert!(!profile.audio);
         assert_eq!(directory(INI, true).unwrap(), Path::new("photos"));
         assert!(directory(INI, false).is_err());
+    }
+
+    #[test]
+    fn vp6_uses_the_profile_container_unless_the_target_is_a_resource() {
+        let ini = INI.replace("rgb24", "vp6");
+        for (container, database, encoding) in [
+            (0, 0, Encoding::Vp6Avi),
+            (1, 0, Encoding::Vp6Flv),
+            (1, 1, Encoding::Vp6Avi),
+        ] {
+            let settings = Settings::from_words([0, 0, container, 0, 0, 0, 0, database]);
+            let profile = Profile::parse(&ini, settings).unwrap();
+            assert!(profile.encoding == encoding);
+            assert_eq!(
+                profile.dimensions([160, 120]).unwrap(),
+                if database == 0 { [96, 64] } else { [256, 256] }
+            );
+        }
     }
 }

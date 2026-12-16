@@ -16,8 +16,17 @@ pub(crate) use session::{dispatch_status, key, pause, start, status, stop};
 use std::ffi::OsString;
 use std::{
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, LazyLock, Mutex, MutexGuard,
+    },
 };
+
+static SNAPSHOT_QUALITY: AtomicU8 = AtomicU8::new(95);
+
+pub(crate) fn set_snapshot_quality(quality: i32) {
+    SNAPSHOT_QUALITY.store(quality.clamp(1, 100) as u8, Ordering::Relaxed);
+}
 
 /// Return the most recent completed scene without any interface elements.
 pub(crate) fn scene_frame() -> Option<Arc<Frame>> {
@@ -27,6 +36,14 @@ pub(crate) fn scene_frame() -> Option<Arc<Frame>> {
 /// Select the most recent image at the requested timestamp and the movie duration in ms.
 pub(crate) fn decode_video(bytes: &[u8], time_ms: u64) -> Option<(Frame, u64)> {
     codec::decode_video(bytes, time_ms)
+}
+
+/// The scene player opens one continuous host decoder for VP6. Each item is
+/// (demuxer, visible width, visible height, frames per second, duration in ms).
+pub(crate) type StreamInfo = (&'static str, u32, u32, f64, u64);
+
+pub(crate) fn stream_info(bytes: &[u8]) -> Option<StreamInfo> {
+    codec::stream_info(bytes)
 }
 
 /// Tightly packed top-down RGBA8 without row padding.
@@ -143,6 +160,24 @@ pub(crate) fn settings() -> *mut std::ffi::c_void {
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn raw_settings() -> *mut std::ffi::c_void {
+    let words = recorder().settings().0.map(|value| value as i32);
+    crate::native::safearray::allocate(&words).unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn set_raw_settings(data: *mut std::ffi::c_void) {
+    // SAFETY: the original export accepts a one-dimensional ULONG SAFEARRAY.
+    let Some(Some(words)) = (unsafe { crate::native::safearray::read::<u32>(data) }) else {
+        return;
+    };
+    if let Ok(words) = words.try_into() {
+        apply_settings(words);
+    }
+}
+
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn set_settings(data: *const std::ffi::c_void) {
     // SAFETY: SlotNamesMarshaler owns a signed count and the subsequent words.
@@ -155,6 +190,11 @@ pub(crate) unsafe fn set_settings(data: *const std::ffi::c_void) {
             .cast::<[u32; 8]>()
             .read_unaligned()
     };
+    apply_settings(words);
+}
+
+#[cfg(native_stubs)]
+fn apply_settings(words: [u32; 8]) {
     let mut state = recorder();
     state.settings = Some(profile::Settings::from_words(words));
     state.reconfigure();

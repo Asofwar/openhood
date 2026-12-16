@@ -9160,7 +9160,7 @@ mod tests {
     }
 
     #[test]
-    fn video_settings_use_an_owned_array_only_for_the_managed_alias() {
+    fn video_settings_use_separate_arrays_for_the_original_and_managed_alias() {
         let mut declaration = import(
             0x0600_0001,
             "Sims3Common.dll",
@@ -9179,7 +9179,7 @@ mod tests {
                 generated.aliases[0].symbol
             ))
             .unwrap();
-        assert!(original.contains("core::ptr::null_mut()"));
+        assert!(original.contains("crate::recording::raw_settings()"));
         assert!(!original.contains("crate::recording::settings()"));
         assert!(alias.contains("crate::recording::settings()"));
 

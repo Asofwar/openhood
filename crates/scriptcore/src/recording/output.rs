@@ -55,12 +55,19 @@ pub(super) fn requested(snapshot: bool, base: &str, extension: &str) -> Result<P
     let root = PathBuf::from(user)
         .canonicalize()
         .context("resolve the recording root")?;
-    let dir = root.join(folder);
-    fs::create_dir_all(&dir)?;
-    ensure!(
-        dir.canonicalize()?.starts_with(root),
-        "recording directory escapes its root"
-    );
+    let mut dir = root.clone();
+    for component in folder.components() {
+        dir.push(component);
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        dir = dir.canonicalize()?;
+        ensure!(
+            dir.starts_with(&root) && dir.is_dir(),
+            "invalid recording directory"
+        );
+    }
     unused(&dir.join(format!("{base}.{extension}")))
 }
 
@@ -141,7 +148,8 @@ impl Output {
 pub(super) fn snapshot(image: &Frame, path: PathBuf) -> Result<PathBuf> {
     let mut output = Output::new(path)?;
     let rgb = image.rgb();
-    JpegEncoder::new_with_quality(&mut output.file, 95).encode(
+    let quality = super::SNAPSHOT_QUALITY.load(std::sync::atomic::Ordering::Relaxed);
+    JpegEncoder::new_with_quality(&mut output.file, quality).encode(
         &rgb,
         image.width,
         image.height,

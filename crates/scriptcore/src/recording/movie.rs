@@ -162,14 +162,14 @@ impl Movie {
 
     pub(super) fn write(&mut self, sample: Sample, frame: &Frame) -> Result<bool> {
         let stream = self.target.stream();
-        let writer = match self.writer.as_mut() {
-            Some(writer) => writer,
-            None => self.writer.insert(codec::Writer::new(
+        if self.writer.is_none() {
+            self.writer = Some(codec::Writer::new(
                 stream,
                 &self.profile,
                 [frame.width, frame.height],
-            )?),
-        };
+            )?);
+        }
+        let writer = self.writer.as_mut().context("missing video writer")?;
         let count = sample.until.saturating_sub(writer.frames());
         if count != 0 {
             writer.write(stream, frame, count, audio::packet)?;
