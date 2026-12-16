@@ -129,6 +129,8 @@ namespace OpenHood.Compat
                 AdjustProductGenericReturn(module);
                 AdjustLocalizedStringReturns(module);
                 AdjustStringReturns(module, "ScriptCore.DownloadContent", 1,
+                    "DownloadContent_GetPackageNameImpl");
+                AdjustStringReturns(module, "ScriptCore.DownloadContent", 1,
                     "DownloadContent_GetImportsFolderImpl",
                     "DownloadContent_GetFirstFilename",
                     "DownloadContent_GetNextFilename");

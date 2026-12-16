@@ -175,6 +175,10 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.DownloadContent",
+                        "DownloadContent_GetPackageNameImpl"
+                    )
+                    | (
+                        "ScriptCore.DownloadContent",
                         "DownloadContent_GetImportsFolderImpl"
                     )
                     | (
@@ -573,6 +577,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DownloadContent", "DownloadContent_SetPackageEnabledImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16), Scalar("i32")], "crate::download_content::packages::set_enabled(_arg0.0,_arg1)"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetPackageNameImpl") => (Pointer, &[AbiKind::Aggregate(16)], "crate::download_content::packages::name(_arg0.0)"),
+            ("ScriptCore.DownloadContent", "DownloadContent_GetLocalKeyFromSourceKey") => (Scalar("i8"), &[AbiKind::Aggregate(16), AbiKind::Aggregate(16), Pointer], "unsafe {crate::download_content::packages::local_key(_arg0.0,_arg1.0,_arg2)}"),
+            ("ScriptCore.OnlineFeatures", "OnlineFeaturesHost_IsPackInstalled") => (Scalar("i32"), &[AbiKind::WideString], "crate::download_content::packages::installed(unsafe {crate::native::read_string(_arg0,usize::MAX)})"),
             ("ScriptCore.DownloadContent", "DownloadContent_GetContentSourceImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16)], "crate::download_content::source::source(_arg0.0)"),
             ("ScriptCore.DownloadContent", "DownloadContent_IsCustomContentImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16)], "i8::from(crate::download_content::source::source(_arg0.0)!=1)"),
             ("ScriptCore.DownloadContent", "DownloadContent_IsCustomContentEnabled") => (Scalar("i8"), &[], "crate::download_content::source::enabled()"),
