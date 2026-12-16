@@ -149,6 +149,93 @@ pub(crate) fn append(handle: u32, other: u32, preserve: bool) -> bool {
     .unwrap_or_default()
 }
 
+fn refine_connections(reader: &Reader, guid: u64, plan: &mut PlanState) -> Result<(), Unsupported> {
+    use crate::route_search::{
+        planner::{job::PlanParams, postprocess::smooth_connections},
+        world::SavedSearchWorld,
+    };
+    let package = crate::save_resource_scope::active_package()
+        .ok()
+        .flatten()
+        .ok_or(Unsupported)?;
+    let ground = |x, z| super::super::ground_height(reader, &package, x, z);
+    let world = SavedSearchWorld::from_routing(
+        reader,
+        &package,
+        &reader.routes.cache,
+        &ground,
+        Default::default(),
+        Default::default(),
+        None,
+    )
+    .ok_or(Unsupported)?;
+    let params = PlanParams {
+        path_type: plan.path_type,
+        follower: guid,
+        pedestrian: true,
+        ..PlanParams::default()
+    };
+    smooth_connections(&world, Arc::make_mut(&mut plan.subpaths), &params)
+}
+
+pub(crate) fn smooth(handle: u32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(&slot) = reader.object_handles.get(&handle) else {
+        return;
+    };
+    let Some(route) = at(reader, slot) else {
+        return;
+    };
+    if route.plan_state().subpaths.is_empty() {
+        return;
+    }
+    let guid = route.follower();
+    let previous = Arc::clone(&route.plan_state().subpaths);
+    let (mut plan, indices) = route.join_connections();
+    if refine_connections(reader, guid, &mut plan).is_err() {
+        record_unimplemented_in(reader, "Route_SmoothenSubPathConnections");
+        return;
+    }
+    let paths = Arc::clone(&plan.subpaths);
+    let Some(route) = at(reader, slot) else {
+        return;
+    };
+    // Report surviving legs against the old positions. Owners of a
+    // detached second leg retain their own unmodified geometry.
+    let shared = if plan.shared_paths.is_empty() {
+        None
+    } else {
+        let mut changed = route.plan_state().clone();
+        let edits = Arc::make_mut(&mut changed.subpaths);
+        for (i, &target) in indices.iter().enumerate() {
+            if i == 0 || indices[i - 1] != target {
+                edits[i].clone_from(&paths[target]);
+            }
+        }
+        Some(changed)
+    };
+    route.install_connections(plan);
+    if let Some(actor) = reader
+        .routes
+        .followers
+        .get_mut(&guid)
+        .filter(|a| a.slot == slot && Arc::ptr_eq(&a.paths, &previous))
+    {
+        if let Some(&index) = indices.get(actor.index) {
+            actor.index = index;
+            actor.paths = paths;
+        }
+    }
+    if let Some(changed) = shared {
+        share_edits(reader, &changed, &previous);
+    }
+}
+
 pub(crate) fn subdivide(handle: u32) {
     let Ok(mut readers) = READERS.lock() else {
         return;

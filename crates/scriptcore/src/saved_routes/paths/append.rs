@@ -92,6 +92,64 @@ fn extend(path: &mut RoutingPath, source: &Continuation, preserve: bool) -> u32 
 }
 
 impl SavedRoute {
+    /// The leg at the loop entry has its own identity on both sides. All
+    /// other compatible neighbours are appended to the first leg in a run.
+    pub(crate) fn join_connections(&self) -> (crate::route_plan::PlanState, Vec<usize>) {
+        let mut plan = self.plan.clone();
+        let mut indices = Vec::with_capacity(plan.subpaths.len());
+        let mut paths: Vec<RoutingPath> = Vec::with_capacity(plan.subpaths.len());
+        let mut retained = Vec::with_capacity(plan.subpaths.len());
+        for (i, path) in plan.subpaths.iter().enumerate() {
+            let boundary = plan
+                .loop_start
+                .is_some_and(|k| i == k || k.checked_add(1) == Some(i));
+            if let Some(last) = paths.last_mut().filter(|p| {
+                !boundary
+                    && p.hash == path.hash
+                    && matches!(
+                        path.hash,
+                        0xC660_0B67 | 0x5E69_F74B | 0xE15C_AFC5 | 0x8D43_950A | 0x9A00_B7CC
+                    )
+            }) {
+                extend(
+                    last,
+                    &Continuation {
+                        path: path.clone(),
+                        start: 0,
+                        end: None,
+                    },
+                    true,
+                );
+            } else {
+                retained.push(i);
+                paths.push(path.clone());
+            }
+            indices.push(paths.len() - 1);
+        }
+        let remap = |index: usize| indices.get(index).copied();
+        plan.loop_start = plan.loop_start.and_then(remap);
+        plan.following = plan.following.and_then(remap);
+        if !plan.progress.is_empty() {
+            plan.progress = retained
+                .iter()
+                .map(|&i| plan.progress.get(i).cloned().unwrap_or_default())
+                .collect();
+        }
+        if !plan.shared_paths.is_empty() {
+            plan.shared_paths = retained
+                .iter()
+                .map(|&i| plan.shared_paths.get(i).cloned().flatten())
+                .collect();
+        }
+        plan.subpaths = paths.into();
+        (plan, indices)
+    }
+
+    pub(crate) fn install_connections(&mut self, plan: crate::route_plan::PlanState) {
+        self.route.routing_words[1] = super::route_length(&plan.subpaths).to_bits();
+        self.plan = plan;
+    }
+
     pub(crate) fn continuation(&mut self, join: Option<[f32; 3]>) -> Option<Continuation> {
         let index = self.plan.current_index()?;
         let paths = Arc::clone(&self.plan.subpaths);

@@ -13,6 +13,8 @@ mod sail;
 mod saved;
 mod shortcut;
 mod smooth;
+#[cfg(native_stubs)]
+pub(crate) use smooth::smooth_connections;
 mod stroller;
 mod surface;
 mod swim;
