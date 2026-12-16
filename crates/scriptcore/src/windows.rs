@@ -3746,6 +3746,12 @@ fn display_area((width, height): (i32, i32)) -> [f32; 4] {
     [0.0, 0.0, width as f32, height as f32]
 }
 
+/// Physical client size after UI resize, independent of the layout scale.
+pub(crate) fn scene_dimensions() -> Option<[f32; 2]> {
+    let [_, _, width, height] = hud::display_area(&lock(&WINDOWS))?;
+    Some([width, height])
+}
+
 /// The width and height of the single `resolution = W H R` entry in the
 /// `[options]` section.
 pub(crate) fn display_size(profile: &str) -> Option<(i32, i32)> {

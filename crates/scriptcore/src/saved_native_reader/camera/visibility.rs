@@ -14,11 +14,15 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+mod screen;
+pub(crate) use screen::position;
+
 type Point = [f32; 3];
 
 #[derive(Clone, Copy)]
 struct Projection {
     aspect: f32,
+    pixels: [f32; 2],
     profile: InstalledCameraProfile,
 }
 
@@ -43,6 +47,7 @@ impl Projection {
         let quality = DrawDistance::from_settings(options, defaults)?;
         Some(Self {
             aspect: width as f32 / height as f32,
+            pixels: [width as f32, height as f32],
             profile: InstalledCameraProfile::parse(rules, quality).ok()?,
         })
     }

@@ -15,7 +15,7 @@ pub(crate) mod tether;
 pub(super) mod transition;
 pub(crate) mod travel;
 mod visibility;
-pub(crate) use visibility::distant_clip_planes;
+pub(crate) use visibility::{distant_clip_planes, position as screen_position};
 pub(super) use visibility::{sphere_on_screen, Visibility};
 
 type FollowSink = extern "system" fn(u64, u32);

@@ -22,7 +22,7 @@ const CAMERA: SavedCameraView = SavedCameraView {
     target: [0., 0., -10.],
 };
 
-fn projection() -> Projection {
+pub(super) fn projection() -> Projection {
     Projection::parse(
         "[options]\nresolution=1600 800 60\ndrawdistance=3",
         "",
