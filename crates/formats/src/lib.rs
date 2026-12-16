@@ -8,6 +8,8 @@ pub mod animated_cursor;
 pub mod audio_ealayer3;
 /// Ambient sound layers of a world and their per-world lists.
 pub mod audio_layers;
+/// Standalone MPEG-1 Layer III tracks.
+pub mod audio_mp3;
 /// Resident SNR audio of either codec.
 pub mod audio_snr;
 /// Resources selected by named object sound events.

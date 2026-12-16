@@ -134,6 +134,8 @@ pub(crate) struct Reader {
     /// `Audio_StartSoundByIdImpl`, with their events.
     #[cfg(native_stubs)]
     created_sounds: HashMap<u32, crate::object_audio::Resident>,
+    #[cfg(native_stubs)]
+    music: HashMap<u32, music::Pending>,
     /// Script sound arrays by ID.
     #[cfg(native_stubs)]
     sound_arrays: sound_arrays::SoundArrays,
@@ -386,6 +388,8 @@ mod sight;
 pub(crate) use sight::can_see_object;
 #[cfg(native_stubs)]
 mod bridge_deck;
+#[cfg(native_stubs)]
+pub(crate) mod music;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod offscreen_road;
 #[cfg(native_stubs)]
@@ -638,6 +642,8 @@ impl SavedNativeReader {
             sound_sources: HashMap::new(),
             #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
+            #[cfg(native_stubs)]
+            music: HashMap::new(),
             #[cfg(native_stubs)]
             sound_arrays: HashMap::new(),
             #[cfg(native_stubs)]
@@ -3435,6 +3441,7 @@ fn advance_sound_clock(reader: &mut Reader) {
         .unwrap_or(u64::MAX);
     reader.sounds.advance_frames(frame - reader.sound_frame);
     reader.sound_frame = frame;
+    music::poll(reader);
     continue_playlists(reader);
 }
 
@@ -4008,6 +4015,7 @@ pub(crate) fn stop_sound(handle: u32) -> i8 {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
             reader.created_sounds.remove(&handle);
+            reader.music.remove(&handle);
             reader.sounds.stop_handle(handle);
         }
     }

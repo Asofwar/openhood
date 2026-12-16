@@ -645,6 +645,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Audio", "Audio_StartSoundMP3Impl") => (Scalar("u32"), &[AbiKind::WideString], "crate::saved_native_reader::music::start(unsafe { crate::native::read_string(_arg0, 259) })"),
             ("ScriptCore.Audio", "Audio_StartSoundArrayImpl") => (Scalar("u32"), &[AbiKind::WideString, AbiKind::WideString, Pointer], "unsafe { crate::sound_arrays::start(_arg0,_arg1,_arg2) }"),
             ("ScriptCore.Audio", "Audio_UpdateSoundArrayImpl") => (Scalar("i8"), &[Scalar("u32"), AbiKind::WideString, Pointer], "unsafe { crate::sound_arrays::update(_arg0,_arg1,_arg2) }"),
             ("ScriptCore.Audio", "Audio_SoundFinishedCallbackImpl") => (Void, &[Scalar("u32"), Pointer], "crate::sound_callbacks::finished(_arg0,_arg1 as usize)"),

@@ -667,6 +667,38 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             .context("invalid resident PCM")?,
         );
     }
+    event_voice(vfs, descriptor, tuning, clips, gain, spatial)
+}
+
+#[cfg(native_stubs)]
+pub(super) fn music(vfs: &Vfs, clip: ResidentPcm) -> Result<Resident> {
+    let EventStream::Present(resource) = event_stream(vfs, "base_mp3")? else {
+        anyhow::bail!("missing music event");
+    };
+    let descriptor = resource.tgi();
+    let tuning = inherited(vfs, descriptor)?.context("invalid music event")?;
+    if let Some(required) = tuning.minimum_quality {
+        anyhow::ensure!(
+            mixer_quality().is_some_and(|current| current >= required),
+            "music event rejected"
+        );
+    }
+    let gain = tuning.gain.unwrap_or(1.);
+    anyhow::ensure!(gain >= 0. && gain.is_finite(), "invalid music gain");
+    match event_voice(vfs, descriptor, &tuning, vec![clip], gain, None)? {
+        Source::Resident(voice) => Ok(voice),
+        _ => anyhow::bail!("invalid music voice"),
+    }
+}
+
+fn event_voice(
+    vfs: &Vfs,
+    descriptor: Tgi,
+    tuning: &audio_tuning::Tuning,
+    clips: Vec<ResidentPcm>,
+    gain: f32,
+    spatial: Option<oh_audio::Spatial>,
+) -> Result<Source> {
     Ok(Source::Resident(Resident {
         samples: Arc::new(Samples {
             looped: tuning.out_of_range.unwrap_or(false),
