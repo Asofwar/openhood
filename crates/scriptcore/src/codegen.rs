@@ -290,6 +290,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_DesignPresetCompareImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "i8::from(oh_formats::objd::design_presets_equal(unsafe { crate::native::read_string(_arg0, usize::MAX) }.as_deref(), unsafe { crate::native::read_string(_arg1, usize::MAX) }.as_deref()))"),
             ("ScriptCore.CASUtils", "CASUtils_ExtractEyebrowColorImpl") => (Pointer, &[AbiKind::WideString], "crate::hair_color::extract_eyebrow(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
             ("ScriptCore.CASUtils", "CASUtils_InjectEyebrowColorImpl") => (Pointer, &[Scalar("u32"), AbiKind::Aggregate(72), AbiKind::WideString, Scalar("u32")], "crate::hair_color::inject_eyebrow(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) }, _arg3)"),
             ("ScriptCore.CASUtils", "CASUtils_DesignPresetReplaceHairColorsImpl") => (Pointer, &[AbiKind::WideString, Pointer], "crate::hair_color::replace(unsafe { crate::native::read_string(_arg0, usize::MAX) }, unsafe { crate::native::color_words(_arg1) })"),

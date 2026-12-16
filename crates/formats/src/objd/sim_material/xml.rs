@@ -34,6 +34,31 @@ pub fn material_xml(xml_utf16le: &[u8]) -> Vec<u16> {
     serialize(material)
 }
 
+/// Compare the typed value IDs at each level in native set order.
+/// Template names, resource keys and pattern variables are not values.
+pub fn design_presets_equal(left: Option<&[u16]>, right: Option<&[u16]>) -> bool {
+    fn same(a: &Material, b: &Material) -> bool {
+        let ids = |m: &Material| {
+            m.values
+                .iter()
+                .map(|value| value.order)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        a.patterns.len() == b.patterns.len()
+            && ids(a) == ids(b)
+            && a.patterns.iter().zip(&b.patterns).all(|(a, b)| same(a, b))
+    }
+    let (Some(left), Some(right)) = (left, right) else {
+        return left.is_none() && right.is_none();
+    };
+    let mut names = Names::default();
+    let mut parse = |units: &[u16]| read_with_names(&String::from_utf16(units).ok()?, &mut names);
+    match (parse(left), parse(right)) {
+        (Some(a), Some(b)) => same(&a, &b),
+        _ => false,
+    }
+}
+
 /// Read a word from each named property of a design preset. A lookup uses
 /// the first value in unsigned value-ID order and never descends into patterns.
 /// Absent properties and values shorter than four bytes have no word.
@@ -528,6 +553,30 @@ fn format_numbers(components: &[f32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn design_comparison_uses_shared_names_and_recurses_in_pattern_order() {
+        let compare = |a: &str, b: &str| {
+            let input = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            design_presets_equal(Some(&input(a)), Some(&input(b)))
+        };
+        let a = r#"<complate name="A"><value key="Mix" value="0.5"/><value key="Flag" value="true"/></complate>"#;
+        let b = r#"<complate name="B"><value key="Flag" value="TRUE"/><value key="Mix" value="0.5000"/></complate>"#;
+        assert!(compare(a, b));
+        assert!(!compare(a, &b.replace("Mix", "mix")));
+        assert!(!compare(a, &b.replace("0.5000", "0.50001")));
+        let top = |first, second| {
+            format!(
+                r#"<complate name="A"><pattern name="P"><value key="V" value="{first}"/></pattern><pattern name="P"><value key="V" value="{second}"/></pattern></complate>"#
+            )
+        };
+        assert!(!compare(&top(1, 2), &top(2, 1)));
+        assert!(compare(&top(1, 2), &top(1, 2)));
+        assert!(design_presets_equal(None, None));
+        assert!(!design_presets_equal(None, Some(&[])));
+        assert!(!compare("", ""));
+        assert!(!compare("<broken", "<broken"));
+    }
 
     #[test]
     fn unchanged_hair_preserves_original_text_and_missing_early_keys() {
