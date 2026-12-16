@@ -143,6 +143,45 @@ pub(crate) fn set(guid: u64, values: &[Reference]) -> i8 {
     })
 }
 
+pub(crate) fn headline(guid: u64, text: Option<Vec<u16>>) -> i8 {
+    const ENTRY: &str = "Swarm_SetEffectHeadlineTextureOverride";
+    let Some(text) = text else { return 0 };
+    let owner = {
+        let Ok(mut readers) = READERS.lock() else {
+            return 0;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return 0;
+        };
+        if reader.world.effect(guid).is_none() {
+            mark_unrestored(reader, guid, ENTRY);
+            return 0;
+        }
+        reader.handle
+    };
+    // Font loading must not hold the active reader while it enters the VFS.
+    let Some(bytes) = crate::windows::effect_headline(&String::from_utf16_lossy(&text)) else {
+        crate::saved_native_reader::record_initialization_stub(ENTRY);
+        eprintln!("Swarm headline for {guid:#018X}: could not render the installed font");
+        return 1;
+    };
+    change(guid, ENTRY, |current, state| {
+        if current != owner {
+            return false;
+        }
+        // The key is private to the particle snapshot, never resolved through a package.
+        let instance = text.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| {
+            h.wrapping_mul(0x100_0000_01b3) ^ u64::from(c)
+        });
+        let mut image = Image::texture(instance, u32::MAX);
+        image.layer.thumbnail_state = 2;
+        image.layer.world = owner;
+        image.bytes = Some(bytes.into());
+        state.set_thumbnail(4, Arc::new(image));
+        true
+    })
+}
+
 pub(crate) fn thumbnail(
     guid: u64,
     key: [u8; 16],

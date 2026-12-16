@@ -29,6 +29,9 @@ const STYLESHEET: u32 = 0x025c_90a6;
 const FONT: u32 = 0x062e_9ee0;
 const DPI: f32 = 96.;
 
+mod headline;
+pub(crate) use headline::headline as effect_headline;
+
 #[derive(Clone, Default)]
 struct Style {
     family: String,
@@ -325,7 +328,7 @@ pub(super) struct TextMetrics<'a> {
     faces: &'a [Face],
 }
 
-pub(super) fn style_metrics(id: u32) -> Option<TextMetrics<'static>> {
+fn installed_sheet() -> Option<&'static Sheet> {
     static SHEET: OnceLock<Sheet> = OnceLock::new();
     if SHEET.get().is_none() {
         let locale =
@@ -336,7 +339,11 @@ pub(super) fn style_metrics(id: u32) -> Option<TextMetrics<'static>> {
         .ok()?;
         let _ = SHEET.set(sheet);
     }
-    SHEET.get()?.metrics(id)
+    SHEET.get()
+}
+
+pub(super) fn style_metrics(id: u32) -> Option<TextMetrics<'static>> {
+    installed_sheet()?.metrics(id)
 }
 
 /// Use the same locale, package precedence and loaded faces as text measurement.

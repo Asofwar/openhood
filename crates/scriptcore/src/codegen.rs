@@ -677,6 +677,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.VisualEffect", "Swarm_SetEffectHeadlineTextureOverride") => (Scalar("i8"), &[Scalar("u64"), AbiKind::WideString], "crate::saved_native_reader::swarm::textures::headline(_arg0, unsafe { crate::native::read_string(_arg1, usize::MAX) })"),
             ("ScriptCore.World", "World_HasAnyRoofAtPosImpl") => (Scalar("i8"), &[AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::roofs::at_position(crate::native::read_vector3(_arg0.0)))"),
             ("ScriptCore.World", "World_HasAnyRoofImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::roofs::has_any(_arg0))"),
             ("ScriptCore.World", "World_HasAnyRoofWithAdjustableSlopeImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::roofs::adjustable(_arg0))"),
