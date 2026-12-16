@@ -50,6 +50,73 @@ namespace OpenHood.Compat
             }
         }
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int CommandDispatch(int op, uint key, IntPtr data, UIntPtr size);
+        private static readonly CommandDispatch commandDispatch = DispatchCommand;
+        private static readonly Dictionary<uint, Delegate> commands = new Dictionary<uint, Delegate>();
+
+        private static int DispatchCommand(int op, uint key, IntPtr data, UIntPtr size)
+        {
+            try
+            {
+                Delegate handler;
+                lock (commands)
+                {
+                    if (op == 1)
+                    {
+                        var input = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+                        commands[key] = (Delegate)input.MarshalNativeToManaged(data);
+                        return 1;
+                    }
+                    if (op == 2)
+                    {
+                        commands.Remove(key);
+                        return 1;
+                    }
+                    if (op != 3 || !commands.TryGetValue(key, out handler) || handler == null)
+                        return 0;
+                }
+                byte[] bytes = new byte[checked((int)size.ToUInt64())];
+                if (bytes.Length > 0)
+                    Marshal.Copy(data, bytes, 0, bytes.Length);
+                var args = new List<object>();
+                using (var input = new System.IO.BinaryReader(new System.IO.MemoryStream(bytes, false)))
+                {
+                    while (input.BaseStream.Position < bytes.Length)
+                    {
+                        switch (input.ReadByte())
+                        {
+                            case 1: args.Add(input.ReadUInt64()); break;
+                            case 2: args.Add(input.ReadInt64()); break;
+                            case 3: args.Add(input.ReadSingle()); break;
+                            case 4: args.Add(input.ReadInt32()); break;
+                            case 5: args.Add(true); break;
+                            case 6: args.Add(false); break;
+                            case 7:
+                                int length = input.ReadInt32();
+                                if (length < 0 || length > (bytes.Length - input.BaseStream.Position) / 2)
+                                    return -1;
+                                var text = new char[length];
+                                for (int n = 0; n < length; ++n)
+                                    text[n] = (char)input.ReadUInt16();
+                                args.Add(new string(text));
+                                break;
+                            default: return -1;
+                        }
+                    }
+                }
+                // The callback takes a single Object[] argument and can issue
+                // further commands. The queue acceptance result is already final.
+                handler.DynamicInvoke(new object[] { args.ToArray() });
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Command dispatch failed: " + error);
+                return -1;
+            }
+        }
+
         private static readonly HeapSize heapSize = () => GC.GetTotalMemory(false);
         private static readonly ClearReflection clearReflection = BootTrace.ClearReflectionCache;
         private static TickFields tickFields;
@@ -186,6 +253,8 @@ namespace OpenHood.Compat
                 "bind yield observer");
             RequireSuccess(Native.SetEnumQuery(Marshal.GetFunctionPointerForDelegate(enumQuery)),
                 "bind enum field lookup");
+            RequireSuccess(Native.SetCommandDispatch(Marshal.GetFunctionPointerForDelegate(commandDispatch)),
+                "bind script commands");
             return true;
         }
 
@@ -1010,6 +1079,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_enum_set_query", ExactSpelling = true)]
             internal static extern int SetEnumQuery(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_command_set_dispatch", ExactSpelling = true)]
+            internal static extern int SetCommandDispatch(IntPtr callback);
 
             [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
             internal static extern int Register(ulong id);

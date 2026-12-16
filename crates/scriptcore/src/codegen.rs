@@ -173,6 +173,9 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.CommandSystem", "Command_RegisterCommandImpl")
+                    | ("ScriptCore.CommandSystem", "Command_GetCommandListImpl")
+                    | ("ScriptCore.CommandSystem", "Command_GetCommandHelpImpl")
                     | ("ScriptCore.Simulator", "Simulator_EnableYieldAnalysis")
                     | ("ScriptCore.Simulator", "Simulator_CreateObjectImpl")
                     | ("ScriptCore.CacheManager", "CacheManager_ReadCachedData")
@@ -331,6 +334,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CommandSystem", "Command_RegisterCommandImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString, Pointer, Scalar("i32")], "crate::commands::register(unsafe { crate::native::read_string(_arg0, usize::MAX) },unsafe { crate::native::read_string(_arg1, usize::MAX) },_arg2,_arg3)"),
+            ("ScriptCore.CommandSystem", "Command_UnregisterCommandImpl") => (Void, &[AbiKind::WideString], "crate::commands::unregister(unsafe { crate::native::read_string(_arg0, usize::MAX) });"),
+            ("ScriptCore.CommandSystem", "Command_ExecuteCommandStringImpl") => (Scalar("i8"), &[AbiKind::WideString], "crate::commands::execute(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
+            ("ScriptCore.CommandSystem", "Command_GetCommandListImpl") => (Pointer, &[], "crate::commands::list()"),
+            ("ScriptCore.CommandSystem", "Command_GetCommandHelpImpl") => (Pointer, &[AbiKind::WideString], "crate::commands::help(unsafe { crate::native::read_string(_arg0, usize::MAX) })"),
             ("ScriptCore.Simulator", "MonoScriptHost_GetEnumSimpleName") => (AbiKind::AnsiString, &[Pointer, Scalar("u64")], "crate::enum_values::name(_arg0,_arg1)"),
             ("ScriptCore.Simulator", "MonoScriptHost_GetEnumSimpleHash") => (Scalar("u32"), &[Pointer, Scalar("u64")], "crate::enum_values::hash(_arg0,_arg1)"),
             ("ScriptCore.GameUtils", "GameUtils_DumpMemoryReport") => (Void, &[Scalar("u32"), Pointer], "crate::profile::request_report(_arg0,_arg1,true);"),

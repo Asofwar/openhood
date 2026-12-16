@@ -121,6 +121,8 @@ namespace OpenHood.Compat
 
                 AdjustSimulatorSleep(module);
                 AdjustYieldAnalysis(module);
+                AdjustStringReturns(module, "ScriptCore.CommandSystem", 1,
+                    "Command_GetCommandListImpl", "Command_GetCommandHelpImpl");
                 AdjustArrayParameter(module, "ScriptCore.Simulator", "Simulator_CreateObjectImpl", 4, 3,
                     "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
                 AdjustGameUtilsStringReturns(module);
@@ -275,6 +277,17 @@ namespace OpenHood.Compat
                             int count = route ? 2 : 3;
                             AdjustArrayParameter(module, owner, import.EntryPoint, count, count - 1,
                                 "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                        }
+                        if (import.EntryPoint == "Command_RegisterCommandImpl"
+                            && method.DeclaringType.FullName == "ScriptCore.CommandSystem"
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            var arg = method.Parameters.Count == 4 ? method.Parameters[2] : null;
+                            if (arg == null || arg.ParameterType.FullName != "System.Delegate"
+                                || arg.MarshalInfo == null || arg.MarshalInfo.NativeType != NativeType.IntF)
+                                throw new InvalidOperationException("Unexpected command delegate ABI.");
+                            arg.MarshalInfo = OpaqueMarshalInfo(module);
+                            arg.HasFieldMarshal = true;
                         }
                         import.EntryPoint = entry.Value.Alias;
                     }

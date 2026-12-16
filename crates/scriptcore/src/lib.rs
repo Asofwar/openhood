@@ -168,6 +168,9 @@ mod tattoo;
 mod weather;
 pub use save_slot::SavedLotSelection;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod commands;
+#[cfg(native_stubs)]
 mod data_factory;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
