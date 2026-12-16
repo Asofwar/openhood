@@ -13,7 +13,11 @@ fn dump_visits_both_channels_in_atlas_order_and_ignores_stale_handles() {
         group: 0,
         instance,
     };
-    let mut data = parsed(0x2410, &[key(1), key(2)]);
+    let parts = [1, 2].map(|instance| Tgi {
+        type_id: types::CASP,
+        ..key(instance)
+    });
+    let mut data = parsed(0x2410, &parts);
     data.parts[0].material_pairs = vec![[None, None]; 6];
     data.parts[0].material_pairs[1] = [Some(key(5)), Some(key(6))];
     data.parts[0].material_pairs[4] = [None, Some(key(5))];

@@ -254,9 +254,6 @@ pub(crate) fn append(
 }
 
 pub(crate) fn remove(key: Tgi, id: u32) -> bool {
-    if id & USER_ID == 0 {
-        return false;
-    }
     installed()
         .and_then(|c| c.write().ok())
         .is_some_and(|mut c| {
@@ -275,6 +272,11 @@ pub(crate) fn color(key: Tgi) -> Option<Vec<u8>> {
     }
     let c = installed()?.read().ok()?;
     let profile = c.profile.as_ref()?;
+    // Before an edit, the mounted VFS already arbitrates the original
+    // profile package against higher-priority mods and installed overrides.
+    if !profile.overlay && c.vfs.get(&key).is_some() {
+        return None;
+    }
     profile.read(key).map(|b| b.into_owned())
 }
 
@@ -434,6 +436,18 @@ mod tests {
         assert!(decode_section(&current(), 1).unwrap().is_empty());
         assert_eq!(presets[1].id, 0x1234_abcd);
         assert_eq!(presets[1].xml, [0x03bb]);
+    }
+
+    #[test]
+    fn removal_matches_the_first_explicit_id_even_without_the_ownership_bit() {
+        let mut list = parse(&current()).unwrap();
+        let slot = CAS_SECTION as usize;
+        let id = list.sections[slot][0].id;
+        assert_eq!(id & USER_ID, 0);
+        assert_eq!(list.remove(slot, id), Some(()));
+        assert_eq!(list.sections[slot].len(), 1);
+        assert_eq!(list.sections[slot][0].xml, [0x03bb]);
+        assert_eq!(list.next, 0x123);
     }
 
     #[test]

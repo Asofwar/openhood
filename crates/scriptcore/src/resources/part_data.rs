@@ -96,9 +96,9 @@ pub(crate) fn add(key: [u8; 16], preset: Option<Vec<u16>>) -> u32 {
 }
 
 pub(crate) fn remove(key: [u8; 16], id: u32) {
-    if is_user(key, id) {
-        user_presets::remove(managed_key(key), id);
-    }
+    // Validation of the part is independent of the ownership-query bit.
+    // Only an exact match in its separate user section can be removed.
+    let _ = with_presets(key, |_| user_presets::remove(managed_key(key), id));
 }
 
 pub(crate) fn text(key: [u8; 16], index: u32) -> *mut c_void {
