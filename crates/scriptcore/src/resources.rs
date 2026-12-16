@@ -239,16 +239,35 @@ pub(crate) fn steering_sides(flags: u32) -> Result<[f32; 4]> {
         .context("unresolved steering body extents")
 }
 
-/// Reads the installed CAS definitions once and returns the Steam Rect ABI bytes.
+/// The avoidance footprint and foot boundary use different columns of the
+/// same selected CAS row, and may resolve independently across packages.
 pub(crate) fn dynamic_avoidance_rect(flags: u32) -> [u8; 16] {
+    species_rect(
+        flags,
+        "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
+        DynamicAvoidanceDefinitions::sides,
+    )
+}
+
+pub(crate) fn foot_boundary_rect(flags: u32) -> [u8; 16] {
+    species_rect(
+        flags,
+        "RouteManager_GetFootBoundaryRectForAgeSpecies",
+        DynamicAvoidanceDefinitions::rect,
+    )
+}
+
+fn species_rect(
+    flags: u32,
+    name: &'static str,
+    get: fn(&DynamicAvoidanceDefinitions, u32) -> Option<[f32; 4]>,
+) -> [u8; 16] {
     let Some(resources) = XML_RESOURCES.get() else {
         return [0; 16];
     };
-    let Some(rect) = routing_dimensions(resources).and_then(|definitions| definitions.rect(flags))
+    let Some(rect) = routing_dimensions(resources).and_then(|definitions| get(definitions, flags))
     else {
-        crate::saved_native_reader::record_unimplemented(
-            "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
-        );
+        crate::saved_native_reader::record_unimplemented(name);
         return [0; 16];
     };
     let mut bytes = [0; 16];

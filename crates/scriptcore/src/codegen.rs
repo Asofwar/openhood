@@ -272,6 +272,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteManager", "RouteManager_GetFootBoundaryRectForAgeSpecies") => (AbiKind::Aggregate(16), &[Scalar("u32")], "NativeAggregate16(crate::resources::foot_boundary_rect(_arg0))"),
             ("ScriptCore.RouteManager", "RouteManager_SetRoutingDisplayOption") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::saved_native_reader::route_display::set(_arg0, _arg1);"),
             ("ScriptCore.RouteManager", "RouteManager_GetRoutingDisplayOption") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::route_display::get(_arg0)"),
             ("ScriptCore.Route", "Route_GetNumInterestPoints") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::with_route(_arg0, |r| r.interest_count()).unwrap_or(0)"),
@@ -5113,21 +5114,27 @@ mod tests {
     }
 
     #[test]
-    fn binds_dynamic_avoidance_rect_as_a_16_byte_value() {
-        let mut declaration = import(
-            0x0600_0001,
-            "Sims3Common.dll",
-            "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
-            "aggregate:16",
-        );
-        declaration["assembly"] = json!("ScriptCore");
-        declaration["class"] = json!("ScriptCore.RouteManager");
-        declaration["arguments"] = json!([{ "name": "flags", "kind": "u32" }]);
-        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
-        assert!(generated
-            .rust_source
-            .contains("NativeAggregate16(crate::resources::dynamic_avoidance_rect(_arg0))"));
-        assert!(!generated.rust_source.contains("record_unimplemented"));
+    fn binds_separate_species_rectangles_as_16_byte_values() {
+        for (entry, reader) in [
+            (
+                "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
+                "dynamic_avoidance_rect",
+            ),
+            (
+                "RouteManager_GetFootBoundaryRectForAgeSpecies",
+                "foot_boundary_rect",
+            ),
+        ] {
+            let mut declaration = import(0x0600_0001, "Sims3Common.dll", entry, "aggregate:16");
+            declaration["assembly"] = json!("ScriptCore");
+            declaration["class"] = json!("ScriptCore.RouteManager");
+            declaration["arguments"] = json!([{ "name": "flags", "kind": "u32" }]);
+            let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+            assert!(generated.rust_source.contains(&format!(
+                "NativeAggregate16(crate::resources::{reader}(_arg0))"
+            )));
+            assert!(!generated.rust_source.contains("record_unimplemented"));
+        }
     }
 
     #[test]
