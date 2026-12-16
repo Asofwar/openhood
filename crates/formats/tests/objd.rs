@@ -406,7 +406,7 @@ fn distinguishes_complate_texture_inputs() {
             .unwrap()
             .to_le_bytes(),
     );
-    material.extend(0u16.to_le_bytes());
+    material.extend(0x42u16.to_le_bytes()); // Binary Complate tag.
     material.extend(u32::try_from(4 + block.len()).unwrap().to_le_bytes());
     material.extend(u32::try_from(keys.len()).unwrap().to_le_bytes());
     material.extend(block);

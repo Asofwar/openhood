@@ -104,7 +104,7 @@ fn catalog_entry(objk: Tgi, diffuse: Tgi) -> Vec<u8> {
     let mut body = 1u32.to_le_bytes().to_vec();
     body.push(1);
     push(&mut body, &[10 + material.len() as u32 + 20]);
-    body.extend([0; 2]);
+    body.extend(0x42u16.to_le_bytes()); // Binary Complate tag.
     push(&mut body, &[4 + material.len() as u32, 20]);
     body.extend(material);
     push(&mut body, &[1]);
