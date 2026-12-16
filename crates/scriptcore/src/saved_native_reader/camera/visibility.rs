@@ -11,6 +11,8 @@ use crate::{
     saved_native_reader::{sight, y_rotation},
 };
 
+#[cfg(native_stubs)]
+mod picking;
 #[cfg(test)]
 mod tests;
 

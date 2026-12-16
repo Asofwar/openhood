@@ -20,7 +20,7 @@ pub(crate) fn set_front_door(lot: u64, owner: u64, mode: u32) -> bool {
     if !matches!(mode, 1 | 2) {
         return false;
     }
-    query("World_SetLotFrontDoorImpl", lot, |reader, package| {
+    let changed = query("World_SetLotFrontDoorImpl", lot, |reader, package| {
         if placement(reader, lot).is_none() {
             return Ok(false);
         }
@@ -42,7 +42,11 @@ pub(crate) fn set_front_door(lot: u64, owner: u64, mode: u32) -> bool {
         }
         reader.portal_edits.set_entrance(lot, state);
         Ok(true)
-    })
+    });
+    if changed {
+        crate::saved_native_reader::lot_state::modes::refresh_entrance();
+    }
+    changed
 }
 
 pub(crate) fn uses_point(lot: u64) -> bool {
@@ -67,12 +71,12 @@ pub(crate) fn set_point(lot: u64, enabled: bool, point: [f32; 3]) {
     if enabled && !point.into_iter().all(f32::is_finite) {
         return;
     }
-    query(
+    let changed = query(
         "World_LotSetEntranceByTargetPointImpl",
         lot,
         |reader, package| {
             let Some(frame) = placement(reader, lot) else {
-                return Ok(());
+                return Ok(false);
             };
             let mut state = reader.portal_edits.entrance(lot);
             if enabled {
@@ -86,9 +90,12 @@ pub(crate) fn set_point(lot: u64, enabled: bool, point: [f32; 3]) {
             })? {
                 reader.portal_edits.cache_entrance(lot, rebuilt);
             }
-            Ok(())
+            Ok(true)
         },
     );
+    if changed {
+        crate::saved_native_reader::lot_state::modes::refresh_entrance();
+    }
 }
 
 /// Use the adjusted portal's current start, including any shift along the

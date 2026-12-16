@@ -3767,6 +3767,13 @@ fn display_mode() -> Option<(i32, i32)> {
         .and_then(display_size)
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn scene_client_size() -> Option<[f32; 2]> {
+    let active = hud::display_area(&lock(&WINDOWS));
+    let [_, _, width, height] = active.or_else(|| display_mode().map(display_area))?;
+    (width > 0. && height > 0.).then_some([width, height])
+}
+
 /// Both main and scene windows span the display mode from the origin.
 #[allow(clippy::cast_precision_loss)]
 fn display_area((width, height): (i32, i32)) -> [f32; 4] {
