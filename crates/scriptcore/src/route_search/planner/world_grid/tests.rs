@@ -20,6 +20,19 @@ fn grid(width: u32, cells: Vec<[u8; 2]>) -> WorldGrid {
 }
 
 #[test]
+fn common_water_region_ignores_height_and_depth_but_requires_a_grid() {
+    let outside = [180., 0., -30.];
+    assert!(!WorldGrid::default().same_water_body(outside, outside));
+    let grid = grid(3, vec![[7, 1], [7, 2], [0, 1], [127, 0], [127, 1], [8, 1]]);
+    let from = [100., -20., -50.];
+    assert!(grid.same_water_body(from, [104., 31., -50.]));
+    assert!(!grid.same_water_body(from, [108., 0., -46.]));
+    assert!(grid.same_water_body([108., 0., -50.], outside));
+    assert!(grid.same_water_body([100., 0., -46.], [104., 0., -46.]));
+    assert!(!grid.same_water_body([100., 0., -46.], outside));
+}
+
+#[test]
 fn addresses_world_positions_before_testing_the_flat_index() {
     let grid = grid(
         3,

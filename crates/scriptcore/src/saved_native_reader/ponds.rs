@@ -149,6 +149,17 @@ pub(crate) fn sea_level() -> f32 {
     with_water(|world| world.sea_level().unwrap_or(pond_water::NO_WATER)).unwrap_or(0.)
 }
 
+pub(crate) fn same_water_body(a: [f32; 3], b: [f32; 3]) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    readers
+        .active
+        .as_ref()
+        .and_then(|r| r.routing.as_ref())
+        .is_some_and(|r| r.grid.same_water_body(a, b))
+}
+
 /// Runs a query against the mounted save's water.
 pub(crate) fn with_water<T>(query: impl FnOnce(&SavedWater<'_>) -> T) -> Option<T> {
     let package = crate::save_resource_scope::active_package().ok()?;

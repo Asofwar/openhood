@@ -281,6 +281,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ArePointsInSameBodyOfWater") => (Scalar("i8"), &[AbiKind::Aggregate(12), AbiKind::Aggregate(12)], "i8::from(crate::saved_native_reader::ponds::same_water_body(crate::native::read_vector3(_arg0.0), crate::native::read_vector3(_arg1.0)))"),
             ("ScriptCore.World", "World_ObjectSetOpacityTransition") => (Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::update_appearance(_arg0, Some(oh_world::native_objects::appearance::Command::OpacityTransition { start: _arg1, duration: _arg2, target: _arg3 }), \"World_ObjectSetOpacityTransition\");"),
             ("ScriptCore.World", "World_ObjectSetDoNotDrawModel") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::set_model_suppressed(_arg0, _arg1 as u8 != 0);"),
             ("ScriptCore.World", "World_ObjectSetCurrentLotFlag") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::set_model_current_lot(_arg0, _arg1 as u8 != 0);"),
@@ -3439,6 +3440,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                                 | ("ScriptCore.World", "World_HasFloorFeaturesWorldPosImpl", 0)
                                 | ("ScriptCore.World", "World_CanSeeObjectImpl", 0)
                                 | ("ScriptCore.World", "World_GetPondAtPoint", 1)
+                                | ("ScriptCore.World", "World_ArePointsInSameBodyOfWater", 0 | 1)
                                 | ("ScriptCore.World", "World_TreesWithinRadialRangeImpl", 1)
                                 | ("ScriptCore.World", "World_FindGoodLocation", 1)
                                 | ("ScriptCore.World", "World_HasAnyRoofOrFloorAbovePosImpl", 0)

@@ -83,6 +83,13 @@ impl WorldGrid {
         self.record(cell)[0]
     }
 
+    /// The script asks for equal region bytes, including zero and the
+    /// shore marker. An absent grid cannot answer a comparison.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn same_water_body(&self, [x, _, z]: [f32; 3], [u, _, v]: [f32; 3]) -> bool {
+        !self.cells.is_empty() && self.region(self.cell([x, z])) == self.region(self.cell([u, v]))
+    }
+
     /// Number of cells visited when the region was filled.
     pub(crate) fn region_size(&self, region: u8) -> u32 {
         self.sizes.get(region as usize).copied().unwrap_or_default()
