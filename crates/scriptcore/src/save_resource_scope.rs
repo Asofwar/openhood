@@ -525,8 +525,7 @@ pub(crate) fn delete_photo(key: &Tgi) -> bool {
 
 /// Publish the complete image atomically in the world that requested it.
 #[cfg(native_stubs)]
-pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, bytes: Vec<u8>) -> Result<Tgi> {
-    let data = Arc::from(bytes);
+pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, mut bytes: Vec<u8>) -> Result<Tgi> {
     let mut mounted = SAVED_WORLD
         .lock()
         .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
@@ -536,11 +535,18 @@ pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, bytes: Vec<u8>) ->
         .context("photo capture world was unloaded")?;
     while world.entries.contains_key(&key)
         || world.photos.contains_key(&key)
+        || world.imported.contains_key(&key)
         || crate::resources::installed_resource_exists(&key) == Some(true)
     {
         key.instance = key.instance.wrapping_add(1);
     }
-    world.photos.insert(key, Resource::Bytes(data));
+    if crate::sculpture::is_sculpture(&key) {
+        ensure!(
+            crate::sculpture::identify(&mut bytes, key),
+            "invalid sculpture resource"
+        );
+    }
+    world.photos.insert(key, Resource::Bytes(Arc::from(bytes)));
     Ok(key)
 }
 

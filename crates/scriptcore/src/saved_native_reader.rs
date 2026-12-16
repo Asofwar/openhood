@@ -423,6 +423,8 @@ pub(crate) mod road_places;
 pub(crate) mod route_candidates;
 #[cfg(native_stubs)]
 pub(crate) mod scene_entry;
+#[cfg(native_stubs)]
+pub(crate) mod scene_media;
 #[cfg(any(native_stubs, test))]
 mod shape_rays;
 #[cfg(native_stubs)]
@@ -2083,6 +2085,11 @@ pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame:
     })?;
     nodes.sort_by_key(|node| objects.iter().position(|&guid| guid == node.guid));
     Some(nodes)
+}
+
+#[cfg(native_stubs)]
+pub(super) fn sculpture_pose(owner: u64) -> Option<crate::sim_frame::publish::Node> {
+    sim_nodes(|_, guid| (owner == guid).then_some((0, None)))?.pop()
 }
 
 #[cfg(native_stubs)]
