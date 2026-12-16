@@ -272,6 +272,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Route", "Route_Clone") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::create_routes::copy(_arg0, true)"),
+            ("ScriptCore.Route", "Route_CreateRouteWithSameGoal") => (Scalar("u32"), &[Scalar("u32")], "crate::saved_native_reader::create_routes::copy(_arg0, false)"),
+            ("ScriptCore.Route", "Route_ClearRoutePaths") => (Void, &[Scalar("u32")], "let _ = crate::saved_native_reader::with_route(_arg0, |r| r.clear_paths());"),
             ("ScriptCore.Route", "Route_AddObjectToIgnoreForRouteEndTurn") => (Void, &[Scalar("u32"), Scalar("u64")], "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.add_end_turn_ignore(_arg1));"),
             ("ScriptCore.Route", "Route_ClearObjectToIgnoreForRouteEndTurn") => (Void, &[Scalar("u32")], "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.clear_end_turn_ignore());"),
             ("ScriptCore.Route", "Route_RemoveObjectToIgnoreForRoute") => (Void, &[Scalar("u32"), Scalar("u64")], "let _ = crate::saved_native_reader::with_route(_arg0, |route| route.remove_ignored_object(_arg1, false));"),

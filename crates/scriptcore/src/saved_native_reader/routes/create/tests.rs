@@ -28,6 +28,29 @@ fn lot(id: u64) -> DestinationShape {
 }
 
 #[test]
+fn copying_owns_separate_goal_lists_even_if_the_original_slot_is_reused() {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _world = mount(vec![]);
+    assert_eq!(copy(0x2500_0001, true), 0);
+    let first = create(8, 9);
+    assert!(add(first, 10, 1., Some(None), lot(20)));
+    let second = copy(first, false);
+    let third = copy(second, true);
+    assert_eq!(goal(first), goal(second));
+    assert_eq!(goal(first), goal(third));
+    clear(second);
+    assert!(goal(second).destinations.is_empty());
+    release_object(first, 0x25);
+    assert_eq!(copy(first, true), 0);
+    let reused = create(11, 9);
+    clear(reused);
+    assert_eq!(goal(third).destinations[0].shape, lot(20));
+    assert!(goal(reused).destinations.is_empty());
+}
+
+#[test]
 fn script_slots_are_reused_without_becoming_save_ordinals_or_reviving_handles() {
     let _fixture = TEST_WORLD
         .lock()

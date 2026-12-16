@@ -14,6 +14,29 @@ pub(crate) fn create(follower: u64, path_type: u32) -> u32 {
     if follower == 0 {
         return 0;
     }
+    register(|_, _| Some((SavedRoute::create(follower, path_type), None)))
+}
+
+pub(crate) fn copy(handle: u32, include_paths: bool) -> u32 {
+    register(|reader, slot| {
+        let &source = reader.object_handles.get(&handle)?;
+        let SavedPayload::Route(route) = reader.payloads.get(source)?.as_ref()? else {
+            return None;
+        };
+        let route = route.try_borrow().ok()?;
+        let location = route
+            .goal_ordinal()
+            .and_then(|key| reader.routes.goal_locations.borrow().get(&key).cloned());
+        Some((route.duplicate(slot, include_paths), location))
+    })
+}
+
+type Registration = (
+    SavedRoute,
+    Option<crate::route_search::goal_adjustment::GoalLocation>,
+);
+
+fn register(build: impl FnOnce(&Reader, usize) -> Option<Registration>) -> u32 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
@@ -31,19 +54,33 @@ pub(crate) fn create(follower: u64, path_type: u32) -> u32 {
     else {
         return 0;
     };
-    let payload = SavedPayload::Route(Box::new(SavedRoute::create(follower, path_type)).into());
+    let slot = reader
+        .routes
+        .free_route_slots
+        .last()
+        .copied()
+        .unwrap_or(reader.payloads.len());
+    let Some((route, location)) = build(reader, slot) else {
+        return 0;
+    };
+    let payload = SavedPayload::Route(Box::new(route).into());
     let handle = (payload
         .handle_tag()
         .expect("a route has a public handle tag")
         << 24)
         | id;
-    let slot = if let Some(slot) = reader.routes.free_route_slots.pop() {
+    if reader.routes.free_route_slots.pop().is_some() {
         reader.payloads[slot] = Some(payload);
-        slot
     } else {
         reader.payloads.push(Some(payload));
-        reader.payloads.len() - 1
-    };
+    }
+    if let Some(location) = location {
+        reader
+            .routes
+            .goal_locations
+            .get_mut()
+            .insert(slot, location);
+    }
     reader.object_handles.insert(handle, slot);
     *last_object_slot = id;
     handle

@@ -46,7 +46,7 @@ impl Route {
 }
 
 /// Route filter record version 5.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filter {
     /// Primary and secondary option banks, followed by the follower's lock key.
     pub leading_objects: [u64; 3],
