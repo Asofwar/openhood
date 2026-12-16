@@ -576,6 +576,19 @@ pub(super) unsafe fn write_routing_motion(
     1
 }
 
+/// In the supported release this query always copies the input point
+/// to the caller and reports that no displacement was necessary.
+/// The output, when present, is a writable managed Vector3.
+pub(super) unsafe fn place_destination_point(
+    input: [u8; 12],
+    output: *mut core::ffi::c_void,
+) -> i8 {
+    if !output.is_null() {
+        unsafe { output.cast::<[u8; 12]>().write_unaligned(input) };
+    }
+    0
+}
+
 /// `Route_GetDestPoint` returns true for a valid subpath and writes its
 /// endpoint if the output pointer is non-null. An unknown route or a route
 /// without a valid subpath returns false and leaves the output untouched.
@@ -729,6 +742,16 @@ pub(super) fn check_mounted_route_samples(handle: u32, alias: u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn destination_placement_copies_all_lanes_even_when_unchanged() {
+        let input = super::write_vector3([-0., 3., f32::from_bits(0x7fc0_1122)]);
+        let mut bytes = [0x55u8; 14];
+        let changed =
+            unsafe { super::place_destination_point(input, bytes[1..].as_mut_ptr().cast()) };
+        assert_eq!(changed, 0);
+        assert_eq!(&bytes[1..13], &input);
+        assert_eq!([bytes[0], bytes[13]], [0x55; 2]);
+    }
     use super::{model_name_hash, steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
     use std::os::windows::ffi::OsStrExt;
 
