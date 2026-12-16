@@ -59,7 +59,7 @@ pub(in crate::saved_native_reader) fn flat(
 }
 
 #[cfg(native_stubs)]
-fn mounted_limit() -> Result<f32, Unsupported> {
+pub(in crate::saved_native_reader) fn mounted_limit() -> Result<f32, Unsupported> {
     use crate::{clouds, resources, save_resource_scope};
 
     let key = oh_dbpf::Tgi {

@@ -165,7 +165,7 @@ struct ProbeCache {
     limit: OnceCell<Result<Option<f32>, Unsupported>>,
 }
 
-fn model_bounds(
+pub(in crate::saved_native_reader) fn model_bounds(
     reader: &Reader,
     subject: &NativeObjectState,
 ) -> Result<Option<slope::Bounds>, Unsupported> {

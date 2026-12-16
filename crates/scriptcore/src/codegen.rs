@@ -662,6 +662,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_IsSimOnHill") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::lot_queries::on_hill(_arg0))"),
+            ("ScriptCore.World", "World_IsSimRoutableImpl") => (Scalar("i8"), &[Scalar("f32"), Scalar("f32")], "i8::from(crate::saved_native_reader::lot_queries::sim_routable(_arg0, _arg1))"),
+            ("ScriptCore.World", "World_FindNearbyPointToSwimTo") => (Scalar("i8"), &[AbiKind::Aggregate(12), Scalar("f32"), Scalar("f32"), Pointer], "unsafe { crate::native::nearby_swim(_arg0.0, _arg1, _arg2, _arg3) }"),
             ("ScriptCore.World", "World_SetUnchartedLot") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::lot_state::set_uncharted(_arg0, _arg1)"),
             ("ScriptCore.World", "World_GetNearestSwimmingPoint") => (Scalar("i8"), &[AbiKind::Aggregate(12), Pointer, Pointer], "unsafe { crate::native::nearest_swim(_arg0.0, _arg1, _arg2) }"),
             ("ScriptCore.SACS", "SACS_SetRigImpl") => (Scalar("i32"), &[AbiKind::Aggregate(8), AbiKind::Aggregate(16)], "crate::saved_native_reader::slot_links::set_rig(u64::from_le_bytes(_arg0.0), crate::resources::managed_key(_arg1.0))"),

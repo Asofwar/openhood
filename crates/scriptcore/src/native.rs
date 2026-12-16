@@ -589,6 +589,26 @@ pub(super) unsafe fn place_destination_point(
     0
 }
 
+pub(super) unsafe fn nearby_swim(
+    start: [u8; 12],
+    distance: f32,
+    minimum: f32,
+    out: *mut core::ffi::c_void,
+) -> i8 {
+    let Some(p) = crate::saved_native_reader::lot_queries::nearby_swim(
+        read_vector3(start),
+        distance,
+        minimum,
+    ) else {
+        return 0;
+    };
+    if !out.is_null() {
+        // SAFETY: The import supplies writable storage for one Vector3.
+        unsafe { out.cast::<[f32; 3]>().write_unaligned(p) }
+    }
+    1
+}
+
 pub(super) unsafe fn nearest_swim(
     start: [u8; 12],
     land: *mut core::ffi::c_void,

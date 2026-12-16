@@ -9,7 +9,7 @@ mod lot;
 #[cfg(native_stubs)]
 mod lot_mounted;
 #[cfg(native_stubs)]
-mod mounted;
+pub(super) mod mounted;
 mod platform;
 #[cfg(native_stubs)]
 mod subject;
