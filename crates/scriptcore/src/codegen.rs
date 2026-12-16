@@ -285,6 +285,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            // The retail editor save methods have no output apart from cleared keys. User outfits use a separate writer.
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSavePartPresetImpl") => (Void, &[Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString, AbiKind::WideString], "{}"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSaveCompoundBlendImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), Scalar("u32"), AbiKind::WideString], "NativeAggregate16([0; 16])"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSaveOutfitImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), AbiKind::WideString, Scalar("i8"), Scalar("u64")], "NativeAggregate16([0; 16])"),
             // The 1.67.2 skin preset writer always clears the returned key without storing a resource.
             ("ScriptCore.CASUtils", "CASUtils_GetSkinTonePresetImpl") => (AbiKind::Aggregate(48), &[AbiKind::Aggregate(16)], "NativeAggregate48(crate::resources::skin::preset(_arg0.0))"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSaveSkinTonePresetImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), AbiKind::WideString], "NativeAggregate16([0; 16])"),
@@ -3605,6 +3609,27 @@ mod tests {
                 "f32",
                 &["u64"],
                 "0.0_f32",
+            ),
+            (
+                "CASUtils",
+                "CASUtils_SimBuilderSavePartPresetImpl",
+                "void",
+                &["u32", "aggregate:16", "wstr", "wstr"],
+                "{}",
+            ),
+            (
+                "CASUtils",
+                "CASUtils_SimBuilderSaveCompoundBlendImpl",
+                "aggregate:16",
+                &["u32", "u32", "wstr"],
+                "NativeAggregate16([0; 16])",
+            ),
+            (
+                "CASUtils",
+                "CASUtils_SimBuilderSaveOutfitImpl",
+                "aggregate:16",
+                &["u32", "wstr", "i8", "u64"],
+                "NativeAggregate16([0; 16])",
             ),
         ] {
             let mut row = import(0x0600_0001, "Sims3Common", entry, result);
