@@ -721,6 +721,60 @@ fn placed_catalog_fields(
     flags_offset
 }
 
+#[test]
+fn slot_mask_follows_the_versioned_catalog_tail() {
+    for (version, size) in [
+        (0x16, 4),
+        (0x17, 16),
+        (0x18, 28),
+        (0x19, 32),
+        (0x1a, 32),
+        (0x1b, 36),
+        (0x1c, 36),
+        (0x1d, 40),
+        (0x1e, 44),
+        (0x1f, 60),
+        (0x20, 64),
+        (0x21, 72),
+    ] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        placed_catalog_fields(&mut body, version, 0, 2);
+        if version < 0x1c {
+            body.truncate(body.len() - 8);
+        }
+        let mut tail = vec![0xa5; size];
+        if version >= 0x18 {
+            let count = match version {
+                0x21 => 28,
+                0x20 => 20,
+                _ => 16,
+            };
+            tail[count..count + 4].copy_from_slice(&2u32.to_le_bytes());
+        }
+        body.extend(tail);
+        let prefix = keyed_resource(version, body.clone(), &[OBJK]);
+        assert!(objd::parse(&prefix).is_ok());
+        assert!(objd::slot_placement_flags(&prefix).is_err());
+        body.extend(0x0200_0048u32.to_le_bytes());
+        body.extend(0xdead_beefu32.to_le_bytes());
+        assert_eq!(
+            objd::slot_placement_flags(&keyed_resource(version, body, &[OBJK])).unwrap(),
+            0x0200_0048,
+            "version {version:x}"
+        );
+    }
+}
+
+#[test]
+fn slot_mask_cannot_walk_a_bad_shell_count_into_the_key_table() {
+    let mut body = 0u32.to_le_bytes().to_vec();
+    placed_catalog_fields(&mut body, 0x21, 0, 1);
+    body.extend([0; 28]);
+    body.extend(u32::MAX.to_le_bytes());
+    let bytes = keyed_resource(0x21, body, &[OBJK]);
+    assert!(objd::slot_placement_flags(&bytes).is_err());
+}
+
 fn keyed_resource(version: u32, body: Vec<u8>, keys: &[Tgi]) -> Vec<u8> {
     let keys = key_list(keys);
     let mut bytes = version.to_le_bytes().to_vec();

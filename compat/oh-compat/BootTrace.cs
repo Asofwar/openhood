@@ -23,6 +23,8 @@ namespace OpenHood.Compat
         private static readonly LookupSavedProxy savedProxyLookup = FindSavedProxy;
         private static readonly LookupSavedQuery savedQueryLookup = FindSavedQuery;
         private static readonly LookupSavedQueryCount savedQueryCountLookup = CountSavedQuery;
+        private static readonly SlotPlacementLookup slotPlacementLookup = CheckSlotPlacement;
+        private static Func<ulong, ulong, uint, uint> handToolPlacement;
         private static readonly CreateObjectProxy createObjectProxy = CreateSavedObjectProxy;
         private static readonly RemoveObjectProxy removeObjectProxy = RemoveSavedObjectProxy;
         private static readonly UTF8Encoding objectClassEncoding = new UTF8Encoding(false, true);
@@ -99,6 +101,9 @@ namespace OpenHood.Compat
             out int status);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int SlotPlacementLookup(ulong child, ulong owner, uint name, out uint result);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int CreateObjectProxy(ulong guid, IntPtr classBytes, UIntPtr classLength);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -135,6 +140,9 @@ namespace OpenHood.Compat
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_query_count_lookup", ExactSpelling = true)]
         private static extern int EnableSavedQueryCountLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_slot_placement", ExactSpelling = true)]
+        private static extern int EnableSlotPlacement(IntPtr callback);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_object_create_enable", ExactSpelling = true)]
         private static extern int EnableObjectFactory(IntPtr create, IntPtr remove);
@@ -477,6 +485,16 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the saved query lookup.");
             if (EnableSavedQueryCountLookup(Marshal.GetFunctionPointerForDelegate(savedQueryCountLookup)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved query count lookup.");
+            var worldType = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true);
+            var placement = worldType.GetMethod("HandToolAllowPlacementInSlot",
+                BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly | BindingFlags.ExactBinding,
+                null, new[] { typeof(ulong), typeof(ulong), typeof(uint) }, null);
+            if (placement == null || placement.ReturnType != typeof(uint))
+                throw new MissingMethodException(worldType.FullName, "HandToolAllowPlacementInSlot");
+            handToolPlacement = (Func<ulong, ulong, uint, uint>)Delegate.CreateDelegate(
+                typeof(Func<ulong, ulong, uint, uint>), placement);
+            if (EnableSlotPlacement(Marshal.GetFunctionPointerForDelegate(slotPlacementLookup)) != 1)
+                throw new InvalidOperationException("Unable to initialize the slot placement callback.");
             RouteLockBridge.EnableCallbacks();
             if (EnableObjectFactory(Marshal.GetFunctionPointerForDelegate(createObjectProxy),
                 Marshal.GetFunctionPointerForDelegate(removeObjectProxy)) != 1)
@@ -1787,6 +1805,24 @@ namespace OpenHood.Compat
             catch (Exception error)
             {
                 Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                return 0;
+            }
+        }
+
+        private static int CheckSlotPlacement(ulong child, ulong owner, uint name, out uint result)
+        {
+            result = 0;
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            try
+            {
+                result = handToolPlacement(child, owner, name);
+                return 1;
+            }
+            catch (Exception error)
+            {
+                // Never unwind through a native callback.
+                if (scope != null)
+                    Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
                 return 0;
             }
         }

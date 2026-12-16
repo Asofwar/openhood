@@ -71,6 +71,22 @@ pub(super) fn release_objects(handle: u32) -> bool {
         .is_some_and(|(_, release)| release(handle) == 1)
 }
 
+type SlotPlacement = extern "system" fn(u64, u64, u32, *mut u32) -> i32;
+static SLOT_PLACEMENT: OnceLock<SlotPlacement> = OnceLock::new();
+
+/// Register the original world's containment decision for the saved world.
+#[no_mangle]
+pub extern "system" fn oh_save_enable_slot_placement(callback: Option<SlotPlacement>) -> i32 {
+    i32::from(callback.is_some_and(|f| SLOT_PLACEMENT.set(f).is_ok()))
+}
+
+/// Callers must drop the world lock before invoking managed placement handlers.
+pub(crate) fn slot_placement(child: u64, parent: u64, name: u32) -> Option<u32> {
+    let mut result = 0;
+    let callback = SLOT_PLACEMENT.get()?;
+    (callback(child, parent, name, &mut result) == 1).then_some(result)
+}
+
 /// Registers the managed callback that issues staged proxy transfer tokens.
 #[no_mangle]
 pub extern "system" fn oh_save_enable_proxy_lookup(callback: Option<ProxyLookup>) -> i32 {

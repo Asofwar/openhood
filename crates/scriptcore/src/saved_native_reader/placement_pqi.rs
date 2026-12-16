@@ -38,7 +38,7 @@ fn local_angle(rotation: [f32; 4], heading: f32) -> f32 {
     signed_angle(once([0., 0., 1., 0.]), once(normalize([x, 0., z, 0.]))) - heading
 }
 
-fn place(
+pub(super) fn place(
     reader: &Reader,
     package: &oh_dbpf::Package,
     object: &NativeObjectState,

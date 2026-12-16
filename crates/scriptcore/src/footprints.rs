@@ -259,6 +259,24 @@ impl FootprintState {
         })
     }
 
+    /// Neighboring slots use all active placement polygons. Height is
+    /// checked at the two origins before iterating either component.
+    #[cfg(native_stubs)]
+    pub(crate) fn slot_obstacles(&self) -> impl Iterator<Item = &AreaShape> {
+        const ACTIVE: u32 = AREA_ENABLED | 1;
+        self.lists.iter().flat_map(|list| {
+            list.shapes
+                .iter()
+                .zip(&list.states)
+                .filter_map(|(shape, flags)| {
+                    (flags & ACTIVE == ACTIVE
+                        && shape.intersection & 4 == 0
+                        && !shape.points.is_empty())
+                    .then_some(shape)
+                })
+        })
+    }
+
     /// Both lists are queried with all required bits in their current flags.
     /// The signed floor offset belongs to the area.
     pub(crate) fn placement_outlines(

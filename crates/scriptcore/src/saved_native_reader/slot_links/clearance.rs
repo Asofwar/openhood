@@ -1,0 +1,269 @@
+//! Sibling clearance first compares world boxes, then tests placement
+//! outlines in the stationary sibling's own horizontal coordinates.
+
+use super::{
+    super::{footprints::ObjectFootprint, map_tag, placement_pqi, Reader},
+    attach::Joint,
+};
+use crate::{
+    footprints::{self, FootprintState},
+    route_search::planner::world_grid::{bounds, overlap},
+};
+use anyhow::{anyhow, ensure, Context, Result};
+use oh_formats::lot::SlotTable;
+use oh_world::native_objects::{
+    rotate_vector, slot_rotation, NativeObjectState, NativeParent, NativeTransform, NativeWorldPose,
+};
+use std::borrow::Cow;
+
+type Point = [f32; 3];
+
+struct Candidate {
+    matrix: [[f32; 4]; 3],
+    offset: Option<NativeTransform>,
+}
+
+impl Candidate {
+    fn new(
+        reader: &Reader,
+        link: NativeParent,
+        offset: Option<NativeTransform>,
+        table: &SlotTable,
+    ) -> Result<Self> {
+        let owner = reader
+            .world
+            .world_pose(link.guid)
+            .context("missing slot owner frame")?;
+        let row = table
+            .attachment_slot(link.slot_hash)?
+            .context("missing slot frame")?;
+        let frame = if row.bone_hash == 0 {
+            row.matrix
+        } else {
+            Joint::new(reader, link, row.bone_hash)
+                .context("missing animated slot")?
+                .frame(reader)?
+        };
+        let matrix = owner.transform_affine(frame);
+        ensure!(
+            matrix.iter().flatten().all(|x| x.is_finite()),
+            "invalid world slot frame"
+        );
+        Ok(Self { matrix, offset })
+    }
+    fn point(&self, mut p: Point) -> Point {
+        if let Some(local) = self.offset {
+            let v = rotate_vector(local.rotation, p);
+            p = std::array::from_fn(|i| v[i] + local.position[i]);
+        }
+        self.matrix
+            .map(|[x, y, z, t]| p[0] * x + p[1] * y + p[2] * z + t)
+    }
+    fn axis(&self, i: usize) -> Point {
+        let mut axis = [0.; 3];
+        axis[i] = 1.;
+        let v = self
+            .offset
+            .map_or(axis, |x| rotate_vector(x.rotation, axis));
+        self.matrix
+            .map(|[x, y, z, _]| v[0] * x + v[1] * y + v[2] * z)
+    }
+}
+
+// A sibling may itself be in an animated/scaled hierarchy.
+fn relative(pose: NativeWorldPose, world: Point) -> Result<[f32; 2]> {
+    let cross = |[x, y, z]: Point, [a, b, c]: Point| [y * c - z * b, z * a - x * c, x * b - y * a];
+    let dot = |[x, y, z]: Point, [a, b, c]: Point| x * a + y * b + z * c;
+    let x = cross(pose.up, pose.z_axis());
+    let z = cross(pose.x_axis(), pose.up);
+    let det = dot(x, pose.x_axis());
+    ensure!(det != 0. && det.is_finite(), "singular sibling transform");
+    let delta = std::array::from_fn(|i| world[i] - pose.position[i]);
+    Ok([dot(x, delta) / det, dot(z, delta) / det])
+}
+
+fn footprint(reader: &Reader, id: u64) -> Result<Cow<'_, FootprintState>> {
+    let resolved = match reader.footprints.get(&id) {
+        Some(ObjectFootprint::Loaded(state)) => return Ok(Cow::Borrowed(state)),
+        Some(ObjectFootprint::Created(keys, _)) => footprints::load_created(*keys)?,
+        Some(ObjectFootprint::Saved(state)) => footprints::load(state.clone())?,
+        _ => None,
+    };
+    Ok(Cow::Owned(
+        resolved.context("unreadable sibling footprint")?,
+    ))
+}
+
+fn local_bounds(reader: &Reader, object: &NativeObjectState) -> Result<Option<map_tag::Bounds>> {
+    if object.spatial.model {
+        return map_tag::local_bounds(reader, object).map(Some);
+    }
+    if object.spatial.tree {
+        let tree = reader
+            .tree_bounds
+            .get(&object.guid)
+            .and_then(|group| group.local_bounds());
+        return tree.context("missing tree group bounds").map(Some);
+    }
+    Ok(None)
+}
+
+fn boxes_overlap([a, b]: map_tag::Bounds, [c, d]: map_tag::Bounds) -> bool {
+    (0..3).all(|i| b[i] >= c[i] && d[i] >= a[i])
+}
+
+fn polygons_intersect(
+    frame: &Candidate,
+    other_pose: NativeWorldPose,
+    a: &FootprintState,
+    b: &FootprintState,
+) -> Result<bool> {
+    for shape in a.slot_obstacles() {
+        let moved = shape
+            .points
+            .iter()
+            .map(|&[x, z]| relative(other_pose, frame.point([x, 0., z])))
+            .collect::<Result<Vec<_>>>()?;
+        let Some(limits) = bounds(&moved) else {
+            continue;
+        };
+        if b.slot_obstacles()
+            .any(|other| overlap(&moved, limits, &other.points, other.bounds))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn intersects(
+    reader: &Reader,
+    subject: &NativeObjectState,
+    link: NativeParent,
+    offset: Option<NativeTransform>,
+    table: &SlotTable,
+) -> Result<bool> {
+    let world = &reader.world;
+    let mut siblings = table
+        .containment
+        .iter()
+        .filter(|s| s.name_hash != link.slot_hash)
+        .filter_map(|s| world.slot_occupant(link.guid, s.name_hash))
+        .filter(|&id| id != subject.guid)
+        .peekable();
+    if siblings.peek().is_none() {
+        return Ok(false);
+    }
+    let Some(model) = local_bounds(reader, subject)? else {
+        return Ok(false);
+    };
+    let candidate = Candidate::new(reader, link, offset, table)?;
+    let height = candidate.point([0.; 3])[1];
+    let moved = map_tag::transformed(model, |p| candidate.point(p));
+    for id in siblings {
+        let other = world
+            .handle_for_guid(id)
+            .and_then(|h| world.get(h))
+            .context("unresolved slot occupant")?;
+        if other.transform.is_none() {
+            continue;
+        }
+        let pose = world.world_pose(id).context("missing sibling pose")?;
+        if (pose.position[1] - height).abs() >= 0.05 {
+            continue;
+        }
+        let Some(bounds) = local_bounds(reader, other)? else {
+            continue;
+        };
+        if !boxes_overlap(
+            moved,
+            map_tag::transformed(bounds, |p| pose.transform_point(p)),
+        ) {
+            continue;
+        }
+        if !subject.spatial.footprint || !other.spatial.footprint {
+            return Ok(true);
+        }
+        let a = footprint(reader, subject.guid)?;
+        let b = footprint(reader, id)?;
+        if polygons_intersect(&candidate, pose, &a, &b)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn lot(
+    reader: &Reader,
+    subject: &NativeObjectState,
+    link: NativeParent,
+    offset: Option<NativeTransform>,
+    table: &SlotTable,
+    ignore_ancestors: bool,
+) -> Result<i32> {
+    use crate::road_network::RoadPlace;
+    let frame = Candidate::new(reader, link, offset, table)?;
+    let pose = RoadPlace {
+        position: frame.point([0.; 3]),
+        rotation: slot_rotation(frame.axis(0), frame.axis(1), frame.axis(2)),
+    };
+    let mut ignored = vec![link.guid, subject.guid];
+    let mut i = 0;
+    while i < ignored.len() {
+        let parent = ignored[i];
+        for child in reader.world.children(parent) {
+            if !ignored.contains(&child.guid) {
+                ignored.push(child.guid)
+            }
+        }
+        i += 1;
+    }
+    if ignore_ancestors {
+        let mut node = link.guid;
+        while let Some(parent) = reader
+            .world
+            .handle_for_guid(node)
+            .and_then(|h| reader.world.get(h)?.transform?.parent)
+        {
+            if ignored.contains(&parent.guid) {
+                break;
+            }
+            node = parent.guid;
+            ignored.push(node);
+        }
+    }
+    let package =
+        crate::save_resource_scope::active_package()?.context("missing lot for slot placement")?;
+    let allowed = placement_pqi::place(reader, &package, subject, 0, &ignored, pose)
+        .map_err(|_| anyhow!("unresolved lot placement"))?;
+    Ok(if allowed { 0 } else { 12 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounds_may_touch_but_must_meet_on_all_three_axes() {
+        let cube = [[0.; 3], [1.; 3]];
+        assert!(boxes_overlap(cube, [[1.; 3], [2.; 3]]));
+        for i in 0..3 {
+            let mut lower = [0.; 3];
+            lower[i] = 1.001;
+            assert!(!boxes_overlap(cube, [lower, [2.; 3]]));
+        }
+    }
+    #[test]
+    fn local_offset_precedes_the_parent_frame() {
+        let frame = Candidate {
+            matrix: [[0., 0., 1., 2.], [0., 1., 0., 4.], [-1., 0., 0., 6.]],
+            offset: Some(NativeTransform {
+                position: [1., 2., 3.],
+                rotation: [0., 1., 0., 0.],
+                parent: None,
+            }),
+        };
+        assert_eq!(frame.point([0.; 3]), [5., 6., 5.]);
+        assert_eq!(frame.point([1., 2., 3.]), [2., 8., 6.]);
+        assert_eq!(frame.axis(0), [0., 0., 1.]);
+    }
+}

@@ -253,6 +253,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            // Containment queries leave the occupancy and animation flags alone.
+            ("ScriptCore.Slots", "Slots_CanAttachToSlotImpl") => (Scalar("i32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u8"), Scalar("u8")], "crate::slots::can_attach(_arg0, _arg1, _arg2, None)"),
+            ("ScriptCore.Slots", "Slots_CanAttachToSlotWithOffsetImpl") => (Scalar("i32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u8"), Scalar("u8"), Pointer, Pointer, Scalar("f32")], "unsafe { crate::slots::can_attach_with_offset(_arg0, _arg1, _arg2, [_arg5, _arg6], _arg7) }"),
             ("ScriptCore.Slots", "Slots_AttachToBoneWithOffsetImpl") => (Scalar("i32"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u8"), Scalar("u8"), Pointer, Pointer, Scalar("f32")], "unsafe { crate::slots::attach_to_bone_with_offset(_arg0, _arg1, _arg2, [_arg3, _arg4], [_arg5, _arg6], _arg7) }"),
             ("ScriptCore.Slots", "Slots_GetParentSlotImpl") => (Scalar("u32"), &[Scalar("u64"), Pointer], "unsafe { crate::slots::parent_slot(_arg0, _arg1) }"),
             // Steam 1.67.2 terminates these calls at the entry point. The signature still matters.

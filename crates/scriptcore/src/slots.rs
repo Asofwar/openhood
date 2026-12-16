@@ -17,7 +17,7 @@ use oh_world::native_objects::{
 
 use crate::{resources, save_resource_scope, saved_native_reader};
 
-pub(super) use saved_native_reader::slot_links::attach_to_slot;
+pub(super) use saved_native_reader::slot_links::{attach_to_slot, can_attach};
 
 /// The host stores the direct-bone discriminator in a single byte. A
 /// missing child does not write through the caller's pointer.
@@ -78,6 +78,27 @@ pub(super) unsafe fn attach_to_bone_with_offset(
         return 2;
     };
     saved_native_reader::slot_links::attach_bone(child, local, force != 0)
+}
+
+/// A query never acquires the slot or resets the parent's pose.
+pub(super) unsafe fn can_attach_with_offset(
+    child: u64,
+    parent: u64,
+    name: u32,
+    coords: [*const c_void; 2],
+    radians: f32,
+) -> i32 {
+    let link = NativeParent {
+        guid: parent,
+        slot_hash: name,
+        flags: [0, 0],
+    };
+    // SAFETY: these are the two Vector3 references borrowed by the import.
+    let Ok(offset) = (unsafe { read_offset(coords, radians, link) }) else {
+        saved_native_reader::record_unimplemented("Slots_CanAttachToSlotWithOffsetImpl");
+        return 2;
+    };
+    can_attach(child, parent, name, Some(offset))
 }
 
 pub(super) enum SlotCategory {
@@ -498,6 +519,20 @@ mod tests {
         let owner = stage(Some(Some(key)))?;
         let other = stage(None)?;
         let empty = stage(Some(None))?;
+        assert_eq!(can_attach(0, 0, 7, None), 1001);
+        assert_eq!(can_attach(rider, 0, 7, None), 1002);
+        assert_eq!(can_attach(rider, other, 7, None), 3);
+        assert_eq!(can_attach(rider, empty, 7, None), 4);
+        assert_eq!(can_attach(rider, owner, 8, None), 4);
+        // The fixture has no catalog mask. Even the zero offset query
+        // must check it without attaching the rider.
+        let zero = [0.0f32; 3];
+        let xyz = zero.as_ptr().cast();
+        assert_eq!(
+            unsafe { can_attach_with_offset(rider, owner, 7, [xyz, xyz], 0.) },
+            11
+        );
+        assert_eq!(parent_id(rider), 0);
         assert_eq!(attach_to_slot(0, 0, 7, 1, 0), 1001);
         assert_eq!(attach_to_slot(rider, 0, 7, 1, 0), 1002);
         assert_eq!(attach_to_slot(rider, other, 7, 1, 0), 3);
@@ -511,6 +546,7 @@ mod tests {
         assert_eq!(attach_to_slot(rider, owner, 8, 1, 0), 4);
         assert_eq!(enable_slot(owner, 7, 0), 1);
         assert_eq!(attach_to_slot(rider, owner, 7, 1, 0), 4);
+        assert_eq!(can_attach(rider, owner, 7, None), 4);
         assert_eq!(enable_slot(owner, 7, 1), 1);
         assert_eq!(attach_to_slot(rider, owner, 7, 1, 0), 0);
         assert_eq!(parent_id(rider), owner);
@@ -518,6 +554,9 @@ mod tests {
         assert_eq!(output, [0, 255]);
         assert_eq!(object_display_position(rider), [4., 8.5, 2.]);
         assert_eq!(attach_to_slot(rider, owner, 7, 0, 0), 1);
+        assert_eq!(can_attach(other, owner, 7, None), 9);
+        assert_eq!(can_attach(rider, owner, 7, None), 11);
+        assert_eq!(parent_id(rider), owner);
         assert_eq!(attach_to_slot(other, owner, 7, 1, 0), 6);
         assert_eq!(attach_to_slot(owner, rider, 7, 1, 0), 7);
         assert_eq!(detach_from_parent(rider), 1);
@@ -530,6 +569,7 @@ mod tests {
         // Both rejections happen before the absent joint would be needed.
         let fx = stage(Some(Some(fx_key)))?;
         assert_eq!(attach_to_slot(other, fx, 8, 1, 0), 5);
+        assert_eq!(can_attach(other, fx, 8, None), 5);
         assert_eq!(enable_slot(fx, 8, 0), 1);
         assert_eq!(attach_to_slot(other, fx, 8, 0, 0), 4);
         assert!(reader.unsupported_calls()?.is_empty());

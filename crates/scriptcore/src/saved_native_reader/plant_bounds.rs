@@ -69,6 +69,13 @@ pub(super) fn from_saved(
 }
 
 #[cfg(native_stubs)]
+impl GroupBounds {
+    pub(super) fn local_bounds(&self) -> Option<map_tag::Bounds> {
+        self.cluster.as_ref().map(|cluster| cluster.bounds)
+    }
+}
+
+#[cfg(native_stubs)]
 impl Cluster {
     fn new(
         plants: &[PlantInstance],

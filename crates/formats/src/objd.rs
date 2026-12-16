@@ -196,7 +196,40 @@ pub fn catalog_blocks_water(data: &[u8]) -> Result<bool, Error> {
         && object.first_subcategories & EXCLUDED == 0)
 }
 
+/// The containment mask is serialized after optional cutout, shell and
+/// blueprint fields. Prefix-only queries do not need this part of the record.
+pub fn slot_placement_flags(data: &[u8]) -> Result<u32, Error> {
+    let (_, version, mut body) = catalog_parts(data, false)?;
+    body.skip(4)?; // cutout texture
+    if version >= 0x17 {
+        body.skip(12)?; // floor texture, storey and length
+        if version >= 0x20 {
+            body.skip(4)?;
+        } // width
+        if version >= 0x21 {
+            body.skip(8)?;
+        } // horizontal offsets
+    }
+    if version >= 0x18 {
+        let hashes = body.count()?;
+        body.skip(hashes.checked_mul(4).ok_or(Error::Truncated)?)?;
+    }
+    for since in [0x19, 0x1b, 0x1d, 0x1e] {
+        if version >= since {
+            body.skip(4)?;
+        }
+    }
+    if version >= 0x1f {
+        body.skip(16)?;
+    } // blueprint icon bounds
+    body.word()
+}
+
 fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
+    catalog_parts(data, decode_presets).map(|(object, _, _)| object)
+}
+
+fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Reader<'_>), Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     let material_count = body.count()?;
     let mut materials = Vec::new();
@@ -285,7 +318,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     let speedtree = plants
         .next()
         .filter(|first| plants.all(|key| key == *first));
-    Ok(Object {
+    let object = Object {
         name_key,
         internal_name,
         instance_name,
@@ -314,7 +347,8 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         wall_placement,
         movement_flags,
         placement_masks,
-    })
+    };
+    Ok((object, version, body))
 }
 
 /// Visual proxies for one tile, a single step, and the side cap or railing post.

@@ -8,10 +8,10 @@ use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
 
 use super::super::{look_target, record_unimplemented_in, Reader, SavedPlacedLocation, READERS};
 
-const BAD_CHILD: i32 = 1001;
-const BAD_PARENT: i32 = 1002;
-const NO_COMPONENT: i32 = 3;
-const MISSING_SLOT: i32 = 4;
+pub(super) const BAD_CHILD: i32 = 1001;
+pub(super) const BAD_PARENT: i32 = 1002;
+pub(super) const NO_COMPONENT: i32 = 3;
+pub(super) const MISSING_SLOT: i32 = 4;
 
 /// An animated attachment follows the joint even while the owner stands still.
 pub(in crate::saved_native_reader) struct Joint {
@@ -22,7 +22,7 @@ pub(in crate::saved_native_reader) struct Joint {
 }
 
 impl Joint {
-    fn new(reader: &Reader, parent: NativeParent, bone: u32) -> Option<Self> {
+    pub(super) fn new(reader: &Reader, parent: NativeParent, bone: u32) -> Option<Self> {
         let &(rig, _) = reader.animation_rigs.get(&parent.guid)?;
         let samples = reader
             .components
@@ -37,7 +37,7 @@ impl Joint {
         })
     }
 
-    fn frame(&self, reader: &Reader) -> Result<[[f32; 4]; 3]> {
+    pub(super) fn frame(&self, reader: &Reader) -> Result<[[f32; 4]; 3]> {
         self.resolve(reader)?.context("unresolved slot bone")
     }
 
