@@ -51,6 +51,35 @@ pub(crate) fn ramp(key: [u8; 16]) -> [u8; 16] {
     managed_key_bytes(tone(key).and_then(|t| t.ramp))
 }
 
+/// Version 1 stores the slider bits followed by an inline IGT. The
+/// managed record carries the requested key as well and pads both sides
+/// of its aligned second key.
+fn read_preset(key: [u8; 16], bytes: &[u8]) -> Option<[u8; 48]> {
+    let data = bytes.first_chunk::<24>()?;
+    if data[..4] != 1u32.to_le_bytes() {
+        return None;
+    }
+    let mut out = [0; 48];
+    out[..16].copy_from_slice(&key);
+    out[16..20].copy_from_slice(&data[4..8]);
+    out[24..28].copy_from_slice(&data[20..24]);
+    out[28..32].copy_from_slice(&data[16..20]);
+    out[32..40].copy_from_slice(&data[8..16]);
+    out[40..44].copy_from_slice(&0xff00_ffffu32.to_le_bytes());
+    Some(out)
+}
+
+pub(crate) fn preset(key: [u8; 16]) -> [u8; 48] {
+    let resource = managed_key(key);
+    if resource.type_id != types::SKIN_TONE_PRESET {
+        return [0; 48];
+    }
+    with_cas_resource(resource, |bytes| Ok(read_preset(key, bytes)))
+        .ok()
+        .flatten()
+        .unwrap_or([0; 48])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +102,29 @@ mod tests {
         // Both keys are even and share the same initial bucket.
         let overlapping = [row(0x1020, true), row(0x3030, false)];
         assert!(!colors(&overlapping, 0x1020).next().unwrap().genetic);
+    }
+
+    #[test]
+    fn skin_preset_preserves_the_input_key_and_aligns_the_tone_key() {
+        let key = [17; 16];
+        let mut data = 1u32.to_le_bytes().to_vec();
+        data.extend((-0.25f32).to_le_bytes());
+        data.extend(0xfedc_ba98_7654_3210u64.to_le_bytes());
+        data.extend(7u32.to_le_bytes());
+        data.extend(types::TONE.to_le_bytes());
+        let packed = read_preset(key, &data).unwrap();
+        assert_eq!(packed[..16], key);
+        assert_eq!(packed[16..20], (-0.25f32).to_le_bytes());
+        assert_eq!(packed[20..24], [0; 4]);
+        let tone = managed_key(packed[24..40].try_into().unwrap());
+        assert_eq!(tone.type_id, types::TONE);
+        assert_eq!(tone.group, 7);
+        assert_eq!(tone.instance, 0xfedc_ba98_7654_3210);
+        assert_eq!(packed[40..48], [255, 255, 0, 255, 0, 0, 0, 0]);
+        assert!(read_preset(key, &data[..23]).is_none());
+        data[0] = 2;
+        assert!(read_preset(key, &data).is_none());
+        assert_eq!(preset(key), [0; 48]);
     }
 
     #[test]

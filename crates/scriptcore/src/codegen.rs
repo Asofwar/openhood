@@ -285,6 +285,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            // The 1.67.2 skin preset writer always clears the returned key without storing a resource.
+            ("ScriptCore.CASUtils", "CASUtils_GetSkinTonePresetImpl") => (AbiKind::Aggregate(48), &[AbiKind::Aggregate(16)], "NativeAggregate48(crate::resources::skin::preset(_arg0.0))"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSaveSkinTonePresetImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), AbiKind::WideString], "NativeAggregate16([0; 16])"),
             ("ScriptCore.CASUtils", "CASUtils_GetNumSkinColorsImpl") => (Scalar("u32"), &[AbiKind::Aggregate(16), Scalar("u32")], "crate::resources::skin::count(_arg0.0, _arg1)"),
             ("ScriptCore.CASUtils", "CASUtils_GetSkinColorGeneticImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16), Scalar("u32"), Scalar("u32")], "i8::from(crate::resources::skin::genetic(_arg0.0, _arg1, _arg2))"),
             ("ScriptCore.CASUtils", "CASUtils_GetSkinColorDominantImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16)], "i8::from(crate::resources::skin::dominant(_arg0.0))"),
