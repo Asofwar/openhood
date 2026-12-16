@@ -503,6 +503,18 @@ struct SavedLotFootprint {
 }
 
 impl SavedLotFootprint {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let desc = lot::parse_description(bytes)?;
+        Ok(Self {
+            frame: NativeGroupFrame {
+                origin: desc.origin,
+                heading: desc.heading,
+            },
+            dimensions: desc.dimensions,
+            level_range: desc.level_range,
+        })
+    }
+
     fn local_position(self, position: [f32; 3]) -> [f32; 2] {
         let x = position[0] - self.frame.origin[0];
         let z = position[2] - self.frame.origin[2];
@@ -2117,18 +2129,7 @@ pub(super) fn dynamic_floor_location(
         group: 0,
         instance: id,
     };
-    let lot = save_resource_scope::with_resource(&key, |data| {
-        let desc = lot::parse_description(data)?;
-        Ok(SavedLotFootprint {
-            frame: NativeGroupFrame {
-                origin: desc.origin,
-                heading: desc.heading,
-            },
-            dimensions: desc.dimensions,
-            level_range: desc.level_range,
-        })
-    })
-    .ok()??;
+    let lot = save_resource_scope::with_resource(&key, SavedLotFootprint::parse).ok()??;
     let local = lot.local_position(position);
     let height_key = lot::floors::height_grid_key(id);
     let level = save_resource_scope::with_resource(&height_key, |bytes| {
@@ -2248,16 +2249,8 @@ impl LotRooms {
             },
         )
         .ok()?;
-        let desc = lot::parse_description(&data).ok()?;
         Some(Self {
-            footprint: SavedLotFootprint {
-                frame: NativeGroupFrame {
-                    origin: desc.origin,
-                    heading: desc.heading,
-                },
-                dimensions: desc.dimensions,
-                level_range: desc.level_range,
-            },
+            footprint: SavedLotFootprint::parse(&data).ok()?,
             bytes: saved_room_bytes(world, id).map(|v| v.into_owned()),
         })
     }
@@ -2839,6 +2832,35 @@ mod tests {
     use super::*;
 
     mod lot_surfaces;
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn split_plant_instances_use_their_own_sector_and_signed_level() {
+        let mut bytes: Vec<_> = [1u32, 1, 1, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        bytes.extend(
+            [1i16, 2, 3, 4, 7, 8, 9, 10]
+                .into_iter()
+                .flat_map(i16::to_le_bytes),
+        );
+        let grid = LotRooms {
+            footprint: SavedLotFootprint {
+                frame: NativeGroupFrame {
+                    origin: [8., 2., 4.],
+                    heading: 0.,
+                },
+                dimensions: [1, 1],
+                level_range: [-1, 0],
+            },
+            bytes: Some(bytes),
+        };
+        assert_eq!(grid.locate([8.5, 2., 4.25], 0), ([0.5, 0.25], Some(7)));
+        assert_eq!(grid.locate([8.25, 2., 4.5], 0).1, Some(10));
+        assert_eq!(grid.locate([8.25, 2., 4.5], -1).1, Some(4));
+        assert_eq!(grid.locate([8.25, 2., 4.5], 1).1, None);
+    }
 
     #[test]
     fn tile_rooms_take_the_corner_sector_and_wrap_coordinates_to_a_byte() -> Result<()> {

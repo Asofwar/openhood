@@ -138,6 +138,11 @@ pub(crate) fn clear_geometry(bytes: &[u8]) -> Option<Vec<u8>> {
     // The placement has the lower-level field immediately before the
     // terrain footprint base. Both now refer to ground.
     output.get_mut(48..56)?.fill(0);
+    // Older placements have no terrain mask. A nonzero mask is always the
+    // last word of a placement that supports it. No footprint survived.
+    if (0..32).any(|level| lot.placement().terrain_footprints_ready(level)) {
+        output.last_chunk_mut::<4>()?.fill(0);
+    }
     let mut offset = placement_end.checked_add(8)?;
     output.extend(10u32.to_le_bytes());
     output.extend(0u32.to_le_bytes());
