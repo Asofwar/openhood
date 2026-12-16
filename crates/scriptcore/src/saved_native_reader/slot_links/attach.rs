@@ -131,6 +131,86 @@ fn refresh(reader: &mut Reader, owner: Option<u64>) {
     reader.slot_joints = joints;
 }
 
+/// The object may have an Animation component without a Slots component.
+/// Releasing the old rig is unconditional, even for a missing replacement.
+pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return -9;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return -9;
+    };
+    let Some(object) = reader
+        .world
+        .handle_for_guid(owner)
+        .and_then(|h| reader.world.get(h))
+    else {
+        return -9;
+    };
+    let has_slots = object.has_slots();
+    let Some(c) = reader
+        .components
+        .get_mut(&owner)
+        .filter(|c| c.has_animation_component())
+    else {
+        return -8;
+    };
+
+    let mut records = Vec::new();
+    if has_slots {
+        for child in reader.world.children(owner) {
+            let Some(mut local) = child.transform else {
+                continue;
+            };
+            let Some(parent) = local.parent.as_mut() else {
+                continue;
+            };
+            // Linked objects can outlive a later occupant of the same slot.
+            parent.flags[0] = u8::from(
+                parent.flags[1] == 0
+                    && reader.world.slot_occupant(owner, parent.slot_hash) == Some(child.guid),
+            );
+            records.push((child.guid, local));
+        }
+    }
+    c.rig_request = Some(key);
+    if !records.is_empty() && super::release_children(reader, owner).is_err() {
+        record_unimplemented_in(reader, "SACS_SetRigImpl");
+    }
+    let controllers = reader
+        .animation_rigs
+        .remove(&owner)
+        .is_some_and(|(_, active)| active);
+    let bones = (key.type_id == oh_formats::types::RIG)
+        .then(|| {
+            let data = crate::object_factory::saved_or_catalog(key).ok()??;
+            let rig = oh_formats::rig::parse(&data).ok()?;
+            Some(rig.bones.iter().map(|bone| bone.hash).collect::<Vec<_>>())
+        })
+        .flatten();
+    if bones.is_some() {
+        reader.animation_rigs.insert(owner, (key, controllers));
+    }
+    if let Some(clock) = reader.time_controllers.get_mut(&owner) {
+        clock.rebind(key, bones);
+    }
+    reader.look_bindings.get_mut().remove(&owner);
+    reader.world.invalidate_resting_attachment_bones(owner);
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    for (child, local) in records {
+        let result = if local.parent.is_some_and(|p| p.flags[1] != 0) {
+            attach_bone_in(reader, child, local, false)
+        } else {
+            restore_attachment(reader, child, local)
+        };
+        // A bone absent on the new rig leaves just that child detached.
+        if result.is_err() {
+            record_unimplemented_in(reader, "SACS_SetRigImpl");
+        }
+    }
+    0
+}
+
 pub(crate) fn attach_bone(child: u64, local: NativeTransform, force: bool) -> i32 {
     let Ok(mut readers) = READERS.lock() else {
         return BAD_CHILD;

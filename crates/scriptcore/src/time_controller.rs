@@ -94,6 +94,23 @@ impl TimeController {
         })
     }
 
+    /// Periods belong to named joints, not to the order of a rig's bone table.
+    pub(super) fn rebind(&mut self, key: Tgi, bones: Option<Vec<u32>>) {
+        let mut replacement = Self {
+            rig: bones.as_ref().map(|_| key),
+            bones: bones.unwrap_or_default(),
+            periods: BTreeMap::new(),
+        };
+        for (&index, &period) in &self.periods {
+            if let Some(hash) = self.bones.get(index) {
+                if let Some(i) = replacement.bones.iter().position(|b| b == hash) {
+                    replacement.periods.insert(i, period);
+                }
+            }
+        }
+        *self = replacement;
+    }
+
     pub(super) fn set_period(&mut self, bone: u32, period: f32) -> Result<()> {
         let Some(index) = self.bones.iter().position(|&hash| hash == bone) else {
             return Ok(());

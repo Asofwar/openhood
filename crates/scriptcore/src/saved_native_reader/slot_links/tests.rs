@@ -11,6 +11,47 @@ const FRAME: [[f32; 4]; 3] = [[1., 0., 0., 2.], [0., 1., 0., 1.], [0., 0., 1., 3
 const RIDER: u64 = 0x8000_0001_0000_0003;
 const SEAT: u32 = 0x9012_0011;
 
+#[cfg(native_stubs)]
+#[test]
+fn rig_change_distinguishes_a_missing_object_component_and_resource() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved([object(1, None)])?;
+    let _mount = SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    let key = oh_dbpf::Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    };
+    assert_eq!(super::set_rig(5, key), -9);
+    assert_eq!(super::set_rig(1, key), -8);
+    {
+        let mut readers = READERS.lock().unwrap();
+        let r = readers.active.as_mut().unwrap();
+        r.components.insert(
+            1,
+            super::super::component_queries::SavedComponents::created_object(true),
+        );
+        r.animation_rigs.insert(
+            1,
+            (
+                oh_dbpf::Tgi {
+                    type_id: oh_formats::types::RIG,
+                    ..key
+                },
+                true,
+            ),
+        );
+    }
+    assert_eq!(super::set_rig(1, key), 0);
+    let readers = READERS.lock().unwrap();
+    let r = readers.active.as_ref().unwrap();
+    assert!(!r.animation_rigs.contains_key(&1));
+    assert_eq!(r.components[&1].rig_request, Some(key));
+    Ok(())
+}
+
 fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
     NativeObjectState {
         guid,

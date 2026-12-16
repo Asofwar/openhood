@@ -1969,6 +1969,9 @@ pub(super) fn object_time_controller_source(
 #[cfg(native_stubs)]
 fn rig_source(reader: &Reader, guid: u64) -> Option<crate::time_controller::RigSource> {
     let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    if let Some(key) = reader.components.get(&guid).and_then(|c| c.rig_request) {
+        return Some(crate::time_controller::RigSource::SavedRig(key));
+    }
     let binding = reader
         .visual_bindings
         .get(&guid)

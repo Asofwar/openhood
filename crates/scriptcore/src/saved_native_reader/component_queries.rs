@@ -85,6 +85,8 @@ impl AnimationTracks {
 /// Saved component state of one placement.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SavedComponents {
+    #[cfg(native_stubs)]
+    pub(super) rig_request: Option<Tgi>,
     pub(super) elevation: f32,
     pub(super) script_class: Option<Arc<str>>,
     pub(super) tree: Option<Box<super::route_candidates::Tree>>,
@@ -103,6 +105,8 @@ impl SavedComponents {
     pub(super) fn copy_for_clone(&self) -> Self {
         let mut fresh = Self {
             elevation: self.elevation,
+            #[cfg(native_stubs)]
+            rig_request: self.rig_request,
             tree: self.tree.clone(),
             transfer: self.transfer.clone(),
             sim_outfit: self.sim_outfit,
@@ -161,6 +165,8 @@ impl SavedComponents {
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
             delayed_outfit: object.delayed_outfit,
             elevation: object.elevation,
+            #[cfg(native_stubs)]
+            rig_request: None,
             script_class: object.script_class.clone(),
             transfer: object.transfer.clone(),
             tree: object
