@@ -10,6 +10,7 @@ use crate::{catalog_products::lists, design, object_factory, saved_native_reader
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_world::native_objects::NativeWorldPose;
+use std::collections::BTreeMap;
 
 type Face = (u32, [f32; 3], [Tgi; 3], Option<Vec<u16>>);
 const EMPTY: Tgi = Tgi {
@@ -77,10 +78,6 @@ impl Frame {
         Ok([x.floor() as u32, z.floor() as u32])
     }
 
-    fn mask(&self, mask: u8) -> u8 {
-        ((mask << self.quarter) | (mask >> (4 - self.quarter))) & 15
-    }
-
     fn facing(&self, angle: f32) -> [f32; 3] {
         let (sin, cos) = angle.sin_cos();
         let x = self.pose.x_axis();
@@ -93,8 +90,91 @@ struct Object {
     key: Tgi,
     point: [f32; 3],
     facing: [f32; 3],
+    shifted: bool,
     parent: Option<(usize, u32)>,
     xml: Option<Vec<u16>>,
+}
+
+fn diagonal_flags(flags: u32, shifted: bool) -> u32 {
+    const DIAGONAL_SHIFT: u32 = 1 << 2;
+    (flags & !DIAGONAL_SHIFT) | if shifted { DIAGONAL_SHIFT } else { 0 }
+}
+
+fn place_diagonal(id: u64, shifted: bool) -> Result<()> {
+    let mut readers = READERS
+        .lock()
+        .ok()
+        .context("blueprint reader unavailable")?;
+    let world = &mut readers
+        .active
+        .as_mut()
+        .context("missing blueprint world")?
+        .world;
+    let state = world
+        .handle_for_guid(id)
+        .and_then(|handle| world.get(handle))
+        .context("missing blueprint object")?;
+    let Some(mut at) = state.location else {
+        return Ok(());
+    };
+    let group = state.group;
+    let flags = diagonal_flags(at.flags, shifted);
+    if at.flags != flags {
+        at.flags = flags;
+        world
+            .set_placement(id, group, at)
+            .context("blueprint diagonal placement refused")?;
+    }
+    Ok(())
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct Brush {
+    quarter: u8,
+    keys: [Tgi; 3],
+    xml: Option<Vec<u16>>,
+}
+
+type Cells = BTreeMap<[u32; 2], u8>;
+
+// Resolve overlaps in placement order before batching by material. A later
+// room can replace one triangle without repainting the rest of the tile.
+#[derive(Default)]
+struct Floors {
+    palette: BTreeMap<(u32, Brush), usize>,
+    tiles: BTreeMap<(u32, [u32; 2]), [Option<usize>; 4]>,
+}
+
+impl Floors {
+    fn put(&mut self, layer: u32, tile: [u32; 2], mask: u8, brush: Option<Brush>) {
+        let index = brush.map(|brush| {
+            let next = self.palette.len();
+            *self.palette.entry((layer, brush)).or_insert(next)
+        });
+        let owners = self.tiles.entry((layer, tile)).or_default();
+        for (sector, owner) in owners.iter_mut().enumerate() {
+            if mask & (1 << sector) != 0 {
+                *owner = index;
+            }
+        }
+    }
+
+    fn batches(self) -> impl Iterator<Item = (u32, Brush, Cells)> {
+        let mut cells = vec![Cells::new(); self.palette.len()];
+        for ((_, tile), owners) in self.tiles {
+            for (sector, owner) in owners.into_iter().enumerate() {
+                if let Some(index) = owner {
+                    *cells[index].entry(tile).or_default() |= 1 << sector;
+                }
+            }
+        }
+        self.palette
+            .into_iter()
+            .filter_map(move |((layer, brush), index)| {
+                let batch = std::mem::take(&mut cells[index]);
+                (!batch.is_empty()).then_some((layer, brush, batch))
+            })
+    }
 }
 
 #[derive(Default)]
@@ -102,6 +182,7 @@ struct Contents {
     sources: Vec<u64>,
     items: Vec<Object>,
     faces: Vec<Face>,
+    floors: Floors,
 }
 
 fn text(plan: &Plan, style: Style) -> Option<Vec<u16>> {
@@ -114,20 +195,19 @@ fn text(plan: &Plan, style: Style) -> Option<Vec<u16>> {
     crate::design_presets::xml_for(style.product, style.preset)
 }
 
-impl Contents {
-    fn face(&mut self, plan: &Plan, kind: u32, point: [f32; 3], style: Style) {
-        if style.product == EMPTY {
-            return;
-        }
-        let (keys, xml) = if style.custom.is_some() {
-            ([style.product, EMPTY, EMPTY], text(plan, style))
-        } else {
-            design::swap::preset(kind, style.product, style.preset)
-                .unwrap_or(([style.product, EMPTY, EMPTY], None))
-        };
-        self.faces.push((kind, point, keys, xml));
+fn finish(plan: &Plan, kind: u32, style: Style) -> Option<([Tgi; 3], Option<Vec<u16>>)> {
+    if style.product == EMPTY {
+        return None;
     }
+    Some(if style.custom.is_some() {
+        ([style.product, EMPTY, EMPTY], text(plan, style))
+    } else {
+        design::swap::preset(kind, style.product, style.preset)
+            .unwrap_or(([style.product, EMPTY, EMPTY], None))
+    })
+}
 
+impl Contents {
     fn stage(&mut self, work: &mut Workspace, id: u64, plan: &Plan) -> Result<()> {
         let frame = Frame::read(work, id)?;
         let base = self.items.len();
@@ -165,7 +245,9 @@ impl Contents {
                 ];
                 let mut point = work.point(at, floor)?;
                 point[1] += 0.5;
-                self.face(plan, 3, point, style);
+                if let Some((keys, xml)) = finish(plan, 3, style) {
+                    self.faces.push((3, point, keys, xml));
+                }
             }
         }
         for floor in &plan.floors {
@@ -174,22 +256,17 @@ impl Contents {
                 .checked_add(floor.level)
                 .context("blueprint floor level")?;
             let tile = frame.tile(floor.at, work.size)?;
-            let mask = frame.mask(floor.quadrant);
+            let (mask, quarter) = floor.rotated(frame.quarter);
             if let Some(style) = floor.style {
                 work.floor(tile, level, mask, Some(style.product))?;
-                let offsets = [[0.5, 0.25], [0.75, 0.5], [0.5, 0.75], [0.25, 0.5]];
-                for (sector, offset) in offsets.into_iter().enumerate() {
-                    if mask & (1 << sector) == 0 {
-                        continue;
-                    }
-                    let at = [tile[0] as f32 + offset[0], tile[1] as f32 + offset[1]];
-                    self.face(plan, 2, work.point(at, level)?, style);
-                }
+                let brush = finish(plan, 2, style).map(|(keys, xml)| Brush { quarter, keys, xml });
+                self.floors.put(work.layer(level)?, tile, mask, brush);
             } else {
                 let product = lists::foundation_product(3).context("missing pool product")?;
                 work.deck(tile, level, mask, Some(product))?;
                 if floor.cutout {
                     work.cut_floor(tile, level, mask)?;
+                    self.floors.put(work.layer(level)?, tile, mask, None);
                 }
             }
         }
@@ -223,6 +300,7 @@ impl Contents {
                 key: object.style.product,
                 point,
                 facing: frame.facing(object.facing),
+                shifted: object.shifted,
                 parent,
                 xml: text(plan, object.style),
             });
@@ -243,6 +321,7 @@ impl Contents {
             let id = object_factory::create_pinned(item.key, &[]);
             ensure!(id != 0, "missing blueprint object");
             created.push(id);
+            place_diagonal(id, item.shifted)?;
             if let Some(xml) = item.xml.as_ref().filter(|xml| !xml.is_empty()) {
                 design::set_object_preset(id, Some(xml.clone()));
                 design::reset_object_texture(id);
@@ -290,6 +369,18 @@ pub(super) fn realize(lot: u64) -> Result<bool> {
                     .context("blueprint material assignment refused")?,
             );
         }
+        for (layer, brush, cells) in std::mem::take(&mut room.floors).batches() {
+            let change =
+                design::swap::apply_floor(lot, layer, &cells, brush.keys, brush.xml, brush.quarter)
+                    .context("blueprint floor assignment refused")?;
+            // Accumulate immediately so a failed later batch rolls back all
+            // preceding finishes with the room geometry and objects.
+            if let Some(current) = &mut materials {
+                current.extend(change);
+            } else {
+                materials = Some(change);
+            }
+        }
         ensure!(
             super::lot() == Some(lot)
                 && super::user_tools::running()
@@ -315,4 +406,63 @@ pub(super) fn realize(lot: u64) -> Result<bool> {
         return Err(error);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagonal_shift_only_changes_the_location_shift_bit() -> Result<()> {
+        let plan = Plan::parse(
+            br#"<Blueprint><Objects>
+            <Door ResourceKey="1,2,3,0" X="2" Z="3" IsDiagonalShifted="1"/>
+            <Window ResourceKey="1,2,4,0" X="1" Z="3"/>
+        </Objects></Blueprint>"#,
+        )?;
+        let flags = diagonal_flags(0x8041, plan.objects[0].shifted);
+        assert_eq!(flags, 0x8045);
+        assert_eq!(diagonal_flags(flags, plan.objects[0].shifted), flags);
+        assert_eq!(diagonal_flags(flags, plan.objects[1].shifted), 0x8041);
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_pattern_and_sector_share_the_room_turn() -> Result<()> {
+        let plan = Plan::parse(
+            br#"<Blueprint><Floors>
+            <Floor PresetProductKey="1,2,3,0" X="0" Z="0" Quadrant="8" Rotation="3"/>
+            <Floor PresetProductKey="1,2,3,0" X="1" Z="0" Quadrant="15"/>
+        </Floors></Blueprint>"#,
+        )?;
+        let turns = [0, 1, 2, 3].map(|q| plan.floors[0].rotated(q));
+        assert_eq!(turns, [(8, 3), (1, 0), (2, 1), (4, 2)]);
+        assert_eq!(plan.floors[1].rotated(3), (15, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_brushes_and_cutouts_only_replace_touched_sectors() {
+        let brush = |quarter| {
+            Some(Brush {
+                quarter,
+                keys: [EMPTY; 3],
+                xml: None,
+            })
+        };
+        let mut floors = Floors::default();
+        let tile = [2, 3];
+        floors.put(0, tile, 15, brush(3));
+        floors.put(1, tile, 15, brush(3));
+        floors.put(0, tile, 2, brush(1));
+        floors.put(0, tile, 4, None);
+        let batches = floors
+            .batches()
+            .map(|(layer, brush, cells)| ((layer, brush.quarter), cells[&tile]))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            batches,
+            BTreeMap::from([((0, 3), 9), ((0, 1), 2), ((1, 3), 15)])
+        );
+    }
 }

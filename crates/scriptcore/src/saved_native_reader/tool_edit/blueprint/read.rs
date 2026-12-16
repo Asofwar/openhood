@@ -37,10 +37,21 @@ pub(super) struct Partition {
 pub(super) struct Floor {
     pub(super) level: i32,
     pub(super) at: [f32; 2],
-    pub(super) quadrant: u8,
-    pub(super) rotation: u8,
+    quadrant: u8,
+    rotation: u8,
     pub(super) style: Option<Style>,
     pub(super) cutout: bool,
+}
+
+impl Floor {
+    /// The sector mask is relative to the room axes. The pattern also
+    /// carries its own orientation within the unrotated room.
+    pub(super) fn rotated(&self, room_quarter: u32) -> (u8, u8) {
+        let turn = room_quarter & 3;
+        let mask = ((self.quadrant << turn) | (self.quadrant >> (4 - turn))) & 15;
+        let quarter = ((u32::from(self.rotation) + turn) & 3) as u8;
+        (mask, quarter)
+    }
 }
 
 pub(super) struct Curve {

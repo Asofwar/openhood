@@ -183,7 +183,7 @@ impl FinishChange {
 
     /// When a drag crosses the same surface more than once the undo state
     /// is still the first value, and the redo state is the last value.
-    pub(super) fn extend(&mut self, other: Self) {
+    pub(crate) fn extend(&mut self, other: Self) {
         for (target, edit) in other.edits {
             match self.edits.entry(target) {
                 std::collections::btree_map::Entry::Occupied(mut old) => {
