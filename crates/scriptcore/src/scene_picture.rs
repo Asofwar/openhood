@@ -1,5 +1,7 @@
 //! Screen capture data belongs to one continuous camera session.
 mod capture;
+mod effects;
+mod profile;
 pub(crate) use capture::{capture, request};
 use std::{
     ffi::c_void,

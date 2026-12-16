@@ -2,7 +2,7 @@
 use std::ffi::c_void;
 
 use crate::{photo_resource, recording::Frame, save_resource_scope};
-use image::{imageops, ImageBuffer, Rgba, RgbaImage};
+use image::{imageops, ImageBuffer, Rgba};
 use oh_dbpf::Tgi;
 
 const INVALID: Tgi = Tgi {
@@ -45,7 +45,7 @@ fn crop(
         ImageBuffer::<Rgba<u8>, _>::from_raw(frame.width, frame.height, frame.rgba.as_slice())?;
     let area = imageops::crop_imm(&view, x, y, width, height);
     let pixels = imageops::resize(&*area, w, h, imageops::FilterType::Triangle);
-    let rgba = apply(pixels, style, skill)?.into_raw();
+    let rgba = super::effects::apply(pixels, [width, height], style, skill)?.into_raw();
     Some(Frame {
         width: w,
         height: h,
@@ -91,136 +91,6 @@ pub(crate) fn request(args: [u32; 6], memory: bool, callback: *mut c_void) {
         }
         crate::saved_native_reader::record_unimplemented("World_CaptureSceneForMemoryOrPicture");
     }
-}
-
-fn texture(name: &str) -> Option<RgbaImage> {
-    let key = Tgi {
-        type_id: oh_formats::types::DDS,
-        group: 0,
-        instance: crate::clip_ids::name_hash(name.as_bytes()),
-    };
-    let bytes = crate::resources::read_installed_resource(key).ok()?;
-    let dds = oh_formats::texture::parse(&bytes).ok()?;
-    let (w, h) = dds.mips().first()?.dimensions();
-    RgbaImage::from_raw(w, h, dds.to_rgba8(0).ok()?)
-}
-
-fn ramp(image: &mut RgbaImage, name: &str) -> Option<()> {
-    let table = texture(name)?;
-    if table.width() != 256 {
-        return None;
-    }
-    for p in image.pixels_mut() {
-        let [r, g, b, a] = p.0;
-        let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 + 500) / 1000;
-        *p = *table.get_pixel(luma, 0);
-        p[3] = a;
-    }
-    Some(())
-}
-
-fn paint(mut image: RgbaImage, map: &str) -> Option<RgbaImage> {
-    let filter = texture(map)?;
-    let (w, h) = image.dimensions();
-    let filter = imageops::resize(&filter, w, h, imageops::FilterType::Triangle);
-    let source = image.clone();
-    for (x, y, p) in image.enumerate_pixels_mut() {
-        let [u, v, gain, _] = filter.get_pixel(x, y).0;
-        let coord = |c: u8, size: u32| (u32::from(c) * (size - 1) + 127) / 255;
-        *p = *source.get_pixel(coord(u, w), coord(v, h));
-        for c in &mut p.0[..3] {
-            *c = ((u16::from(*c) * u16::from(gain) + 127) / 255) as u8;
-        }
-    }
-    Some(image)
-}
-
-fn apply(mut image: RgbaImage, style: u32, skill: u32) -> Option<RgbaImage> {
-    let (w, h) = image.dimensions();
-    match style {
-        0 | 1 => (),
-        2 => ramp(&mut image, "ScreenGrabRamp_FlatGray")?,
-        3 => ramp(&mut image, "ScreenGrabRamp_Sepia")?,
-        4 => image = paint(image, "ScreenGrabFilter_Photo")?,
-        5..=8 | 15 => {
-            let alternate = skill % 2 != 0;
-            let filter = match style {
-                5 | 6 => {
-                    if alternate {
-                        "ScreenGrabFilter_PaintedStrokes2"
-                    } else {
-                        "ScreenGrabFilter_PaintedStrokes"
-                    }
-                }
-                7 => "ScreenGrabFilter_Warped",
-                8 => "ScreenGrabFilter_Pointillist",
-                _ => {
-                    if alternate {
-                        "ScreenGrabFilter_SketchPencil2"
-                    } else {
-                        "ScreenGrabFilter_SketchPencil"
-                    }
-                }
-            };
-            image = paint(image, filter)?;
-            match style {
-                6 => ramp(
-                    &mut image,
-                    if alternate {
-                        "ScreenGrabRamp_Gloom2"
-                    } else {
-                        "ScreenGrabRamp_Gloom"
-                    },
-                )?,
-                15 => ramp(&mut image, "ScreenGrabRamp_FlatGray")?,
-                _ => (),
-            }
-        }
-        9 => {
-            for (x, y, p) in image.enumerate_pixels_mut() {
-                let sx = (x as f32 + 0.5) / w as f32 - 0.5;
-                let sy = (y as f32 + 0.5) / h as f32 - 0.5;
-                let gain = (1. - 2. * (sx * sx + sy * sy)).max(0.);
-                for c in &mut p.0[..3] {
-                    *c = (f32::from(*c) * gain).round() as u8
-                }
-            }
-        }
-        10 => {
-            let halo = imageops::blur(&image, (h as f32).sqrt());
-            for (p, glow) in image.pixels_mut().zip(halo.pixels()) {
-                for i in 0..3 {
-                    p[i] = 255 - ((255 - u16::from(p[i])) * (255 - u16::from(glow[i])) / 255) as u8;
-                }
-            }
-        }
-        11 | 12 => {
-            let overlay = texture(if style == 11 {
-                "GnomeFail"
-            } else {
-                "Fingerfail"
-            })?;
-            let tw = (h * overlay.width() / overlay.height()).min(w);
-            let overlay = imageops::resize(&overlay, tw, h, imageops::FilterType::Triangle);
-            imageops::overlay(&mut image, &overlay, i64::from(w - tw), 0);
-        }
-        13 => image = imageops::blur(&image, (h as f32).sqrt() / 4.),
-        14 => {
-            // The failure is photographic grain, independent of the simulation RNG.
-            let mut noise = photo_resource::counter().ok()?;
-            for p in image.pixels_mut() {
-                noise ^= noise << 13;
-                noise ^= noise >> 7;
-                noise ^= noise << 17;
-                let delta = (noise as i8) / 2;
-                for c in &mut p.0[..3] {
-                    *c = c.saturating_add_signed(delta)
-                }
-            }
-        }
-        _ => return None,
-    }
-    Some(image)
 }
 
 #[cfg(test)]
