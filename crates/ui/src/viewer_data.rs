@@ -12,6 +12,8 @@ use oh_vfs::Vfs;
 use crate::lot_data::installed::vegetation;
 
 pub(crate) mod object_recipe;
+mod thumbnail;
+pub use thumbnail::load_thumbnail;
 
 /// One model search result.
 pub struct CatalogItem {
@@ -78,6 +80,16 @@ pub fn load_preview(
     options: TextureOptions,
 ) -> Result<ModelPreview> {
     let (model, name, lods) = load_geometry(vfs, catalog, key)?;
+    Ok(prepare_preview(vfs, model, name, lods, options))
+}
+
+fn prepare_preview(
+    vfs: &Vfs,
+    model: Tgi,
+    name: String,
+    lods: Vec<ColorLod>,
+    options: TextureOptions,
+) -> ModelPreview {
     let mut preview = ModelPreview {
         model,
         name,
@@ -103,7 +115,7 @@ pub fn load_preview(
             mirror_parts: lod.mirror_parts,
         });
     }
-    Ok(preview)
+    preview
 }
 
 pub(crate) struct ColorLod {

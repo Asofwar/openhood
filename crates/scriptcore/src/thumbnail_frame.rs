@@ -49,7 +49,8 @@ pub type ReceiveMemberV1 =
     unsafe extern "system" fn(*mut std::ffi::c_void, *const PortraitMemberV1) -> i32;
 
 /// Visit models one at a time, keeping each model's morph buffers alive
-/// for exactly one invocation of the receiver.
+/// for exactly one invocation of the receiver. Returns the visited count
+/// (zero for object-only scenes) or a negative number on failure.
 #[allow(unsafe_code)]
 pub type VisitGroupV1 = unsafe extern "system" fn(
     *const std::ffi::c_void,
@@ -64,6 +65,8 @@ pub struct GroupPortraitV1 {
     pub camera: u32,
     pub extent: [u32; 2],
     pub backdrop: SimKeyV1,
+    pub geometry_id: u32,
+    pub material_id: u32,
     pub placement: PortraitPlacementV1,
     pub context: *const std::ffi::c_void,
     pub visit: VisitGroupV1,

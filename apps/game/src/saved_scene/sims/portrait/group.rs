@@ -5,7 +5,7 @@ use crate::saved_scene::{SceneRequest, REQUESTS};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use oh_assets::catalog::Catalog;
 use oh_scriptcore::thumbnail_frame::{GroupPortraitV1, PortraitMemberV1, PortraitPlacementV1};
-use oh_ui::viewer_data::{load_preview, TextureOptions};
+use oh_ui::viewer_data::{load_thumbnail, TextureOptions};
 
 struct Member {
     model: Packed,
@@ -13,11 +13,18 @@ struct Member {
     placement: Mat4,
 }
 
+struct Backdrop {
+    key: Tgi,
+    placement: Mat4,
+    geometry: u32,
+    material: u32,
+}
+
 pub(in crate::saved_scene) struct Request {
     camera: u32,
     extent: [u32; 2],
     members: Vec<Member>,
-    backdrop: Option<(Tgi, Mat4)>,
+    backdrop: Option<Backdrop>,
 }
 
 fn placement(p: PortraitPlacementV1) -> Result<Mat4> {
@@ -59,17 +66,23 @@ fn submit(frame: &GroupPortraitV1) -> Result<Vec<u8>> {
         )
     };
     ensure!(
-        count > 0 && count as usize == members.len(),
+        usize::try_from(count).ok() == Some(members.len())
+            && (count > 0 || (frame.kind == 1 && frame.backdrop.key().is_some())),
         "incomplete portrait group"
     );
     let camera = match (frame.camera, frame.kind) {
         (0, 2) => name_hash("DefaultHousehold"),
-        (0, 9) => name_hash("DefaultObject"),
+        (0, 1 | 9) => name_hash("DefaultObject"),
         (0, _) => anyhow::bail!("picture has no selected camera"),
         (hash, _) => hash,
     };
     let backdrop = match frame.backdrop.key() {
-        Some(key) => Some((key, placement(frame.placement)?)),
+        Some(key) => Some(Backdrop {
+            key,
+            placement: placement(frame.placement)?,
+            geometry: frame.geometry_id,
+            material: frame.material_id,
+        }),
         None => None,
     };
     let request = Request {
@@ -146,12 +159,11 @@ fn group_lens(vfs: &Vfs, hash: u32) -> Result<Lens> {
 }
 
 fn backdrop(
-    key: Tgi,
-    placement: Mat4,
+    object: Backdrop,
     vfs: &Vfs,
     gpu: Gpu<'_>,
     preview: &PreviewRenderer,
-) -> Result<GpuMesh> {
+) -> Result<(GpuMesh, Vec3, Vec3)> {
     // Geometry and materials need no string tables. This works for VPXY,
     // OBJD and direct MODL assignments even after the temporary object dies.
     let catalog = Catalog::with_localization(vfs, &Default::default());
@@ -162,18 +174,44 @@ fn backdrop(
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
         max_dimension: gpu.0.limits().max_texture_dimension_2d,
     };
-    let model = load_preview(vfs, &catalog, key, options)?;
+    let model = load_thumbnail(
+        vfs,
+        &catalog,
+        object.key,
+        object.geometry,
+        object.material,
+        options,
+    )?;
     let mut lod = model
         .lods
         .into_iter()
         .next()
         .context("missing portrait backdrop geometry")?;
     for v in &mut lod.mesh.vertices {
-        v.position = placement.transform_point3(v.position.into()).to_array();
-        v.normal = placement.transform_vector3(v.normal.into()).to_array();
+        v.position = object
+            .placement
+            .transform_point3(v.position.into())
+            .to_array();
+        v.normal = object
+            .placement
+            .transform_vector3(v.normal.into())
+            .to_array();
     }
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for &index in &lod.mesh.triangles {
+        let position = Vec3::from_array(lod.mesh.vertices[index as usize].position);
+        min = min.min(position);
+        max = max.max(position);
+    }
+    lod.mesh.center = ((min + max) * 0.5).to_array();
+    lod.mesh.radius = (max - min).length() * 0.5;
     let images = preview.upload_images(gpu.0, gpu.1, &model.images);
-    preview.upload(gpu.0, &lod.mesh, &images, &lod.materials)
+    Ok((
+        preview.upload(gpu.0, &lod.mesh, &images, &lod.materials)?,
+        min,
+        max,
+    ))
 }
 
 impl Scene {
@@ -186,39 +224,45 @@ impl Scene {
     ) -> Result<Vec<u8>> {
         let vfs = lot.asset_vfs();
         let camera = group_lens(vfs, request.camera)?;
-        let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
         let mut models = Vec::with_capacity(request.members.len() + 1);
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for member in request.members {
+            let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
             let model = member.model.unpack(vfs)?;
-            let center = member.placement.transform_point3(model.mesh.center.into());
-            let radius = Vec3::splat(model.mesh.radius);
-            min = min.min(center - radius);
-            max = max.max(center + radius);
-            let id = model.appearance.character.outfit_key.instance;
-            let (actor, mesh) =
-                pipelines.upload_for_extent(id, model, vfs, gpu, preview, request.extent)?;
             let sample = member.pose.map(|pose| SimSampleV1 {
                 clip_instance: pose.instance,
                 clip_group: pose.group,
                 weight: 1.,
                 ..Default::default()
             });
-            let palette = actor
+            let palette = model
                 .rig
                 .palette(vfs, sample.as_slice(), &[], &[], member.placement)?;
+            for (vertex, influence) in model.mesh.vertices.iter().zip(&model.influences) {
+                let position = influence.position(vertex.position, &palette)?;
+                min = min.min(position);
+                max = max.max(position);
+            }
+            let id = model.appearance.character.outfit_key.instance;
+            let (actor, mesh) =
+                pipelines.upload_for_extent(id, model, vfs, gpu, preview, request.extent)?;
             pipelines
                 .skinning
                 .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;
             models.push((mesh, Some(actor.skin)));
         }
+        if let Some(object) = request.backdrop {
+            let (mesh, lower, upper) = backdrop(object, vfs, gpu, preview)?;
+            if models.is_empty() {
+                min = lower;
+                max = upper;
+            }
+            models.push((mesh, None));
+        }
         let center = (min + max) * 0.5;
         let radius = (max - min).length() * 0.5;
         let view = camera.view(center, radius, request.extent)?;
-        if let Some((key, placement)) = request.backdrop {
-            models.push((backdrop(key, placement, vfs, gpu, preview)?, None));
-        }
         let draws = models
             .iter()
             .map(|(mesh, skin)| (mesh, skin.as_ref()))
