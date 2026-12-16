@@ -4,11 +4,19 @@ use crate::sim_frame::UiSimCameraV1;
 
 pub(in crate::saved_native_reader::menu) struct Settings {
     base: UiSimCameraV1,
+    frame_fov: Option<f32>,
     /// Lift, juvenile and adult size for horse, cat, dog and small dog.
     pets: [[f32; 3]; 4],
 }
 
 impl Settings {
+    pub(in crate::saved_native_reader::menu) fn for_bounds(&self) -> Option<UiSimCameraV1> {
+        Some(UiSimCameraV1 {
+            horizontal_fov: self.frame_fov?,
+            ..self.base
+        })
+    }
+
     pub(in crate::saved_native_reader::menu) fn for_flags(&self, ags: u32) -> UiSimCameraV1 {
         let mut fit = self.base;
         let species = (ags & 0xcf00) >> 8;
@@ -26,10 +34,33 @@ pub(super) fn decode(ro: &ImageSection, data: &ImageSection, refs: &[u32]) -> Re
         refs.windows(22).filter_map(|r| depths(ro, r)),
         "camera depths",
     )?;
-    unique(
+    let mut settings = unique(
         refs.windows(27).filter_map(|r| fit(ro, data, r, depths)),
         "camera fit",
-    )
+    )?;
+    settings.frame_fov = frame_fov(ro, refs);
+    Ok(settings)
+}
+
+fn frame_fov(ro: &ImageSection, refs: &[u32]) -> Option<f32> {
+    // Both box-fitting routines refer to the same angle immediately before
+    // the private scene message name. Do not guess an angle on other builds.
+    let name = b"CAS/HostMsg\0";
+    let mut offsets = ro
+        .bytes
+        .windows(name.len())
+        .enumerate()
+        .filter_map(|(index, bytes)| {
+            if bytes != name {
+                return None;
+            }
+            let address = ro
+                .address
+                .checked_add(u32::try_from(index.checked_sub(4)?).ok()?)?;
+            (refs.iter().filter(|&&p| p == address).count() == 2).then_some(address)
+        });
+    let angle = positive(ro, offsets.next()?)?;
+    (offsets.next().is_none() && angle < 180.).then_some(angle)
 }
 
 fn depths(ro: &ImageSection, r: &[u32]) -> Option<[f32; 2]> {
@@ -80,12 +111,26 @@ fn fit(ro: &ImageSection, data: &ImageSection, r: &[u32], depths: [f32; 2]) -> O
         ])
     };
     let pets = [pet(7)?, pet(4)?, pet(10)?, pet(13)?];
-    Some(Settings { base, pets })
+    Some(Settings {
+        base,
+        pets,
+        frame_fov: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_box_fitters_must_share_the_same_installed_angle() {
+        let ro = ImageSection {
+            address: 40,
+            bytes: [23_f32.to_le_bytes().as_slice(), b"CAS/HostMsg\0"].concat(),
+        };
+        assert_eq!(frame_fov(&ro, &[40, 40]), Some(23.));
+        assert_eq!(frame_fov(&ro, &[40, 44]), None);
+    }
 
     #[test]
     fn camera_is_selected_by_species_and_growth_from_writable_optics() {

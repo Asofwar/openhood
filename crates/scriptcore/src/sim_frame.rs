@@ -276,6 +276,52 @@ pub type VisitUiSimFrameV1 =
     extern "system" fn(Option<NeedSimModelV1>, Option<UiSimSinkV1>, *mut c_void) -> i32;
 pub const UI_SIM_SYMBOL_V1: &[u8] = b"oh_visit_ui_sim_frame_v1\0";
 
+/// Interaction-menu head, with the material mask and procedural gaze.
+pub const UI_FRAME_MENU: u32 = 1;
+/// Focus on the animated head without cutting the rest of the mesh.
+pub const UI_FRAME_HEAD: u32 = 2;
+/// Fit the union of the scene model bounds.
+pub const UI_FRAME_ALL: u32 = 3;
+/// Fit the supplied model-space box.
+pub const UI_FRAME_BOUND: u32 = 4;
+
+/// Parameters of one private scene. Mode zero means no framing request.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiSimViewV2 {
+    pub mode: u32,
+    /// Yaw, pitch and roll in radians.
+    pub angles: [f32; 3],
+    pub zoom: f32,
+    pub bounds: [[f32; 3]; 2],
+}
+
+impl Default for UiSimViewV2 {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            angles: [0.; 3],
+            zoom: 1.,
+            bounds: [[0.; 3]; 2],
+        }
+    }
+}
+
+/// Complete camera and actor snapshot, including the V1 viewport prefix.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiSimSceneV2 {
+    pub head: UiSimHeadV1,
+    pub view: UiSimViewV2,
+}
+
+/// Pointers are borrowed for the duration of this synchronous callback.
+pub type UiSimSinkV2 = extern "system" fn(*mut c_void, *const SimActorV2, *const UiSimSceneV2);
+/// Like V1, including unmasked head, full-model and explicit-bounds views.
+pub type VisitUiSimFrameV2 =
+    extern "system" fn(Option<NeedSimModelV1>, Option<UiSimSinkV2>, *mut c_void) -> i32;
+pub const UI_SIM_SYMBOL_V2: &[u8] = b"oh_visit_ui_sim_frame_v2\0";
+
 pub type ReadLightRigV1 = extern "system" fn(u64) -> u32;
 pub const LIGHT_RIG_SYMBOL_V1: &[u8] = b"oh_object_light_rig_v1\0";
 

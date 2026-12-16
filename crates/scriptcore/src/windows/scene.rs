@@ -4,7 +4,10 @@
 use std::{ffi::c_void, sync::OnceLock};
 
 use super::{lock, WindowRegistry, WINDOWS};
-use crate::saved_native_reader;
+use crate::{
+    saved_native_reader,
+    sim_frame::{UiSimViewV2, UI_FRAME_MENU},
+};
 
 type Ready = extern "system" fn(*mut c_void, u64, i32) -> i32;
 static READY: OnceLock<Ready> = OnceLock::new();
@@ -18,12 +21,12 @@ pub extern "system" fn oh_cas_enable_scene(sink: Option<Ready>) -> i32 {
 #[derive(Default)]
 pub(super) struct Scene {
     pub(super) objects: Vec<u64>,
-    pub(super) head: Option<[f32; 2]>,
+    pub(super) view: UiSimViewV2,
 }
 
 impl Scene {
-    pub(super) fn draws_head(&self) -> bool {
-        self.head.is_some() && !self.objects.is_empty()
+    pub(super) fn draws_model(&self) -> bool {
+        self.view.mode != 0 && !self.objects.is_empty()
     }
 }
 
@@ -33,6 +36,7 @@ pub(crate) struct HeadWindow {
     pub objects: Vec<u64>,
     pub size: [f32; 2],
     pub extent: [u32; 2],
+    pub view: UiSimViewV2,
 }
 
 /// Take a local snapshot before calling the actor visitor.
@@ -125,9 +129,37 @@ pub(crate) fn setup_head(handle: u32, x: f32, y: f32) {
         else {
             return;
         };
-        scene.head = Some(target);
+        scene.view.mode = UI_FRAME_MENU;
     }
     saved_native_reader::menu::set_target(target);
+}
+
+pub(crate) fn frame(handle: u32, mode: u32, bounds: [[f32; 3]; 2]) {
+    if !bounds.iter().flatten().all(|x| x.is_finite()) {
+        return;
+    }
+    if let Some(scene) = lock(&WINDOWS)
+        .windows
+        .get_mut(&handle)
+        .and_then(|w| w.scene.as_mut())
+    {
+        scene.view.mode = mode;
+        scene.view.bounds = bounds;
+    }
+}
+
+pub(crate) fn orient(handle: u32, angles: [f32; 3], zoom: f32) {
+    if !zoom.is_finite() || !angles.into_iter().all(f32::is_finite) {
+        return;
+    }
+    if let Some(scene) = lock(&WINDOWS)
+        .windows
+        .get_mut(&handle)
+        .and_then(|w| w.scene.as_mut())
+    {
+        scene.view.angles = angles;
+        scene.view.zoom = zoom;
+    }
 }
 
 pub(crate) fn loaded(handle: u32) -> i8 {

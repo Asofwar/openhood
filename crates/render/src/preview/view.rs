@@ -368,6 +368,25 @@ impl CameraView {
         }
     }
 
+    /// Supply an explicit camera up axis, including roll at the poles.
+    /// Apply projection offsets after setting this axis.
+    pub fn with_up_axis(mut self, up: [f32; 3]) -> Result<Self> {
+        let up = Vec3::from_array(up);
+        ensure!(
+            self.direction.cross(up).try_normalize().is_some(),
+            "invalid camera up axis"
+        );
+        let [near, far] = self.depths;
+        let matrix = Mat4::perspective_rh(self.fov_y, self.aspect, near, far)
+            * Mat4::look_to_rh(Vec3::from_array(self.eye), self.direction, up);
+        let rows = matrix.transpose();
+        self.view_axes = [rows.x_axis.truncate(), rows.y_axis.truncate()];
+        self.matrix = matrix.to_cols_array_2d();
+        self.frustum = ViewFrustum::from_projection(self.matrix);
+        ensure!(self.frustum.is_some(), "invalid oriented camera projection");
+        Ok(self)
+    }
+
     /// Moves the perspective window right and up at unit depth. The scene
     /// moves in the opposite direction. The eye, focus and pose axes stay put.
     pub fn with_projection_offset(mut self, offset: [f32; 2]) -> Result<Self> {

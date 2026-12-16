@@ -161,6 +161,10 @@ pub(crate) fn camera(ags: u32) -> Option<crate::sim_frame::UiSimCameraV1> {
     Some(profile::installed()?.camera.as_ref()?.for_flags(ags))
 }
 
+pub(crate) fn bounds_camera() -> Option<crate::sim_frame::UiSimCameraV1> {
+    profile::installed()?.camera.as_ref()?.for_bounds()
+}
+
 fn parameters(guid: u64, age_gender_species: u32, profile: &Profile) -> Option<PieMenuV1> {
     let mut readers = READERS.lock().ok()?;
     let reader = readers.active.as_mut()?;

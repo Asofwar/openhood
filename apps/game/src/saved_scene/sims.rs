@@ -82,7 +82,7 @@ struct Collector<'a> {
     has_root: &'a dyn Fn(i32) -> bool,
     active: &'a dyn Fn(u32, u64) -> bool,
     inputs: BTreeMap<u32, Input>,
-    heads: Vec<(u32, abi::UiSimHeadV1)>,
+    heads: Vec<(u32, abi::UiSimSceneV2)>,
     stats: Stats,
     error: Option<anyhow::Error>,
 }
@@ -97,7 +97,7 @@ extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
     receive(context, actor, None);
 }
 
-fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const abi::UiSimHeadV1>) {
+fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const abi::UiSimSceneV2>) {
     receive_frame(context, actor, head, None, None);
 }
 
@@ -126,7 +126,7 @@ extern "system" fn accept_complete(context: *mut c_void, frame: *const SimActorV
 fn receive_frame(
     context: *mut c_void,
     actor: *const SimActorV2,
-    head: Option<*const abi::UiSimHeadV1>,
+    head: Option<*const abi::UiSimSceneV2>,
     rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
     translations: Option<&abi::SimArrayV1<JointTranslationV1>>,
 ) {
@@ -140,7 +140,8 @@ fn receive_frame(
         let actor = unsafe { actor.as_ref() }.context("null saved Sim frame")?;
         if let Some(pointer) = head {
             // SAFETY: the private visitor lends the descriptor alongside the actor.
-            let head = unsafe { pointer.as_ref() }.context("null Sim head descriptor")?;
+            let scene = unsafe { pointer.as_ref() }.context("null Sim scene descriptor")?;
+            let head = &scene.head;
             if actor.status == abi::READY {
                 ensure!(
                     head.window != 0
@@ -148,7 +149,7 @@ fn receive_frame(
                         && head.size.iter().all(|n| n.is_finite() && *n > 0.),
                     "invalid private Sim viewport"
                 );
-                state.heads.push((actor.handle, *head));
+                state.heads.push((actor.handle, *scene));
             }
         }
         unsafe { state.push(actor, rotations, translations) }

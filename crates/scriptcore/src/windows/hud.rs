@@ -165,7 +165,7 @@ impl Window {
             return None;
         }
         // Scene windows only submit their own scene, never the base paint.
-        if self.scene_manager && !self.scene.as_ref().is_some_and(|s| s.draws_head()) {
+        if self.scene_manager && !self.scene.as_ref().is_some_and(|s| s.draws_model()) {
             return None;
         }
         let drawable = self.properties.contains_key(&DRAWABLE_PROPERTY)
@@ -285,7 +285,7 @@ pub(super) fn head_windows(registry: &WindowRegistry) -> Vec<scene::HeadWindow> 
     if !registry
         .windows
         .values()
-        .any(|w| w.scene.as_ref().is_some_and(|s| s.draws_head()))
+        .any(|w| w.scene.as_ref().is_some_and(|s| s.draws_model()))
     {
         return heads;
     }
@@ -306,6 +306,7 @@ pub(super) fn head_windows(registry: &WindowRegistry) -> Vec<scene::HeadWindow> 
                 heads.push(scene::HeadWindow {
                     handle,
                     objects: scene.objects.clone(),
+                    view: scene.view,
                     size: layer.size,
                     extent,
                 });

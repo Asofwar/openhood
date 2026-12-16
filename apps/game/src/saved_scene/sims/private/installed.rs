@@ -103,7 +103,17 @@ fn menu_actor_moves_without_reloading_the_model() -> Result<()> {
                             uploads += 1;
                             actor.model = model;
                         }
-                        sink(ctx, &actor, &params);
+                        sink(
+                            ctx,
+                            &actor,
+                            &UiSimSceneV2 {
+                                head: params,
+                                view: UiSimViewV2 {
+                                    mode: abi::UI_FRAME_MENU,
+                                    ..Default::default()
+                                },
+                            },
+                        );
                         1
                     },
                     |_| 0,

@@ -677,6 +677,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_FrameAllImpl") => (Void, &[Scalar("u32"), Pointer], "crate::windows::scene::frame(_arg0, crate::sim_frame::UI_FRAME_ALL, [[0.; 3]; 2]);"),
+            ("ScriptCore.CASUtils", "CASUtils_FrameBoundImpl") => (Void, &[Scalar("u32"), AbiKind::Aggregate(12), AbiKind::Aggregate(12), Pointer], "crate::windows::scene::frame(_arg0, crate::sim_frame::UI_FRAME_BOUND, [crate::native::read_vector3(_arg1.0), crate::native::read_vector3(_arg2.0)]);"),
+            ("ScriptCore.CASUtils", "CASUtils_FrameHeadImpl") => (Void, &[Scalar("u32"), Pointer], "crate::windows::scene::frame(_arg0, crate::sim_frame::UI_FRAME_HEAD, [[0.; 3]; 2]);"),
+            ("ScriptCore.CASUtils", "CASUtils_SetCameraOrientationImpl") => (Void, &[Scalar("u32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::windows::scene::orient(_arg0, [_arg1, _arg2, _arg3], _arg4);"),
             ("ScriptCore.World", "World_GetGameObjTuningDataImpl") => (Pointer, &[Scalar("u64")], "crate::saved_native_reader::lot_state::tuning::get(_arg0)"),
             ("ScriptCore.World", "World_SetGameObjTuningDataImpl") => (Void, &[Scalar("u64"), Pointer], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg1, |bytes| crate::saved_native_reader::lot_state::tuning::set(_arg0, bytes)) }"),
             ("ScriptCore.World", "World_HandToolAttach") => (Scalar("i8"), &[Scalar("u64"), Scalar("i8")], "i8::from(crate::saved_native_reader::lot_state::hand::hand_attach(_arg0, _arg1 != 0))"),

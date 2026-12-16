@@ -14,6 +14,7 @@ pub struct HeadLights {
 pub struct HeadDraw<'a> {
     pub mesh: &'a GpuMesh,
     pub skin: &'a Skinning,
+    /// Negative skips the interaction-menu cut for normal CAS scenes.
     pub radius: f32,
     pub fade_y: f32,
     pub fade_z: f32,
