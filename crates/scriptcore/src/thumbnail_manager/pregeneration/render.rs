@@ -44,11 +44,11 @@ fn encode(image: RgbaImage, [width, height]: [u32; 2]) -> Option<Vec<u8>> {
     Some(bytes.into_inner())
 }
 
-pub(super) fn archived(target: Target) -> Option<Vec<u8>> {
-    let data = windows::packed_image(target.key)?;
+fn authored_picture(target: Target) -> Option<Vec<u8>> {
+    let data = saved_or_catalog(target.key).ok()??;
     let image = pixels(&data)?;
     if image.dimensions() == (target.extent[0], target.extent[1]) {
-        return Some(data);
+        return Some(data.into_owned());
     }
     encode(image, target.extent)
 }
@@ -64,37 +64,81 @@ fn texture_image(key: Tgi) -> Option<RgbaImage> {
     pixels(&saved_or_catalog(key).ok()??)
 }
 
-fn finish(key: Tgi) -> Option<RgbaImage> {
+fn diffuse(key: Tgi, data: &[u8]) -> Option<Tgi> {
     let id = key.group & 0x00ff_ffff;
     let base = catalog_key(key);
     let custom = resources::user_presets::for_product(base);
     let values = if let Some(design) = custom.iter().find(|design| design.id == id) {
         design.xml.clone()
     } else {
-        let list = objd::finish_presets_xml(&saved_or_catalog(base).ok()??).ok()?;
+        let list = if key.type_id == catalog_wall::FINISH_TYPE {
+            objd::finish_presets_xml(data).ok()?
+        } else {
+            objd::build::presets_xml(key.type_id, data).ok()?
+        };
         list.into_iter()
             .find(|(preset, _)| id == 0 || *preset == id)?
             .1?
     };
     let xml: Vec<_> = values.into_iter().flat_map(u16::to_le_bytes).collect();
     let material = objd::design_inputs(&xml).ok()?;
-    material.diffuse.into_iter().find_map(texture_image)
+    let vfs = resources::player_vfs().ok()?;
+    material
+        .diffuse
+        .into_iter()
+        .find(|key| matches!(key.type_id, types::DDS | types::IMAG_PNG) && vfs.get(key).is_some())
 }
 
-fn product(source: Tgi) -> Option<Tgi> {
-    match source.type_id {
-        types::OBJD | types::MODL => Some(source),
+fn product(target: Target) -> Option<Scene> {
+    use oh_formats::audio_tuning::name_hash;
+
+    let source = target.source;
+    let mut scene = Scene {
+        geometry_id: if target.geometry != 0 {
+            target.geometry
+        } else {
+            name_hash(match source.type_id {
+                objd::build::FENCE => "thumbnailfence",
+                types::STAIR_STYLE => "thumbnailstairs",
+                _ => "thumbnail",
+            })
+        },
+        material_id: target.material,
+        ..Default::default()
+    };
+    let model = match source.type_id {
+        types::OBJD | types::MODL => source,
         objd::build::FENCE | objd::build::FIREPLACE => {
             let data = saved_or_catalog(catalog_key(source)).ok()??;
-            objd::build::preview_model(source.type_id, &data).ok()?
+            if source.type_id == objd::build::FENCE {
+                let fence = objd::build::product(source.type_id, &data).ok()?.build?;
+                scene.camera = Some(name_hash(if fence.half_wall {
+                    "DefaultHalfWall"
+                } else {
+                    "DefaultFence"
+                }));
+                scene.object_diffuse = diffuse(source, &data);
+            }
+            objd::build::preview_model(source.type_id, &data).ok()??
         }
         types::STAIR_STYLE | types::RAILING_STYLE => {
             let data = saved_or_catalog(catalog_key(source)).ok()??;
             let model = objd::parse_modular_models(source.type_id, &data).ok()?;
-            model.tile.or(model.step).or(model.trim)
+            scene.camera = Some(name_hash("DefaultStairs"));
+            scene.object_diffuse = diffuse(source, &data);
+            model.tile?
         }
-        _ => None,
-    }
+        catalog_wall::FINISH_TYPE => {
+            let data = saved_or_catalog(catalog_key(source)).ok()??;
+            let finish = objd::finish_product(&data).ok()?;
+            scene.camera = Some(name_hash("DefaultPattern"));
+            scene.object_diffuse = diffuse(source, &data);
+            finish.model_link.filter(|key| key.type_id == types::VPXY)?
+        }
+        _ => return None,
+    };
+    scene.object_model = Some(model);
+    Some(scene)
 }
 
 fn sample(target: Target) -> Option<Vec<u8>> {
@@ -168,23 +212,25 @@ pub(super) fn outfit(target: Target, scene: &Scene) -> Option<Vec<u8>> {
     if target.source.type_id != types::SIMO {
         return image(target);
     }
-    let draw = || {
-        let bytes = resources::with_outfit(target.source, |data| Ok(data.to_vec())).ok()?;
-        let frame = PortraitV1 {
-            outfit: target.source.into(),
-            age_gender: target.age_gender,
-            index: target.preset,
-            camera: target.camera,
-            technique: target.technique as u8,
-            extent: target.extent,
-            ..Default::default()
-        };
-        portraits::render(frame, &bytes, scene)
+    let bytes = resources::with_outfit(target.source, |data| Ok(data.to_vec())).ok()?;
+    let frame = PortraitV1 {
+        outfit: target.source.into(),
+        age_gender: target.age_gender,
+        index: target.preset,
+        camera: target.camera,
+        technique: target.technique as u8,
+        extent: target.extent,
+        ..Default::default()
     };
-    draw()
+    portraits::render(frame, &bytes, scene)
 }
 
 pub(super) fn image(target: Target) -> Option<Vec<u8>> {
+    // Explicit custom artwork is a source asset. Generated images of other
+    // types must be rebuilt, even when a previous size exists in the cache.
+    if target.key.type_id & !3 == 0x2e75_c764 {
+        return authored_picture(target);
+    }
     let source = target.source;
     match source.type_id {
         types::CASP => windows::image_services::render_cas(
@@ -194,21 +240,12 @@ pub(super) fn image(target: Target) -> Option<Vec<u8>> {
             target.age_gender,
         ),
         types::COMPOUND_BLEND | types::SKIN_TONE_PRESET | types::FUR_BLEND | COAT => sample(target),
-        catalog_wall::FINISH_TYPE => encode(finish(source)?, target.extent),
         objd::build::PAINT => {
             let data = saved_or_catalog(source).ok()??;
             let (texture, _) = catalog_wall::parse_terrain_brush(&data).ok()?;
             encode(texture_image(texture)?, target.extent)
         }
-        _ => {
-            let scene = Scene {
-                object_model: Some(product(source)?),
-                geometry_id: target.geometry,
-                material_id: target.material,
-                ..Default::default()
-            };
-            group_portrait::render(&scene, target.extent, 1)
-        }
+        _ => group_portrait::render(&product(target)?, target.extent, 1),
     }
 }
 

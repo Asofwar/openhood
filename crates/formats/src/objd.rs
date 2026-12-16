@@ -460,7 +460,7 @@ pub fn finish_product(bytes: &[u8]) -> Result<Object, Error> {
     }
     let mut product = common_product(&mut body, String::new())?;
     let kind = body.word()?;
-    lookup(&keys, body.count()?)?;
+    product.model_link = lookup(&keys, body.count()?)?;
     let category = body.word()?;
     product.finish = Some(FinishProduct {
         kind,

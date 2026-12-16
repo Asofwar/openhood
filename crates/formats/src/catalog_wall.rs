@@ -402,11 +402,19 @@ mod tests {
         let offset = bytes.len() as u32 - 8;
         bytes[4..8].copy_from_slice(&offset.to_le_bytes());
         bytes.extend(1u32.to_le_bytes());
-        bytes.extend([0; 16]);
+        let model = oh_dbpf::Tgi {
+            type_id: crate::types::VPXY,
+            group: 0,
+            instance: 49,
+        };
+        bytes.extend(model.type_id.to_le_bytes());
+        bytes.extend(model.group.to_le_bytes());
+        bytes.extend(model.instance.to_le_bytes());
         let product = parse_finish(&bytes).unwrap();
         assert_eq!((product.kind, product.category, product.surface), (1, 2, 6));
         assert_eq!(product.material, "test");
         let object = crate::objd::finish_product(&bytes).unwrap();
+        assert_eq!(object.model_link, Some(model));
         let finish = object.finish.unwrap();
         assert_eq!(object.preset_ids, [71]);
         assert_eq!((finish.kind, finish.category), (1, 2));

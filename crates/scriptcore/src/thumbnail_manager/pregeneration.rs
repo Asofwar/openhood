@@ -41,16 +41,15 @@ impl Progress {
             .wrapping_add(u64::from(self.total) << 20)
             .wrapping_add(u64::from(self.processed))
     }
-
-    fn retire(&mut self, success: bool) {
-        self.processed = self.processed.wrapping_add(1);
-        self.succeeded = self.succeeded.wrapping_add(u32::from(success));
-    }
 }
+
+// One preparation and one retirement per description, even when its output
+// vector includes several sizes.
+type Job = Vec<Target>;
 
 #[derive(Default)]
 struct Batch {
-    jobs: VecDeque<Target>,
+    jobs: VecDeque<Job>,
     progress: Progress,
     images: BTreeMap<Tgi, Arc<[u8]>>,
     pending: bool,
@@ -59,15 +58,27 @@ struct Batch {
 type Session = Arc<Mutex<Batch>>;
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+fn selection() -> Option<u32> {
+    static FLAGS: OnceLock<Option<u32>> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        std::env::var("OPENHOOD_BOOT_GENERATE_THUMBNAILS")
+            .ok()
+            .map(|selection| catalog::selection(&selection))
+    })
+}
+
 thread_local! {
     // Only requests made by the start delegate belong to its declared count.
-    static MANAGED: RefCell<Option<Vec<Target>>> = const { RefCell::new(None) };
+    static MANAGED: RefCell<Option<Vec<Job>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn collect<I: Iterator<Item = Target>>(requests: impl FnOnce() -> I) {
     MANAGED.with_borrow_mut(|slot| {
         if let Some(targets) = slot {
-            targets.extend(requests());
+            let job: Job = requests().collect();
+            if !job.is_empty() {
+                targets.push(job);
+            }
         }
     });
 }
@@ -101,6 +112,8 @@ pub(crate) fn status() -> u64 {
 }
 
 pub(crate) fn packed(key: Tgi) -> Option<Arc<[u8]>> {
+    // Avoid touching the manager locks in the ordinary UI image path.
+    selection()?;
     session()?
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -109,16 +122,20 @@ pub(crate) fn packed(key: Tgi) -> Option<Arc<[u8]>> {
         .cloned()
 }
 
-fn finish(batch: &Session, key: Tgi, image: Option<Vec<u8>>) {
+fn finish(batch: &Session, job: Job, draw: impl Fn(Target) -> Option<Vec<u8>>) {
     // A late completion retains only its original session, never the next
     // manager's cache or counters.
+    for target in job {
+        let Some(bytes) = draw(target).filter(|image| !image.is_empty()) else {
+            continue;
+        };
+        let mut state = batch.lock().unwrap_or_else(PoisonError::into_inner);
+        state.images.insert(target.key, bytes.into());
+        state.progress.succeeded = state.progress.succeeded.wrapping_add(1);
+    }
     let mut state = batch.lock().unwrap_or_else(PoisonError::into_inner);
     state.pending = false;
-    let image = image.filter(|bytes| !bytes.is_empty());
-    state.progress.retire(image.is_some());
-    if let Some(bytes) = image {
-        state.images.insert(key, bytes.into());
-    }
+    state.progress.processed = state.progress.processed.wrapping_add(1);
 }
 
 fn start(flags: u32) -> Option<Session> {
@@ -138,7 +155,9 @@ fn start(flags: u32) -> Option<Session> {
     let jobs = catalog::jobs(vfs, flags);
     {
         let mut state = batch.lock().unwrap_or_else(PoisonError::into_inner);
-        state.progress.total = jobs.len() as u32;
+        state.progress.total = jobs
+            .iter()
+            .fold(0u32, |total, job| total.wrapping_add(job.len() as u32));
         state.jobs = jobs;
     }
     if callback != 0 {
@@ -151,10 +170,6 @@ fn start(flags: u32) -> Option<Session> {
         let requests = MANAGED.take().unwrap_or_default();
         let mut state = batch.lock().unwrap_or_else(PoisonError::into_inner);
         state.progress.total = state.progress.total.wrapping_add(count);
-        // A managed caller counts even an image rejected by the factory. It
-        // has already returned and no rendering ticket can arrive for it.
-        let rejected = count.saturating_sub(requests.len() as u32);
-        state.progress.processed = state.progress.processed.wrapping_add(rejected);
         state.jobs.extend(requests);
     }
     Some(batch)
@@ -181,49 +196,39 @@ fn preparation_request(target: Target) -> Option<Request> {
 
 /// The startup host calls this only after the original managed hooks have
 /// been registered. A managed preparation must regain a scheduler permit
-/// before another size can be processed.
+/// before another request can be processed.
 #[no_mangle]
 pub extern "system" fn oh_thumbnail_pregeneration_step() -> i32 {
     std::panic::catch_unwind(step).unwrap_or(-1)
 }
 
 fn step() -> i32 {
-    static FLAGS: OnceLock<Option<u32>> = OnceLock::new();
-    let Some(flags) = *FLAGS.get_or_init(|| {
-        std::env::var("OPENHOOD_BOOT_GENERATE_THUMBNAILS")
-            .ok()
-            .map(|selection| catalog::selection(&selection))
-    }) else {
+    let Some(flags) = selection() else {
         return -1;
     };
     let Some(batch) = session().or_else(|| start(flags)) else {
         return -1;
     };
-    let target = {
+    let job = {
         let mut state = batch.lock().unwrap_or_else(PoisonError::into_inner);
         if state.pending {
             return 2;
         }
-        let Some(target) = state.jobs.pop_front() else {
+        let Some(job) = state.jobs.pop_front() else {
             return 0;
         };
         state.pending = true;
-        target
+        job
     };
-    if let Some(image) = render::archived(target) {
-        finish(&batch, target.key, Some(image));
-        return 1;
-    }
-    if let Some(request) = preparation_request(target) {
+    if let Some(request) = job.first().copied().and_then(preparation_request) {
         preparation::enqueue(vec![request], move |scenes| {
-            let image = scenes
-                .first()
-                .and_then(|scene| render::outfit(target, scene));
-            finish(&batch, target.key, image);
+            finish(&batch, job, |target| {
+                render::outfit(target, scenes.first()?)
+            });
         });
         2
     } else {
-        finish(&batch, target.key, render::image(target));
+        finish(&batch, job, render::image);
         1
     }
 }
@@ -252,17 +257,53 @@ mod tests {
     }
 
     #[test]
+    fn cas_preparation_keeps_the_resource_group_separate_from_the_age_mask() {
+        let mut tile = target();
+        tile.source.type_id = types::CASP;
+        tile.source.group = 0x2000_0007;
+        tile.key.type_id = 0x626f_60ce;
+        tile.age_gender = 0x2120;
+        tile.preset = 17;
+        let request = preparation_request(tile).unwrap();
+        assert_eq!(request.kind, 1);
+        assert_eq!(request.size, 2);
+        assert_eq!(request.index, 17);
+        assert_eq!(request.values, [0x2120, 0, 0x2000_0007]);
+        tile.source.type_id = types::SIMO;
+        let outfit = preparation_request(tile).unwrap();
+        assert_eq!(outfit.kind, 3);
+        assert_eq!(outfit.values, [0x2000_0007, 0, 0]);
+    }
+
+    #[test]
     fn a_failed_size_retires_without_publishing_bytes() {
         let batch = Arc::new(Mutex::new(Batch::default()));
         batch.lock().unwrap().progress.total = 2;
         let key = target().key;
-        finish(&batch, key, None);
+        finish(&batch, vec![target()], |_| None);
         assert_eq!(batch.lock().unwrap().progress.packed(), (2 << 20) | 1);
         assert!(batch.lock().unwrap().images.is_empty());
-        finish(&batch, key, Some(vec![1, 2]));
+        finish(&batch, vec![target()], |_| Some(vec![1, 2]));
         let state = batch.lock().unwrap();
         assert_eq!(state.progress.packed(), (1 << 40) | (2 << 20) | 2);
         assert_eq!(&*state.images[&key], &[1, 2]);
+    }
+
+    #[test]
+    fn one_job_counts_once_even_when_two_of_three_sizes_succeed() {
+        let batch = Arc::new(Mutex::new(Batch::default()));
+        let job: Job = (0..3)
+            .map(|size| {
+                let mut image = target();
+                image.key.type_id = 0x0580_a2b4 + size;
+                image
+            })
+            .collect();
+        batch.lock().unwrap().progress.total = job.len() as u32;
+        finish(&batch, job, |t| (t.key.type_id & 3 != 1).then_some(vec![1]));
+        let state = batch.lock().unwrap();
+        assert_eq!(state.progress.packed(), (2 << 40) | (3 << 20) | 1);
+        assert_eq!(state.images.len(), 2);
     }
 
     #[test]

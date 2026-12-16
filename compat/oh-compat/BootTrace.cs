@@ -387,8 +387,8 @@ namespace OpenHood.Compat
             }
             ulong status = ThumbnailPregenerationStatus();
             const ulong mask = (1UL << 20) - 1;
-            Stage("processed " + (status & mask) + " of " + ((status >> 20) & mask)
-                + " thumbnails, generated " + ((status >> 40) & mask));
+            Stage("processed " + (status & mask) + " thumbnail requests, generated "
+                + ((status >> 40) & mask) + " of " + ((status >> 20) & mask) + " sizes");
             return result;
         }
 

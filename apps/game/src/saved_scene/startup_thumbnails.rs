@@ -43,6 +43,7 @@ impl Assets {
 /// With a save, SavedSceneBinding already owns both callbacks. This shorter
 /// registration is used only for an explicitly selected startup generation.
 pub(crate) struct Registration {
+    stop: extern "system" fn(),
     set_portrait: SetPortraitProducerV1,
     set_group: SetGroupPortraitProducerV1,
     _worker: SavedSceneWorker,
@@ -54,14 +55,15 @@ impl Registration {
         // SAFETY: The bridge is the one selected by the managed host. The
         // registration holds the module until both callbacks and the render
         // worker have finished. Symbols have the same ABI as SavedSceneBinding.
-        let (library, set_portrait, set_group, readiness) = unsafe {
+        let (library, set_portrait, set_group, readiness, stop) = unsafe {
             let library = libloading::Library::new(path)?;
             let single = *library.get::<SetPortraitProducerV1>(SET_PORTRAIT_PRODUCER_V1)?;
             let group =
                 *library.get::<SetGroupPortraitProducerV1>(SET_GROUP_PORTRAIT_PRODUCER_V1)?;
             let readiness =
                 *library.get::<LotSpatialReadiness>(b"oh_saved_lot_spatial_readiness")?;
-            (library, single, group, readiness)
+            let stop = *library.get::<extern "system" fn()>(b"oh_save_stop_thumbnails")?;
+            (library, single, group, readiness, stop)
         };
         let worker = SavedSceneWorker::start_with_lots(game, None, readiness, 0, BTreeMap::new())?;
         let mut active = REQUESTS
@@ -81,6 +83,7 @@ impl Registration {
         }
         drop(active);
         Ok(Self {
+            stop,
             set_portrait,
             set_group,
             _worker: worker,
@@ -91,6 +94,7 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        (self.stop)();
         (self.set_group)(None);
         (self.set_portrait)(None);
         REQUESTS

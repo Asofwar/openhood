@@ -48,7 +48,7 @@ struct Args {
     /// Write the boot trace and report to a new directory.
     #[arg(long, requires = "script_boot_trace", value_name = "DIRECTORY")]
     script_boot_output: Option<PathBuf>,
-    /// Maximum run time in seconds (default: 30 for startup, 3600 for live or saved profiles).
+    /// Maximum run time in seconds (30 for ordinary startup, 3600 for live, saved or thumbnail runs).
     #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=(i32::MAX as u64 / 1000)))]
     script_boot_seconds: Option<u64>,
     /// Pass an installed world name to the original startup sequence.
@@ -107,6 +107,11 @@ fn thumbnail_switch(value: std::ffi::OsString) -> std::ffi::OsString {
     };
     let (name, selection) = option.split_once([':', '=']).unwrap_or((option, "base"));
     if name.eq_ignore_ascii_case("generateThumbnails") {
+        let selection = if selection.is_empty() {
+            "base"
+        } else {
+            selection
+        };
         return format!("--generateThumbnails={selection}").into();
     }
     value
@@ -211,6 +216,26 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_mode_accepts_an_original_switch_and_an_explicit_timeout() {
+        let mut args = vec![
+            "openhood",
+            "--script-boot-trace",
+            "-generateThumbnails:CAS.EP05",
+        ];
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(args.iter().map(|arg| thumbnail_switch((*arg).into()))).unwrap()
+        };
+        let selected = parse(&args);
+        assert_eq!(selected.generate_thumbnails.as_deref(), Some("CAS.EP05"));
+        assert_eq!(selected.boot_timeout().as_secs(), 3600);
+        args[2] = "--generateThumbnails";
+        args.extend(["--script-boot-seconds", "900"]);
+        let base = parse(&args);
+        assert_eq!(base.generate_thumbnails.as_deref(), Some("base"));
+        assert_eq!(base.boot_timeout().as_secs(), 900);
+    }
 
     #[test]
     fn saved_profile_allows_time_for_fifty_game_hours() {

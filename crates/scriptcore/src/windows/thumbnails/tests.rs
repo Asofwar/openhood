@@ -1,5 +1,21 @@
 use super::*;
 
+#[test]
+fn model_thumbnail_preserves_the_low_word_and_hashes_material_bytes_after_geometry() {
+    let mut req = request();
+    req.source = key(types::MODL, 1);
+    req.material = 0x12_00_00_00;
+    req.geometry = 0;
+    let result = req.key(2, None).unwrap();
+    assert_eq!(result.type_id, 0xad36_6f96);
+    assert_eq!(result.instance, 0x0000_0012_90ab_cdef);
+    assert_eq!(result.group, 1);
+    req.geometry = 1;
+    assert_ne!(req.key(2, None), Some(result));
+    req.source.group = 0x02c3_bdf7;
+    assert_eq!(req.key(0, None), Some(key(0x7aed_2fc0, 0x02c3_bdf7)));
+}
+
 fn key(type_id: u32, group: u32) -> Tgi {
     Tgi {
         type_id,

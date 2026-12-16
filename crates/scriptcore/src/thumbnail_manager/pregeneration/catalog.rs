@@ -6,7 +6,7 @@ use oh_dbpf::Tgi;
 use oh_formats::{casp, compound_blend, morphs, sim_presets, types};
 use oh_vfs::Vfs;
 
-use super::Target;
+use super::{Job, Target};
 use crate::{resources, windows};
 
 const OBJECTS: u32 = 1;
@@ -60,7 +60,7 @@ pub(super) fn selection(value: &str) -> u32 {
 }
 
 fn selected(flags: u32, source: Tgi) -> bool {
-    flags & BASE.wrapping_shl(source.group >> 27) != 0
+    flags & 1u32.wrapping_shl((source.group >> 27) + 4) != 0
 }
 
 #[derive(Default)]
@@ -72,8 +72,9 @@ struct Description {
 }
 
 impl Description {
-    fn append(self, source: Tgi, jobs: &mut VecDeque<Target>) {
+    fn append(self, source: Tgi, jobs: &mut VecDeque<Job>) {
         let sizes = if source.type_id == COAT { 3..4 } else { 0..3 };
+        let mut job = Job::with_capacity(sizes.len());
         for size in sizes {
             let Some((key, extent)) = windows::pregeneration_target(
                 source,
@@ -84,7 +85,7 @@ impl Description {
             ) else {
                 continue;
             };
-            jobs.push_back(Target {
+            job.push(Target {
                 source,
                 key,
                 extent,
@@ -96,10 +97,13 @@ impl Description {
                 technique: 0,
             });
         }
+        if !job.is_empty() {
+            jobs.push_back(job);
+        }
     }
 }
 
-fn cas(key: Tgi, data: &[u8], jobs: &mut VecDeque<Target>) {
+fn cas(key: Tgi, data: &[u8], jobs: &mut VecDeque<Job>) {
     let mut add = |index, age_gender| {
         Description {
             index,
@@ -179,7 +183,7 @@ fn cas(key: Tgi, data: &[u8], jobs: &mut VecDeque<Target>) {
     }
 }
 
-pub(super) fn jobs(vfs: &Vfs, flags: u32) -> VecDeque<Target> {
+pub(super) fn jobs(vfs: &Vfs, flags: u32) -> VecDeque<Job> {
     let mut jobs = VecDeque::new();
     for (section, category) in [
         (OBJECTS, 4),
