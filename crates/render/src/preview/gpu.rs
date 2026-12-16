@@ -2390,17 +2390,73 @@ mod tests {
 
     #[test]
     fn billboard_inputs_keep_the_regular_transform_stream_unchanged() -> Result<()> {
-        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 2560);
-        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 4160);
-        let instance = Instance::new([1.0, 2.0, 3.0], 2.0, 0.4);
+        // The shared stream includes the pool clip plane. Only the two
+        // atlas rectangles and blend/depth pair use the optional stream.
+        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 2720);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 4320);
+        let yaw = 0.4f32;
+        let (sin, cos) = yaw.sin_cos();
+        let mut instance = Instance::new([1.0, 2.0, 3.0], 4.0, yaw).with_object_light(
+            [5., 6., 7.],
+            [8., 9., 10.],
+            [11., 12., 13.],
+        );
+        instance.transform.waterline = 14.;
         let framed =
-            instance.with_billboard_frames([0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0], 0.0, 0.6);
+            instance.with_billboard_frames([0.0, 0.1, 0.5, 0.8], [0.5, 0.2, 1.0, 0.9], 0.3, 0.6);
         assert!(!instance.uses_billboard_frames());
         assert!(framed.uses_billboard_frames());
         assert_eq!(
             bytemuck::bytes_of(&instance.transform),
+            bytemuck::bytes_of(&[
+                1., 2., 3., 4., sin, cos, 5., 6., 7., 1., 8., 9., 10., 11., 12., 13., 14.,
+            ]),
+        );
+        assert_eq!(
+            bytemuck::bytes_of(&instance.transform),
             bytemuck::bytes_of(&framed.transform),
         );
+        assert_eq!(
+            bytemuck::bytes_of(&framed.billboard),
+            bytemuck::bytes_of(&[0.0f32, 0.1, 0.5, 0.8, 0.5, 0.2, 1.0, 0.9, 0.3, 0.6]),
+        );
         Ok(())
+    }
+
+    #[test]
+    fn instance_vertex_layouts_match_the_packed_streams() {
+        use VertexFormat::{Float32, Float32x2, Float32x3, Float32x4};
+        let check =
+            |layout: &VertexBufferLayout<'_>, stride: u64, fields: &[(u32, u64, VertexFormat)]| {
+                assert_eq!(layout.step_mode, VertexStepMode::Instance);
+                assert_eq!(layout.array_stride, stride);
+                assert_eq!(layout.attributes.len(), fields.len());
+                for (attr, expected) in layout.attributes.iter().zip(fields) {
+                    assert_eq!((attr.shader_location, attr.offset, attr.format), *expected);
+                }
+            };
+        for billboards in [false, true] {
+            let [_, transform, atlas] = vertex_layouts(billboards);
+            check(
+                &transform.unwrap(),
+                68,
+                &[
+                    (3, 0, Float32x4),
+                    (4, 16, Float32x2),
+                    (10, 24, Float32x4),
+                    (11, 40, Float32x3),
+                    (12, 52, Float32x3),
+                    (13, 64, Float32),
+                ],
+            );
+            assert_eq!(atlas.is_some(), billboards);
+            if let Some(layout) = atlas {
+                check(
+                    &layout,
+                    40,
+                    &[(5, 0, Float32x4), (6, 16, Float32x4), (7, 32, Float32x2)],
+                );
+            }
+        }
     }
 }
