@@ -216,6 +216,27 @@ namespace OpenHood.Compat
                         AdjustWorldArrayReturn(method, import);
                         AdjustWorldArrayOutputs(method, import);
                         AdjustStreamBuffer(method, import);
+                        if (method.DeclaringType.FullName == "ScriptCore.Simulator"
+                            && import.EntryPoint == "Simulator_AppendToScriptErrorFileImpl"
+                            && IsEngineImportModule(import.Module.Name))
+                        {
+                            if (!method.IsStatic || method.Parameters.Count != 2
+                                || method.ReturnType.FullName != "System.Boolean"
+                                || method.Parameters[0].ParameterType.FullName != "System.UInt32"
+                                || method.Parameters[1].ParameterType.FullName != "System.Char[]"
+                                || method.Parameters[1].HasMarshalInfo)
+                                throw new InvalidOperationException("Unexpected script error buffer in " + method.FullName + ".");
+                            var text = method.Parameters[1];
+                            text.IsIn = true;
+                            text.IsOut = false;
+                            text.MarshalInfo = new CustomMarshalInfo
+                            {
+                                UnmanagedType = string.Empty,
+                                ManagedType = module.ImportReference(typeof(StreamBufferMarshaler)),
+                                Cookie = "chars"
+                            };
+                            text.HasFieldMarshal = true;
+                        }
                         AdjustRoutePoints(method, import);
                         if (import.EntryPoint == "Route_SetLockKeys" || import.EntryPoint == "RouteManager_FootprintSetLockKeys")
                         {
@@ -807,6 +828,9 @@ namespace OpenHood.Compat
                 "UIManager_GetStringPropertyImpl", "UIManager_ComboBoxGetValueImpl");
             AdjustStringReturns(module, "ScriptCore.World", 0, "World_GetWorldFileName");
             AdjustStringReturns(module, "ScriptCore.UserToolUtils", 3, "UserToolUtils_GetPresetStringImpl");
+            AdjustStringReturns(module, "ScriptCore.Simulator", 1, "Simulator_CreateScriptErrorFileImpl",
+                "Simulator_CreateDnPExportFileImpl");
+            AdjustStringReturns(module, "ScriptCore.Simulator", 2, "Simulator_CreateExportFileImpl");
             AdjustStringReturns(module, "ScriptCore.GameUtils", 2, "GameUtils_GetConfigStringValue");
             AdjustStringReturns(module, "ScriptCore.GameUtils", 1, "GameUtils_GetGenericString",
                 "GameUtils_GetNativePath", "GameUtils_GetModFilesName");

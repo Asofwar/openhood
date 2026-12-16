@@ -211,6 +211,9 @@ mod saved_world_routing;
 #[cfg(any(native_stubs, test))]
 mod scene_ray;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod script_files;
+#[cfg(native_stubs)]
 mod sim_builder;
 #[cfg(any(native_stubs, test))]
 mod sim_models;

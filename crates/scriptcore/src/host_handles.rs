@@ -6,6 +6,7 @@ use std::{
     sync::Mutex,
 };
 
+#[cfg(test)]
 const TAG: u32 = 0x4000_0000;
 const MASK: u32 = 0x00ff_ffff;
 
@@ -19,13 +20,17 @@ static IDS: Mutex<Ids> = Mutex::new(Ids {
 });
 
 impl Ids {
+    #[cfg(test)]
     fn issue(&mut self) -> Option<u32> {
+        self.tagged(TAG)
+    }
+    fn tagged(&mut self, tag: u32) -> Option<u32> {
         if self.live.len() >= MASK as usize {
             return None;
         }
         loop {
             self.last = (self.last + 1) & MASK;
-            let value = TAG | self.last;
+            let value = tag | self.last;
             if self.last != 0 && self.live.insert(value) {
                 return Some(value);
             }
@@ -46,7 +51,14 @@ impl<T> Table<T> {
         Self(BTreeMap::new())
     }
     pub(crate) fn insert(&mut self, value: T) -> u32 {
-        let Some(id) = IDS.lock().unwrap_or_else(|e| e.into_inner()).issue() else {
+        self.insert_tagged(0x40, value)
+    }
+    pub(crate) fn insert_tagged(&mut self, kind: u8, value: T) -> u32 {
+        let Some(id) = IDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tagged(u32::from(kind) << 24)
+        else {
             return 0;
         };
         self.0.insert(id, value);

@@ -173,6 +173,10 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | (
+                        "ScriptCore.Simulator",
+                        "Simulator_AppendToScriptErrorFileImpl"
+                    )
                     | ("ScriptCore.CASUtils", "CASUtils_GetColorInfoBytesImpl")
                     | ("ScriptCore.DeviceConfig", "DeviceConfig_GetResolutionList")
                     | (
@@ -319,6 +323,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Simulator", "Simulator_CreateExportFileImpl") => (Pointer, &[Pointer, AbiKind::WideString], "unsafe { crate::script_files::create(_arg0,crate::native::read_string(_arg1,usize::MAX),false) }"),
+            ("ScriptCore.Simulator", "Simulator_CreateDnPExportFileImpl") => (Pointer, &[Pointer], "unsafe { crate::script_files::create(_arg0,Some(\"DnP\".encode_utf16().collect()),false) }"),
+            ("ScriptCore.Simulator", "Simulator_CreateScriptErrorFileImpl") => (Pointer, &[Pointer], "unsafe { crate::script_files::create(_arg0,None,true) }"),
+            ("ScriptCore.Simulator", "Simulator_AppendToScriptErrorFileImpl") => (Scalar("i8"), &[Scalar("u32"), Pointer], "unsafe { crate::save_stream_bridge::buffers::with_chars(_arg1, |text| crate::script_files::append(_arg0,text)) }"),
+            ("ScriptCore.Simulator", "Simulator_CloseScriptErrorFileImpl") => (Scalar("i8"), &[Scalar("u32")], "crate::script_files::close(_arg0)"),
             ("ScriptCore.GameUtils", "GameUtils_WaitForSimService") => (Void, &[Pointer], "crate::tasks::requests::service(_arg0,false);"),
             ("ScriptCore.GameUtils", "GameUtils_WaitForTextureCompositor") => (Void, &[Pointer], "crate::tasks::requests::service(_arg0,true);"),
             ("ScriptCore.GameUtils", "GameUtils_StartupYield") => (Void, &[Pointer], "crate::tasks::requests::startup(_arg0);"),

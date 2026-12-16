@@ -66,6 +66,25 @@ pub(crate) unsafe fn with_bytes<R: Default>(
     apply(bytes)
 }
 
+/// Borrow the UTF-16 elements pinned by the chars alias, without relying
+/// on an implicit terminator after the last element.
+pub(crate) unsafe fn with_chars<R: Default>(
+    raw: *const c_void,
+    apply: impl FnOnce(&[u16]) -> R,
+) -> R {
+    let Ok(buffer) = (unsafe { Buffer::borrow(raw) }) else {
+        return R::default();
+    };
+    if buffer.length == 0 {
+        return apply(&[]);
+    }
+    if buffer.length > isize::MAX as usize / 2 || !buffer.address.cast::<u16>().is_aligned() {
+        return R::default();
+    }
+    // SAFETY: only a pinned System.Char[] may be sent through the alias.
+    apply(unsafe { slice::from_raw_parts(buffer.address.cast::<u16>(), buffer.length) })
+}
+
 pub(crate) unsafe fn read_bytes(id: u32, raw: *const c_void, offset: i32, count: i32) -> i32 {
     let read = || {
         save_stream::size(id)?;
