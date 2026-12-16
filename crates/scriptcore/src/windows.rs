@@ -36,6 +36,8 @@ pub(crate) use effects::{
 };
 use effects::{EffectFields, EffectId, Effects};
 pub(crate) use image_frame::{image_layers, visit_image_bytes};
+#[cfg(native_stubs)]
+pub(crate) use images::{composited_image, replace_composited_image, retain_image};
 pub(crate) use images::{destroy_drawable, destroy_image, image_property, set_image_property};
 use images::{
     parse_image_key, DrawableHandle, DrawableObject, ImageObject, ImageSlot, RegisteredImage,

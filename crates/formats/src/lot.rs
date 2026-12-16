@@ -586,6 +586,33 @@ pub struct FinishPaletteEntry<const N: usize> {
     pub use_count: u32,
 }
 
+/// Sparse palette bindings shared by floor trims and fences. Each row
+/// selects a local palette index for one graph edge.
+pub fn parse_edge_finishes(bytes: &[u8]) -> Result<BTreeMap<u32, u16>, Error> {
+    const KIND: &str = "lot edge finishes";
+    let mut reader = Reader::new(bytes, KIND);
+    let version = reader.word()?;
+    if version != 1 {
+        return Err(Error::Version {
+            kind: KIND,
+            version,
+        });
+    }
+    let mut rows = table(&mut reader, 8, KIND)?;
+    if !reader.remaining().is_empty() {
+        return Err(Error::Invalid(KIND));
+    }
+    let mut entries = BTreeMap::new();
+    while !rows.remaining().is_empty() {
+        let edge = rows.word()?;
+        let index = u16::try_from(rows.word()?).map_err(|_| Error::Invalid(KIND))?;
+        if entries.insert(edge, index).is_some() {
+            return Err(Error::Invalid(KIND));
+        }
+    }
+    Ok(entries)
+}
+
 /// Reads a version-two palette of wall compositor or preset keys.
 pub fn parse_wall_finish_palette(
     bytes: &[u8],
@@ -637,6 +664,23 @@ fn finish_palette<const N: usize>(
 #[cfg(test)]
 mod finish_tests {
     use super::*;
+
+    #[test]
+    fn sparse_bindings_allow_edge_zero_and_reject_overflow_or_duplicates() {
+        let encoded = |last: u32, finish: u32| {
+            [1, 2, 0, 3, last, finish]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse_edge_finishes(&encoded(41, 9)).unwrap(),
+            BTreeMap::from([(0, 3), (41, 9)])
+        );
+        assert!(parse_edge_finishes(&encoded(0, 9)).is_err());
+        assert!(parse_edge_finishes(&encoded(41, 65536)).is_err());
+        assert!(parse_edge_finishes(&encoded(41, 9)[..23]).is_err());
+    }
 
     #[test]
     fn finish_palette_rejects_duplicate_local_indices() {

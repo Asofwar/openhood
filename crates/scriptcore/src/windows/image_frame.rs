@@ -209,6 +209,8 @@ impl WindowRegistry {
         let key = match &self.images.get(&handle)?.source {
             ImageObject::Bitmap(key) | ImageObject::HitMask(key) => *key,
             ImageObject::Encoded(_) => super::image_services::owned_key(handle),
+            #[cfg(native_stubs)]
+            ImageObject::Composited(key, _) => *key,
             ImageObject::Thumbnail(image) => image.variants.first()?.key,
         };
         Some(key.into())
@@ -534,6 +536,23 @@ pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option
     if let Some(bytes) = super::image_services::owned_bytes(key) {
         send(&bytes);
         return Ok(Some(()));
+    }
+    #[cfg(native_stubs)]
+    if key.type_id == oh_formats::types::IMAG_PNG {
+        let data = lock(&WINDOWS)
+            .images
+            .values()
+            .find_map(|image| match &image.source {
+                ImageObject::Composited(id, bytes) if *id == key => Some(Arc::clone(bytes)),
+                _ => None,
+            });
+        if let Some(bytes) = data.or_else(|| crate::design::image_bytes(key).map(Arc::from)) {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            send(&bytes);
+            return Ok(Some(()));
+        }
     }
     if !FACTORY_IMAGE_TYPES.contains(&key.type_id)
         && !crate::save_resource_scope::household_image_evicted(key)

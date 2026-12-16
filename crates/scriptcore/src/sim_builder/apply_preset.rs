@@ -22,6 +22,36 @@ mod expression;
 mod step;
 mod template;
 
+/// Compile the same template graph for a world object's diffuse and
+/// specular destinations, without creating or mutating a CAS builder.
+#[cfg(native_stubs)]
+pub(crate) fn design_programs(
+    xml: &[u16],
+    mut allocate: impl FnMut() -> Option<Tgi>,
+) -> Option<Vec<(u32, Option<Tgi>, Recipe)>> {
+    let template = Template::read(xml, &|key| {
+        let bytes = resources::read_installed_resource(key).ok()?;
+        parse_comp(&bytes).ok()
+    })?;
+    let keys: BTreeMap<_, _> = template
+        .pattern_ids()
+        .map(|id| Some((id, allocate()?)))
+        .collect::<Option<_>>()?;
+    let mut programs = Vec::new();
+    for output in template.compile(&keys)? {
+        let fabric = keys.get(&output.name).copied();
+        let id = if fabric.is_some() {
+            output.name
+        } else if output.specular {
+            0xad52_8a60
+        } else {
+            oh_formats::rcol::DIFFUSE_MAP
+        };
+        programs.push((id, fabric, output.recipe));
+    }
+    Some(programs)
+}
+
 const EMPTY: Tgi = Tgi {
     type_id: 0,
     group: 0,

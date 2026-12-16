@@ -109,15 +109,28 @@ static PRODUCTS: Mutex<Products> = Mutex::new(Products {
 });
 
 impl Products {
-    fn retain(&mut self, product: Product) -> Option<u32> {
+    fn next_handle(&mut self) -> Option<u32> {
         if self.sequence == 0x00ff_ffff {
             return None;
         }
         self.sequence += 1;
-        let handle = PRODUCT_TAG | self.sequence;
+        Some(PRODUCT_TAG | self.sequence)
+    }
+
+    fn retain(&mut self, product: Product) -> Option<u32> {
+        let handle = self.next_handle()?;
         self.live.insert(handle, product);
         Some(handle)
     }
+}
+
+/// Design swaps and catalog products share a tag, but own different payloads.
+pub(crate) fn next_design_handle() -> Option<u32> {
+    PRODUCTS.lock().ok()?.next_handle()
+}
+
+pub(crate) fn design_product(key: Tgi) -> Option<Tgi> {
+    resolve(key).ok().flatten().map(|product| product.key)
 }
 
 fn find_product<T>(

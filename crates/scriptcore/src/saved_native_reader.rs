@@ -982,6 +982,8 @@ impl Drop for SavedNativeReader {
             let removed = readers.active.take();
             drop(readers);
             #[cfg(native_stubs)]
+            crate::design::reset();
+            #[cfg(native_stubs)]
             if let Some(reader) = &removed {
                 routes::summarize(reader);
             }
@@ -5356,6 +5358,9 @@ pub(crate) fn thumbnail_lots() -> Option<Vec<u64>> {
     let readers = READERS.lock().ok()?;
     Some(readers.active.as_ref()?.lot_ids.iter().copied().collect())
 }
+
+#[cfg(native_stubs)]
+pub(crate) mod designer;
 
 #[cfg(native_stubs)]
 pub(crate) fn get_task(guid: u64, pre_init: i32) -> *mut c_void {

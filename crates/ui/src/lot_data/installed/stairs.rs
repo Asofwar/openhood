@@ -33,6 +33,7 @@ struct Flight {
 }
 
 struct Piece {
+    railing: Option<u32>,
     position: [f32; 3],
     style: ModularStyle,
     part: Part,
@@ -142,47 +143,57 @@ fn flight(
     let mut pieces = Vec::new();
     // Each mesh is authored with its origin at the low end and +X uphill.
     // Visit whole tiles from the top, then the remaining quarter-tile treads.
-    let mut row = |start: Vec2, mut y: f32, style: ModularStyle, kind: Part| {
-        let mut p = start;
-        if kind == Part::Rail {
-            pieces.push(Piece {
-                position: [p.x, y, p.y],
-                style,
-                part: Part::Post,
-            });
-        }
-        for n in (0..count / 4).map(|_| 4).chain((0..count % 4).map(|_| 1)) {
-            let next = p + down * (n as f32 * 0.25);
-            y -= n as f32 * 0.1875;
-            let part = match (kind, n) {
-                (Part::Tile, 1) => Part::Step,
-                (Part::Rail, 1) => Part::ShortRail,
-                _ => kind,
-            };
-            if part != Part::Trim || !edge(p, next, level.id, false) {
+    let mut row =
+        |start: Vec2, mut y: f32, style: ModularStyle, kind: Part, railing: Option<u32>| {
+            let mut p = start;
+            if kind == Part::Rail {
                 pieces.push(Piece {
-                    position: [next.x, y, next.y],
+                    railing,
+                    position: [p.x, y, p.y],
                     style,
-                    part,
+                    part: Part::Post,
                 });
             }
-            p = next;
-        }
-        if kind == Part::Rail {
-            pieces.push(Piece {
-                position: [p.x, y, p.y],
-                style,
-                part: Part::Post,
-            });
-        }
-    };
+            for n in (0..count / 4).map(|_| 4).chain((0..count % 4).map(|_| 1)) {
+                let next = p + down * (n as f32 * 0.25);
+                y -= n as f32 * 0.1875;
+                let part = match (kind, n) {
+                    (Part::Tile, 1) => Part::Step,
+                    (Part::Rail, 1) => Part::ShortRail,
+                    _ => kind,
+                };
+                if part != Part::Trim || !edge(p, next, level.id, false) {
+                    pieces.push(Piece {
+                        railing,
+                        position: [next.x, y, next.y],
+                        style,
+                        part,
+                    });
+                }
+                p = next;
+            }
+            if kind == Part::Rail {
+                pieces.push(Piece {
+                    railing,
+                    position: [p.x, y, p.y],
+                    style,
+                    part: Part::Post,
+                });
+            }
+        };
     for lane in 0..width {
         let corner = from + across * lane as f32;
         ensure!(
             !edge(corner, corner + across, upper, true),
             "stair adjoins a platform"
         );
-        row(corner + across * 0.5, top(corner)?, group.style, Part::Tile);
+        row(
+            corner + across * 0.5,
+            top(corner)?,
+            group.style,
+            Part::Tile,
+            None,
+        );
     }
     // Test both inset corners on the lower floor; room zero is outdoors.
     let inset = (to - from).signum() * 0.1;
@@ -193,7 +204,13 @@ fn flight(
         && room(from + inset) == room(to - inset)
     {
         for side in [0., width as f32] {
-            row(from + across * side, top(from)?, group.style, Part::Trim);
+            row(
+                from + across * side,
+                top(from)?,
+                group.style,
+                Part::Trim,
+                None,
+            );
         }
     }
     for rail in &group.railings {
@@ -203,7 +220,7 @@ fn flight(
             (0. ..=width as f32).contains(&lateral) && (anchor - from).dot(down) == 0.,
             "railing is outside the flight"
         );
-        row(anchor, top(anchor)?, rail.style, Part::Rail);
+        row(anchor, top(anchor)?, rail.style, Part::Rail, Some(rail.id));
     }
     Ok(Flight {
         owner: stair.owner,
@@ -362,6 +379,7 @@ impl Stairs {
                             scale: 1.,
                         },
                         diffuse,
+                        piece.railing,
                     ));
                 }
                 Ok((index, pieces))
@@ -370,8 +388,9 @@ impl Stairs {
                 Err(error) => issues.push(format!("Stair owner {:016X}: {error:#}", flight.owner)),
                 Ok((index, pieces)) => {
                     let hideable = appearance.hideable.contains(&spec.objects[index].id);
-                    for (piece, diffuse) in pieces {
+                    for (piece, diffuse, railing) in pieces {
                         let id = piece.id;
+                        appearance.stair_parts.insert(id, (flight.owner, railing));
                         appearance.native_ids.insert(id, flight.owner);
                         if hideable {
                             appearance.hideable.insert(id);

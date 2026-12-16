@@ -102,6 +102,9 @@ pub enum RoofVisibility {
 
 /// Static mesh and draw metadata for one authored building.
 pub struct Structures {
+    /// Coincident floor and ceiling faces are selected from the viewer's
+    /// half-space to keep the material below the slab independent.
+    slab_faces: BTreeMap<usize, (f32, bool)>,
     materials: Vec<MaterialSpec>,
     mesh: PreparedMesh,
     parts: Vec<StructurePart>,
@@ -272,6 +275,7 @@ impl Structures {
             (BuildingView::Cutaway(level), Some(point)) => self.cutaway.hidden(level, point, eye),
             _ => BTreeSet::new(),
         };
+        let viewer_height = eye[1];
         let eye = Vec2::new(eye[0], eye[2]);
         visible.clear();
         visible.extend(self.parts.iter().enumerate().filter_map(|(index, part)| {
@@ -280,6 +284,13 @@ impl Structures {
             }
             if matches!(part.kind, StructureKind::Roof | StructureKind::Gable)
                 && self.roof_edits.removed(part.id)
+            {
+                return None;
+            }
+            if self
+                .slab_faces
+                .get(&index)
+                .is_some_and(|&(height, top)| (viewer_height >= height) != top)
             {
                 return None;
             }
@@ -447,8 +458,9 @@ pub(super) struct RoofDetails {
     pub gable_atlas: Option<(Tgi, oh_render::preview::PreparedTexture)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct FloorDetail {
+    pub ceiling: [Option<u32>; 4],
     /// Absolute elevations at NW, SW, SE and NE.
     pub elevations: Option<[f32; 4]>,
     /// Native center elevation for a tessellated, nonplanar floor.
@@ -748,6 +760,7 @@ pub(super) fn prepare_with_openings(
         }
     }
     let mut roof_edits = roof_edits::RoofEdits::new(roofs);
+    let mut slab_faces = BTreeMap::new();
     for floor in &lot.floors {
         let elevation = elevations[&floor.level];
         let detail = floor_details.get(&floor.id);
@@ -767,40 +780,49 @@ pub(super) fn prepare_with_openings(
         let positions = std::array::from_fn::<_, 4, _>(|i| {
             xyz(min + (max - min) * Vec2::from_array(uv[i]), heights[i])
         });
-        let mut face = |positions: &[Vec3], uv: &[[f32; 2]], material, sectors: u8| {
-            let ordinal = parts.len();
-            let first = mesh.indices.len();
-            floor_openings::push(&mut mesh, positions, uv, floor.level, openings);
-            push_part(
-                &mut mesh,
-                &mut parts,
-                first,
-                StructurePart {
-                    kind: StructureKind::Floor,
-                    id: floor.id,
-                    level: floor.level,
-                    material,
-                    cut_plane: None,
-                    facing: None,
-                    stub: false,
-                    under: None,
-                    lighting: room_lighting(interior),
-                },
-            );
-            if parts.len() > ordinal {
-                if let Some((tile, bits)) = flat.filter(|(_, bits)| sectors & *bits != 0) {
-                    roof_edits.watch_flat(ordinal, tile, sectors & bits);
+        let mut face =
+            |positions: &[Vec3], uv: &[[f32; 2]], material, sectors: u8, top: Option<bool>| {
+                let ordinal = parts.len();
+                let first = mesh.indices.len();
+                floor_openings::push(&mut mesh, positions, uv, floor.level, openings);
+                push_part(
+                    &mut mesh,
+                    &mut parts,
+                    first,
+                    StructurePart {
+                        kind: StructureKind::Floor,
+                        id: floor.id,
+                        level: floor.level,
+                        material,
+                        cut_plane: None,
+                        facing: None,
+                        stub: false,
+                        under: None,
+                        lighting: room_lighting(interior),
+                    },
+                );
+                if parts.len() > ordinal {
+                    if let Some(top) = top {
+                        let height =
+                            positions.iter().map(|p| p.y).sum::<f32>() / positions.len() as f32;
+                        slab_faces.insert(ordinal, (height, top));
+                    }
+                    if let Some((tile, bits)) = flat.filter(|(_, bits)| sectors & *bits != 0) {
+                        roof_edits.watch_flat(ordinal, tile, sectors & bits);
+                    }
                 }
-            }
-        };
-        if let Some(sectors) = sectors {
+            };
+        let ceiling = detail.map_or([None; 4], |d| d.ceiling);
+        if sectors.is_some() || ceiling.iter().any(Option::is_some) {
+            let sectors = sectors.unwrap_or([Some(floor.material); 4]);
             let mut center = (positions[0] + positions[2]) * 0.5;
             if let Some(y) = detail.and_then(|item| item.center_elevation) {
                 center.y = y;
             }
-            for (sector, ([a, b], material)) in [[3, 0], [2, 3], [1, 2], [0, 1]]
+            for (sector, (([a, b], material), underside)) in [[3, 0], [2, 3], [1, 2], [0, 1]]
                 .into_iter()
                 .zip(sectors)
+                .zip(ceiling)
                 .enumerate()
             {
                 if let Some(material) = material {
@@ -809,11 +831,21 @@ pub(super) fn prepare_with_openings(
                         &[uv[a], uv[b], [0.5, 0.5]],
                         material,
                         1 << sector,
+                        underside.map(|_| true),
                     );
+                    if let Some(lower) = underside {
+                        face(
+                            &[positions[b], positions[a], center],
+                            &[uv[b], uv[a], [0.5, 0.5]],
+                            lower,
+                            1 << sector,
+                            Some(false),
+                        );
+                    }
                 }
             }
         } else {
-            face(&positions, &uv, floor.material, 0xf);
+            face(&positions, &uv, floor.material, 0xf, None);
         }
     }
     for roof in &lot.roofs {
@@ -941,6 +973,7 @@ pub(super) fn prepare_with_openings(
         start.min(end)
     });
     Ok(Some(Structures {
+        slab_faces,
         materials,
         mesh: prepare_mesh(&mesh)?,
         parts,
@@ -1856,6 +1889,7 @@ mod tests {
                 &BTreeMap::from([(
                     floor.id,
                     FloorDetail {
+                        ceiling: [None; 4],
                         elevations: Some(heights),
                         center_elevation,
                         sectors: Some([Some(floor.material), None, None, None]),

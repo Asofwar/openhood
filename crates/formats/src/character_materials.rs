@@ -2,6 +2,8 @@ use oh_dbpf::Tgi;
 
 use crate::rcol::{self, reader::Reader};
 
+mod hsv;
+pub use hsv::HsvVolume;
 mod comp;
 mod complate;
 mod encode;
@@ -53,14 +55,14 @@ pub struct StepParameter {
 }
 
 /// An inline recipe and the key used to address it in its parent.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct EmbeddedRecipe {
     pub key: Option<Tgi>,
     pub recipe: Recipe,
 }
 
 /// A diagnosed texture recipe. Its operation sequence is kept in source order.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Recipe {
     pub version: u32,
     pub pattern_size: u32,

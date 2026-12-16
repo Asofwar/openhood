@@ -101,6 +101,8 @@ mod compound_blend;
 mod crc64;
 #[cfg(native_stubs)]
 mod csv_reader;
+#[cfg(native_stubs)]
+mod design;
 #[cfg(any(native_stubs, test))]
 mod device_config;
 #[cfg(any(native_stubs, test))]

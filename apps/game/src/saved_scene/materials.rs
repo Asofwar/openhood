@@ -3,17 +3,21 @@ use std::ffi::c_void;
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
+use oh_render::preview::PreparedTexture;
 use oh_scriptcore::model_frame::materials::{
-    ObjectMaterialV1, ObjectOverlayV1, VisitObjectMaterialsV1, VisitObjectOverlaysV1,
-    VisitSuppressedModelsV1,
+    ObjectMaterialV1, ObjectOverlayV1, SurfaceMaterialV1, VisitObjectMaterialsV1,
+    VisitObjectOverlaysV1, VisitSuppressedModelsV1, VisitSurfaceMaterialsV1,
 };
-use oh_ui::lot_data::viewer::{CreatedModel, ObjectMaterial, ObjectOverlay};
+use oh_scriptcore::ui_image_frame::VisitUiImageBytesV1;
+use oh_ui::lot_data::viewer::{CreatedModel, ObjectMaterial, ObjectOverlay, SurfaceMaterial};
 
 #[derive(Clone, Copy)]
 pub(super) struct Source {
     colors: VisitObjectMaterialsV1,
     overlays: VisitObjectOverlaysV1,
     suppressed: VisitSuppressedModelsV1,
+    bytes: VisitUiImageBytesV1,
+    surfaces: VisitSurfaceMaterialsV1,
 }
 
 pub(super) fn load(library: &libloading::Library) -> Result<Source> {
@@ -29,7 +33,16 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     let suppressed =
         unsafe { library.get::<VisitSuppressedModelsV1>(b"oh_saved_visit_suppressed_models_v1") }
             .context("find the suppressed model visitor")?;
+    // SAFETY: encoded design images have the same visitor ABI as the HUD.
+    let bytes = unsafe { library.get::<VisitUiImageBytesV1>(b"oh_visit_ui_image_bytes_v1") }
+        .context("find the material image visitor")?;
+    // SAFETY: this DLL supplies the versioned lot material visitor.
+    let surfaces =
+        unsafe { library.get::<VisitSurfaceMaterialsV1>(b"oh_saved_visit_surface_materials_v1") }
+            .context("find the building material visitor")?;
     Ok(Source {
+        surfaces: *surfaces,
+        bytes: *bytes,
         colors: *visit,
         overlays: *overlays,
         suppressed: *suppressed,
@@ -37,6 +50,63 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
 }
 
 impl Source {
+    pub(super) fn surfaces(&self, lot: u64, previous: u64) -> (u64, Vec<SurfaceMaterial>) {
+        extern "system" fn collect(context: *mut c_void, source: *const SurfaceMaterialV1) {
+            // SAFETY: the synchronous provider borrows each row through this callback.
+            let (rows, row) = unsafe { (&mut *context.cast::<Vec<SurfaceMaterial>>(), *source) };
+            rows.push(SurfaceMaterial {
+                kind: row.kind,
+                owner: row.owner,
+                layer: row.layer,
+                tile: [row.x, row.z],
+                edge: row.edge,
+                side: row.side,
+                diffuse: Tgi {
+                    type_id: row.type_id,
+                    group: row.group,
+                    instance: row.instance,
+                },
+            });
+        }
+        let mut rows = Vec::new();
+        let revision = (self.surfaces)(
+            lot,
+            previous,
+            Some(collect),
+            std::ptr::from_mut(&mut rows).cast(),
+        );
+        (revision, rows)
+    }
+
+    pub(super) fn design_image(&self, key: Tgi) -> Result<Option<PreparedTexture>> {
+        extern "system" fn copy(context: *mut c_void, bytes: *const u8, len: usize) {
+            if bytes.is_null() || len > isize::MAX as usize {
+                return;
+            }
+            // SAFETY: the caller owns the buffer throughout the synchronous visit.
+            unsafe {
+                (*context.cast::<Vec<u8>>())
+                    .extend_from_slice(std::slice::from_raw_parts(bytes, len));
+            }
+        }
+        let mut encoded = Vec::<u8>::new();
+        let count = (self.bytes)(
+            key.type_id,
+            key.group,
+            key.instance,
+            Some(copy),
+            std::ptr::from_mut(&mut encoded).cast(),
+        );
+        if count == 0 {
+            return Ok(None);
+        }
+        ensure!(
+            count == 1 && !encoded.is_empty(),
+            "invalid design image frame"
+        );
+        super::hud::particle_image(key.type_id, &encoded)
+    }
+
     pub(super) fn suppressed(&self, owners: &[u64]) -> Result<Vec<u64>> {
         extern "system" fn copy(context: *mut c_void, id: *const u64) {
             // SAFETY: the synchronous callback receives a live ID and the output vector.

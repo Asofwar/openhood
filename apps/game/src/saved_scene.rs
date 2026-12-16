@@ -1105,6 +1105,11 @@ impl SavedSceneRenderer {
             lot.refresh_build(&self.device, &self.queue, &self.preview, |previous| {
                 lot_build::read(sources.build, lot_id, previous)
             })?;
+            lot.refresh_finishes(
+                (&self.device, &self.queue, &self.preview),
+                |previous| sources.materials.surfaces(lot_id, previous),
+                |key| sources.materials.design_image(key),
+            )?;
             lot.refresh_roofs(
                 &self.device,
                 |previous, ids, rises, curve, tiles, erased| {
@@ -1187,6 +1192,10 @@ impl SavedSceneRenderer {
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?
             .unwrap_or_default();
+        lot.set_design_images(&bound, |key| match live {
+            Some((sources, _)) => sources.materials.design_image(key),
+            None => Ok(None),
+        })?;
         lot.set_object_materials(&bound);
         lot.set_object_overlays(&overlays);
         let suppressed = live

@@ -4,6 +4,8 @@ pub(crate) mod arrays;
 pub(crate) mod build;
 pub(crate) mod changes;
 pub(crate) mod demolition;
+#[cfg(native_stubs)]
+pub(crate) mod design;
 pub(crate) mod entrance;
 pub(crate) mod features;
 mod finishes;

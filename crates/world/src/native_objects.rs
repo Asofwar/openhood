@@ -413,6 +413,14 @@ impl NativeObjects {
         self.world.get::<appearance::Appearance>(entity).copied()
     }
 
+    /// Bind or clear a design without disturbing the model's pose or parent.
+    pub fn set_design_preset(&mut self, guid: u64, preset: Option<Tgi>) -> Option<()> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world.get_mut::<NativeObjectState>(entity)?.preset = preset;
+        self.bump_revision();
+        Some(())
+    }
+
     /// Restore the detached pose before resolving references to other imported
     /// objects. The parent pass uses normal slot and joint bookkeeping.
     pub fn import_detached(

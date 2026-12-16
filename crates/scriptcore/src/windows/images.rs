@@ -65,6 +65,8 @@ pub(super) enum ImageObject {
     /// encoded bytes as long as a script or drawable owns the UI handle.
     Encoded(std::sync::Arc<[u8]>),
     HitMask(Tgi),
+    #[cfg(native_stubs)]
+    Composited(Tgi, std::sync::Arc<[u8]>),
     Thumbnail(Box<super::thumbnails::Thumbnail>),
 }
 
@@ -444,6 +446,35 @@ pub(crate) fn set_image_property(handle: u32, property: u32, index: u32, image: 
 /// DestroyUIImage and DestroyUIHitMask release the reference acquired by the script.
 pub(crate) fn destroy_image(handle: u32) {
     lock(&WINDOWS).release_image(handle);
+}
+
+/// The cached entry owns one reference. Drawables or script wrappers may
+/// independently retain it after a design session releases the entry.
+#[cfg(native_stubs)]
+pub(crate) fn composited_image(key: Tgi, png: Vec<u8>) -> u32 {
+    lock(&WINDOWS)
+        .register_image(ImageObject::Composited(key, png.into()))
+        .unwrap_or_default()
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn retain_image(handle: u32) -> u32 {
+    lock(&WINDOWS).retain_image(handle).unwrap_or_default()
+}
+
+/// Change the image's resource key with its content so a cached HUD
+/// texture can never hide a new recipe published under the same handle.
+#[cfg(native_stubs)]
+pub(crate) fn replace_composited_image(handle: u32, key: Tgi, png: Vec<u8>) -> bool {
+    let mut registry = lock(&WINDOWS);
+    let Some(image) = registry.images.get_mut(&handle) else {
+        return false;
+    };
+    if !matches!(image.source, ImageObject::Composited(..)) {
+        return false;
+    }
+    image.source = ImageObject::Composited(key, png.into());
+    true
 }
 
 pub(crate) fn destroy_drawable(handle: u32) {

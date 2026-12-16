@@ -141,6 +141,7 @@ pub(super) fn location(reader: &Reader, guid: u64) -> Option<&SavedPlacedLocatio
 
 pub(super) fn forget(reader: &mut Reader, guid: u64) {
     reader.scene_media.forget(guid);
+    crate::design::forget(guid);
     reader.look_at.forget(guid);
     crate::windows::scene::remove(guid);
     reader.spatial_guids.retain(|&candidate| candidate != guid);
@@ -232,7 +233,27 @@ pub(crate) fn object_materials(
     let Some(reader) = &readers.active else {
         return Some(Vec::new());
     };
-    crate::model_frame::materials::collect(owners, |guid| reader.world.model_draw_state(guid))
+    let mut rows =
+        crate::model_frame::materials::collect(owners, |guid| reader.world.model_draw_state(guid))?;
+    drop(readers);
+    // Zero LOD binds the composed preset to recolourable model parts.
+    rows.extend(
+        crate::design::object_textures(owners)
+            .into_iter()
+            .map(
+                |(guid, key)| crate::model_frame::materials::ObjectMaterialV1 {
+                    guid,
+                    lod_type: 0,
+                    lod_group: 0,
+                    lod_instance: 0,
+                    mesh_group: 0,
+                    diffuse_type: key.type_id,
+                    diffuse_group: key.group,
+                    diffuse_instance: key.instance,
+                },
+            ),
+    );
+    Some(rows)
 }
 
 pub(crate) fn object_overlays(

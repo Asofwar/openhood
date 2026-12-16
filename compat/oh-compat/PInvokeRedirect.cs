@@ -284,6 +284,22 @@ namespace OpenHood.Compat
                     "System.UInt32[]", VariantType.None, typeof(SlotNamesMarshaler), "color-input");
                 AdjustArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_SimBuilderSetPartCompositorImpl", 7, 5,
                     "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
+                foreach (var entry in new[] {
+                    "World_DesignModeSwap_SetNewCompositorImpl", "World_DesignModeSwap_SetNewPatternImpl",
+                    "World_ObjectDesigner_GetPatternThumbnailImpl", "World_ObjectDesigner_CreateLargePatternThumbnailImpl",
+                    "World_ObjectDesigner_SetThumbnailCompositorImpl"
+                })
+                    AdjustArrayParameter(module, "ScriptCore.World", entry, 3, 2,
+                        "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.World", "World_ObjectDesigner_SetThumbnailCompositorImpl", 3, 1,
+                    "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
+                foreach (var entry in new[] {
+                    "World_ObjectDesigner_SetNewCompositorImpl", "World_ObjectDesigner_SetNewPatternImpl"
+                })
+                    AdjustArrayParameter(module, "ScriptCore.World", entry, 2, 1,
+                        "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
+                AdjustArrayParameter(module, "ScriptCore.World", "World_ObjectDesigner_SetHairSwatchCompositorImpl", 1, 0,
+                    "System.Byte[]", VariantType.None, typeof(StreamBufferMarshaler), "bytes");
                 AdjustFloatArrayParameter(module, "ScriptCore.CASUtils", "CASUtils_InjectTattooDimensions", 2, 1);
                 AdjustArrayParameter(module, "ScriptCore.Animation", "Animation_StartRandomClipController", 7, 4,
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");

@@ -1,6 +1,6 @@
 //! Material bindings retain MLOD group ordinals across per-instance draw batches.
 
-use super::{Arc, BTreeMap, ColorLod, LotObjects, Placement, Tgi};
+use super::{Arc, BTreeMap, ColorLod, LotObjects, Placement, PreparedTexture, Tgi};
 
 /// The selected diffuse map for an authored group in a specific MLOD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +83,9 @@ impl Surface {
 
 #[derive(Clone, Default)]
 pub(super) struct Bindings {
+    pub(super) images: BTreeMap<Tgi, Arc<PreparedTexture>>,
+    designs: BTreeMap<u64, Tgi>,
+    stairs: BTreeMap<u32, Tgi>,
     owners: Vec<u64>,
     suppressed: std::collections::BTreeSet<u64>,
     hide_unbound: bool,
@@ -99,7 +102,17 @@ impl Bindings {
         Surface {
             burned_glass: false,
             media: None,
-            diffuse: placement.diffuse,
+            diffuse: self
+                .stairs
+                .get(&placement.id)
+                .copied()
+                .filter(|key| self.images.contains_key(key))
+                .or_else(|| {
+                    placement
+                        .native_id
+                        .and_then(|id| self.designs.get(&id).copied())
+                })
+                .or(placement.diffuse),
             overlays: placement
                 .native_id
                 .and_then(|id| self.overlays.get(&id))
@@ -119,6 +132,8 @@ impl Bindings {
         self.owners.dedup();
         self.selected.clear();
         self.overlays.clear();
+        self.designs.clear();
+        self.images.clear();
     }
 }
 
@@ -126,6 +141,16 @@ impl LotObjects {
     /// Placements without a native owner cannot belong to a CAS channel.
     pub(in crate::lot_data) fn hide_unbound(&mut self, hide: bool) {
         self.materials.hide_unbound = hide;
+    }
+
+    pub(in crate::lot_data) fn design_stairs(&mut self) -> &mut BTreeMap<u32, Tgi> {
+        &mut self.materials.stairs
+    }
+
+    pub(in crate::lot_data) fn design_images(
+        &mut self,
+    ) -> &mut BTreeMap<Tgi, Arc<PreparedTexture>> {
+        &mut self.materials.images
     }
 
     pub(in crate::lot_data) fn set_suppressed_models(&mut self, ids: &[u64]) {
@@ -153,7 +178,14 @@ impl LotObjects {
     pub(in crate::lot_data) fn set_object_materials(&mut self, rows: &[ObjectMaterial]) {
         let selected = &mut self.materials.selected;
         selected.clear();
+        self.materials.designs.clear();
         for row in rows {
+            if row.lod.type_id == 0 {
+                if self.materials.images.contains_key(&row.diffuse) {
+                    self.materials.designs.insert(row.guid, row.diffuse);
+                }
+                continue;
+            }
             let groups = selected.entry((row.guid, row.lod)).or_default();
             Arc::make_mut(groups).insert(row.group, row.diffuse);
         }

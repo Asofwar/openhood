@@ -206,6 +206,41 @@ fn scratch_follows_its_owner_across_lods_without_replacing_named_colors() -> Res
 }
 
 #[test]
+fn a_composed_design_follows_the_owner_and_releases_the_base_map() -> Result<()> {
+    let mut pair = Pair::new()?;
+    let key = Tgi {
+        type_id: types::IMAG_PNG,
+        group: 0,
+        instance: 91,
+    };
+    pair.objects.design_images().insert(
+        key,
+        Arc::new(PreparedTexture {
+            size: [1, 1],
+            row_pitch: 4,
+            layout: oh_render::preview::PixelLayout::Rgba8,
+            data: vec![255; 4],
+        }),
+    );
+    let row = ObjectMaterial {
+        guid: FIRST,
+        lod: Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 0,
+        },
+        group: 0,
+        diffuse: key,
+    };
+    let changed = pair.frame(0, &[row])?;
+    assert_eq!(colors(&changed, 0), [91, 3]);
+    assert_eq!(colors(&changed, 1), [2, 3]);
+    pair.objects.design_images().clear();
+    assert_eq!(colors(&pair.frame(0, &[])?, 0), [2, 3]);
+    Ok(())
+}
+
+#[test]
 fn a_material_follows_its_owner_lod_and_group_then_restores_the_preset() -> Result<()> {
     let mut pair = Pair::new()?;
     assert_eq!(pair.objects.material_owners(), [FIRST, SECOND]);

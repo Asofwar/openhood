@@ -15,6 +15,8 @@ pub mod catalog;
 pub mod character;
 /// Assembly and diagnostics for static, independently authored characters.
 pub mod character_assembly;
+/// CPU composition of authored and in-memory texture recipes.
+pub mod compositor;
 /// Loads a selected outfit from installed character presets.
 pub mod game_character;
 /// Resource resolution and neutral-mesh deformation for authored characters.

@@ -158,6 +158,9 @@ pub(super) fn restore_at(
             object_factory::destroy(guid);
             continue;
         }
+        if !replaced {
+            crate::design::reset_object_texture(guid);
+        }
         created.push(guid);
         if let Some(pose) = pose.filter(|p| p.parent.is_some()) {
             links.push((guid, pose))

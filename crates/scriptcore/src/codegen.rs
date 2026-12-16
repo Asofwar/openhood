@@ -194,6 +194,32 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | (
+                        "ScriptCore.World",
+                        "World_DesignModeSwap_SetNewCompositorImpl"
+                    )
+                    | ("ScriptCore.World", "World_DesignModeSwap_SetNewPatternImpl")
+                    | (
+                        "ScriptCore.World",
+                        "World_ObjectDesigner_CreateLargePatternThumbnailImpl"
+                    )
+                    | (
+                        "ScriptCore.World",
+                        "World_ObjectDesigner_GetPatternThumbnailImpl"
+                    )
+                    | (
+                        "ScriptCore.World",
+                        "World_ObjectDesigner_SetHairSwatchCompositorImpl"
+                    )
+                    | (
+                        "ScriptCore.World",
+                        "World_ObjectDesigner_SetNewCompositorImpl"
+                    )
+                    | ("ScriptCore.World", "World_ObjectDesigner_SetNewPatternImpl")
+                    | (
+                        "ScriptCore.World",
+                        "World_ObjectDesigner_SetThumbnailCompositorImpl"
+                    )
                     | ("ScriptCore.World", "World_FindGoodLocationAtCustomDepth")
                     | ("ScriptCore.World", "World_FindPointsOnRoofs")
                     | ("ScriptCore.World", "World_FindPointsOnRoofsAbove")
@@ -777,6 +803,44 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_DesignModeSwap_ApplyToObjectImpl") => (Void, &[Scalar("u32")], "crate::design::swap::apply(_arg0);"),
+            ("ScriptCore.World", "World_DesignModeSwap_ClearOldCompositorsImpl") => (Void, &[Scalar("u32")], "crate::design::swap::clear(_arg0);"),
+            ("ScriptCore.World", "World_DesignModeSwap_CreateImpl") => (Scalar("u32"), &[], "crate::design::swap::create()"),
+            ("ScriptCore.World", "World_DesignModeSwap_DisableSubmitOfUndoableImpl") => (Void, &[Scalar("u32"), Scalar("i8")], "crate::design::swap::disable(_arg0,_arg1!=0);"),
+            ("ScriptCore.World", "World_DesignModeSwap_GetPatternKeyImpl") => (AbiKind::Aggregate(16), &[Scalar("u32"), Scalar("u32")], "NativeAggregate16(crate::design::swap::pattern_key(_arg0,_arg1))"),
+            ("ScriptCore.World", "World_DesignModeSwap_IsMaterialBuiltImpl") => (Scalar("i8"), &[Scalar("u32")], "i8::from(crate::design::swap::built(_arg0))"),
+            ("ScriptCore.World", "World_DesignModeSwap_ReleaseImpl") => (Void, &[Scalar("u32")], "crate::design::swap::release(_arg0);"),
+            ("ScriptCore.World", "World_DesignModeSwap_SetFloodImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("i8")], "i8::from(crate::design::swap::flood(_arg0,_arg1!=0))"),
+            ("ScriptCore.World", "World_DesignModeSwap_SetNewCompositorImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Pointer], "i8::from(unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg2, |bytes| crate::design::swap::set_program(_arg0,_arg1,bytes,false)) })"),
+            ("ScriptCore.World", "World_DesignModeSwap_SetNewPatternImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32"), Pointer], "i8::from(unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg2, |bytes| crate::design::swap::set_program(_arg0,_arg1,bytes,true)) })"),
+            ("ScriptCore.World", "World_DesignModeSwap_SetSourceBuildBuyImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u32"), AbiKind::Aggregate(12)], "i8::from(crate::design::swap::set_build_buy(_arg0,_arg1,_arg2.0))"),
+            ("ScriptCore.World", "World_DesignModeSwap_SetSourceObjectImpl") => (Scalar("i8"), &[Scalar("u32"), Scalar("u64")], "i8::from(crate::design::swap::set_object(_arg0,_arg1))"),
+            ("ScriptCore.World", "World_DesignModeSwap_SetSubsortImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::design::swap::subsort(_arg0,_arg1);"),
+            ("ScriptCore.World", "World_DesignModeSwap_StartMaterialBuildImpl") => (Scalar("i8"), &[Scalar("u32"), AbiKind::WideString], "i8::from(crate::design::swap::start(_arg0,unsafe { crate::native::read_string(_arg1,usize::MAX) }))"),
+            ("ScriptCore.World", "World_ObjectDesigner_AreSharedCompositorsValidImpl") => (Scalar("i8"), &[], "i8::from(crate::design_presets::shared_compositor_valid())"),
+            ("ScriptCore.World", "World_ObjectDesigner_BuildExportImagesImpl") => (Void, &[], "crate::design::build_exports();"),
+            ("ScriptCore.World", "World_ObjectDesigner_ClearLargePatternThumbnailImpl") => (Void, &[], "crate::design::clear_large();"),
+            ("ScriptCore.World", "World_ObjectDesigner_CreateLargePatternThumbnailImpl") => (Void, &[Scalar("u64"), Scalar("u64"), Pointer], "crate::design::large(_arg0,_arg1,unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg2, crate::design::recipe) });"),
+            ("ScriptCore.World", "World_ObjectDesigner_EndDesigningImpl") => (Void, &[Scalar("i8"), AbiKind::WideString], "crate::design::end(_arg0!=0,unsafe { crate::native::read_string(_arg1,usize::MAX) });"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetCompositorPreviewImageImpl") => (Scalar("u32"), &[Scalar("u32")], "crate::design::compositor_preview(_arg0)"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetCurrentObjectImpl") => (Scalar("u64"), &[], "crate::design::current()"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetCurrentPatternImpl") => (AbiKind::Aggregate(16), &[], "NativeAggregate16(crate::design::pattern())"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetCurrentPatternTypeImpl") => (Scalar("i32"), &[], "crate::design::pattern_type()"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetHairSwatchThumbnailImpl") => (Scalar("u32"), &[Scalar("u64"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::design::hair(_arg0,[_arg1,_arg2,_arg3,_arg4])"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetOriginalObjectImpl") => (Scalar("u64"), &[], "crate::design::original()"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetPatternKeyImpl") => (AbiKind::Aggregate(16), &[Scalar("u32")], "NativeAggregate16(crate::design::pattern_key(_arg0))"),
+            ("ScriptCore.World", "World_ObjectDesigner_GetPatternThumbnailImpl") => (Scalar("u32"), &[Scalar("u64"), Scalar("u64"), Pointer], "crate::design::thumbnail(_arg0,_arg1,unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg2, crate::design::recipe) })"),
+            ("ScriptCore.World", "World_ObjectDesigner_IsHairSwatchCompositorValidImpl") => (Scalar("i8"), &[], "i8::from(crate::design::hair_valid())"),
+            ("ScriptCore.World", "World_ObjectDesigner_IsProcessingImpl") => (Scalar("i8"), &[], "i8::from(crate::design::processing())"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetBuildBuyProductImpl") => (Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(16), AbiKind::Aggregate(16)], "i8::from(crate::design::set_product(_arg0,_arg1.0,_arg2.0))"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetCASPartImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16)], "i8::from(crate::design::set_part(_arg0.0))"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetHairSwatchCompositorImpl") => (Void, &[Pointer], "crate::design::set_hair(unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg0, crate::design::recipe) });"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetNewCompositorImpl") => (Void, &[Scalar("u32"), Pointer], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg1, |bytes| crate::design::set_program(_arg0,bytes,false)) };"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetNewPatternImpl") => (Void, &[Scalar("u32"), Pointer], "unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg1, |bytes| crate::design::set_program(_arg0,bytes,true)) };"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetObjectImpl") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::design::set_object(_arg0))"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetPatternImpl") => (Scalar("i8"), &[AbiKind::Aggregate(16), AbiKind::Aggregate(16)], "i8::from(crate::design::set_product(2,_arg0.0,_arg1.0))"),
+            ("ScriptCore.World", "World_ObjectDesigner_SetThumbnailCompositorImpl") => (Void, &[Scalar("u64"), Pointer, Pointer], "crate::design::set_thumbnail(_arg0,unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg1, crate::design::recipe) },unsafe { crate::save_stream_bridge::buffers::with_bytes(_arg2, crate::design::recipe) });"),
+            ("ScriptCore.World", "World_ObjectDesigner_UpdateTextureImpl") => (Void, &[Scalar("u32")], "crate::design::update_texture(_arg0);"),
             ("ScriptCore.VisualEffect", "Swarm_SetTargetObjectAndSlotOrBone") => (Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(12), Scalar("i32")], "crate::saved_native_reader::swarm::target::set(_arg0, _arg1, _arg2, crate::native::read_vector3(_arg3.0), _arg4 as u8 != 0)"),
             ("ScriptCore.World", "World_ObjectPlayVideo") => (Scalar("u32"), &[Scalar("u64"), AbiKind::WideString, Scalar("i8"), Scalar("u32")], "crate::saved_native_reader::scene_media::play_named(_arg0, unsafe { crate::native::effect_name(_arg1) }, _arg2 != 0, _arg3)"),
             ("ScriptCore.World", "World_ObjectPlayVideoFromKey") => (Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(16), Scalar("i8")], "crate::saved_native_reader::scene_media::play(_arg0, crate::resources::managed_key(_arg1.0), _arg2 != 0)"),

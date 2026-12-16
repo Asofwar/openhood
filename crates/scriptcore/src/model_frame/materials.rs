@@ -18,6 +18,48 @@ pub type MaterialSinkV1 = extern "system" fn(*mut c_void, *const ObjectMaterialV
 pub type VisitObjectMaterialsV1 =
     unsafe extern "system" fn(*const u64, usize, Option<MaterialSinkV1>, *mut c_void) -> i32;
 
+/// A lot-local surface. Tiles carry a layer, x/z and sector. Directed
+/// edges carry an ID and side. Stairs carry the owner and railing ID.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct SurfaceMaterialV1 {
+    pub owner: u64,
+    pub instance: u64,
+    pub type_id: u32,
+    pub group: u32,
+    pub kind: u32,
+    pub layer: u32,
+    pub x: i32,
+    pub z: i32,
+    pub edge: u32,
+    pub side: u32,
+}
+
+pub type SurfaceSinkV1 = extern "system" fn(*mut c_void, *const SurfaceMaterialV1);
+pub type VisitSurfaceMaterialsV1 =
+    extern "system" fn(u64, u64, Option<SurfaceSinkV1>, *mut c_void) -> u64;
+
+/// Return all current bindings only on a revision change. Undo can therefore
+/// publish an empty frame and have the consumer restore its original palette.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_surface_materials_v1(
+    lot: u64,
+    previous: u64,
+    sink: Option<SurfaceSinkV1>,
+    context: *mut c_void,
+) -> u64 {
+    let Some(sink) = sink else {
+        return previous;
+    };
+    let (revision, rows) = crate::design::swap::snapshot(lot, previous);
+    for row in rows {
+        sink(context, &row);
+    }
+    revision
+}
+
 /// A zero LOD type applies to the whole model. Otherwise the row describes
 /// the selected material of one mesh group, with zero for each absent texture.
 #[repr(C)]

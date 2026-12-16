@@ -342,6 +342,7 @@ pub struct ObjectFrame {
     models: BTreeMap<Tgi, media::FrameModel>,
     live_images: BTreeMap<TextureFrame, Arc<PreparedTexture>>,
     images: BTreeMap<Tgi, SceneImage>,
+    designs: BTreeMap<Tgi, Arc<PreparedTexture>>,
     resident_images: BTreeMap<TextureFrame, u64>,
 }
 
@@ -374,6 +375,8 @@ impl ObjectFrame {
             (bytes, None)
         } else if let Some(image) = self.live_images.get(&frame) {
             (image.srgb_upload_bytes(), Some(image))
+        } else if let Some(image) = self.designs.get(&frame.key) {
+            (image.srgb_upload_bytes(), Some(image.as_ref()))
         } else {
             let image = self.images[&frame.key].value.frame(frame.index);
             (image.srgb_upload_bytes(), Some(image))
@@ -823,7 +826,10 @@ impl LotObjects {
         levels: Option<&[u32]>,
         visible: impl Fn(CullVolume) -> bool,
     ) -> (ObjectFrame, BTreeSet<Tgi>) {
-        let mut frame = ObjectFrame::default();
+        let mut frame = ObjectFrame {
+            designs: self.materials.images.clone(),
+            ..Default::default()
+        };
         let server = assets.server;
         self.media.prepare(server, &mut frame);
         let mut distances: BTreeMap<Tgi, f32> = BTreeMap::new();
@@ -1212,6 +1218,10 @@ fn resolve_colors(
                     request.handle.discard();
                 }
                 frame.resident_images.insert(texture, bytes);
+                color = Some(texture);
+                break;
+            }
+            if frame.designs.contains_key(&key) {
                 color = Some(texture);
                 break;
             }

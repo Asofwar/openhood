@@ -416,6 +416,8 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
             crate::windows::process_thumbnails();
             #[cfg(native_stubs)]
             crate::thumbnail_manager::preparation::advance();
+            #[cfg(native_stubs)]
+            crate::design::advance();
             if tasks()
                 .runtime
                 .publish_created(crate::simulator_table::step)

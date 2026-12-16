@@ -42,6 +42,18 @@ pub(in crate::saved_native_reader) fn resolve(
         .ok()
         .context("missing floor height")?;
     let part = Part::at([local.x, local.z], level);
+    #[cfg(native_stubs)]
+    if let Some(product) = view.layer(level).and_then(|layer| {
+        crate::design::swap::floor_product(
+            id,
+            layer,
+            part.tile,
+            part.sector.trailing_zeros() as usize,
+        )
+    }) {
+        let lot = Lot::read(package, id)?;
+        return Ok(finishes::catalog(&lot, product)?.map(|entry| entry.material));
+    }
     let finish = view
         .floor_finish(part.tile, level, part.sector.trailing_zeros() as usize)
         .ok()

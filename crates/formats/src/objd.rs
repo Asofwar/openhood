@@ -1100,6 +1100,18 @@ fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {
     parse_complate(block, &keys, false)
 }
 
+/// Expand a lot's inline design with the surrounding table's resolved keys.
+/// The first two bytes identify a binary Complate. The container length
+/// at offset 2 includes a four-byte zero trailer following the tree.
+pub fn inline_design_xml(body: &[u8], keys: &[Tgi]) -> Result<Vec<u16>, Error> {
+    let tree = inline_design_tree(body)?;
+    let keys = keys
+        .iter()
+        .map(|key| (key.type_id != 0).then_some(*key))
+        .collect::<Vec<_>>();
+    sim_material::object_xml(tree, &keys)
+}
+
 /// Reads a lot's inline Complate material using the supplied resource keys.
 ///
 /// The wrapper is a little-endian u16 tag at offset 0, a u32 size at offset 2,
@@ -1107,6 +1119,10 @@ fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {
 /// offset 10 and its four-byte zero trailer. The keys are in the order used
 /// by the node stream's one-byte key indices.
 pub fn parse_inline_material(body: &[u8], keys: &[Tgi]) -> Result<Material, Error> {
+    parse_complate(inline_design_tree(body)?, keys, true)
+}
+
+fn inline_design_tree(body: &[u8]) -> Result<Reader<'_>, Error> {
     let mut body = Reader(body);
     if u16::from_le_bytes(body.array()?) != 0x42 {
         return Err(Error::Invalid("inline Complate tag"));
@@ -1122,7 +1138,7 @@ pub fn parse_inline_material(body: &[u8], keys: &[Tgi]) -> Result<Material, Erro
     if body.word()? != 0 {
         return Err(Error::Invalid("inline Complate trailer"));
     }
-    parse_complate(block, keys, true)
+    Ok(block)
 }
 
 fn parse_complate(

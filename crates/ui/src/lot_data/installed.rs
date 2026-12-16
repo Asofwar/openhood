@@ -485,6 +485,7 @@ pub(super) fn apply_surface_finishes(
             appearance.floors.insert(
                 floor.id,
                 super::structures::FloorDetail {
+                    ceiling: [None; 4],
                     elevations,
                     sectors,
                     center_elevation: ground_floors.centers.get(&floor.id).copied(),
@@ -848,6 +849,7 @@ fn read_terrain_paint(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result
 
 #[derive(Default)]
 pub(super) struct ObjectAppearance {
+    pub stair_parts: BTreeMap<u32, (u64, Option<u32>)>,
     pub native_ids: BTreeMap<u32, u64>,
     pub hideable: BTreeSet<u32>,
     pub wall_locations: BTreeMap<u32, lot::PlacementLocation>,

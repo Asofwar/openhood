@@ -1,0 +1,404 @@
+//! Runtime building finishes and their reversible edits. An absent binding
+//! means the mounted lot's original palette should be read.
+
+use crate::model_frame::materials::SurfaceMaterialV1;
+use oh_dbpf::Tgi;
+use oh_formats::{catalog_wall, objd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+};
+
+use super::geometry::{self, Piece, Source, Target};
+use crate::design::{
+    materials::{Material, Texture},
+    native, read_data, world, EMPTY,
+};
+
+#[derive(Clone)]
+struct Finish {
+    product: Tgi,
+    material: Arc<Material>,
+}
+
+type Map = BTreeMap<Target, Finish>;
+
+static SURFACES: LazyLock<Mutex<Map>> = LazyLock::new(Default::default);
+static REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn changed() {
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn snapshot(lot: u64, previous: u64) -> (u64, Vec<SurfaceMaterialV1>) {
+    let map = surfaces();
+    let revision = REVISION.load(Ordering::Relaxed);
+    if previous == revision {
+        return (revision, Vec::new());
+    }
+    let rows = map
+        .iter()
+        .filter(|(t, _)| t.lot == lot)
+        .map(|(target, finish)| {
+            let key = finish.material.diffuse.key;
+            let mut row = SurfaceMaterialV1 {
+                instance: key.instance,
+                group: key.group,
+                type_id: key.type_id,
+                kind: target.kind,
+                ..Default::default()
+            };
+            match target.piece {
+                Piece::Tile {
+                    layer,
+                    tile: [x, z],
+                    sector,
+                } => {
+                    row.layer = layer;
+                    row.x = x;
+                    row.z = z;
+                    row.side = sector as u32;
+                }
+                Piece::Edge { edge, side } => {
+                    row.edge = edge;
+                    row.side = side as u32;
+                }
+                Piece::Flight {
+                    owner,
+                    flight,
+                    rail,
+                } => {
+                    row.owner = owner;
+                    row.edge = flight;
+                    row.side = rail;
+                }
+            }
+            row
+        })
+        .collect();
+    (revision, rows)
+}
+
+fn surfaces() -> MutexGuard<'static, Map> {
+    SURFACES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(super) fn reset() {
+    let mut map = surfaces();
+    map.clear();
+    changed();
+}
+
+pub(crate) fn has_finish(target: Target) -> bool {
+    surfaces().contains_key(&target)
+}
+
+pub(crate) fn finish_key(target: Target) -> Option<Tgi> {
+    Some(surfaces().get(&target)?.material.key)
+}
+
+pub(crate) fn pick(kind: u32, point: [f32; 3]) -> Option<(Tgi, Tgi, Option<Vec<u16>>)> {
+    let source = geometry::locate(kind, point, false, false)?;
+    if let Some(finish) = surfaces().get(&source.target).cloned() {
+        let xml = (!finish.material.xml.is_empty()).then(|| finish.material.xml.to_vec());
+        return Some((finish.product, finish.material.key, xml));
+    }
+    let xml = source
+        .xml()
+        .or_else(|| crate::design::material_xml(source.preset));
+    Some((source.product, source.preset, xml))
+}
+
+pub(in crate::design) fn applied(key: Tgi) -> Option<Arc<Material>> {
+    surfaces()
+        .values()
+        .find(|v| v.material.key == key)
+        .map(|v| v.material.clone())
+}
+
+pub(in crate::design) fn texture(key: Tgi) -> Option<Arc<Texture>> {
+    surfaces()
+        .values()
+        .find(|v| v.material.diffuse.key == key)
+        .map(|v| v.material.diffuse.clone())
+}
+
+pub(crate) fn has_floor_changes(lot: u64) -> bool {
+    surfaces().keys().any(|t| t.lot == lot && t.kind == 2)
+}
+
+pub(crate) fn floor_product(lot: u64, layer: u32, tile: [i32; 2], sector: usize) -> Option<Tgi> {
+    let target = Target {
+        lot,
+        kind: 2,
+        piece: Piece::Tile {
+            layer,
+            tile,
+            sector,
+        },
+    };
+    let product = surfaces().get(&target)?.product;
+    (product != EMPTY).then_some(product)
+}
+
+pub(crate) fn wall_product(lot: u64, edge: u32, side: usize) -> Option<Tgi> {
+    let target = Target {
+        lot,
+        kind: 3,
+        piece: Piece::Edge { edge, side },
+    };
+    let product = surfaces().get(&target)?.product;
+    (product != EMPTY).then_some(product)
+}
+
+struct Edit {
+    before: Option<Finish>,
+    after: Finish,
+}
+
+pub(crate) struct FinishChange {
+    lot: u64,
+    kind: u32,
+    edits: BTreeMap<Target, Edit>,
+}
+
+impl FinishChange {
+    pub(super) fn same_operation(&self, other: &Self) -> bool {
+        (self.lot, self.kind) == (other.lot, other.kind)
+    }
+
+    /// When a drag crosses the same surface more than once the undo state
+    /// is still the first value, and the redo state is the last value.
+    pub(super) fn extend(&mut self, other: Self) {
+        for (target, edit) in other.edits {
+            match self.edits.entry(target) {
+                std::collections::btree_map::Entry::Occupied(mut old) => {
+                    old.get_mut().after = edit.after
+                }
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(edit);
+                }
+            }
+        }
+    }
+
+    /// Called while the tool history already holds the saved reader.
+    pub(crate) fn apply(&self, reader: &mut native::Reader, redo: bool) -> bool {
+        if !world::invalidate_finish(reader, self.lot) {
+            return false;
+        }
+        let mut surfaces = surfaces();
+        for (key, edit) in &self.edits {
+            let value = if redo {
+                Some(&edit.after)
+            } else {
+                edit.before.as_ref()
+            };
+            if let Some(value) = value {
+                surfaces.insert(*key, value.clone());
+            } else {
+                surfaces.remove(key);
+            }
+        }
+        changed();
+        true
+    }
+
+    pub(crate) fn replace_object(&mut self, old: u64, new: u64) {
+        if old == new || !matches!(self.kind, 5 | 6) {
+            return;
+        }
+        let mut surfaces = surfaces();
+        for (mut target, edit) in std::mem::take(&mut self.edits) {
+            if let Piece::Flight {
+                owner,
+                flight,
+                rail,
+            } = target.piece
+            {
+                if owner == old {
+                    let previous = target;
+                    target.piece = Piece::Flight {
+                        owner: new,
+                        flight,
+                        rail,
+                    };
+                    if let Some(value) = surfaces.remove(&previous) {
+                        surfaces.insert(target, value);
+                        changed();
+                    }
+                }
+            }
+            self.edits.insert(target, edit);
+        }
+    }
+}
+
+pub(super) fn commit(
+    source: Source,
+    product: Option<Tgi>,
+    material: Arc<Material>,
+) -> Option<FinishChange> {
+    let mut edits = BTreeMap::new();
+    {
+        let mut map = surfaces();
+        for target in source.targets {
+            let before = map.get(&target);
+            let product = product
+                .or_else(|| before.map(|v| v.product))
+                .unwrap_or(source.product);
+            if before.is_some_and(|v| v.product == product && v.material.key == material.key) {
+                continue;
+            }
+            let after = Finish {
+                product,
+                material: material.clone(),
+            };
+            let before = map.insert(target, after.clone());
+            edits.insert(target, Edit { before, after });
+        }
+        if !edits.is_empty() {
+            changed();
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let Target { lot, kind, .. } = source.target;
+    native::lot_state::mark_worth_dirty(lot);
+    Some(FinishChange { lot, kind, edits })
+}
+
+type PaintPreset = ([Tgi; 3], Option<Vec<u16>>);
+
+/// A style ID is not a position in the catalog list. Preserve the XML
+/// until compilation so pattern references retain their input overrides.
+pub(crate) fn preset(kind: u32, product: Tgi, preset_id: u32) -> Option<PaintPreset> {
+    if !matches!(kind, 2 | 3 | 8) || product.type_id != catalog_wall::FINISH_TYPE {
+        return None;
+    }
+    let data = read_data(product)?;
+    let entries = objd::finish_presets_xml(&data).ok()?;
+    let user = crate::resources::user_presets::for_product(product);
+    let xml = user
+        .iter()
+        .find(|p| p.id == preset_id)
+        .map(|p| p.xml.clone())
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|(id, _)| *id == preset_id)
+                .and_then(|(_, xml)| xml.clone())
+        })
+        .or_else(|| {
+            if preset_id == u32::MAX {
+                entries.into_iter().find_map(|(_, xml)| xml)
+            } else {
+                None
+            }
+        })?;
+    Some(([product, EMPTY, EMPTY], Some(xml)))
+}
+
+pub(crate) fn paint(
+    kind: u32,
+    point: [f32; 3],
+    keys: [Tgi; 3],
+    xml: Option<Vec<u16>>,
+    flood: bool,
+) -> bool {
+    let [product, diffuse, specular] = keys;
+    if !matches!(kind, 2 | 3 | 8) || product.type_id != catalog_wall::FINISH_TYPE {
+        return false;
+    }
+    let Some(source) = geometry::locate(kind, point, flood, true) else {
+        return false;
+    };
+    let Some(data) = read_data(product) else {
+        return false;
+    };
+    let Ok(finish) = catalog_wall::parse_finish(&data) else {
+        return false;
+    };
+    if (kind == 3 && finish.kind != 2) || (matches!(kind, 2 | 8) && finish.kind != 1) {
+        return false;
+    }
+    let xml = xml
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if diffuse != EMPTY {
+                return None;
+            }
+            preset(kind, product, u32::MAX)?.1
+        })
+        .unwrap_or_default();
+    let Some(material) = Material::paint(xml, [diffuse, specular]) else {
+        return false;
+    };
+    let Some(change) = commit(source, Some(product), Arc::new(material)) else {
+        return false;
+    };
+    crate::user_tools::submit_finish(change);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_assets::compositor::Raster;
+
+    fn finish(instance: u64) -> Finish {
+        let key = Tgi {
+            instance,
+            type_id: oh_formats::types::IMAG_PNG,
+            group: 0,
+        };
+        let texture = Arc::new(Texture {
+            key,
+            raster: Raster {
+                size: [1, 1],
+                data: vec![0; 4],
+            },
+        });
+        let programs = crate::design::programs::Programs::default();
+        let material = Material::new(
+            vec![instance as u16],
+            &programs,
+            &BTreeMap::from([(crate::design::DIFFUSE, texture)]),
+        )
+        .unwrap();
+        Finish {
+            product: EMPTY,
+            material: Arc::new(material),
+        }
+    }
+
+    #[test]
+    fn a_drag_preserves_the_before_image_and_the_last_after_image() {
+        let target = Target {
+            lot: 14,
+            kind: 3,
+            piece: Piece::Edge { edge: 90, side: 1 },
+        };
+        let change = |a, b| FinishChange {
+            lot: 14,
+            kind: 3,
+            edits: BTreeMap::from([(
+                target,
+                Edit {
+                    before: Some(finish(a)),
+                    after: finish(b),
+                },
+            )]),
+        };
+        let mut drag = change(1, 2);
+        drag.extend(change(2, 3));
+        let edit = &drag.edits[&target];
+        assert_eq!(
+            edit.before.as_ref().unwrap().material.diffuse.key.instance,
+            1
+        );
+        assert_eq!(edit.after.material.diffuse.key.instance, 3);
+    }
+}

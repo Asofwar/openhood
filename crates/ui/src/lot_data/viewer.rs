@@ -455,6 +455,7 @@ pub struct OpenLot {
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
     build: Option<build_update::Building>,
+    finishes_live: Option<finishes_live::Building>,
     wall_geometry: LotDetailStatus,
     lot_lighting: Option<oh_world::lot_lighting_job::LotLightingJob>,
     /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
@@ -1446,6 +1447,12 @@ fn prepare_open_lot(
             overrides: Vec::new(),
             cleared: false,
         }),
+        finishes_live: installed_lot_instance.map(|_| finishes_live::Building {
+            revision: 0,
+            active: Vec::new(),
+            built: 0,
+            stairs: object_appearance.stair_parts,
+        }),
         objects,
         assets,
         object_gpu,
@@ -1944,6 +1951,8 @@ fn read_live_paint(
 
 mod build_update;
 mod created_models;
+mod finishes_live;
+pub use finishes_live::SurfaceMaterial;
 mod floor_marks;
 mod indicators;
 mod photo;
@@ -2073,6 +2082,34 @@ impl OpenLot {
             probe.objects.set_scene_media(&media);
         }
         self.objects.set_scene_media(&media);
+    }
+
+    /// Load an immutable design image once and share it between both views.
+    /// Replaced keys disappear with the next material snapshot.
+    pub fn set_design_images(
+        &mut self,
+        rows: &[ObjectMaterial],
+        mut load: impl FnMut(Tgi) -> Result<Option<PreparedTexture>>,
+    ) -> Result<()> {
+        let keys: BTreeSet<_> = rows
+            .iter()
+            .filter(|row| row.lod.type_id == 0)
+            .map(|row| row.diffuse)
+            .chain(self.objects.design_stairs().values().copied())
+            .collect();
+        let images = self.objects.design_images();
+        images.retain(|key, _| keys.contains(key));
+        for key in keys {
+            if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(key) {
+                if let Some(image) = load(key)? {
+                    entry.insert(std::sync::Arc::new(image));
+                }
+            }
+        }
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.design_images().clone_from(images);
+        }
+        Ok(())
     }
 
     /// A complete snapshot. Absent entries resume using their saved color preset.
