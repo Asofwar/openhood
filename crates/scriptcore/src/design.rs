@@ -19,7 +19,9 @@ use crate::{
     saved_native_reader::{self as native, designer as world},
 };
 
+mod export;
 mod images;
+pub(crate) use export::export_images;
 mod materials;
 mod programs;
 #[allow(unsafe_code)]
@@ -109,6 +111,7 @@ struct Editor {
     built: BTreeMap<u32, Arc<materials::Texture>>,
     preview: Option<Image>,
     export: bool,
+    exporting: Option<Tgi>,
     exports: Vec<(u32, Vec<u8>)>,
     end: Option<(bool, Vec<u16>)>,
     processing: bool,
@@ -138,9 +141,9 @@ impl Editor {
         };
     }
 
-    fn update(&mut self) {
+    fn update(&mut self) -> Option<export::Request> {
         if !self.processing {
-            return;
+            return None;
         }
         let dirty = std::mem::take(&mut self.dirty);
         let all = dirty.contains(&u32::MAX);
@@ -158,16 +161,13 @@ impl Editor {
                 self.built.insert(id, output);
             }
         }
-        if self.export {
-            self.export = false;
+        let mut job = None;
+        if std::mem::take(&mut self.export) {
             self.exports.clear();
-            if let Some(selection) = self.selection {
-                let diffuse = self
-                    .built
-                    .get(&DIFFUSE)
-                    .or_else(|| self.built.values().next());
-                if let Some(texture) = diffuse {
-                    self.exports = texture.export(selection.key);
+            if let Some(selection) = self.selection.filter(|s| s.key.type_id != types::CASP) {
+                if let Some(texture) = self.built.get(&DIFFUSE) {
+                    self.exporting = Some(texture.key);
+                    job = Some(export::Request::new(selection.key, texture.clone()));
                 }
             }
         }
@@ -182,8 +182,10 @@ impl Editor {
                 }
             }
             self.clear();
+            return None;
         }
         self.processing = false;
+        job
     }
 }
 
@@ -307,16 +309,22 @@ pub(crate) fn set_program(id: u32, data: &[u8], fabric: bool) -> bool {
         state.built.remove(&id);
         if !state.programs.channel(id, data) {
             state.exports.clear();
+            state.exporting = None;
             return false;
         }
     }
     state.exports.clear();
+    state.exporting = None;
     state.processing = true;
     true
 }
 
 pub(crate) fn update_texture(id: u32) {
     let mut state = editor();
+    if matches!(id, DIFFUSE | u32::MAX) {
+        state.exports.clear();
+        state.exporting = None;
+    }
     state.dirty.insert(id);
     state.processing = true;
 }
@@ -341,10 +349,6 @@ pub(crate) fn build_exports() {
     state.processing = true;
 }
 
-pub(crate) fn export_images() -> Vec<(u32, Vec<u8>)> {
-    editor().exports.clone()
-}
-
 pub(crate) fn color_thumbnail(key: Tgi, bytes: &[u8]) -> Option<(Tgi, Arc<[u8]>)> {
     editor().swatches.export(key, bytes)
 }
@@ -357,7 +361,7 @@ pub(crate) fn end(save: bool, xml: Option<Vec<u16>>) {
 
 pub(crate) fn processing() -> bool {
     let state = editor();
-    state.processing || state.swatches.pending()
+    state.processing || state.exporting.is_some() || state.swatches.pending()
 }
 
 pub(crate) fn recipe(bytes: &[u8]) -> Option<Recipe> {
@@ -412,9 +416,14 @@ pub(crate) fn hair(name: u64, colors: [u32; 4]) -> u32 {
 pub(crate) fn advance() {
     let mut state = editor();
     let done = state.end.is_some();
-    state.update();
+    let export = state.update();
     state.swatches.process();
     drop(state);
+    // The portrait producer can wait for the scene thread, which may in
+    // turn read the active object's materials. Never retain EDITOR here.
+    if let Some(request) = export {
+        request.draw();
+    }
     if done {
         crate::design_presets::reset_thumbnails();
     }

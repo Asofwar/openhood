@@ -35,16 +35,6 @@ impl Texture {
             data: resampled.into_raw(),
         })
     }
-
-    pub(super) fn export(&self, source: Tgi) -> Vec<(u32, Vec<u8>)> {
-        [3, 1]
-            .into_iter()
-            .filter_map(|size| {
-                let (key, extent) = crate::windows::portrait_target(source, 0, size, 0, 0, 0)?;
-                Some((key.type_id, self.png(extent)?))
-            })
-            .collect()
-    }
 }
 
 #[derive(Clone)]
