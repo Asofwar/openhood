@@ -300,6 +300,11 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetHighlightModeImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::sim_builder::picking::mode(_arg0, _arg1);"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetHighlightIndexImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::sim_builder::picking::index(_arg0, false, _arg1);"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetSelectionIndexImpl") => (Void, &[Scalar("u32"), Scalar("u32")], "crate::sim_builder::picking::index(_arg0, true, _arg1);"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetBodyTypeAndRegionFromPickDataImpl") => (Void, &[Scalar("u32"), Scalar("i32"), Pointer, Pointer], "unsafe { crate::sim_builder::picking::decode(_arg0, _arg1, _arg2, _arg3) };"),
+            ("ScriptCore.CASUtils", "CASUtils_SimBuilderGetPickDataFromBodyTypeAndRegionImpl") => (Scalar("u32"), &[Scalar("u32"), Scalar("i32"), Scalar("i32")], "crate::sim_builder::picking::encode(_arg0, _arg1, _arg2)"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderApplyBoneDeltasImpl") => (Void, &[Scalar("u32")], "crate::sim_builder::model::apply_deltas(_arg0);"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderAttachToSceneObjectImpl") => (Void, &[Scalar("u32"), Scalar("u64")], "crate::sim_builder::model::attach(_arg0, _arg1);"),
             ("ScriptCore.CASUtils", "CASUtils_SimBuilderSetupCASRoomObjectImpl") => (Void, &[Scalar("u32"), Scalar("u64")], "crate::saved_native_reader::cas_scene::room(_arg1);"),

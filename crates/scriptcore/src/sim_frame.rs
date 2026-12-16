@@ -10,6 +10,21 @@ pub mod pose;
 pub use crate::clip_ids::clip_instance_from_name;
 pub use model::with_model;
 
+/// The CAS compositor's per-frame index uniforms and body slot map.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CasMaterialV1 {
+    pub mode: u32,
+    pub highlight: f32,
+    pub selection: f32,
+    pub pick_slots: [u8; 61],
+    pub reserved: [u8; 3],
+}
+
+pub const CAS_MATERIAL_SYMBOL_V1: &[u8] = b"oh_cas_material_v1\0";
+#[allow(unsafe_code)]
+pub type ReadCasMaterialV1 = unsafe extern "system" fn(u64, u32, *mut CasMaterialV1) -> i32;
+
 /// Key in native type, group and instance order. All zeroes denote no resource.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -15,6 +15,7 @@ mod hair;
 pub(crate) mod model;
 pub(crate) mod part_cache;
 pub(crate) mod parts;
+pub(crate) mod picking;
 
 pub(crate) use hair::legacy_outfit_colors;
 
@@ -42,6 +43,7 @@ struct Builder {
     parts: Vec<parts::Part>,
     part_cache: Option<part_cache::Cache>,
     model: model::Pipeline,
+    picking: picking::State,
     material_seed: u32,
     object_id: u64,
     dirty: u32,

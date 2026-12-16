@@ -180,14 +180,23 @@ impl Waiting {
         loading
     }
 
-    fn finish(self) -> Option<Arc<Model>> {
+    fn finish(self, picking: &mut super::picking::State, geometry: bool) -> Option<Arc<Model>> {
         let scene = self.geometry.scene()?;
         scene.bounds?;
+        let material = picking.prepare(
+            self.character
+                .outfit
+                .parts
+                .iter()
+                .filter_map(|part| part.category),
+            geometry,
+        );
         Some(Arc::new(Model {
             frame_handle: self.frame_handle,
             outfit_bytes: self.outfit_bytes.into(),
             character: Arc::new(self.character),
             pose: self.pose,
+            cas_material: Some(material),
             scene: Arc::new(scene),
         }))
     }
@@ -294,8 +303,12 @@ fn step(b: &mut Builder) -> bool {
     if waiting.loading() {
         return true;
     }
-    let model = work.waiting.take().expect("ready").finish();
     let changes = work.changes;
+    let model = work
+        .waiting
+        .take()
+        .expect("ready")
+        .finish(&mut b.picking, changes & GEOMETRY != 0);
     b.model.work = None;
     if model.is_some() && changes & RIG != 0 {
         b.rig_dirty = true;

@@ -29,6 +29,8 @@ pub(crate) struct Model {
     pub(crate) scene: Arc<character_assembly::CharacterScene>,
     #[cfg(native_stubs)]
     pub(crate) pose: Option<Arc<crate::sim_builder::bones::Pose>>,
+    #[cfg(native_stubs)]
+    pub(crate) cas_material: Option<crate::sim_builder::picking::Material>,
 }
 
 impl Model {
@@ -228,6 +230,40 @@ pub(crate) fn pending_any(ids: &[u64]) -> bool {
     })
 }
 
+/// Fetch uniforms per frame, including changes made after mesh upload.
+///
+/// # Safety
+/// A non-null pointer must be writable for one CasMaterialV1.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_cas_material_v1(
+    guid: u64,
+    frame: u32,
+    output: *mut crate::sim_frame::CasMaterialV1,
+) -> i32 {
+    if output.is_null() {
+        return 0;
+    }
+    let models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(State::Built(model)) = models.as_ref().and_then(|r| r.nodes.get(&guid)) else {
+        return 0;
+    };
+    let Some(parameters) = model
+        .cas_material
+        .as_ref()
+        .filter(|_| model.frame_handle == frame)
+    else {
+        return 0;
+    };
+    let value = *parameters.read().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: the caller supplied storage for this version of the record.
+    unsafe {
+        output.write_unaligned(value);
+    }
+    1
+}
+
 /// Borrow the outfit of a loaded Sim without keeping the registry locked
 /// while evaluating the character's bone adjustments and animation.
 #[cfg(native_stubs)]
@@ -395,6 +431,8 @@ fn drain(mut pending: Vec<Pending>, summary: &mut Summary, mut deliver: impl FnM
                     scene: Arc::new(scene),
                     #[cfg(native_stubs)]
                     pose: None,
+                    #[cfg(native_stubs)]
+                    cas_material: None,
                 }))
             } else {
                 report(queued.guid, "no part has a drawable mesh");
