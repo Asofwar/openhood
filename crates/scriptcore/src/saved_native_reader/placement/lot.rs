@@ -1,4 +1,4 @@
-//! Integer tile search on an ordinary lot.
+//! Integer tile search on a lot, including a stationary houseboat deck.
 
 use super::{Search, Unsupported};
 
@@ -6,6 +6,7 @@ pub(super) struct LotSearch {
     offsets: Search,
     pub(super) origin: [i32; 2],
     size: [i32; 2],
+    border: i32,
     scale: i32,
     outside: u32,
 }
@@ -35,9 +36,20 @@ impl LotSearch {
                 (z as i32).clamp(1, size[1] - 2),
             ],
             size,
+            border: 0,
             scale,
             outside: 0,
         })
+    }
+
+    /// The first tile has an extra inset beyond the unplayable outer ring.
+    /// Apply the upper limit first: on a four-wide deck the result is 2.
+    pub(super) fn on_houseboat(mut self) -> Self {
+        self.border = 1;
+        for (origin, side) in self.origin.iter_mut().zip(self.size) {
+            *origin = (*origin).min(side - 3).max(2);
+        }
+        self
     }
 }
 
@@ -57,7 +69,9 @@ impl Iterator for LotSearch {
             }
             let x = self.origin[0] + i;
             let z = self.origin[1] + j;
-            if !(0..width).contains(&x) || !(0..depth).contains(&z) {
+            if !(self.border..width - self.border).contains(&x)
+                || !(self.border..depth - self.border).contains(&z)
+            {
                 self.outside += 1;
                 continue;
             }
@@ -158,6 +172,31 @@ mod tests {
             [[4, 1], [5, 1], [5, 0], [4, 0]]
         );
         assert_eq!(search.count(), 26);
+    }
+
+    #[test]
+    fn a_houseboat_starts_two_cells_in_and_can_use_the_entire_inner_deck() {
+        let deck = |start| {
+            LotSearch::new(start, start, [6, 4], -1, -1, 1, f32::MAX)
+                .unwrap()
+                .on_houseboat()
+        };
+        assert_eq!(deck([6., 4.]).origin, [3, 2]);
+        let mut search = deck([0., 0.]);
+        assert_eq!(search.origin, [2, 2]);
+        assert_eq!(search.next(), Some([2, 2]));
+        let mut rest = search.collect::<Vec<_>>();
+        rest.sort_unstable();
+        assert_eq!(
+            rest,
+            [[1, 1], [1, 2], [2, 1], [3, 1], [3, 2], [4, 1], [4, 2]]
+        );
+        // A ray raised at the far edge can still return to the near edge.
+        let ray = LotSearch::new([6., 0.], [6., 0.], [6, 4], 0, -1, 1, f32::MAX)
+            .unwrap()
+            .on_houseboat()
+            .collect::<Vec<_>>();
+        assert_eq!(ray, [[3, 2], [4, 2], [2, 2], [1, 2]]);
     }
 
     #[test]

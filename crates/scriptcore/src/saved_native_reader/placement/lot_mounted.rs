@@ -108,7 +108,6 @@ impl Placement {
                 && (subject.spatial.sim || request.flags & CHECK_TILE != 0))
             || options.has_ignored
             || request.initial >= 0
-            || lot.houseboat
             || (options.facings != 0 && options.facings & 255 == 0)
         {
             return Err(Unsupported);
@@ -133,6 +132,11 @@ impl Placement {
             options.scale,
             request.radius,
         )?;
+        let tiles = if lot.houseboat {
+            tiles.on_houseboat()
+        } else {
+            tiles
+        };
         let corner = tiles.origin.map(|v| v as f32);
         let Some(rooms) = Rooms::new(request.flags, options.room, options.platform, |kind| {
             world.placement_room(lot.id, level, corner, kind)

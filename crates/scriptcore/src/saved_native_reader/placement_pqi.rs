@@ -99,7 +99,7 @@ fn refusal(
         .lot_containing(x, z)?
         .filter(|_| object.location.is_some())
     {
-        if lot.houseboat || options & LOT_CONSTRAINTS != 0 {
+        if options & LOT_CONSTRAINTS != 0 {
             return Err(Unsupported);
         }
         let point = lot.local(pose.position);

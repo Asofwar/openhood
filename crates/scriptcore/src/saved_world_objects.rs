@@ -12,7 +12,7 @@ use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 pub(crate) mod deferred_scripts;
 mod manager_order;
 #[cfg(native_stubs)]
-pub(crate) use manager_order::world_layers;
+pub(crate) use manager_order::{edit_lot_manager, world_layers};
 pub(crate) mod resource_substitutions;
 
 /// Manager traversal in world order, including the global layer last.
@@ -23,7 +23,7 @@ pub(crate) fn placement_order(package: &Package) -> Result<Vec<u64>> {
 
 const OBJN: u32 = 0x4D1A_5589;
 const LOT_KEYS: u32 = 0x05ED_1226;
-const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
+pub(crate) const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
 const SCRIPT: u32 = 0x2317_7498;
 const SIM: u32 = 0x2270_6efa;
 const STEERING: u32 = 0x61bd_317c;

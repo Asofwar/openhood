@@ -2,7 +2,9 @@
 //! A houseboat has a stationary simulation lot beyond the main world; its hull
 //! only changes the transform shown to the player.
 use super::super::{lot_roster, Reader, READERS};
-use crate::{save_resource_scope as scope, script_events::lot_event};
+use crate::{
+    save_resource_scope as scope, saved_world_objects::edit_lot_manager, script_events::lot_event,
+};
 use oh_dbpf::Tgi;
 use oh_formats::{lot_routing::LotPlacement, types};
 use std::collections::BTreeMap;
@@ -118,7 +120,7 @@ fn publish(
     package: &std::sync::Arc<oh_dbpf::Package>,
     owner: u32,
     deck: deck::Deck,
-    resources: BTreeMap<Tgi, Vec<u8>>,
+    mut resources: BTreeMap<Tgi, Vec<u8>>,
 ) -> Option<u64> {
     let id = deck.id;
     let class = deck.class;
@@ -126,7 +128,6 @@ fn publish(
     // missing a required layer. Leave the previous package untouched.
     resources.get(&oh_formats::lot::floors::floor_pattern_key(id))?;
     let routing = resources.get(&deck.routing_key())?.clone();
-    let changed = resources.keys().copied().collect();
     if package
         .entries()
         .iter()
@@ -134,6 +135,11 @@ fn publish(
     {
         return None;
     }
+    // The manager list is the one intentional replacement. Publish it in
+    // the same snapshot as the new lot and the new object manager.
+    let (key, data) = edit_lot_manager(package, id, true).ok()?;
+    resources.insert(key, data);
+    let changed = resources.keys().copied().collect();
     let next = package
         .with_overlay(resources.into_iter().map(|(key, bytes)| (key, Some(bytes))))
         .ok()?;
@@ -149,6 +155,8 @@ fn publish(
             reader.lot_ids.insert(id);
             reader.lot_state.entry(id).or_default().kind = Some(kind);
             reader.refreshed_lots.insert(id, Some(true));
+            reader.routes.invalidate_lot_layout();
+            reader.terrain_surfaces = Default::default();
             reader.query_revision = reader.query_revision.wrapping_add(1);
             Some(())
         })?;
@@ -202,8 +210,10 @@ fn retire(reader: &mut Reader, id: u64) {
     reader.room_markers.remove_lot(id);
     reader.portal_edits.forget_lot(id);
     if let Some(routing) = reader.routing.as_mut() {
-        routing.forget_lot(id)
+        routing.forget_lot(id);
+        routing.dirty_lots.remove(&id);
     }
+    reader.routes.invalidate_lot_layout();
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 
@@ -222,6 +232,10 @@ fn delete(id: u64, require_boat: bool) -> Option<()> {
             .filter(|r| r.lot_ids.contains(&id))?
             .handle
     };
+    // Resolve the owner before changing the hull or contents. Managed
+    // removal callbacks may publish another snapshot in the meantime.
+    let before = scope::active_package().ok()??;
+    let manager = edit_lot_manager(&before, id, false).ok()?;
     if require_boat {
         let parent = super::houseboat::parent(id);
         if parent != 0 {
@@ -235,7 +249,12 @@ fn delete(id: u64, require_boat: bool) -> Option<()> {
         }
     }
     let package = scope::active_package().ok()??;
-    let edits: BTreeMap<_, _> = package
+    let (key, data) = if std::sync::Arc::ptr_eq(&before, &package) {
+        manager
+    } else {
+        edit_lot_manager(&package, id, false).ok()?
+    };
+    let mut edits: BTreeMap<_, _> = package
         .entries()
         .iter()
         .filter(|e| e.has_stream() && e.tgi.instance == id && owned(e.tgi))
@@ -244,6 +263,7 @@ fn delete(id: u64, require_boat: bool) -> Option<()> {
     if edits.is_empty() {
         return None;
     }
+    edits.insert(key, Some(data));
     let changed = edits.keys().copied().collect();
     let next = package.with_overlay(edits).ok()?;
     {
@@ -272,6 +292,98 @@ pub(crate) fn remove(id: u64, require_boat: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_lots_replace_the_cached_search_without_losing_existing_managers() -> anyhow::Result<()>
+    {
+        use crate::{
+            route_search::world::SavedSearchWorld,
+            saved_native_reader::{SavedNativeReader, TEST_WORLD},
+            saved_world_objects::placement_order,
+            saved_world_routing::routing_fixture,
+        };
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_world::native_objects::NativeObjects;
+        use std::sync::Arc;
+
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut writer = PackageWriter::new();
+        let root = Tgi {
+            type_id: 0x9062_0000,
+            group: 1,
+            instance: 1,
+        };
+        writer.add(root, &[2u32, 0].map(u32::to_le_bytes).concat(), false)?;
+        let original = Arc::new(Package::from_bytes(writer.finish()?)?);
+        let _scope = scope::mount_saved_world(original.clone(), None, None)?;
+        let mut routing = routing_fixture(7, false);
+        routing.extents = Some([0., 0., 16., 16.]);
+        let mount = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            Vec::new(),
+            2,
+            Vec::new(),
+            Default::default(),
+            Some(routing),
+        )?;
+        let lookup = |x| {
+            let package = scope::active_package().unwrap().unwrap();
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let world = SavedSearchWorld::for_lot_queries(
+                reader,
+                &package,
+                &reader.routes.cache,
+                &|_, _| None,
+            )
+            .unwrap();
+            world.lot_containing(x, 2.).unwrap().map(|lot| lot.id)
+        };
+        assert_eq!(lookup(2.), None);
+        let add = |id, x| {
+            let plot = deck::Deck {
+                id,
+                origin: [x, 3., 0.],
+                size: [4, 4],
+                class: 0,
+                subtype: 0,
+            };
+            let entries = plot.ground_resources(0., &[0.; 25]);
+            let package = scope::active_package().unwrap().unwrap();
+            publish(&package, mount.handle(), plot, entries)
+        };
+        assert_eq!(add(71, 0.), Some(71));
+        assert_eq!(lookup(2.), Some(71));
+        assert_eq!(add(72, 8.), Some(72));
+        assert_eq!(lookup(10.), Some(72));
+        let occupied = scope::active_package()?.unwrap();
+        assert_eq!(placement_order(&occupied)?, [71, 72]);
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .routing
+            .as_mut()
+            .unwrap()
+            .dirty_lots
+            .insert(71);
+        assert!(remove(71, false));
+        assert_eq!(lookup(2.), None);
+        assert_eq!(lookup(10.), Some(72));
+        assert_eq!(placement_order(&scope::active_package()?.unwrap())?, [72]);
+        assert_eq!(placement_order(&occupied)?, [71, 72]);
+        assert!(placement_order(&original)?.is_empty());
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(!reader.routing.as_ref().unwrap().dirty_lots.contains(&71));
+        assert!(reader.routes.layout_changed);
+        Ok(())
+    }
 
     #[test]
     fn signed_dimensions_and_free_frames() {

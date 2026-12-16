@@ -70,7 +70,9 @@ fn rebuild(reader: &mut Reader) -> Result<(), Unsupported> {
     let Some(routing) = reader.routing.as_ref() else {
         return Ok(());
     };
-    let refresh_grid = routing.grid.cells.is_empty() || !routing.dirty_lots.is_empty();
+    let refresh_grid = reader.routes.layout_changed
+        || routing.grid.cells.is_empty()
+        || !routing.dirty_lots.is_empty();
     let pending: BTreeSet<_> = reader
         .portal_edits
         .pending()
@@ -117,6 +119,7 @@ fn rebuild(reader: &mut Reader) -> Result<(), Unsupported> {
         reader.portal_edits.publish(id, data);
     }
     reader.routes.cache = cache;
+    reader.routes.layout_changed = false;
     routing.dirty_lots.clear();
     reader.query_revision = reader.query_revision.wrapping_add(1);
     Ok(())
@@ -215,8 +218,15 @@ mod tests {
         {
             let mut readers = READERS.lock().unwrap();
             let reader = readers.active.as_mut().unwrap();
+            reader.routes.invalidate_lot_layout();
+            rebuild(reader).unwrap();
+            assert!(!reader.routes.layout_changed);
+            assert_eq!(reader.query_revision, revision.wrapping_add(1));
+            let revision = reader.query_revision;
+            reader.routes.invalidate_lot_layout();
             reader.routing.as_mut().unwrap().dirty_lots.insert(91);
             assert!(rebuild(reader).is_err());
+            assert!(reader.routes.layout_changed);
             assert_eq!(reader.query_revision, revision);
             let routing = reader.routing.as_ref().unwrap();
             assert!(routing.dirty_lots.contains(&91));

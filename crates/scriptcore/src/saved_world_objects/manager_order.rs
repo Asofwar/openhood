@@ -4,6 +4,11 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::lot::managers::{self, Manager};
 
+#[cfg(any(native_stubs, test))]
+mod edits;
+#[cfg(native_stubs)]
+pub(crate) use edits::edit_lot_manager;
+
 pub(super) const ROOT_LIST: Tgi = Tgi {
     type_id: 0x9062_0000,
     group: 1,
@@ -22,14 +27,14 @@ pub(super) struct Order {
 
 /// Lot construction publishes OnLotAdded. Placement loading is a separate pass.
 pub(super) fn read(package: &Package) -> Result<Order> {
-    traverse(package, true)
+    traverse(package, true, |_, _| {})
 }
 
 /// Layers reached from the root managers. The independent global layer
 /// and ordinary lots have no world footprints in the water pass.
 #[cfg(any(native_stubs, test))]
 pub(crate) fn world_layers(package: &Package) -> Result<HashSet<u64>> {
-    let order = traverse(package, false)?;
+    let order = traverse(package, false, |_, _| {})?;
     let mut layers: HashSet<_> = order.placements.into_iter().collect();
     for lot in order.lot_added {
         layers.remove(&lot);
@@ -37,7 +42,11 @@ pub(crate) fn world_layers(package: &Package) -> Result<HashSet<u64>> {
     Ok(layers)
 }
 
-fn traverse(package: &Package, include_global: bool) -> Result<Order> {
+fn traverse(
+    package: &Package,
+    include_global: bool,
+    mut visit_list: impl FnMut(Tgi, &[Manager]),
+) -> Result<Order> {
     let mut index = HashMap::new();
     for entry in package.entries().iter().filter(|e| {
         e.tgi == ROOT_LIST || e.tgi == GLOBAL_LAYER || (e.tgi.type_id == LAYER && e.tgi.group == 0)
@@ -62,6 +71,7 @@ fn traverse(package: &Package, include_global: bool) -> Result<Order> {
         }));
     };
     register_lots(&roots);
+    visit_list(ROOT_LIST, &roots);
     let mut open_layer = |id| -> Result<Vec<Manager>> {
         let key = Tgi {
             type_id: LAYER,
@@ -73,6 +83,7 @@ fn traverse(package: &Package, include_global: bool) -> Result<Order> {
             .with_context(|| format!("missing layer descriptor {key}"))?;
         let children = managers::children(&package.read(entry)?)?;
         register_lots(&children);
+        visit_list(key, &children);
         Ok(children)
     };
     // The world reads every root layer descriptor before loading any root's objects.
@@ -152,7 +163,7 @@ mod tests {
         bytes
     }
 
-    fn hierarchy(grandchild: u64) -> Result<Package> {
+    pub(super) fn hierarchy(grandchild: u64) -> Result<Package> {
         let mut writer = PackageWriter::new();
         writer.add(ROOT_LIST, &list(&[(30, 2), (10, 1)], false), false)?;
         writer.add(GLOBAL_LAYER, &50u64.to_le_bytes(), false)?;

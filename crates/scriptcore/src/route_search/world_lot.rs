@@ -526,6 +526,16 @@ impl LotView {
         Ok(mask.sectors(tile, layer).unwrap_or(0) & 15 != 0)
     }
 
+    /// At level zero the outer ring of a floating lot is outside its deck,
+    /// even when the pattern grid carries filled padding at the far edges.
+    fn floor_tile_layer(&self, tile: [i32; 2], level: i32) -> Option<u32> {
+        let border = i32::from(level == 0 && self.houseboat);
+        self.layer(level).filter(|_| {
+            (border..self.width as i32 - border).contains(&tile[0])
+                && (border..self.depth as i32 - border).contains(&tile[1])
+        })
+    }
+
     /// The floor query accepts a mask of sectors. Vertical shelter checks
     /// ask for one, whereas the level search asks for the whole cell.
     pub(crate) fn floor_in_sectors(
@@ -535,10 +545,7 @@ impl LotView {
         sectors: u8,
     ) -> Result<bool, Unsupported> {
         let ground = level == 0 && !self.houseboat;
-        let border = i32::from(level == 0 && self.houseboat);
-        let inside = (border..self.width as i32 - border).contains(&tile[0])
-            && (border..self.depth as i32 - border).contains(&tile[1]);
-        let Some(layer) = self.layer(level).filter(|_| inside) else {
+        let Some(layer) = self.floor_tile_layer(tile, level) else {
             return Ok(ground);
         };
         let mask_bytes = self.mask.as_deref().ok_or(Unsupported)?;
@@ -612,7 +619,7 @@ impl LotView {
         level: i32,
         required: u8,
     ) -> Result<bool, Unsupported> {
-        let Some(layer) = self.layer(level) else {
+        let Some(layer) = self.floor_tile_layer(tile, level) else {
             return Ok(false);
         };
         let mask = lot::floors::FloorMask::parse(self.mask.as_deref().ok_or(Unsupported)?)
@@ -620,7 +627,7 @@ impl LotView {
         if mask.sectors(tile, layer).ok_or(Unsupported)? & required != required {
             return Ok(false);
         }
-        if level == 0 {
+        if level == 0 && !self.houseboat {
             return Ok(true);
         }
         let patterns =
@@ -996,6 +1003,43 @@ pub(crate) mod tests {
         assert_eq!(lot.floor_present(center, 0), Ok(true));
         lot.patterns.as_mut().unwrap()[16..].fill(0);
         assert_eq!(lot.floor_present(center, 0), Ok(false));
+    }
+
+    #[test]
+    fn placement_requires_every_touched_sector_of_the_deck() {
+        let mut lot = view(0., [0; 2]);
+        lot.houseboat = true;
+        lot.width = 4;
+        lot.depth = 4;
+        let grid = |side: u32| {
+            [1_u32, side, side, 2]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let mut mask = grid(4);
+        mask.extend([0xff; 32]);
+        mask[16 + 4 + 1] = 0xfd;
+        lot.mask = Some(mask);
+        lot.patterns = None;
+        // The outer ring is rejected before an unavailable pattern is read.
+        for cell in [[0, 1], [1, 0], [3, 2], [2, 3]] {
+            assert_eq!(lot.placement_floor(cell, 0, 1), Ok(false));
+        }
+        assert_eq!(lot.placement_floor([1, 1], 0, 2), Ok(false));
+        assert_eq!(lot.placement_floor([1, 1], 0, 1), Err(Unsupported));
+        let mut patterns = grid(5);
+        patterns.extend(2_u16.to_le_bytes().repeat(50 * 4));
+        let gap = 16 + (5 + 1) * 8 + 4;
+        patterns[gap..gap + 2].fill(0);
+        lot.patterns = Some(patterns);
+        assert_eq!(lot.placement_floor([1, 1], 0, 1 | 8), Ok(true));
+        assert_eq!(lot.placement_floor([1, 1], 0, 1 | 4), Ok(false));
+        assert_eq!(lot.placement_floor([2, 2], 0, 15), Ok(true));
+        assert_eq!(lot.placement_floor([0, 1], 1, 15), Ok(true));
+        lot.houseboat = false;
+        assert_eq!(lot.placement_floor([1, 1], 0, 4), Ok(true));
+        assert_eq!(lot.placement_floor([0, 1], 0, 15), Ok(true));
     }
 
     #[test]

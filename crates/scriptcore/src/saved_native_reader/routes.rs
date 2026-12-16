@@ -93,6 +93,9 @@ pub(crate) fn route_start_argument(handle: u32, spec: [u8; 16]) -> serde_json::V
 
 pub(super) struct State {
     pub(super) cache: SearchCache,
+    /// Water coverage must be recomputed even when a deleted lot no longer
+    /// has a portal entry or a dirty elevation grid.
+    pub(super) layout_changed: bool,
     pub(super) followers: BTreeMap<u64, follow::Follower>,
     stairs: BTreeMap<u64, follow::stairs::Traverse>,
     pub(super) intervals: BTreeMap<u64, follow::TravelClock>,
@@ -111,6 +114,7 @@ impl State {
         let seed = crate::random::configured_seed().unwrap_or_else(crate::random::clock_seed);
         Self {
             cache: SearchCache::default(),
+            layout_changed: false,
             followers: BTreeMap::new(),
             stairs: BTreeMap::new(),
             intervals: BTreeMap::new(),
@@ -123,6 +127,11 @@ impl State {
             completed: 0,
             trace: Trace::new(std::env::var("OPENHOOD_ROUTE_TRACE").as_deref().ok()),
         }
+    }
+
+    pub(super) fn invalidate_lot_layout(&mut self) {
+        self.cache = SearchCache::default();
+        self.layout_changed = true;
     }
 }
 

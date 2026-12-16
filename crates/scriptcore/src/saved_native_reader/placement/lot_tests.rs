@@ -40,7 +40,10 @@ fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlacement) {
+fn package(
+    [x, y, z, heading]: [f32; 4],
+    houseboat: bool,
+) -> (Arc<Package>, lot_routing::LotPlacement) {
     let mut writer = PackageWriter::new();
     let key = |type_id, group| Tgi {
         type_id,
@@ -59,7 +62,8 @@ fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlace
         0,
         0,
     ]));
-    desc.extend([0; 63]);
+    desc.extend([0; 62]);
+    desc.push(u8::from(houseboat));
     writer.add(key(types::LDES, 0), &desc, false).unwrap();
     let mut floor = words(&[1, 7, 5, 1]);
     floor.extend(words(&[0; 35]));
@@ -67,14 +71,42 @@ fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlace
         .add(lot::floors::height_grid_key(LOT), &floor, false)
         .unwrap();
     let mut mask = words(&[1, 6, 4, 1]);
-    mask.extend([15; 24]);
-    mask[16 + 2 * 4] = 0;
+    if houseboat {
+        // A 6 x 4 deck uses the inner 4 x 2 cells. The final row and column
+        // of the pattern grid are padding. Remove one sector at (4, 1).
+        let mut patterns = words(&[1, 7, 5, 1]);
+        for x in 0..=6 {
+            for z in 0..=4 {
+                let vertex = x == 6 || z == 4;
+                let interior = (1..5).contains(&x) && (1..3).contains(&z);
+                if !vertex {
+                    mask.push(if interior { 0xff } else { 0xf0 });
+                }
+                for sector in 0..4 {
+                    let covered = (vertex || interior) && (x, z, sector) != (4, 1, 0);
+                    patterns.extend((if covered { 2u16 } else { 0 }).to_le_bytes());
+                }
+            }
+        }
+        writer
+            .add(lot::floors::floor_pattern_key(LOT), &patterns, false)
+            .unwrap();
+    } else {
+        mask.extend([15; 24]);
+        mask[16 + 2 * 4] = 0;
+    }
     writer
         .add(lot::floors::floor_mask_key(LOT), &mask, false)
         .unwrap();
     let mut deck = words(&[1, 6, 4, 1]);
     for cell in 0..24 {
-        deck.extend(words(&[if cell == 3 * 4 + 2 { 41 } else { u32::MAX }; 4]));
+        deck.extend(words(
+            &[if !houseboat && cell == 3 * 4 + 2 {
+                41
+            } else {
+                u32::MAX
+            }; 4],
+        ));
     }
     writer
         .add(lot::floors::deck_foundation_key(LOT), &deck, false)
@@ -194,12 +226,16 @@ fn with_lot(run: impl FnOnce(&Package)) {
 }
 
 fn with_lot_frame(frame: [f32; 4], run: impl FnOnce(&Package)) {
+    with_lot_kind(frame, false, run)
+}
+
+fn with_lot_kind(frame: [f32; 4], houseboat: bool, run: impl FnOnce(&Package)) {
     use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
     use oh_formats::footprint::{Area, Footprint};
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (package, lot) = package(frame);
+    let (package, lot) = package(frame, houseboat);
     let _resources = mount_saved_world(package.clone(), None, None).unwrap();
     let mut routing = routing_fixture(7, false);
     let (terrain, heights) = crate::saved_native_reader::routes::direct_test::flat_ground();
@@ -483,6 +519,101 @@ fn a_rotated_platform_lifts_the_answer_only_after_validation() {
             Ok(true)
         });
         assert_eq!(answer, Ok(Some(([14.259704, 5.1875, 29.306368], 0.25))));
+    });
+}
+
+#[test]
+fn houseboat_direct_search_uses_the_stationary_frame_and_only_the_inner_tiles() {
+    // The stationary lot is outside the world's main 16 x 16 terrain.
+    with_lot_kind([8., 3., 24., 0.], true, |package| {
+        let mut query = request();
+        query.flags = 2 | 0x8_0000;
+        query.start = [8.25, 3., 24.25];
+        query.lot.room = 9;
+        query.lot.platform = 17;
+        assert_eq!(
+            mounted::find(query, Some(package), |_, _| Ok(true)),
+            Ok(Some(([10.5, 3., 26.5], 0.)))
+        );
+        let mut model = model_request(FREE_MODEL);
+        model.start = [8.25, 3., 24.25];
+        model.lot.facings = 1;
+        model.radius = 10.;
+        let mut points = Vec::new();
+        let answer = mounted::find(model, Some(package), |[x, _, z], _| {
+            points.push([x as i32 - 8, z as i32 - 24]);
+            Ok(false)
+        });
+        assert_eq!(answer, Ok(None));
+        assert_eq!(points[0], [2, 2]);
+        points.sort_unstable();
+        // One diagonal wall occupies tile (2, 1). The model has no contour.
+        assert_eq!(
+            points,
+            [[1, 1], [1, 2], [2, 2], [3, 1], [3, 2], [4, 1], [4, 2]]
+        );
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn a_houseboat_pose_requires_the_covered_sectors_without_moving_the_anchor() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    with_lot_kind([0., 5., 0., 0.], true, |_| {
+        let rotation = [0_f32, 0., 0., 1.];
+        let at = |x, z| {
+            let point = [x, 5_f32, z];
+            unsafe {
+                placement_pqi::test(
+                    7,
+                    0,
+                    null(),
+                    point.as_ptr().cast(),
+                    rotation.as_ptr().cast(),
+                )
+            }
+        };
+        // Tangency is allowed. One centimetre farther crosses the unbuilt rim.
+        assert_eq!(at(1.25, 1.5), 1);
+        assert_eq!(at(1.24, 1.5), 0);
+        assert_eq!(at(0.5, 1.5), 0);
+        assert_eq!(at(4.5, 1.5), 0);
+        assert_eq!(at(4.5, 2.5), 1);
+        assert!(READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .is_empty());
+    });
+}
+
+#[test]
+fn crossing_a_houseboat_keeps_the_world_sequence() {
+    with_lot_kind([6., 1., 8., 0.], true, |package| {
+        let collect = |world_only| {
+            let mut query = request();
+            query.start = [5.75, 20., 9.25];
+            query.flags = 0;
+            query.radius = 2.;
+            query.world_only = world_only;
+            let mut seen = Vec::new();
+            assert_eq!(
+                mounted::find(query, Some(package), |point, _| {
+                    seen.push(point);
+                    Ok(false)
+                }),
+                Ok(None)
+            );
+            seen
+        };
+        let points = collect(false);
+        assert!(points.contains(&[6.75, 1., 9.25]));
+        assert_eq!(points, collect(true));
     });
 }
 

@@ -470,7 +470,9 @@ pub(super) fn find(
                 } else {
                     world
                         .lot_containing(x, z)?
-                        .filter(|lot| tried.insert(lot.id))
+                        // A stationary houseboat can be the initial lot but
+                        // does not divert a search already walking the world.
+                        .filter(|lot| !lot.houseboat && tried.insert(lot.id))
                         .map(|lot| (lot.id, anchor))
                 };
                 if pose.is_some() || crossing.is_some() {

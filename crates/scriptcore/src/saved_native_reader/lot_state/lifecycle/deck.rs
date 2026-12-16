@@ -19,6 +19,19 @@ fn words(values: impl IntoIterator<Item = u32>) -> Vec<u8> {
     values.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
+fn empty_keys() -> Vec<u8> {
+    let mut table = 3u16.to_le_bytes().to_vec();
+    table.push(0);
+    table.extend(words([2]));
+    for (ordinal, type_id) in [(0u16, 0xdeadu32), (1, 0)] {
+        table.extend(words([type_id, 0]));
+        table.extend(u64::from(type_id).to_le_bytes());
+        table.extend(ordinal.to_le_bytes());
+    }
+    table.extend(words([0]));
+    table
+}
+
 fn grid([x, z]: [u32; 2], layers: u32, stride: usize, fill: u8) -> Vec<u8> {
     let mut bytes = words([1, x, z, layers]);
     bytes.resize(bytes.len() + (x * z * layers) as usize * stride, fill);
@@ -112,6 +125,12 @@ impl Deck {
             self.description(heading, heights.is_none()),
         );
         out.insert(self.key(types::LOT_OBJECTS, 0), self.objects(heading));
+        // OBJN has its own ordinal namespace. Floor products in group zero
+        // must never acquire the ordinals of objects added after creation.
+        out.insert(
+            self.key(types::LOT_KEYS, crate::saved_world_objects::LOT_KEYS_GROUP),
+            empty_keys(),
+        );
         out.insert(self.routing_key(), self.routing(heading));
         let mut ground = grid(points, 1, 4, 0);
         let mut terrain = words([1, points[0], points[1]]);
@@ -121,16 +140,7 @@ impl Deck {
                 terrain.extend((height - 1.).to_le_bytes());
             }
             // No houseboat material or platform belongs to a parcel of land.
-            let mut table = 3u16.to_le_bytes().to_vec();
-            table.push(0);
-            table.extend(words([2]));
-            for (ordinal, type_id) in [(0u16, 0xdeadu32), (1, 0)] {
-                table.extend(words([type_id, 0]));
-                table.extend(u64::from(type_id).to_le_bytes());
-                table.extend(ordinal.to_le_bytes());
-            }
-            table.extend(words([0]));
-            out.insert(self.key(types::LOT_KEYS, 0), table);
+            out.insert(self.key(types::LOT_KEYS, 0), empty_keys());
             out.insert(
                 self.key(0x0553_ead4, 0x0093_d9d1),
                 words([4, 0, 0, 0, 0, 0]),
@@ -140,7 +150,9 @@ impl Deck {
                 words([14, 0, 0, 0, 0]),
             );
             out.insert(floors::floor_pattern_key(self.id), grid(points, 1, 8, 0));
-            out.insert(floors::floor_mask_key(self.id), grid(self.size, 1, 1, 0xf0));
+            // Ground is solid even without a floor finish. The low nibble
+            // marks its four supporting sectors, as on a cleared parcel.
+            out.insert(floors::floor_mask_key(self.id), grid(self.size, 1, 1, 0xff));
         } else {
             out.extend(super::super::deck::resources(self.id, self.size));
             terrain.resize(terrain.len() + (points[0] * points[1]) as usize * 4, 0);
@@ -265,6 +277,11 @@ mod tests {
         }
         let grid = floors::HeightGrid::parse(&data[&floors::height_grid_key(plot.id)])?;
         assert_eq!(grid.vertex([2, 3], 0), Some(0.25));
+        let mask = floors::FloorMask::parse(&data[&floors::floor_mask_key(plot.id)])?;
+        assert_eq!(mask.sectors([0, 0], 0), Some(15));
+        assert_eq!(mask.sectors([3, 5], 0), Some(15));
+        let objects = plot.key(types::LOT_KEYS, crate::saved_world_objects::LOT_KEYS_GROUP);
+        assert_eq!(lot::parse_key_table(&data[&objects])?.keys.len(), 2);
         assert_eq!(
             lot::parse_key_table(&data[&plot.key(types::LOT_KEYS, 0)])?
                 .keys
@@ -284,6 +301,8 @@ mod tests {
             subtype: 3,
         };
         let resources = deck.resources();
+        let objects = deck.key(types::LOT_KEYS, crate::saved_world_objects::LOT_KEYS_GROUP);
+        assert_eq!(lot::parse_key_table(&resources[&objects])?.keys.len(), 2);
         let desc = lot::parse_description(&resources[&deck.key(types::LDES, 0)])?;
         assert!(desc.houseboat && desc.build_buy_enabled);
         assert_eq!(

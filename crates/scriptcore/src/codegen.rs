@@ -172,6 +172,9 @@ impl ValidatedImport {
     fn original_array_body(&self) -> Option<&'static str> {
         self.native_body?;
         match (self.row.class.as_str(), self.row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_FindGoodLocationAtCustomDepth") => Some(
+                "unsafe { crate::saved_native_reader::placement::find_at_depth(_arg0, crate::native::read_vector3(_arg1.0), _arg2, _arg3, _arg4, _arg5, _arg6, _arg7, _arg8, _arg9, crate::saved_native_reader::placement::PlacementCall::Automation([_arg10, _arg11]), _arg12, _arg13, _arg14 != 0, _arg15, _arg16) }",
+            ),
             ("ScriptCore.World", "World_GetDoorRoomsImpl") => Some(
                 "crate::saved_native_reader::door_rooms_to(_arg0, _arg1, crate::saved_native_reader::rooms::arrays::ids)",
             ),

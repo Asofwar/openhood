@@ -107,7 +107,7 @@ impl PlacementSubject {
         if lot.layer(level).is_none() {
             return Ok(Some(Refusal::MissingLevel));
         }
-        if lot.houseboat || level < 0 || !test.angle.is_finite() {
+        if level < 0 || !test.angle.is_finite() {
             return Err(Unsupported);
         }
         if !self.sim_outline {
