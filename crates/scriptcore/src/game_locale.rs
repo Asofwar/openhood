@@ -27,6 +27,28 @@ fn wide(text: &str) -> Vec<u16> {
         .collect()
 }
 
+/// Reads one machine preference as stored by a 32-bit installer.
+#[allow(unsafe_code)]
+pub(crate) fn registry_dword(subkey: &str, value: &str) -> Option<u32> {
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let (subkey, value) = (wide(subkey), wide(value));
+    let mut word = 0u32;
+    let mut bytes = 4;
+    // SAFETY: both strings are terminated. The output holds a DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6432KEY,
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut word).cast(),
+            &mut bytes,
+        )
+    };
+    (status == 0 && bytes == 4).then_some(word)
+}
+
 /// Reads a string value from the 32-bit view of `HKEY_LOCAL_MACHINE`.
 #[allow(unsafe_code)]
 fn registry_string(subkey: &str, value: &str) -> Option<String> {

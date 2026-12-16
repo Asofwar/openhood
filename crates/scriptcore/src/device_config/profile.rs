@@ -8,6 +8,8 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 
+pub(crate) mod telemetry;
+
 pub(super) fn directory() -> Option<PathBuf> {
     Some(
         PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SCRATCH").filter(|s| !s.is_empty())?)

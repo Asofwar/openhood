@@ -319,6 +319,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DeviceConfig", "DeviceConfig_EnableRegistryTelemetry") => (Void, &[Scalar("i32")], "crate::device_config::profile::telemetry::set(_arg0)"),
+            ("ScriptCore.DeviceConfig", "DeviceConfig_IsRegistryTelemetryEnabled") => (Scalar("i8"), &[], "crate::device_config::profile::telemetry::enabled()"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_ApplyOptions") => (Void, &[], "crate::device_config::profile::commit(true)"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_SaveOptions") => (Void, &[], "crate::device_config::profile::commit(false)"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_GetErrorCode") => (Scalar("u32"), &[], "crate::device_config::state::error()"),
