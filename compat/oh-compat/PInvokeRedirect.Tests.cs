@@ -96,6 +96,7 @@ internal static class PInvokeRedirectTests
         CheckColorInfoResult();
         CheckHairInjection();
         CheckRoomIdAliases();
+        CheckPlacementOutputs();
         CheckFloatArrayArgument();
         CheckCameraShake();
         CheckRouteGoalArguments();
@@ -345,6 +346,69 @@ internal static class PInvokeRedirectTests
         var bad = Marshal.AllocCoTaskMem(sizeof(int));
         Marshal.WriteInt32(bad, -1);
         Require(Throws<MarshalDirectiveException>(() => marshaler.MarshalNativeToManaged(bad)), "invalid byte count");
+    }
+
+    private static void CheckPlacementOutputs()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var world = new TypeDefinition("ScriptCore", "World", Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(world);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var ts = module.TypeSystem;
+            var import = new MethodDefinition("World_TestObjectPlacementPE", Mono.Cecil.MethodAttributes.Static
+                | Mono.Cecil.MethodAttributes.PInvokeImpl, ts.Boolean);
+            import.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, import.Name, native);
+            world.Methods.Add(import);
+            var wrapper = new MethodDefinition("Wrapper", Mono.Cecil.MethodAttributes.Static, ts.Boolean);
+            world.Methods.Add(wrapper);
+            var il = wrapper.Body.GetILProcessor();
+            var output = new ByReferenceType(new ArrayType(ts.UInt64));
+            foreach (var type in new TypeReference[] { ts.UInt64, ts.UInt32, new ByReferenceType(ts.Single),
+                ts.UInt32, new ByReferenceType(ts.UInt32), output, output })
+            {
+                var parameter = new ParameterDefinition(type);
+                if (type == output)
+                {
+                    parameter.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI8 };
+                    parameter.HasFieldMarshal = true;
+                }
+                import.Parameters.Add(parameter);
+                var copy = new ParameterDefinition(type);
+                wrapper.Parameters.Add(copy);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg, copy);
+            }
+            il.Emit(Mono.Cecil.Cil.OpCodes.Call, import);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + import.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_pe\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "placement alias consumed");
+            using (var result = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var methods = result.MainModule.GetType("ScriptCore.World").Methods;
+                for (int i = 5; i < 7; ++i)
+                {
+                    Require(methods[0].Parameters[i].ParameterType.FullName == "System.IntPtr&"
+                        && !methods[0].Parameters[i].HasMarshalInfo, "native placement output");
+                    Require(methods[1].Parameters[i].ParameterType.FullName == "System.UInt64[]&",
+                        "managed placement output remains an array");
+                }
+                int transfers = 0;
+                foreach (var instruction in methods[1].Body.Instructions)
+                {
+                    var target = instruction.Operand as MethodReference;
+                    if (target != null && target.Name == "AdoptPlacementValues")
+                        ++transfers;
+                }
+                Require(transfers == 2, "one adoption per placement output");
+            }
+        }
     }
 
     private static void CheckRoomIdAliases()

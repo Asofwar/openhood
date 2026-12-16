@@ -180,6 +180,11 @@ impl ValidatedImport {
                             | "World_GetConnectedRoomsImpl"
                             | "World_GetInsideRoomsAtLevelImpl"
                             | "World_GetTilesWithFloorFeaturesImpl"
+                            | "World_ObjectGetFootprintNameHashes"
+                            | "World_ObjectFootprintContainsPoints"
+                            | "World_TestObjectPlacementPE"
+                            | "World_TestObjectPlacementPQE"
+                            | "World_TestObjectPlacementPQEI"
                     )
                     | (
                         "ScriptCore.Slots",
@@ -7348,6 +7353,66 @@ mod tests {
             .rust_source
             .contains("crate::native::write_footprint_extents(_arg0, _arg1, _arg2, _arg3, _arg4)"));
         assert!(!generated.rust_source.contains("record_initialization_stub"));
+    }
+
+    #[test]
+    fn counted_world_outputs_are_bound_only_on_the_rewritten_signature() {
+        for (name, result, kinds, target) in [
+            (
+                "World_ObjectGetFootprintNameHashes",
+                "ptr",
+                &["u64"][..],
+                "footprints::contains::names(",
+            ),
+            (
+                "World_ObjectFootprintContainsPoints",
+                "i8",
+                &["u64", "u32", "ptr", "ptr"],
+                "footprints::contains::points(",
+            ),
+            (
+                "World_TestObjectPlacementPE",
+                "i8",
+                &["u64", "u32", "ptr", "u32", "ptr", "ptr", "ptr"],
+                "placement_pqi::diagnose(",
+            ),
+            (
+                "World_TestObjectPlacementPQE",
+                "i8",
+                &["u64", "u32", "ptr", "ptr", "u32", "ptr", "ptr", "ptr"],
+                "placement_pqi::diagnose(",
+            ),
+            (
+                "World_TestObjectPlacementPQEI",
+                "i8",
+                &[
+                    "u64", "u32", "ptr", "ptr", "ptr", "u32", "ptr", "ptr", "ptr",
+                ],
+                "placement_pqi::diagnose(",
+            ),
+        ] {
+            let mut row = import(0x0600_0001, "Sims3Common.dll", name, result);
+            row["assembly"] = json!("ScriptCore");
+            row["class"] = json!("ScriptCore.World");
+            row["arguments"] = Value::Array(
+                kinds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, kind)| json!({"name":format!("a{i}"),"kind":kind}))
+                    .collect(),
+            );
+            let generated = generate_stubs(&json!([row]).to_string()).unwrap();
+            assert_eq!(generated.aliases.len(), 1, "{name}");
+            let (original, alias) = generated
+                .rust_source
+                .split_once(&format!(
+                    "#[export_name = {:?}]",
+                    generated.aliases[0].symbol
+                ))
+                .unwrap();
+            assert!(!original.contains(target));
+            assert!(alias.contains(target));
+        }
     }
 
     #[test]
