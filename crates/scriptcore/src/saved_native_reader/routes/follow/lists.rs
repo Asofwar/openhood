@@ -329,7 +329,7 @@ fn reassign(reader: &mut Reader, slot: usize, guid: u64) -> Result<bool, Unsuppo
     Ok(true)
 }
 
-fn replace(reader: &mut Reader, slot: usize, src: usize) -> Result<bool, Unsupported> {
+fn substitute_lists(reader: &mut Reader, slot: usize, src: usize) -> Result<bool, Unsupported> {
     let Some(target) = at(reader, slot) else {
         return Ok(false);
     };
@@ -403,7 +403,7 @@ pub(crate) fn substitute(handle: u32, other: u32) -> bool {
     ) else {
         return false;
     };
-    replace(reader, slot, src).unwrap_or_else(|_| {
+    substitute_lists(reader, slot, src).unwrap_or_else(|_| {
         record_unimplemented_in(reader, "Route_SubstitutePathsFromRoute");
         false
     })
