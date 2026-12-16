@@ -25,6 +25,9 @@ pub(crate) mod video;
 #[allow(unsafe_code)]
 pub(crate) mod state;
 
+#[cfg(any(native_stubs, test))]
+pub(crate) mod media;
+
 /// The live 3D render target can have a different aspect from the UI layout.
 #[cfg(native_stubs)]
 pub(crate) fn render_size() -> Option<[u32; 2]> {

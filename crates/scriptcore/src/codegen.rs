@@ -755,6 +755,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.DeviceConfig", "DeviceConfig_AuthenticateDisc") => (Scalar("i32"), &[], "crate::device_config::media::installed_media()"),
+            ("ScriptCore.Simulator", "Simulator_DidSecuritySystemFailImpl") => (Scalar("i32"), &[], "crate::device_config::media::failed()"),
             ("ScriptCore.VideoRecorder", "VideoRecorder_GetLastVideoKey") => (AbiKind::Aggregate(16), &[], "NativeAggregate16(crate::recording::key())"),
             ("ScriptCore.VideoRecorder", "VideoRecorder_Pause") => (Void, &[], "crate::recording::pause()"),
             ("ScriptCore.VideoRecorder", "VideoRecorder_Start") => (Void, &[], "crate::recording::start()"),
