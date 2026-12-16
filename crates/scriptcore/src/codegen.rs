@@ -300,6 +300,12 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetBuildModePriceScaleImpl") => (Scalar("f32"), &[], "crate::user_tools::PriceScale::Build.get()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_SetBuildModePriceScaleImpl") => (Void, &[Scalar("f32")], "crate::user_tools::PriceScale::Build.set(_arg0)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetBuyModePriceScaleImpl") => (Scalar("f32"), &[], "crate::user_tools::PriceScale::Buy.get()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_SetBuyModePriceScaleImpl") => (Void, &[Scalar("f32")], "crate::user_tools::PriceScale::Buy.set(_arg0)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetElectronicsPriceScaleImpl") => (Scalar("f32"), &[], "crate::user_tools::PriceScale::Electronics.get()"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_SetElectronicsPriceScaleImpl") => (Void, &[Scalar("f32")], "crate::user_tools::PriceScale::Electronics.set(_arg0)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_IsCatalogLoadedImpl") => (Scalar("i8"), &[], "i8::from(crate::catalog_products::loaded())"),
             ("ScriptCore.World", "World_GetCatalogRefundRateImpl") => (Scalar("f32"), &[], "crate::catalog_products::refund_rate()"),
             ("ScriptCore.World", "World_GetNumSpeedTreesImpl") => (Scalar("u32"), &[Scalar("u64")], "crate::saved_native_reader::plant_bounds::tree_count(_arg0)"),

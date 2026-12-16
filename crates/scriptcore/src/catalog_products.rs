@@ -38,6 +38,8 @@ struct Product {
     key: Tgi,
     flags: objd::Routing,
     fire_type: u32,
+    price: f32,
+    functions: u32,
 }
 
 impl Product {
@@ -46,6 +48,8 @@ impl Product {
             key,
             flags: object.routing(),
             fire_type: object.fire_type,
+            price: object.price,
+            functions: object.function_categories,
         }
     }
 }
@@ -225,6 +229,8 @@ pub(crate) unsafe fn generic(
         key,
         flags,
         fire_type,
+        price,
+        functions,
     }) = products.live.get(&handle).copied()
     else {
         return ptr::null_mut();
@@ -247,10 +253,13 @@ pub(crate) unsafe fn generic(
         }
         PRICE if !value.is_null() => {
             drop(products);
-            match catalog_price(key).and_then(charged_price) {
-                Some(price) => unsafe { value.cast::<f32>().write_unaligned(price) },
-                None => record_unimplemented(GENERIC),
-            }
+            let price = charged_price(
+                price,
+                flags.build_categories,
+                functions,
+                crate::user_tools::price_scales(),
+            );
+            unsafe { value.cast::<f32>().write_unaligned(price) };
         }
         FIRE_TYPE if !word.is_null() => unsafe { word.cast::<u32>().write_unaligned(fire_type) },
         _ if !word.is_null() => match object_word(operation, flags) {
@@ -274,18 +283,26 @@ fn object_word(operation: u32, flags: objd::Routing) -> Option<u32> {
     })
 }
 
-fn catalog_price(key: Tgi) -> Option<f32> {
-    if key.type_id != types::OBJD {
-        return None;
-    }
-    let data = resources::find_installed_resource(key).ok()??;
-    objd::parse(&data).ok().map(|object| object.price)
-}
-
-/// The build/buy multipliers default to one. Whole prices are identical
-/// with or without the rounding step that some build products skip.
-fn charged_price(price: f32) -> Option<f32> {
-    (price.fract() == 0.0).then_some(price)
+/// For an object, any low build bit wins over the buy categories. The
+/// separate unrounded construction interface is not an OBJD product.
+fn charged_price(
+    price: f32,
+    build: u32,
+    functions: u32,
+    scales: Option<crate::user_tools::PriceScales>,
+) -> f32 {
+    let Some(scales) = scales else { return price };
+    let amount = if build & 0x7fff_ffff != 0 {
+        price * scales.build
+    } else {
+        let amount = price * scales.buy;
+        if functions & 4 != 0 {
+            amount * scales.electronics
+        } else {
+            amount
+        }
+    };
+    (f64::from(amount) + 0.5).floor() as f32
 }
 
 /// The OBJD instance name of a product as a Mono-owned wide string. TS3W
@@ -359,6 +376,8 @@ mod tests {
                     ..Default::default()
                 },
                 fire_type: 0,
+                price: 0.,
+                functions: 0,
             };
             let handle = PRODUCTS.lock().unwrap().retain(product).unwrap();
             assert_eq!(check_object_placement(handle, 21), ceiling);
@@ -374,10 +393,22 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_catalog_price_is_charged_unchanged() {
-        assert_eq!(charged_price(1500.0), Some(1500.0));
-        assert_eq!(charged_price(0.0), Some(0.0));
-        assert_eq!(charged_price(12.5), None);
+    fn object_price_rounds_after_all_active_scales_and_preserves_missing_manager() {
+        let scales = Some(crate::user_tools::PriceScales {
+            build: 2.,
+            buy: 0.5,
+            electronics: 3.,
+        });
+        assert_eq!(charged_price(10.5, 0, 4, None), 10.5);
+        assert_eq!(charged_price(10.5, 1, 4, scales), 21.);
+        assert_eq!(charged_price(10.5, 0, 4, scales), 16.);
+        assert_eq!(charged_price(10.5, 0x8000_0000, 0, scales), 5.);
+        assert_eq!(charged_price(-5., 0, 0, scales), -2.);
+        assert_eq!(charged_price(12.5, 0, 0, Some(Default::default())), 13.);
+        assert_eq!(
+            charged_price(0.49999997, 0, 0, Some(Default::default())),
+            0.
+        );
     }
 
     #[test]
@@ -423,6 +454,8 @@ mod tests {
                 key,
                 flags: objd::Routing::default(),
                 fire_type: 0,
+                price: 0.,
+                functions: 0,
             };
             (
                 products.retain(product).unwrap(),

@@ -15,6 +15,59 @@ type CloseTool = extern "system" fn();
 #[derive(Default)]
 struct Manager {
     close_current: Option<CloseTool>,
+    prices: PriceScales,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PriceScales {
+    pub(super) build: f32,
+    pub(super) buy: f32,
+    pub(super) electronics: f32,
+}
+
+impl Default for PriceScales {
+    fn default() -> Self {
+        Self {
+            build: 1.,
+            buy: 1.,
+            electronics: 1.,
+        }
+    }
+}
+
+pub(super) fn price_scales() -> Option<PriceScales> {
+    MANAGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|manager| manager.prices)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PriceScale {
+    Build,
+    Buy,
+    Electronics,
+}
+
+impl PriceScale {
+    fn field(self, prices: &mut PriceScales) -> &mut f32 {
+        match self {
+            Self::Build => &mut prices.build,
+            Self::Buy => &mut prices.buy,
+            Self::Electronics => &mut prices.electronics,
+        }
+    }
+
+    pub(crate) fn get(self) -> f32 {
+        *self.field(&mut price_scales().unwrap_or_default())
+    }
+
+    pub(crate) fn set(self, value: f32) {
+        if let Some(manager) = MANAGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            *self.field(&mut manager.prices) = value;
+        }
+    }
 }
 
 /// Global view mode read by the lot renderer.
@@ -143,6 +196,29 @@ fn tool_switch(operation: u32) -> Option<Switch> {
 mod tests {
     use super::*;
     use crate::saved_native_reader::{can_post_load, SavedNativeReader, TEST_WORLD};
+
+    #[test]
+    fn price_changes_are_local_to_one_manager() {
+        use PriceScale::*;
+        let _guard = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+        shutdown_manager();
+        Build.set(8.);
+        assert_eq!(Build.get(), 1.);
+        init_manager();
+        Build.set(-1.5);
+        Buy.set(0.25);
+        Electronics.set(0.);
+        assert_eq!(
+            [Build.get(), Buy.get(), Electronics.get()],
+            [-1.5, 0.25, 0.]
+        );
+        on_close();
+        assert_eq!(Buy.get(), 0.25);
+        init_manager();
+        assert_eq!([Build.get(), Buy.get(), Electronics.get()], [1.; 3]);
+        shutdown_manager();
+        assert!(price_scales().is_none());
+    }
 
     #[test]
     fn live_mode_is_already_active_after_the_tool_and_view_switches() -> anyhow::Result<()> {
