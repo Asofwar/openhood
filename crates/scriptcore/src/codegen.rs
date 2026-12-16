@@ -654,6 +654,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_ObjectSetHiddenFlagsWithWorldFootprint") => (Void, &[Scalar("u64"), Scalar("u32")], "crate::saved_native_reader::footprints::hidden_with_world(_arg0,_arg1);"),
             ("ScriptCore.World", "World_TestIfObjectsIntersect") => (Scalar("i8"), &[Scalar("u64"), Scalar("u64"), Pointer], "crate::saved_native_reader::footprints::pair::test(_arg0, _arg1, unsafe { crate::saved_native_reader::placement_pqi::vector::<16>(_arg2) })"),
             ("ScriptCore.Queries", "Query_GetObjectsOverlappingObject") => (Pointer, &[Pointer, Scalar("u64")], "crate::saved_native_reader::footprints::overlapping_objects(_arg0,_arg1)"),
             ("ScriptCore.World", "World_GetObjectsImpl") => (Pointer, &[Scalar("u64"), AbiKind::Aggregate(12)], "crate::saved_native_reader::lot_queries::tiles::objects(_arg0,_arg1.0)"),

@@ -23,11 +23,21 @@ pub(crate) fn instances<'a>(
     object: u64,
     points: &'a [[f32; 2]],
 ) -> impl Iterator<Item = std::borrow::Cow<'a, [[f32; 2]]>> + 'a {
-    let frames = reader
+    with_frames(frames(reader, object), points)
+}
+
+fn frames(reader: &super::Reader, object: u64) -> &[PlantFrame] {
+    reader
         .components
         .get(&object)
         .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn with_frames<'a>(
+    frames: &'a [PlantFrame],
+    points: &'a [[f32; 2]],
+) -> impl Iterator<Item = std::borrow::Cow<'a, [[f32; 2]]>> + 'a {
     frames
         .is_empty()
         .then_some(std::borrow::Cow::Borrowed(points))
@@ -140,6 +150,97 @@ pub(super) fn set_registered(reader: &mut super::Reader, guid: u64, enabled: boo
     routing.set_footprint_registration(guid, enabled);
 }
 
+/// The world-footprint overload also registers objects outside all lots.
+/// Resolve FTPT resources through the normal unlocked component read.
+pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
+    const ENTRY: &str = "World_ObjectSetHiddenFlagsWithWorldFootprint";
+    let mount = {
+        let Ok(mut readers) = READERS.lock() else {
+            return;
+        };
+        let Some(r) = readers.active.as_mut() else {
+            return;
+        };
+        if r.world.set_object_visible(guid, flags & 5 == 0) {
+            r.query_revision = r.query_revision.wrapping_add(1);
+        }
+        let enabled = flags & 2 == 0;
+        if registered(r, guid, ENTRY) != Some(!enabled) {
+            return;
+        }
+        set_registered(r, guid, enabled);
+        if !enabled
+            || super::manager_of_object(r, guid) != Some(r.global_object_group)
+            || r.routing
+                .as_ref()
+                .map_or(true, |nav| nav.owner_removed(guid))
+        {
+            return;
+        }
+        r.handle
+    };
+    with_component(
+        guid,
+        ENTRY,
+        |_| true,
+        |reader, _| {
+            if reader.handle != mount
+                || super::manager_of_object(reader, guid) != Some(reader.global_object_group)
+            {
+                return Some(());
+            }
+            let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get(&guid) else {
+                return None;
+            };
+            if !state.registered {
+                return Some(());
+            }
+            let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+            let sim = object.spatial.sim;
+            let selector = if object
+                .catalog
+                .filter(|k| k.type_id == oh_formats::types::OBJD)
+                .and_then(|k| crate::object_factory::catalog_resource(k).ok().flatten())
+                .and_then(|bytes| oh_formats::objd::routing(&bytes).ok())
+                .is_some_and(|c| {
+                    c.object_flags & 0x10_0000 != 0 || c.build_categories & 0x4000_010a != 0
+                }) {
+                9
+            } else {
+                1
+            };
+            let pose = reader.world.world_pose(guid)?;
+            let polygons = exterior_polygons(state, pose, frames(reader, guid));
+            let nav = reader.routing.as_mut()?;
+            if nav.owner_removed(guid) {
+                return Some(());
+            }
+            nav.register_exterior(guid, sim, selector, polygons)
+                .then_some(())
+        },
+    );
+}
+
+fn exterior_polygons(
+    state: &FootprintState,
+    pose: NativeWorldPose,
+    copies: &[PlantFrame],
+) -> Vec<Vec<[f32; 2]>> {
+    state
+        .placement_outlines(0, 6)
+        .flat_map(|(points, _)| with_frames(copies, points))
+        .map(|outline| {
+            outline
+                .iter()
+                .map(|&[x, z]| {
+                    let [x, _, z] = pose.transform_point([x, 0., z]);
+                    [x, z]
+                })
+                .collect()
+        })
+        .collect()
+}
+
 enum Lookup<R> {
     /// The object is unknown or has no Footprint component.
     Absent,
@@ -231,9 +332,20 @@ fn with_footprint<R>(
             let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
                 return None;
             };
+            let copies = reader
+                .components
+                .get(&guid)
+                .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
+                .unwrap_or_default();
+            let exterior = reader
+                .routing
+                .as_ref()
+                .and_then(|nav| nav.blockers.exterior_info(guid));
             apply(
                 state,
                 ShapeContext {
+                    copies,
+                    exterior,
                     routing: reader.routing.as_mut(),
                     pose: reader.world.world_pose(guid),
                     created: reader.dynamic.contains_key(&guid),
@@ -330,9 +442,10 @@ fn with_component<R>(
 struct ShapeContext<'a> {
     routing: Option<&'a mut crate::saved_world_routing::SavedWorldRouting>,
     pose: Option<NativeWorldPose>,
-    /// The scripts created this owner. OpenHood cannot yet propagate changes
-    /// to its footprint flags to the routing geometry of a created object.
+    /// Created lot shapes still require the lot geometry builder.
     created: bool,
+    exterior: Option<(bool, i8)>,
+    copies: &'a [PlantFrame],
 }
 
 /// Rebuilds the owner's saved routing outline after a footprint change.
@@ -342,6 +455,19 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
     let Some(routing) = context.routing else {
         return;
     };
+    if let Some((sim, selector)) = context.exterior {
+        if let Some(pose) = context.pose {
+            routing.register_exterior(
+                guid,
+                sim,
+                selector,
+                exterior_polygons(state, pose, context.copies),
+            );
+        } else {
+            routing.mark_shapes_stale(guid);
+        }
+        return;
+    }
     let upright = |pose: &NativeWorldPose| {
         let [x, y, z] = pose.up;
         x.abs() < 1e-4 && (y - 1.0).abs() < 1e-4 && z.abs() < 1e-4
@@ -376,7 +502,7 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
 /// Applies an enable request and reports whether the managed event is due.
 pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
     let lookup = with_footprint(guid, ENABLE, |state, context| {
-        if context.created && state.enable_changes(name, enable) {
+        if context.created && context.exterior.is_none() && state.enable_changes(name, enable) {
             return None;
         }
         let changed = state.enable(name, enable);
@@ -410,7 +536,7 @@ pub(crate) fn is_enabled(guid: u64, name: u32) -> i8 {
 
 pub(crate) fn reset(guid: u64) -> i8 {
     let lookup = with_footprint(guid, RESET, |state, context| {
-        if context.created && state.reset_changes() {
+        if context.created && context.exterior.is_none() && state.reset_changes() {
             return None;
         }
         if state.reset() {

@@ -95,6 +95,7 @@ pub(crate) struct WorldBlockers {
     buckets: Vec<Vec<usize>>,
     entries: Vec<Blocker>,
     stale: HashSet<u64>,
+    exterior: std::collections::HashMap<u64, (bool, i8)>,
 }
 
 struct Query<'a> {
@@ -124,6 +125,7 @@ impl WorldBlockers {
             buckets: vec![Vec::new(); len],
             entries: Vec::new(),
             stale: HashSet::new(),
+            exterior: Default::default(),
         })
     }
 
@@ -178,6 +180,7 @@ impl WorldBlockers {
     /// even references whose query key is the complement of the owner.
     pub(crate) fn invalidate(&mut self, source: u64, mut clear: impl FnMut(u64, u64, u64)) {
         self.stale.insert(source);
+        self.exterior.remove(&source);
         let previous = self.entries.len();
         self.entries.retain(|entry| {
             if entry.source == source {
@@ -195,6 +198,10 @@ impl WorldBlockers {
                 }
             }
         }
+    }
+
+    pub(crate) fn exterior_info(&self, owner: u64) -> Option<(bool, i8)> {
+        self.exterior.get(&owner).copied()
     }
 
     pub(crate) fn resolved(&mut self, source: u64) {

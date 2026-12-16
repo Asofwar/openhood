@@ -122,8 +122,33 @@ pub(super) fn read(
 }
 
 impl SavedWorldRouting {
+    #[cfg(native_stubs)]
+    pub(crate) fn register_exterior(
+        &mut self,
+        owner: u64,
+        sim: bool,
+        selector: i8,
+        contours: Vec<Vec<[f32; 2]>>,
+    ) -> bool {
+        if self.owner_removed(owner) {
+            return false;
+        }
+        self.invalidate_world_owner(owner);
+        if self
+            .blockers
+            .add_exterior(owner, sim, selector, contours)
+            .is_err()
+        {
+            self.stale_shapes.insert(owner);
+            return false;
+        }
+        self.stale_shapes.remove(&owner);
+        self.mark_world_grid(owner);
+        true
+    }
+
     pub(super) fn invalidate_world_owner(&mut self, owner: u64) {
-        if self.world_shapes.contains_key(&owner) {
+        if self.world_shapes.contains_key(&owner) || self.blockers.exterior_info(owner).is_some() {
             for bounds in self.blockers.released_bounds(owner) {
                 self.grid.clear_bounds(bounds);
             }
@@ -164,6 +189,11 @@ impl SavedWorldRouting {
                 return false;
             }
         }
+        self.mark_world_grid(owner);
+        true
+    }
+
+    fn mark_world_grid(&mut self, owner: u64) {
         for bounds in self.blockers.shore_bounds(Some(owner)) {
             self.grid.block_bounds(bounds);
         }
@@ -171,7 +201,6 @@ impl SavedWorldRouting {
             self.grid.mark_outline(lot, key, mask, outline);
         }
         self.blockers.resolved(owner);
-        true
     }
 }
 
@@ -222,6 +251,22 @@ mod tests {
             });
             Ok(routing)
         }
+    }
+
+    #[test]
+    #[cfg(native_stubs)]
+    fn explicit_world_registration_can_be_replaced_and_hidden() -> Result<()> {
+        let mut routing = SavedWorldRouting::shoreline_fixture()?;
+        let shape = vec![vec![[30., 40.], [31., 40.], [31., 41.], [30., 41.]]];
+        for _ in 0..2 {
+            assert!(routing.register_exterior(99, false, 1, shape.clone()));
+            assert_eq!(routing.blockers.outlines_for(Some(99)).count(), 1);
+            assert!(routing.has_owner(99));
+        }
+        routing.set_footprint_registration(99, false);
+        assert!(!routing.has_owner(99));
+        assert_eq!(routing.blockers.outlines_for(Some(99)).count(), 0);
+        Ok(())
     }
 
     #[test]

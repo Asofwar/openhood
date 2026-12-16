@@ -178,12 +178,13 @@ impl SavedWorldRouting {
     /// The owner still has routing shapes, portals or a stair on some lot.
     pub(super) fn has_owner(&self, owner: u64) -> bool {
         (!self.removed_owners.contains(&owner)
-            && self.shape_spaces.values().any(|spaces| {
-                spaces
-                    .geometry
-                    .object_shapes()
-                    .any(|shape| shape.owner == owner)
-            }))
+            && (self.blockers.exterior_info(owner).is_some()
+                || self.shape_spaces.values().any(|spaces| {
+                    spaces
+                        .geometry
+                        .object_shapes()
+                        .any(|shape| shape.owner == owner)
+                })))
             || self
                 .portals
                 .values()
