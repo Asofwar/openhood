@@ -95,6 +95,44 @@ pub(crate) unsafe fn write_bytes(id: u32, raw: *const c_void, offset: i32, lengt
     write().unwrap_or_else(std::convert::identity)
 }
 
+/// Both character-array entries validate offset and length. Unlike the byte
+/// entries, their converters receive the unadjusted base of the array.
+pub(crate) unsafe fn read_chars(id: u32, raw: *const c_void, offset: i32, count: i32) -> i32 {
+    let read = || {
+        save_stream::size(id)?;
+        // SAFETY: this alias pins a managed char array.
+        let buffer = unsafe { Buffer::borrow(raw) }?;
+        let range = buffer.region(offset, count)?;
+        if range.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: the element count is within the pinned UTF-16 storage.
+        let target =
+            unsafe { slice::from_raw_parts_mut(buffer.address.cast::<u16>(), range.len()) };
+        save_stream::utf8::read_chars(id, target).map(|n| n as i32)
+    };
+    read().unwrap_or_else(std::convert::identity)
+}
+
+pub(crate) unsafe fn write_chars(id: u32, raw: *const c_void, offset: i32, length: i32) -> i32 {
+    if raw.is_null() {
+        return NULL_REFERENCE;
+    }
+    if offset < 0 || length < 1 {
+        return OUT_OF_RANGE;
+    }
+    let write = || {
+        save_stream::size(id)?;
+        // SAFETY: this alias pins a managed char array.
+        let buffer = unsafe { Buffer::borrow(raw) }?;
+        let range = buffer.region(offset, length)?;
+        // SAFETY: the range is nonempty and bounded by the actual array.
+        let units = unsafe { slice::from_raw_parts(buffer.address.cast::<u16>(), range.len()) };
+        Ok(save_stream::utf8::write_text(id, units, false))
+    };
+    write().unwrap_or_else(std::convert::identity)
+}
+
 pub(crate) fn to_array(id: u32) -> *mut c_void {
     let Ok(bytes) = memory::to_array(id) else {
         return ptr::null_mut();

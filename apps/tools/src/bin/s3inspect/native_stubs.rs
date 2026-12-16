@@ -167,9 +167,9 @@ pub(super) fn probe(
         "native reference probes returned unexpected defaults"
     );
     ensure!(
-        host.invoke_static("OpenHood.Compat.NativeProbe", "BStrDefault", &[])?
+        host.invoke_static("OpenHood.Compat.NativeProbe", "BStrClosedStream", &[])?
             == ManagedValue::Bool(true),
-        "native BSTR probe returned an unexpected default"
+        "native BSTR probe did not reject a closed stream"
     );
     ensure!(
         host.invoke_static("OpenHood.Compat.NativeProbe", "VideoSettings", &[])?

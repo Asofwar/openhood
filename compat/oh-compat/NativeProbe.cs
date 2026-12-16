@@ -14,11 +14,11 @@ namespace OpenHood.Compat
             return Equals(method.Invoke(null, null), false);
         }
 
-        public static bool BStrDefault()
+        public static bool BStrClosedStream()
         {
             Assembly scriptCore = Assembly.Load("ScriptCore");
             var method = FindImport(scriptCore, "ScriptCore.StreamHost", "StreamHost_WriteStringUTF8");
-            return Equals(method.Invoke(null, new object[] { 0U, "A\0\u0411" }), 0);
+            return Equals(method.Invoke(null, new object[] { 0U, "A\0\u0411" }), -2);
         }
 
         public static bool ReferenceDefaults()

@@ -180,6 +180,8 @@ impl ValidatedImport {
                             | "StreamHost_ToArray"
                             | "StreamHost_ReadByteArray"
                             | "StreamHost_WriteByteArray"
+                            | "StreamHost_ReadCharArrayUTF8"
+                            | "StreamHost_WriteCharArrayUTF8"
                     )
                     | (
                         "ScriptCore.World",
@@ -265,6 +267,10 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.StreamHost", "StreamHost_WriteStringUTF8") => (Scalar("i32"), &[Scalar("u32"), AbiKind::BString], "unsafe { crate::save_stream_bridge::write_string(_arg0, _arg1) }"),
+            ("ScriptCore.StreamHost", "StreamHost_WriteCharUTF8") => (Scalar("i32"), &[Scalar("u32"), Scalar("u16")], "crate::save_stream::utf8::write_one(_arg0, _arg1)"),
+            ("ScriptCore.StreamHost", "StreamHost_ReadCharArrayUTF8") => (Scalar("i32"), &[Scalar("u32"), Pointer, Scalar("i32"), Scalar("i32")], "unsafe { crate::save_stream_bridge::buffers::read_chars(_arg0, _arg1, _arg2, _arg3) }"),
+            ("ScriptCore.StreamHost", "StreamHost_WriteCharArrayUTF8") => (Scalar("i32"), &[Scalar("u32"), Pointer, Scalar("i32"), Scalar("i32")], "unsafe { crate::save_stream_bridge::buffers::write_chars(_arg0, _arg1, _arg2, _arg3) }"),
             ("ScriptCore.StreamHost", "StreamHost_Create") => (Scalar("u32"), &[], "crate::save_stream::memory::create(None)"),
             ("ScriptCore.StreamHost", "StreamHost_CreateFromBuffer") => (Scalar("u32"), &[Pointer], "unsafe { crate::save_stream_bridge::buffers::create(_arg0) }"),
             ("ScriptCore.StreamHost", "StreamHost_CopyStream") => (Scalar("i32"), &[Scalar("u32"), Scalar("u32")], "crate::save_stream::memory::copy(_arg0, _arg1)"),
