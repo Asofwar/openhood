@@ -5,6 +5,7 @@ use crate::native_objects::effect::Effect;
 use crate::native_objects::NativeObjectState;
 
 const OWN: u16 = 1;
+const HIGHLIGHT: u16 = 2;
 const PARENT: u16 = 0x10;
 const INHERITED_MASK: u16 = OWN | 8 | PARENT | 0x20;
 const SCENE: u16 = 0x800;
@@ -43,7 +44,7 @@ impl super::VisualState {
     }
 
     pub fn set_inventory_flags(&mut self, flags: u32) {
-        self.visibility = Flags(flags as u16 & (INHERITED_MASK | SCENE | 4 | 0x100));
+        self.visibility = Flags(flags as u16 & (INHERITED_MASK | SCENE | HIGHLIGHT | 4 | 0x100));
         self.on_active_lot = flags & 0x40 != 0;
         self.never_fade = flags & 0x200 != 0;
         self.propagate_fade = flags & 0x400 != 0;
@@ -70,6 +71,29 @@ impl Appearance {
 }
 
 impl NativeObjects {
+    /// Highlight is independent of all visibility gates. Only transitions
+    /// need publishing and only a VisualState owner receives them.
+    pub fn set_object_highlight(&mut self, guid: u64, on: bool) -> bool {
+        let Some(entity) = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h))
+        else {
+            return false;
+        };
+        let Some(mut appearance) = self.world.get_mut::<Appearance>(entity) else {
+            return false;
+        };
+        let Some(visual) = appearance.visual.as_mut() else {
+            return false;
+        };
+        if (visual.visibility.0 & HIGHLIGHT != 0) == on {
+            return false;
+        }
+        visual.visibility.0 ^= HIGHLIGHT;
+        self.bump_revision();
+        true
+    }
+
     fn visibility(&self, guid: u64) -> Option<Flags> {
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         Some(self.world.get::<Appearance>(entity)?.visual?.visibility)

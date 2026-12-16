@@ -13,6 +13,7 @@ pub mod lot_lighting;
 pub mod lot_lighting_ambient;
 pub mod lot_lighting_job;
 pub mod lot_lighting_lights;
+pub mod lot_weather;
 /// Native entities restored from saved world object groups.
 pub mod native_objects;
 /// Authored neighborhood cells and stable lot placement.

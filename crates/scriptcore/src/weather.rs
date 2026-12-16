@@ -104,6 +104,12 @@ impl Settings {
         self.apply_world_mode();
     }
 
+    /// Lighting uses the same saved or script-selected variant as foliage.
+    #[cfg(native_stubs)]
+    pub(crate) fn world_mode(&self) -> u32 {
+        self.world_mode
+    }
+
     /// The future worlds keep their own foliage whatever the scripts send:
     /// the dystopia bare and discoloured, the utopia leafy and discoloured.
     /// Applied to each set and again every frame.

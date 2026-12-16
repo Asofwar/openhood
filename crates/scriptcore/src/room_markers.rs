@@ -1,6 +1,6 @@
 //! Room-marker seeds of the kinds OpenHood models, keyed by kind, lot and source object.
 //!
-//! Kind 2 marks black-light rooms and kind 3 public rooms. Both keep the
+//! Fog, tomb, black-light, public and strobe markers each keep their own
 //! sorted list of distinct non-zero rooms that the seeds lie in.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -12,7 +12,7 @@ pub(crate) struct RoomMarkers {
 }
 
 /// Seed kinds with a modelled room list.
-pub(crate) const MODELLED_KINDS: [u32; 2] = [2, 3];
+pub(crate) const MODELLED_KINDS: [u32; 5] = [0, 1, 2, 3, 4];
 
 #[derive(Default)]
 struct LotMarkers {
@@ -65,9 +65,23 @@ impl RoomMarkers {
     }
 
     /// Sorted marked rooms of one kind on a lot.
-    #[cfg(test)]
     pub(crate) fn rooms(&self, kind: u32, lot: u64) -> Option<&BTreeSet<i16>> {
         self.lots.get(&(kind, lot)).map(|markers| &markers.rooms)
+    }
+
+    /// Strobe delays belong to the former room of a removed seed.
+    #[cfg(native_stubs)]
+    pub(crate) fn remove_scene_seed(&mut self, kind: u32, object: u64) -> Option<(u64, i16)> {
+        self.unresolved.remove(&(kind, object));
+        for (&(k, lot), markers) in &mut self.lots {
+            if k == kind {
+                if let Some(room) = markers.seeds.remove(&object) {
+                    markers.refresh();
+                    return Some((lot, room));
+                }
+            }
+        }
+        None
     }
 
     /// Reports whether a clear could succeed on the original seed map without a resolved lot.
@@ -79,9 +93,10 @@ impl RoomMarkers {
                 })
     }
 
-    /// Any modelled kind still holds a seed of the object that its teardown would clear.
+    /// Fog and strobe markers have explicit destruction handlers. The older
+    /// marker kinds still require teardown from their scene receivers.
     pub(crate) fn needs_teardown(&self, object: u64) -> bool {
-        MODELLED_KINDS
+        [2, 3]
             .iter()
             .any(|&kind| self.clear_needs_location(kind, object, false))
     }

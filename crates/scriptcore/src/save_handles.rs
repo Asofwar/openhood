@@ -1300,6 +1300,14 @@ impl PuddleLot {
 }
 
 impl PuddleLot {
+    /// The renderer can reuse one decoded set of grids for the entire
+    /// lot. The point query and the scene use identical shelter rules.
+    pub(super) fn ground_snow(&self, part: crate::rain_puddles::Part) -> bool {
+        self.room_at(part)
+            .is_some_and(|room| self.outdoor_room(room))
+            && self.snow_open(part)
+    }
+
     /// Falling leaves test the roof at and above the cell and all higher
     /// floor sectors. The sea and the wetness map do not enter this test.
     pub(super) fn uncovered_for_leaves(&self, part: crate::rain_puddles::Part) -> bool {

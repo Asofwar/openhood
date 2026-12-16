@@ -262,6 +262,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     object_tuning: lot_state::tuning::Data,
     #[cfg(native_stubs)]
+    presentation: world_weather::State,
+    #[cfg(native_stubs)]
     discovery: crate::route_search::swim::Discovery,
     #[cfg(native_stubs)]
     map_tag_lots: HashMap<u64, map_tag::Bounds>,
@@ -441,6 +443,8 @@ pub(crate) mod swarm;
 pub(crate) mod terrain;
 #[cfg(native_stubs)]
 pub(crate) mod wall_placement;
+#[cfg(native_stubs)]
+pub(crate) mod world_weather;
 
 /// Resolved position, with lot zero for a known point outside all lots.
 #[derive(Debug, PartialEq)]
@@ -771,6 +775,8 @@ impl SavedNativeReader {
             hand: Default::default(),
             #[cfg(native_stubs)]
             object_tuning: Default::default(),
+            #[cfg(native_stubs)]
+            presentation: Default::default(),
             #[cfg(native_stubs)]
             discovery: Default::default(),
             #[cfg(native_stubs)]
@@ -2545,6 +2551,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     }
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
+    world_weather::forget(reader, guid);
     queue_removal(reader, guid);
     reader.routes.followers.remove(&guid);
     reader.routes.intervals.remove(&guid);
@@ -2661,6 +2668,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     );
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
+    world_weather::forget(reader, guid);
     queue_removal(reader, guid);
     if sacs {
         release_sacs_drivers(reader, guid);
@@ -3599,6 +3607,7 @@ pub(crate) fn process_sound_completions() {
             let now = std::time::Instant::now();
             let seconds = (now - reader.scene_clock).as_secs_f32();
             reader.world.advance_material_blends(seconds);
+            reader.presentation.advance(seconds);
             for grid in reader.floor_features.values_mut() {
                 grid.advance_marks(seconds);
             }
@@ -4853,6 +4862,10 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
+    if matches!(kind, 0 | 1 | 4) {
+        world_weather::marker(reader, guid, kind, set);
+        return;
+    }
     let Some(object) = reader
         .world
         .handle_for_guid(guid)

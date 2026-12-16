@@ -717,6 +717,21 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_AreHolidayHouseLightsEnabledImpl") => (Scalar("i8"), &[Scalar("u64")], "crate::saved_native_reader::world_weather::holiday_enabled(_arg0)"),
+            ("ScriptCore.World", "World_LotSetHolidayHouseLightsImpl") => (Void, &[Scalar("u64"), Scalar("i32"), Scalar("i32"), Scalar("u16"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::world_weather::holiday_lights(_arg0, _arg1 as u8, _arg2 as u8, _arg3, [_arg4, _arg5, _arg6])"),
+            ("ScriptCore.World", "World_LotSetHighlightColorImpl") => (Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::world_weather::highlight_color(_arg0, [_arg1, _arg2, _arg3])"),
+            ("ScriptCore.World", "World_LotSetVisibilityImpl") => (Void, &[Scalar("u64"), Scalar("i8"), Scalar("i8")], "crate::saved_native_reader::world_weather::visibility(_arg0, _arg1 != 0, _arg2 != 0)"),
+            ("ScriptCore.World", "World_LotUpdateVisibilityImpl") => (Void, &[Scalar("u64")], "crate::saved_native_reader::world_weather::refresh_visibility(_arg0)"),
+            ("ScriptCore.World", "World_LotSnowUpdate") => (Void, &[Scalar("u64")], "crate::saved_native_reader::world_weather::snow_update(_arg0)"),
+            ("ScriptCore.World", "World_ObjectSetFogAreaEffect") => (Void, &[Scalar("u64"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32")], "crate::saved_native_reader::world_weather::area_fog(_arg0, [_arg1, _arg2], [_arg3, _arg4], [_arg5, _arg6])"),
+            ("ScriptCore.World", "World_FogOfExplorationSetFadeTime") => (Void, &[Scalar("f32")], "crate::saved_native_reader::world_weather::fog_fade(_arg0)"),
+            ("ScriptCore.World", "World_RegenImposter") => (Void, &[Scalar("u64")], "crate::saved_native_reader::world_weather::regenerate(_arg0)"),
+            ("ScriptCore.World", "World_SetImposterMode") => (Void, &[Scalar("i8")], "crate::saved_native_reader::world_weather::imposter(_arg0 != 0)"),
+            ("ScriptCore.World", "World_SetLightingValuesImpl") => (Void, &[Scalar("i32")], "crate::saved_native_reader::world_weather::lighting(_arg0)"),
+            ("ScriptCore.World", "World_SetMapViewActiveLotMode") => (Void, &[Scalar("i32")], "crate::saved_native_reader::world_weather::map_detail(_arg0 as u8 != 0)"),
+            ("ScriptCore.World", "World_SetObjectHighlightImpl") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::world_weather::highlight(_arg0, _arg1 as u8 != 0)"),
+            ("ScriptCore.World", "World_SetRoomStrobeDelay") => (Void, &[Scalar("u64"), Scalar("i32"), Scalar("f32")], "crate::saved_native_reader::world_weather::strobe(_arg0,_arg1,_arg2)"),
+            ("ScriptCore.World", "World_SetVisualOverrideImpl") => (Void, &[Scalar("u32")], "crate::saved_native_reader::world_weather::visual_override(_arg0)"),
             ("ScriptCore.World", "World_DecayLeavesImpl") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::rooms::features::leaves::decay(_arg0,_arg1)"),
             ("ScriptCore.World", "World_DropLeavesFromTreesImpl") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::rooms::features::leaves::drop_from_trees(_arg0,_arg1)"),
             ("ScriptCore.World", "World_GetWorldNameKey") => (Pointer, &[], "crate::world_load::metadata::name_key()"),

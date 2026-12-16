@@ -11,6 +11,7 @@ pub(crate) mod tuning;
 pub(super) struct Lot {
     dark: bool,
     pub(super) roofs: super::roofs::State,
+    pub(super) weather: super::world_weather::Lot,
     attachment: Option<houseboat::Attachment>,
     kind: Option<LotKind>,
     text: [Option<(u64, Vec<u16>)>; 2],
@@ -20,7 +21,7 @@ pub(super) struct Lot {
     build_revision: u64,
 }
 
-fn change(id: u64, f: impl FnOnce(&mut Lot)) {
+pub(super) fn change(id: u64, f: impl FnOnce(&mut Lot)) {
     let Ok(mut readers) = READERS.lock() else {
         return;
     };
@@ -29,7 +30,7 @@ fn change(id: u64, f: impl FnOnce(&mut Lot)) {
     }
 }
 
-fn read<T: Default>(id: u64, f: impl FnOnce(&Lot) -> T) -> T {
+pub(super) fn read<T: Default>(id: u64, f: impl FnOnce(&Lot) -> T) -> T {
     READERS
         .lock()
         .ok()
