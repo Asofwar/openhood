@@ -6,6 +6,20 @@ type Register = extern "system" fn(u32, u32, usize, usize);
 type Query = extern "system" fn(u32, u64, &mut i32) -> i32;
 static HANDLERS: OnceLock<(Register, Query)> = OnceLock::new();
 
+type Intersection = extern "system" fn(u64, u64, &[[f32; 4]; 4]) -> i32;
+static INTERSECTION: OnceLock<Intersection> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn oh_world_intersection_enable_v1(callback: Option<Intersection>) -> i32 {
+    i32::from(callback.is_some_and(|f| INTERSECTION.set(f).is_ok()))
+}
+
+pub(crate) fn allows_intersection(first: u64, second: u64, matrix: &[[f32; 4]; 4]) -> bool {
+    INTERSECTION
+        .get()
+        .is_some_and(|cb| cb(first, second, matrix) == 1)
+}
+
 #[no_mangle]
 pub extern "system" fn oh_script_events_enable_v1(
     register: Option<Register>,

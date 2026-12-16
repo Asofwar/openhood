@@ -302,6 +302,19 @@ impl FootprintState {
         })
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn placement_levels(&self, mask: u32) -> Vec<i8> {
+        let mut out = Vec::new();
+        for list in &self.lists {
+            for (area, &flags) in list.shapes.iter().zip(&list.states) {
+                if flags & mask == mask && !area.points.is_empty() && !out.contains(&area.level) {
+                    out.push(area.level)
+                }
+            }
+        }
+        out
+    }
+
     /// Both lists are queried with all required bits in their current flags.
     /// The signed floor offset belongs to the area.
     pub(crate) fn placement_outlines(

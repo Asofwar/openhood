@@ -13,7 +13,9 @@ use crate::{
 
 pub(crate) mod contains;
 mod extents;
+mod neighbours;
 mod overlap;
+pub(crate) use neighbours::overlapping_objects;
 
 pub(crate) fn instances<'a>(
     reader: &'a super::Reader,

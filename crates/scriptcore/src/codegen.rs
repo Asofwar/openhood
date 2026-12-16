@@ -654,6 +654,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Queries", "Query_GetObjectsOverlappingObject") => (Pointer, &[Pointer, Scalar("u64")], "crate::saved_native_reader::footprints::overlapping_objects(_arg0,_arg1)"),
             ("ScriptCore.World", "World_GetObjectsImpl") => (Pointer, &[Scalar("u64"), AbiKind::Aggregate(12)], "crate::saved_native_reader::lot_queries::tiles::objects(_arg0,_arg1.0)"),
             ("ScriptCore.World", "World_GetObjectCountImpl") => (Scalar("u32"), &[Scalar("u64"), AbiKind::Aggregate(12)], "crate::saved_native_reader::lot_queries::tiles::count(_arg0,_arg1.0)"),
             ("ScriptCore.CameraController", "Camera_StartFlyThrough") => (Void, &[Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::camera::flight::start(_arg0,_arg1!=0);"),

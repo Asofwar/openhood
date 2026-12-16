@@ -282,7 +282,7 @@ impl SavedSearchWorld<'_> {
         })
     }
 
-    pub(in crate::route_search) fn placement_outlines(
+    pub(crate) fn placement_outlines(
         &self,
         object: u64,
         level: i32,

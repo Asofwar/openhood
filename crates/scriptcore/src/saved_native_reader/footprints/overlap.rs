@@ -80,7 +80,7 @@ fn level(value: i32) -> i32 {
     }
 }
 
-struct Area<'a> {
+pub(super) struct Area<'a> {
     polygons: Vec<Cow<'a, [[f32; 2]]>>,
     level: i32,
     center: [f32; 3],
@@ -149,6 +149,15 @@ impl<'a> Area<'a> {
     }
 
     fn body(&self, reader: &Reader, guid: u64) -> Option<RangeMatch> {
+        Self::body_at(reader, guid, self.center, self.radius)
+    }
+
+    pub(super) fn body_at(
+        reader: &Reader,
+        guid: u64,
+        center: [f32; 3],
+        radius: f32,
+    ) -> Option<RangeMatch> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
         if !object.spatial.query_visible
             || !(object.spatial.sim || reader.spatial_shapes.contains_key(&guid))
@@ -160,25 +169,30 @@ impl<'a> Area<'a> {
         else {
             return Some((
                 guid,
-                sight::unshaped_in_range(reader, guid, self.center, self.radius),
+                sight::unshaped_in_range(reader, guid, center, radius),
                 true,
                 None,
             ));
         };
-        let near = self.touches(&body, exact);
+        let near = Self::touches_at(&body, exact, center, radius);
         if near == Some(false) {
             return None;
         }
         let node = index_node(body.center, body.bound_squared.sqrt())?;
-        visits(&node, self.center, self.radius).then_some((guid, near, true, Some(node)))
+        visits(&node, center, radius).then_some((guid, near, true, Some(node)))
     }
 
+    #[cfg(test)]
     fn touches(&self, body: &IndexItem, exact: bool) -> Option<bool> {
+        Self::touches_at(body, exact, self.center, self.radius)
+    }
+
+    fn touches_at(body: &IndexItem, exact: bool, center: [f32; 3], radius: f32) -> Option<bool> {
         let drop = match body.shape {
             Shape::Capsule { half_height, .. } => -half_height,
             Shape::Box { .. } => 0.,
         };
-        let squared = self.radius * self.radius;
+        let squared = radius * radius;
         // Preserve the separately rounded cross term at a sphere tangency.
         let cross = (f64::from(body.bound_squared * squared).sqrt() * 2.) as f32;
         let limit = cross + (body.bound_squared + squared);
@@ -187,7 +201,7 @@ impl<'a> Area<'a> {
         } else {
             rounding_margin(body.center)
         };
-        record_within(body.center, drop, self.center, limit, limit.sqrt(), margin)
+        record_within(body.center, drop, center, limit, limit.sqrt(), margin)
     }
 
     fn includes(&self, reader: &Reader, guid: u64, expansion: f32) -> Option<bool> {

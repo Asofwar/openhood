@@ -41,10 +41,43 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_script_events_enable_v1", ExactSpelling = true)]
         private static extern int EnableNative(IntPtr apply, IntPtr read);
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int Intersection(ulong owner, ulong other, IntPtr transform);
+        private static readonly Intersection intersection = AllowIntersection;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_intersection_enable_v1", ExactSpelling = true)]
+        private static extern int EnableIntersection(IntPtr callback);
+
+        private static int AllowIntersection(ulong owner, ulong other, IntPtr transform)
+        {
+            try
+            {
+                Binding slot;
+                lock (world) slot = world[24];
+                if (slot == null || transform == IntPtr.Zero) return 0;
+                var handler = slot.Handler;
+                var method = handler == null ? slot.Resolve() : handler.Method;
+                if (method == null) return 0;
+                var parameters = method.GetParameters();
+                if (parameters.Length != 3 || parameters[2].ParameterType.FullName != "Sims3.SimIFace.Matrix44"
+                    || Marshal.SizeOf(parameters[2].ParameterType) != 64) return 0;
+                var args = new object[] { owner, other, Marshal.PtrToStructure(transform, parameters[2].ParameterType) };
+                object result = handler == null ? method.Invoke(null, args) : handler.DynamicInvoke(args);
+                return result is bool && (bool)result ? 1 : 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Intersection callback failed. " + error.Message);
+                return 0;
+            }
+        }
+
         internal static void Enable()
         {
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(register), Marshal.GetFunctionPointerForDelegate(query)) != 1)
                 throw new InvalidOperationException("Unable to bind world events.");
+            if (EnableIntersection(Marshal.GetFunctionPointerForDelegate(intersection)) != 1)
+                throw new InvalidOperationException("Unable to bind the placement callback.");
         }
 
         // Replace a snapshot. Script code may register or remove handlers
