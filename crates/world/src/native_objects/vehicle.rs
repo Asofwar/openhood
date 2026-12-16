@@ -13,6 +13,23 @@ pub struct RouteSoundSpec {
     pub stop: Vec<u16>,
 }
 
+/// Dimensions and associations of a local Steering avoidance field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clearance {
+    /// Current collision radius.
+    pub radius: f32,
+    /// Forward and rear distances along the local path axis.
+    pub offsets: [f32; 2],
+    /// Local body extents in +X, +Z, -X, -Z order.
+    pub sides: [f32; 4],
+    /// Spacing contributed by a paired actor.
+    pub separation: f32,
+    /// Select the extended footprint instead of a round one.
+    pub extended: bool,
+    /// Number of entries retained by the local controller.
+    pub history: u32,
+}
+
 /// User options of the steering controller's local avoidance field.
 /// These are component state, independent of the current route's filter.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +42,14 @@ pub struct AvoidanceSettings {
     pub advanced: bool,
     /// Allow the moving controller to handle an encountered obstruction.
     pub handle_obstructions: bool,
+    /// Geometry adapted to the current activity.
+    pub clearance: Option<Clearance>,
+    /// Active swimming override.
+    pub snorkeling: bool,
+    /// Whether this actor is driving a paired motion.
+    pub paired: bool,
+    /// The partner whose shape supplies the combined clearance.
+    pub partner: u64,
 }
 
 /// Steering settings retained independently of the active locomotion body.
@@ -42,6 +67,8 @@ pub struct VehicleRouteSettings {
     pub steering_options: u32,
     /// Script-controlled avoidance field parameters.
     pub avoidance: AvoidanceSettings,
+    /// Style, age, gender and species of the most recent animation specification.
+    pub animation_spec: [u32; 4],
     /// Driving events passed to the locomotion body.
     pub audio: RouteSoundSpec,
 }
@@ -52,11 +79,16 @@ static DEFAULT_SETTINGS: VehicleRouteSettings = VehicleRouteSettings {
     fade_priority: 0,
     is_player_object: false,
     steering_options: 0,
+    animation_spec: [0; 4],
     avoidance: AvoidanceSettings {
         range_scale: 1.,
         smoothing: 0.,
         advanced: false,
         handle_obstructions: true,
+        clearance: None,
+        snorkeling: false,
+        paired: false,
+        partner: 0,
     },
     audio: RouteSoundSpec {
         start_loop: Vec::new(),
@@ -84,6 +116,10 @@ pub enum VehicleRouteUpdate {
     AdvancedAvoidance(bool),
     /// Change local obstacle handling.
     HandleObstructions(bool),
+    /// Replace the local shape and activity flags together.
+    Avoidance(AvoidanceSettings),
+    /// Publish new animation flags before refreshing body dimensions.
+    AnimationSpec([u32; 4]),
     /// Changes the pair of driving event names without starting playback.
     Sound(RouteSoundSpec),
 }
@@ -131,6 +167,8 @@ impl NativeObjects {
             VehicleRouteUpdate::AvoidanceSmoothing(value) => {
                 settings.avoidance.smoothing = value.clamp(0., 1.)
             }
+            VehicleRouteUpdate::Avoidance(value) => settings.avoidance = value,
+            VehicleRouteUpdate::AnimationSpec(value) => settings.animation_spec = value,
             VehicleRouteUpdate::AdvancedAvoidance(value) => settings.avoidance.advanced = value,
             VehicleRouteUpdate::HandleObstructions(value) => {
                 settings.avoidance.handle_obstructions = value

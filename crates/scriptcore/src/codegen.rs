@@ -272,6 +272,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.RouteManager", "RouteManager_SetAvoidanceFieldForSnorkeling") => (Void, &[Scalar("u64")], "crate::saved_native_reader::route_avoidance::snorkel(_arg0, true);"),
+            ("ScriptCore.RouteManager", "RouteManager_ResetAvoidanceFieldForSnorkeling") => (Void, &[Scalar("u64")], "crate::saved_native_reader::route_avoidance::snorkel(_arg0, false);"),
+            ("ScriptCore.RouteManager", "RouteManager_InitShutdownPairedAvoidance") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::route_avoidance::pair(_arg0, _arg1, _arg2, _arg3 != 0);"),
             ("ScriptCore.RouteManager", "RouteManager_SetSteeringOption") => (Void, &[Scalar("u64"), Scalar("u32"), Scalar("i8")], "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::SteeringOption(_arg1, _arg2 != 0));"),
             ("ScriptCore.RouteManager", "RouteManager_SetAvoidanceFieldRangeScale") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::AvoidanceRange(_arg1));"),
             ("ScriptCore.RouteManager", "RouteManager_SetAvoidanceFieldSmoothing") => (Void, &[Scalar("u64"), Scalar("f32")], "crate::saved_native_reader::update_vehicle_route(_arg0, oh_world::native_objects::vehicle::VehicleRouteUpdate::AvoidanceSmoothing(_arg1));"),

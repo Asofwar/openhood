@@ -66,6 +66,14 @@ impl Animation {
         Ok(())
     }
 
+    pub(super) fn spec(&self) -> [u32; 4] {
+        self.spec
+    }
+
+    pub(super) fn clearance(&self) -> Option<([f32; 2], f32)> {
+        self.dimensions.map(|d| (d.offsets, d.radius))
+    }
+
     /// Raw lookup mask shared by steering and route obstacle queries.
     pub(super) fn age_species(&self) -> u32 {
         self.spec[1] | self.spec[3]

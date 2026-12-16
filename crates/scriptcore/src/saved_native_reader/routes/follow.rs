@@ -258,6 +258,7 @@ fn start(
         stop: StopRequest::default(),
     };
     drop(route);
+    super::avoidance::animation(reader, guid, &follower.animation);
     route_animation::set_body(reader, guid, body == Body::Simple);
     detach(reader, guid);
     reader.routes.followers.insert(guid, follower);
