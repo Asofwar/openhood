@@ -9,6 +9,7 @@ use oh_vfs::{ResourceRef, Vfs};
 const USER_PRESETS: u32 = 0x0591_b1af;
 const CAS_SECTION: u32 = 3;
 const OBJECT_SECTION: u32 = 1;
+const FINISH_SECTION: u32 = 2;
 
 pub(crate) struct Preset {
     pub(crate) id: u32,
@@ -20,6 +21,7 @@ struct Entry {
     resource: ResourceRef,
     variants: OnceLock<Vec<Preset>>,
     objects: OnceLock<Vec<Preset>>,
+    finishes: OnceLock<Vec<Preset>>,
 }
 
 struct Catalog<'a> {
@@ -38,6 +40,7 @@ impl<'a> Catalog<'a> {
                         resource,
                         variants: OnceLock::new(),
                         objects: OnceLock::new(),
+                        finishes: OnceLock::new(),
                     },
                 )
             })
@@ -64,10 +67,10 @@ impl<'a> Catalog<'a> {
         }) else {
             return &[];
         };
-        let cache = if section == CAS_SECTION {
-            &entry.variants
-        } else {
-            &entry.objects
+        let cache = match section {
+            CAS_SECTION => &entry.variants,
+            FINISH_SECTION => &entry.finishes,
+            _ => &entry.objects,
         };
         cache.get_or_init(|| {
             self.vfs
@@ -87,6 +90,10 @@ fn installed() -> Option<&'static Catalog<'static>> {
 
 pub(super) fn for_part(key: Tgi) -> &'static [Preset] {
     installed().map_or(&[], |catalog| catalog.for_part(key))
+}
+
+pub(crate) fn for_finish(key: Tgi) -> &'static [Preset] {
+    installed().map_or(&[], |catalog| catalog.for_section(key, FINISH_SECTION))
 }
 
 pub(crate) fn for_object(key: Tgi) -> &'static [Preset] {

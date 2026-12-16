@@ -326,7 +326,7 @@ mod tests {
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>();
         bytes.extend([1, 2, 0, 0, 0, 12, 34]);
-        bytes.extend([0; 16]);
+        bytes.extend([71u32, 9, 73, 3].into_iter().flat_map(u32::to_le_bytes));
         bytes.extend(&prefix[16..prefix.len() - 32]);
         bytes.extend([1u32, 0, 2].into_iter().flat_map(u32::to_le_bytes));
         bytes.extend(text("test"));
@@ -338,6 +338,18 @@ mod tests {
         let product = parse_finish(&bytes).unwrap();
         assert_eq!((product.kind, product.category, product.surface), (1, 2, 6));
         assert_eq!(product.material, "test");
+        let object = crate::objd::finish_product(&bytes).unwrap();
+        let finish = object.finish.unwrap();
+        assert_eq!(object.preset_ids, [71]);
+        assert_eq!((finish.kind, finish.category), (1, 2));
+        assert_eq!(
+            finish.presets,
+            [crate::objd::FinishPreset {
+                subsort: 9,
+                group: 73,
+                order: 3
+            }]
+        );
         bytes[0] = 12;
         assert_eq!(parse_finish(&bytes).unwrap().surface, 0);
         bytes.pop();

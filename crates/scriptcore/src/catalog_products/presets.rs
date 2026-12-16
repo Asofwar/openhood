@@ -8,6 +8,7 @@ const USER_ID: u32 = 0x0080_0000;
 
 pub(super) struct List<'a> {
     embedded: &'a [u32],
+    finish: Option<&'a objd::FinishProduct>,
     user: &'a [Preset],
 }
 
@@ -15,7 +16,12 @@ impl<'a> List<'a> {
     pub(super) fn new(key: Tgi, object: &'a objd::Object) -> Self {
         Self {
             embedded: &object.preset_ids,
-            user: user_presets::for_object(key),
+            finish: object.finish.as_ref(),
+            user: if object.finish.is_some() {
+                user_presets::for_finish(key)
+            } else {
+                user_presets::for_object(key)
+            },
         }
     }
 
@@ -27,6 +33,13 @@ impl<'a> List<'a> {
     }
 
     fn index(&self, id: u32) -> Option<usize> {
+        if self.finish.is_some() && id & USER_ID != 0 {
+            return self
+                .user
+                .iter()
+                .position(|p| p.id == id)
+                .map(|i| self.embedded.len() + i);
+        }
         self.embedded
             .iter()
             .position(|&value| value == id)
@@ -53,7 +66,7 @@ impl<'a> List<'a> {
                 .get(i)
                 .copied()
                 .or_else(|| user().map(|p| p.id))
-                .unwrap_or(u32::MAX),
+                .unwrap_or(if self.finish.is_some() { 0 } else { u32::MAX }),
             21 => user().map_or(0, |p| p.content_type),
             _ => unreachable!(),
         }
@@ -133,7 +146,11 @@ fn match_xml(product: &super::Product, input: &[u16], nearest: bool) -> anyhow::
         Vec::new()
     } else {
         let data = crate::resources::read_installed_resource(product.key)?;
-        objd::object_presets_xml(&data)?
+        if product.object.finish.is_some() {
+            objd::finish_presets_xml(&data)?
+        } else {
+            objd::object_presets_xml(&data)?
+        }
     };
     let installed = embedded
         .iter()
@@ -241,6 +258,7 @@ mod tests {
         };
         let user = [item(1), item(USER_ID | 3), item(USER_ID | 4)];
         let rows = List {
+            finish: None,
             embedded: &[12, USER_ID | 3],
             user: &user,
         };
@@ -252,6 +270,7 @@ mod tests {
         assert_eq!(select_index(&rows, 0x09ff_ffff), Some(0));
         assert_eq!(select_index(&rows, 0x0980_0004), Some(4));
         let no_default = List {
+            finish: None,
             embedded: &[],
             user: &user,
         };

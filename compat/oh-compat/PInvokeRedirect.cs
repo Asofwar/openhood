@@ -399,6 +399,12 @@ namespace OpenHood.Compat
             string[] expected;
             switch (import.EntryPoint)
             {
+                case "UserToolUtils_GetWallPatternProductListByTypeImpl":
+                    expected = new[] { u };
+                    break;
+                case "UserToolUtils_GetFloorPatternProductListByTypeImpl":
+                    expected = new[] { u };
+                    break;
                 case "UserToolUtils_GetObjectProductPresetIdListImpl":
                     expected = new[] { u, wide, u };
                     break;

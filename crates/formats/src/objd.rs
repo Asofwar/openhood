@@ -41,6 +41,7 @@ pub struct Object {
     pub product_set: u32,
     pub visible_in_world_builder: bool,
     pub levels: u32,
+    pub finish: Option<FinishProduct>,
     pub show_in_catalog: bool,
     /// Instance of the catalog thumbnail override, if the record specifies one.
     pub thumbnail_instance: Option<u64>,
@@ -242,6 +243,74 @@ pub fn slot_placement_flags(data: &[u8]) -> Result<u32, Error> {
 
 fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     catalog_parts(data, decode_presets).map(|(object, _, _)| object)
+}
+
+/// Extra order fields follow the stable preset id in a floor or wall finish.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FinishPreset {
+    pub subsort: u32,
+    pub group: u32,
+    pub order: u32,
+}
+#[derive(Debug, Default)]
+pub struct FinishProduct {
+    pub kind: u32,
+    pub category: u32,
+    pub presets: Vec<FinishPreset>,
+}
+
+fn finish_preset<'a>(
+    body: &mut Reader<'a>,
+    version: u32,
+) -> Result<(u32, Reader<'a>, FinishPreset), Error> {
+    let (id, data) = read_preset(body, version >= 11)?;
+    let subsort = if version >= 10 { body.word()? } else { 0 };
+    let (group, order) = if version >= 12 {
+        (body.word()?, body.word()?)
+    } else {
+        (0, 0)
+    };
+    Ok((
+        id,
+        data,
+        FinishPreset {
+            subsort,
+            group,
+            order,
+        },
+    ))
+}
+
+pub fn finish_product(bytes: &[u8]) -> Result<Object, Error> {
+    let (version, mut body, keys) = keyed(bytes, false)?;
+    let mut presets = Vec::new();
+    let mut ids = Vec::new();
+    for _ in 0..body.count()? {
+        let (id, _, values) = finish_preset(&mut body, version)?;
+        ids.push(id);
+        presets.push(values);
+    }
+    let mut product = common_product(&mut body, String::new())?;
+    let kind = body.word()?;
+    lookup(&keys, body.count()?)?;
+    let category = body.word()?;
+    product.finish = Some(FinishProduct {
+        kind,
+        category,
+        presets,
+    });
+    product.preset_ids = ids;
+    Ok(product)
+}
+
+pub fn finish_presets_xml(bytes: &[u8]) -> Result<Vec<PresetXml>, Error> {
+    let (version, mut body, _) = keyed(bytes, false)?;
+    let mut designs = Vec::new();
+    for _ in 0..body.count()? {
+        let (id, preset, _) = finish_preset(&mut body, version)?;
+        designs.push((id, design_xml(preset.0).ok()));
+    }
+    Ok(designs)
 }
 
 fn common_product(body: &mut Reader<'_>, instance_name: String) -> Result<Object, Error> {
@@ -760,7 +829,11 @@ fn read_vpxy(data: &[u8]) -> Result<(Vec<VisualReference>, Reader<'_>), Error> {
 }
 
 fn material_preset<'a>(body: &mut Reader<'a>, version: u32) -> Result<(u32, Reader<'a>), Error> {
-    let binary = version >= 0x15 && body.byte()? != 0;
+    read_preset(body, version >= 0x15)
+}
+
+fn read_preset<'a>(body: &mut Reader<'a>, has_tag: bool) -> Result<(u32, Reader<'a>), Error> {
+    let binary = has_tag && body.byte()? != 0;
     let length = body.count()?;
     // The binary branch counts bytes. The text stream counts UTF-16 units.
     let size = if binary {

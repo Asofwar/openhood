@@ -182,6 +182,61 @@ fn objects() -> Option<&'static [Product]> {
     }))
 }
 
+pub(super) fn surfaces() -> Option<&'static [Product]> {
+    static INDEX: OnceLock<Vec<Product>> = OnceLock::new();
+    let vfs = resources::catalog_index()?;
+    Some(INDEX.get_or_init(|| {
+        let mut rows: Vec<_> = vfs
+            .iter_type(oh_formats::catalog_wall::FINISH_TYPE)
+            .filter_map(|resource| {
+                let object = objd::finish_product(&vfs.read(&resource).ok()?).ok()?;
+                Some(Product::new(resource.tgi(), object))
+            })
+            .collect();
+        rows.sort_by_key(|row| key_order(row.key));
+        rows
+    }))
+}
+
+pub(super) fn surface_key(kind: u32, key: Tgi) -> Option<Product> {
+    surfaces()?
+        .iter()
+        .find(|p| p.key == key && p.object.finish.as_ref().is_some_and(|f| f.kind == kind))
+        .cloned()
+}
+
+pub(crate) fn surface_products(kind: u32, mask: u32) -> *mut c_void {
+    let Some(index) = surfaces() else {
+        return ptr::null_mut();
+    };
+    let rows = index
+        .iter()
+        .filter(|p| {
+            p.object
+                .finish
+                .as_ref()
+                .is_some_and(|f| f.kind == kind && f.category & mask != 0)
+        })
+        .collect();
+    let name = if kind == 1 {
+        "UserToolUtils_GetFloorPatternProductListByTypeImpl"
+    } else {
+        "UserToolUtils_GetWallPatternProductListByTypeImpl"
+    };
+    deliver(rows, None, true, name)
+}
+
+pub(crate) fn category(handle: u32, category: u32) -> u32 {
+    if !matches!(category, 1 | 2) {
+        return 0;
+    }
+    PRODUCTS
+        .lock()
+        .ok()
+        .and_then(|products| Some(products.live.get(&handle)?.object.finish.as_ref()?.category))
+        .unwrap_or(0)
+}
+
 pub(crate) fn filtered(filters: Filters) -> *mut c_void {
     let Some(entries) = objects() else {
         return ptr::null_mut();

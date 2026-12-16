@@ -202,7 +202,7 @@ fn resolve(key: Tgi) -> Result<Option<Product>> {
 }
 
 pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32 {
-    if category != OBJECT_PRODUCT {
+    if !matches!(category, 1 | 2 | OBJECT_PRODUCT | 20 | 25) {
         record_unimplemented(GET);
         return 0;
     }
@@ -211,7 +211,12 @@ pub(crate) fn get(category: u32, instance: u64, group: u32, type_id: u32) -> u32
         group,
         instance,
     };
-    let result = resolve(key);
+    let result = match category {
+        1 => Ok(lists::surface_key(2, key)),
+        2 => Ok(lists::surface_key(1, key)),
+        25 => Ok(lists::surface_key(4, key)),
+        _ => resolve(key),
+    };
     match result {
         Ok(None) => 0,
         Ok(Some(found)) => PRODUCTS
@@ -273,6 +278,21 @@ pub(crate) unsafe fn generic(
         4 => {
             products.live.remove(&handle);
         }
+        10..=14 | INSTANCE_NAME | 31 | 34 | 36 if object.finish.is_some() => {}
+        15 | 16 if object.finish.is_some() && !word.is_null() => {
+            if let Some(finish) = &object.finish {
+                unsafe {
+                    word.cast::<u32>().write_unaligned(if operation == 15 {
+                        finish.kind
+                    } else {
+                        finish.category
+                    })
+                };
+            }
+        }
+        29 if object.finish.is_some() && !word.is_null() => unsafe {
+            word.cast::<u32>().write_unaligned(1)
+        },
         1 | 2 | INSTANCE_NAME => {
             drop(products);
             return product_text(&object, operation).unwrap_or_else(|| {
@@ -284,7 +304,11 @@ pub(crate) unsafe fn generic(
             drop(products);
             let price = charged_price(
                 object.price,
-                flags.build_categories,
+                if object.finish.is_some() {
+                    1
+                } else {
+                    flags.build_categories
+                },
                 object.function_categories,
                 crate::user_tools::price_scales(),
             );
