@@ -177,6 +177,8 @@ impl ValidatedImport {
                     | (
                         "ScriptCore.UserToolUtils",
                         "UserToolUtils_GetObjectProductPresetIdListImpl"
+                            | "UserToolUtils_GetWallPatternPresetListByTypeImpl"
+                            | "UserToolUtils_GetFloorPatternPresetListByTypeImpl"
                             | "UserToolUtils_GetWallPatternProductListByTypeImpl"
                             | "UserToolUtils_GetFloorPatternProductListByTypeImpl"
                             | "UserToolUtils_GetObjectProductListFilteredImpl"
@@ -307,6 +309,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetWallPatternPresetListByTypeImpl") => (Pointer, &[Scalar("u32")], "crate::catalog_products::lists::surface_presets(2,_arg0)"),
+            ("ScriptCore.UserToolUtils", "UserToolUtils_GetFloorPatternPresetListByTypeImpl") => (Pointer, &[Scalar("u32")], "crate::catalog_products::lists::surface_presets(1,_arg0)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetWallPatternProductListByTypeImpl") => (Pointer, &[Scalar("u32")], "crate::catalog_products::lists::surface_products(2,_arg0)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetFloorPatternProductListByTypeImpl") => (Pointer, &[Scalar("u32")], "crate::catalog_products::lists::surface_products(1,_arg0)"),
             ("ScriptCore.UserToolUtils", "UserToolUtils_GetProductCategoryImpl") => (Scalar("u32"), &[Scalar("u32"), Scalar("u32")], "crate::catalog_products::lists::category(_arg0,_arg1)"),

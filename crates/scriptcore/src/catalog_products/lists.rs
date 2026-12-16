@@ -135,29 +135,87 @@ fn deliver(
 ) -> *mut c_void {
     let mut work = rows.clone();
     merge(&mut rows, &mut work, filters, names);
+    transfer(rows.into_iter().map(|p| (p, None)), entry)
+}
+
+fn transfer<'a>(
+    rows: impl ExactSizeIterator<Item = (&'a Product, Option<u32>)>,
+    entry: &'static str,
+) -> *mut c_void {
     let Ok(mut products) = PRODUCTS.lock() else {
         record_unimplemented(entry);
         return ptr::null_mut();
     };
-    let mut handles = Vec::with_capacity(rows.len());
-    for product in rows {
-        if let Some(handle) = products.retain(product.clone()) {
-            handles.push(handle);
-        } else {
-            for handle in handles {
-                products.live.remove(&handle);
-            }
+    let mut words = Vec::with_capacity(rows.len());
+    let first = products.sequence;
+    for (product, preset) in rows {
+        let Some(handle) = products.retain(product.clone()) else {
+            products.live.retain(|h, _| (*h & 0x00ff_ffff) <= first);
             record_unimplemented(entry);
             return ptr::null_mut();
+        };
+        words.push(handle);
+        if let Some(id) = preset {
+            words.push(id);
         }
     }
-    crate::slots::allocate_words(&handles).unwrap_or_else(|_| {
-        for handle in handles {
-            products.live.remove(&handle);
-        }
+    crate::slots::allocate_words(&words).unwrap_or_else(|_| {
+        products.live.retain(|h, _| (*h & 0x00ff_ffff) <= first);
         record_unimplemented(entry);
         ptr::null_mut()
     })
+}
+
+fn finish_order(a: (&Product, objd::FinishPreset), b: (&Product, objd::FinishPreset)) -> Ordering {
+    a.1.group
+        .cmp(&b.1.group)
+        .then_with(|| {
+            if a.1.group == 0 {
+                a.0.object
+                    .price
+                    .partial_cmp(&b.0.object.price)
+                    .unwrap_or(Ordering::Equal)
+            } else {
+                a.1.order.cmp(&b.1.order)
+            }
+        })
+        .then_with(|| key_order(a.0.key).cmp(&key_order(b.0.key)))
+}
+
+pub(crate) fn surface_presets(kind: u32, mask: u32) -> *mut c_void {
+    let Some(index) = surfaces() else {
+        return ptr::null_mut();
+    };
+    let mut rows = Vec::new();
+    for product in index {
+        let Some(surface) = &product.object.finish else {
+            continue;
+        };
+        if kind != surface.kind {
+            continue;
+        }
+        let list = super::presets::List::new(product.key, &product.object);
+        for (i, id) in list.ids().enumerate() {
+            let bits = list.query(22, i as u32);
+            let effective = if bits == 0 { 2 } else { bits };
+            if mask & effective == 0 {
+                continue;
+            }
+            let metadata = list
+                .index(id)
+                .and_then(|j| surface.presets.get(j))
+                .copied()
+                .unwrap_or_default();
+            rows.push((product, id, metadata));
+        }
+    }
+    rows.sort_by(|a, b| finish_order((a.0, a.2), (b.0, b.2)));
+    let entry = if kind == 1 {
+        "UserToolUtils_GetFloorPatternPresetListByTypeImpl"
+    } else {
+        "UserToolUtils_GetWallPatternPresetListByTypeImpl"
+    };
+    transfer(rows.into_iter().map(|(p, id, _)| (p, Some(id))), entry)
 }
 
 fn objects() -> Option<&'static [Product]> {
@@ -286,6 +344,27 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn finish_groups_override_price_only_inside_a_numbered_group() {
+        let a = product(1, 50., 1);
+        let b = product(2, 20., 0);
+        let mut first = objd::FinishPreset {
+            group: 0,
+            order: 2,
+            subsort: 0,
+        };
+        let mut second = objd::FinishPreset {
+            group: 0,
+            order: 3,
+            subsort: 0,
+        };
+        assert!(finish_order((&a, first), (&b, second)).is_gt());
+        second.group = 1;
+        assert!(finish_order((&a, first), (&b, second)).is_lt());
+        first.group = 1;
+        assert!(finish_order((&a, first), (&b, second)).is_lt());
+    }
+
     #[test]
     fn category_alternatives_do_not_override_exclusions() {
         let row = product(1, 22., 0);

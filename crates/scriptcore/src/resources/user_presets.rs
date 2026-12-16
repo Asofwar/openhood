@@ -15,6 +15,7 @@ pub(crate) struct Preset {
     pub(crate) id: u32,
     pub(crate) xml: Vec<u16>,
     pub(crate) content_type: u32,
+    pub(crate) subsort: u32,
 }
 
 struct Entry {
@@ -134,15 +135,16 @@ fn decode_section(mut bytes: &[u8], wanted: u32) -> Option<Vec<Preset>> {
             let units = word(&mut bytes)? as usize;
             let (text, tail) = bytes.split_at_checked(units.checked_mul(2)?)?;
             bytes = tail;
-            let (id, content_type) = if version == 3 {
+            let (id, subsort, content_type) = if version == 3 {
                 let id = word(&mut bytes)?;
-                let content = word(&mut bytes)?;
-                bytes = bytes.get(1..)?;
-                (id, content)
+                let subsort = word(&mut bytes)?;
+                let (&content, tail) = bytes.split_first()?;
+                bytes = tail;
+                (id, subsort, u32::from(content))
             } else {
                 let id = 0x0080_0000 | (sequence & 0x007f_ffff);
                 sequence = sequence.wrapping_add(1);
-                (id, 0)
+                (id, 0, 0)
             };
             if section == wanted {
                 let xml = text
@@ -153,12 +155,19 @@ fn decode_section(mut bytes: &[u8], wanted: u32) -> Option<Vec<Preset>> {
                     id,
                     xml,
                     content_type,
+                    subsort,
                 });
             }
         }
         if version == 2 {
             let flags = word(&mut bytes)? as usize;
-            bytes = bytes.get(flags..)?;
+            let (values, tail) = bytes.split_at_checked(flags)?;
+            if section == wanted {
+                for (variant, &value) in variants.iter_mut().take(count as usize).zip(values) {
+                    variant.content_type = u32::from(value);
+                }
+            }
+            bytes = tail;
         }
     }
     Some(variants)
@@ -195,7 +204,8 @@ mod tests {
         assert_eq!(presets.len(), 2);
         assert_eq!(presets[0].id, 0x1234_abcd);
         assert_eq!(presets[0].xml, [0xd834, 0]);
-        assert_eq!(presets[0].content_type, u32::MAX);
+        assert_eq!(presets[0].subsort, u32::MAX);
+        assert_eq!(presets[0].content_type, 1);
         assert!(decode_section(&current(), OBJECT_SECTION)
             .unwrap()
             .is_empty());
@@ -227,6 +237,8 @@ mod tests {
             assert_eq!(presets[0].id, 0x0080_0002);
             assert_eq!(presets[0].xml, [0x1234]);
             assert_eq!(presets[1].id, 0x0080_0003);
+            assert_eq!(presets[0].content_type, if version == 2 { 8 } else { 0 });
+            assert_eq!(presets[1].content_type, if version == 2 { 9 } else { 0 });
             assert!(presets[1].xml.is_empty());
         }
     }

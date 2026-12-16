@@ -110,6 +110,7 @@ mod tests {
         let original: Vec<u16> = "Проверка 🌲".encode_utf16().collect();
         let user = [user_presets::Preset {
             content_type: 0,
+            subsort: 0,
             id: USER_ID | 42,
             xml: original.clone(),
         }];

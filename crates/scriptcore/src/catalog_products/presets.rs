@@ -25,14 +25,14 @@ impl<'a> List<'a> {
         }
     }
 
-    fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+    pub(super) fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.embedded
             .iter()
             .copied()
             .chain(self.user.iter().map(|p| p.id))
     }
 
-    fn index(&self, id: u32) -> Option<usize> {
+    pub(super) fn index(&self, id: u32) -> Option<usize> {
         if self.finish.is_some() && id & USER_ID != 0 {
             return self
                 .user
@@ -68,6 +68,13 @@ impl<'a> List<'a> {
                 .or_else(|| user().map(|p| p.id))
                 .unwrap_or(if self.finish.is_some() { 0 } else { u32::MAX }),
             21 => user().map_or(0, |p| p.content_type),
+            22 => self.finish.map_or(0, |f| {
+                f.presets
+                    .get(i)
+                    .map(|p| p.subsort)
+                    .or_else(|| user().map(|p| p.subsort))
+                    .unwrap_or(0)
+            }),
             _ => unreachable!(),
         }
     }
@@ -255,6 +262,7 @@ mod tests {
             id,
             xml: Vec::new(),
             content_type: 7,
+            subsort: 0,
         };
         let user = [item(1), item(USER_ID | 3), item(USER_ID | 4)];
         let rows = List {

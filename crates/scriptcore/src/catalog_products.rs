@@ -319,7 +319,7 @@ pub(crate) unsafe fn generic(
                 .cast::<f32>()
                 .write_unaligned(object.environment_score)
         },
-        17..=21 if !word.is_null() => {
+        17..=22 if !word.is_null() => {
             drop(products);
             let input = if operation >= 19 {
                 unsafe { word.cast::<u32>().read_unaligned() }
@@ -358,7 +358,7 @@ fn product_word(operation: u32, object: &objd::Object) -> Option<u32> {
         10 => object.room_categories,
         11 => object.function_categories,
         12 => object.build_categories,
-        22 | 25 | 27 => 0,
+        25 | 27 => 0,
         28 => object.product_set,
         29 => object.levels,
         30 => u32::from(object.visible_in_world_builder),

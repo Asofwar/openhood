@@ -405,6 +405,12 @@ namespace OpenHood.Compat
                 case "UserToolUtils_GetFloorPatternProductListByTypeImpl":
                     expected = new[] { u };
                     break;
+                case "UserToolUtils_GetWallPatternPresetListByTypeImpl":
+                    expected = new[] { u };
+                    break;
+                case "UserToolUtils_GetFloorPatternPresetListByTypeImpl":
+                    expected = new[] { u };
+                    break;
                 case "UserToolUtils_GetObjectProductPresetIdListImpl":
                     expected = new[] { u, wide, u };
                     break;
