@@ -13,14 +13,53 @@ use crate::compound_blend::EXCLUDED_INSTANCE;
 pub(crate) fn preset_units(handle: u32, key: Tgi) -> Option<Vec<u16>> {
     // Preserve the snapshot across concurrent Free without holding the table
     // lock during material decoding, XML generation or allocation.
-    let data = with_sim_outfit(handle, |loaded| Arc::clone(&loaded.data))?;
-    let index = data.parts.iter().position(|part| part.key == Some(key))?;
-    let text = if let Some(xml) = data.xml_preset(index) {
+    let (data, index, override_text) = with_sim_outfit(handle, |loaded| {
+        let index = loaded
+            .data
+            .parts
+            .iter()
+            .position(|part| part.key == Some(key))?;
+        Some((
+            Arc::clone(&loaded.data),
+            index,
+            loaded.edits.presets.get(&index).cloned(),
+        ))
+    })??;
+    let text = if let Some(units) = override_text {
+        material_xml(
+            &units
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+    } else if let Some(xml) = data.xml_preset(index) {
         material_xml(&xml.xml_utf16le)
     } else {
         data.compiled_preset_xml(index).ok()??
     };
     (!text.is_empty()).then_some(text)
+}
+
+pub(crate) fn set_preset(handle: u32, key: [u8; 16], text: Option<Vec<u16>>) {
+    let Some(text) = text else { return };
+    let key = managed_key(key);
+    // The decoder reserves the low byte 'B' for a binary record. A
+    // truncated binary prefix cannot be read back as literal text.
+    let units: Arc<[u16]> = if text.first().is_some_and(|unit| *unit as u8 == b'B') {
+        Arc::from([])
+    } else {
+        text.into()
+    };
+    edit(handle, |loaded| {
+        if let Some(index) = loaded
+            .data
+            .parts
+            .iter()
+            .position(|part| part.key == Some(key))
+        {
+            loaded.edits.presets.insert(index, units);
+        }
+    });
 }
 
 pub(crate) fn part_preset(handle: u32, key: [u8; 16]) -> *mut c_void {

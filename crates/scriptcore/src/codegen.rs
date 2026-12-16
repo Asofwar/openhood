@@ -285,6 +285,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.CASUtils", "CASUtils_SimOutfitSetPartPresetImpl") => (Void, &[Scalar("u32"), AbiKind::Aggregate(16), AbiKind::WideString], "crate::resources::outfit::set_preset(_arg0, _arg1.0, unsafe { crate::native::read_string(_arg2, usize::MAX) });"),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitSetNumCurlsImpl") => (Void, &[Scalar("u32"), Scalar("f32")], "crate::resources::outfit::set_curls(_arg0, _arg1);"),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitSetCurlPixelRadiusImpl") => (Void, &[Scalar("u32"), Scalar("f32")], "crate::resources::outfit::set_curl_radius(_arg0, _arg1);"),
             ("ScriptCore.CASUtils", "CASUtils_SimOutfitSetFurMapImpl") => (Void, &[Scalar("u32"), AbiKind::Aggregate(16)], "crate::resources::outfit::set_fur_map(_arg0, _arg1.0);"),

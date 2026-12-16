@@ -1,4 +1,5 @@
 use oh_dbpf::Tgi;
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use crate::{
     character_materials,
@@ -88,20 +89,28 @@ impl Outfit {
             .map_err(|_| Error::Invalid("SIMO binary material"))
     }
 
-    /// The renderer currently accepts a complete homogeneous list only.
+    /// A complete slot list may mix binary and XML after editing one part.
     pub fn material(
         &self,
         index: usize,
     ) -> Option<Result<Option<character_materials::Complate>, character_materials::Error>> {
-        if self.binary_presets.is_empty() && self.xml.len() == self.parts.len() {
-            return Some(character_materials::parse_complate(
-                &self.xml.get(index)?.xml_utf16le,
-            ));
-        }
-        if !self.xml.is_empty() || self.binary_presets.len() != self.parts.len() {
+        if self.xml.len() + self.binary_presets.len() != self.parts.len() {
             return None;
         }
-        let preset = self.binary_presets.get(index)?;
+        if let Some(slot) = if self.binary_presets.is_empty() {
+            self.xml.get(index)
+        } else {
+            self.xml_preset(index)
+        } {
+            return Some(character_materials::parse_complate(&slot.xml_utf16le));
+        }
+        let preset = if self.xml.is_empty() {
+            self.binary_presets.get(index)?
+        } else {
+            self.binary_presets
+                .iter()
+                .find(|slot| slot.part_index == index)?
+        };
         if !preset.key_records.is_empty() {
             return Some(Err(character_materials::Error::Invalid(
                 "SIMO local material keys",
@@ -275,7 +284,7 @@ impl From<property_stream::Error> for Error {
 
 /// Reads version 7 through 21 outfit slots and their declared dependencies.
 pub fn parse_simo(data: &[u8]) -> Result<Outfit, Error> {
-    read_simo(data).map(|(outfit, _)| outfit)
+    read_simo(data, &mut |_| {}).map(|(outfit, _)| outfit)
 }
 
 /// Snapshot the live body weights for a model request. The stream layout,
@@ -295,6 +304,8 @@ pub struct OutfitEdits {
     pub num_curls: Option<f32>,
     pub curl_pixel_radius: Option<f32>,
     pub fur_map: Option<Tgi>,
+    /// First matching CASP slot, in the combined text and binary order.
+    pub presets: BTreeMap<usize, Arc<[u16]>>,
 }
 
 impl OutfitEdits {
@@ -303,12 +314,18 @@ impl OutfitEdits {
             && self.num_curls.is_none()
             && self.curl_pixel_radius.is_none()
             && self.fur_map.is_none()
+            && self.presets.is_empty()
     }
 
     /// Apply the live channels present in this stream version. Older records
     /// retain their layout, including their key index width and legacy tones.
     pub fn snapshot(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        let (parsed, range) = read_simo(data)?;
+        let mut slots = Vec::new();
+        let (parsed, range) = read_simo(data, &mut |range| {
+            if !self.presets.is_empty() {
+                slots.push(range);
+            }
+        })?;
         let mut bytes = data.to_vec();
         let appearance = &mut bytes[range];
         if let Some(weights) = self.weights {
@@ -338,16 +355,81 @@ impl OutfitEdits {
                 appearance[end - 4..end].copy_from_slice(&value.to_le_bytes());
             }
         }
+        if !self.presets.is_empty() {
+            self.write_presets(&parsed, &slots, &mut bytes)?;
+        }
         Ok(bytes)
+    }
+
+    fn write_presets(
+        &self,
+        parsed: &Outfit,
+        slots: &[Range<usize>],
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let version = parsed.version;
+        let count = slots.len();
+        let old_size = bytes.len();
+        if let Some((&last, _)) = self.presets.last_key_value() {
+            if last >= parsed.parts.len() {
+                return Err(Error::Invalid("SIMO preset part"));
+            }
+            // Indexed streams can omit trailing presets. Fill only the gap
+            // before a newly assigned one, leaving all existing slots in order.
+            if version >= 9 && last >= count {
+                let mut extra = Vec::new();
+                for index in count..=last {
+                    write_xml(
+                        &mut extra,
+                        version,
+                        self.presets
+                            .get(&index)
+                            .map_or(&[][..], |text| text.as_ref()),
+                    )?;
+                }
+                let start = slots.last().map_or(12, |slot| slot.end);
+                bytes.splice(start..start, extra);
+                let count = last + 1;
+                bytes[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+            }
+        }
+        // Walk backwards so an edit cannot invalidate an earlier byte range.
+        for (&index, text) in self.presets.range(..slots.len()).rev() {
+            let mut replacement = Vec::new();
+            write_xml(&mut replacement, version, text)?;
+            bytes.splice(slots[index].clone(), replacement);
+        }
+        if version >= 8 {
+            let body =
+                u32::from_le_bytes(bytes[4..8].try_into().expect("validated header")) as usize;
+            let tail = old_size - body;
+            let updated =
+                u32::try_from(bytes.len() - tail).map_err(|_| Error::Invalid("SIMO body size"))?;
+            bytes[4..8].copy_from_slice(&updated.to_le_bytes());
+        }
+        Ok(())
     }
 }
 
-fn read_simo(data: &[u8]) -> Result<(Outfit, std::ops::Range<usize>), Error> {
+fn write_xml(bytes: &mut Vec<u8>, version: u32, units: &[u16]) -> Result<(), Error> {
+    let len = u32::try_from(units.len()).map_err(|_| Error::Invalid("SIMO XML length"))?;
+    if version >= 15 {
+        bytes.push(0);
+    }
+    bytes.extend(len.to_le_bytes());
+    bytes.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+    Ok(())
+}
+
+fn read_simo(
+    data: &[u8],
+    slot: &mut impl FnMut(Range<usize>),
+) -> Result<(Outfit, Range<usize>), Error> {
     let mut reader = Reader(data, "SIMO header");
     let version = reader.word()?;
     match version {
-        7 => Ok((parse_inline_outfit(reader)?, 4..16)),
-        8..=21 => parse_indexed_outfit(reader, version),
+        7 => Ok((parse_inline_outfit(reader, slot)?, 4..16)),
+        8..=21 => parse_indexed_outfit(reader, version, slot),
         _ => Err(Error::Version {
             format: "SIMO",
             version,
@@ -355,7 +437,11 @@ fn read_simo(data: &[u8]) -> Result<(Outfit, std::ops::Range<usize>), Error> {
     }
 }
 
-fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
+fn parse_inline_outfit(
+    mut body: Reader<'_>,
+    slot: &mut impl FnMut(Range<usize>),
+) -> Result<Outfit, Error> {
+    let end = body.0.len() + 4;
     let body_weights = read_body_weights(&mut body)?;
     let age = body.word()?;
     let gender = body.word()?;
@@ -378,7 +464,9 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
             dependencies.extend(pair.into_iter().flatten());
             material_pairs.push(pair);
         }
+        let start = end - body.0.len();
         xml.push(read_xml_preset(&mut body, parts.len())?);
+        slot(start..end - body.0.len());
         parts.push(OutfitPart {
             key,
             category: None,
@@ -421,7 +509,8 @@ fn parse_inline_outfit(mut body: Reader<'_>) -> Result<Outfit, Error> {
 fn parse_indexed_outfit(
     mut reader: Reader<'_>,
     version: u32,
-) -> Result<(Outfit, std::ops::Range<usize>), Error> {
+    slot: &mut impl FnMut(Range<usize>),
+) -> Result<(Outfit, Range<usize>), Error> {
     let offset = reader.count()?;
     let (body, table) = reader
         .0
@@ -438,7 +527,7 @@ fn parse_indexed_outfit(
         .collect::<Result<Vec<_>, _>>()?;
     let mut dependencies: Vec<_> = keys.iter().copied().flatten().collect();
     let mut body = Reader(body, "SIMO body");
-    let (mut xml, binary_presets) = read_outfit_prefix(&mut body, version)?;
+    let (mut xml, binary_presets) = read_outfit_prefix(&mut body, version, slot)?;
     let uniform_components = if version >= 14 {
         let mask = u64::from_le_bytes(body.array()?);
         if version < 19 && mask != u64::MAX {
@@ -468,7 +557,9 @@ fn parse_indexed_outfit(
             ]);
         }
         if version == 8 {
+            let start = 8 + offset - body.0.len();
             xml.push(read_xml_preset(&mut body, parts.len())?);
+            slot(start..8 + offset - body.0.len());
         }
         parts.push(OutfitPart {
             key,
@@ -539,17 +630,21 @@ fn read_xml_preset(body: &mut Reader<'_>, part_index: usize) -> Result<OutfitXml
 fn read_outfit_prefix(
     body: &mut Reader<'_>,
     version: u32,
+    slot: &mut impl FnMut(Range<usize>),
 ) -> Result<(Vec<OutfitXml>, Vec<BinaryPreset>), Error> {
+    let end = body.0.len() + 8;
     let mut presets = Vec::new();
     let mut binary = Vec::new();
     if version >= 9 {
         for part_index in 0..body.count()? {
+            let start = end - body.0.len();
             let marker = if version >= 15 { body.byte()? } else { 0 };
             if marker != 0 {
                 binary.push(read_binary_preset(body, marker, part_index)?);
             } else {
                 presets.push(read_xml_preset(body, part_index)?);
             }
+            slot(start..end - body.0.len());
         }
     }
     Ok((presets, binary))

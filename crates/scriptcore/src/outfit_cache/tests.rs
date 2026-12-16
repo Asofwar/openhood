@@ -96,6 +96,31 @@ fn sim_outfit_preset_queries_copy_utf16_from_the_first_exact_part() -> Result<()
     let outfit_key = resources::managed_key_bytes(Some(KEY));
     let handle = resources::sim_outfit_load(outfit_key);
     assert_ne!(handle, 0);
+    let second = resources::sim_outfit_load(outfit_key);
+    let text: Vec<_> = "Ω🌱".encode_utf16().collect();
+    let selected = resources::managed_key_bytes(Some(target));
+    let original = preset_units(handle, target).unwrap();
+    let set = crate::resources::outfit::set_preset;
+    set(handle, selected, Some(text.clone()));
+    set(second, selected, None);
+    assert_eq!(preset_units(second, target), Some(text.clone()));
+    let model = resources::with_outfit(KEY, |bytes| Ok(parse_simo(bytes)?))?;
+    let encoded = |units: &[u16]| {
+        units
+            .iter()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(model.xml_preset(1).unwrap().xml_utf16le, encoded(&text));
+    assert_eq!(
+        model.xml_preset(2).unwrap().xml_utf16le,
+        encoded(&parts[2].preset)
+    );
+    set(second, selected, Some(vec![]));
+    assert_eq!(preset_units(handle, target), None);
+    set(second, selected, Some(parts[1].preset.clone()));
+    assert_eq!(preset_units(handle, target).unwrap(), original);
+    resources::sim_outfit_free(second);
     assert_eq!(uncache(outfit_key), 1);
     let query = |part| preset_units(handle, part);
     assert!(query(empty).is_none());
