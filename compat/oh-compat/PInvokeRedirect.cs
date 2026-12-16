@@ -133,6 +133,14 @@ namespace OpenHood.Compat
                     AdjustFloatArrayParameter(module, "ScriptCore.CameraController", "Camera_Shake", 5, i);
                 AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddLotDestination", 5, 3);
                 AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddPointDestination", 6, 3);
+                AdjustArrayParameter(module, "ScriptCore.Route", "Route_BeginFollowingRouteAnimationSpecMult", 6, 2,
+                    "System.UInt32[]", VariantType.UI4, typeof(SlotNamesMarshaler), "slot-input");
+                AdjustArrayParameter(module, "ScriptCore.Route", "Route_BeginFollowingRouteAnimationSpecMult", 6, 3,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
+                AdjustArrayParameter(module, "ScriptCore.Route", "Route_UpdateRouteAnimationSpecMult", 5, 3,
+                    "System.UInt32[]", VariantType.UI4, typeof(SlotNamesMarshaler), "slot-input");
+                AdjustArrayParameter(module, "ScriptCore.Route", "Route_UpdateRouteAnimationSpecMult", 5, 4,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddRadialRangeDestination", 14, 3);
                 AdjustFloatArrayParameter(module, "ScriptCore.Route", "Route_AddSlotArrayDestination", 9, 5);
                 AdjustArrayParameter(module, "ScriptCore.Route", "Route_AddSlotArrayDestination", 9, 7,

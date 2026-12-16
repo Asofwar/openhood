@@ -178,6 +178,8 @@ impl ValidatedImport {
                         "ScriptCore.Route",
                         "Route_GetObjectsToIgnoreForRoute"
                             | "Route_GetObjectsToIgnoreForRouteEndTurn"
+                            | "Route_BeginFollowingRouteAnimationSpecMult"
+                            | "Route_UpdateRouteAnimationSpecMult"
                     )
                     | (
                         "ScriptCore.StreamHost",
@@ -272,6 +274,9 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            // Both companion arrays use the counted input marshaler.
+            ("ScriptCore.Route", "Route_BeginFollowingRouteAnimationSpecMult") => (Scalar("i8"), &[Scalar("u32"), AbiKind::Aggregate(16), Pointer, Pointer, Scalar("i8"), Scalar("u32")], "i8::from(crate::saved_native_reader::start_route_group(_arg0, _arg1.0, unsafe { crate::native::route_members(_arg2, _arg3) }, _arg4 != 0, _arg5))"),
+            ("ScriptCore.Route", "Route_UpdateRouteAnimationSpecMult") => (Void, &[Scalar("u32"), Scalar("u64"), AbiKind::Aggregate(16), Pointer, Pointer], "crate::saved_native_reader::update_route_group(_arg0, _arg2.0, unsafe { crate::native::route_members(_arg3, _arg4) });"),
             // Updates use the follower stored in the route, including when the redundant GUID differs.
             ("ScriptCore.Route", "Route_UpdateRouteAnimationSpec") => (Void, &[Scalar("u32"), Scalar("u64"), AbiKind::Aggregate(16)], "crate::saved_native_reader::update_route_spec(_arg0, _arg2.0);"),
             ("ScriptCore.RouteManager", "RouteManager_SetAvoidanceFieldForSnorkeling") => (Void, &[Scalar("u64")], "crate::saved_native_reader::route_avoidance::snorkel(_arg0, true);"),
@@ -3325,7 +3330,7 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
                         && *kind == AbiKind::Aggregate(16)
                         && import.arguments.first() == Some(&AbiKind::Scalar("u32"))
                         && import.row.class == "ScriptCore.Route"
-                        && import.row.entry_point == "Route_BeginFollowingRouteAnimationSpec"
+                        && matches!(import.row.entry_point.as_str(), "Route_BeginFollowingRouteAnimationSpec" | "Route_BeginFollowingRouteAnimationSpecMult")
                     {
                         return "crate::saved_native_reader::route_start_argument(_arg0, _arg1.0)"
                             .to_owned();

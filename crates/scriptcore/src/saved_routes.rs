@@ -55,9 +55,11 @@ pub(crate) struct SavedRoute {
     meta_type: u32,
     /// Subpaths, path type, active flag and replan counter of the frame.
     plan: PlanState,
-    /// Style, age, gender and species from the most recent single-object start.
+    /// Style, age, gender and species from the most recent start or update.
     #[cfg(native_stubs)]
     animation_spec: [u8; 16],
+    #[cfg(native_stubs)]
+    pub(crate) group: oh_world::native_objects::vehicle::RouteGroup,
     #[cfg(native_stubs)]
     reported_position: Option<[f32; 3]>,
     #[cfg(native_stubs)]
@@ -84,6 +86,8 @@ impl SavedRoute {
             plan: PlanState::default(),
             #[cfg(native_stubs)]
             animation_spec: [0; 16],
+            #[cfg(native_stubs)]
+            group: Default::default(),
             #[cfg(native_stubs)]
             reported_position: None,
             #[cfg(native_stubs)]

@@ -52,6 +52,24 @@ pub struct AvoidanceSettings {
     pub partner: u64,
 }
 
+/// One slot in a multi-actor animation. Empty slots retain their ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteMember {
+    /// Saved or runtime identity, with zero reserved for an empty slot.
+    pub guid: u64,
+    /// Style, age, gender and species in that order.
+    pub spec: [u32; 4],
+}
+
+/// Steering keeps its own group when scripts edit or destroy a route.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteGroup {
+    /// Additional animation controllers in managed array order.
+    pub members: Vec<RouteMember>,
+    /// Route the other actors as requested by the multi-actor start.
+    pub route_members: bool,
+}
+
 /// Steering settings retained independently of the active locomotion body.
 #[derive(Clone, Component, Debug, PartialEq)]
 pub struct VehicleRouteSettings {
@@ -69,6 +87,8 @@ pub struct VehicleRouteSettings {
     pub avoidance: AvoidanceSettings,
     /// Style, age, gender and species of the most recent animation specification.
     pub animation_spec: [u32; 4],
+    /// Actors submitted with the most recent grouped animation.
+    pub group: RouteGroup,
     /// Driving events passed to the locomotion body.
     pub audio: RouteSoundSpec,
 }
@@ -80,6 +100,10 @@ static DEFAULT_SETTINGS: VehicleRouteSettings = VehicleRouteSettings {
     is_player_object: false,
     steering_options: 0,
     animation_spec: [0; 4],
+    group: RouteGroup {
+        members: Vec::new(),
+        route_members: false,
+    },
     avoidance: AvoidanceSettings {
         range_scale: 1.,
         smoothing: 0.,
@@ -120,6 +144,8 @@ pub enum VehicleRouteUpdate {
     Avoidance(AvoidanceSettings),
     /// Publish new animation flags before refreshing body dimensions.
     AnimationSpec([u32; 4]),
+    /// Replace both parallel input arrays and the start option as a unit.
+    Group(RouteGroup),
     /// Changes the pair of driving event names without starting playback.
     Sound(RouteSoundSpec),
 }
@@ -169,6 +195,7 @@ impl NativeObjects {
             }
             VehicleRouteUpdate::Avoidance(value) => settings.avoidance = value,
             VehicleRouteUpdate::AnimationSpec(value) => settings.animation_spec = value,
+            VehicleRouteUpdate::Group(value) => settings.group = value,
             VehicleRouteUpdate::AdvancedAvoidance(value) => settings.avoidance.advanced = value,
             VehicleRouteUpdate::HandleObstructions(value) => {
                 settings.avoidance.handle_obstructions = value

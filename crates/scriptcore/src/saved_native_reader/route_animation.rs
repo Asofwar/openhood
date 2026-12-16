@@ -2,6 +2,7 @@
 
 use super::Reader;
 use crate::route_plan::Unsupported;
+use oh_world::native_objects::vehicle::{RouteGroup, RouteMember};
 
 mod clip_speed;
 mod locomotion;
@@ -45,6 +46,8 @@ impl Dimensions {
 pub(super) struct Animation {
     spec: [u32; 4],
     dimensions: Option<Dimensions>,
+    pub(super) members: Vec<RouteMember>,
+    extra_rear: f32,
     animated: Option<locomotion::Animated>,
     pub(super) speed: f32,
     pub(super) acceleration: f32,
@@ -56,12 +59,61 @@ impl Animation {
     }
 
     pub(super) fn timeline(&self) -> Result<Timeline, Unsupported> {
-        Timeline::new(self.animated.clone().ok_or(Unsupported)?)
+        let mut line = Timeline::new(self.animated.clone().ok_or(Unsupported)?)?;
+        line.attach(&self.members)?;
+        Ok(line)
+    }
+
+    /// Missing objects do not get a controller, but still occupy their
+    /// original slot in the route and in Steering.
+    pub(super) fn attach(
+        &mut self,
+        reader: &Reader,
+        guid: u64,
+        group: &RouteGroup,
+        options: u64,
+    ) -> Result<(), Unsupported> {
+        self.members = group
+            .members
+            .iter()
+            .copied()
+            .filter(|m| {
+                m.guid != 0
+                    && m.guid != guid
+                    && reader.components.get(&m.guid).is_some_and(
+                        super::component_queries::SavedComponents::has_animation_component,
+                    )
+            })
+            .collect();
+        if let [RouteMember {
+            guid: id,
+            spec: [_, age, _, species @ (0x400 | 0x500)],
+        }] = group.members.as_slice()
+        {
+            if *id != 0 && options & KEEP_REAR_OFFSET != 0 {
+                self.extra_rear = crate::resources::steering_dimensions(*age | *species)
+                    .map_err(|_| Unsupported)?
+                    .map_or(0., |v| v[1]);
+                if let Some(profile) = &mut self.animated {
+                    profile.stop_threshold += self.extra_rear;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn animated_rear(&self) -> f32 {
+        self.rear() + self.extra_rear
     }
 
     pub(super) fn enable_animated(&mut self, flags: u32) -> Result<(), Unsupported> {
         if self.animated.is_none() {
-            self.animated = Some(locomotion::animated(self.spec, flags, self.rear(), None)?);
+            self.animated = Some(locomotion::animated(
+                self.spec,
+                flags,
+                self.animated_rear(),
+                None,
+            )?);
         }
         Ok(())
     }

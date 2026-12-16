@@ -63,6 +63,7 @@ impl SavedRoute {
         copy.plan.path_type = self.plan.path_type;
         copy.plan.loop_start = self.plan.loop_start;
         copy.animation_spec = self.animation_spec;
+        copy.group.clone_from(&self.group);
         if include_paths {
             copy.plan.end = self.plan.end;
             // The new paths have independent cursor and follower lifetimes.

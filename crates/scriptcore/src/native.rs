@@ -313,6 +313,32 @@ pub(crate) unsafe fn object_ids(buffer: *const core::ffi::c_void) -> Option<Opti
     unsafe { counted_array(buffer) }
 }
 
+/// The spec count comes from whole groups of four words. Extra GUIDs and
+/// an incomplete tail do not produce new actors. Reject a short GUID array
+/// before mutating a route instead of indexing past the managed allocation.
+///
+/// # Safety
+/// Each non-null input must contain a signed count and its packed elements.
+pub(crate) unsafe fn route_members(
+    packed: *const core::ffi::c_void,
+    guids: *const core::ffi::c_void,
+) -> Option<Vec<oh_world::native_objects::vehicle::RouteMember>> {
+    let words = unsafe { counted_array::<u32>(packed) }?.unwrap_or_default();
+    let ids = unsafe { object_ids(guids) }?.unwrap_or_default();
+    let chunks = words.chunks_exact(4);
+    (chunks.len() <= ids.len()).then(|| {
+        chunks
+            .zip(ids)
+            .map(
+                |(words, guid)| oh_world::native_objects::vehicle::RouteMember {
+                    guid,
+                    spec: [words[0], words[1], words[2], words[3]],
+                },
+            )
+            .collect()
+    })
+}
+
 /// The matching managed marshaler allocates one i32 count followed by that many T values.
 unsafe fn counted_array<T: Copy>(buffer: *const core::ffi::c_void) -> Option<Option<Vec<T>>> {
     if buffer.is_null() {
@@ -713,6 +739,22 @@ mod tests {
             assert!(super::color_words([-1i32].as_ptr().cast()).is_none());
             assert!(super::color_words(std::ptr::null()).is_none());
         }
+    }
+
+    #[test]
+    fn companion_buffers_keep_zero_slots_and_ignore_partial_specs() {
+        let words = [9u32, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let ids = [2u32, 0, 0, 0x1234, 0xabcd];
+        let decode = |ids: &[u32]| unsafe {
+            super::route_members(words.as_ptr().cast(), ids.as_ptr().cast())
+        };
+        let list = decode(&ids).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].guid, 0);
+        assert_eq!(list[1].guid, 0xabcd_0000_1234);
+        assert_eq!(list[1].spec, [5, 6, 7, 8]);
+        assert!(decode(&[1, 2, 3]).is_none());
+        assert!(decode(&[u32::MAX]).is_none());
     }
 
     #[test]

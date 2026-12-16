@@ -107,7 +107,7 @@ impl Animated {
         animation: &super::Animation,
     ) -> Result<(), Unsupported> {
         self.timeline.retarget(animation.timeline()?);
-        self.rear = animation.rear();
+        self.rear = animation.animated_rear();
         self.prediction.update_dimensions(animation);
         Ok(())
     }

@@ -1,6 +1,7 @@
-//! Start a single follower on a completed route, or queue a stop on its
+//! Start a follower with optional companions on a completed route, or queue a stop on its
 //! Steering component. The component owns the path it is currently using.
 
+use oh_world::native_objects::vehicle::{RouteGroup, RouteMember, VehicleRouteUpdate};
 use std::{io::Write, sync::Arc};
 
 use super::super::{route_animation, Reader, SavedPayload, READERS};
@@ -13,6 +14,7 @@ const BEGIN: &str = "Route_BeginFollowingRouteAnimationSpec";
 const EPSILON: f32 = 1.0 / 65536.0;
 
 mod advance;
+mod companions;
 mod motion;
 mod placement;
 
@@ -170,6 +172,7 @@ fn start(
     };
     let mut route = route.try_borrow_mut().map_err(|_| Unsupported)?;
     let guid = route.follower();
+    let group = route.group.clone();
     let (plan, options) = route.prepare_start(spec);
     let Some(object) = reader
         .world
@@ -232,6 +235,7 @@ fn start(
         body == Body::Simple,
         Some(options),
     )?;
+    animation.attach(reader, guid, &group, options)?;
     let mut motion = motion::Motion::new(body, &animation, options)?;
     motion.setup(reader, guid)?;
     let progress = plan.progress.get(index).copied().unwrap_or_default();
@@ -261,6 +265,7 @@ fn start(
     super::avoidance::animation(reader, guid, &follower.animation);
     route_animation::set_body(reader, guid, body == Body::Simple);
     detach(reader, guid);
+    companions::publish(reader, guid, group, body == Body::Animated);
     reader.routes.followers.insert(guid, follower);
     Ok(true)
 }
@@ -268,6 +273,15 @@ fn start(
 /// The standalone update targets the route's current owner and leaves the
 /// path, pending stops, travelled distance and notification state untouched.
 fn update_spec(reader: &mut Reader, handle: u32, spec: [u8; 16]) -> Result<(), Unsupported> {
+    update_members(reader, handle, spec, Vec::new())
+}
+
+fn update_members(
+    reader: &mut Reader,
+    handle: u32,
+    spec: [u8; 16],
+    members: Vec<RouteMember>,
+) -> Result<(), Unsupported> {
     let Some(&slot) = reader.object_handles.get(&handle) else {
         return Ok(());
     };
@@ -277,6 +291,8 @@ fn update_spec(reader: &mut Reader, handle: u32, spec: [u8; 16]) -> Result<(), U
     };
     let route = route.get_mut();
     route.set_animation_spec(spec);
+    route.group.members = members;
+    let group = route.group.clone();
     let guid = route.follower();
     if reader.world.vehicle_route_settings(guid).is_none() {
         return Ok(());
@@ -294,10 +310,24 @@ fn update_spec(reader: &mut Reader, handle: u32, spec: [u8; 16]) -> Result<(), U
         }),
         actor.map(|a| a.options),
     )?;
+    let animated = actor.is_some_and(|a| a.body == Body::Animated || a.motion.has_retained_body());
+    animation.attach(reader, guid, &group, actor.map_or(0, |a| a.options))?;
     if let Some(actor) = reader.routes.followers.get_mut(&guid) {
         actor.motion.update_animation(&animation)?;
+        for old in &actor.animation.members {
+            if !animation.members.iter().any(|m| m.guid == old.guid) {
+                if let Some(tracks) = reader
+                    .components
+                    .get_mut(&old.guid)
+                    .and_then(|c| c.animation_mut())
+                {
+                    tracks.release_route(actor.run);
+                }
+            }
+        }
         actor.animation = animation.clone();
     }
+    companions::publish(reader, guid, group, animated);
     super::avoidance::animation(reader, guid, &animation);
     Ok(())
 }
@@ -314,13 +344,70 @@ pub(crate) fn update_route_spec(handle: u32, spec: [u8; 16]) {
     }
 }
 
+pub(crate) fn update_route_group(handle: u32, spec: [u8; 16], members: Option<Vec<RouteMember>>) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if members
+        .ok_or(Unsupported)
+        .and_then(|members| update_members(reader, handle, spec, members))
+        .is_err()
+    {
+        super::super::record_unimplemented_in(reader, "Route_UpdateRouteAnimationSpecMult");
+    }
+}
+
 pub(crate) fn start_route(handle: u32, spec: [u8; 16], flags: u32) -> bool {
+    begin(handle, spec, flags, None)
+}
+
+pub(crate) fn start_route_group(
+    handle: u32,
+    spec: [u8; 16],
+    members: Option<Vec<RouteMember>>,
+    route_members: bool,
+    flags: u32,
+) -> bool {
+    let Some(members) = members else {
+        super::super::record_unimplemented("Route_BeginFollowingRouteAnimationSpecMult");
+        return false;
+    };
+    begin(
+        handle,
+        spec,
+        flags,
+        Some(RouteGroup {
+            members,
+            route_members,
+        }),
+    )
+}
+
+fn begin(handle: u32, spec: [u8; 16], flags: u32, group: Option<RouteGroup>) -> bool {
     let Ok(mut readers) = READERS.lock() else {
         return false;
     };
     let Some(reader) = readers.active.as_mut() else {
         return false;
     };
+    let name = if group.is_some() {
+        "Route_BeginFollowingRouteAnimationSpecMult"
+    } else {
+        BEGIN
+    };
+    if let Some(group) = group.filter(|g| !g.members.is_empty()) {
+        if let Some(SavedPayload::Route(route)) = reader
+            .object_handles
+            .get(&handle)
+            .and_then(|slot| reader.payloads.get_mut(*slot))
+            .and_then(Option::as_mut)
+        {
+            route.get_mut().group = group;
+        }
+    }
     let result = start(reader, handle, spec, flags);
     if reader.routes.trace.is_some() {
         let slot = reader
@@ -337,7 +424,7 @@ pub(crate) fn start_route(handle: u32, spec: [u8; 16], flags: u32) -> bool {
     match result {
         Ok(started) => started,
         Err(Unsupported) => {
-            super::super::record_unimplemented_in(reader, BEGIN);
+            super::super::record_unimplemented_in(reader, name);
             false
         }
     }
@@ -380,12 +467,14 @@ fn detach(reader: &mut Reader, guid: u64) {
     let Some(previous) = reader.routes.followers.remove(&guid) else {
         return;
     };
-    if let Some(tracks) = reader
-        .components
-        .get_mut(&guid)
-        .and_then(|c| c.animation_mut())
-    {
-        tracks.release_route(previous.run);
+    for id in std::iter::once(guid).chain(previous.animation.members.iter().map(|m| m.guid)) {
+        if let Some(tracks) = reader
+            .components
+            .get_mut(&id)
+            .and_then(|c| c.animation_mut())
+        {
+            tracks.release_route(previous.run);
+        }
     }
 }
 

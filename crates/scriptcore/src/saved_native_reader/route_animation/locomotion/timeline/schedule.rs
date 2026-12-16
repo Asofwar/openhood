@@ -210,6 +210,7 @@ impl Timeline {
         self.active = Some(Playing {
             phase,
             track: Arc::new(track),
+            group: self.group_tracks(phase, style, axes)?,
             clock: 0.,
             rate,
             gain,

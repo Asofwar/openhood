@@ -54,7 +54,28 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     let old_paths = Arc::clone(&before.paths);
     let mut changed = spec;
     changed[0] = 17;
+    let companion = RouteMember {
+        guid: 0,
+        spec: [8, 0, 0, 0],
+    };
+    update_members(reader, alias, changed, vec![companion]).unwrap();
+    assert_eq!(
+        reader
+            .world
+            .vehicle_route_settings(guid)
+            .unwrap()
+            .group
+            .members,
+        [companion]
+    );
     update_spec(reader, alias, changed).unwrap();
+    assert!(reader
+        .world
+        .vehicle_route_settings(guid)
+        .unwrap()
+        .group
+        .members
+        .is_empty());
     let after = &reader.routes.followers[&guid];
     assert_eq!(after.run, run);
     assert_eq!(after.motion.distance(), distance);

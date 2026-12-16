@@ -218,6 +218,12 @@ fn refresh_visibility(reader: &mut Reader, guid: u64) -> Result<(), Unsupported>
     actor.body = next;
     actor.motion = motion;
     actor.animation = animation;
+    if next == Body::Animated {
+        if let Some(settings) = reader.world.vehicle_route_settings(guid) {
+            let group = settings.group.clone();
+            super::companions::configure(reader, &group);
+        }
+    }
     route_animation::set_body(reader, guid, next == Body::Simple);
     Ok(())
 }
@@ -280,14 +286,27 @@ fn advance(
             .and_then(|c| c.animation_mut())
             .ok_or(Unsupported)?
             .route_samples(actor.run, &samples);
+        if let Some(line) = motion.timeline() {
+            for (id, pose) in line.group_poses() {
+                if let Some(tracks) = reader
+                    .components
+                    .get_mut(&id)
+                    .and_then(|c| c.animation_mut())
+                {
+                    tracks.route_samples(actor.run, pose);
+                }
+            }
+        }
     }
     if motion.detached_idle() {
-        if let Some(tracks) = reader
-            .components
-            .get_mut(&guid)
-            .and_then(|c| c.animation_mut())
-        {
-            tracks.release_route(actor.run);
+        for id in std::iter::once(guid).chain(actor.animation.members.iter().map(|m| m.guid)) {
+            if let Some(tracks) = reader
+                .components
+                .get_mut(&id)
+                .and_then(|c| c.animation_mut())
+            {
+                tracks.release_route(actor.run);
+            }
         }
     }
     actor.motion = motion;
@@ -451,14 +470,7 @@ impl Run {
                     .then(|| self.event(r, Notice::Destination))
                     .transpose()?;
                 route_animation::clear_body(r, self.guid);
-                if let Some(tracks) = r
-                    .components
-                    .get_mut(&self.guid)
-                    .and_then(|c| c.animation_mut())
-                {
-                    tracks.release_route(self.id);
-                }
-                r.routes.followers.remove(&self.guid);
+                super::detach(r, self.guid);
                 Ok(event)
             })?;
             if let Some(event) = arrival.flatten() {

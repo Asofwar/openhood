@@ -71,7 +71,7 @@ impl Motion {
             Body::Simple => Self::simple(animation, options),
             Body::Animated => Drive::Animated(Box::new(animated::Animated::new(
                 animation.timeline()?,
-                animation.rear(),
+                animation.animated_rear(),
                 options,
                 prediction(),
             ))),

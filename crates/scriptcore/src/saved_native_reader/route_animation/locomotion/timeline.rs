@@ -16,6 +16,7 @@ mod installed;
 #[cfg(test)]
 mod tests;
 
+mod members;
 mod schedule;
 
 type Measure = fn(Tgi, bool) -> Result<Motion, Unsupported>;
@@ -88,6 +89,7 @@ pub(in crate::saved_native_reader) struct Request {
 struct Playing {
     phase: Phase,
     track: Arc<Track>,
+    group: members::Tracks,
     clock: f32,
     rate: f32,
     gain: f32,
@@ -136,6 +138,7 @@ impl Playing {
         let end = (self.clock + seconds * self.rate).min(self.track.duration());
         let mut samples = Vec::new();
         let delta = self.track.frame(self.clock, end, &mut samples)?;
+        self.group.sample(self.clock, end, self.track.duration())?;
         self.clock = end;
         Ok(Frame {
             phase: self.phase,
@@ -161,6 +164,7 @@ enum Stage {
 pub(in crate::saved_native_reader) struct Timeline {
     program: Arc<Program>,
     pending: Option<Arc<Program>>,
+    members: Vec<(u64, Arc<Program>)>,
     stage: Stage,
     current: usize,
     target: usize,
@@ -205,6 +209,7 @@ impl Timeline {
         Ok(Self {
             program,
             pending: None,
+            members: Vec::new(),
             stage: Stage::Begin,
             current: 0,
             target,
@@ -223,6 +228,10 @@ impl Timeline {
     /// Keep the current clip and its phase listener together. The next
     /// scheduling boundary can select new transitions without restarting.
     pub(in crate::saved_native_reader) fn retarget(&mut self, next: Self) {
+        self.members = next.members;
+        if let Some(active) = &mut self.active {
+            active.group.retain(&self.members);
+        }
         self.pending = Some(next.program);
         if self.active.is_none() {
             self.apply_pending();
