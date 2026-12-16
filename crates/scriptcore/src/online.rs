@@ -3,6 +3,7 @@
 
 pub(crate) mod events;
 pub(crate) mod launcher;
+pub(crate) mod telemetry;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
