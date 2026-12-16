@@ -81,6 +81,17 @@ public sealed class FrameWorker
     }
 }
 
+public sealed class CatchingWorker
+{
+    private static void Step() { Sims3.SimIFace.Simulator.Sleep(10); }
+
+    public void Simulate()
+    {
+        try { Step(); }
+        catch (InvalidOperationException) { Sims3.SimIFace.Simulator.Sleep(11); }
+    }
+}
+
 public static class TaskFrameCaptureTests
 {
     private static readonly ICustomMarshaler opaque = OpaqueReferenceMarshaler.GetInstance(string.Empty);
@@ -200,6 +211,20 @@ public static class TaskFrameCaptureTests
         loaded.GetType("Sims3.SimIFace.Simulator").GetField("OnSleep").SetValue(null, null);
         replay.Run();
         Require((int)worker.GetType().GetField("Result").GetValue(worker) == 128, "replay without repeating the sleep");
+        var snapshot = typeof(TaskFrameCapture).GetMethod("Snapshot", BindingFlags.Static | BindingFlags.NonPublic);
+        bool handled = false;
+        Action<uint> interrupt = ticks =>
+        {
+            if (ticks == 10)
+                throw new InvalidOperationException("interrupt nested call");
+            var active = (Array)snapshot.Invoke(null, new object[] { false });
+            Require(ticks == 11 && active.Length == 1, "catch removed the interrupted call and its child");
+            handled = true;
+        };
+        loaded.GetType("Sims3.SimIFace.Simulator").GetField("OnSleep").SetValue(null, interrupt);
+        var catching = Activator.CreateInstance(loaded.GetType("CatchingWorker"));
+        catching.GetType().GetMethod("Simulate").Invoke(catching, null);
+        Require(handled && snapshot.Invoke(null, new object[] { true }) == null, "no abandoned frame after catch");
         Require(AssemblyRewriter.ClearDependencies(), "release input metadata");
     }
 }

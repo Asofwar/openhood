@@ -262,6 +262,22 @@ namespace OpenHood.Compat
             }
             if (targets.Count == 0)
                 return false;
+            // A throw bypasses the normal Leave after the call. Clean up only
+            // on entry to handlers whose protected range contains such a call.
+            // The exception object, when present, stays below the helper argument.
+            var il = body.GetILProcessor();
+            foreach (var handler in body.ExceptionHandlers)
+            {
+                if (!calls.Any(call => call.Offset >= handler.TryStart.Offset
+                    && (handler.TryEnd == null || call.Offset < handler.TryEnd.Offset)))
+                    continue;
+                var start = Target(targets, handler.HandlerStart);
+                var load = il.Create(OpCodes.Ldtoken, method);
+                var unwind = method.Module.ImportReference(typeof(TaskFrameCapture).GetMethod("Unwind"));
+                il.InsertBefore(start, load);
+                il.InsertBefore(start, il.Create(OpCodes.Call, unwind));
+                targets[handler.HandlerStart] = load;
+            }
             foreach (var instruction in original)
             {
                 var destination = instruction.Operand as Instruction;
@@ -519,6 +535,49 @@ namespace OpenHood.Compat
             operands = null;
             try { run(stack); }
             finally { active = previous; operands = pending; }
+        }
+
+        /// <summary>Drop calls abandoned by a catch, fault or finally handler.</summary>
+        public static void Unwind(RuntimeMethodHandle owner)
+        {
+            if (active == null || active.Count == 0)
+                return;
+            int last = -1;
+            for (int i = active.Count - 1; i >= 0; --i)
+            {
+                var entry = active[i];
+                var handle = entry.Restored == null ? entry.Handle : entry.Restored.Method.MethodHandle;
+                if (handle.Equals(owner))
+                {
+                    last = i;
+                    break;
+                }
+            }
+            // Normal completion through finally already released its entry.
+            if (last < 0)
+                return;
+            // Only a pending call in this method pays for a stack walk. A
+            // recursive caller may still be suspended at the same call site.
+            var method = active[last].Method;
+            var trace = new System.Diagnostics.StackTrace(false);
+            int occurrences = 0;
+            for (int i = 0; i < trace.FrameCount; ++i)
+                if (method.Equals(trace.GetFrame(i).GetMethod()))
+                    ++occurrences;
+            if (occurrences != 0)
+            {
+                for (int i = 0; i <= last; ++i)
+                {
+                    if (!method.Equals(active[i].Method) || --occurrences != 0)
+                        continue;
+                    active.RemoveRange(i, active.Count - i);
+                    return;
+                }
+                return;
+            }
+            // A replay executes a DynamicMethod. Its captured entry still
+            // carries the original method while the physical frame does not.
+            active.RemoveRange(last, active.Count - last);
         }
 
         /// <summary>Release this call and any nested entries unwound by an exception.</summary>
