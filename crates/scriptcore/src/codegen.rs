@@ -654,6 +654,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Animation", "Animation_PlayProcedurallyMotionAccumulatedAnimation") => (Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(16), AbiKind::Aggregate(12), AbiKind::Aggregate(12)], "crate::saved_native_reader::component_queries::playback::procedural::play(_arg0,_arg1,_arg2.0,_arg3.0,_arg4.0);"),
             ("ScriptCore.Animation", "Animation_MeasureControllerDistanceTravelled") => (AbiKind::Aggregate(12), &[Scalar("u64"), AbiKind::Aggregate(16)], "NativeAggregate12(crate::native::write_vector3(crate::saved_native_reader::component_queries::measure_displacement(_arg0,_arg1.0)))"),
             ("ScriptCore.Animation", "Animation_CreateTransformController") => (Void, &[Scalar("u64")], "crate::saved_native_reader::component_queries::transform::create(_arg0);"),
             ("ScriptCore.Animation", "Animation_SetBonePosition") => (Void, &[Scalar("u64"), Scalar("u32"), AbiKind::Aggregate(12), Scalar("f32")], "crate::saved_native_reader::component_queries::transform::set(_arg0,_arg1,_arg2.0,_arg3);"),

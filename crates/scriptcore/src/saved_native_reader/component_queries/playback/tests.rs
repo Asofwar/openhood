@@ -36,6 +36,7 @@ pub(in crate::saved_native_reader) fn resource(frames: u16, step: f32) -> Vec<u8
 fn actor(id: u64, speed: f32, notify: bool) -> Actor {
     Actor {
         key: clip_key(key(id)),
+        procedural: None,
         duration: Some(duration(&resource(5, 0.125)).unwrap()),
         speed,
         notify,

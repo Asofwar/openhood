@@ -12,6 +12,8 @@ use super::{
     Tgi, READERS,
 };
 
+pub(crate) mod procedural;
+
 type Register = extern "system" fn(*mut c_void) -> i32;
 type Finished = extern "system" fn(u64) -> i32;
 static CALLBACKS: OnceLock<(Register, Finished)> = OnceLock::new();
@@ -80,6 +82,7 @@ pub(crate) fn play_animation(guid: u64, priority: u32, key: [u8; 16], speed: f32
 
 pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
     let mut finished = Vec::new();
+    let mut offsets = Vec::new();
     {
         let Ok(mut readers) = READERS.lock() else {
             return false;
@@ -92,10 +95,21 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
                 if !tracks.advance_frame(seconds, unscaled) {
                     continue;
                 }
+                let offset = std::mem::take(&mut tracks.playback.movement);
+                if offset != [0.; 3] {
+                    offsets.push((owner, offset));
+                }
                 let count = tracks.take_finished();
                 if count != 0 {
                     finished.push((owner, count));
                 }
+            }
+        }
+        // Apply after iterating the components so manager changes and
+        // attached children see one complete movement for this owner.
+        for (owner, offset) in offsets {
+            if procedural::move_owner(reader, owner, offset).is_none() {
+                super::super::record_unimplemented_in(reader, procedural::ENTRY);
             }
         }
         #[cfg(native_stubs)]
@@ -133,6 +147,7 @@ struct Actor {
     seconds: f32,
     looping: bool,
     notify: bool,
+    procedural: Option<procedural::Motion>,
 }
 
 impl Actor {
@@ -147,6 +162,7 @@ impl Actor {
             seconds: 0.,
             looping,
             notify,
+            procedural: None,
         })
     }
 
@@ -194,6 +210,7 @@ impl Track {
 pub(super) struct Playback {
     tracks: BTreeMap<u32, Track>,
     finished: usize,
+    movement: [f32; 3],
 }
 
 fn replace_sample(
@@ -364,6 +381,7 @@ impl AnimationTracks {
             .map(Track::cancellations)
             .sum::<usize>();
         self.playback.tracks.clear();
+        self.playback.movement = [0.; 3];
     }
 
     // A frozen controller must not expire or promote a queued successor.
@@ -416,6 +434,11 @@ impl AnimationTracks {
             let Some(end) = actor.duration else { continue };
             let delta = seconds * actor.speed;
             if delta > 0. {
+                if let Some(path) = actor.procedural.as_mut() {
+                    for (component, d) in self.playback.movement.iter_mut().zip(path.step(delta)) {
+                        *component += d;
+                    }
+                }
                 actor.seconds += delta;
                 // Crossing the endpoint sends completion during this update.
                 // Landing on it exactly leaves completion for the next one.
