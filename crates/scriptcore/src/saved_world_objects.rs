@@ -70,6 +70,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) plants: Option<lot::PlantGroup>,
     pub(crate) transform: Option<PlacementTransform>,
     pub(crate) location: Option<NativeLocation>,
+    #[cfg(native_stubs)]
+    pub(crate) elevation: f32,
     pub(crate) spatial: NativeSpatialComponents,
     pub(crate) lighting_dimmer: Option<f32>,
     pub(crate) sacs: bool,
@@ -367,6 +369,8 @@ fn join_placement(
         #[cfg(native_stubs)]
         plants: placement.plants,
         transform: placement.transform,
+        #[cfg(native_stubs)]
+        elevation: placement.location_elevation.unwrap_or_default(),
         location: placement.location.map(|location| NativeLocation {
             flags: location.flags,
             x: location.x,

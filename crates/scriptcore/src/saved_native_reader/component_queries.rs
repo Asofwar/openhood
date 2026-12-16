@@ -79,6 +79,7 @@ impl AnimationTracks {
 /// Saved component state of one placement.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SavedComponents {
+    pub(super) elevation: f32,
     pub(super) tree: Option<Box<super::route_candidates::Tree>>,
     /// Present when the placement has an Animation component.
     animation: Option<AnimationTracks>,
@@ -132,6 +133,7 @@ impl SavedComponents {
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
             delayed_outfit: object.delayed_outfit,
+            elevation: object.elevation,
             tree: object
                 .plants
                 .as_ref()

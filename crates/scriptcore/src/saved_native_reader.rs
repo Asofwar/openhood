@@ -390,6 +390,8 @@ pub(crate) mod sound_arrays;
 pub(crate) mod special_lot;
 #[cfg(native_stubs)]
 pub(crate) mod swarm;
+#[cfg(native_stubs)]
+pub(crate) mod wall_placement;
 
 /// Resolved position, with lot zero for a known point outside all lots.
 #[derive(Debug, PartialEq)]

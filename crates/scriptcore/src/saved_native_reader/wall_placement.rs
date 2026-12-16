@@ -1,0 +1,210 @@
+//! Wall placement mode belongs to Location. Elevation is a stored scalar
+//! and does not itself translate the object's Transform.
+
+use super::{record_unimplemented_in, NativeLocation, Reader, READERS};
+use oh_formats::{objd, types};
+
+const ON_WALL: u32 = 1 << 14;
+const WITH_MODE: u32 = 1 << 24;
+const PLACEMENT_MODE: u32 = 1 << 6;
+
+#[derive(Clone, Copy, Default)]
+struct Product {
+    object: u32,
+    wall: u32,
+    categories: u64,
+}
+
+impl Product {
+    fn has_mode(self) -> bool {
+        self.wall & ON_WALL != 0 && self.object & WITH_MODE != 0
+    }
+
+    fn movable(self, location: Option<NativeLocation>) -> bool {
+        if self.wall & ON_WALL == 0 {
+            return false;
+        }
+        match (self.wall >> 17) & 3 {
+            1 => !self.has_mode() || !location.is_some_and(|at| at.flags & PLACEMENT_MODE != 0),
+            2 => false,
+            _ => self.categories & (1 << 30) != 0,
+        }
+    }
+}
+
+fn product(
+    reader: &mut Reader,
+    guid: u64,
+    entry: &'static str,
+) -> Option<(Product, Option<NativeLocation>, u64)> {
+    let world = &reader.world;
+    let object = world.get(world.handle_for_guid(guid)?)?;
+    let key = object.catalog.filter(|key| key.type_id == types::OBJD)?;
+    let (location, group) = (object.location, object.group);
+    let loaded = crate::object_factory::saved_or_catalog(key)
+        .and_then(|data| Ok(data.as_deref().map(objd::catalog_entry).transpose()?));
+    let catalog = match loaded {
+        Ok(catalog) => catalog?,
+        Err(_) => {
+            record_unimplemented_in(reader, entry);
+            return None;
+        }
+    };
+    Some((
+        Product {
+            object: catalog.object_flags,
+            wall: catalog.wall_placement,
+            categories: catalog.first_subcategories,
+        },
+        location,
+        group,
+    ))
+}
+
+pub(crate) fn can_move(guid: u64) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    i8::from(
+        product(reader, guid, "World_ObjectCanBeMovedUpAndDownOnWall")
+            .is_some_and(|(product, location, _)| product.movable(location)),
+    )
+}
+
+pub(crate) fn mode(guid: u64) -> u32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    u32::from(
+        product(reader, guid, "World_ObjectGetPlacementMode").is_some_and(
+            |(product, location, _)| {
+                product.has_mode() && location.is_some_and(|at| at.flags & PLACEMENT_MODE != 0)
+            },
+        ),
+    )
+}
+
+fn change_mode(location: &mut NativeLocation, value: u32) {
+    location.flags =
+        (location.flags & !PLACEMENT_MODE) | if value == 0 { 0 } else { PLACEMENT_MODE };
+}
+
+pub(crate) fn set_mode(guid: u64, value: u32) {
+    const ENTRY: &str = "World_ObjectSetPlacementMode";
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some((product, Some(mut at), group)) = product(reader, guid, ENTRY) else {
+        return;
+    };
+    if product.has_mode() {
+        change_mode(&mut at, value);
+        if reader.world.set_placement(guid, group, at).is_none() {
+            record_unimplemented_in(reader, ENTRY);
+        }
+    }
+}
+
+pub(crate) fn elevation(guid: u64) -> f32 {
+    let Ok(readers) = READERS.lock() else {
+        return 0.;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return 0.;
+    };
+    let world = &reader.world;
+    if world
+        .handle_for_guid(guid)
+        .and_then(|h| world.get(h)?.location)
+        .is_none()
+    {
+        return 0.;
+    }
+    reader.components.get(&guid).map_or(0., |c| c.elevation)
+}
+
+pub(crate) fn set_elevation(guid: u64, value: f32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|h| reader.world.get(h)?.location)
+        .is_none()
+    {
+        return;
+    }
+    let Some((product, _, _)) = product(reader, guid, "World_ObjectSetElevationOffset") else {
+        return;
+    };
+    // The setter queries the product without an owner. The current
+    // placement mode only suppresses the interactive wall movement query.
+    if product.movable(None) {
+        reader.components.entry(guid).or_default().elevation = value;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wall_modes_use_two_independent_product_masks() {
+        let mut at = NativeLocation {
+            flags: 0x1234_0082,
+            x: 12.,
+            z: 7.,
+            level: -2,
+        };
+        let mut product = Product {
+            wall: ON_WALL | 1 << 17,
+            object: WITH_MODE,
+            categories: 0,
+        };
+        assert!(product.has_mode());
+        assert!(product.movable(Some(at)));
+        change_mode(&mut at, 0x100);
+        assert_eq!(at.flags, 0x1234_00c2);
+        assert!(!product.movable(Some(at)));
+        assert!(product.movable(None));
+        product.object = 0;
+        assert!(!product.has_mode());
+        assert!(product.movable(Some(at)));
+        change_mode(&mut at, 0);
+        assert_eq!(at.flags, 0x1234_0082);
+        assert_eq!((at.x, at.z, at.level), (12., 7., -2));
+    }
+
+    #[test]
+    fn equal_wall_selectors_consult_the_first_purchase_mask() {
+        for (selectors, without, with) in [
+            (0, false, true),
+            (1, true, true),
+            (2, false, false),
+            (3, false, true),
+        ] {
+            for (categories, allowed) in [(0, without), (1 << 30, with)] {
+                let mut product = Product {
+                    wall: ON_WALL | (selectors << 17),
+                    object: 0,
+                    categories,
+                };
+                assert_eq!(product.movable(None), allowed);
+                product.wall &= !ON_WALL;
+                assert!(!product.movable(None));
+            }
+        }
+    }
+}

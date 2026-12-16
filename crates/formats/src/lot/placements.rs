@@ -141,6 +141,8 @@ pub struct Placement<'a> {
     pub transform: Option<PlacementTransform>,
     /// Saved Location component, when present.
     pub location: Option<PlacementLocation>,
+    /// The stored elevation offset in both supported Location versions.
+    pub location_elevation: Option<f32>,
     /// Lot-local yaw in radians, saved only by Location version four.
     pub location_angle: Option<f32>,
     /// Physics component's persisted line-of-sight visibility; version zero defaults to true.
@@ -350,6 +352,7 @@ impl<'a> Placements<'a> {
             let mut transform = None;
             let mut location = None;
             let mut location_angle = None;
+            let mut location_elevation = None;
             let mut physics_visible_for_los = None;
             let mut lighting_dimmer = None;
             let mut lighting_ref = None;
@@ -461,9 +464,10 @@ impl<'a> Placements<'a> {
                         })
                         .map_err(Error::from),
                     (LOCATION_COMPONENT, 3 | 4) => {
-                        read_location(&mut reader, version).map(|(value, angle)| {
+                        read_location(&mut reader, version).map(|(value, elevation, angle)| {
                             location = Some(value);
                             location_angle = angle;
+                            location_elevation = Some(elevation);
                         })
                     }
                     (0xc602_cd31, 0) => {
@@ -486,6 +490,7 @@ impl<'a> Placements<'a> {
                 transform,
                 location,
                 location_angle,
+                location_elevation,
                 physics_visible_for_los,
                 lighting_dimmer,
                 lighting_ref,
@@ -738,20 +743,20 @@ fn read_footprint(reader: &mut Reader<'_>) -> Result<PlacementFootprint, Error> 
 fn read_location(
     reader: &mut Reader<'_>,
     version: u16,
-) -> Result<(PlacementLocation, Option<f32>), Error> {
+) -> Result<(PlacementLocation, f32, Option<f32>), Error> {
     let location = PlacementLocation {
         flags: u32::from_le_bytes(reader.array()?),
         x: f32::from_le_bytes(reader.array()?),
         z: f32::from_le_bytes(reader.array()?),
         level: i32::from_le_bytes(reader.array()?),
     };
-    reader.take(4)?;
+    let elevation = f32::from_le_bytes(reader.array()?);
     let angle = if version == 4 {
         Some(f32::from_le_bytes(reader.array()?))
     } else {
         None
     };
-    Ok((location, angle))
+    Ok((location, elevation, angle))
 }
 
 /// For each SACS row, the loader skips `columns` words and adds the
@@ -1044,6 +1049,8 @@ mod tests {
             let location = found[0].location.unwrap();
             assert_eq!(found[0].location_angle, (version == 4).then_some(0.001));
             assert_eq!(found[1].location_angle, None);
+            assert_eq!(found[0].location_elevation, Some(1.25));
+            assert_eq!(found[1].location_elevation, None);
             assert_eq!(
                 (location.flags, location.x, location.z, location.level),
                 (32, 12.5, -6.25, -2)
@@ -1294,6 +1301,7 @@ mod tests {
             steering_kind: None,
             location: None,
             location_angle: None,
+            location_elevation: None,
             physics_visible_for_los: None,
             lighting_dimmer: None,
             lighting_ref: None,
