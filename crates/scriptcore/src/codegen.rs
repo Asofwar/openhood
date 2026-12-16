@@ -319,6 +319,8 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_GetCurrentSaveGameInfo_Impl") => (Scalar("u32"), &[], "crate::save_handles::current()"),
+            ("ScriptCore.LoadSaveManager", "LoadSaveManager_GetLoadSaveFileInfoID_Impl") => (Pointer, &[Scalar("u32")], "crate::save_handles::identifier(_arg0)"),
             ("ScriptCore.GameUtils", "GameUtils_DeleteSaveFileImpl") => (Scalar("i8"), &[AbiKind::WideString], "crate::save_changes::delete(unsafe { crate::wide_path(_arg0) })"),
             ("ScriptCore.GameUtils", "GameUtils_RenameSaveFileImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "crate::save_changes::change(unsafe { crate::wide_path(_arg0) },unsafe { crate::wide_path(_arg1) },false)"),
             ("ScriptCore.GameUtils", "GameUtils_CopySaveFileImpl") => (Scalar("i8"), &[AbiKind::WideString, AbiKind::WideString], "crate::save_changes::change(unsafe { crate::wide_path(_arg0) },unsafe { crate::wide_path(_arg1) },true)"),

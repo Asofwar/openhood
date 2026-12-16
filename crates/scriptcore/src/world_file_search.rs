@@ -1,7 +1,6 @@
 //! Synchronous filename snapshots for SimIFace.WorldFileSearch.
 
 use std::{
-    collections::BTreeMap,
     env,
     ffi::{c_void, OsStr, OsString},
     fs, io,
@@ -15,8 +14,6 @@ use anyhow::{Context, Result};
 
 use crate::resources::{task_string, PRODUCT_PACKS};
 
-const TAG: u32 = 0x4000_0000;
-const SLOT_MASK: u32 = 0x00ff_ffff;
 const WORLD_DIR: &str = "GameData/Shared/NonPackaged/Worlds";
 const ENTRY_LIMIT: usize = 0x10_0000;
 
@@ -24,8 +21,7 @@ static SEARCHES: LazyLock<Mutex<Searches>> = LazyLock::new(|| Mutex::new(Searche
 
 #[derive(Default)]
 struct Searches {
-    last: u32,
-    active: BTreeMap<u32, Search>,
+    active: crate::host_handles::Table<Search>,
 }
 
 struct Search {
@@ -36,17 +32,7 @@ struct Search {
 
 impl Searches {
     fn insert(&mut self, search: Search) -> u32 {
-        if self.active.len() >= SLOT_MASK as usize {
-            return 0;
-        }
-        loop {
-            self.last = (self.last + 1) & SLOT_MASK;
-            let handle = TAG | self.last;
-            if self.last != 0 && !self.active.contains_key(&handle) {
-                self.active.insert(handle, search);
-                return handle;
-            }
-        }
+        self.active.insert(search)
     }
 
     fn move_next(&mut self, handle: u32) -> bool {
@@ -220,25 +206,24 @@ mod tests {
     }
 
     #[test]
-    fn searches_are_independent_snapshots_even_after_release_and_slot_wrap() -> Result<()> {
+    fn searches_are_independent_snapshots_even_after_release() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let folder = root.join(WORLD_DIR);
         file(&folder, "Old.world")?;
         let mut searches = Searches::default();
         let first = searches.insert(scan(0, Some(root), None)?);
-        assert_eq!(first, TAG | 1);
+        assert_eq!(first >> 24, 0x40);
         fs::rename(folder.join("Old.world"), folder.join("New.world"))?;
-        searches.last = SLOT_MASK;
         let next = searches.insert(scan(0, Some(root), None)?);
-        assert_eq!(next, TAG | 2);
+        assert_ne!(first, next);
         assert!(searches.move_next(first));
         assert_eq!(searches.current(first), Some(OsStr::new("Old.world")));
         assert_eq!(searches.current(next), Some(OsStr::new("")));
         assert!(searches.move_next(next));
         assert_eq!(searches.current(first), Some(OsStr::new("Old.world")));
         searches.active.remove(&first);
-        for invalid in [0, first, next ^ TAG] {
+        for invalid in [0, first, next ^ 0x4000_0000] {
             assert_eq!(complete(invalid), 1);
             assert!(!searches.move_next(invalid));
             assert_eq!(searches.current(invalid), Some(OsStr::new("")));

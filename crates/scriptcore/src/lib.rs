@@ -105,6 +105,8 @@ mod graphics_rules;
 #[cfg(any(native_stubs, test))]
 mod hair_color;
 #[cfg(native_stubs)]
+mod host_handles;
+#[cfg(native_stubs)]
 mod household_thumbnails;
 #[cfg(native_stubs)]
 mod key_search;

@@ -1,13 +1,11 @@
 //! GameUtils CSV enumerators. Entries have host handle tag 0x40. The
 //! associative view keeps the first row per key. Lists preserve duplicates.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ffi::{c_void, OsString},
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
-const TAG: u32 = 0x4000_0000;
-const MASK: u32 = 0x00ff_ffff;
 type Row = Vec<String>;
 
 fn fields(line: &str) -> Row {
@@ -136,21 +134,7 @@ impl File {
 
 #[derive(Default)]
 struct Handles {
-    serial: u32,
-    open: HashMap<u32, File>,
-}
-impl Handles {
-    fn insert(&mut self, file: File) -> u32 {
-        for _ in 0..=MASK {
-            self.serial = self.serial.wrapping_add(1) & MASK;
-            let id = TAG | self.serial;
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.open.entry(id) {
-                entry.insert(file);
-                return id;
-            }
-        }
-        0
-    }
+    open: crate::host_handles::Table<File>,
 }
 
 fn handles() -> std::sync::MutexGuard<'static, Handles> {
@@ -222,7 +206,7 @@ pub(crate) fn create(path: Option<OsString>, list: bool) -> u32 {
             File::default()
         }
     };
-    handles().insert(file)
+    handles().open.insert(file)
 }
 
 pub(crate) fn step(id: u32, rewind: bool) -> i8 {
@@ -276,11 +260,10 @@ mod tests {
         let f = File::parse("key,name\nA,first\na,second", false);
         assert_eq!(f.rows, vec![vec!["A", "first"]]);
         let mut table = Handles::default();
-        let a = table.insert(f);
-        table.serial = 0;
-        let b = table.insert(File::default());
+        let a = table.open.insert(f);
+        let b = table.open.insert(File::default());
         assert_ne!(a, b);
-        assert_eq!(a & !MASK, TAG);
+        assert_eq!(a >> 24, 0x40);
         assert_eq!(decode(&[254, 255, 0, 65]).as_deref(), Some("A"));
     }
 }

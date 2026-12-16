@@ -1,4 +1,4 @@
-//! Retains the explicitly selected slot until the compatibility probe releases it.
+//! Save information handles retain the name independently of a load or menu request.
 
 use std::{
     collections::HashMap,
@@ -34,14 +34,14 @@ pub(crate) fn configured_slot_matches(name: &std::ffi::OsStr) -> bool {
     std::env::var_os("OPENHOOD_BOOT_SAVE").is_some_and(|path| !path.is_empty() && path == name)
 }
 
+type Name = std::sync::Arc<std::ffi::OsString>;
 struct SaveHandles {
-    last_id: u32,
-    selected: Option<(u32, IndexedSaveSlot)>,
+    names: crate::host_handles::Table<Name>,
+    current: Option<Name>,
 }
-
 static SAVES: Mutex<SaveHandles> = Mutex::new(SaveHandles {
-    last_id: 0,
-    selected: None,
+    names: crate::host_handles::Table::new(),
+    current: None,
 });
 
 struct PreparedSave {
@@ -111,35 +111,52 @@ pub(super) fn unload_prepared_world(handle: u32) -> bool {
 }
 
 pub(crate) fn create(id: Option<&std::ffi::OsStr>) -> u32 {
-    let Some(path) = id.and_then(crate::save_changes::resolve) else {
+    let Some(id) = id.filter(|text| !text.is_empty()) else {
         return 0;
     };
-    let Ok(mut saves) = SAVES.lock() else {
+    SAVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .names
+        .insert(std::sync::Arc::new(id.to_owned()))
+}
+
+pub(crate) fn release(id: u32) -> i8 {
+    SAVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .names
+        .remove(&id);
+    1
+}
+
+pub(crate) fn identifier(id: u32) -> *mut std::ffi::c_void {
+    use std::os::windows::ffi::OsStrExt;
+    let Some(name) = SAVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .names
+        .get(&id)
+        .cloned()
+    else {
+        return std::ptr::null_mut();
+    };
+    let units = name.encode_wide().collect::<Vec<_>>();
+    resources::task_string(&units, 0u16).map_or(std::ptr::null_mut(), |p| p.cast())
+}
+
+pub(crate) fn current() -> u32 {
+    let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(active) = saves.current.clone() else {
         return 0;
     };
-    if saves.selected.is_some() {
-        return 0;
-    }
-    let Some(next_id) = saves.last_id.checked_add(1) else {
-        return 0;
-    };
-    let slot = match IndexedSaveSlot::open(Path::new(&path)) {
-        Ok(slot) => slot,
-        Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot index the selected save slot: {error:#}"
-            );
-            return 0;
-        }
-    };
-    let Ok(lots) = index_lots(slot.active_world()) else {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "Cannot parse lot descriptions in the selected save world."
-        );
-        return 0;
-    };
+    saves.names.insert(active)
+}
+
+fn index(name: &std::ffi::OsStr) -> Result<IndexedSaveSlot> {
+    let path = crate::save_changes::resolve(name).context("unknown save name")?;
+    let slot = IndexedSaveSlot::open(Path::new(&path)).context("open selected save slot")?;
+    let lots = index_lots(slot.active_world()).context("index saved lots")?;
     let _ = writeln!(
         io::stdout().lock(),
         "BOOT_STAGE\tIndexed local save ({} world containers, {} DBPF containers, {} entries; selected world: {} lot locations, {} lot descriptions)",
@@ -149,20 +166,7 @@ pub(crate) fn create(id: Option<&std::ffi::OsStr>) -> u32 {
         lots.lot_locations,
         lots.lot_descriptions
     );
-    saves.last_id = next_id;
-    saves.selected = Some((next_id, slot));
-    next_id
-}
-
-pub(crate) fn release(id: u32) -> i8 {
-    let Ok(mut saves) = SAVES.lock() else {
-        return 0;
-    };
-    if !matches!(&saves.selected, Some((active, _)) if *active == id) {
-        return 0;
-    }
-    saves.selected = None;
-    1
+    Ok(slot)
 }
 
 pub(crate) fn load(id: u32) -> i8 {
@@ -184,14 +188,15 @@ fn read_saved_objects(id: u32) -> Result<()> {
             .is_none(),
         "unload the already prepared save before opening another world"
     );
-    let saves = SAVES
+    let name = SAVES
         .lock()
-        .map_err(|_| anyhow!("save lock was poisoned"))?;
-    let (_, slot) = saves
-        .selected
-        .as_ref()
-        .filter(|(active, _)| *active == id)
-        .context("invalid selected save handle")?;
+        .map_err(|_| anyhow!("save lock was poisoned"))?
+        .names
+        .get(&id)
+        .cloned()
+        .context("invalid save handle")?;
+    let indexed = index(&name)?;
+    let slot = &indexed;
     let household = slot
         .active_household()
         .context("read active household metadata")?;
@@ -264,8 +269,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
     }
     {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
-        // The stream and mount retain their data throughout managed reentry.
-        drop(saves);
+        // Neither the slot registry nor a world lock is held across managed reentry.
         let status = save_stream_bridge::read_objects(
             &stream,
             native_reader.as_ref().map(|world| &world.reader),
@@ -298,6 +302,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
                     ));
                 }
                 return Err(error);
+                SAVES.lock().unwrap_or_else(PoisonError::into_inner).current = Some(name);
             }
             let _ = writeln!(
                 io::stdout().lock(),
