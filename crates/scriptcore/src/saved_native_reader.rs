@@ -4001,6 +4001,11 @@ pub(crate) fn set_sound_property(target: u32, key: u32, value: f32) -> i8 {
     1
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn enable_sound_group(group: u32, enable: bool) {
+    with_sounds(|sounds| sounds.enable_group(group, enable));
+}
+
 /// `Audio_PauseGroupImpl`: add or take away one pause of a mix group.
 #[cfg(native_stubs)]
 pub(crate) fn pause_sound_group(group: u32, pause: bool) {

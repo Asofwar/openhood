@@ -319,6 +319,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.Audio", "Audio_EnableGroupImpl") => (Void, &[Scalar("u32"), Scalar("i32")], "crate::saved_native_reader::enable_sound_group(_arg0,(_arg1 as u8)!=0)"),
             ("ScriptCore.Audio", "Audio_PlayObjectGetSoundImpl") => (Scalar("u32"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::start_target_sound(_arg0,Some(_arg1),\"obj_get\",0,\"Audio_PlayObjectGetSoundImpl\")"),
             ("ScriptCore.Audio", "Audio_PlayObjectPutSoundImpl") => (Scalar("u32"), &[Scalar("u64"), Scalar("u64")], "crate::saved_native_reader::start_target_sound(_arg0,Some(_arg1),\"obj_put\",0,\"Audio_PlayObjectPutSoundImpl\")"),
             ("ScriptCore.DeviceConfig", "DeviceConfig_EnableRegistryTelemetry") => (Void, &[Scalar("i32")], "crate::device_config::profile::telemetry::set(_arg0)"),

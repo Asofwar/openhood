@@ -50,6 +50,7 @@ pub(crate) struct Resident {
 }
 
 struct Samples {
+    looped: bool,
     clips: Vec<ResidentPcm>,
     deck: Mutex<Deck>,
     /// Mix groups whose gain, pause and stop reach the event's voices.
@@ -157,6 +158,9 @@ impl Resident {
         handle: u32,
     ) {
         sounds.limit_voices(owner, handle, self.polyphony);
+        if self.playlist || self.samples.looped {
+            sounds.set_continuing(owner, handle);
+        }
         if self.playlist {
             sounds.set_playlist(owner, handle);
         }
@@ -665,6 +669,7 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
     }
     Ok(Source::Resident(Resident {
         samples: Arc::new(Samples {
+            looped: tuning.out_of_range.unwrap_or(false),
             deck: Mutex::new(Deck::new(clips.len(), descriptor.instance)),
             clips,
             groups: tuning.groups.clone().unwrap_or_default(),
