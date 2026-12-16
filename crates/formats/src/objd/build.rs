@@ -10,6 +10,23 @@ pub const WATER: u32 = 0x060b_390c;
 pub const FIREPLACE: u32 = 0x04f3_cc01;
 pub const PAINT: u32 = catalog_wall::TERRAIN_BRUSH_TYPE;
 
+/// The room plan is an XML link in the OBJD table. Do not confuse it
+/// with the OBJK, thumbnail, or the preview bounds added in version 31.
+pub fn blueprint(data: &[u8]) -> Result<Option<oh_dbpf::Tgi>, Error> {
+    let (version, _, keys) = super::keyed(data, false)?;
+    if version < 29 || super::catalog_entry(data)?.build_categories & (1 << 28) == 0 {
+        return Ok(None);
+    }
+    let mut links = keys
+        .into_iter()
+        .filter(|k| k.type_id == types::XML && k.instance != 0);
+    let first = links.next();
+    if links.next().is_some() {
+        return Err(Error::Invalid("ambiguous blueprint"));
+    }
+    Ok(first)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TerrainBrush {
     pub operations: [u32; 2],

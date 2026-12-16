@@ -142,6 +142,16 @@ fn transfer<'a>(
     rows: impl ExactSizeIterator<Item = (&'a Product, Option<u32>)>,
     entry: &'static str,
 ) -> *mut c_void {
+    transfer_to(rows, entry, |words| {
+        crate::slots::allocate_words(words).ok()
+    })
+}
+
+fn transfer_to<'a>(
+    rows: impl ExactSizeIterator<Item = (&'a Product, Option<u32>)>,
+    entry: &'static str,
+    allocate: impl FnOnce(&[u32]) -> Option<*mut c_void>,
+) -> *mut c_void {
     let Ok(mut products) = PRODUCTS.lock() else {
         record_unimplemented(entry);
         return ptr::null_mut();
@@ -159,7 +169,7 @@ fn transfer<'a>(
             words.push(id);
         }
     }
-    crate::slots::allocate_words(&words).unwrap_or_else(|_| {
+    allocate(&words).unwrap_or_else(|| {
         products.live.retain(|h, _| (*h & 0x00ff_ffff) <= first);
         record_unimplemented(entry);
         ptr::null_mut()
@@ -367,6 +377,12 @@ pub(crate) fn collection_tool(key: Tgi) -> Option<u32> {
     })
 }
 
+pub(crate) fn blueprint_key(key: Tgi) -> Option<Tgi> {
+    let product = super::resolve(key).ok()??;
+    let data = resources::read_installed_resource(product.key).ok()?;
+    objd::build::blueprint(&data).ok()?
+}
+
 pub(crate) fn tool_default(id: u32) -> Option<Tgi> {
     let item = match id {
         1 | 2 => surfaces()?
@@ -417,14 +433,23 @@ fn collection_product(key: Tgi) -> Option<&'static Product> {
 
 /// Unlike a category query the script already chose the display order.
 pub(crate) fn collection(items: &[(Tgi, u32)]) -> *mut c_void {
+    collection_for(items, false)
+}
+
+pub(crate) fn collection_for(items: &[(Tgi, u32)], variant: bool) -> *mut c_void {
     let rows: Vec<_> = items
         .iter()
         .filter_map(|&(key, preset)| Some((collection_product(key)?, Some(preset))))
         .collect();
-    transfer(
-        rows.into_iter(),
-        "UserToolUtils_GetCollectionPresetListImpl",
-    )
+    let entry = "UserToolUtils_GetCollectionPresetListImpl";
+    if variant {
+        transfer_to(rows.into_iter(), entry, |words| {
+            let result = crate::native::variant::words(words);
+            (!result.is_null()).then_some(result)
+        })
+    } else {
+        transfer(rows.into_iter(), entry)
+    }
 }
 
 pub(super) fn lookup(category: u32, key: Tgi) -> Option<Product> {

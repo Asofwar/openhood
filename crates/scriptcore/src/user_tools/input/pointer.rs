@@ -268,6 +268,24 @@ impl Action {
     }
 
     fn eyedropper(&self) {
+        if let Some(hit) = self
+            .hit
+            .filter(|hit| matches!(hit.kind, kind::FLOOR | kind::WALL))
+        {
+            let (kind, tool) = if hit.kind == kind::WALL {
+                (3, 1)
+            } else {
+                (2, 2)
+            };
+            if let Some((product, preset, text)) = crate::design::swap::pick(kind, hit.point) {
+                let keys = [product, preset, EMPTY];
+                events::eyedropper(tool, keys, text.as_deref());
+                if same(&self.choice, |_| ()).is_some() {
+                    super::set(tool as i32, keys, text, 1);
+                }
+            }
+            return;
+        }
         let Some(item) = self.hit.and_then(Hit::object) else {
             return;
         };
@@ -282,7 +300,7 @@ impl Action {
             return;
         };
         let keys = [product, item.preset.unwrap_or(EMPTY), EMPTY];
-        events::eyedropper(id, keys);
+        events::eyedropper(id, keys, None);
         // ScriptCore may have started the new tool synchronously.
         if same(&self.choice, |_| ()).is_some() {
             super::set(id as i32, keys, None, 1);

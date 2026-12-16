@@ -31,6 +31,22 @@ pub(crate) fn register(token: *mut c_void) {
     }
 }
 
+/// # Safety
+/// `callback` is null or the borrowed IUnknown of a managed System.Delegate.
+/// The bridge resolves the temporary token synchronously and roots the
+/// delegate itself. Raw interface ownership remains with the caller.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn register_interface(callback: *mut c_void) {
+    // SAFETY: guaranteed by the original P/Invoke signature.
+    let Some(token) = (unsafe { crate::native::delegate::Token::borrow(callback) }) else {
+        crate::saved_native_reader::record_unimplemented(
+            "UserToolUtils_SetBuildBuyGenericCallbackImpl",
+        );
+        return;
+    };
+    register(token.get() as *mut c_void);
+}
+
 pub(crate) fn notify(kind: u32, tool: u32, product: u32) {
     if let Some((_, notify, _)) = SINKS.get() {
         notify(kind, tool, product);
@@ -50,9 +66,19 @@ pub(super) fn pickup(id: u64, created: bool, key: Tgi) {
     }
 }
 
-pub(super) fn eyedropper(tool: u32, keys: [Tgi; 3]) {
+pub(super) fn eyedropper(tool: u32, keys: [Tgi; 3], xml: Option<&[u16]>) {
     if let Some((_, _, callback)) = SINKS.get() {
-        let bytes = keys.map(|key| crate::resources::managed_key_bytes(Some(key)));
-        callback(65, 0, u64::from(tool), bytes.as_ptr().cast());
+        let mut bytes = Vec::with_capacity(52);
+        for key in keys {
+            bytes.extend(crate::resources::managed_key_bytes(Some(key)));
+        }
+        let units = xml
+            .and_then(|text| i32::try_from(text.len()).ok())
+            .unwrap_or(-1);
+        bytes.extend(units.to_le_bytes());
+        if let Some(text) = xml.filter(|_| units > 0) {
+            bytes.extend(text.iter().flat_map(|unit| unit.to_le_bytes()));
+        }
+        callback(65, 0, u64::from(tool), bytes.as_ptr());
     }
 }

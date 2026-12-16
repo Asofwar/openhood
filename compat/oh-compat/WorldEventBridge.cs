@@ -135,10 +135,12 @@ namespace OpenHood.Compat
                         Type key = parameters[id == 32 ? 2 : 1].ParameterType;
                         if (key.FullName != "Sims3.SimIFace.ResourceKey" || Marshal.SizeOf(key) != 16) return 0;
                         object first = Marshal.PtrToStructure(keys, key);
+                        int units = id == 65 ? Marshal.ReadInt32(keys, 48) : -1;
                         args = id == 32
                             ? new object[] { target, (uint)argument, first }
                             : new object[] { (int)argument, first, Marshal.PtrToStructure(IntPtr.Add(keys, 16), key),
-                                Marshal.PtrToStructure(IntPtr.Add(keys, 32), key), null };
+                                Marshal.PtrToStructure(IntPtr.Add(keys, 32), key),
+                                units < 0 ? null : Marshal.PtrToStringUni(IntPtr.Add(keys, 52), units) };
                         break;
                     case 35: case 41: case 42:
                         args = new object[] { target, (uint)argument }; break;

@@ -1,6 +1,8 @@
 //! Build/buy collections from the mounted catalog and writable content layer.
 //! See docs/scriptcore/UserToolCollections.md.
 
+pub(crate) mod raw;
+
 use super::{
     disk,
     source::{overlay, Reader},
