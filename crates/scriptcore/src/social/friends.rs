@@ -117,6 +117,9 @@ impl Snapshot {
             me.friends_changed = true;
         }
         me.friend_order = None;
+        if matches!(action, Action::Block | Action::Remove) {
+            self.hide_requests(user, id);
+        }
     }
 }
 pub(crate) fn has() -> i8 {

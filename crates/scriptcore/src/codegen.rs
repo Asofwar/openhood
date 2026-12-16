@@ -175,6 +175,30 @@ impl ValidatedImport {
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
                     | (
                         "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetWallPostAuthor"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetWallPostText"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetSystemWallPostAuthor"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetSystemWallPostText"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetCommentAuthor"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
+                        "SocialFeaturesHost_GetCommentText"
+                    )
+                    | (
+                        "ScriptCore.SocialFeatures",
                         "SocialFeaturesHost_GetRankMessageKey"
                     )
                     | (
@@ -496,6 +520,53 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfWallPosts") => (Scalar("u32"), &[Scalar("i64")], "crate::social::wall::count(_arg0,false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfSystemWallPosts") => (Scalar("u32"), &[Scalar("i64")], "crate::social::wall::count(_arg0,true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostXroadsID") => (Scalar("i64"), &[Scalar("i64"), Scalar("u32")], "crate::social::wall::at(_arg0,_arg1,false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetSystemWallPostXroadsID") => (Scalar("i64"), &[Scalar("i64"), Scalar("u32")], "crate::social::wall::at(_arg0,_arg1,true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetCommentXroadsID") => (Scalar("i64"), &[Scalar("i64"), Scalar("i64"), Scalar("u32")], "crate::social::wall::comment_at(_arg0,_arg1,_arg2)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostImage") => (AbiKind::Aggregate(16), &[Scalar("i64"), Scalar("i64")], "NativeAggregate16(crate::social::wall::image(_arg0,crate::social::wall::Target::Post(_arg1),false))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostIsPostToMyWall") => (Scalar("i8"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::to_me(_arg0,_arg1)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostPassportBroadcast") => (Scalar("i8"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::broadcast(_arg0,_arg1)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWall") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::social::wall::fetch(_arg0,_arg1,_arg2,Some(_arg3),_arg4)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetSystemPostsWall") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32"), Scalar("u32"), Scalar("u32")], "crate::social::wall::fetch(_arg0,_arg1,_arg2,None,_arg3)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostComments") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64"), Scalar("u32")], "crate::social::wall::comments(_arg0,_arg1,_arg2)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfComments") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::number(_arg0,crate::social::wall::Target::Post(_arg1),crate::social::wall::Field::Comments)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SendPost") => (Scalar("u32"), &[Scalar("i64"), AbiKind::WideString], "crate::social::wall::send(_arg0,None,unsafe { crate::native::read_string(_arg1, usize::MAX) },None)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SendPostImage") => (Scalar("u32"), &[Scalar("i64"), AbiKind::WideString, AbiKind::Aggregate(16)], "crate::social::wall::send(_arg0,None,unsafe { crate::native::read_string(_arg1, usize::MAX) },Some(_arg2.0))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_SendComment") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64"), AbiKind::WideString], "crate::social::wall::send(_arg0,Some(_arg1),unsafe { crate::native::read_string(_arg2, usize::MAX) },None)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_DeletePost") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::remove(_arg0,crate::social::wall::Target::Post(_arg1))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_DeleteComment") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64"), Scalar("i64")], "crate::social::wall::remove(_arg0,crate::social::wall::Target::Comment(_arg1,_arg2))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_HidePost") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::hide(_arg0,_arg1)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FlagPost") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64"), Scalar("u32")], "crate::social::wall::flag(_arg0,_arg1,None,_arg2)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_FlagComment") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64"), Scalar("i64"), Scalar("u32")], "crate::social::wall::flag(_arg0,_arg1,Some(_arg2),_arg3)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_PostToSocial") => (Scalar("u32"), &[Scalar("i64"), Scalar("u32")], "crate::social::wall::share(_arg0,_arg1)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostAuthor") => (Pointer, &[Scalar("i64"), Scalar("i64")], "crate::social::wall::text(_arg0,crate::social::wall::Target::Post(_arg1),true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostAuthorImage") => (AbiKind::Aggregate(16), &[Scalar("i64"), Scalar("i64")], "NativeAggregate16(crate::social::wall::image(_arg0,crate::social::wall::Target::Post(_arg1),true))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostNucleusID") => (Scalar("i64"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::author(_arg0,crate::social::wall::Target::Post(_arg1))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostText") => (Pointer, &[Scalar("i64"), Scalar("i64")], "crate::social::wall::text(_arg0,crate::social::wall::Target::Post(_arg1),false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostUserLiked") => (Scalar("i8"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::liked(_arg0,crate::social::wall::Target::Post(_arg1))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_LikePost") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::like(_arg0,crate::social::wall::Target::Post(_arg1))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfLikes") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::number(_arg0,crate::social::wall::Target::Post(_arg1),crate::social::wall::Field::Likes)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostTime") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::number(_arg0,crate::social::wall::Target::Post(_arg1),crate::social::wall::Field::Time)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallPostType") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::number(_arg0,crate::social::wall::Target::Post(_arg1),crate::social::wall::Field::Kind)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetSystemWallPostAuthor") => (Pointer, &[Scalar("i64"), Scalar("i64")], "crate::social::wall::text(_arg0,crate::social::wall::Target::System(_arg1),true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetSystemWallPostAuthorImage") => (AbiKind::Aggregate(16), &[Scalar("i64"), Scalar("i64")], "NativeAggregate16(crate::social::wall::image(_arg0,crate::social::wall::Target::System(_arg1),true))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetSystemWallPostNucleusID") => (Scalar("i64"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::author(_arg0,crate::social::wall::Target::System(_arg1))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetSystemWallPostText") => (Pointer, &[Scalar("i64"), Scalar("i64")], "crate::social::wall::text(_arg0,crate::social::wall::Target::System(_arg1),false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetSystemWallPostUserLiked") => (Scalar("i8"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::liked(_arg0,crate::social::wall::Target::System(_arg1))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_LikeSystemPost") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::like(_arg0,crate::social::wall::Target::System(_arg1))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfSystemPostLikes") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::number(_arg0,crate::social::wall::Target::System(_arg1),crate::social::wall::Field::Likes)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetSystemWallPostTime") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::number(_arg0,crate::social::wall::Target::System(_arg1),crate::social::wall::Field::Time)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetSystemWallPostType") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64")], "crate::social::wall::number(_arg0,crate::social::wall::Target::System(_arg1),crate::social::wall::Field::Kind)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetCommentAuthor") => (Pointer, &[Scalar("i64"), Scalar("i64"), Scalar("i64")], "crate::social::wall::text(_arg0,crate::social::wall::Target::Comment(_arg1,_arg2),true)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetCommentAuthorImage") => (AbiKind::Aggregate(16), &[Scalar("i64"), Scalar("i64"), Scalar("i64")], "NativeAggregate16(crate::social::wall::image(_arg0,crate::social::wall::Target::Comment(_arg1,_arg2),true))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetCommentNucleusID") => (Scalar("i64"), &[Scalar("i64"), Scalar("i64"), Scalar("i64")], "crate::social::wall::author(_arg0,crate::social::wall::Target::Comment(_arg1,_arg2))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetCommentText") => (Pointer, &[Scalar("i64"), Scalar("i64"), Scalar("i64")], "crate::social::wall::text(_arg0,crate::social::wall::Target::Comment(_arg1,_arg2),false)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetCommentUserLiked") => (Scalar("i8"), &[Scalar("i64"), Scalar("i64"), Scalar("i64")], "crate::social::wall::liked(_arg0,crate::social::wall::Target::Comment(_arg1,_arg2))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_LikeComment") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64"), Scalar("i64")], "crate::social::wall::like(_arg0,crate::social::wall::Target::Comment(_arg1,_arg2))"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetNumberOfCommentLikes") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64"), Scalar("i64")], "crate::social::wall::number(_arg0,crate::social::wall::Target::Comment(_arg1,_arg2),crate::social::wall::Field::Likes)"),
+            ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetWallCommentTime") => (Scalar("u32"), &[Scalar("i64"), Scalar("i64"), Scalar("i64")], "crate::social::wall::number(_arg0,crate::social::wall::Target::Comment(_arg1,_arg2),crate::social::wall::Field::Time)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetRankCode") => (Scalar("i64"), &[Scalar("i64")], "crate::social::badges::rank_code(_arg0)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetRankPoints") => (Scalar("u32"), &[Scalar("i64")], "crate::social::badges::rank_points(_arg0)"),
             ("ScriptCore.SocialFeatures", "SocialFeaturesHost_GetRankMessageKey") => (Pointer, &[Scalar("i64")], "crate::social::badges::rank_text(_arg0,true)"),

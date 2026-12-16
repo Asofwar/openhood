@@ -2,6 +2,7 @@
 //! No endpoint, credentials or account data are kept on disk by this module.
 pub(crate) mod badges;
 pub(crate) mod friends;
+pub(crate) mod wall;
 use crate::online::{self, events};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -115,6 +116,8 @@ struct Profile {
     friends_loaded: bool,
     fetching_friends: bool,
     friend_order: Option<friends::Order>,
+    wall: wall::Wall,
+    system_wall: wall::Wall,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -123,6 +126,7 @@ struct Snapshot {
     profiles: BTreeMap<i64, Profile>,
     products: BTreeMap<u32, Product>,
     server_time: [u32; 5],
+    invite_minutes: Option<i64>,
     listings: badges::Listings,
     search: Vec<friends::ResultRow>,
     search_count: Option<u32>,
@@ -167,9 +171,10 @@ pub unsafe extern "system" fn oh_social_snapshot_v1(bytes: *const u8, len: usize
         return 1;
     }
     // SAFETY: the input is borrowed for decoding, never retained.
-    let Some(snapshot) = (unsafe { online::read_report::<Snapshot>(bytes, len) }) else {
+    let Some(mut snapshot) = (unsafe { online::read_report::<Snapshot>(bytes, len) }) else {
         return 0;
     };
+    snapshot.normalize_walls();
     *lock() = snapshot;
     1
 }
