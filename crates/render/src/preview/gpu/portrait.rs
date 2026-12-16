@@ -94,7 +94,7 @@ impl PortraitProgram {
                         return None;
                     }
                     let dst = result.constants.get_mut(index)?;
-                    for (value, bits) in dst.iter_mut().zip(inputs[4..].chunks_exact(4)) {
+                    for (value, bits) in dst.iter_mut().zip(inputs[4..].as_chunks::<4>().0) {
                         *value = f32::from_bits(word(bits)?);
                         if !value.is_finite() {
                             return None;
@@ -117,7 +117,7 @@ impl PortraitProgram {
             }
             let op = result.ops.get_mut(result.header[0] as usize)?;
             op[0] = code;
-            for (dst, bytes) in op[1..].iter_mut().zip(inputs.chunks_exact(4)) {
+            for (dst, bytes) in op[1..].iter_mut().zip(inputs.as_chunks::<4>().0) {
                 *dst = word(bytes)?;
             }
             match register(op[1]) {

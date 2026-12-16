@@ -36,7 +36,7 @@ type Readback = Arc<OnceLock<Result<Hits>>>;
 /// Bounds of fragments passing both alpha and depth tests, in screen bytes.
 fn coverage_bounds(bytes: &[u8]) -> Hits {
     let mut bounds = std::collections::BTreeMap::<u32, [u8; 4]>::new();
-    for (index, pixel) in bytes.chunks_exact(16).enumerate() {
+    for (index, pixel) in bytes.as_chunks::<16>().0.iter().enumerate() {
         let id = u32::from_ne_bytes([pixel[12], pixel[13], pixel[14], pixel[15]]);
         if id == 0 {
             continue;

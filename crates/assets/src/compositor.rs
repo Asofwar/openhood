@@ -318,15 +318,15 @@ fn byte(step: &Step, property: u32) -> Option<u8> {
 }
 
 fn vector(step: &Step, property: u32) -> Option<[f32; 4]> {
-    let (components, remainder) = parameter(step, property)?.as_chunks::<4>();
-    if !remainder.is_empty() {
+    let bytes = parameter(step, property)?;
+    if bytes.len() != 16 {
         return None;
     }
-    Some(
-        <[[u8; 4]; 4]>::try_from(components)
-            .ok()?
-            .map(f32::from_le_bytes),
-    )
+    let mut values = [0.; 4];
+    for (value, chunk) in values.iter_mut().zip(bytes.chunks_exact(4)) {
+        *value = f32::from_le_bytes(chunk.try_into().ok()?);
+    }
+    Some(values)
 }
 
 fn normalize(byte: u8) -> f32 {
@@ -401,7 +401,7 @@ impl<'a> Area<'a> {
             "unsupported TXTC write or blend mode"
         );
         let [width, height] = target.size.map(|size| size as usize);
-        for (index, pixel) in target.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        for (index, pixel) in target.data.chunks_exact_mut(4).enumerate() {
             let Some(uv) = self.uv([
                 ((index % width) as f32 + 0.5) / width as f32,
                 ((index / width) as f32 + 0.5) / height as f32,
@@ -409,7 +409,7 @@ impl<'a> Area<'a> {
                 continue;
             };
             let source = evaluate(uv);
-            let old = pixel.map(normalize);
+            let old = [pixel[0], pixel[1], pixel[2], pixel[3]].map(normalize);
             for (channel, value) in pixel
                 .iter_mut()
                 .enumerate()
