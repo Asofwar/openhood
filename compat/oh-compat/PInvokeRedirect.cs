@@ -930,6 +930,25 @@ namespace OpenHood.Compat
                 AdoptArrayOutputs(method, arrays, "AdoptRoadValues");
                 return;
             }
+            if (import.EntryPoint == "World_FindPlacesOnShoreline")
+            {
+                var parameters = method.Parameters;
+                if (!method.IsStatic || method.ReturnType.MetadataType != MetadataType.Boolean
+                    || parameters.Count != 6 || parameters[0].ParameterType.MetadataType != MetadataType.UInt64
+                    || parameters[1].ParameterType.FullName != "Sims3.SimIFace.Vector3&"
+                    || parameters[2].ParameterType.MetadataType != MetadataType.UInt32 || parameters[3].ParameterType.MetadataType != MetadataType.Boolean)
+                    throw new InvalidOperationException("Unexpected ABI for " + method.FullName + ".");
+                var arrays = parameters.Skip(4).ToArray();
+                foreach (var result in arrays)
+                {
+                    var shape = result.MarshalInfo as SafeArrayMarshalInfo;
+                    if (result.ParameterType.FullName != "System.Single[]&"
+                        || shape == null || shape.ElementType != VariantType.R4)
+                        throw new InvalidOperationException("Unexpected result for " + method.FullName + ".");
+                }
+                AdoptArrayOutputs(method, arrays, "AdoptRoadValues");
+                return;
+            }
             if (import.EntryPoint == "World_FindPlacesOnRoad")
             {
                 var parameters = method.Parameters;

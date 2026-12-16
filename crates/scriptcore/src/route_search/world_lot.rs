@@ -503,6 +503,16 @@ impl LotView {
         self.floor_in_sectors(tile, level, 15)
     }
 
+    /// Elevated bank placement checks occupancy before looking at surface patterns.
+    pub(super) fn shore_floor(&self, tile: [i32; 2], level: i32) -> Result<bool, Unsupported> {
+        let Some(layer) = self.layer(level) else {
+            return Ok(false);
+        };
+        let mask = lot::floors::FloorMask::parse(self.mask.as_deref().ok_or(Unsupported)?)
+            .map_err(|_| Unsupported)?;
+        Ok(mask.sectors(tile, layer).unwrap_or(0) & 15 != 0)
+    }
+
     /// The floor query accepts a mask of sectors. Vertical shelter checks
     /// ask for one, whereas the level search asks for the whole cell.
     pub(crate) fn floor_in_sectors(

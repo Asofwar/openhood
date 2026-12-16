@@ -10,7 +10,12 @@ use crate::{
 };
 use std::ffi::c_void;
 
-fn gather(id: u64, start: [f32; 3], count: u32) -> Result<Vec<RoadPlace>, Unsupported> {
+fn gather(
+    id: u64,
+    start: [f32; 3],
+    count: u32,
+    raised: Option<bool>,
+) -> Result<Vec<RoadPlace>, Unsupported> {
     let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
     let readers = READERS.lock().map_err(|_| Unsupported)?;
     let Some(reader) = readers.active.as_ref() else {
@@ -36,9 +41,22 @@ fn gather(id: u64, start: [f32; 3], count: u32) -> Result<Vec<RoadPlace>, Unsupp
     )
     .ok_or(Unsupported)?;
     world.world_failure()?;
-    let results = world.disembark(start, count, |pose| {
-        placement_pqi::place(reader, package, subject, 0, &[], pose)
-    })?;
+    let results = if let Some(raised) = raised {
+        let Some(pose) = reader.world.current_rigid_transform(id) else {
+            return Ok(Vec::new());
+        };
+        world.shore_places(
+            pose.position,
+            start,
+            count,
+            raised,
+            super::steering_flags(id)?,
+        )?
+    } else {
+        world.disembark(start, count, |pose| {
+            placement_pqi::place(reader, package, subject, 0, &[], pose)
+        })?
+    };
     world.world_failure()?;
     Ok(results)
 }
@@ -48,14 +66,19 @@ pub(crate) unsafe fn arrays(
     id: u64,
     start: *const c_void,
     count: u32,
+    raised: Option<bool>,
     positions: *mut c_void,
     rotations: *mut c_void,
 ) -> i8 {
-    let entry = "World_FindPlacesToDisembarkOnShoreline";
+    let entry = if raised.is_some() {
+        "World_FindPlacesOnShoreline"
+    } else {
+        "World_FindPlacesToDisembarkOnShoreline"
+    };
     let Some(start) = (unsafe { placement_pqi::vector::<3>(start) }) else {
         return 0;
     };
-    let places = match gather(id, start, count) {
+    let places = match gather(id, start, count, raised) {
         Ok(p) if p.is_empty() => return 0,
         Ok(p) => p,
         Err(_) => {

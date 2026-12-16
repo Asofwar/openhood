@@ -6,6 +6,9 @@ use super::{
     Unsupported,
 };
 
+mod places;
+
+#[derive(Clone, Copy)]
 enum Water<'a> {
     Ocean(f32),
     Pond(usize),
@@ -27,8 +30,25 @@ fn tile(p: LotPoint) -> [i32; 2] {
     [p.x, p.z].map(|v| i32::from(v as i32 as i8))
 }
 
+fn reach(flags: u32) -> Result<f32, Unsupported> {
+    let animal = !oh_formats::species_definitions::is_human(flags);
+    let mut reach = 1.75;
+    if animal {
+        if let Some([_, back, _]) =
+            crate::resources::steering_dimensions(flags).map_err(|_| Unsupported)?
+        {
+            reach = back * if flags & 0xcf00 == 0x200 { 0.6 } else { 0.3 };
+        }
+    }
+    Ok(reach)
+}
+
 impl SavedSearchWorld<'_> {
-    fn selected_water(&self, at @ [x, _, z]: [f32; 3]) -> Result<Option<Water<'_>>, Unsupported> {
+    fn selected_water(
+        &self,
+        at @ [x, _, z]: [f32; 3],
+        include_sea: bool,
+    ) -> Result<Option<Water<'_>>, Unsupported> {
         let level = self.sea_level.unwrap_or(-100.);
         if self.ground_sample([x, z], 0, true, false, false)? <= level
             && self.lot_containing(x, z)?.is_none()
@@ -42,7 +62,9 @@ impl SavedSearchWorld<'_> {
             return Ok(None);
         };
         let p = lot.local(at);
-        if flooded(lot, p)? {
+        if flooded(lot, p)?
+            || include_sea && self.ground_sample([p.x, p.z], 0, true, false, false)? < level
+        {
             return Ok(Some(Water::Lot(lot)));
         }
         let base = lot.floor_level(p)?;
@@ -57,16 +79,8 @@ impl SavedSearchWorld<'_> {
         to: [f32; 3],
         flags: u32,
     ) -> Result<bool, Unsupported> {
-        let animal = !oh_formats::species_definitions::is_human(flags);
-        let mut reach = 1.75;
-        if animal {
-            if let Some([_, back, _]) =
-                crate::resources::steering_dimensions(flags).map_err(|_| Unsupported)?
-            {
-                reach = back * if flags & 0xcf00 == 0x200 { 0.6 } else { 0.3 };
-            }
-        }
-        let Some(target) = self.selected_water(to)? else {
+        let reach = reach(flags)?;
+        let Some(target) = self.selected_water(to, false)? else {
             return Ok(false);
         };
         let [x, y, z] = from;

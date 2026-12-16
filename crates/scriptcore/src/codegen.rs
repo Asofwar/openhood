@@ -173,6 +173,7 @@ impl ValidatedImport {
             && matches!(
                 (self.row.class.as_str(), self.row.entry_point.as_str()),
                 ("ScriptCore.VideoRecorder", "VideoRecorder_GetSettings")
+                    | ("ScriptCore.World", "World_FindPlacesOnShoreline")
                     | ("ScriptCore.VisualEffect", "Swarm_SetFloatParams")
                     | ("ScriptCore.VisualEffect", "Swarm_SetIntParams")
                     | (
@@ -749,6 +750,7 @@ fn native_forwarder(
     }
     let (required_result, required_args, body): (AbiKind, &[AbiKind], _) =
         match (row.class.as_str(), row.entry_point.as_str()) {
+            ("ScriptCore.World", "World_FindPlacesOnShoreline") => (Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Scalar("i8"), Pointer, Pointer], "unsafe { crate::saved_native_reader::shore_places::arrays(_arg0, _arg1, _arg2, Some(_arg3 != 0), _arg4, _arg5) }"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateHouseholdThumbnail") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "crate::thumbnail_manager::snapshots::household(_arg0,_arg1,_arg2,_arg3)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateLotThumbnails") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Pointer], "crate::thumbnail_manager::snapshots::lots(_arg0,_arg1,_arg2,None,_arg3)"),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_GenerateLotThumbnailsForGroup") => (Void, &[Scalar("u64"), Scalar("u64"), Scalar("u32"), Scalar("u32"), Pointer], "crate::thumbnail_manager::snapshots::lots(_arg0,_arg1,_arg2,Some(_arg3),_arg4)"),
@@ -934,7 +936,7 @@ fn native_forwarder(
             ("ScriptCore.Simulator", "Simulator_GetSimulationObjectNameImpl") => (Pointer, &[AbiKind::Aggregate(16)], "crate::resources::name_map::simulation_name(_arg0.0)"),
             ("ScriptCore.VisualEffect", "Swarm_SetNeverHide") => (Void, &[Scalar("u64"), Scalar("i32")], "crate::saved_native_reader::swarm::set_never_hide(_arg0, _arg1 as u8 != 0);"),
             ("ScriptCore.CASUtils", "CASUtils_SetBodyShapeInGameObjectImpl") => (Void, &[Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("f32"), Scalar("u64"), Pointer], "crate::saved_native_reader::component_queries::outfit::shape(_arg4, [_arg0, _arg1, _arg2, _arg3]);"),
-            ("ScriptCore.World", "World_FindPlacesToDisembarkOnShoreline") => (Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Pointer, Pointer], "unsafe { crate::saved_native_reader::shore_places::arrays(_arg0, _arg1, _arg2, _arg3, _arg4) }"),
+            ("ScriptCore.World", "World_FindPlacesToDisembarkOnShoreline") => (Scalar("i8"), &[Scalar("u64"), Pointer, Scalar("u32"), Pointer, Pointer], "unsafe { crate::saved_native_reader::shore_places::arrays(_arg0, _arg1, _arg2, None, _arg3, _arg4) }"),
             ("ScriptCore.World", "World_IsSimNearShoreline") => (Scalar("i8"), &[Scalar("u64"), Pointer], "unsafe { crate::native::near_shore(_arg0, _arg1) }"),
             ("ScriptCore.World", "World_IsSimOnHill") => (Scalar("i8"), &[Scalar("u64")], "i8::from(crate::saved_native_reader::lot_queries::on_hill(_arg0))"),
             ("ScriptCore.World", "World_IsSimRoutableImpl") => (Scalar("i8"), &[Scalar("f32"), Scalar("f32")], "i8::from(crate::saved_native_reader::lot_queries::sim_routable(_arg0, _arg1))"),
