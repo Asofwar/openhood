@@ -23,6 +23,31 @@ fn water_only(mask: u64) -> bool {
     mask != 0 && mask & 0xffff_f020_3fff_f87f == 0
 }
 
+/// The cause of a refused segment query, for diagnostics.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SegmentRefusal {
+    /// An end point is not finite.
+    NonFinite,
+    /// The shapes of this owner were invalidated and not registered again.
+    UnknownOwner(u64),
+    /// The ground height for the sea test failed at this point.
+    Height(Point),
+    /// No cause was identified.
+    Other,
+}
+
+impl std::fmt::Display for SegmentRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFinite => f.write_str("non_finite"),
+            Self::UnknownOwner(owner) => write!(f, "stale_owner:{owner:016X}"),
+            Self::Height([x, z]) => write!(f, "height:{x},{z}"),
+            Self::Other => f.write_str("other"),
+        }
+    }
+}
+
 /// Owner of a direct shape, also used by its references.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShapeOwner {
@@ -209,14 +234,42 @@ impl WorldBlockers {
     }
 
     fn require_known(&self, follower: u64, ignored: &[u64]) -> Result<(), Unsupported> {
-        if self
-            .stale
-            .iter()
-            .any(|&id| id != follower && !ignored.contains(&id))
-        {
-            return Err(Unsupported);
+        match self.unknown_owner(follower, ignored) {
+            Some(_) => Err(Unsupported),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The lowest owner whose shapes are invalidated and not yet registered
+    /// again, other than the follower and the ignored objects.
+    fn unknown_owner(&self, follower: u64, ignored: &[u64]) -> Option<u64> {
+        self.stale
+            .iter()
+            .copied()
+            .filter(|&id| id != follower && !ignored.contains(&id))
+            .min()
+    }
+
+    /// Why [`Self::segment_blocked`] refused, given the first point whose
+    /// sea test failed, if any.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(crate) fn segment_refusal(
+        &self,
+        from: Point,
+        to: Point,
+        params: &PlanParams,
+        ignored: &[u64],
+        failed_height: Option<Point>,
+    ) -> SegmentRefusal {
+        if !from.into_iter().chain(to).all(f32::is_finite) {
+            SegmentRefusal::NonFinite
+        } else if let Some(owner) = self.unknown_owner(params.follower, ignored) {
+            SegmentRefusal::UnknownOwner(owner)
+        } else if let Some(point) = failed_height {
+            SegmentRefusal::Height(point)
+        } else {
+            SegmentRefusal::Other
+        }
     }
 
     /// Sorted, unique owners within the query radius and their source lots.

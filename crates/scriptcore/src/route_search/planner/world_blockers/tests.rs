@@ -416,3 +416,45 @@ fn changing_an_owner_retires_its_proxies_and_keeps_other_bucket_indices_valid() 
         Ok(false)
     );
 }
+
+#[test]
+fn a_refused_segment_names_its_cause() {
+    let mut world = registry(example());
+    let params = PlanParams {
+        follower: 7,
+        ..PlanParams::default()
+    };
+    let refusal = |world: &WorldBlockers, from: Point, height| {
+        world.segment_refusal(from, [256., 22.], &params, &[], height)
+    };
+    assert_eq!(
+        refusal(&world, [f32::NAN, 0.], None),
+        SegmentRefusal::NonFinite
+    );
+    world.invalidate(23, |_, _, _| {});
+    world.invalidate(17, |_, _, _| {});
+    world.invalidate(7, |_, _, _| {});
+    assert_eq!(
+        refusal(&world, [250., 22.], Some([1., 2.])),
+        SegmentRefusal::UnknownOwner(17)
+    );
+    assert_eq!(
+        world.segment_refusal([250., 22.], [256., 22.], &params, &[17], None),
+        SegmentRefusal::UnknownOwner(23)
+    );
+    world.resolved(17);
+    world.resolved(23);
+    assert_eq!(
+        refusal(&world, [250., 22.], Some([1., 2.])),
+        SegmentRefusal::Height([1., 2.])
+    );
+    assert_eq!(refusal(&world, [250., 22.], None), SegmentRefusal::Other);
+    assert_eq!(
+        SegmentRefusal::UnknownOwner(0xAB).to_string(),
+        "stale_owner:00000000000000AB"
+    );
+    assert_eq!(
+        SegmentRefusal::Height([1.5, -2.]).to_string(),
+        "height:1.5,-2"
+    );
+}
