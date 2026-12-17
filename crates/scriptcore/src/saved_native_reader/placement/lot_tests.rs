@@ -1144,67 +1144,92 @@ fn placement_pqi_distinguishes_missing_inputs_from_unsupported_constraints() {
     });
 }
 
+#[allow(unsafe_code)]
+fn standard_search(
+    call: super::super::PlacementCall,
+    ignored: *mut std::ffi::c_void,
+) -> (i8, [f32; 3]) {
+    use std::ptr::{addr_of_mut, null_mut};
+    let mut point = [-1_f32; 3];
+    let mut angle = -1_f32;
+    // SAFETY: the caller keeps the exclusion buffer alive through the call.
+    let found = unsafe {
+        super::super::find_at_depth(
+            7,
+            [1.5, 5., 0.5],
+            -1,
+            -1,
+            1,
+            0x14,
+            -1,
+            -1,
+            null_mut(),
+            ignored,
+            call,
+            addr_of_mut!(point).cast(),
+            addr_of_mut!(angle).cast(),
+            false,
+            1,
+            5.,
+        )
+    };
+    (found, point)
+}
+
+fn block_first_tile() {
+    use crate::saved_native_reader::footprints::ObjectFootprint;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let Some(ObjectFootprint::Loaded(furniture)) = reader.footprints.get_mut(&8) else {
+        unreachable!()
+    };
+    assert!(furniture.enable(3, true));
+}
+
+/// The furniture area covers the first tile unless the search excludes it.
+/// Otherwise the spiral continues at the neighbouring tile.
+const FREE: [f32; 3] = [1.5, 5., 0.5];
+const NEXT: [f32; 3] = [0.5, 5., 0.5];
+
 #[test]
 #[allow(unsafe_code)]
 fn the_standard_search_reads_its_counted_exclusions_on_a_lot() {
-    use super::super::find_good_location;
-    use crate::saved_native_reader::footprints::ObjectFootprint;
-    use std::ptr::{addr_of_mut, null_mut};
+    use super::super::PlacementCall::Standard;
+    use std::ptr::null_mut;
 
-    with_lot(|package| {
-        {
-            let mut readers = READERS.lock().unwrap();
-            let reader = readers.active.as_mut().unwrap();
-            let Some(ObjectFootprint::Loaded(furniture)) = reader.footprints.get_mut(&8) else {
-                unreachable!()
-            };
-            assert!(furniture.enable(3, true));
+    with_lot(|_| {
+        block_first_tile();
+        let counted = |ids: &[u64]| {
+            let mut bytes = (ids.len() as i32).to_ne_bytes().to_vec();
+            bytes.extend(ids.iter().flat_map(|id| id.to_ne_bytes()));
+            standard_search(Standard, bytes.as_mut_ptr().cast())
+        };
+        assert_eq!(counted(&[8]), (1, FREE));
+        assert_eq!(counted(&[]), (1, NEXT));
+        assert_eq!(standard_search(Standard, null_mut()), (1, NEXT));
+        let readers = READERS.lock().unwrap();
+        assert!(readers.active.as_ref().unwrap().unimplemented.is_empty());
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn the_original_standard_import_borrows_a_safearray_of_exclusions() {
+    use super::super::PlacementCall::StandardAutomation;
+    use crate::native::safearray;
+    use std::ptr::null_mut;
+
+    with_lot(|_| {
+        block_first_tile();
+        let array = safearray::allocate(&[8_u64]).unwrap();
+        let excluded = standard_search(StandardAutomation, array);
+        // SAFETY: the search only borrowed the descriptor.
+        unsafe {
+            assert_eq!(safearray::read::<u64>(array), Some(Some(vec![8])));
+            safearray::destroy(array);
         }
-        let search = |ignored: Option<&[u64]>| {
-            let mut buffer = ignored.map(|ids| {
-                let mut bytes = (ids.len() as i32).to_ne_bytes().to_vec();
-                bytes.extend(ids.iter().flat_map(|id| id.to_ne_bytes()));
-                bytes
-            });
-            let list = buffer
-                .as_mut()
-                .map_or(null_mut(), |bytes| bytes.as_mut_ptr().cast());
-            let mut point = [-1_f32; 3];
-            let mut angle = -1_f32;
-            // SAFETY: every buffer outlives the synchronous call.
-            let found = unsafe {
-                find_good_location(
-                    7,
-                    [1.5, 5., 0.5],
-                    -1,
-                    -1,
-                    1,
-                    0x14,
-                    -1,
-                    -1,
-                    null_mut(),
-                    list,
-                    addr_of_mut!(point).cast(),
-                    addr_of_mut!(angle).cast(),
-                    false,
-                    1,
-                    5.,
-                )
-            };
-            (found, point)
-        };
-        let expected = |ignored: Vec<u64>| {
-            let mut query = request();
-            query.start = [1.5, 5., 0.5];
-            query.lot.ignored = ignored;
-            mounted::find(query, Some(package), |_, _| Ok(true))
-                .unwrap()
-                .unwrap()
-                .0
-        };
-        assert_eq!(search(Some(&[8])), (1, expected(vec![8])));
-        assert_eq!(search(Some(&[])), (1, expected(vec![])));
-        assert_eq!(search(None), (1, expected(vec![])));
+        assert_eq!(excluded, (1, FREE));
+        assert_eq!(standard_search(StandardAutomation, null_mut()), (1, NEXT));
         let readers = READERS.lock().unwrap();
         assert!(readers.active.as_ref().unwrap().unimplemented.is_empty());
     });

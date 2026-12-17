@@ -6549,10 +6549,21 @@ mod tests {
             {"name":"worldOnly","kind":"i8"}, {"name":"scale","kind":"i32"},
             {"name":"radius","kind":"f32"}
         ]);
-        let source = generate_stubs(&json!([declaration]).to_string())
-            .unwrap()
-            .rust_source;
-        assert!(source.contains("crate::saved_native_reader::placement::find_good_location("));
+        let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
+        // The original export borrows a SAFEARRAY. Mono must reach the
+        // counted-array body through its own alias.
+        assert_eq!(generated.aliases.len(), 1);
+        let source = &generated.rust_source;
+        let (original, alias) = source
+            .split_once(&format!(
+                "#[export_name = {:?}]",
+                generated.aliases[0].symbol
+            ))
+            .unwrap();
+        assert!(original.contains("PlacementCall::StandardAutomation"));
+        assert!(!original.contains("placement::find_good_location("));
+        assert!(alias.contains("crate::saved_native_reader::placement::find_good_location("));
+        assert!(!alias.contains("StandardAutomation"));
         assert!(source.contains("crate::native::vector3_argument(_arg1.0)"));
         assert!(!source.contains("record_initialization_stub"));
     }
