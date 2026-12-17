@@ -4,7 +4,7 @@
 use super::{
     ground_height, map_tag,
     offscreen_road::{blocking_follower, slope},
-    placement::{PlacementSubject, PlacementTest, Refusal, ROUTABLE},
+    placement::{refuse, PlacementSubject, PlacementTest, Refusal, ROUTABLE},
     Reader, READERS,
 };
 use crate::{
@@ -100,7 +100,12 @@ fn refusal(
         .filter(|_| object.location.is_some())
     {
         if options & LOT_CONSTRAINTS != 0 {
-            return Err(Unsupported);
+            return refuse("pqi_lot_options", || {
+                format!(
+                    "object={:016X} lot={:016X} flags={options:#x}",
+                    object.guid, lot.id
+                )
+            });
         }
         let point = lot.local(pose.position);
         let level = lot.nearest_level(point, false)?;

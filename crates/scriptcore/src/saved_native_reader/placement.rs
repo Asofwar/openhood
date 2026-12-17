@@ -36,6 +36,15 @@ const DIRECTIONS: [[i32; 2]; 8] = [
 ];
 
 pub(super) const ROUTABLE: u32 = 0x10;
+
+/// Leave an unsupported placement rule diagnosable under `OPENHOOD_QUERY_TRACE`.
+#[cfg(native_stubs)]
+pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<T, Unsupported> {
+    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        eprintln!("PLACEMENT_FAIL stage={stage} {}", detail());
+    }
+    Err(Unsupported)
+}
 const STREETS: u32 = 0x80;
 const SIDEWALKS: u32 = 0x100;
 const BRIDGES: u32 = 0x400;

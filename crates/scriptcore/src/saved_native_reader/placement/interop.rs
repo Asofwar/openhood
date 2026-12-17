@@ -179,6 +179,11 @@ pub(crate) unsafe fn find_at_depth(
     match result {
         Ok(place) => unsafe { publish(place, point, angle) },
         Err(Unsupported) => {
+            let _ = super::refuse::<()>("search", || {
+                format!(
+                    "entry={entry} object={object:016X} start={start:?} direction={direction} initial={initial} facings={facings:#x} flags={flags:#x} world_only={world_only}"
+                )
+            });
             super::super::record_unimplemented(entry);
             0
         }

@@ -4,7 +4,7 @@ use super::{
     depth,
     lot::{facings, LotSearch, Rooms},
     mounted::{angle_step, draw_facing, material, model_bounds, Request},
-    PlacementSubject, PlacementTest, Unsupported, BRIDGES, ROUTABLE, SIDEWALKS, STREETS,
+    refuse, PlacementSubject, PlacementTest, Unsupported, BRIDGES, ROUTABLE, SIDEWALKS, STREETS,
 };
 use crate::{
     route_search::{
@@ -109,7 +109,17 @@ impl Placement {
             || request.initial >= 0
             || (options.facings != 0 && options.facings & 255 == 0)
         {
-            return Err(Unsupported);
+            return refuse("lot_options", || {
+                format!(
+                    "object={:016X} lot={:016X} flags={:#x} initial={} facings={:#x} sim={}",
+                    subject.guid,
+                    lot.id,
+                    request.flags,
+                    request.initial,
+                    options.facings,
+                    subject.spatial.sim
+                )
+            });
         }
         if subject.location.is_none() {
             return Ok(None);
@@ -118,7 +128,12 @@ impl Placement {
         let center = lot.local(request.start);
         let level = lot.nearest_level(start, false)?;
         if level < 0 {
-            return Err(Unsupported);
+            return refuse("lot_level", || {
+                format!(
+                    "object={:016X} lot={:016X} level={level}",
+                    subject.guid, lot.id
+                )
+            });
         }
         let (frame, size) =
             crate::save_handles::lot_frame(package, lot.id).map_err(|_| Unsupported)?;
