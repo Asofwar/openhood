@@ -1179,6 +1179,49 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_created_object_the_world_cannot_release_is_not_reported_destroyed() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = mount([])?;
+        let catalog = Tgi {
+            type_id: oh_formats::types::OBJD,
+            group: 0,
+            instance: 0x58,
+        };
+        let created = crate::saved_native_reader::stage_object(
+            catalog,
+            None,
+            None,
+            None,
+            true,
+            oh_world::native_objects::appearance::Appearance::from_catalog(false, false),
+        )?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let world = &mut readers.active.as_mut().unwrap().world;
+            assert!(world.remove_dynamic(created.handle));
+        }
+        assert_eq!(
+            crate::saved_native_reader::destroy_dynamic(created.guid),
+            None
+        );
+        let unsupported = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .clone();
+        assert_eq!(
+            unsupported.get("Simulator_DestroyObjectImpl").copied(),
+            Some(1)
+        );
+        Ok(())
+    }
+
     #[cfg(native_stubs)]
     #[test]
     fn lot_points_turn_by_the_heading_about_the_origin() {

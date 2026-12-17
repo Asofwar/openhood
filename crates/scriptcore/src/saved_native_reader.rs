@@ -2596,12 +2596,12 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     if !reader.dynamic.contains_key(&guid) {
         return None;
     }
-    // A created object that cannot be torn down stays alive, but the
-    // failure must stop the session rather than leave a silent zombie.
+    // A created object that cannot be torn down stays alive. `None` keeps
+    // the callers' "not destroyed" contract; the record stops the session.
     let refuse = |reader: &mut Reader, error: &dyn std::fmt::Display| {
         record_unimplemented_in(reader, "Simulator_DestroyObjectImpl");
         eprintln!("Cannot destroy created object {guid:016X}: {error:#}");
-        Some(false)
+        None
     };
     let Some(handle) = reader.world.handle_for_guid(guid) else {
         return refuse(reader, &"missing world handle");
