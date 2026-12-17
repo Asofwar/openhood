@@ -137,7 +137,7 @@ pub(super) fn set_registered(reader: &mut super::Reader, guid: u64, enabled: boo
     // Carrying an object suppresses its routing outline independently of
     // the object's own registration bit.
     let mut owner = guid;
-    let mut active = enabled;
+    let mut shown = enabled;
     while let Some(parent) = reader
         .world
         .handle_for_guid(owner)
@@ -145,23 +145,22 @@ pub(super) fn set_registered(reader: &mut super::Reader, guid: u64, enabled: boo
         .and_then(|p| reader.world.get(reader.world.handle_for_guid(p.guid)?))
     {
         if parent.spatial.sim {
-            active = false;
+            shown = false;
             break;
         }
         owner = parent.guid;
     }
     let shaped = routing.has_owner(guid);
-    routing.set_footprint_registration(guid, active);
-    let enabled = active;
+    routing.set_footprint_registration(guid, shown);
     // A hidden footprint returns where its object stands now.
     match reader.world.world_pose(guid) {
-        Some(pose) if !enabled && shaped => {
+        Some(pose) if !shown && shaped => {
             reader
                 .shape_poses
                 .entry(guid)
                 .or_insert(super::motion::ShapePose::at(pose));
         }
-        _ if enabled => super::motion::carry_shapes(reader, guid),
+        _ if shown => super::motion::carry_shapes(reader, guid),
         _ => {}
     }
 }
@@ -520,6 +519,9 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
     let saved_pose = shape_pose.as_ref().map(|p| p.saved).or(context.pose);
     if state.matches_saved() && saved_pose == context.pose {
         routing.restore_saved_shapes(guid);
+        if let Some(shape_pose) = shape_pose.as_mut() {
+            shape_pose.registered = shape_pose.saved;
+        }
         return;
     }
     match (saved_pose.filter(upright), context.pose.filter(upright)) {

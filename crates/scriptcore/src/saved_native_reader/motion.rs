@@ -90,12 +90,12 @@ impl ShapePose {
     }
 }
 
-/// Moves the owner's registered shapes to its current pose. An owner whose
-/// footprint is hidden keeps its last registered pose when they cannot be
-/// moved yet; showing it again retries.
+/// Moves the owner's registered shapes to its current pose. A hidden
+/// footprint keeps its registered pose; showing it again carries the shapes
+/// once from there.
 #[cfg(native_stubs)]
 pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
-    let Some(routing) = reader.routing.as_mut() else {
+    let Some(routing) = reader.routing.as_mut().filter(|r| !r.owner_removed(guid)) else {
         return;
     };
     let Some(poses) = reader.shape_poses.get_mut(&guid) else {
@@ -139,7 +139,6 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
     };
     match after {
         Some(after) if carried => poses.registered = after,
-        _ if routing.owner_removed(guid) => {}
         _ => routing.mark_shapes_stale(guid),
     }
 }

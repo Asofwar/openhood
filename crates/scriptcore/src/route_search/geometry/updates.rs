@@ -68,7 +68,9 @@ impl LotGeometry {
     ) {
         let mut changes = Updates::default();
         for (&index, contours) in outlines {
+            // Outline keys come from this lot's own register.
             let Some(mut shape) = self.register.shape(index).cloned() else {
+                debug_assert!(false, "outline for unknown shape {index}");
                 continue;
             };
             match shape.groups.first_mut().filter(|g| g.cached) {
