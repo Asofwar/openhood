@@ -712,6 +712,13 @@ impl NativeObjects {
         self.by_guid.get(&guid).copied()
     }
 
+    /// Position of a saved placement in input order; `None` for an object
+    /// created at runtime. Saved worlds pass placements in manager load order.
+    pub fn saved_order(&self, guid: u64) -> Option<usize> {
+        let index = self.handle_for_guid(guid)?.checked_sub(self.first_handle)? as usize;
+        (index < self.by_handle.len()).then_some(index)
+    }
+
     /// Borrows the state of the entity identified by a native handle.
     pub fn get(&self, handle: u32) -> Option<&NativeObjectState> {
         self.world.get(self.entity_for_handle(handle)?)

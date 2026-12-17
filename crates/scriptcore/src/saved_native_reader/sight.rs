@@ -129,6 +129,7 @@ pub(super) mod bridge {
     use super::super::{Reader, SavedSpatialShape, READERS};
     use super::*;
     use oh_dbpf::Tgi;
+    use oh_world::native_objects::NativeObjectState;
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
@@ -417,7 +418,12 @@ pub(super) mod bridge {
             // record, wherever it stands.
             return UnshapedReach::Absent;
         }
-        let Some(state) = state(reader, guid) else {
+        let state = match loaded_chain(reader, guid) {
+            Some(LoadedChain::Unlinked) => unlinked_state(reader, object),
+            Some(LoadedChain::Above) => return UnshapedReach::Unknown,
+            _ => state(reader, guid),
+        };
+        let Some(state) = state else {
             return UnshapedReach::Unknown;
         };
         if sim || (!spatial.model && !spatial.effect) {
@@ -449,20 +455,20 @@ pub(super) mod bridge {
     /// it. A Sim, an object without a Model component and models without
     /// readable bounds give `None`.
     ///
-    /// The loader restores slot attachments within a manager before any
-    /// object joins it, so a child's record stands at the parent's world
-    /// pose times the slot's static frame times the child's local pose,
-    /// which `saved_world_transform` composes. A parent in another
-    /// group may be skipped on load, so such a child gives `None`.
+    /// Each manager restores the slot links of its objects before any of
+    /// them joins it, so a child's record stands at the parent's world pose
+    /// times the slot's static frame times the child's local pose, which
+    /// `saved_world_transform` composes. A link whose parent loads with a
+    /// later manager is skipped, and the child's record stands at its saved
+    /// local pose taken as a world pose. A skipped link higher in the chain
+    /// gives `None`.
     pub(crate) fn model_box_record(reader: &Reader, guid: u64) -> Option<([f32; 3], f32, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        if object.spatial.sim
-            || !object.spatial.model
-            || reader.spatial_shapes.contains_key(&guid)
-            || !attached_within_group(reader, guid)?
+        if object.spatial.sim || !object.spatial.model || reader.spatial_shapes.contains_key(&guid)
         {
             return None;
         }
+        let chain = loaded_chain(reader, guid)?;
         let bounds = reader
             .world
             .model_bounds_source(guid)
@@ -472,28 +478,66 @@ pub(super) mod bridge {
             bounds,
             steering: object.spatial.steering,
         };
-        let (state, exact) = query_state(reader, guid)?;
+        let (state, exact) = match chain {
+            LoadedChain::Linked => query_state(reader, guid)?,
+            LoadedChain::Unlinked => (unlinked_state(reader, object)?, true),
+            LoadedChain::Above => return None,
+        };
         let item = body(source, state)?;
         Some((item.center, item.bound_squared.sqrt(), exact))
     }
 
-    /// Whether every ancestor of a saved object lies in the object's own
-    /// group; `None` for an unknown object or a chain longer than the world.
-    fn attached_within_group(reader: &Reader, guid: u64) -> Option<bool> {
-        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        let group = object.group;
-        let mut parent = object.transform?.parent.map(|parent| parent.guid);
-        for _ in 0..reader.world.len() {
-            let Some(current) = parent else {
-                return Some(true);
+    /// How the saved-world load leaves an object's slot chain.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum LoadedChain {
+        /// Every link holds, including an object without a parent.
+        Linked,
+        /// The object's own link is skipped: it stands at its local pose.
+        Unlinked,
+        /// A link above the object is skipped.
+        Above,
+    }
+
+    /// Managers load one after another, each restoring its slot links after
+    /// creating its objects. The parent is looked up among every object
+    /// created so far, so a link holds when the parent is in the same group
+    /// or in a group loaded earlier; saved placements keep that load order.
+    /// `None` for an unknown object, a chain longer than the world, or a
+    /// link across groups that involves an object created at runtime.
+    fn loaded_chain(reader: &Reader, guid: u64) -> Option<LoadedChain> {
+        let world = &reader.world;
+        let mut child = world.get(world.handle_for_guid(guid)?)?;
+        for depth in 0..world.len() {
+            let Some(parent) = child.transform.and_then(|t| t.parent) else {
+                return Some(LoadedChain::Linked);
             };
-            let ancestor = reader.world.get(reader.world.handle_for_guid(current)?)?;
-            if ancestor.group != group {
-                return Some(false);
+            let holder = world.get(world.handle_for_guid(parent.guid)?)?;
+            if holder.group != child.group
+                && world.saved_order(holder.guid)? > world.saved_order(child.guid)?
+            {
+                return Some(if depth == 0 {
+                    LoadedChain::Unlinked
+                } else {
+                    LoadedChain::Above
+                });
             }
-            parent = ancestor.transform.and_then(|t| t.parent).map(|p| p.guid);
+            child = holder;
         }
         None
+    }
+
+    /// The body state of an object whose slot link the load skipped: its
+    /// saved local pose stands as the world pose of a root.
+    fn unlinked_state(reader: &Reader, object: &NativeObjectState) -> Option<BodyState> {
+        let mut root = object.clone();
+        root.transform.as_mut()?.parent = None;
+        let transform = root.world_transform()?;
+        Some(BodyState {
+            position: transform.position,
+            rotation: transform.rotation,
+            shown: object.spatial.query_visible,
+            visible_for_los: reader.world.visible_for_los(object.guid),
+        })
     }
 
     /// `World_CanSeeObjectImpl` tests visibility from `eye` to the target object.
