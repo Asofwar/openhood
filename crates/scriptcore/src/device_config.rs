@@ -37,6 +37,15 @@ pub(crate) fn render_size() -> Option<[u32; 2]> {
         .map(|mode| [mode.width, mode.height])
 }
 
+/// Width, height, refresh and fullscreen flag of the shown mode.
+#[cfg(native_stubs)]
+pub(crate) fn current_mode() -> Option<[u32; 4]> {
+    DISPLAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|m| [m.width, m.height, m.refresh, u32::from(m.fullscreen)])
+}
+
 /// The frame producer owns the current mode. A reader sees a single resize
 /// even when the simulation and the window are on different threads.
 #[cfg(native_stubs)]

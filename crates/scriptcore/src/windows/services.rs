@@ -49,13 +49,17 @@ struct Pending {
 }
 
 /// A mode change asked for by `UIManager_SetResolutionImpl`. The managed
-/// handler of a display change offers to roll it back to `from`.
+/// handler of a display change offers to roll it back to the mode before it.
 #[derive(Clone, Copy)]
 struct Request {
-    /// Width, height and fullscreen flag the window must reach.
+    /// Width, height and fullscreen flag the window should reach.
     target: [u32; 3],
-    /// The mode shown when the first change after the request was observed.
-    from: Option<[u32; 4]>,
+    /// The mode before the first observed change and the latest mode.
+    change: Option<([u32; 4], [u32; 4])>,
+    /// The window has taken the request from `oh_take_ui_control_v1`.
+    applied: bool,
+    /// Window frames since the request was taken or the mode last changed.
+    quiet: u32,
 }
 
 #[derive(Default)]
@@ -151,15 +155,52 @@ pub(crate) fn set_resolution(width: u32, height: u32, refresh: u32, fullscreen: 
     if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
         return;
     }
-    services().request_resolution(width, height, refresh, fullscreen);
+    #[cfg(native_stubs)]
+    let shown = crate::device_config::current_mode();
+    #[cfg(not(native_stubs))]
+    let shown = None;
+    services().request_resolution(width, height, refresh, fullscreen, shown);
 }
 
 pub(crate) fn display_changed(old: [u32; 4], new: [u32; 4]) {
     services().display_changed(old, new);
 }
 
+/// Frames without a mode change after which the window counts as settled.
+/// The OS may keep the client short of the requested size, for example a
+/// windowed mode at the monitor's full size.
+const SETTLE_FRAMES: u32 = 8;
+
 impl Services {
-    fn request_resolution(&mut self, width: u32, height: u32, refresh: u32, fullscreen: bool) {
+    /// Called once per window frame, so it also counts settling frames.
+    fn take_control(&mut self) -> UiControlV1 {
+        let control = std::mem::take(&mut self.control);
+        if let Some(request) = &mut self.request {
+            if control.width != 0 {
+                request.applied = true;
+                request.quiet = 0;
+            } else if request.applied {
+                request.quiet += 1;
+                if request.quiet >= SETTLE_FRAMES {
+                    let change = request.change;
+                    self.request = None;
+                    if let Some((from, latest)) = change {
+                        self.report(from, latest);
+                    }
+                }
+            }
+        }
+        control
+    }
+
+    fn request_resolution(
+        &mut self,
+        width: u32,
+        height: u32,
+        refresh: u32,
+        fullscreen: bool,
+        shown: Option<[u32; 4]>,
+    ) {
         self.control = UiControlV1 {
             width,
             height,
@@ -167,25 +208,34 @@ impl Services {
             fullscreen: u32::from(fullscreen),
             ..self.control
         };
-        self.request = Some(Request {
-            target: [width, height, u32::from(fullscreen)],
-            from: None,
+        let target = [width, height, u32::from(fullscreen)];
+        // The window does not change, so no change would ever answer it.
+        self.request = (shown.map(|[w, h, _, f]| [w, h, f]) != Some(target)).then_some(Request {
+            target,
+            change: None,
+            applied: false,
+            quiet: 0,
         });
     }
 
-    /// Only the mode a script requested reaches the scripts. Replacing the
+    /// Only the mode a script requested reaches the scripts: at once when
+    /// the window reaches it, otherwise the mode it settles at. Replacing the
     /// offscreen frame by the live client and dragging the window border
     /// resize the layout through `oh_resize_ui_v1` and keep their size.
-    /// Intermediate sizes on the way to the requested mode are not reported.
     fn display_changed(&mut self, old: [u32; 4], new: [u32; 4]) {
         let Some(request) = &mut self.request else {
             return;
         };
-        let from = *request.from.get_or_insert(old);
-        if [new[0], new[1], new[3]] != request.target {
-            return;
+        let from = request.change.map_or(old, |(from, _)| from);
+        request.change = Some((from, new));
+        request.quiet = 0;
+        if [new[0], new[1], new[3]] == request.target {
+            self.request = None;
+            self.report(from, new);
         }
-        self.request = None;
+    }
+
+    fn report(&mut self, from: [u32; 4], new: [u32; 4]) {
         let first = self.pending.display.map_or(from, |(initial, _)| initial);
         self.pending.display = (first != new).then_some((first, new));
     }
@@ -198,7 +248,7 @@ pub(crate) fn quit() {
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "system" fn oh_take_ui_control_v1() -> UiControlV1 {
-    std::mem::take(&mut services().control)
+    services().take_control()
 }
 
 pub(crate) fn advance() {
@@ -244,7 +294,7 @@ mod tests {
     #[test]
     fn requested_mode_reports_the_mode_shown_before_the_request() {
         let mut state = Services::default();
-        state.request_resolution(1920, 1080, 60, false);
+        state.request_resolution(1920, 1080, 60, false, None);
         assert_eq!([state.control.width, state.control.height], [1920, 1080]);
         // An intermediate window size is not the requested mode.
         state.display_changed([1280, 720, 60, 0], [1600, 900, 60, 0]);
@@ -264,16 +314,61 @@ mod tests {
     fn rollback_restores_the_live_client_mode_not_the_offscreen_frame() {
         let mut state = Services::default();
         state.display_changed([640, 360, 0, 0], [1280, 720, 60, 0]);
-        state.request_resolution(1920, 1080, 60, false);
+        state.request_resolution(1920, 1080, 60, false, None);
         state.display_changed([1280, 720, 60, 0], [1920, 1080, 60, 0]);
         let (old, _) = state.pending.display.take().unwrap();
         assert_eq!(old, [1280, 720, 60, 0]);
         // The unconfirmed dialog asks for the old mode again.
-        state.request_resolution(old[0], old[1], old[2], old[3] != 0);
+        state.request_resolution(old[0], old[1], old[2], old[3] != 0, None);
         state.display_changed([1920, 1080, 60, 0], [1280, 720, 60, 0]);
         assert_eq!(
             state.pending.display,
             Some(([1920, 1080, 60, 0], [1280, 720, 60, 0]))
         );
+    }
+
+    /// Lets the window take the request and then draw `frames` more frames.
+    fn settle(state: &mut Services, frames: u32) {
+        for _ in 0..=frames {
+            state.take_control();
+        }
+    }
+
+    #[test]
+    fn window_short_of_the_request_reports_its_settled_client_mode() {
+        let mut state = Services::default();
+        state.request_resolution(1920, 1080, 60, false, Some([1280, 720, 60, 0]));
+        state.take_control();
+        // The title bar and frame keep the client below the monitor height.
+        state.display_changed([1280, 720, 60, 0], [1920, 1049, 60, 0]);
+        for _ in 1..SETTLE_FRAMES {
+            state.take_control();
+        }
+        assert_eq!(state.pending.display, None);
+        state.take_control();
+        assert_eq!(
+            state.pending.display,
+            Some(([1280, 720, 60, 0], [1920, 1049, 60, 0]))
+        );
+        assert!(state.request.is_none());
+    }
+
+    #[test]
+    fn request_for_the_shown_mode_is_not_armed() {
+        let mut state = Services::default();
+        state.request_resolution(1280, 720, 60, false, Some([1280, 720, 60, 0]));
+        assert_eq!([state.control.width, state.control.height], [1280, 720]);
+        assert!(state.request.is_none());
+    }
+
+    #[test]
+    fn request_without_any_window_change_is_dropped_after_settling() {
+        let mut state = Services::default();
+        state.request_resolution(1920, 1080, 60, false, Some([1280, 720, 60, 0]));
+        settle(&mut state, SETTLE_FRAMES);
+        assert!(state.request.is_none());
+        // A later drag to the once requested size is not a requested change.
+        state.display_changed([1280, 720, 60, 0], [1920, 1080, 60, 0]);
+        assert_eq!(state.pending.display, None);
     }
 }
