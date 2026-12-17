@@ -255,10 +255,14 @@ impl SavedWorldRouting {
             return None;
         }
         let lot = self.lots.iter().find(|lot| lot.id() == lot_id)?;
+        // A stale owner may keep an outline whose world refresh failed; its
+        // pose is not the registered one.
+        if self.stale_shapes.contains(&owner) {
+            return None;
+        }
         let key = (lot_id, shape.index);
         let current = match self.outlines.get(&key) {
             Some(outline) => outline,
-            None if self.stale_shapes.contains(&owner) => return None,
             None => &shape.groups.first().filter(|group| group.cached)?.contours,
         };
         let outline: Outline = current

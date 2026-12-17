@@ -316,6 +316,29 @@ fn a_hidden_owner_returns_where_it_stands_after_leaving_its_lot() -> anyhow::Res
 }
 
 #[test]
+fn an_undone_deletion_returns_the_shape_where_the_object_stands() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    // Without a loaded footprint the tool suspends the routing owner directly.
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .footprints
+        .remove(&17);
+    let suspended = tool_edit::suspend(17);
+    move_to(31.);
+    tool_edit::restore_suspended(suspended);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn restoring_saved_flags_puts_the_shape_back_at_the_saved_pose() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()

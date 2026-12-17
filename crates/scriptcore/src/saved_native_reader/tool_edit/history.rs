@@ -39,9 +39,25 @@ enum Command {
     Batch(Vec<Command>),
 }
 
-struct Member {
+pub(in crate::saved_native_reader) struct Member {
     id: u64,
     suspended: Option<Suspended>,
+}
+
+/// Suspends one object as a deletion would, without recording a command.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn suspend(id: u64) -> Member {
+    let mut member = Member::new(id);
+    let mut readers = READERS.lock().unwrap();
+    member.leave(readers.active.as_mut().unwrap(), &mut Effects::default());
+    member
+}
+
+/// Returns a suspended object as an undo would.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn restore_suspended(mut member: Member) {
+    let mut readers = READERS.lock().unwrap();
+    member.enter(readers.active.as_mut().unwrap(), &mut Effects::default());
 }
 
 struct Suspended {
@@ -128,6 +144,8 @@ impl Member {
             footprints::set_registered(reader, id, true);
         } else if let Some(routing) = reader.routing.as_mut().filter(|_| state.in_routing) {
             routing.set_footprint_registration(id, true);
+            // Shapes stay in place while suspended; follow any move made since.
+            crate::saved_native_reader::motion::carry_shapes(reader, id);
         }
         reader.world.set_object_visible(id, state.visible);
         reader.world.queue_model_scene_entry(id);
