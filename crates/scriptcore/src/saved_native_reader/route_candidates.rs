@@ -5,9 +5,10 @@ use crate::route_plan::Unsupported;
 
 mod ray;
 pub(super) use ray::placement::PlacementBodies;
+pub(super) use ray::visibility::refused as refused_sight;
 pub(crate) use ray::visibility::{can_see_point, can_see_sky};
-pub(crate) use ray::RouteScene;
 pub(super) use ray::Tree;
+pub(crate) use ray::{Buildings, RouteScene};
 
 fn choose(
     hits: &mut Vec<RangeMatch>,

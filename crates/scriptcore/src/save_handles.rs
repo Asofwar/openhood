@@ -1505,25 +1505,34 @@ impl PuddleLot {
         )?)?;
         let key_bytes = read_lot_resource(package, lot_key(types::LOT_KEYS, 0))?;
         let keys = lot::parse_key_table(&key_bytes)?;
-        let vfs = resources::player_vfs().ok();
-        let mut mode_of = |key: Tgi| -> Option<u32> {
+        // A product found but unreadable fails the lot rather than dropping
+        // its walls; only a product found nowhere counts as no wall.
+        let mut mode_of = |key: Tgi| -> Result<Option<u32>> {
             if key.type_id != catalog_wall::TYPE {
-                return None;
+                return Ok(None);
             }
-            *modes.entry(key).or_insert_with(|| {
-                let saved = package
-                    .entries()
-                    .iter()
-                    .find(|entry| entry.tgi == key)
-                    .and_then(|entry| package.read(entry).ok().map(|bytes| bytes.into_owned()));
-                let bytes = saved.or_else(|| {
-                    let vfs = vfs?;
-                    let entry = vfs.get(&key)?;
-                    vfs.read(&entry).ok().map(|bytes| bytes.into_owned())
-                })?;
-                let wall = catalog_wall::parse(&bytes).ok()?;
-                (wall.field_8c == 0 && wall.flags & WALL_COLLIDES != 0).then_some(wall.shape)
-            })
+            if let Some(&mode) = modes.get(&key) {
+                return Ok(mode);
+            }
+            let bytes = match package.entries().iter().find(|entry| entry.tgi == key) {
+                Some(entry) => Some(package.read(entry)?.into_owned()),
+                None => {
+                    let vfs = resources::player_vfs()?;
+                    match vfs.get(&key) {
+                        Some(entry) => Some(vfs.read(&entry)?.into_owned()),
+                        None => None,
+                    }
+                }
+            };
+            let mode = match bytes {
+                Some(bytes) => {
+                    let wall = catalog_wall::parse(&bytes)?;
+                    (wall.field_8c == 0 && wall.flags & WALL_COLLIDES != 0).then_some(wall.shape)
+                }
+                None => None,
+            };
+            modes.insert(key, mode);
+            Ok(mode)
         };
         let roofs = WallSource::roofs(self, &keys);
         let source = WallSource {
@@ -1536,11 +1545,13 @@ impl PuddleLot {
         };
         let mut boxes = Vec::new();
         for edge in &graph.edges {
-            let Some(mode) = attributes
+            let Some(&key) = attributes
                 .get(&edge.id)
                 .and_then(|row| keys.keys.get(&row.metadata))
-                .and_then(|&key| mode_of(key))
             else {
+                continue;
+            };
+            let Some(mode) = mode_of(key)? else {
                 continue;
             };
             let [first, second] = edge.vertices.map(|id| &graph.vertices[&id]);

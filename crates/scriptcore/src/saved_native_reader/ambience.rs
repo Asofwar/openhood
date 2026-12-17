@@ -271,7 +271,13 @@ fn scene_hit(
             .filter(|&&lot| lot != probe.global)
             .filter_map(|&lot| {
                 let floors = crate::save_handles::puddle_lot(package.clone(), lot, sea).ok()??;
-                let walls = floors.wall_boxes(&mut modes).unwrap_or_default();
+                // Audio keeps the floors when the walls cannot be read.
+                let walls = floors.wall_boxes(&mut modes).unwrap_or_else(|error| {
+                    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                        eprintln!("AMBIENCE_WALLS_FAIL lot={lot:016X} error={error:#}");
+                    }
+                    Vec::new()
+                });
                 Some((lot, floors, walls))
             })
             .collect()

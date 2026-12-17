@@ -23,12 +23,21 @@ pub(crate) struct RoofHits {
     pub(crate) uncertain: f32,
 }
 
+/// How far below its base an unresolved piece is taken to reach. OpenHood's
+/// bound: resolved eaves sit [`oh_world::lot_roof::EAVE_DROP`] under the
+/// base; the margin covers longer overhangs.
+const UNRESOLVED_DROP: f32 = 1.;
+
+/// `eaves_only` marks a ray that stays away from the lot's walls, where
+/// only overhangs reach: an unresolved piece then counts only if the ray
+/// rises to [`UNRESOLVED_DROP`] under its base over the piece's square.
 pub(crate) fn intersections(
     ray: Ray,
     frame: ([f32; 3], f32),
     lot: [u32; 2],
     pieces: &[Roof],
     top: i32,
+    eaves_only: bool,
 ) -> RoofHits {
     let mut ray = ray.in_frame(frame);
     let mut hits = RoofHits {
@@ -52,8 +61,14 @@ pub(crate) fn intersections(
             let start =
                 [0, 1].map(|i| ray.origin[2 * i] - (shape.start[i] + shape.end[i]) * 0.5 + radius);
             let step = [ray.direction[0], ray.direction[2]];
-            if let Some((entry, _)) = clip(start, step, ray.length, [2. * radius; 2]) {
-                hits.uncertain = hits.uncertain.min(entry);
+            if let Some((entry, exit)) = clip(start, step, ray.length, [2. * radius; 2]) {
+                let highest = ray.at(entry)[1].max(ray.at(exit)[1]);
+                let below = roof
+                    .base
+                    .is_some_and(|base| eaves_only && highest < base - UNRESOLVED_DROP);
+                if !below {
+                    hits.uncertain = hits.uncertain.min(entry);
+                }
             }
             continue;
         };
@@ -172,7 +187,7 @@ mod tests {
 
     fn height(piece: &Roof, x: f32, z: f32) -> f32 {
         let ray = down(x, z);
-        let (t, id) = intersections(ray, FRAME, [40, 40], std::slice::from_ref(piece), 2)
+        let (t, id) = intersections(ray, FRAME, [40, 40], std::slice::from_ref(piece), 2, false)
             .hit
             .unwrap();
         assert_eq!(id, 19);
@@ -188,11 +203,11 @@ mod tests {
             ..roof(1)
         };
         let roofs = [roof(1), high.clone()];
-        let cast = |top| intersections(down(15., 12.), FRAME, [40, 40], &roofs, top);
+        let cast = |top| intersections(down(15., 12.), FRAME, [40, 40], &roofs, top, false);
         assert!(cast(1).hit.is_none());
         assert_eq!(cast(2).hit.unwrap().1, 19);
         assert_eq!(cast(3).hit.unwrap().1, 0xffff_ffff_8000_0011);
-        let reverse = intersections(down(15., 12.), FRAME, [40, 40], &[high, roof(1)], 3);
+        let reverse = intersections(down(15., 12.), FRAME, [40, 40], &[high, roof(1)], 3, false);
         assert_eq!(reverse.hit, cast(3).hit);
     }
 
@@ -216,7 +231,7 @@ mod tests {
             direction: [1., 0., 0.],
             length: 12.,
         };
-        let cast = |r| intersections(r, frame, [40, 40], &[roof(1)], 2);
+        let cast = |r| intersections(r, frame, [40, 40], &[roof(1)], 2, false);
         let (t, _) = cast(ray).hit.unwrap();
         assert!((t - 3.).abs() < 1e-5);
         ray.length = 2.99;
@@ -236,7 +251,8 @@ mod tests {
                 FRAME,
                 [40, 40],
                 std::slice::from_ref(piece),
-                2
+                2,
+                false,
             )
             .hit
             .is_none());
@@ -279,6 +295,7 @@ mod tests {
                 [40, 40],
                 std::slice::from_ref(&round),
                 2,
+                false,
             );
             assert!(cast.hit.is_none() && cast.uncertain.is_infinite());
             assert!(round.radial.get().is_some());
@@ -288,10 +305,55 @@ mod tests {
     #[test]
     fn only_a_visible_unresolved_piece_in_reach_is_uncertain() {
         let unknown = roof(18);
-        let cast =
-            |ray, top| intersections(ray, FRAME, [40, 40], std::slice::from_ref(&unknown), top);
+        let cast = |ray, top| {
+            intersections(
+                ray,
+                FRAME,
+                [40, 40],
+                std::slice::from_ref(&unknown),
+                top,
+                false,
+            )
+        };
         assert!(cast(down(15., 12.), 1).uncertain.is_infinite());
         assert!(cast(down(1., 1.), 2).uncertain.is_infinite());
         assert_eq!(cast(down(15., 12.), 2).uncertain, 0.);
+    }
+
+    #[test]
+    fn past_the_walls_an_unresolved_piece_counts_only_up_at_its_eaves() {
+        // Kind 18 does not resolve; its base is 3 m in the lot frame.
+        let unknown = roof(18);
+        let level = |y: f32| Ray {
+            origin: [0., y, 12.],
+            direction: [1., 0., 0.],
+            length: 40.,
+        };
+        let cast = |ray, eaves_only| {
+            intersections(
+                ray,
+                FRAME,
+                [40, 40],
+                std::slice::from_ref(&unknown),
+                2,
+                eaves_only,
+            )
+            .uncertain
+        };
+        // A Sim's eyes on the sidewalk pass under the overhang.
+        assert!(cast(level(1.69), true).is_infinite());
+        assert!(cast(level(1.69), false).is_finite());
+        assert!(cast(level(2.5), true).is_finite());
+        let mut baseless = roof(18);
+        baseless.base = None;
+        let baseless = intersections(
+            level(1.69),
+            FRAME,
+            [40, 40],
+            std::slice::from_ref(&baseless),
+            2,
+            true,
+        );
+        assert!(baseless.uncertain.is_finite());
     }
 }
