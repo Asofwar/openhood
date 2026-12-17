@@ -22,6 +22,13 @@ pub(super) mod props;
 pub(crate) mod strings;
 
 const REQUEST: &str = "SACS_RequestStateImpl";
+
+/// Read once: track changes are committed every frame.
+#[cfg(native_stubs)]
+fn query_trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("OPENHOOD_QUERY_TRACE").is_some())
+}
 const ENSURE_ANIMATION: u32 = 0x200;
 
 pub(crate) fn default_priority(handle: u32) -> u32 {
@@ -110,9 +117,7 @@ fn commit(reader: &mut Reader, frame: &mut Frame) {
             | TrackChange::Play { object, .. } => object,
         };
         frame.changed.insert(object);
-        let trace = std::env::var_os("OPENHOOD_QUERY_TRACE")
-            .is_some()
-            .then(|| format!("{change:?}"));
+        let trace = query_trace().then(|| format!("{change:?}"));
         let applied = reader
             .components
             .get_mut(&object)

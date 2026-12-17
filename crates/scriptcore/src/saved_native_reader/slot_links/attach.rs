@@ -19,6 +19,8 @@ pub(in crate::saved_native_reader) struct Joint {
     bone: u32,
     rig: oh_dbpf::Tgi,
     samples: Vec<crate::sim_frame::SimSampleV1>,
+    /// Waiting for the Sim model; set on the first wait to trace it once.
+    waiting: bool,
 }
 
 impl Joint {
@@ -34,6 +36,7 @@ impl Joint {
             bone,
             rig,
             samples,
+            waiting: false,
         })
     }
 
@@ -87,8 +90,16 @@ impl Joint {
             .and_then(|h| reader.world.get(h))
             .is_some_and(|owner| owner.spatial.sim);
         if sim && crate::sim_models::is_building(reader.handle, parent) {
+            if !self.waiting && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                eprintln!(
+                    "SLOTS_FAIL wait=building child={child:016X} parent={parent:016X} bone={:08X}",
+                    self.bone
+                );
+            }
+            self.waiting = true;
             return Ok(true);
         }
+        self.waiting = false;
         self.rig = rig;
         let frame = self.frame(reader)?;
         if reader

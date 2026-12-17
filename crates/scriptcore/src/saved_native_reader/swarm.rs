@@ -256,7 +256,10 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
                 {
                     eprintln!("{entry}({guid:#018X}, {name}): {error:#}");
                     *reader.unimplemented.entry(entry).or_default() += 1;
-                } else if scene.reported_failures.insert(name.to_ascii_lowercase()) {
+                } else if scene
+                    .reported_failures
+                    .insert((name.to_ascii_lowercase(), format!("{error:#}")))
+                {
                     eprintln!(
                         "SWARM_FAIL entry={entry} effect={guid:#018X} name={name}: {error:#}"
                     );
@@ -323,8 +326,8 @@ pub(super) struct Scene {
     mosaics: BTreeSet<u64>,
     targets: BTreeMap<u64, target::Target>,
     failed_starts: HashMap<u64, String>,
-    /// Effect names whose scene failure was already reported.
-    reported_failures: HashSet<String>,
+    /// Effect names and scene errors that were already reported.
+    reported_failures: HashSet<(String, String)>,
     sources: Sources,
     buildings: HashMap<u64, Option<Arc<surface::Building>>>,
     /// Names whose visual graphs were built once without error.
