@@ -216,26 +216,24 @@ impl SavedWorldRouting {
     /// For an upright move this equals moving the registered first-group
     /// outline rigidly: `step` maps a world XZ point from the old pose to the
     /// new one. The object's Location must stay on the shape's lot and
-    /// level. Owners whose shapes cannot be carried stay unusable, as after
-    /// an unresolved flag change.
+    /// level, or leave every lot. Owners whose shapes cannot be carried stay
+    /// unusable, as after an unresolved flag change.
     #[track_caller]
     pub(crate) fn move_owner_outline(
         &mut self,
         owner: u64,
         (lot, level): (u64, i32),
         step: impl Fn([f32; 2]) -> [f32; 2],
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let moved = self.moved_outline(owner, (lot, level), step);
         self.mark_shapes_stale(owner);
-        let Some((key, outline)) = moved else {
-            return false;
-        };
+        let (key, outline) = moved?;
         self.outlines.insert(key, outline);
         if !self.refresh_world_owner(owner) {
-            return false;
+            return Err("refresh");
         }
         self.stale_shapes.remove(&owner);
-        true
+        Ok(())
     }
 
     fn moved_outline(
@@ -243,7 +241,7 @@ impl SavedWorldRouting {
         owner: u64,
         (location, level): (u64, i32),
         step: impl Fn([f32; 2]) -> [f32; 2],
-    ) -> Option<((u64, u32), Outline)> {
+    ) -> Result<((u64, u32), Outline), &'static str> {
         let mut shapes = self.shape_spaces.iter().flat_map(|(&lot, spaces)| {
             spaces
                 .geometry
@@ -251,23 +249,42 @@ impl SavedWorldRouting {
                 .filter(move |shape| shape.owner == owner)
                 .map(move |shape| (lot, shape))
         });
-        let (lot_id, shape) = shapes.next()?;
+        let (lot_id, shape) = shapes.next().ok_or("no_shape")?;
         if shapes.next().is_some() {
-            return None;
+            return Err("several_shapes");
         }
-        if location != lot_id || self.contradicts_placement_level(lot_id, owner, level) {
-            return None;
+        // Leaving every lot (Location lot 0) takes the outline into the
+        // world: the world blockers register it at the new pose, while the
+        // shape's own lot keeps only what still overlaps its square.
+        if location != 0 {
+            if location != lot_id {
+                return Err("other_lot");
+            }
+            if self.contradicts_placement_level(lot_id, owner, level) {
+                return Err("other_level");
+            }
         }
-        let lot = self.lots.iter().find(|lot| lot.id() == lot_id)?;
+        let lot = self
+            .lots
+            .iter()
+            .find(|lot| lot.id() == lot_id)
+            .ok_or("no_lot")?;
         // A stale owner may keep an outline whose world refresh failed; its
         // pose is not the registered one.
         if self.stale_shapes.contains(&owner) {
-            return None;
+            return Err("stale");
         }
         let key = (lot_id, shape.index);
         let current = match self.outlines.get(&key) {
             Some(outline) => outline,
-            None => &shape.groups.first().filter(|group| group.cached)?.contours,
+            None => {
+                &shape
+                    .groups
+                    .first()
+                    .filter(|group| group.cached)
+                    .ok_or("uncached")?
+                    .contours
+            }
         };
         let outline: Outline = current
             .iter()
@@ -283,12 +300,11 @@ impl SavedWorldRouting {
                     .collect()
             })
             .collect();
-        outline
-            .iter()
-            .flatten()
-            .flatten()
-            .all(|n| n.is_finite())
-            .then_some((key, outline))
+        if outline.iter().flatten().flatten().all(|n| n.is_finite()) {
+            Ok((key, outline))
+        } else {
+            Err("non_finite")
+        }
     }
 
     fn rebuilt_outline(

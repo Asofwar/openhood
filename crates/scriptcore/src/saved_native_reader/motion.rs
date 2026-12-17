@@ -142,6 +142,13 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
     if after == Some(poses.registered) {
         return;
     }
+    let before = poses.registered;
+    let level = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle)?.location)
+        .map(|location| location.level);
+    let lot = reader.locations.get(&guid).map(|placed| placed.lot);
     let carried = if let Some(exterior) = routing.blockers.exterior_info(guid) {
         let state = match reader.footprints.get(&guid) {
             Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
@@ -155,29 +162,79 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
         match (state, after) {
             (Some(state), Some(pose)) => super::footprints::register_moved_exterior(
                 routing, guid, exterior, state, pose, copies,
-            ),
-            _ => false,
+            )
+            .then_some(())
+            .ok_or("exterior_register"),
+            (None, _) => Err("exterior_unloaded"),
+            (_, None) => Err("no_pose"),
         }
     } else {
-        let level = reader
-            .world
-            .handle_for_guid(guid)
-            .and_then(|handle| reader.world.get(handle)?.location)
-            .map(|location| location.level);
-        let lot = reader.locations.get(&guid).map(|placed| placed.lot);
-        let before = poses.registered;
-        match (after, lot.zip(level)) {
-            (Some(after), Some(location)) if upright(&before) && upright(&after) => {
-                rigid_step(before, after)
-                    .is_some_and(|step| routing.move_owner_outline(guid, location, step))
+        match (after, lot, level) {
+            (None, ..) => Err("no_pose"),
+            (_, None, _) => Err("no_lot"),
+            (_, _, None) => Err("no_level"),
+            (Some(after), Some(lot), Some(level)) => {
+                if !upright(&before) || !upright(&after) {
+                    Err("not_upright")
+                } else {
+                    rigid_step(before, after)
+                        .ok_or("singular")
+                        .and_then(|step| routing.move_owner_outline(guid, (lot, level), step))
+                }
             }
-            _ => false,
         }
     };
-    match after {
-        Some(after) if carried => poses.registered = after,
-        _ => routing.mark_shapes_stale(guid),
+    match (after, carried) {
+        (Some(after), Ok(())) => poses.registered = after,
+        (_, carried) => {
+            if let Err(cause) = carried {
+                trace_carry_refused(guid, cause, before, after, lot, level);
+            }
+            routing.mark_shapes_stale(guid);
+        }
     }
+}
+
+/// `OPENHOOD_ROUTE_TRACE` names why a moved owner's shapes were not carried.
+#[cfg(native_stubs)]
+fn trace_carry_refused(
+    guid: u64,
+    cause: &str,
+    before: NativeWorldPose,
+    after: Option<NativeWorldPose>,
+    lot: Option<u64>,
+    level: Option<i32>,
+) {
+    if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+        eprintln!(
+            "{}",
+            carry_refused_line(guid, cause, before, after, lot, level)
+        );
+    }
+}
+
+#[cfg(native_stubs)]
+pub(super) fn carry_refused_line(
+    guid: u64,
+    cause: &str,
+    before: NativeWorldPose,
+    after: Option<NativeWorldPose>,
+    lot: Option<u64>,
+    level: Option<i32>,
+) -> String {
+    let pose = |pose: Option<NativeWorldPose>| {
+        pose.map_or("none".to_owned(), |p| {
+            let [x, y, z] = p.position;
+            format!("{x},{y},{z}/upright:{}", upright(&p))
+        })
+    };
+    format!(
+        "ROUTE_NOTE stage=carry carry_refused={guid:016X} cause={cause} before={} after={} lot={} level={}",
+        pose(Some(before)),
+        pose(after),
+        lot.map_or("none".to_owned(), |lot| format!("{lot:016X}")),
+        level.map_or("none".to_owned(), |level| level.to_string()),
+    )
 }
 
 /// The pose keeps its local Y axis vertical.

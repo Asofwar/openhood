@@ -299,6 +299,61 @@ fn moving_an_owner_carries_its_cached_lot_shape() -> anyhow::Result<()> {
 }
 
 #[test]
+fn an_owner_leaving_every_lot_takes_its_shape_into_the_world() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    // Outside every lot the Location reports lot 0.
+    set_location_lot(0);
+    move_to(35.);
+    assert_outline(&shape_outline(), &shifted(5.));
+    let known = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing
+            .blockers
+            .point_overlaps([1., 1.], 0.5, false, 0, 0, |_| Ok(true))
+            .is_ok()
+    };
+    assert!(known, "the moved owner is registered at its new pose");
+    // Another lot's navigation space cannot take the shape yet.
+    set_location_lot(99);
+    move_to(36.);
+    let stale = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.stale_shapes().contains(&17)
+    };
+    assert!(stale);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_carry_trace_names_the_cause_poses_and_location() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    let pose = READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .world
+        .world_pose(17)
+        .context("pose")?;
+    assert_eq!(
+        motion::carry_refused_line(17, "other_lot", pose, None, Some(99), Some(0)),
+        "ROUTE_NOTE stage=carry carry_refused=0000000000000011 cause=other_lot \
+         before=30,0,40.5/upright:true after=none lot=0000000000000063 level=0"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_hidden_owner_returns_where_it_stands_after_leaving_its_lot() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
