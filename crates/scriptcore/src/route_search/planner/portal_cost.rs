@@ -176,6 +176,15 @@ pub(crate) trait PortalCostWorld: PortalTable {
     /// Test the endpoint in this search context. A closed point closes the
     /// edge.
     fn point_open(&self, context: &PortalContext, point: NodePoint) -> bool;
+    /// Diagnostics: `portal` closed an edge without a locked state; `cause`
+    /// is `one_way`, `entry` or `exit` and `point` the closed end.
+    fn trace_closed(
+        &self,
+        _portal: &PortalObject,
+        _cause: &'static str,
+        _point: Option<NodePoint>,
+    ) {
+    }
 }
 
 fn lookup<W: PortalTable>(world: &W, node: u32) -> Option<&PortalObject> {
@@ -225,6 +234,7 @@ pub(crate) fn edge_cost<W: PortalCostWorld>(
             let portal = a;
             let entered_first = from_area == portal.sides[0];
             if !entered_first && portal.one_way() {
+                world.trace_closed(portal, "one_way", None);
                 return CLOSED;
             }
             if entered_first && state(portal, false) == 1 {
@@ -237,9 +247,11 @@ pub(crate) fn edge_cost<W: PortalCostWorld>(
             let entry = portal.end(path_type, entered_first, false);
             let exit = portal.end(path_type, leaves_first, true);
             if !world.point_open(context, entry) {
+                world.trace_closed(portal, "entry", Some(entry));
                 return CLOSED;
             }
             if !portal.shared_ends() && !world.point_open(context, exit) {
+                world.trace_closed(portal, "exit", Some(exit));
                 return CLOSED;
             }
             let extra = penalty((portal, false), Some((portal, true)));
@@ -273,7 +285,7 @@ pub(crate) fn edge_cost<W: PortalCostWorld>(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
     use super::*;
@@ -344,6 +356,7 @@ mod tests {
         states: HashMap<(u64, bool), u32>,
         closed_point: Option<NodePoint>,
         state_calls: Cell<u32>,
+        closed: RefCell<Vec<(u64, &'static str, Option<NodePoint>)>>,
     }
 
     impl PortalTable for World {
@@ -363,6 +376,14 @@ mod tests {
         fn point_open(&self, _: &PortalContext, point: NodePoint) -> bool {
             self.closed_point != Some(point)
         }
+        fn trace_closed(
+            &self,
+            portal: &PortalObject,
+            cause: &'static str,
+            point: Option<NodePoint>,
+        ) {
+            self.closed.borrow_mut().push((portal.owner, cause, point));
+        }
     }
 
     fn world() -> World {
@@ -375,6 +396,7 @@ mod tests {
             states: HashMap::new(),
             closed_point: None,
             state_calls: Cell::new(0),
+            closed: RefCell::default(),
         }
     }
 
@@ -439,6 +461,31 @@ mod tests {
         assert_eq!(
             edge_cost(&world, &context, 0x0001_0000, 0x0002_0000, 0),
             1.5
+        );
+    }
+
+    #[test]
+    fn edges_closed_without_a_locked_state_report_their_cause() {
+        let mut world = world();
+        let context = context();
+        world.states.insert((1, false), 1);
+        edge_cost(&world, &context, 0x0001_0000, 0x0002_0000, 0);
+        world.states.clear();
+        world.portals.get_mut(&(2, 0)).unwrap().flags = 1;
+        edge_cost(&world, &context, 0x0002_0000, 0x0001_0000, 0);
+        world.portals.get_mut(&(2, 0)).unwrap().flags = 0;
+        world.closed_point = Some(point(2.0, 0.0, 0));
+        edge_cost(&world, &context, 0x0002_0000, 0x0001_0000, 0);
+        world.closed_point = Some(point(1.0, 0.0, 0));
+        edge_cost(&world, &context, 0x0002_0000, 0x0001_0000, 0);
+        // A locked state is reported by the state query, not here.
+        assert_eq!(
+            world.closed.take(),
+            [
+                (77, "one_way", None),
+                (77, "entry", Some(point(2.0, 0.0, 0))),
+                (77, "exit", Some(point(1.0, 0.0, 0))),
+            ]
         );
     }
 

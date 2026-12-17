@@ -350,3 +350,32 @@ fn route_cache_limits_geometry_and_owner_permissions_to_the_plan() {
         Ok(portal_state::UNLOCKED)
     );
 }
+
+#[cfg(native_stubs)]
+#[test]
+fn the_trace_lists_each_closed_portal_and_cause_once() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    world.portals = Arc::from([(0x77, exterior(1))]);
+    world.plan_trace = Some(std::cell::RefCell::default());
+    let map = world.lot_portals(0x77, None).unwrap();
+    let portal = PortalObject {
+        owner: 0xAB,
+        ..PortalObject::default()
+    };
+    let at = NodePoint {
+        x: 1.5,
+        z: 2.0,
+        level: 0,
+    };
+    map.trace_closed(&portal, "entry", Some(at));
+    map.trace_closed(&portal, "entry", Some(at));
+    map.trace_closed(&portal, "one_way", None);
+    assert_eq!(
+        world.plan_trace.unwrap().into_inner(),
+        " portal_closed=owner:00000000000000AB,cause:entry,lot:0000000000000077,at:1.5,2,0 \
+         portal_closed=owner:00000000000000AB,cause:one_way,lot:0000000000000077"
+    );
+}
