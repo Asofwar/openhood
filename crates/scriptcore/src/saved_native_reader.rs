@@ -6159,12 +6159,17 @@ fn range_query_candidates(
                     .handle_for_guid(guid)
                     .and_then(|handle| reader.world.get(handle));
                 eprintln!(
-                    "QUERY_UNCERTAIN guid={guid:016X} answer={:?} indexed={} dynamic={:?} transform={:?} spatial={:?} record={record:?}",
+                    "QUERY_UNCERTAIN guid={guid:016X} answer={:?} indexed={} dynamic={:?} transform={:?} spatial={:?} record={record:?} parent={:?} group={:?} saved_group={:?} chain_gap={}",
                     record.answer(center, radius),
                     reader.spatial_guids.contains(&guid),
                     reader.dynamic.get(&guid).map(|d| d.manager),
                     object.and_then(|o| o.world_transform()).map(|t| t.position),
                     object.map(|o| (o.spatial.sim, o.spatial.model, o.spatial.effect, o.spatial.tree)),
+                    object.and_then(|o| o.transform?.parent),
+                    object.map(|o| o.group),
+                    reader.world.saved_group(guid),
+                    sight::chain_gap(reader, guid)
+                        .map_or_else(|| "none".to_owned(), |gap| gap.to_string()),
                 );
             }
         }

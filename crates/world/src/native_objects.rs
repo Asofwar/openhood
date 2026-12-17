@@ -758,18 +758,17 @@ impl NativeObjects {
     }
 
     /// The saved slot link of a placement while the object still holds it:
-    /// the same parent and local pose, in the same group. `None` for an
-    /// object without a saved link, created at runtime, or changed since.
+    /// the same parent, slot and local pose. A later change of group alone
+    /// keeps the link. `None` for an object without a saved link, created at
+    /// runtime, or attached again since.
     pub fn loaded_link(&self, guid: u64) -> Option<LoadedLink> {
         let saved = self.saved.get(self.saved_order(guid)?)?;
         saved.transform?.parent?;
         let current = self.get(self.handle_for_guid(guid)?)?;
-        (current.group == saved.group && current.transform == saved.transform).then_some(
-            LoadedLink {
-                group: saved.group,
-                detached: saved.detached,
-            },
-        )
+        (current.transform == saved.transform).then_some(LoadedLink {
+            group: saved.group,
+            detached: saved.detached,
+        })
     }
 
     /// Borrows the state of the entity identified by a native handle.
@@ -2722,7 +2721,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_motion_composes_static_descendants_until_detached() -> Result<()> {
+    fn saved_motion_moves_static_descendants_and_their_bodies_until_detached() -> Result<()> {
         let child = |id, parent| {
             let mut state = object(id, Some(parent));
             state
@@ -2747,7 +2746,9 @@ mod tests {
         let grandchild = world.saved_world_transform(3).unwrap();
         assert_eq!(grandchild.position, [-2., 6., -6.]);
         assert_eq!(world.world_pose(3).unwrap().position, grandchild.position);
-        assert_eq!(world.saved_spatial_transform(3), Some(original));
+        // Each parent update re-inserts the descendants' bodies.
+        assert_ne!(original, grandchild);
+        assert_eq!(world.saved_spatial_transform(3), Some(grandchild));
         let detached = world.saved_world_transform(2).unwrap();
         world
             .replace_saved_transform(2, detached, detached)

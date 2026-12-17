@@ -433,7 +433,7 @@ fn slot_children_take_the_pose_their_manager_load_leaves() {
 }
 
 #[test]
-fn a_runtime_link_across_groups_is_not_a_skipped_saved_link() {
+fn a_runtime_link_across_groups_follows_the_attached_pose() {
     use oh_world::native_objects::{appearance::Appearance, NativeParent, SlotAttachment};
 
     let _fixture = TEST_WORLD
@@ -465,22 +465,51 @@ fn a_runtime_link_across_groups_is_not_a_skipped_saved_link() {
         slot_hash: 1,
         flags: [0, 0],
     };
-    let local = NativeTransform {
-        position: [730., 1., 730.],
+    let local = |z| NativeTransform {
+        position: [0., 0., z],
         rotation: [0., 0., 0., 1.],
         parent: Some(parent),
     };
+    // The slot lifts its child by one metre.
     let frame = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
     assert_eq!(
-        world.attach_with_offset(0x51, local, frame, false),
+        world.attach_with_offset(0x51, local(2.), frame, false),
         Some(SlotAttachment::Attached)
     );
-    let _reader = mount(world, HashMap::new());
-    // No box at the slot-local pose: the load never skipped this link.
-    let (local_pose, _) = ranged([730., 1.5, 730.], 0.1);
-    assert!(local_pose.confirmed.is_empty() && local_pose.uncertain.is_empty());
-    // Near the attached pose the answer stays open.
-    let (attached, _) = ranged([1490., 2.5, 1490.], 0.1);
-    assert!(attached.confirmed.is_empty());
-    assert_eq!(attached.uncertain, [0x51]);
+    let reader = mount(world, HashMap::new());
+    crate::simulator_table::install(
+        SimulatorTables::after_pending_adds(reader.handle(), &[0x50, 0x51]).unwrap(),
+    );
+    let found = |centre: [f32; 3]| {
+        let (reference, _) = ranged(centre, 0.1);
+        assert!(reference.uncertain.is_empty(), "{centre:?}");
+        let collected = range_query_candidates(centre, 0.1, QueryKind::Collect).unwrap();
+        let counted = range_query_candidates(centre, 0.1, QueryKind::Count).unwrap();
+        assert_eq!(collected.confirmed, reference.confirmed, "{centre:?}");
+        assert_eq!(counted.confirmed, reference.confirmed, "{centre:?}");
+        assert!(collected.uncertain.is_empty() && counted.uncertain.is_empty());
+        reference.confirmed
+    };
+    let with_world = |change: &dyn Fn(&mut NativeObjects)| {
+        change(&mut READERS.lock().unwrap().active.as_mut().unwrap().world);
+    };
+    // The attachment moves the record to the composed pose, whatever the
+    // groups of the child and its holder.
+    assert_eq!(found([760., 1.5, 762.]), [0x51]);
+    assert!(found([740., 1.5, 740.]).is_empty());
+    // A new offset in the same slot moves the record again.
+    with_world(&|world| {
+        assert_eq!(
+            world.attach_with_offset(0x51, local(4.), frame, false),
+            Some(SlotAttachment::Unchanged)
+        );
+    });
+    assert_eq!(found([760., 1.5, 764.]), [0x51]);
+    assert!(found([760., 1.5, 762.]).is_empty());
+    // Moving the holder moves its child's record with it.
+    with_world(&|world| {
+        assert_eq!(world.set_saved_position(0x50, [770., 0., 770.]), Some(true));
+    });
+    assert_eq!(found([770., 1.5, 774.]), [0x51]);
+    assert!(found([760., 1.5, 764.]).is_empty());
 }

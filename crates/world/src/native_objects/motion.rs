@@ -105,8 +105,9 @@ impl NativeObjects {
             })
     }
 
-    /// The body's last insertion pose. A parent update alone never moves
-    /// a child's body, and sub-centimetre translations accumulate.
+    /// The body's last insertion pose. A Transform update of a parent also
+    /// re-inserts its attached descendants; sub-centimetre translations
+    /// accumulate.
     pub fn saved_spatial_transform(&self, guid: u64) -> Option<NativeTransform> {
         let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
         self.world_poses.get(index)?.map(|pose| pose.indexed)
@@ -172,7 +173,10 @@ impl NativeObjects {
     }
 
     // Validate the full subtree before publishing a pose or changing any link.
-    // A child follows its parent visually, keeping its previous physics insertion.
+    // A Transform update re-inserts the body within the physics tolerance and
+    // makes every attached descendant re-insert its own body at its composed
+    // pose. A new slot frame under an unchanged local pose sends no update,
+    // so the subtree keeps its insertions.
     pub(super) fn replace_subtree(
         &mut self,
         handle: u32,
@@ -184,13 +188,13 @@ impl NativeObjects {
         }
         let entity = self.entity_for_handle(handle)?;
         let guid = self.get(handle)?.guid;
-        if let Some(old) = self.pose_for_handle(handle) {
-            pose.indexed = if local.parent.is_some() && self.get(handle)?.transform == Some(local) {
-                old.indexed
-            } else {
-                index_pose(Some(old.indexed), pose.transform)
-            };
-        }
+        let updated = local.parent.is_none() || self.get(handle)?.transform != Some(local);
+        let insertion = |old: Option<SavedPose>, pose: &SavedPose| match old {
+            Some(old) if updated => index_pose(Some(old.indexed), pose.transform),
+            Some(old) => old.indexed,
+            None => pose.indexed,
+        };
+        pose.indexed = insertion(self.pose_for_handle(handle), &pose);
         let mut changes: Vec<_> = self.attached_poses(handle, guid, pose).collect();
         let mut next = 0;
         while next < changes.len() {
@@ -198,9 +202,7 @@ impl NativeObjects {
             if !holder.valid() {
                 return None;
             }
-            if let Some(old) = self.pose_for_handle(child) {
-                changes[next].2.indexed = old.indexed;
-            }
+            changes[next].2.indexed = insertion(self.pose_for_handle(child), &holder);
             changes.extend(self.attached_poses(child, owner, holder));
             next += 1;
         }
