@@ -697,15 +697,24 @@ impl RouteScene {
         owner: u64,
         catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<u32>>,
     ) -> Result<bool, Unsupported> {
+        self.window_product(reader, owner, catalog)
+            .map_err(|_| self.refuse("window catalog", owner))
+    }
+
+    /// [`Self::is_window`] without refusing; only readable answers are kept.
+    fn window_product(
+        &self,
+        reader: &Reader,
+        owner: u64,
+        catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<u32>>,
+    ) -> anyhow::Result<bool> {
         let Some(key) = catalog_key(reader, owner) else {
             return Ok(false);
         };
         if let Some(&window) = self.buildings.borrow().windows.get(&key) {
             return Ok(window);
         }
-        let window = catalog(key)
-            .map_err(|_| self.refuse("window catalog", owner))?
-            .is_some_and(|categories| categories & WINDOW_CATEGORY != 0);
+        let window = catalog(key)?.is_some_and(|categories| categories & WINDOW_CATEGORY != 0);
         self.buildings.borrow_mut().windows.insert(key, window);
         Ok(window)
     }
@@ -736,17 +745,20 @@ impl RouteScene {
     ) -> Result<bool, Unsupported> {
         let mut unplaced = None;
         for &(guid, position) in self.catalogued(reader) {
-            if let Some(position) = position {
-                let [x, y, z] = std::array::from_fn(|i| position[i] - point[i]);
-                if x * x + z * z > WINDOW_REACH * WINDOW_REACH || y.abs() > WINDOW_HEIGHT {
-                    continue;
+            let Some(position) = position else {
+                // Only a readable window without a pose may stand here; an
+                // unreadable product anywhere else must not close every wall.
+                if matches!(self.window_product(reader, guid, catalog), Ok(true)) {
+                    unplaced.get_or_insert(guid);
                 }
+                continue;
+            };
+            let [x, y, z] = std::array::from_fn(|i| position[i] - point[i]);
+            if x * x + z * z > WINDOW_REACH * WINDOW_REACH || y.abs() > WINDOW_HEIGHT {
+                continue;
             }
             if self.is_window(reader, guid, catalog)? {
-                if position.is_some() {
-                    return Ok(true);
-                }
-                unplaced.get_or_insert(guid);
+                return Ok(true);
             }
         }
         match unplaced {
@@ -1044,6 +1056,12 @@ mod tests {
         assert_eq!(
             passage(objects, &[([5., 2., 5.], None)]),
             [(true, Some(("window without pose", 34)), false)]
+        );
+        // An unreadable product without a pose leaves remote walls closed.
+        let objects = vec![catalogued(35, None, 3)];
+        assert_eq!(
+            passage(objects, &[([5., 2., 5.], None)]),
+            [(false, None, false)]
         );
     }
 
