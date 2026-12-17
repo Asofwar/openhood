@@ -31,7 +31,13 @@ fn call_lock_event(query: PortalQuery, callback: Option<PortalLocked>) -> Result
         u8::from(query.initially_locked),
         &mut answer,
     );
-    (status == 1).then_some(answer).ok_or(Unsupported)
+    match status {
+        1 => Ok(answer),
+        // The script handler failed. Like any answer outside the portal
+        // states, zero disables further calls for the lot.
+        2 => Ok(0),
+        _ => Err(Unsupported),
+    }
 }
 
 /// A null SAFEARRAY and an empty one both clear the selected list.
@@ -158,6 +164,30 @@ mod tests {
             call_lock_event(PortalQuery { to: 4, ..query }, Some(handler)),
             Err(Unsupported)
         );
+    }
+
+    #[test]
+    fn a_failed_script_handler_is_an_answer_outside_the_states() {
+        extern "system" fn failing(
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u16,
+            _: u16,
+            _: u8,
+            _: *mut u32,
+        ) -> i32 {
+            2
+        }
+        let query = PortalQuery {
+            lot: 7,
+            router: 9,
+            owner: 11,
+            from: 1,
+            to: 2,
+            initially_locked: false,
+        };
+        assert_eq!(call_lock_event(query, Some(failing)), Ok(0));
     }
 
     #[test]

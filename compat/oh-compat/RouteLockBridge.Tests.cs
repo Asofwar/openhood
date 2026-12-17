@@ -121,7 +121,7 @@ public static class RouteLockBridgeTests
             Console.SetError(report);
             try
             {
-                Check(query(1, 2, 3, 4, 5, 1, out result) == 0 && result == 0, "script error stays inside ABI");
+                Check(query(1, 2, 3, 4, 5, 1, out result) == 2 && result == 0, "script error is a distinct status");
                 Check(report.ToString().Contains("fixture"), "script error reported");
             }
             finally { Console.SetError(stderr); }
