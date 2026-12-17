@@ -32,7 +32,6 @@ pub(super) struct LotOptions {
     pub(super) facings: u32,
     pub(super) room: i32,
     pub(super) platform: i32,
-    pub(super) has_ignored: bool,
     pub(super) ignored: Vec<u64>,
     pub(super) depth: [f32; 2],
     pub(super) scale: i32,
@@ -45,7 +44,6 @@ impl Default for LotOptions {
             facings: 255,
             room: -1,
             platform: -1,
-            has_ignored: false,
             ignored: Vec::new(),
             depth: [0.; 2],
             scale: 1,
@@ -499,7 +497,6 @@ pub(super) fn find(
                 let crossed = Request {
                     lot: LotOptions {
                         ignored: Vec::new(),
-                        has_ignored: false,
                         depth: [0.; 2],
                         ..request.lot
                     },

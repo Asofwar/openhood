@@ -106,7 +106,6 @@ impl Placement {
         if request.flags & !LOT_FLAGS != 0
             || (request.flags & ALTERNATE_AREAS != 0
                 && (subject.spatial.sim || request.flags & CHECK_TILE != 0))
-            || options.has_ignored
             || request.initial >= 0
             || (options.facings != 0 && options.facings & 255 == 0)
         {

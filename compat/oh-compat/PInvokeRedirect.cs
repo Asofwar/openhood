@@ -350,6 +350,8 @@ namespace OpenHood.Compat
                 AdjustArrayParameter(module, "ScriptCore.World", "World_CapturePhoto", 3, 1,
                     "Sims3.SimIFace.ObjectGuid[]", VariantType.None, typeof(PhotoBridge));
                 AdjustWeatherSettings(module);
+                AdjustArrayParameter(module, "ScriptCore.World", "World_FindGoodLocation", 15, 9,
+                    "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustArrayParameter(module, "ScriptCore.World", "World_FindGoodLocationAtCustomDepth", 17, 9,
                     "System.UInt64[]", VariantType.UI8, typeof(SlotNamesMarshaler), "object-ids");
                 AdjustPlacementValidator(module);
