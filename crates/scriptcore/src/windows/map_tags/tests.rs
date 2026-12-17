@@ -516,6 +516,24 @@ fn an_inactive_window_keeps_its_procedures_until_it_rejoins_the_tree() {
 }
 
 #[test]
+fn a_forced_tick_places_a_window_that_was_never_attached_from_its_zero_area() {
+    let mut windows = registry();
+    windows.configure_tags(settings(), Some(view(0.)));
+    let (handle, _) = windows.create(crate::windows::WINDOW_CLASS).unwrap();
+    assert_eq!(windows.windows[&handle].actual, None);
+    windows.bind(handle, true, Some(world_point([0., 4., 0.])));
+    let windows = std::sync::Mutex::new(windows);
+    assert!(refresh_with(
+        &windows,
+        true,
+        Some(handle),
+        || Some(view(0.)),
+        |_| unreachable!()
+    ));
+    assert_eq!(lock(&windows).anchors[&handle].shift, [81., 43.]);
+}
+
+#[test]
 fn projection_respects_a_parent_with_different_simulation_and_render_origins() {
     let (mut windows, parent) = with_window();
     let child = windows.add_native(24, 25, false).unwrap();
