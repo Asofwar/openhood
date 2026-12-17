@@ -431,16 +431,23 @@ fn a_refused_segment_names_its_cause() {
         refusal(&world, [f32::NAN, 0.], None),
         SegmentRefusal::NonFinite
     );
+    let line = line!() + 1;
     world.invalidate(23, |_, _, _| {});
     world.invalidate(17, |_, _, _| {});
     world.invalidate(7, |_, _, _| {});
+    let unknown = |refusal| match refusal {
+        SegmentRefusal::UnknownOwner { owner, site } => (owner, site.line()),
+        other => panic!("{other:?}"),
+    };
     assert_eq!(
-        refusal(&world, [250., 22.], Some([1., 2.])),
-        SegmentRefusal::UnknownOwner(17)
+        unknown(refusal(&world, [250., 22.], Some([1., 2.]))),
+        (17, line + 1)
     );
+    let refused = world.segment_refusal([250., 22.], [256., 22.], &params, &[17], None);
+    assert_eq!(unknown(refused), (23, line));
     assert_eq!(
-        world.segment_refusal([250., 22.], [256., 22.], &params, &[17], None),
-        SegmentRefusal::UnknownOwner(23)
+        refused.to_string(),
+        format!("stale_owner:0000000000000017@route_search/planner/world_blockers/tests.rs:{line}")
     );
     world.resolved(17);
     world.resolved(23);
@@ -449,10 +456,6 @@ fn a_refused_segment_names_its_cause() {
         SegmentRefusal::Height([1., 2.])
     );
     assert_eq!(refusal(&world, [250., 22.], None), SegmentRefusal::Other);
-    assert_eq!(
-        SegmentRefusal::UnknownOwner(0xAB).to_string(),
-        "stale_owner:00000000000000AB"
-    );
     assert_eq!(
         SegmentRefusal::Height([1.5, -2.]).to_string(),
         "height:1.5,-2"

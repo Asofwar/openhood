@@ -126,16 +126,16 @@ fn the_trace_names_only_the_first_refused_segment() {
     let mut trace = String::new();
     let from = [604.5, 1335.0];
     let to = [609.25, 1485.0];
-    write_segment_refused(
-        &mut trace,
-        SegmentRefusal::UnknownOwner(0x42),
-        from,
-        to,
-        false,
-    );
+    let refusal = SegmentRefusal::UnknownOwner {
+        owner: 0x42,
+        site: std::panic::Location::caller(),
+    };
+    let site = refusal.to_string();
+    write_segment_refused(&mut trace, refusal, from, to, false);
     write_segment_refused(&mut trace, SegmentRefusal::NonFinite, to, from, true);
+    assert!(site.starts_with("stale_owner:0000000000000042@"));
     assert_eq!(
         trace,
-        " segment_refused=stale_owner:0000000000000042,from:604.5,1335,to:609.25,1485,water:false"
+        format!(" segment_refused={site},from:604.5,1335,to:609.25,1485,water:false")
     );
 }

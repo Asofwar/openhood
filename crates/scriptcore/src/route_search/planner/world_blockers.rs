@@ -1,6 +1,6 @@
 //! World-space route obstacles. See `docs/scriptcore/RouteWorldBlockers.md`.
 
-use std::collections::HashSet;
+use std::{collections::HashMap, panic::Location};
 
 use super::{job::PlanParams, portal_cost::path_type_mask};
 use crate::{
@@ -29,8 +29,12 @@ fn water_only(mask: u64) -> bool {
 pub(crate) enum SegmentRefusal {
     /// An end point is not finite.
     NonFinite,
-    /// The shapes of this owner were invalidated and not registered again.
-    UnknownOwner(u64),
+    /// The shapes of this owner were invalidated at `site` and not
+    /// registered again.
+    UnknownOwner {
+        owner: u64,
+        site: &'static Location<'static>,
+    },
     /// The ground height for the sea test failed at this point.
     Height(Point),
     /// No cause was identified.
@@ -41,7 +45,13 @@ impl std::fmt::Display for SegmentRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NonFinite => f.write_str("non_finite"),
-            Self::UnknownOwner(owner) => write!(f, "stale_owner:{owner:016X}"),
+            Self::UnknownOwner { owner, site } => {
+                let file = site.file().replace('\\', "/");
+                let file = file
+                    .rsplit_once("/src/")
+                    .map_or(file.as_str(), |(_, path)| path);
+                write!(f, "stale_owner:{owner:016X}@{file}:{}", site.line())
+            }
             Self::Height([x, z]) => write!(f, "height:{x},{z}"),
             Self::Other => f.write_str("other"),
         }
@@ -119,8 +129,9 @@ pub(crate) struct WorldBlockers {
     width: usize,
     buckets: Vec<Vec<usize>>,
     entries: Vec<Blocker>,
-    stale: HashSet<u64>,
-    exterior: std::collections::HashMap<u64, (bool, i8)>,
+    /// Invalidated owners and where each was invalidated.
+    stale: HashMap<u64, &'static Location<'static>>,
+    exterior: HashMap<u64, (bool, i8)>,
 }
 
 struct Query<'a> {
@@ -149,7 +160,7 @@ impl WorldBlockers {
             width,
             buckets: vec![Vec::new(); len],
             entries: Vec::new(),
-            stale: HashSet::new(),
+            stale: HashMap::new(),
             exterior: Default::default(),
         })
     }
@@ -203,8 +214,9 @@ impl WorldBlockers {
 
     /// All entries from one direct shape have to leave both spatial indices,
     /// even references whose query key is the complement of the owner.
+    #[track_caller]
     pub(crate) fn invalidate(&mut self, source: u64, mut clear: impl FnMut(u64, u64, u64)) {
-        self.stale.insert(source);
+        self.stale.insert(source, Location::caller());
         self.exterior.remove(&source);
         let previous = self.entries.len();
         self.entries.retain(|entry| {
@@ -242,12 +254,16 @@ impl WorldBlockers {
 
     /// The lowest owner whose shapes are invalidated and not yet registered
     /// again, other than the follower and the ignored objects.
-    fn unknown_owner(&self, follower: u64, ignored: &[u64]) -> Option<u64> {
+    fn unknown_owner(
+        &self,
+        follower: u64,
+        ignored: &[u64],
+    ) -> Option<(u64, &'static Location<'static>)> {
         self.stale
             .iter()
-            .copied()
-            .filter(|&id| id != follower && !ignored.contains(&id))
-            .min()
+            .map(|(&id, &site)| (id, site))
+            .filter(|&(id, _)| id != follower && !ignored.contains(&id))
+            .min_by_key(|&(id, _)| id)
     }
 
     /// Why [`Self::segment_blocked`] refused, given the first point whose
@@ -263,8 +279,8 @@ impl WorldBlockers {
     ) -> SegmentRefusal {
         if !from.into_iter().chain(to).all(f32::is_finite) {
             SegmentRefusal::NonFinite
-        } else if let Some(owner) = self.unknown_owner(params.follower, ignored) {
-            SegmentRefusal::UnknownOwner(owner)
+        } else if let Some((owner, site)) = self.unknown_owner(params.follower, ignored) {
+            SegmentRefusal::UnknownOwner { owner, site }
         } else if let Some(point) = failed_height {
             SegmentRefusal::Height(point)
         } else {

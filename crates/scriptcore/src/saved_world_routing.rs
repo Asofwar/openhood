@@ -162,6 +162,7 @@ impl SavedWorldRouting {
     }
 
     /// The owner's flags equal the saved ones again, so its saved shapes apply.
+    #[track_caller]
     pub(crate) fn restore_saved_shapes(&mut self, owner: u64) {
         self.mark_shapes_stale(owner);
         if self.refresh_world_owner(owner) {
@@ -170,6 +171,7 @@ impl SavedWorldRouting {
     }
 
     /// The owner's saved shapes no longer describe its footprint and cannot be rebuilt.
+    #[track_caller]
     pub(crate) fn mark_shapes_stale(&mut self, owner: u64) {
         self.invalidate_world_owner(owner);
         self.stale_shapes.insert(owner);
@@ -188,6 +190,7 @@ impl SavedWorldRouting {
     /// the current footprint flags. The replacement is accepted only when the
     /// saved outlines reproduce the cached group; otherwise the owner's saved
     /// shapes stay unusable until its flags return to the saved ones.
+    #[track_caller]
     pub(crate) fn replace_owner_outline(
         &mut self,
         owner: u64,
@@ -215,6 +218,7 @@ impl SavedWorldRouting {
     /// new one. The object's Location must stay on the shape's lot and
     /// level. Owners whose shapes cannot be carried stay unusable, as after
     /// an unresolved flag change.
+    #[track_caller]
     pub(crate) fn move_owner_outline(
         &mut self,
         owner: u64,
@@ -382,6 +386,7 @@ impl SavedWorldRouting {
 
     /// Hiding a footprint suspends its shapes without discarding the saved
     /// outlines needed to register the same footprint again.
+    #[track_caller]
     pub(super) fn set_footprint_registration(&mut self, owner: u64, enabled: bool) {
         if enabled {
             if !self.removed_owners.remove(&owner) {

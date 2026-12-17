@@ -122,6 +122,7 @@ pub(super) fn read(
 }
 
 impl SavedWorldRouting {
+    #[track_caller]
     #[cfg(native_stubs)]
     pub(crate) fn register_exterior(
         &mut self,
@@ -147,6 +148,7 @@ impl SavedWorldRouting {
         true
     }
 
+    #[track_caller]
     pub(super) fn invalidate_world_owner(&mut self, owner: u64) {
         if let Some(source) = self.world_shapes.get(&owner) {
             self.dirty_lots.insert(source.lot);
@@ -165,6 +167,7 @@ impl SavedWorldRouting {
         }
     }
 
+    #[track_caller]
     pub(super) fn refresh_world_owner(&mut self, owner: u64) -> bool {
         if self.owner_removed(owner) {
             return true;
@@ -317,10 +320,19 @@ mod tests {
         routing.restore_saved_shapes(17);
         assert!(known(&routing));
         routing.mark_shapes_stale(17);
+        let line = line!() + 1;
         routing.set_footprint_registration(17, true);
         assert!(
             !known(&routing),
             "a shown footprint whose shapes are unknown refuses"
+        );
+        let params = crate::route_search::planner::job::PlanParams::default();
+        let refusal = routing
+            .blockers
+            .segment_refusal([1., 1.], [2., 2.], &params, &[], None);
+        assert_eq!(
+            refusal.to_string(),
+            format!("stale_owner:0000000000000011@saved_world_routing/world_blockers.rs:{line}")
         );
         assert!(routing.remove_owner_shapes(17));
         assert!(known(&routing));
