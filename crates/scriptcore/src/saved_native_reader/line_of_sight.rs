@@ -140,7 +140,8 @@ pub(super) fn segment(
 pub(super) struct SightHit {
     pub(super) guid: u64,
     pub(super) point: [f32; 3],
-    /// Record flags (`+0x34`): `0x4` wall, `0x10` window side, `0x2` floor.
+    /// Record flags (`+0x34`): `0x4` wall, `0x10` model kind (windows among
+    /// them), `0x2` floor.
     pub(super) flags: u32,
     /// The record's shape reports type `0x065BAD16` (slot 1 of its vtable).
     pub(super) floor_shape: bool,
@@ -154,8 +155,9 @@ pub(super) struct Unsupported;
 pub(super) trait SightWorld {
     /// First record between the two points for sight query kind `0x10`.
     fn cast(&mut self, eye: [f32; 3], target: [f32; 3]) -> Result<Option<SightHit>, Unsupported>;
-    /// New eye behind the wall if a door lets the line through, or `None`.
-    fn through_door(
+    /// New eye behind the wall if a window in it lets the line through, or
+    /// `None`.
+    fn through_wall(
         &mut self,
         hit: &SightHit,
         eye: [f32; 3],
@@ -179,7 +181,7 @@ const MAX_PASSES: usize = 4096;
 
 /// `World_CanSeeObjectImpl` supplies an empty ignore list. The line must hit
 /// the target itself before reaching its centre. Restart just beyond an ignored
-/// record or open floor, and beyond a door or window when `pass_through` allows it.
+/// record or open floor, and beyond a wall window or a window body when `pass_through` allows it.
 pub(super) fn can_see(
     world: &mut impl SightWorld,
     eye: [f32; 3],
@@ -224,7 +226,7 @@ pub(super) fn cast_to_object(
             continue;
         }
         let passage = if pass_through && hit.flags & 0x4 != 0 {
-            Some(world.through_door(&hit, eye)?)
+            Some(world.through_wall(&hit, eye)?)
         } else if pass_through && hit.flags & 0x10 != 0 {
             Some(world.through_window(&hit, eye)?)
         } else {
@@ -527,7 +529,7 @@ mod tests {
     }
     struct Scripted {
         hits: Vec<Option<SightHit>>,
-        door: Option<[f32; 3]>,
+        past_wall: Option<[f32; 3]>,
         floor: bool,
         eyes: Vec<[f32; 3]>,
     }
@@ -537,12 +539,12 @@ mod tests {
             self.eyes.push(eye);
             Ok(self.hits.remove(0))
         }
-        fn through_door(
+        fn through_wall(
             &mut self,
             _: &SightHit,
             _: [f32; 3],
         ) -> Result<Option<[f32; 3]>, Unsupported> {
-            Ok(self.door)
+            Ok(self.past_wall)
         }
         fn through_window(
             &mut self,
@@ -568,7 +570,7 @@ mod tests {
     fn scripted(hits: Vec<Option<SightHit>>) -> Scripted {
         Scripted {
             hits,
-            door: None,
+            past_wall: None,
             floor: false,
             eyes: Vec::new(),
         }
@@ -646,18 +648,18 @@ mod tests {
     }
 
     #[test]
-    fn doors_and_windows_pass_only_when_asked() {
+    fn walls_and_windows_pass_only_when_asked() {
         let center = [0.0, 1.0, 0.0];
         let wall = || hit(4, [3.0, 1.0, 0.0], 0x4);
         let mut world = scripted(vec![wall(), hit(7, [1.0, 1.0, 0.0], 0x40)]);
-        world.door = Some([2.5, 1.0, 0.0]);
+        world.past_wall = Some([2.5, 1.0, 0.0]);
         assert_eq!(
             can_see(&mut world, [5.0, 1.0, 0.0], 7, center, &[], true),
             Ok(true)
         );
         assert_eq!(world.eyes[1], [2.5, 1.0, 0.0]);
         let mut world = scripted(vec![wall()]);
-        world.door = Some([2.5, 1.0, 0.0]);
+        world.past_wall = Some([2.5, 1.0, 0.0]);
         assert_eq!(
             can_see(&mut world, [5.0, 1.0, 0.0], 7, center, &[], false),
             Ok(false)

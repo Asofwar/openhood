@@ -6228,6 +6228,8 @@ struct QueryCache {
     lots: Option<LotCache>,
     // Point and sky probes have different physics admission rules.
     sight: [Option<route_candidates::RouteScene>; 2],
+    /// Lot buildings of the sight scenes, kept across revisions.
+    buildings: [route_candidates::Buildings; 2],
 }
 
 #[cfg(native_stubs)]
@@ -6235,8 +6237,17 @@ fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) ->
     let mut cache = reader.query_cache.borrow_mut();
     let key = (reader.world.revision(), reader.query_revision);
     if cache.key != Some(key) {
+        // Lot buildings depend only on the saved package, not on objects.
+        let sight = std::mem::take(&mut cache.sight);
+        let kept = std::mem::take(&mut cache.buildings);
+        let buildings = sight
+            .into_iter()
+            .zip(kept)
+            .map(|(scene, kept)| scene.map_or(kept, route_candidates::RouteScene::into_buildings));
+        let mut buildings = buildings.collect::<Vec<_>>();
         *cache = QueryCache {
             key: Some(key),
+            buildings: [buildings.remove(0), buildings.remove(0)],
             ..QueryCache::default()
         };
     }

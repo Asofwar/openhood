@@ -3,9 +3,14 @@
 pub(super) mod placement;
 pub(super) mod visibility;
 
-use std::{cell::RefCell, cmp::Reverse, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    cmp::{Ordering, Reverse},
+    collections::HashMap,
+    sync::Arc,
+};
 
-use oh_dbpf::Tgi;
+use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot::PlantGroup, speedtree, types};
 use oh_world::native_objects::rotate_vector;
 
@@ -119,6 +124,64 @@ struct Building {
     roofs: Vec<scene_ray::roofs::Roof>,
 }
 
+/// Build category of a window in the catalog product.
+const WINDOW_CATEGORY: u32 = 0x4;
+/// Horizontal reach from a window object's position to the wall points its
+/// opening can cover. The widest catalog windows span three tiles.
+const WINDOW_REACH: f32 = 2.5;
+/// Vertical reach from a window object's position to the wall points its
+/// opening can cover: one storey.
+const WINDOW_HEIGHT: f32 = 4.;
+
+/// Lot buildings and catalog facts read from one saved package. They do
+/// not change when objects move, so they outlive the object records.
+#[derive(Default)]
+pub(crate) struct Buildings {
+    source: Option<(Arc<Package>, Option<u32>)>,
+    lots: HashMap<u64, Option<Building>>,
+    modes: HashMap<Tgi, Option<u32>>,
+    windows: HashMap<Tgi, bool>,
+}
+
+impl Buildings {
+    /// Forgets everything read from another package or sea level.
+    fn keep_for(&mut self, package: &Arc<Package>, sea_level: Option<f32>) {
+        let sea_level = sea_level.map(f32::to_bits);
+        let same = self
+            .source
+            .as_ref()
+            .is_some_and(|(kept, level)| Arc::ptr_eq(kept, package) && *level == sea_level);
+        if !same {
+            *self = Self {
+                source: Some((Arc::clone(package), sea_level)),
+                ..Self::default()
+            };
+        }
+    }
+}
+
+/// Which part of a lot's building a segment can meet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LotReach {
+    /// Walls, fences, stairs and floors stand on the lot's tiles.
+    Structure,
+    /// Only roofs overhang this far past the lot.
+    Roofs,
+}
+
+fn lot_reach(local: [Point; 2], bounds: [f32; 4]) -> Option<LotReach> {
+    if sight::near_lot(local, bounds, sight::LOT_BUILD_REACH) {
+        Some(LotReach::Structure)
+    } else if sight::near_lot(local, bounds, sight::ROOF_REACH) {
+        Some(LotReach::Roofs)
+    } else {
+        None
+    }
+}
+
+/// Why a cast was refused and the object or lot it concerns.
+pub(crate) type Refusal = (&'static str, u64);
+
 /// A search borrows an immutable reader for its whole lifetime. Cache the
 /// object volumes once, and open a building only when a ray can reach it.
 #[derive(Default)]
@@ -126,9 +189,9 @@ pub(crate) struct RouteScene {
     mask: u32,
     records: Vec<Record>,
     unknown: Vec<(u64, u64, i32, Point, f32)>,
-    lots: RefCell<HashMap<u64, Option<Building>>>,
-    modes: RefCell<HashMap<Tgi, Option<u32>>>,
+    buildings: RefCell<Buildings>,
     levels: RefCell<HashMap<u64, i32>>,
+    refusal: Cell<Option<Refusal>>,
 }
 
 fn shown_level(lot: u64, top: i32, raised: Lift) -> i32 {
@@ -177,7 +240,7 @@ impl<F: FnMut(Point, Point) -> Hit> SightWorld for RouteLine<F> {
     fn cast(&mut self, start: Point, end: Point) -> Result<Option<SightHit>, los::Unsupported> {
         (self.0)(start, end).map_err(|_| los::Unsupported)
     }
-    fn through_door(&mut self, _: &SightHit, _: Point) -> Result<Option<Point>, los::Unsupported> {
+    fn through_wall(&mut self, _: &SightHit, _: Point) -> Result<Option<Point>, los::Unsupported> {
         Ok(None)
     }
     fn through_window(
@@ -191,6 +254,69 @@ impl<F: FnMut(Point, Point) -> Hit> SightWorld for RouteLine<F> {
         Ok(false)
     }
 }
+/// `World_CanSeeObjectImpl` may pass windows. A floor hit from the scene is
+/// a tile the lot-triangle test kept, so it never opens.
+struct SceneSight<'a> {
+    scene: &'a RouteScene,
+    reader: &'a Reader,
+    raised: Lift,
+}
+
+impl SightWorld for SceneSight<'_> {
+    fn cast(&mut self, start: Point, end: Point) -> Result<Option<SightHit>, los::Unsupported> {
+        self.scene
+            .cast(self.reader, start, end, self.raised)
+            .map_err(|_| los::Unsupported)
+    }
+    fn through_wall(
+        &mut self,
+        hit: &SightHit,
+        _: Point,
+    ) -> Result<Option<Point>, los::Unsupported> {
+        let windows = self.scene.windows_near(self.reader, hit.point);
+        wall_passage(windows).map_err(|reason| {
+            self.scene.refuse(reason, 0);
+            los::Unsupported
+        })
+    }
+    fn through_window(
+        &mut self,
+        hit: &SightHit,
+        _: Point,
+    ) -> Result<Option<Point>, los::Unsupported> {
+        let window = self.scene.is_window(self.reader, hit.guid);
+        window_passage(window).map_err(|reason| {
+            self.scene.refuse(reason, hit.guid);
+            los::Unsupported
+        })
+    }
+    fn open_floor(&mut self, _: Point) -> Result<bool, los::Unsupported> {
+        Ok(false)
+    }
+}
+
+/// A wall lets the line through only where a catalog window stands in it.
+/// Without one in reach the line ends. Placing the eye past the opening is
+/// not reproduced.
+fn wall_passage(window_near: bool) -> Result<Option<Point>, &'static str> {
+    if window_near {
+        Err("window in wall")
+    } else {
+        Ok(None)
+    }
+}
+
+/// Of the bodies with kind `0x10`, only a catalog window can let the line
+/// through; every other one ends it. Placing the eye past the window is not
+/// reproduced.
+fn window_passage(window: bool) -> Result<Option<Point>, &'static str> {
+    if window {
+        Err("window body")
+    } else {
+        Ok(None)
+    }
+}
+
 fn to_object(
     cast: impl FnMut(Point, Point) -> Hit,
     eye: Point,
@@ -287,7 +413,10 @@ impl Reader {
             };
             let level = object.location.map_or(i32::MAX, |loc| loc.level);
             let mut add = |item: IndexItem| {
-                let Some(node) = index_node(item.center, item.bound_squared.sqrt()) else {
+                let reach = item.bound_squared.sqrt();
+                let Some(node) = index_node(item.center, reach) else {
+                    // The index placement is unknown, so the record may occlude.
+                    scene.unknown.push((owner, lot, level, item.center, reach));
                     return;
                 };
                 indexed.push((
@@ -349,6 +478,34 @@ impl Reader {
 }
 
 impl RouteScene {
+    /// Records why the current query is refused.
+    fn refuse(&self, reason: &'static str, about: u64) -> Unsupported {
+        self.refusal.set(Some((reason, about)));
+        Unsupported
+    }
+
+    /// The reason of the last refusal since [`Self::begin_query`].
+    pub(crate) fn refusal(&self) -> Option<Refusal> {
+        self.refusal.get()
+    }
+
+    /// Display levels can change without moving an object.
+    pub(crate) fn begin_query(&mut self) {
+        self.levels.get_mut().clear();
+        self.refusal.set(None);
+    }
+
+    pub(crate) fn with_buildings(self, buildings: Buildings) -> Self {
+        Self {
+            buildings: RefCell::new(buildings),
+            ..self
+        }
+    }
+
+    pub(crate) fn into_buildings(self) -> Buildings {
+        self.buildings.into_inner()
+    }
+
     fn top(&self, reader: &Reader, lot: u64, raised: Lift) -> Result<i32, Unsupported> {
         if lot == reader.global_object_group || !reader.lot_ids.contains(&lot) {
             return Ok(i32::MAX);
@@ -358,15 +515,16 @@ impl RouteScene {
             std::collections::hash_map::Entry::Occupied(current) => *current.get(),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let package = crate::save_resource_scope::active_package()
-                    .map_err(|_| Unsupported)?
-                    .ok_or(Unsupported)?;
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| self.refuse("no saved package", lot))?;
                 *slot.insert(
                     crate::display_levels::with_lot(
                         lot,
                         || display_level::load(&package, lot),
                         |display| display.current,
                     )
-                    .ok_or(Unsupported)?,
+                    .ok_or_else(|| self.refuse("display level", lot))?,
                 )
             }
         };
@@ -375,17 +533,20 @@ impl RouteScene {
 
     fn cast(&self, reader: &Reader, eye: Point, end: Point, raised: Lift) -> Hit {
         if !eye.into_iter().chain(end).all(f32::is_finite) {
-            return Err(Unsupported);
+            return Err(self.refuse("non-finite segment", 0));
         }
         let Some(mut ray) = scene_ray::Ray::view(eye, end) else {
             return Ok(None);
         };
-        let routing = reader.routing.as_ref().ok_or(Unsupported)?;
+        let routing = reader
+            .routing
+            .as_ref()
+            .ok_or_else(|| self.refuse("no routing", 0))?;
         let level = |lot| self.top(reader, lot, raised);
         let mut best = first_object(&self.records, eye, end, self.mask, level)?;
         ray.length = distance2(eye, best.as_ref().map_or(end, |hit| hit.point)).sqrt();
         let mut limit = ray.length;
-        let mut uncertain = f32::INFINITY;
+        let mut uncertain = (f32::INFINITY, 0);
         let mut consider = |distance: f32, flags: u32, guid: u64| {
             if distance > 0. && distance < limit {
                 best = Some(SightHit {
@@ -402,27 +563,30 @@ impl RouteScene {
                 consider(t, 1, 0);
             }
         }
+        let mut buildings = self.buildings.borrow_mut();
         for lot in &routing.lots {
             let local = [eye, end].map(|point| lot.world_to_local(point));
-            if !sight::near_lot(local, lot.local_bounds(), sight::LOT_BUILD_REACH) {
+            let Some(reach) = lot_reach(local, lot.local_bounds()) else {
                 continue;
-            }
+            };
             let id = lot.id();
-            let mut lots = self.lots.borrow_mut();
+            let package = crate::save_resource_scope::active_package()
+                .ok()
+                .flatten()
+                .ok_or_else(|| self.refuse("no saved package", id))?;
+            buildings.keep_for(&package, routing.sea_level);
+            let Buildings { lots, modes, .. } = &mut *buildings;
             let entry = match lots.entry(id) {
                 std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    let package = crate::save_resource_scope::active_package()
-                        .map_err(|_| Unsupported)?
-                        .ok_or(Unsupported)?;
                     let building = crate::save_handles::puddle_lot(package, id, routing.sea_level)
-                        .map_err(|_| Unsupported)?;
+                        .map_err(|_| self.refuse("lot floors", id))?;
                     slot.insert(match building {
                         None => None,
                         Some(floors) => {
                             let (walls, roofs) = floors
-                                .building_surfaces(&mut self.modes.borrow_mut(), true)
-                                .map_err(|_| Unsupported)?;
+                                .building_surfaces(modes, true)
+                                .map_err(|_| self.refuse("lot walls and roofs", id))?;
                             Some(Building {
                                 floors,
                                 walls,
@@ -439,18 +603,20 @@ impl RouteScene {
                 floors: &building.floors,
                 top,
             };
-            if self.mask & 2 != 0 {
-                if let Some(t) = scene_ray::lot_hit_ahead(ray, &shown) {
-                    consider(t, 2, 0);
+            if reach == LotReach::Structure {
+                if self.mask & 2 != 0 {
+                    if let Some(t) = scene_ray::lot_hit_ahead(ray, &shown) {
+                        consider(t, 2, 0);
+                    }
                 }
-            }
-            let walls = WallLot {
-                frame: shown.frame(),
-                walls: &building.walls,
-                top,
-            };
-            if let Some(t) = scene_ray::wall_hit(eye, end, [&walls]) {
-                consider(t * distance2(eye, end).sqrt(), 4, 0);
+                let walls = WallLot {
+                    frame: shown.frame(),
+                    walls: &building.walls,
+                    top,
+                };
+                if let Some(t) = scene_ray::wall_hit(eye, end, [&walls]) {
+                    consider(t * distance2(eye, end).sqrt(), 4, 0);
+                }
             }
             let roofs = scene_ray::roofs::intersections(
                 ray,
@@ -459,23 +625,67 @@ impl RouteScene {
                 &building.roofs,
                 shown_level,
             );
-            uncertain = uncertain.min(roofs.uncertain);
+            if roofs.uncertain < uncertain.0 {
+                uncertain = (roofs.uncertain, id);
+            }
             if let Some((distance, id)) = roofs.hit {
                 consider(distance, 0x9_0008, id);
             }
         }
-        if uncertain < limit {
-            return Err(Unsupported);
+        if uncertain.0 < limit {
+            return Err(self.refuse("roof uncertain", uncertain.1));
         }
         let reached = best.as_ref().map_or(end, |hit| hit.point);
-        for &(_, lot, floor, at, reach) in &self.unknown {
-            if sight::segment_distance_squared([eye, reached], at) <= reach * reach
+        for &(owner, lot, floor, at, reach) in &self.unknown {
+            // A body at a non-finite position may stand anywhere.
+            let distance = sight::segment_distance_squared([eye, reached], at);
+            if distance.partial_cmp(&(reach * reach)) != Some(Ordering::Greater)
                 && (floor == i32::MAX || floor <= level(lot)?)
             {
-                return Err(Unsupported);
+                return Err(self.refuse("unknown body", owner));
             }
         }
         Ok(best)
+    }
+
+    /// Whether the object's catalog product is a window. An object without
+    /// an OBJD or OBJK key, or whose key the catalog lacks, is none.
+    fn is_window(&self, reader: &Reader, owner: u64) -> bool {
+        let Some(key) = reader
+            .world
+            .handle_for_guid(owner)
+            .and_then(|handle| reader.world.get(handle))
+            .and_then(|object| object.catalog)
+            .filter(|key| matches!(key.type_id, types::OBJD | types::OBJK))
+        else {
+            return false;
+        };
+        *self
+            .buildings
+            .borrow_mut()
+            .windows
+            .entry(key)
+            .or_insert_with(|| {
+                crate::catalog_products::object_entry(key)
+                    .is_some_and(|product| product.build_categories & WINDOW_CATEGORY != 0)
+            })
+    }
+
+    /// Whether a catalog window stands close enough to cover the wall point.
+    fn windows_near(&self, reader: &Reader, point: Point) -> bool {
+        reader.world.iter().any(|object| {
+            let Some(position) = reader
+                .world
+                .world_pose(object.guid)
+                .map(|pose| pose.position)
+            else {
+                return false;
+            };
+            let [x, y, z] = std::array::from_fn(|i| position[i] - point[i]);
+            x * x + z * z <= WINDOW_REACH * WINDOW_REACH
+                && y.abs() <= WINDOW_HEIGHT
+                && self.is_window(reader, object.guid)
+        })
     }
 
     pub(crate) fn first_hit(
@@ -489,6 +699,29 @@ impl RouteScene {
             .map(|hit| (hit.guid, hit.point)))
     }
 
+    /// The target's body centre and the display level its lot shows while
+    /// the line looks for it; `None` when it has no body or Location.
+    fn target(&self, reader: &Reader, target: u64) -> Result<Option<(Point, Lift)>, Unsupported> {
+        let Some(location) = reader
+            .world
+            .handle_for_guid(target)
+            .and_then(|h| reader.world.get(h))
+            .and_then(|state| state.location)
+        else {
+            return Ok(None);
+        };
+        let Some(lot) = reader
+            .ray_lot(target)
+            .filter(|lot| *lot == reader.global_object_group || reader.lot_ids.contains(lot))
+        else {
+            return Ok(None);
+        };
+        let center = reader
+            .route_body_center(target)
+            .map_err(|_| self.refuse("target body", target))?;
+        Ok(center.map(|center| (center, Some((lot, location.level)))))
+    }
+
     pub(crate) fn to_object(
         &self,
         reader: &Reader,
@@ -496,24 +729,9 @@ impl RouteScene {
         target: u64,
         ignored: &[u64],
     ) -> Result<(bool, u64), Unsupported> {
-        let Some(location) = reader
-            .world
-            .handle_for_guid(target)
-            .and_then(|h| reader.world.get(h))
-            .and_then(|state| state.location)
-        else {
+        let Some((center, raised)) = self.target(reader, target)? else {
             return Ok((false, 0));
         };
-        let Some(lot) = reader
-            .ray_lot(target)
-            .filter(|lot| *lot == reader.global_object_group || reader.lot_ids.contains(lot))
-        else {
-            return Ok((false, 0));
-        };
-        let Some(center) = reader.route_body_center(target)? else {
-            return Ok((false, 0));
-        };
-        let raised = Some((lot, location.level));
         to_object(
             |eye, end| self.cast(reader, eye, end, raised),
             eye,
@@ -521,6 +739,31 @@ impl RouteScene {
             center,
             ignored,
         )
+    }
+
+    /// `World_CanSeeObjectImpl`: an empty ignore list, and windows let the
+    /// line through when `pass_through` asks for it.
+    pub(crate) fn sees(
+        &self,
+        reader: &Reader,
+        eye: Point,
+        target: u64,
+        pass_through: bool,
+    ) -> Result<bool, Unsupported> {
+        let Some((center, raised)) = self.target(reader, target)? else {
+            return Ok(false);
+        };
+        let mut world = SceneSight {
+            scene: self,
+            reader,
+            raised,
+        };
+        los::can_see(&mut world, eye, target, center, &[], pass_through).map_err(|_| {
+            if self.refusal.get().is_none() {
+                self.refuse("pass limit", target);
+            }
+            Unsupported
+        })
     }
 }
 
@@ -591,6 +834,76 @@ mod tests {
             }
         );
         assert_eq!(capsules[1].bound_squared, 6.25);
+    }
+
+    #[test]
+    fn roof_overhangs_reach_farther_than_the_lot_structure() {
+        let bounds = [-0.5, -0.5, 40.5, 40.5];
+        let beside = [[20., 2., -1.2], [22., 2., -1.2]];
+        assert_eq!(lot_reach(beside, bounds), Some(LotReach::Structure));
+        let street = [[20., 2., -6.], [22., 2., -6.]];
+        assert_eq!(lot_reach(street, bounds), Some(LotReach::Roofs));
+        let far = [[20., 2., -12.], [22., 2., -12.]];
+        assert_eq!(lot_reach(far, bounds), None);
+    }
+
+    #[test]
+    fn buildings_survive_object_moves_but_not_a_new_package() {
+        use crate::saved_native_reader::routes::direct_test::flat_ground;
+        let first = Arc::new(flat_ground().0);
+        let mut buildings = Buildings::default();
+        buildings.keep_for(&first, Some(1.));
+        buildings.lots.insert(7, None);
+        buildings.keep_for(&first, Some(1.));
+        assert!(buildings.lots.contains_key(&7));
+        buildings.keep_for(&first, Some(2.));
+        assert!(buildings.lots.is_empty());
+        buildings.lots.insert(7, None);
+        buildings.keep_for(&Arc::new(flat_ground().0), Some(2.));
+        assert!(buildings.lots.is_empty());
+    }
+
+    #[test]
+    fn only_a_window_lets_the_line_pass_and_its_passage_stays_unsupported() {
+        assert_eq!(window_passage(false), Ok(None));
+        assert_eq!(window_passage(true), Err("window body"));
+        assert_eq!(wall_passage(false), Ok(None));
+        assert_eq!(wall_passage(true), Err("window in wall"));
+    }
+
+    #[test]
+    fn a_window_hit_without_a_catalog_window_ends_the_line() {
+        // A chair (kind 0x10) is hit; the window test finds no window.
+        struct Chair;
+        impl SightWorld for Chair {
+            fn cast(&mut self, _: Point, _: Point) -> Result<Option<SightHit>, los::Unsupported> {
+                Ok(Some(SightHit {
+                    guid: 3,
+                    point: [1., 2., 3.],
+                    flags: ENABLED | 0x8_0010,
+                    floor_shape: false,
+                }))
+            }
+            fn through_wall(
+                &mut self,
+                _: &SightHit,
+                _: Point,
+            ) -> Result<Option<Point>, los::Unsupported> {
+                wall_passage(false).map_err(|_| los::Unsupported)
+            }
+            fn through_window(
+                &mut self,
+                _: &SightHit,
+                _: Point,
+            ) -> Result<Option<Point>, los::Unsupported> {
+                window_passage(false).map_err(|_| los::Unsupported)
+            }
+            fn open_floor(&mut self, _: Point) -> Result<bool, los::Unsupported> {
+                Ok(false)
+            }
+        }
+        let seen = los::cast_to_object(&mut Chair, [0., 2., 3.], 9, [5., 2., 3.], &[], true);
+        assert_eq!(seen, Ok((false, 3)));
     }
 
     #[test]
