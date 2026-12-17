@@ -3,6 +3,7 @@
 use super::{Reader, Unsupported};
 use crate::saved_native_reader::{camera, manager_for_position, SavedPlacedLocation};
 use oh_world::native_objects::NativeLocation;
+use std::io::Write;
 
 /// A lost camera target must be reported after releasing the reader lock.
 pub(super) fn apply(
@@ -13,6 +14,7 @@ pub(super) fn apply(
 ) -> Result<bool, Unsupported> {
     let mut updates = Vec::new();
     let mut placement = None;
+    let mut reason = "pose";
     let global = reader.global_object_group;
     let changed = reader
         .world
@@ -21,6 +23,7 @@ pub(super) fn apply(
             let (group, point, level, room) = match placement {
                 Some(entry) => entry,
                 None => {
+                    reason = "manager";
                     let group = manager_for_position(
                         global,
                         &reader.lot_ids,
@@ -28,6 +31,7 @@ pub(super) fn apply(
                         0,
                         position,
                     )?;
+                    reason = "movement_location";
                     let (point, level, room) = if group == global {
                         ([position[0], position[2]], 0, Some(-1))
                     } else {
@@ -41,7 +45,9 @@ pub(super) fn apply(
                 }
             };
             let lot = if group == global { 0 } else { group };
+            reason = "location";
             let mut flags = object.location?.flags;
+            reason = "pose";
             if lot == 0 {
                 flags &= !0x80;
             }
@@ -56,7 +62,15 @@ pub(super) fn apply(
                 },
             ))
         })
-        .ok_or(Unsupported)?;
+        .ok_or(Unsupported)
+        .inspect_err(|_| {
+            if reader.routes.trace.is_some() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "ROUTE_FAIL follower={guid:016X} stage=placement reason={reason} position={position:?}"
+                );
+            }
+        })?;
     if !changed {
         return Ok(false);
     }

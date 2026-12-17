@@ -106,6 +106,22 @@ impl Segments {
     }
 }
 
+/// Name the step that stopped a follower, so a failed pass is never silent.
+fn stage<T>(
+    reader: &Reader,
+    guid: u64,
+    name: &str,
+    result: Result<T, Unsupported>,
+) -> Result<T, Unsupported> {
+    if result.is_err() && reader.routes.trace.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_FAIL follower={guid:016X} stage={name}"
+        );
+    }
+    result
+}
+
 pub(super) fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported> {
     reader
         .world
@@ -285,8 +301,10 @@ fn advance(
     if actor.body != Body::Simple {
         motion.controller_index(path)?;
     }
-    let p = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation)?;
-    let lost = placement::apply(reader, guid, p.position, p.rotation)?;
+    let step = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation);
+    let p = stage(reader, guid, "step", step)?;
+    let applied = placement::apply(reader, guid, p.position, p.rotation);
+    let lost = stage(reader, guid, "placement", applied)?;
     if let Some(clock) = motion.rail_clock() {
         reader
             .world
@@ -443,13 +461,19 @@ impl Run {
         send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
     ) -> Result<(), Unsupported> {
         if self.with(|r| {
-            refresh_visibility(r, self.guid)?;
-            blocked(r, self.guid)
+            let visible = refresh_visibility(r, self.guid);
+            stage(r, self.guid, "visibility", visible)?;
+            let blocked = blocked(r, self.guid);
+            stage(r, self.guid, "blocked", blocked)
         })? == Some(true)
         {
             self.report(Notice::Obstructed, send)?;
         }
-        let Some(changes) = self.with(|r| changes(r, self.guid, seconds))? else {
+        let Some(changes) = self.with(|r| {
+            let changes = changes(r, self.guid, seconds);
+            stage(r, self.guid, "changes", changes)
+        })?
+        else {
             return Ok(());
         };
         for [from, to] in changes {
@@ -551,6 +575,13 @@ pub(crate) fn advance_routes(time: u64, seconds: f32) -> bool {
             // A failing arrival callback has no follower left to look up.
             if let Ok(mut readers) = READERS.lock() {
                 if let Some(reader) = readers.active.as_mut().filter(|r| r.handle == run.mount) {
+                    if reader.routes.trace.is_some() {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "ROUTE_FAIL follower={:016X} stage=play time={time}",
+                            run.guid
+                        );
+                    }
                     record_unimplemented_in(reader, "Route_AdvanceFollowingRoute");
                 }
             }

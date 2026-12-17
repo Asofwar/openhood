@@ -42,18 +42,26 @@ impl SavedSearchWorld<'_> {
                 .objects
                 .saved_world_transform(guid)
                 .or_else(|| object.world_transform())
-                .ok_or(Unsupported)?;
+                .ok_or(Unsupported)
+                .inspect_err(|_| trace_failure(guid, "transform"))?;
             if covers(
                 point,
                 source.map(|(_, position)| position),
                 pose.position,
                 pose.rotation,
-                steering_sides(guid)?,
+                steering_sides(guid).inspect_err(|_| trace_failure(guid, "sides"))?,
             ) {
                 return Ok(guid);
             }
         }
         Ok(0)
+    }
+}
+
+/// One idle agent without a pose or size fails the whole query. Name it.
+fn trace_failure(guid: u64, what: &str) {
+    if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+        eprintln!("ROUTE_FAIL idle_agent={guid:016X} missing={what}");
     }
 }
 
