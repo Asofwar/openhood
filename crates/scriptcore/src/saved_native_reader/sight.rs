@@ -500,10 +500,11 @@ pub(super) mod bridge {
 
     /// Managers load one after another, each restoring its slot links after
     /// creating its objects. The parent is looked up among every object
-    /// created so far, so a link holds when the parent is in the same group
-    /// or in a group loaded earlier; saved placements keep that load order.
-    /// `None` for an unknown object, a chain longer than the world, or a
-    /// link across groups that involves an object created at runtime.
+    /// created so far, so a link holds when the parent's saved group is the
+    /// child's or loads earlier; saved placements keep that load order. A
+    /// link the object no longer holds as saved is known only within one
+    /// group. `None` for an unknown object, a cyclic chain, or a link across
+    /// groups that is not the saved one.
     fn loaded_chain(reader: &Reader, guid: u64) -> Option<LoadedChain> {
         let world = &reader.world;
         let mut child = world.get(world.handle_for_guid(guid)?)?;
@@ -512,26 +513,30 @@ pub(super) mod bridge {
                 return Some(LoadedChain::Linked);
             };
             let holder = world.get(world.handle_for_guid(parent.guid)?)?;
-            if holder.group != child.group
-                && world.saved_order(holder.guid)? > world.saved_order(child.guid)?
-            {
-                return Some(if depth == 0 {
-                    LoadedChain::Unlinked
-                } else {
-                    LoadedChain::Above
-                });
+            match world.loaded_link(child.guid) {
+                Some(link) => {
+                    if world.saved_group(holder.guid)? != link.group
+                        && world.saved_order(holder.guid)? > world.saved_order(child.guid)?
+                    {
+                        return Some(if depth == 0 {
+                            LoadedChain::Unlinked
+                        } else {
+                            LoadedChain::Above
+                        });
+                    }
+                }
+                None if holder.group == child.group => {}
+                None => return None,
             }
             child = holder;
         }
         None
     }
 
-    /// The body state of an object whose slot link the load skipped: its
-    /// saved local pose stands as the world pose of a root.
+    /// The body state of an object whose saved slot link the load skipped:
+    /// its saved local pose stands as the world pose of a root.
     fn unlinked_state(reader: &Reader, object: &NativeObjectState) -> Option<BodyState> {
-        let mut root = object.clone();
-        root.transform.as_mut()?.parent = None;
-        let transform = root.world_transform()?;
+        let transform = reader.world.loaded_link(object.guid)?.detached?;
         Some(BodyState {
             position: transform.position,
             rotation: transform.rotation,

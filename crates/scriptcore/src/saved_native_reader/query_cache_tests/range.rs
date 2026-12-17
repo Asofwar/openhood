@@ -383,3 +383,56 @@ fn slot_children_take_the_pose_their_manager_load_leaves() {
     assert_eq!(found([720., 1.5, 720.]), [0x41]);
     assert!(found([730., 2.5, 730.]).is_empty());
 }
+
+#[test]
+fn a_runtime_link_across_groups_is_not_a_skipped_saved_link() {
+    use oh_world::native_objects::{appearance::Appearance, NativeParent, SlotAttachment};
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let model = NativeSpatialComponents {
+        model: true,
+        physics_visible_for_los: Some(true),
+        query_visible: true,
+        ..Default::default()
+    };
+    let holder = NativeSpatialComponents {
+        slots: true,
+        ..Default::default()
+    };
+    let mut child = placed(0x51, [740., 1., 740.], model, None);
+    child.group = LOTS[0];
+    child.visual = Some(Tgi {
+        type_id: oh_formats::types::VPXY,
+        group: 0,
+        instance: 0,
+    });
+    // The holder's global group loads after the child's lot.
+    let mut world =
+        NativeObjects::from_saved([child, placed(0x50, [760., 0., 760.], holder, None)]).unwrap();
+    world.restore_appearance(0x51, Appearance::from_catalog(true, true));
+    let parent = NativeParent {
+        guid: 0x50,
+        slot_hash: 1,
+        flags: [0, 0],
+    };
+    let local = NativeTransform {
+        position: [730., 1., 730.],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(parent),
+    };
+    let frame = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+    assert_eq!(
+        world.attach_with_offset(0x51, local, frame, false),
+        Some(SlotAttachment::Attached)
+    );
+    let _reader = mount(world, HashMap::new());
+    // No box at the slot-local pose: the load never skipped this link.
+    let (local_pose, _) = ranged([730., 1.5, 730.], 0.1);
+    assert!(local_pose.confirmed.is_empty() && local_pose.uncertain.is_empty());
+    // Near the attached pose the answer stays open.
+    let (attached, _) = ranged([1490., 2.5, 1490.], 0.1);
+    assert!(attached.confirmed.is_empty());
+    assert_eq!(attached.uncertain, [0x51]);
+}
