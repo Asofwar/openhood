@@ -678,6 +678,76 @@ mod tests {
     }
 
     #[test]
+    fn plain_material_and_absent_geometry_states_need_no_scene_work() -> Result<()> {
+        use oh_world::native_objects::appearance::{CatalogMaterials, Command};
+        use oh_world::native_objects::NativeObjectState;
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = |guid| NativeObjectState {
+            guid,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        };
+        // A Model without VisualState has no blend weight to start.
+        let (model, visual) = ((1 << 51) + 9, (1 << 51) + 10);
+        let mut world = NativeObjects::from_saved([state(model), state(visual)])?;
+        world.restore_appearance(model, Appearance::from_saved(Some(0), None));
+        world.restore_appearance(visual, Appearance::from_saved(Some(0), Some((0, u32::MAX))));
+        for guid in [model, visual] {
+            world.bind_catalog_materials(
+                guid,
+                CatalogMaterials {
+                    materials: Default::default(),
+                    geometry: Default::default(),
+                    base_geometry: Default::default(),
+                },
+            );
+        }
+        let mounted = reader::SavedNativeReader::mount(
+            world,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        assert!(reader::begin_initialization(mounted.handle()));
+        // A new name without MTST entries keeps the original materials.
+        reader::update_appearance(
+            model,
+            Some(Command::Material {
+                name: 9,
+                duration: 0.,
+                transition: false,
+            }),
+            "World_ObjectSetMaterial",
+        );
+        // A model without geometry groups keeps its original triangles.
+        reader::update_appearance(
+            visual,
+            Some(Command::Geometry(5)),
+            "World_ObjectSetGeometryVisibilityState",
+        );
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     #[allow(unsafe_code)]
     fn scratch_object_delivers_the_texture_pair_and_releases_the_lock() -> Result<()> {
         use crate::model_frame::materials::{oh_saved_visit_object_overlays_v1, ObjectOverlayV1};

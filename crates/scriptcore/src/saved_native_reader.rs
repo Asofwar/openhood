@@ -1536,11 +1536,7 @@ pub(crate) fn update_appearance(
         command.map_or(true, |c| {
             use oh_world::native_objects::appearance::Command;
             let material = match &c {
-                Command::Material {
-                    name,
-                    transition: true,
-                    ..
-                } => Some(*name),
+                Command::Material { name, .. } => Some(*name),
                 _ => None,
             };
             let geometry = match &c {
@@ -1934,6 +1930,19 @@ pub(super) fn static_slot_rig(guid: u64) -> Option<Tgi> {
         return None;
     }
     (rig.type_id == oh_formats::types::RIG).then_some(rig)
+}
+
+/// A standalone effect whose parent belongs to the loaded save.
+#[cfg(native_stubs)]
+pub(super) fn effect_on_saved_parent(child: u64, parent: u64) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    readers.active.as_ref().is_some_and(|reader| {
+        reader.world.effect(child).is_some()
+            && reader.world.handle_for_guid(parent).is_some()
+            && !reader.dynamic.contains_key(&parent)
+    })
 }
 
 #[cfg(native_stubs)]
@@ -2417,6 +2426,10 @@ fn stage_identified_object(
         if let Some(Some(rig)) = animation.animation_rig {
             reader.animation_rigs.insert(guid, (rig, false));
         }
+    } else {
+        // The OBJK lists every component, so a missing Animation or SACS is
+        // known: component queries answer as for any object without them.
+        reader.components.entry(guid).or_default();
     }
     #[cfg(native_stubs)]
     if let Some(keys) = footprint {
@@ -2583,13 +2596,24 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     if !reader.dynamic.contains_key(&guid) {
         return None;
     }
-    let handle = reader.world.handle_for_guid(guid)?;
+    // A created object that cannot be torn down stays alive. `None` keeps
+    // the callers' "not destroyed" contract; the record stops the session.
+    let refuse = |reader: &mut Reader, error: &dyn std::fmt::Display| {
+        record_unimplemented_in(reader, "Simulator_DestroyObjectImpl");
+        eprintln!("Cannot destroy created object {guid:016X}: {error:#}");
+        None
+    };
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return refuse(reader, &"missing world handle");
+    };
     let remove_proxy = reader.world.effect(guid).is_none();
-    slot_links::release_children(reader, guid).ok()?;
+    if let Err(error) = slot_links::release_children(reader, guid) {
+        return refuse(reader, &error);
+    }
     reader.slot_joints.remove(&guid);
     let release_pose = reader.particle_scene.release_pose(&reader.world, guid);
     if !reader.world.remove_dynamic(handle) {
-        return None;
+        return refuse(reader, &"the world kept the object");
     }
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
@@ -2608,6 +2632,9 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     reader.look_bindings.get_mut().remove(&guid);
     reader.footprints.remove(&guid);
     reader.tree_bounds.remove(&guid);
+    reader.joined_managers.remove(&guid);
+    reader.visual_bindings.remove(&guid);
+    reader.cas_scene.remove(guid);
     created_sim::remove(reader, guid);
     reader.dynamic.remove(&guid);
     scene_entry::forget(reader, guid);
@@ -2690,13 +2717,14 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
         reader.pending_adds_started || INITIALIZING_READER.load(Ordering::Acquire) == reader.handle,
         "saved object destruction requires an initializing or published world"
     );
-    ensure!(
-        !reader
-            .routing
-            .as_ref()
-            .is_some_and(|routing| routing.has_owner(guid)),
-        "saved routing shapes need their native teardown"
-    );
+    // Destroying an owner that never left its manager tears its shapes
+    // down as footprint event 0x0A does. Portals and stairs stay refused.
+    if let Some(routing) = reader.routing.as_mut().filter(|r| r.has_owner(guid)) {
+        ensure!(
+            routing.remove_owner_shapes(guid),
+            "saved portal or stair owners need their native teardown"
+        );
+    }
     let remove_proxy = object.managed_record.is_some();
     let sacs = object.sacs;
     slot_links::release_children(reader, guid)?;
@@ -4511,6 +4539,16 @@ pub(crate) fn detach_from_parent(guid: u64) -> u8 {
     };
     if let Some(changed) = slot_links::detach(reader, guid) {
         return u8::from(changed);
+    }
+    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        let parent = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|h| reader.world.get(h)?.transform?.parent);
+        eprintln!(
+            "SLOTS_FAIL entry=Slots_DetachFromParentImpl child={guid:016X} dynamic={} parent={parent:?}",
+            reader.dynamic.contains_key(&guid)
+        );
     }
     let count = reader
         .unimplemented

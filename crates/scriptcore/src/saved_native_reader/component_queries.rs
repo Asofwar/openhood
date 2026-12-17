@@ -1140,6 +1140,88 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn created_objects_without_components_answer_like_missing_components() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = mount([])?;
+        let catalog = Tgi {
+            type_id: oh_formats::types::OBJD,
+            group: 0,
+            instance: 0x57,
+        };
+        let created = crate::saved_native_reader::stage_object(
+            catalog,
+            None,
+            None,
+            None,
+            true,
+            oh_world::native_objects::appearance::Appearance::from_catalog(false, false),
+        )?
+        .guid;
+        stop_all_animation(created);
+        set_look_ats_hidden(created, true);
+        scuba_diving(created, true);
+        force_discontinuous_on_parenting(created, false);
+        play_pose(created, 1, [0; 16]);
+        assert_eq!(has_animation(created, 1), 0);
+        assert_eq!(outfit(created), key_bytes(None));
+        let unsupported = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .clone();
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_created_object_the_world_cannot_release_is_not_reported_destroyed() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = mount([])?;
+        let catalog = Tgi {
+            type_id: oh_formats::types::OBJD,
+            group: 0,
+            instance: 0x58,
+        };
+        let created = crate::saved_native_reader::stage_object(
+            catalog,
+            None,
+            None,
+            None,
+            true,
+            oh_world::native_objects::appearance::Appearance::from_catalog(false, false),
+        )?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let world = &mut readers.active.as_mut().unwrap().world;
+            assert!(world.remove_dynamic(created.handle));
+        }
+        assert_eq!(
+            crate::saved_native_reader::destroy_dynamic(created.guid),
+            None
+        );
+        let unsupported = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .clone();
+        assert_eq!(
+            unsupported.get("Simulator_DestroyObjectImpl").copied(),
+            Some(1)
+        );
+        Ok(())
+    }
+
     #[cfg(native_stubs)]
     #[test]
     fn lot_points_turn_by_the_heading_about_the_origin() {
