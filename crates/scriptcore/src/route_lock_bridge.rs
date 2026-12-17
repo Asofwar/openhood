@@ -35,7 +35,15 @@ fn call_lock_event(query: PortalQuery, callback: Option<PortalLocked>) -> Result
         1 => Ok(answer),
         // The script handler failed. Like any answer outside the portal
         // states, zero disables further calls for the lot.
-        2 => Ok(0),
+        2 => {
+            if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+                eprintln!(
+                    "ROUTE_FAIL stage=lock-callback lock_callback_failed={:016X} router={:016X} owner={:016X}",
+                    query.lot, query.router, query.owner
+                );
+            }
+            Ok(0)
+        }
         _ => Err(Unsupported),
     }
 }
