@@ -379,3 +379,26 @@ fn the_trace_lists_each_closed_portal_and_cause_once() {
          portal_closed=owner:00000000000000AB,cause:one_way,lot:0000000000000077"
     );
 }
+
+#[cfg(native_stubs)]
+#[test]
+fn the_trace_lists_at_most_four_closed_filter_searches() {
+    let mut trace = String::new();
+    write_filter_closed(
+        &mut trace,
+        0x77,
+        0x13_0001,
+        &[0x4_0001, 0x4_0002],
+        Some([1.5, 2.0, -3.25]),
+    );
+    write_filter_closed(&mut trace, 0x78, 0x4_0000, &[], None);
+    assert_eq!(
+        trace,
+        " filter_closed=lot:0000000000000077,from:130001,goals:2,goal:40001,start:1.5,2,-3.25 \
+         filter_closed=lot:0000000000000078,from:40000,goals:0"
+    );
+    for _ in 0..3 {
+        write_filter_closed(&mut trace, 0x79, 0, &[], None);
+    }
+    assert_eq!(trace.matches(" filter_closed=").count(), 4);
+}
