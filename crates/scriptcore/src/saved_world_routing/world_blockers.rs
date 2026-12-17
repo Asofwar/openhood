@@ -158,6 +158,10 @@ impl SavedWorldRouting {
             self.blockers.invalidate(owner, |lot, key, mask| {
                 self.grid.clear_outline(lot, key, mask)
             });
+            // A hidden footprint registers no shapes, so nothing is unknown.
+            if self.owner_removed(owner) {
+                self.blockers.resolved(owner);
+            }
         }
     }
 
@@ -290,6 +294,36 @@ mod tests {
         routing.restore_saved_shapes(17);
         assert!(routing.remove_owner_shapes(17));
         assert_eq!(link(&routing), cell);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hidden_owner_never_refuses_world_queries() -> Result<()> {
+        let mut routing = SavedWorldRouting::shoreline_fixture()?;
+        let known = |world: &SavedWorldRouting| {
+            world
+                .blockers
+                .point_overlaps([1., 1.], 0.5, false, 0, 0, |_| Ok(true))
+                .is_ok()
+        };
+        routing.restore_saved_shapes(17);
+        assert!(known(&routing));
+        routing.set_footprint_registration(17, false);
+        routing.mark_shapes_stale(17);
+        assert!(
+            known(&routing),
+            "a hidden footprint has no shapes to refuse with"
+        );
+        routing.restore_saved_shapes(17);
+        assert!(known(&routing));
+        routing.mark_shapes_stale(17);
+        routing.set_footprint_registration(17, true);
+        assert!(
+            !known(&routing),
+            "a shown footprint whose shapes are unknown refuses"
+        );
+        assert!(routing.remove_owner_shapes(17));
+        assert!(known(&routing));
         Ok(())
     }
 

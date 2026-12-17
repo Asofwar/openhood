@@ -384,10 +384,10 @@ impl SavedWorldRouting {
     /// outlines needed to register the same footprint again.
     pub(super) fn set_footprint_registration(&mut self, owner: u64, enabled: bool) {
         if enabled {
-            if self.removed_owners.remove(&owner)
-                && !self.stale_shapes.contains(&owner)
-                && !self.refresh_world_owner(owner)
-            {
+            if !self.removed_owners.remove(&owner) {
+                return;
+            }
+            if self.stale_shapes.contains(&owner) || !self.refresh_world_owner(owner) {
                 self.mark_shapes_stale(owner);
             }
         } else if self.removed_owners.insert(owner) {
