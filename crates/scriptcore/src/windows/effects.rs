@@ -362,7 +362,8 @@ fn set_float_with(
 }
 
 pub(crate) fn set_float_property(handle: u32, property: u32, value: f32) -> bool {
-    set_float_with(&WINDOWS, &send_to_script, handle, property, value)
+    let ok = set_float_with(&WINDOWS, &send_to_script, handle, property, value);
+    super::traced_ok("UIManager_SetFloatPropertyImpl", handle, property, ok)
 }
 
 impl WindowRegistry {
@@ -393,14 +394,20 @@ pub(crate) unsafe fn set_vector2_float_from(
     property: u32,
     input: *const core::ffi::c_void,
 ) -> bool {
-    input.is_null()
+    let ok = input.is_null()
         || float_fields::set(
             &WINDOWS,
             &send_to_script,
             handle,
             property,
             PropertyValue::Point(unsafe { read_point(input) }),
-        )
+        );
+    super::traced_ok(
+        "UIManager_SetVector2FloatPropertyImpl",
+        handle,
+        property,
+        ok,
+    )
 }
 
 /// # Safety
@@ -415,10 +422,12 @@ pub(crate) unsafe fn vector2_float_into(
     if output.is_null() {
         return true;
     }
+    let entry = "UIManager_GetVector2FloatPropertyImpl";
     if let Some(value) = custom::get_word(&WINDOWS, handle, property) {
-        return value.is_some();
+        return super::traced_ok(entry, handle, property, value.is_some());
     }
-    let Some(result) = lock(&WINDOWS).vector2_float(handle, property) else {
+    let result = lock(&WINDOWS).vector2_float(handle, property);
+    let Some(result) = super::traced(entry, handle, property, result) else {
         return false;
     };
     if let Some(value) = result {

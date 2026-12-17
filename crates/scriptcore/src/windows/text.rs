@@ -18,7 +18,7 @@ use skrifa::{
     Font, GlyphId,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Mutex, OnceLock},
 };
 use unicode_linebreak::{linebreaks, BreakOpportunity};
@@ -397,14 +397,20 @@ impl<'a> TextMetrics<'a> {
                 width
             }
         });
-        let primary = &self.faces[self.primary_index()?];
+        let primary = self.primary_index()?;
         measure_text(text, width, self.line_spacing, |line| {
             let mut total = 0.;
             let mut previous: Option<(&Face, GlyphId)> = None;
             for ch in line.chars() {
-                let (face, glyph) = std::iter::once(primary)
-                    .chain(self.faces)
-                    .find_map(|face| Some((face, face.font.charmap().map_unicode(ch)?)))?;
+                let Some((index, glyph)) = pick_glyph(ch, primary, self.faces.len(), |face, ch| {
+                    self.faces[face].font.charmap().map_unicode(ch)
+                }) else {
+                    continue;
+                };
+                if glyph == GlyphId::NOTDEF {
+                    trace_missing_glyph(ch, self.family);
+                }
+                let face = &self.faces[index];
                 if let Some((last, left)) = previous {
                     if std::ptr::eq(last, face) {
                         total += face.kerning(left, glyph, self.pixels);
@@ -415,6 +421,46 @@ impl<'a> TextMetrics<'a> {
             }
             Some(total)
         })
+    }
+}
+
+/// Control characters and invisible format characters (soft hyphen, zero
+/// width spaces and joiners, word joiner, byte order mark) take no width.
+fn zero_width(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}'
+        )
+}
+
+/// Try the primary face, then every face in stylesheet order. A character
+/// that no face maps takes the primary face's missing glyph, index 0, which
+/// the OpenType `cmap` rules reserve for unmapped characters. A zero-width
+/// character has no glyph.
+fn pick_glyph(
+    ch: char,
+    primary: usize,
+    faces: usize,
+    map: impl Fn(usize, char) -> Option<GlyphId>,
+) -> Option<(usize, GlyphId)> {
+    if zero_width(ch) {
+        return None;
+    }
+    let found = std::iter::once(primary)
+        .chain(0..faces)
+        .find_map(|face| Some((face, map(face, ch)?)));
+    Some(found.unwrap_or((primary, GlyphId::NOTDEF)))
+}
+
+/// Name each character measured with the missing glyph once under
+/// `OPENHOOD_QUERY_TRACE`, so its real width can be checked.
+fn trace_missing_glyph(ch: char, family: &str) {
+    static SEEN: Mutex<BTreeSet<char>> = Mutex::new(BTreeSet::new());
+    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some()
+        && SEEN.lock().is_ok_and(|mut seen| seen.insert(ch))
+    {
+        eprintln!("TEXT_NOTDEF char=U+{:04X} family={family}", u32::from(ch));
     }
 }
 
@@ -623,6 +669,33 @@ mod tests {
         assert!(parse_styles("Missing(3): Absent {font-size:12pt;}").is_err());
         assert!(parse_styles("Broken(3){font-family:x;font-size:NaNpt;}").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_character_missing_from_every_face_uses_the_primary_missing_glyph() {
+        // Face 0 maps 'a' to glyph 3, face 1 maps 'b' to glyph 4.
+        let map = |face: usize, ch: char| match (face, ch) {
+            (0, 'a') => Some(GlyphId::new(3)),
+            (1, 'b') => Some(GlyphId::new(4)),
+            _ => None,
+        };
+        assert_eq!(
+            ['a', 'b', '\u{1F600}'].map(|ch| pick_glyph(ch, 1, 2, map)),
+            [
+                Some((0, GlyphId::new(3))),
+                Some((1, GlyphId::new(4))),
+                Some((1, GlyphId::NOTDEF))
+            ]
+        );
+    }
+
+    #[test]
+    fn control_and_invisible_format_characters_take_no_glyph() {
+        let map = |_: usize, _: char| Some(GlyphId::new(5));
+        assert_eq!(
+            ['\t', '\u{AD}', '\u{200B}', '\u{FEFF}'].map(|ch| pick_glyph(ch, 0, 1, map)),
+            [None; 4]
+        );
     }
 
     #[test]

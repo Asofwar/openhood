@@ -1368,7 +1368,11 @@ fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32
                 area,
                 ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
             }),
-            None => crate::saved_native_reader::record_unimplemented("UIManager_RegisterEventImpl"),
+            None => {
+                // The script procedure's place among layouts is unknown.
+                trace_property_failure("UIManager_RegisterEventImpl", handle, AREA_CHANGE_MESSAGE);
+                crate::saved_native_reader::record_unimplemented("UIManager_RegisterEventImpl");
+            }
         }
     }
     for child in children {
@@ -2782,7 +2786,8 @@ fn drawable_property_with(
 }
 
 pub(crate) fn drawable_property(handle: u32, property: u32, index: u32) -> Option<u32> {
-    drawable_property_with(&mut lock(&WINDOWS), handle, property, index)
+    let value = drawable_property_with(&mut lock(&WINDOWS), handle, property, index);
+    traced("UIManager_GetDrawablePropertyImpl", handle, property, value)
 }
 
 /// `UIManager_GridGenericImpl` passes `a`, `b`, `c` and `f` by reference.
@@ -2973,6 +2978,11 @@ pub(crate) fn deregister_all_events(handle: u32) {
 /// A missing native field returns zero. Keep a failed read of a known
 /// field distinct so the caller can report it.
 pub(crate) fn uint32_property(handle: u32, property: u32) -> Option<u32> {
+    let value = uint32_lookup(handle, property);
+    traced("UIManager_GetUInt32PropertyImpl", handle, property, value)
+}
+
+fn uint32_lookup(handle: u32, property: u32) -> Option<u32> {
     if let Some(result) = custom::get_word(&WINDOWS, handle, property) {
         return result;
     }
@@ -2988,10 +2998,11 @@ fn uint32_field(registry: &WindowRegistry, handle: u32, property: u32) -> Option
 
 /// Float fields read from layout objects, grid defaults and effect descriptors.
 pub(crate) fn float_property(handle: u32, property: u32) -> Option<f32> {
-    if let Some(value) = custom::get_word(&WINDOWS, handle, property) {
-        return value.map(f32::from_bits);
-    }
-    float_property_with(&lock(&WINDOWS), handle, property)
+    let value = match custom::get_word(&WINDOWS, handle, property) {
+        Some(value) => value.map(f32::from_bits),
+        None => float_property_with(&lock(&WINDOWS), handle, property),
+    };
+    traced("UIManager_GetFloatPropertyImpl", handle, property, value)
 }
 
 fn float_property_with(registry: &WindowRegistry, handle: u32, property: u32) -> Option<f32> {
@@ -3005,10 +3016,16 @@ fn float_property_with(registry: &WindowRegistry, handle: u32, property: u32) ->
 /// A known miss leaves the caller's rectangle untouched. Outer None means
 /// the class, width or source data is unsupported.
 pub(crate) fn rect_float_property(handle: u32, property: u32) -> Option<Option<[f32; 4]>> {
-    if let Some(value) = custom::get_word(&WINDOWS, handle, property) {
-        return value.map(|_| None);
-    }
-    float_fields::rectangle(&lock(&WINDOWS), handle, property)
+    let value = match custom::get_word(&WINDOWS, handle, property) {
+        Some(value) => value.map(|_| None),
+        None => float_fields::rectangle(&lock(&WINDOWS), handle, property),
+    };
+    traced(
+        "UIManager_GetRectFloatPropertyImpl",
+        handle,
+        property,
+        value,
+    )
 }
 
 /// # Safety
@@ -3244,7 +3261,8 @@ pub(crate) fn set_uint32_property(handle: u32, property: u32, value: u32) -> boo
         property,
         value,
     ) {
-        return uint32::absent(&lock(&WINDOWS), handle, property);
+        let absent = uint32::absent(&lock(&WINDOWS), handle, property);
+        return traced_ok("UIManager_SetUInt32PropertyImpl", handle, property, absent);
     }
     if property == FLAGS_PROPERTY && value & 1 == 0 {
         input::close_hidden_combo();
@@ -3415,6 +3433,38 @@ fn store_area(
     true
 }
 
+/// The `OPENHOOD_QUERY_TRACE` line for a window property that is not modelled.
+fn property_failure_line(entry: &str, handle: u32, class: Option<u32>, property: u32) -> String {
+    let class = class.map_or_else(|| "none".to_owned(), |class| format!("{class:#010X}"));
+    format!("UI_FAIL entry={entry} window={handle} class={class} property={property:#010X}")
+}
+
+/// Name the window class and field behind a refused property access, so a
+/// live stop shows what still needs a model. Call without the window lock.
+pub(crate) fn trace_property_failure(entry: &str, handle: u32, property: u32) {
+    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_none() {
+        return;
+    }
+    let class = lock(&WINDOWS)
+        .windows
+        .get(&handle)
+        .map(|window| window.class);
+    eprintln!("{}", property_failure_line(entry, handle, class, property));
+}
+
+/// Pass a property result through, tracing a refusal (`None`).
+pub(crate) fn traced<T>(entry: &str, handle: u32, property: u32, result: Option<T>) -> Option<T> {
+    if result.is_none() {
+        trace_property_failure(entry, handle, property);
+    }
+    result
+}
+
+/// Pass a property setter result through, tracing a refusal (`false`).
+pub(crate) fn traced_ok(entry: &str, handle: u32, property: u32, ok: bool) -> bool {
+    traced(entry, handle, property, ok.then_some(())).is_some()
+}
+
 /// Return a fresh LPWStr to Mono, including an allocation for an empty field.
 pub(crate) fn string_property(handle: u32, property: u32) -> *mut core::ffi::c_void {
     let units = {
@@ -3431,6 +3481,7 @@ pub(crate) fn string_property(handle: u32, property: u32) -> *mut core::ffi::c_v
             return buffer.cast();
         }
     }
+    trace_property_failure("UIManager_GetStringPropertyImpl", handle, property);
     crate::saved_native_reader::record_unimplemented("UIManager_GetStringPropertyImpl");
     std::ptr::null_mut()
 }
@@ -3869,6 +3920,23 @@ pub(crate) fn exported_window(layout: u32, export_id: i32) -> u32 {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_property_refusal_names_the_window_class_and_field() {
+        assert_eq!(
+            [
+                property_failure_line("UIManager_GetFloatPropertyImpl", 7, Some(TEXT_CLASS), 0x8b),
+                property_failure_line("UIManager_GetStringPropertyImpl", 9, None, 0xEEC1_B00A),
+            ],
+            [
+                format!(
+                    "UI_FAIL entry=UIManager_GetFloatPropertyImpl window=7 class={TEXT_CLASS:#010X} property=0x0000008B"
+                ),
+                "UI_FAIL entry=UIManager_GetStringPropertyImpl window=9 class=none property=0xEEC1B00A"
+                    .to_owned(),
+            ]
+        );
+    }
 
     #[test]
     fn only_the_main_handle_has_a_window_class_before_loading() {
