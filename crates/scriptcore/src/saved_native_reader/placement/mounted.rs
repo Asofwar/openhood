@@ -32,7 +32,6 @@ pub(super) struct LotOptions {
     pub(super) facings: u32,
     pub(super) room: i32,
     pub(super) platform: i32,
-    pub(super) has_ignored: bool,
     pub(super) ignored: Vec<u64>,
     pub(super) depth: [f32; 2],
     pub(super) scale: i32,
@@ -45,7 +44,6 @@ impl Default for LotOptions {
             facings: 255,
             room: -1,
             platform: -1,
-            has_ignored: false,
             ignored: Vec::new(),
             depth: [0.; 2],
             scale: 1,
@@ -138,14 +136,16 @@ fn occupied(reader: &Reader, extra: &ExtraBodies, center: [f32; 3]) -> Result<bo
     with_query_cache(reader, |cache| {
         let range = cache.range(reader);
         let extra = extra.get_or_init(|| additional_bodies(reader, range));
-        let mut uncertain = false;
-        let mut hit = |near: Option<bool>| {
-            uncertain |= near.is_none();
+        let mut uncertain = None;
+        let mut hit = |id: u64, near: Option<bool>| {
+            if near.is_none() {
+                uncertain.get_or_insert(id);
+            }
             near == Some(true)
         };
         let mut indexed = |i| {
             let (id, near, visible, _) = range.evaluate(i, center, CLEARANCE);
-            visible && !extra.contains_key(&id) && hit(near)
+            visible && !extra.contains_key(&id) && hit(id, near)
         };
         let known = match range.grid.candidates(center, CLEARANCE) {
             Some(ids) => ids.into_iter().any(|i| indexed(i as usize)),
@@ -153,12 +153,14 @@ fn occupied(reader: &Reader, extra: &ExtraBodies, center: [f32; 3]) -> Result<bo
         };
         if known
             || extra
-                .values()
-                .any(|record| hit(record.answer(center, CLEARANCE).0))
+                .iter()
+                .any(|(&id, record)| hit(id, record.answer(center, CLEARANCE).0))
         {
             Ok(true)
-        } else if uncertain {
-            Err(Unsupported)
+        } else if let Some(id) = uncertain {
+            super::refuse("world_occupancy", || {
+                format!("center={center:?} uncertain={id:016X}")
+            })
         } else {
             Ok(false)
         }
@@ -499,7 +501,6 @@ pub(super) fn find(
                 let crossed = Request {
                     lot: LotOptions {
                         ignored: Vec::new(),
-                        has_ignored: false,
                         depth: [0.; 2],
                         ..request.lot
                     },

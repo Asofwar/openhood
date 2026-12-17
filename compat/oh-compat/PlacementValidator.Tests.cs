@@ -36,15 +36,12 @@ internal static class PlacementValidatorTests
                 depth ? "World_FindGoodLocationAtCustomDepth" : "World_FindGoodLocation", native);
             for (int i = 0; i < (depth ? 17 : 15); ++i)
                 method.Parameters.Add(new ParameterDefinition(i == 8
-                    ? module.ImportReference(typeof(Delegate)) : i == 9 && depth
+                    ? module.ImportReference(typeof(Delegate)) : i == 9
                     ? module.ImportReference(typeof(ulong[])) : module.TypeSystem.Int32));
             method.Parameters[8].MarshalInfo = new MarshalInfo(NativeType.IntF);
             method.Parameters[8].HasFieldMarshal = true;
-            if (depth)
-            {
-                method.Parameters[9].MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI8 };
-                method.Parameters[9].HasFieldMarshal = true;
-            }
+            method.Parameters[9].MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI8 };
+            method.Parameters[9].HasFieldMarshal = true;
             world.Methods.Add(method);
             assembly.Write(image);
             PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
@@ -58,14 +55,12 @@ internal static class PlacementValidatorTests
                 Require(info != null && info.ManagedType.FullName == typeof(PlacementValidator).FullName,
                     "placement validator marshaler missing");
                 Require(after.PInvokeInfo.EntryPoint == "oh_place", "placement alias missing");
-                if (depth)
-                {
-                    var ids = after.Parameters[9].MarshalInfo as CustomMarshalInfo;
-                    Require(ids != null && ids.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName
-                        && ids.Cookie == "object-ids", "placement exclusions lost");
-                }
-                else
-                    Require(!after.Parameters[9].HasMarshalInfo, "redirect changed adjacent argument");
+                var ids = after.Parameters[9].MarshalInfo as CustomMarshalInfo;
+                Require(ids != null && ids.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName
+                    && ids.Cookie == "object-ids", "placement exclusions lost");
+                for (int i = 0; i < after.Parameters.Count; ++i)
+                    Require(i == 8 || i == 9 || !after.Parameters[i].HasMarshalInfo,
+                        "redirect changed adjacent argument");
             }
         }
     }

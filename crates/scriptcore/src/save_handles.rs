@@ -861,16 +861,34 @@ pub(super) fn lot_pond_at(
 /// World height of a saved lot's level-0 floor under a world point, the
 /// ground the pond queries compare the water level with. The floor follows
 /// the two triangles of each tile, split along its higher diagonal.
-pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, [x, z]: [f32; 2]) -> Result<f32> {
+pub(super) fn lot_ground(package: &oh_dbpf::Package, lot_id: u64, xz: [f32; 2]) -> Result<f32> {
+    let ldes = lot_description_bytes(package, lot_id)?;
+    lot_ground_with(package, lot_id, &lot::parse_description(&ldes)?, xz)
+}
+
+fn lot_description_bytes(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+) -> Result<std::borrow::Cow<'_, [u8]>> {
+    read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )
+}
+
+fn lot_ground_with(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    desc: &lot::Description<'_>,
+    [x, z]: [f32; 2],
+) -> Result<f32> {
     use lot::floors;
 
     let read = |key| read_lot_resource(package, key);
-    let ldes = read(Tgi {
-        type_id: types::LDES,
-        group: 0,
-        instance: lot_id,
-    })?;
-    let desc = lot::parse_description(&ldes)?;
     let [lowest, highest] = desc.level_range;
     ensure!(lowest <= 0 && 0 <= highest, "lot has no level 0");
     let footprint = SavedLotFootprint {
@@ -918,16 +936,9 @@ pub(super) fn lot_terrain_height(
     [x, z]: [f32; 2],
     kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
 ) -> Result<f32> {
-    let height = lot_ground(package, lot_id, [x, z])?;
-    let ldes = read_lot_resource(
-        package,
-        Tgi {
-            type_id: types::LDES,
-            group: 0,
-            instance: lot_id,
-        },
-    )?;
+    let ldes = lot_description_bytes(package, lot_id)?;
     let desc = lot::parse_description(&ldes)?;
+    let height = lot_ground_with(package, lot_id, &desc, [x, z])?;
     // A lot without the layer keeps the empty one TS3W builds at load.
     let Ok(bytes) = read_lot_resource(package, lot::floors::deck_foundation_key(lot_id)) else {
         return Ok(height);

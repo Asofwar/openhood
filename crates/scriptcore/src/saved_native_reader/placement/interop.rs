@@ -78,7 +78,10 @@ pub(crate) unsafe fn find_good_location(
 
 /// The export name selects the representation before any pointer is read.
 pub(crate) enum PlacementCall {
+    /// The redirected Mono import: a counted exclusion array.
     Standard,
+    /// The unmodified Windows import: a SAFEARRAY(VT_UI8) and an interface.
+    StandardAutomation,
     Mono([f32; 2]),
     Automation([f32; 2]),
 }
@@ -105,10 +108,21 @@ pub(crate) unsafe fn find_at_depth(
     scale: i32,
     radius: f32,
 ) -> i8 {
+    const STANDARD: &str = "World_FindGoodLocation";
     const CUSTOM: &str = "World_FindGoodLocationAtCustomDepth";
-    let from_interface = matches!(&call, PlacementCall::Automation(_)) && !check.is_null();
+    let from_interface = matches!(
+        &call,
+        PlacementCall::Automation(_) | PlacementCall::StandardAutomation
+    ) && !check.is_null();
     let (entry, depth, ids) = match call {
-        PlacementCall::Standard => ("World_FindGoodLocation", None, Some(None)),
+        // SAFETY: the redirected import receives a count followed by packed u64s.
+        PlacementCall::Standard => (STANDARD, None, unsafe {
+            crate::native::object_ids(ignored)
+        }),
+        // SAFETY: the unmodified Windows import borrows a SAFEARRAY(VT_UI8).
+        PlacementCall::StandardAutomation => (STANDARD, None, unsafe {
+            crate::native::safearray::read::<u64>(ignored)
+        }),
         // SAFETY: the Mono alias receives a count followed by packed u64s.
         PlacementCall::Mono(range) => (CUSTOM, Some(range), unsafe {
             crate::native::object_ids(ignored)
@@ -146,7 +160,6 @@ pub(crate) unsafe fn find_at_depth(
             facings,
             room,
             platform,
-            has_ignored: depth.is_none() && !ignored.is_null(),
             ignored: ids.unwrap_or_default(),
             depth: depth.unwrap_or_default(),
             scale,
@@ -166,6 +179,11 @@ pub(crate) unsafe fn find_at_depth(
     match result {
         Ok(place) => unsafe { publish(place, point, angle) },
         Err(Unsupported) => {
+            super::trace("search", || {
+                format!(
+                    "entry={entry} object={object:016X} start={start:?} direction={direction} initial={initial} facings={facings:#x} flags={flags:#x} world_only={world_only}"
+                )
+            });
             super::super::record_unimplemented(entry);
             0
         }

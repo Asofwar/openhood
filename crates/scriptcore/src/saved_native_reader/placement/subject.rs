@@ -1,6 +1,6 @@
 //! Lot placement shared by searches and single-position queries.
 
-use super::Unsupported;
+use super::{refuse, Unsupported};
 use crate::{
     footprints,
     route_search::{
@@ -73,7 +73,12 @@ impl PlacementSubject {
             .ok_or(Unsupported)?;
         ordinary_subject(subject, level)?;
         if has_placement_area(reader, subject)? {
-            return Err(Unsupported);
+            return refuse("subject_area", || {
+                format!(
+                    "object={owner:016X} level={level} sim={}",
+                    subject.spatial.sim
+                )
+            });
         }
         let children = effect_children(reader, subject)?;
         Ok(Self {
@@ -108,7 +113,12 @@ impl PlacementSubject {
             return Ok(Some(Refusal::MissingLevel));
         }
         if level < 0 || !test.angle.is_finite() {
-            return Err(Unsupported);
+            return refuse("subject_level", || {
+                format!(
+                    "object={:016X} lot={:016X} level={level} angle={}",
+                    self.owner, test.lot, test.angle
+                )
+            });
         }
         if !self.sim_outline {
             return Ok(None);
@@ -118,7 +128,12 @@ impl PlacementSubject {
             return Ok(Some(reason));
         }
         if lot.in_pool(point, level - 1)? || lot.deck.fountain(test.local, level)? {
-            return Err(Unsupported);
+            return refuse("subject_surface", || {
+                format!(
+                    "object={:016X} lot={:016X} level={level} local={:?}",
+                    self.owner, test.lot, test.local
+                )
+            });
         }
         let ignore =
             |id| id == self.owner || self.children.contains(&id) || test.ignored.contains(&id);
@@ -183,17 +198,24 @@ pub(in crate::saved_native_reader) fn support_failure(
 /// A missing component and a resolved component with no enabled placement
 /// areas both select the fallback. A missing component record is ambiguous.
 fn has_placement_area(reader: &Reader, subject: &NativeObjectState) -> Result<bool, Unsupported> {
+    let fail = |state: &str| {
+        refuse("subject_footprint", || {
+            format!("object={:016X} state={state}", subject.guid)
+        })
+    };
     let resolved = match reader.footprints.get(&subject.guid) {
         None if !subject.spatial.footprint => return Ok(false),
-        None | Some(ObjectFootprint::Unavailable) => return Err(Unsupported),
+        None => return fail("missing"),
+        Some(ObjectFootprint::Unavailable) => return fail("unavailable"),
         Some(ObjectFootprint::Saved(state)) => footprints::load(state.clone()),
         Some(ObjectFootprint::Created(keys, _)) => footprints::load_created(*keys),
         Some(ObjectFootprint::Loaded(state)) => return Ok(state.has_placement_area()),
     };
-    Ok(resolved
-        .map_err(|_| Unsupported)?
-        .ok_or(Unsupported)?
-        .has_placement_area())
+    match resolved {
+        Ok(Some(state)) => Ok(state.has_placement_area()),
+        Ok(None) => fail("unresolved"),
+        Err(_) => fail("unreadable"),
+    }
 }
 
 /// An effect slot has no containment flags. An effect has no OBJD to
@@ -203,7 +225,11 @@ fn effect_children(reader: &Reader, subject: &NativeObjectState) -> Result<Vec<u
     if children.peek().is_none() {
         return Ok(Vec::new());
     }
-    let key = subject.slot_resource.ok_or(Unsupported)?;
+    let Some(key) = subject.slot_resource else {
+        return refuse("subject_children", || {
+            format!("object={:016X} slots=none", subject.guid)
+        });
+    };
     let table = crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
         .map_err(|_| Unsupported)?;
     children
@@ -219,7 +245,12 @@ fn effect_children(reader: &Reader, subject: &NativeObjectState) -> Result<Vec<u
                 || !table.effects.iter().any(|s| s.name_hash == slot)
                 || table.containment.iter().any(|s| s.name_hash == slot)
             {
-                return Err(Unsupported);
+                return refuse("subject_children", || {
+                    format!(
+                        "object={:016X} child={:016X} slot={slot:#010x}",
+                        subject.guid, child.guid
+                    )
+                });
             }
             Ok(child.guid)
         })
@@ -227,22 +258,29 @@ fn effect_children(reader: &Reader, subject: &NativeObjectState) -> Result<Vec<u
 }
 
 fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Result<(), Unsupported> {
+    let fail = |reason: &str| {
+        refuse("subject_catalog", || {
+            format!("object={:016X} level={level} reason={reason}", subject.guid)
+        })
+    };
     if subject.spatial.tree {
-        return Err(Unsupported);
+        return fail("tree");
     }
-    let key = subject
-        .catalog
-        .filter(|key| key.type_id == types::OBJD)
-        .ok_or(Unsupported)?;
-    let data = crate::object_factory::saved_or_catalog(key)
-        .map_err(|_| Unsupported)?
-        .ok_or(Unsupported)?;
-    let profile = objd::parse(&data).map_err(|_| Unsupported)?;
+    let Some(key) = subject.catalog.filter(|key| key.type_id == types::OBJD) else {
+        return fail("no_objd");
+    };
+    let Some(Ok(profile)) = crate::object_factory::saved_or_catalog(key)
+        .ok()
+        .flatten()
+        .map(|data| objd::parse(&data))
+    else {
+        return fail("unreadable_objd");
+    };
     let ordinary = if subject.spatial.sim {
         profile.object_flags == 2 && matches!(profile.movement_flags, 0 | 0x1c)
     } else {
         if !subject.spatial.model || subject.spatial.steering || subject.spatial.effect {
-            return Err(Unsupported);
+            return fail("components");
         }
         // On the ground floor the same catalog conditions apply as for
         // objects placed along lot edges. Movement flags do not create an
@@ -257,7 +295,22 @@ fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Result<(), Unsup
                 placement_masks: profile.placement_masks,
                 footprint: subject.spatial.footprint,
             };
-            return catalog.only_rooms_matter().then_some(()).ok_or(Unsupported);
+            if catalog.only_rooms_matter() {
+                return Ok(());
+            }
+            return refuse("subject_catalog", || {
+                format!(
+                    "object={:016X} level={level} objd={:016X} flags={:#x}/{:#x} wall={:#x} cutouts={} masks={:#x} build={:#x}",
+                    subject.guid,
+                    key.instance,
+                    profile.object_flags,
+                    profile.secondary_flags,
+                    profile.wall_placement,
+                    profile.wall_cutouts.len(),
+                    profile.placement_masks,
+                    profile.build_categories
+                )
+            });
         }
         profile.object_flags == 0 && profile.movement_flags == 0
     };
@@ -268,7 +321,22 @@ fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Result<(), Unsup
         || profile.placement_masks != 0
         || profile.build_categories != 0
     {
-        return Err(Unsupported);
+        return refuse("subject_catalog", || {
+            format!(
+                "object={:016X} level={level} objd={:016X} sim={} footprint={} flags={:#x}/{:#x} movement={:#x} wall={:#x} cutouts={} masks={:#x} build={:#x}",
+                subject.guid,
+                key.instance,
+                subject.spatial.sim,
+                subject.spatial.footprint,
+                profile.object_flags,
+                profile.secondary_flags,
+                profile.movement_flags,
+                profile.wall_placement,
+                profile.wall_cutouts.len(),
+                profile.placement_masks,
+                profile.build_categories
+            )
+        });
     }
     Ok(())
 }

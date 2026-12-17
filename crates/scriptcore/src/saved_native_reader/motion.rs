@@ -115,6 +115,13 @@ pub(super) fn set_position(
         }
         if refresh {
             let (location, placed) = location_at(location, destination, global, position, on_lot)?;
+            // The world rejects a non-finite Location. Refuse before any commit.
+            if !location.x.is_finite() || !location.z.is_finite() {
+                super::placement::trace("set_position", || {
+                    format!("object={guid:016X} location={location:?} position={position:?}")
+                });
+                return None;
+            }
             // A location that left a lot must explicitly report the outside
             // room. An inventory object with no known lot stays unplaced.
             let placed = placed.or_else(|| {
@@ -496,6 +503,38 @@ mod tests {
         set_object_position(4, [f32::NAN, 1., 0.]);
         assert_eq!(first, revisions());
         assert_eq!(object_position(4), DETACHED_POSITION);
+        assert!(mounted
+            .unsupported_calls()?
+            .contains_key("Objects_SetPosition"));
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_root_without_a_finite_location_is_refused_before_moving() -> anyhow::Result<()> {
+        use super::super::*;
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut object = body(5, [3., 1., 3.]);
+        object.spatial.sim = false;
+        object.location = Some(NativeLocation {
+            flags: 0,
+            x: f32::NAN,
+            z: 0.,
+            level: i32::MAX,
+        });
+        let mounted = SavedNativeReader::mount(
+            NativeObjects::from_saved([object])?,
+            [],
+            Vec::new(),
+            23,
+            Vec::new(),
+            HashMap::new(),
+            Some(crate::saved_world_routing::routing_fixture(0, false)),
+        )?;
+        set_object_position(5, [4., 1., 3.]);
+        assert_eq!(object_position(5), [3., 1., 3.]);
         assert!(mounted
             .unsupported_calls()?
             .contains_key("Objects_SetPosition"));
