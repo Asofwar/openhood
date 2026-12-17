@@ -69,6 +69,9 @@ fn classifies_points_on_every_lot_floor() {
             if level.nodes.is_empty() {
                 continue;
             }
+            // Leaves of the ground floor reach every side of the lot; a root
+            // square of the wrong size would scale them into a corner.
+            let mut reach = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
             let mut pending = vec![(0usize, lot.root_square())];
             while let Some((index, square)) = pending.pop() {
                 match level.nodes[index] {
@@ -80,6 +83,11 @@ fn classifies_points_on_every_lot_floor() {
                         }
                     }
                     Node::Leaf { .. } => {
+                        let half = square.size * 0.5;
+                        reach[0] = reach[0].min(square.x - half);
+                        reach[1] = reach[1].min(square.z - half);
+                        reach[2] = reach[2].max(square.x + half);
+                        reach[3] = reach[3].max(square.z + half);
                         let mut point = at(square.x, square.z);
                         point.level = level.floor;
                         let cell = lot.tree_cell(point, &planned).unwrap().unwrap();
@@ -88,6 +96,19 @@ fn classifies_points_on_every_lot_floor() {
                         totals[4] += 1;
                     }
                 }
+            }
+            if level.floor == 0 {
+                // The saved trees leave the outer half metre of padding to
+                // the floor default.
+                let [left, bottom, right, top] = lot.placement.local_bounds();
+                let inner = [left + 0.5, bottom + 0.5, right - 0.5, top - 0.5];
+                assert!(
+                    reach[0] <= inner[0]
+                        && reach[1] <= inner[1]
+                        && reach[2] >= inner[2]
+                        && reach[3] >= inner[3],
+                    "lot {id:016X}: leaves reach {reach:?}, bounds {inner:?}"
+                );
             }
         }
     }
