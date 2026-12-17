@@ -1,7 +1,9 @@
 //! The packed matrix has four rows. Only the XYZ part of each row
 //! contributes to the rigid Transform.
 
-use super::{pose_changed, record_unimplemented_in, reindex, Reader, READERS};
+use super::{
+    pose_changed, record_unimplemented_in, reindex_moved, subtree_insertions, Reader, READERS,
+};
 use oh_world::native_objects::{rotate_vector, slot_rotation, NativeTransform};
 
 enum Edit {
@@ -118,7 +120,8 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     {
         return None;
     }
-    let before = world.spatial_transform(guid);
+    let before = subtree_insertions(reader, guid);
+    let world = &mut reader.world;
     let pose = world.world_pose(guid);
     if changed {
         world.write_edit_pose(guid, local)?
@@ -127,11 +130,8 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         world.set_placement(guid, group, at)?
     }
     if changed {
-        let after = world.spatial_transform(guid);
-        let position = world.world_pose(guid)?.position;
-        if before != after {
-            reindex(reader, guid)
-        }
+        let position = reader.world.world_pose(guid)?.position;
+        reindex_moved(reader, before);
         pose_changed(reader, guid, pose);
         reader
             .sounds

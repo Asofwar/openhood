@@ -295,8 +295,10 @@ pub(super) mod bridge {
             return UnshapedReach::Absent;
         }
         let state = match loaded_chain(reader, guid) {
-            Some(LoadedChain::Unlinked) => unlinked_state(reader, object),
-            Some(LoadedChain::Above) => return UnshapedReach::Unknown,
+            Ok(LoadedChain::Unlinked) => unlinked_state(reader, object),
+            Ok(LoadedChain::Above) | Err(ChainGap::Skipped { .. }) => {
+                return UnshapedReach::Unknown
+            }
             _ => state(reader, guid),
         };
         let Some(state) = state else {
@@ -337,14 +339,15 @@ pub(super) mod bridge {
     /// `saved_world_transform` composes. A link whose parent loads with a
     /// later manager is skipped, and the child's record stands at its saved
     /// local pose taken as a world pose. A skipped link higher in the chain
-    /// gives `None`.
+    /// gives `None`. A link attached after the load stands at its last
+    /// insertion, as [`loaded_chain`] describes.
     pub(crate) fn model_box_record(reader: &Reader, guid: u64) -> Option<([f32; 3], f32, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
         if object.spatial.sim || !object.spatial.model || reader.spatial_shapes.contains_key(&guid)
         {
             return None;
         }
-        let chain = loaded_chain(reader, guid)?;
+        let chain = loaded_chain(reader, guid).ok()?;
         let bounds = reader
             .world
             .model_bounds_source(guid)
@@ -378,35 +381,123 @@ pub(super) mod bridge {
     /// creating its objects. The parent is looked up among every object
     /// created so far, so a link holds when the parent's saved group is the
     /// child's or loads earlier; saved placements keep that load order. A
-    /// link the object no longer holds as saved is known only within one
-    /// group. `None` for an unknown object, a cyclic chain, or a link across
-    /// groups that is not the saved one.
-    fn loaded_chain(reader: &Reader, guid: u64) -> Option<LoadedChain> {
+    /// later change of the child's group keeps the link.
+    ///
+    /// A link the object no longer holds as saved was made by a slot
+    /// attachment after the load. The attachment re-inserts the child's
+    /// record at its composed pose, and later Transform updates of the parent
+    /// move it along, whatever the groups of the two objects. Two cases stay
+    /// unknown. A saved link the load skipped leaves the child a root in the
+    /// original; when its pose changes while OpenHood still keeps that
+    /// parent, OpenHood cannot tell a setter from a new attachment. A
+    /// runtime link to an animated joint is known only within one group: how
+    /// the record composes a joint frame is not established. The original
+    /// skips the attachment's Transform event in an internal Transform state
+    /// that is not analysed; OpenHood assumes it is not set.
+    fn loaded_chain(reader: &Reader, guid: u64) -> Result<LoadedChain, ChainGap> {
         let world = &reader.world;
-        let mut child = world.get(world.handle_for_guid(guid)?)?;
+        let find = |guid| {
+            world
+                .handle_for_guid(guid)
+                .and_then(|handle| world.get(handle))
+                .ok_or(ChainGap::Missing(guid))
+        };
+        let mut child = find(guid)?;
         for depth in 0..world.len() {
             let Some(parent) = child.transform.and_then(|t| t.parent) else {
-                return Some(LoadedChain::Linked);
+                return Ok(LoadedChain::Linked);
             };
-            let holder = world.get(world.handle_for_guid(parent.guid)?)?;
+            let holder = find(parent.guid)?;
             match world.loaded_link(child.guid) {
-                Some(link) => {
-                    if world.saved_group(holder.guid)? != link.group
-                        && world.saved_order(holder.guid)? > world.saved_order(child.guid)?
-                    {
-                        return Some(if depth == 0 {
-                            LoadedChain::Unlinked
-                        } else {
-                            LoadedChain::Above
-                        });
-                    }
+                Some(_) if skipped_at_load(reader, child.guid, holder.guid)? => {
+                    return Ok(if depth == 0 {
+                        LoadedChain::Unlinked
+                    } else {
+                        LoadedChain::Above
+                    });
+                }
+                Some(_) => {}
+                None if world
+                    .saved_transform(child.guid)
+                    .and_then(|saved| saved.parent)
+                    .is_some_and(|saved| saved.guid == parent.guid)
+                    && skipped_at_load(reader, child.guid, holder.guid)? =>
+                {
+                    return Err(ChainGap::Skipped {
+                        child: child.guid,
+                        parent: parent.guid,
+                    });
                 }
                 None if holder.group == child.group => {}
-                None => return None,
+                None if parent.flags[1] != 0 || reader.slot_joints.contains_key(&child.guid) => {
+                    return Err(ChainGap::Joint {
+                        child: child.guid,
+                        parent: parent.guid,
+                        group: child.group,
+                        holder_group: holder.group,
+                    });
+                }
+                None => {}
             }
             child = holder;
         }
-        None
+        Err(ChainGap::Cycle)
+    }
+
+    /// Whether the saved-world load skips the saved link from `child` to
+    /// `holder`: the holder's saved group differs and loads later.
+    fn skipped_at_load(reader: &Reader, child: u64, holder: u64) -> Result<bool, ChainGap> {
+        let world = &reader.world;
+        let order = |guid| world.saved_order(guid).ok_or(ChainGap::Unsaved(guid));
+        let group = |guid| world.saved_group(guid).ok_or(ChainGap::Unsaved(guid));
+        Ok(group(holder)? != group(child)? && order(holder)? > order(child)?)
+    }
+
+    /// The step of a slot chain whose record pose OpenHood cannot tell.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum ChainGap {
+        /// An object of the chain is unknown.
+        Missing(u64),
+        /// A saved link names an object without saved placement data.
+        Unsaved(u64),
+        /// The chain does not end at a root.
+        Cycle,
+        /// A child whose saved link the load skipped changed its pose while
+        /// OpenHood keeps the parent.
+        Skipped { child: u64, parent: u64 },
+        /// A runtime link to an animated joint across groups.
+        Joint {
+            child: u64,
+            parent: u64,
+            group: u64,
+            holder_group: u64,
+        },
+    }
+
+    impl std::fmt::Display for ChainGap {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match *self {
+                Self::Missing(guid) => write!(f, "missing:{guid:016X}"),
+                Self::Unsaved(guid) => write!(f, "unsaved:{guid:016X}"),
+                Self::Cycle => f.write_str("cycle"),
+                Self::Skipped { child, parent } => write!(f, "skipped:{child:016X}->{parent:016X}"),
+                Self::Joint {
+                    child,
+                    parent,
+                    group,
+                    holder_group,
+                } => write!(
+                    f,
+                    "joint:{child:016X}@{group:016X}->{parent:016X}@{holder_group:016X}"
+                ),
+            }
+        }
+    }
+
+    /// Why the slot chain of `guid` leaves its record pose unknown, for the
+    /// query trace; `None` when the chain is known.
+    pub(crate) fn chain_gap(reader: &Reader, guid: u64) -> Option<ChainGap> {
+        loaded_chain(reader, guid).err()
     }
 
     /// The body state of an object whose saved slot link the load skipped:
@@ -457,7 +548,8 @@ pub(super) mod bridge {
 
 #[cfg(native_stubs)]
 pub(crate) use bridge::{
-    can_see_object, model_box_record, sim_record, tree_record, unshaped_in_range, unshaped_reach,
+    can_see_object, chain_gap, model_box_record, sim_record, tree_record, unshaped_in_range,
+    unshaped_reach,
 };
 
 #[cfg(test)]

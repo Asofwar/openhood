@@ -6158,13 +6158,26 @@ fn range_query_candidates(
                     .world
                     .handle_for_guid(guid)
                     .and_then(|handle| reader.world.get(handle));
+                let hex = |guid: Option<u64>| {
+                    guid.map_or_else(|| "none".to_owned(), |guid| format!("{guid:016X}"))
+                };
+                let current = object.and_then(|o| o.transform);
+                let saved = reader.world.saved_transform(guid);
                 eprintln!(
-                    "QUERY_UNCERTAIN guid={guid:016X} answer={:?} indexed={} dynamic={:?} transform={:?} spatial={:?} record={record:?}",
+                    "QUERY_UNCERTAIN guid={guid:016X} answer={:?} indexed={} dynamic={:?} transform={:?} spatial={:?} record={record:?} parent={} saved_parent={} group={} saved_group={} local={:?} saved_local={:?} chain_gap={}",
                     record.answer(center, radius),
                     reader.spatial_guids.contains(&guid),
                     reader.dynamic.get(&guid).map(|d| d.manager),
                     object.and_then(|o| o.world_transform()).map(|t| t.position),
                     object.map(|o| (o.spatial.sim, o.spatial.model, o.spatial.effect, o.spatial.tree)),
+                    hex(current.and_then(|t| t.parent).map(|p| p.guid)),
+                    hex(saved.and_then(|t| t.parent).map(|p| p.guid)),
+                    hex(object.map(|o| o.group)),
+                    hex(reader.world.saved_group(guid)),
+                    current.map(|t| (t.position, t.rotation)),
+                    saved.map(|t| (t.position, t.rotation)),
+                    sight::chain_gap(reader, guid)
+                        .map_or_else(|| "none".to_owned(), |gap| gap.to_string()),
                 );
             }
         }
