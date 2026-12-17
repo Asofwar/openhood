@@ -261,18 +261,38 @@ pub(super) mod bridge {
         if let Some(found) = cache.lock().ok()?.get(&key) {
             return *found;
         }
-        let bounds = crate::resources::player_vfs().ok().and_then(|vfs| {
-            let entry = vfs.get(&key).or_else(|| {
+        // A failed resource read can be transient: report it, keep it out
+        // of the cache and try again on the next query.
+        let (bounds, failure) = match crate::resources::player_vfs() {
+            Err(_) => (None, Some("vfs")),
+            Ok(vfs) => {
                 let matches = vfs.instance_matches(key.type_id, key.instance);
-                let first = *matches.first()?;
-                matches
-                    .iter()
-                    .all(|other| other.tgi() == first.tgi())
-                    .then_some(first)
-            })?;
-            oh_formats::objd::parse_vpxy_bounds(&vfs.read(&entry).ok()?).ok()
-        });
-        cache.lock().ok()?.insert(key, bounds);
+                let entry = vfs.get(&key).or_else(|| {
+                    let first = *matches.first()?;
+                    matches
+                        .iter()
+                        .all(|other| other.tgi() == first.tgi())
+                        .then_some(first)
+                });
+                match entry.map(|entry| vfs.read(&entry)) {
+                    None if matches.is_empty() => (None, Some("missing")),
+                    None => (None, Some("ambiguous")),
+                    Some(Err(_)) => (None, Some("read")),
+                    Some(Ok(bytes)) => match oh_formats::objd::parse_vpxy_bounds(&bytes) {
+                        Ok(bounds) => (Some(bounds), None),
+                        Err(_) => (None, Some("parse")),
+                    },
+                }
+            }
+        };
+        if let Some(reason) = failure {
+            if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                eprintln!("QUERY_FAIL bounds key={key:?} reason={reason}");
+            }
+        }
+        if failure != Some("read") {
+            cache.lock().ok()?.insert(key, bounds);
+        }
         bounds
     }
 
