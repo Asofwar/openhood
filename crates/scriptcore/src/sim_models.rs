@@ -323,6 +323,17 @@ pub(crate) fn built_model(owner: u32, guid: u64) -> Option<Arc<Model>> {
     }
 }
 
+/// The worker is still assembling this Sim's model. Poses wait for it.
+#[cfg(native_stubs)]
+pub(crate) fn is_building(owner: u32, guid: u64) -> bool {
+    let models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    models
+        .as_ref()
+        .filter(|r| r.owner == owner)
+        .and_then(|r| r.nodes.get(&guid))
+        .is_some_and(|node| matches!(node, State::Building))
+}
+
 /// Cancel only the queued replacement. A restored outfit key alone does not
 /// create a second scene node or replace the active geometry.
 #[cfg(native_stubs)]

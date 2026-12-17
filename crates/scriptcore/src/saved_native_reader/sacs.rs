@@ -110,11 +110,20 @@ fn commit(reader: &mut Reader, frame: &mut Frame) {
             | TrackChange::Play { object, .. } => object,
         };
         frame.changed.insert(object);
+        let trace = std::env::var_os("OPENHOOD_QUERY_TRACE")
+            .is_some()
+            .then(|| format!("{change:?}"));
         let applied = reader
             .components
             .get_mut(&object)
             .is_some_and(|components| components.apply_sacs(change));
         if !applied && reader.world.handle_for_guid(object).is_some() {
+            // Playing on an actor without an Animation component is not
+            // analysed yet; the line names the object and the clip.
+            if let Some(change) = trace {
+                let known = reader.components.contains_key(&object);
+                eprintln!("SACS_FAIL entry={REQUEST} object={object:016X} components={known} change={change}");
+            }
             unsupported(reader, REQUEST);
         }
     }

@@ -79,6 +79,16 @@ impl Joint {
         {
             return Ok(true);
         }
+        // The pose needs the outfit's bone adjustments. Until the model is
+        // assembled the child keeps its last frame and the joint retries.
+        let sim = reader
+            .world
+            .handle_for_guid(parent)
+            .and_then(|h| reader.world.get(h))
+            .is_some_and(|owner| owner.spatial.sim);
+        if sim && crate::sim_models::is_building(reader.handle, parent) {
+            return Ok(true);
+        }
         self.rig = rig;
         let frame = self.frame(reader)?;
         if reader

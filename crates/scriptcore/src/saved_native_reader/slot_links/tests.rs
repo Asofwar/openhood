@@ -799,3 +799,56 @@ fn installed_bicycle_seat_has_a_resolved_static_pose() -> anyhow::Result<()> {
     assert_eq!(world.saved_world_transform(RIDER), Some(pose));
     Ok(())
 }
+
+#[cfg(native_stubs)]
+#[test]
+fn a_joint_on_a_sim_whose_model_is_still_building_keeps_its_frame() -> anyhow::Result<()> {
+    use super::super::component_queries::SavedComponents;
+    use crate::sim_models;
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _models = sim_models::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved_with_slots(
+        [object(RIDER, None), object(3, Some(RIDER))],
+        [((RIDER, SEAT), FRAME)],
+    )?;
+    let mounted =
+        SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    let _jobs = sim_models::begin(mounted.handle(), [RIDER]);
+    let rig = |instance| oh_dbpf::Tgi {
+        type_id: oh_formats::types::RIG,
+        group: 0,
+        instance,
+    };
+    let unsupported = {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let outfit = oh_dbpf::Tgi {
+            type_id: oh_formats::types::SIMO,
+            group: 0,
+            instance: 5,
+        };
+        reader
+            .components
+            .insert(RIDER, SavedComponents::created_sim(outfit, true));
+        reader.animation_rigs.insert(RIDER, (rig(1), false));
+        let link = NativeParent {
+            guid: RIDER,
+            slot_hash: SEAT,
+            flags: [1, 0],
+        };
+        let joint = super::attach::Joint::new(reader, link, 9).unwrap();
+        reader.slot_joints.insert(3, joint);
+        // A new rig forces the joint to sample the Sim pose again.
+        reader.animation_rigs.insert(RIDER, (rig(2), false));
+        super::advance(reader);
+        assert!(reader.slot_joints.contains_key(&3));
+        reader.unimplemented.clone()
+    };
+    sim_models::clear(mounted.handle());
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+    Ok(())
+}

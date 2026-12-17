@@ -4540,6 +4540,16 @@ pub(crate) fn detach_from_parent(guid: u64) -> u8 {
     if let Some(changed) = slot_links::detach(reader, guid) {
         return u8::from(changed);
     }
+    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        let parent = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|h| reader.world.get(h)?.transform?.parent);
+        eprintln!(
+            "SLOTS_FAIL entry=Slots_DetachFromParentImpl child={guid:016X} dynamic={} parent={parent:?}",
+            reader.dynamic.contains_key(&guid)
+        );
+    }
     let count = reader
         .unimplemented
         .entry("Slots_DetachFromParentImpl")
