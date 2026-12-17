@@ -198,17 +198,24 @@ pub(in crate::saved_native_reader) fn support_failure(
 /// A missing component and a resolved component with no enabled placement
 /// areas both select the fallback. A missing component record is ambiguous.
 fn has_placement_area(reader: &Reader, subject: &NativeObjectState) -> Result<bool, Unsupported> {
+    let fail = |state: &str| {
+        refuse("subject_footprint", || {
+            format!("object={:016X} state={state}", subject.guid)
+        })
+    };
     let resolved = match reader.footprints.get(&subject.guid) {
         None if !subject.spatial.footprint => return Ok(false),
-        None | Some(ObjectFootprint::Unavailable) => return Err(Unsupported),
+        None => return fail("missing"),
+        Some(ObjectFootprint::Unavailable) => return fail("unavailable"),
         Some(ObjectFootprint::Saved(state)) => footprints::load(state.clone()),
         Some(ObjectFootprint::Created(keys, _)) => footprints::load_created(*keys),
         Some(ObjectFootprint::Loaded(state)) => return Ok(state.has_placement_area()),
     };
-    Ok(resolved
-        .map_err(|_| Unsupported)?
-        .ok_or(Unsupported)?
-        .has_placement_area())
+    match resolved {
+        Ok(Some(state)) => Ok(state.has_placement_area()),
+        Ok(None) => fail("unresolved"),
+        Err(_) => fail("unreadable"),
+    }
 }
 
 /// An effect slot has no containment flags. An effect has no OBJD to

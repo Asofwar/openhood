@@ -117,6 +117,9 @@ pub(super) fn set_position(
             let (location, placed) = location_at(location, destination, global, position, on_lot)?;
             // The world rejects a non-finite Location. Refuse before any commit.
             if !location.x.is_finite() || !location.z.is_finite() {
+                super::placement::trace("set_position", || {
+                    format!("object={guid:016X} location={location:?} position={position:?}")
+                });
                 return None;
             }
             // A location that left a lot must explicitly report the outside

@@ -4,7 +4,7 @@
 use super::{
     ground_height, map_tag,
     offscreen_road::{blocking_follower, slope},
-    placement::{refuse, PlacementSubject, PlacementTest, Refusal, ROUTABLE},
+    placement::{refuse, trace, PlacementSubject, PlacementTest, Refusal, ROUTABLE},
     Reader, READERS,
 };
 use crate::{
@@ -245,6 +245,7 @@ unsafe fn evaluate(
     rotation: *const c_void,
     outputs: Option<errors::Outputs>,
 ) -> i8 {
+    let mut pose = None;
     let result = (|| {
         let mut readers = READERS.lock().map_err(|_| Unsupported)?;
         let Some(reader) = readers.active.as_mut() else {
@@ -273,6 +274,7 @@ unsafe fn evaluate(
                     .map(|transform| transform.rotation)
             })
             .ok_or(Unsupported)?;
+        pose = Some((position, rotation));
         if !position.iter().chain(&rotation).all(|n| n.is_finite()) {
             return Err(Unsupported);
         }
@@ -329,6 +331,9 @@ unsafe fn evaluate(
             0
         }
         Err(Unsupported) => {
+            trace("pqi", || {
+                format!("entry={entry} object={guid:016X} flags={options:#x} pose={pose:?}")
+            });
             super::record_unimplemented(entry);
             0
         }
