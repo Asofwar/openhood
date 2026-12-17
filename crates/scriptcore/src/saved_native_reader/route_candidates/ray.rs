@@ -4,7 +4,7 @@ pub(super) mod placement;
 pub(super) mod visibility;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     cmp::{Ordering, Reverse},
     collections::HashMap,
     sync::Arc,
@@ -127,10 +127,12 @@ struct Building {
 /// Build category of a window in the catalog product.
 const WINDOW_CATEGORY: u32 = 0x4;
 /// Horizontal reach from a window object's position to the wall points its
-/// opening can cover. The widest catalog windows span three tiles.
-const WINDOW_REACH: f32 = 2.5;
+/// opening can cover. OpenHood's bound, not the tile search of TS3W: three
+/// tiles from a corner anchor, plus the wall face and a margin. A window
+/// farther out is taken to leave the wall closed.
+const WINDOW_REACH: f32 = 3.5;
 /// Vertical reach from a window object's position to the wall points its
-/// opening can cover: one storey.
+/// opening can cover: one storey and a margin.
 const WINDOW_HEIGHT: f32 = 4.;
 
 /// Lot buildings and catalog facts read from one saved package. They do
@@ -192,6 +194,17 @@ pub(crate) struct RouteScene {
     buildings: RefCell<Buildings>,
     levels: RefCell<HashMap<u64, i32>>,
     refusal: Cell<Option<Refusal>>,
+    catalogued: OnceCell<Vec<(u64, Option<Point>)>>,
+}
+
+/// The OBJD or OBJK key an object's catalog product is found by.
+fn catalog_key(reader: &Reader, owner: u64) -> Option<Tgi> {
+    reader
+        .world
+        .handle_for_guid(owner)
+        .and_then(|handle| reader.world.get(handle))
+        .and_then(|object| object.catalog)
+        .filter(|key| matches!(key.type_id, types::OBJD | types::OBJK))
 }
 
 fn shown_level(lot: u64, top: i32, raised: Lift) -> i32 {
@@ -254,27 +267,50 @@ impl<F: FnMut(Point, Point) -> Hit> SightWorld for RouteLine<F> {
         Ok(false)
     }
 }
-/// `World_CanSeeObjectImpl` may pass windows. A floor hit from the scene is
-/// a tile the lot-triangle test kept, so it never opens.
-struct SceneSight<'a> {
+/// Build categories of a catalog product by its OBJD or OBJK key; `None`
+/// when the catalog has no such product.
+fn catalog_categories(key: Tgi) -> anyhow::Result<Option<u32>> {
+    Ok(crate::catalog_products::try_object_entry(key)?.map(|product| product.build_categories))
+}
+
+/// `World_CanSeeObjectImpl` may pass windows. `catalog` reads the build
+/// categories of a product, as [`catalog_categories`] does.
+struct SceneSight<'a, C> {
     scene: &'a RouteScene,
     reader: &'a Reader,
     raised: Lift,
+    target: u64,
+    catalog: C,
 }
 
-impl SightWorld for SceneSight<'_> {
+impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_, C> {
     fn cast(&mut self, start: Point, end: Point) -> Result<Option<SightHit>, los::Unsupported> {
-        self.scene
+        let hit = self
+            .scene
             .cast(self.reader, start, end, self.raised)
-            .map_err(|_| los::Unsupported)
+            .map_err(|_| los::Unsupported)?;
+        // The scene keeps floor triangles only where the lot has a floor,
+        // so a floor hit is taken as closed. Trace it: TS3W tests the tile.
+        if let Some(floor) = hit.as_ref().filter(|hit| hit.flags & 0x2 != 0) {
+            if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                eprintln!(
+                    "SIGHT_FLOOR point={:?} eye={start:?} target={:016X}",
+                    floor.point, self.target
+                );
+            }
+        }
+        Ok(hit)
     }
     fn through_wall(
         &mut self,
         hit: &SightHit,
         _: Point,
     ) -> Result<Option<Point>, los::Unsupported> {
-        let windows = self.scene.windows_near(self.reader, hit.point);
-        wall_passage(windows).map_err(|reason| {
+        let near = self
+            .scene
+            .windows_near(self.reader, hit.point, &mut self.catalog)
+            .map_err(|_| los::Unsupported)?;
+        wall_passage(near).map_err(|reason| {
             self.scene.refuse(reason, 0);
             los::Unsupported
         })
@@ -284,7 +320,10 @@ impl SightWorld for SceneSight<'_> {
         hit: &SightHit,
         _: Point,
     ) -> Result<Option<Point>, los::Unsupported> {
-        let window = self.scene.is_window(self.reader, hit.guid);
+        let window = self
+            .scene
+            .is_window(self.reader, hit.guid, &mut self.catalog)
+            .map_err(|_| los::Unsupported)?;
         window_passage(window).map_err(|reason| {
             self.scene.refuse(reason, hit.guid);
             los::Unsupported
@@ -624,6 +663,7 @@ impl RouteScene {
                 shown.dimensions(),
                 &building.roofs,
                 shown_level,
+                reach == LotReach::Roofs,
             );
             if roofs.uncertain < uncertain.0 {
                 uncertain = (roofs.uncertain, id);
@@ -649,43 +689,70 @@ impl RouteScene {
     }
 
     /// Whether the object's catalog product is a window. An object without
-    /// an OBJD or OBJK key, or whose key the catalog lacks, is none.
-    fn is_window(&self, reader: &Reader, owner: u64) -> bool {
-        let Some(key) = reader
-            .world
-            .handle_for_guid(owner)
-            .and_then(|handle| reader.world.get(handle))
-            .and_then(|object| object.catalog)
-            .filter(|key| matches!(key.type_id, types::OBJD | types::OBJK))
-        else {
-            return false;
+    /// an OBJD or OBJK key, or whose key the catalog lacks, is none. A
+    /// catalog that cannot be read refuses and is asked again next time.
+    fn is_window(
+        &self,
+        reader: &Reader,
+        owner: u64,
+        catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<u32>>,
+    ) -> Result<bool, Unsupported> {
+        let Some(key) = catalog_key(reader, owner) else {
+            return Ok(false);
         };
-        *self
-            .buildings
-            .borrow_mut()
-            .windows
-            .entry(key)
-            .or_insert_with(|| {
-                crate::catalog_products::object_entry(key)
-                    .is_some_and(|product| product.build_categories & WINDOW_CATEGORY != 0)
-            })
+        if let Some(&window) = self.buildings.borrow().windows.get(&key) {
+            return Ok(window);
+        }
+        let window = catalog(key)
+            .map_err(|_| self.refuse("window catalog", owner))?
+            .is_some_and(|categories| categories & WINDOW_CATEGORY != 0);
+        self.buildings.borrow_mut().windows.insert(key, window);
+        Ok(window)
+    }
+
+    /// Objects with a catalog key and their world positions, read once per
+    /// scene.
+    fn catalogued(&self, reader: &Reader) -> &[(u64, Option<Point>)] {
+        self.catalogued.get_or_init(|| {
+            reader
+                .world
+                .iter()
+                .filter(|object| catalog_key(reader, object.guid).is_some())
+                .map(|object| {
+                    let position = reader.world.world_pose(object.guid);
+                    (object.guid, position.map(|pose| pose.position))
+                })
+                .collect()
+        })
     }
 
     /// Whether a catalog window stands close enough to cover the wall point.
-    fn windows_near(&self, reader: &Reader, point: Point) -> bool {
-        reader.world.iter().any(|object| {
-            let Some(position) = reader
-                .world
-                .world_pose(object.guid)
-                .map(|pose| pose.position)
-            else {
-                return false;
-            };
-            let [x, y, z] = std::array::from_fn(|i| position[i] - point[i]);
-            x * x + z * z <= WINDOW_REACH * WINDOW_REACH
-                && y.abs() <= WINDOW_HEIGHT
-                && self.is_window(reader, object.guid)
-        })
+    /// A window without a pose may stand anywhere and refuses.
+    fn windows_near(
+        &self,
+        reader: &Reader,
+        point: Point,
+        catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<u32>>,
+    ) -> Result<bool, Unsupported> {
+        let mut unplaced = None;
+        for &(guid, position) in self.catalogued(reader) {
+            if let Some(position) = position {
+                let [x, y, z] = std::array::from_fn(|i| position[i] - point[i]);
+                if x * x + z * z > WINDOW_REACH * WINDOW_REACH || y.abs() > WINDOW_HEIGHT {
+                    continue;
+                }
+            }
+            if self.is_window(reader, guid, catalog)? {
+                if position.is_some() {
+                    return Ok(true);
+                }
+                unplaced.get_or_insert(guid);
+            }
+        }
+        match unplaced {
+            Some(guid) => Err(self.refuse("window without pose", guid)),
+            None => Ok(false),
+        }
     }
 
     pub(crate) fn first_hit(
@@ -757,6 +824,8 @@ impl RouteScene {
             scene: self,
             reader,
             raised,
+            target,
+            catalog: catalog_categories,
         };
         los::can_see(&mut world, eye, target, center, &[], pass_through).map_err(|_| {
             if self.refusal.get().is_none() {
@@ -770,6 +839,8 @@ impl RouteScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::saved_native_reader::{sight::bridge_tests, READERS};
+    use oh_world::native_objects::NativeObjectState;
 
     fn sample(owner: u64, level: i32, x: f32) -> Record {
         let item = body(
@@ -861,6 +932,119 @@ mod tests {
         buildings.lots.insert(7, None);
         buildings.keep_for(&Arc::new(flat_ground().0), Some(2.));
         assert!(buildings.lots.is_empty());
+    }
+
+    /// Objects carry catalog keys by instance: 1 a window, 2 a chair, 3 a
+    /// product whose catalog read fails.
+    fn catalogued(guid: u64, position: Option<Point>, instance: u64) -> NativeObjectState {
+        let mut object = bridge_tests::object(guid, position.unwrap_or_default(), false);
+        if position.is_none() {
+            object.transform = None;
+        }
+        object.catalog = Some(Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance,
+        });
+        object
+    }
+
+    fn categories(key: Tgi) -> anyhow::Result<Option<u32>> {
+        match key.instance {
+            1 => Ok(Some(WINDOW_CATEGORY)),
+            2 => Ok(Some(0x800)),
+            _ => Err(anyhow::anyhow!("unreadable product")),
+        }
+    }
+
+    /// Asks the sight world whether a wall hit at `point`, or a hit on the
+    /// body `owner`, lets the line through; returns whether the passage was
+    /// refused and the recorded refusal.
+    fn passage(
+        objects: Vec<NativeObjectState>,
+        hits: &[(Point, Option<u64>)],
+    ) -> Vec<(bool, Option<Refusal>, bool)> {
+        bridge_tests::mounted(objects, &[], |_| {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let scene = reader.scene_for(SIGHT);
+            let mut world = SceneSight {
+                scene: &scene,
+                reader,
+                raised: None,
+                target: 0,
+                catalog: categories,
+            };
+            hits.iter()
+                .map(|&(point, owner)| {
+                    scene.refusal.set(None);
+                    let hit = SightHit {
+                        guid: owner.unwrap_or(0),
+                        point,
+                        flags: if owner.is_some() { 0x8_0010 } else { 0x4 },
+                        floor_shape: false,
+                    };
+                    let passed = match owner {
+                        Some(_) => world.through_window(&hit, [0.; 3]),
+                        None => world.through_wall(&hit, [0.; 3]),
+                    };
+                    let unreadable = Tgi {
+                        type_id: types::OBJD,
+                        group: 0,
+                        instance: 3,
+                    };
+                    let cached = scene.buildings.borrow().windows.contains_key(&unreadable);
+                    (passed.is_err(), scene.refusal(), cached)
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_wall_refuses_near_a_catalog_window_and_ends_the_line_elsewhere() {
+        let objects = vec![
+            catalogued(30, Some([35., 2., 30.]), 1),
+            catalogued(31, Some([20., 1., 30.]), 2),
+            catalogued(32, Some([50., 2., 30.]), 1),
+        ];
+        let hits = [
+            ([36., 2., 30.], None),
+            // A three-tile window anchored at a corner.
+            ([38., 2., 30.], None),
+            ([20.5, 2., 30.], None),
+            ([44., 2., 20.], None),
+            ([35., 2., 30.], Some(30)),
+            ([20., 1., 30.], Some(31)),
+        ];
+        assert_eq!(
+            passage(objects, &hits),
+            [
+                (true, Some(("window in wall", 0)), false),
+                (true, Some(("window in wall", 0)), false),
+                (false, None, false),
+                (false, None, false),
+                (true, Some(("window body", 30)), false),
+                (false, None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_catalog_or_an_unplaced_window_refuses_without_caching() {
+        let objects = vec![catalogued(33, Some([20., 2., 30.]), 3)];
+        let hits = [([20.5, 2., 30.], None), ([20., 2., 30.], Some(33))];
+        assert_eq!(
+            passage(objects, &hits),
+            [
+                (true, Some(("window catalog", 33)), false),
+                (true, Some(("window catalog", 33)), false),
+            ]
+        );
+        let objects = vec![catalogued(34, None, 1)];
+        assert_eq!(
+            passage(objects, &[([5., 2., 5.], None)]),
+            [(true, Some(("window without pose", 34)), false)]
+        );
     }
 
     #[test]

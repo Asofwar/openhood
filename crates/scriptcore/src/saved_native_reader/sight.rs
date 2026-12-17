@@ -430,8 +430,9 @@ mod tests {
     }
 }
 
+/// Mounted worlds for sight tests, shared with the route scene tests.
 #[cfg(all(test, native_stubs))]
-mod bridge_tests {
+pub(in crate::saved_native_reader) mod bridge_tests {
     use super::super::{
         routes::direct_test::flat_ground, SavedNativeReader, SavedSpatialShape, READERS, TEST_WORLD,
     };
@@ -448,7 +449,11 @@ mod bridge_tests {
     /// its feet.
     const EYE: [f32; 3] = [30., 2.69, 30.];
 
-    fn object(guid: u64, position: [f32; 3], sim: bool) -> NativeObjectState {
+    pub(in crate::saved_native_reader) fn object(
+        guid: u64,
+        position: [f32; 3],
+        sim: bool,
+    ) -> NativeObjectState {
         NativeObjectState {
             guid,
             group: GLOBAL,
@@ -485,14 +490,12 @@ mod bridge_tests {
     }
 
     /// Mounts a flat world with the objects and the Sim shapes by guid, and
-    /// asks whether the source Sim's eyes see `target`. Returns the answer
-    /// and the number of calls recorded as unsupported.
-    fn answer(
+    /// runs `f` while it stays mounted.
+    pub(in crate::saved_native_reader) fn mounted<R>(
         objects: Vec<NativeObjectState>,
         shapes: &[(u64, SavedSpatialShape)],
-        target: u64,
-        pass_through: bool,
-    ) -> (i8, usize) {
+        f: impl FnOnce(&SavedNativeReader) -> R,
+    ) -> R {
         let _exclusive = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -516,9 +519,22 @@ mod bridge_tests {
                 reader.spatial_shapes.insert(guid, shape);
             }
         }
-        let seen = super::can_see_object(EYE, target, pass_through);
-        let unsupported = mounted.unsupported_calls().unwrap().values().sum();
-        (seen, unsupported)
+        f(&mounted)
+    }
+
+    /// Asks whether the source Sim's eyes see `target`. Returns the answer
+    /// and the number of calls recorded as unsupported.
+    fn answer(
+        objects: Vec<NativeObjectState>,
+        shapes: &[(u64, SavedSpatialShape)],
+        target: u64,
+        pass_through: bool,
+    ) -> (i8, usize) {
+        mounted(objects, shapes, |mounted| {
+            let seen = super::can_see_object(EYE, target, pass_through);
+            let unsupported = mounted.unsupported_calls().unwrap().values().sum();
+            (seen, unsupported)
+        })
     }
 
     /// The source Sim looks at a second Sim 10 m away along X.
