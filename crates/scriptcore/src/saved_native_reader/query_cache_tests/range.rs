@@ -86,6 +86,54 @@ fn range_queries_skip_hidden_unresolved_bodies_even_after_cache_warmup() {
 }
 
 #[test]
+fn a_created_model_without_physics_never_has_a_range_record() {
+    use oh_world::native_objects::appearance::Appearance;
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let center = [14., 1., 6.];
+    // No readable bounds: only the missing Physics component rules it out.
+    let mut created = placed(
+        9,
+        center,
+        NativeSpatialComponents {
+            model: true,
+            query_visible: true,
+            ..Default::default()
+        },
+        None,
+    );
+    created.managed_record = None;
+    let mut world = NativeObjects::from_saved([]).unwrap();
+    world.insert_dynamic(created).unwrap();
+    world.restore_appearance(9, Appearance::from_catalog(true, true));
+    let reader = mount(world, HashMap::new());
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .dynamic
+        .insert(
+            9,
+            DynamicObject {
+                manager: Some(GLOBAL),
+                manager_order: 1,
+                published: true,
+                ..Default::default()
+            },
+        );
+    crate::simulator_table::install(
+        SimulatorTables::after_pending_adds(reader.handle(), &[9]).unwrap(),
+    );
+    let (reference, _) = ranged(center, 3.5);
+    assert!(reference.confirmed.is_empty());
+    assert!(reference.uncertain.is_empty());
+}
+
+#[test]
 fn a_hidden_unknown_hit_cannot_change_the_order_of_a_known_hit() {
     let mut hits = QueryCandidates::default();
     hits.add_range_matches([(1, Some(true), true, None), (2, None, false, None)]);

@@ -120,6 +120,60 @@ pub(super) fn near_lot(local: [[f32; 3]; 2], bounds: [f32; 4], reach: f32) -> bo
         && start[2].min(end[2]) <= max_z + reach
 }
 
+/// Why a model key has no readable VPXY bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BoundsFailure {
+    /// The player resources could not be mounted.
+    Vfs,
+    /// No proxy has the key or its instance.
+    Missing,
+    /// No exact key, and the instance has proxies under differing keys.
+    Ambiguous,
+    /// The chosen proxy could not be read.
+    Read,
+    /// The proxy holds no bounds OpenHood can parse.
+    Parse,
+}
+
+impl BoundsFailure {
+    /// A mount or read failure may clear later, so its answer is not kept.
+    pub(super) fn transient(self) -> bool {
+        matches!(self, Self::Vfs | Self::Read)
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Vfs => "vfs",
+            Self::Missing => "missing",
+            Self::Ambiguous => "ambiguous",
+            Self::Read => "read",
+            Self::Parse => "parse",
+        }
+    }
+}
+
+/// Pick the proxy for a model key and read its bounds: the exact key first,
+/// otherwise the instance's proxy when every copy shares one key.
+pub(super) fn resolve_bounds<E: Copy, K: PartialEq, R: AsRef<[u8]>, X>(
+    exact: Option<E>,
+    matches: &[E],
+    key_of: impl Fn(&E) -> K,
+    read: impl FnOnce(E) -> Result<R, X>,
+) -> Result<[[f32; 3]; 2], BoundsFailure> {
+    let entry = match (exact, matches.first()) {
+        (Some(entry), _) => entry,
+        (None, None) => return Err(BoundsFailure::Missing),
+        (None, Some(first)) => {
+            if !matches.iter().all(|other| key_of(other) == key_of(first)) {
+                return Err(BoundsFailure::Ambiguous);
+            }
+            *first
+        }
+    };
+    let bytes = read(entry).map_err(|_| BoundsFailure::Read)?;
+    oh_formats::objd::parse_vpxy_bounds(bytes.as_ref()).map_err(|_| BoundsFailure::Parse)
+}
+
 #[cfg(native_stubs)]
 pub(super) mod bridge {
     use super::super::line_of_sight::{
@@ -250,7 +304,8 @@ pub(super) mod bridge {
     /// Saved keys name group 0 while the installed proxies sit in group 1,
     /// so a key without an exact match takes the proxy of its instance when
     /// all mounted copies share one key.
-    /// A null key keeps the Model component's initial bounds.
+    /// A null key keeps the Model component's initial bounds. A failed mount
+    /// or read is not cached, so a later query tries again.
     pub(in crate::saved_native_reader) fn model_bounds(key: Tgi) -> Option<[[f32; 3]; 2]> {
         type Bounds = Option<[[f32; 3]; 2]>;
         static CACHE: OnceLock<Mutex<HashMap<Tgi, Bounds>>> = OnceLock::new();
@@ -261,17 +316,26 @@ pub(super) mod bridge {
         if let Some(found) = cache.lock().ok()?.get(&key) {
             return *found;
         }
-        let bounds = crate::resources::player_vfs().ok().and_then(|vfs| {
-            let entry = vfs.get(&key).or_else(|| {
-                let matches = vfs.instance_matches(key.type_id, key.instance);
-                let first = *matches.first()?;
-                matches
-                    .iter()
-                    .all(|other| other.tgi() == first.tgi())
-                    .then_some(first)
-            })?;
-            oh_formats::objd::parse_vpxy_bounds(&vfs.read(&entry).ok()?).ok()
-        });
+        let bounds = crate::resources::player_vfs()
+            .map_err(|_| BoundsFailure::Vfs)
+            .and_then(|vfs| {
+                resolve_bounds(
+                    vfs.get(&key),
+                    &vfs.instance_matches(key.type_id, key.instance),
+                    |entry| entry.tgi(),
+                    |entry| vfs.read(&entry),
+                )
+            });
+        if let Err(failure) = bounds {
+            if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                eprintln!("QUERY_FAIL bounds key={key:?} reason={}", failure.name());
+            }
+        }
+        let bounds = match bounds {
+            Ok(bounds) => Some(bounds),
+            Err(failure) if failure.transient() => return None,
+            Err(_) => None,
+        };
         cache.lock().ok()?.insert(key, bounds);
         bounds
     }
@@ -581,6 +645,49 @@ pub(crate) use bridge::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Entries are (key, payload); reading returns the payload or fails.
+    fn resolve(
+        exact: Option<(u32, Option<&'static [u8]>)>,
+        matches: &[(u32, Option<&'static [u8]>)],
+    ) -> Result<[[f32; 3]; 2], BoundsFailure> {
+        resolve_bounds(exact, matches, |e| e.0, |e| e.1.ok_or(()))
+    }
+
+    #[test]
+    fn bounds_failures_name_the_lookup_step_that_failed() {
+        const JUNK: &[u8] = b"junk";
+        assert_eq!(resolve(None, &[]), Err(BoundsFailure::Missing));
+        assert_eq!(
+            resolve(None, &[(1, Some(JUNK)), (2, Some(JUNK))]),
+            Err(BoundsFailure::Ambiguous)
+        );
+        assert_eq!(
+            resolve(None, &[(1, None), (1, None)]),
+            Err(BoundsFailure::Read)
+        );
+        assert_eq!(resolve(None, &[(1, Some(JUNK))]), Err(BoundsFailure::Parse));
+        // The exact key wins even when the instance's copies disagree.
+        assert_eq!(
+            resolve(Some((3, None)), &[(1, Some(JUNK)), (2, Some(JUNK))]),
+            Err(BoundsFailure::Read)
+        );
+    }
+
+    #[test]
+    fn only_mount_and_read_failures_are_retried() {
+        let retried: Vec<_> = [
+            BoundsFailure::Vfs,
+            BoundsFailure::Missing,
+            BoundsFailure::Ambiguous,
+            BoundsFailure::Read,
+            BoundsFailure::Parse,
+        ]
+        .into_iter()
+        .filter(|failure| failure.transient())
+        .collect();
+        assert_eq!(retried, [BoundsFailure::Vfs, BoundsFailure::Read]);
+    }
 
     #[test]
     fn only_a_point_past_the_radius_and_margin_clears_a_range() {

@@ -6071,10 +6071,17 @@ fn range_query_candidates(
         return None;
     }
     if !radius.is_finite() || !center.into_iter().all(f32::is_finite) {
-        record_unimplemented(match kind {
+        let entry = match kind {
             QueryKind::Collect => "Query_GetObjectsInRange",
             QueryKind::Count => "Query_CountObjectsInRange",
-        });
+        };
+        // How the index walks a non-finite query circle is not known yet.
+        if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+            eprintln!(
+                "QUERY_FAIL entry={entry} reason=non_finite center={center:?} radius={radius}"
+            );
+        }
+        record_unimplemented(entry);
         return None;
     }
     QueryCandidates::from_roster(kind, |reader, candidates| {
@@ -6148,13 +6155,25 @@ fn add_unindexed_range_candidates(
             (dynamic.manager.is_some()
                 && !indexed(guid)
                 && !reader.unmanaged.contains_key(&guid)
-                && !reader.world.object_hidden(guid))
+                && !reader.world.object_hidden(guid)
+                && has_physics(reader, guid))
             .then_some(guid)
         })
         .filter(|&guid| sight::unshaped_in_range(reader, guid, center, radius).is_none())
         .collect();
     joined.sort_unstable();
     candidates.uncertain.extend(joined);
+}
+
+/// Only a body with a Physics component gets an index record when its
+/// manager accepts it. Without one, no range query can ever find it.
+#[cfg(native_stubs)]
+fn has_physics(reader: &Reader, guid: u64) -> bool {
+    reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| object.spatial.physics_visible_for_los.is_some())
 }
 
 /// The range query over the cached records the spatial grid keeps for the
