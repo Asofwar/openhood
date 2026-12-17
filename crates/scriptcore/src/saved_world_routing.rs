@@ -268,7 +268,7 @@ impl SavedWorldRouting {
             .lots
             .iter()
             .find(|lot| lot.id() == lot_id)
-            .ok_or("no_lot")?;
+            .ok_or("no_placement")?;
         // A stale owner may keep an outline whose world refresh failed; its
         // pose is not the registered one.
         if self.stale_shapes.contains(&owner) {
