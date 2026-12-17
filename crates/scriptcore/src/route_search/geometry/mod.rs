@@ -200,7 +200,11 @@ impl LotGeometry {
         if !(width > 0.0 && height > 0.0) {
             return None;
         }
-        let side = (width.max(height) as u32).checked_next_power_of_two()? as f32;
+        // The root square is the smallest power of two strictly greater than
+        // the extent: an extent of exactly 32 m gets a 64 m root.
+        let side = (width.max(height) as u32)
+            .checked_add(1)?
+            .checked_next_power_of_two()? as f32;
         Some(Self {
             placement,
             register: Arc::new(register),

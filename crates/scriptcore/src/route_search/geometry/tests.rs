@@ -17,7 +17,9 @@ use crate::route_search::{
 };
 
 /// A complete version 10 lot with one routing floor. Its padded bounds
-/// [-0.5, -0.5, 6.5, 4.5] produce an 8 m square and an 8 by 6 m search area.
+/// [-0.5, -0.5, 6.5, 4.5] produce an 8 by 6 m search area inside a 16 m
+/// root square; the nodes a test adds form the tree of that square's first
+/// quarter.
 #[derive(Default)]
 pub(crate) struct Fixture {
     shapes: Vec<u8>,
@@ -171,7 +173,13 @@ impl Fixture {
         for &(id, part) in &self.entries {
             words(&mut levels, [id, part]);
         }
-        words(&mut levels, [self.node_count]);
+        // The 8 m extent needs a 16 m root square; the tree a test builds
+        // describes its first quarter, which covers the whole lot.
+        if self.node_count == 0 {
+            words(&mut levels, [0]);
+        } else {
+            words(&mut levels, [self.node_count + 1, 1 | 0b1000 << 24]);
+        }
         levels.extend(&self.nodes);
         words(
             &mut bytes,
@@ -220,6 +228,23 @@ fn chooses_quadrants_and_uses_the_floor_default_for_missing_children() {
     assert_eq!(point_class(&lot, 3.0, 2.99, -1), Ok(Some(12)));
     assert_eq!(point_class(&lot, 3.0, 3.0, -1), Ok(Some(13)));
     assert!(point_open(&lot, 3.0, 3.0, -1).unwrap());
+}
+
+#[test]
+fn an_extent_equal_to_a_power_of_two_gets_the_next_larger_root_square() {
+    // The padded 8 m extent is itself a power of two; the saved tree is
+    // built for a 16 m root, so its first quarter alone covers the lot.
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 0, 12, 1.0, 0);
+    f.leaf(0, &[(floor, u64::MAX)]);
+    let lot = f.lot();
+    assert_eq!(
+        lot.geometry.as_ref().unwrap().root(-1),
+        Some([-1.0, -1.0, 16.0])
+    );
+    for (x, z) in [(-0.5, -0.5), (3.5, 2.5), (6.5, 4.5)] {
+        assert_eq!(point_class(&lot, x, z, -1), Ok(Some(0)));
+    }
 }
 
 #[test]
@@ -291,7 +316,7 @@ fn whole_quarter_and_sixteenth_use_the_correct_bit_and_bounds() {
     f.leaf((1 << 5) | (1 << 13), &[(a, 1 << 4), (b, 1 << 18)]);
     let g = f.geometry();
     let cache = PortalCheckCache::new(None);
-    assert_eq!(g.root(-1), Some([-1.0, -1.0, 8.0]));
+    assert_eq!(g.root(-1), Some([-1.0, -1.0, 16.0]));
     assert_eq!(g.root(0), None);
     let q = g.cell(at(6.0, 1.0), &cache).unwrap().unwrap();
     assert_eq!((q.x, q.z, q.size, q.class, q.cost), (5.0, 1.0, 4.0, 1, 4.0));
