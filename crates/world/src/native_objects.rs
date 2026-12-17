@@ -384,6 +384,23 @@ struct SavedPose {
 
 type SavedChildren = HashMap<u32, Vec<(u32, Affine)>>;
 
+/// The slot link of a saved placement as the world load reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoadedLink {
+    /// The child's saved group.
+    pub group: u64,
+    /// The child's saved local pose taken as a root of its group: where its
+    /// body stands when the load skips the link.
+    pub detached: Option<NativeTransform>,
+}
+
+/// Saved group, transform and detached pose of one saved placement.
+struct SavedPlacement {
+    group: u64,
+    transform: Option<NativeTransform>,
+    detached: Option<NativeTransform>,
+}
+
 struct DynamicObject {
     entity: Entity,
     // Retain the rigid transform as well as the affine basis. Reconstructing
@@ -399,6 +416,8 @@ pub struct NativeObjects {
     by_handle: Vec<Entity>,
     world_poses: Vec<Option<SavedPose>>,
     saved_children: SavedChildren,
+    /// Saved placement data by saved index, unchanged by later edits.
+    saved: Vec<SavedPlacement>,
     links: slot_links::Links,
     dynamic: BTreeMap<u32, DynamicObject>,
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
@@ -499,10 +518,22 @@ impl NativeObjects {
         let mut by_guid = HashMap::with_capacity(objects.len());
         let mut by_handle = Vec::with_capacity(objects.len());
         let mut links = slot_links::Links::default();
+        let mut saved = Vec::with_capacity(objects.len());
         for (handle, object) in (first..first + count).zip(objects) {
+            let mut detached = None;
             if let Some(parent) = object.transform.and_then(|pose| pose.parent) {
                 links.attach(object.guid, parent);
+                let mut root = object.clone();
+                if let Some(transform) = root.transform.as_mut() {
+                    transform.parent = None;
+                }
+                detached = root.world_transform();
             }
+            saved.push(SavedPlacement {
+                group: object.group,
+                transform: object.transform,
+                detached,
+            });
             by_guid.insert(object.guid, handle);
             by_handle.push(world.spawn(object).id());
         }
@@ -515,6 +546,7 @@ impl NativeObjects {
             by_handle,
             world_poses,
             saved_children,
+            saved,
             links,
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
@@ -710,6 +742,34 @@ impl NativeObjects {
     /// Resolves a GUID in this world's native handle table.
     pub fn handle_for_guid(&self, guid: u64) -> Option<u32> {
         self.by_guid.get(&guid).copied()
+    }
+
+    /// Position of a saved placement in input order; `None` for an object
+    /// created at runtime. Saved worlds pass placements in manager load order.
+    pub fn saved_order(&self, guid: u64) -> Option<usize> {
+        let index = self.handle_for_guid(guid)?.checked_sub(self.first_handle)? as usize;
+        (index < self.by_handle.len()).then_some(index)
+    }
+
+    /// The group a saved placement was loaded into; `None` for an object
+    /// created at runtime.
+    pub fn saved_group(&self, guid: u64) -> Option<u64> {
+        Some(self.saved.get(self.saved_order(guid)?)?.group)
+    }
+
+    /// The saved slot link of a placement while the object still holds it:
+    /// the same parent and local pose, in the same group. `None` for an
+    /// object without a saved link, created at runtime, or changed since.
+    pub fn loaded_link(&self, guid: u64) -> Option<LoadedLink> {
+        let saved = self.saved.get(self.saved_order(guid)?)?;
+        saved.transform?.parent?;
+        let current = self.get(self.handle_for_guid(guid)?)?;
+        (current.group == saved.group && current.transform == saved.transform).then_some(
+            LoadedLink {
+                group: saved.group,
+                detached: saved.detached,
+            },
+        )
     }
 
     /// Borrows the state of the entity identified by a native handle.

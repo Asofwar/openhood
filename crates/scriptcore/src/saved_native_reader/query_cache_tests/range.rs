@@ -318,3 +318,121 @@ fn range_counts_update_membership_after_the_spatial_cache_is_built() {
     assert_eq!(count_in_range(token, centre, -1.), 0);
     assert_eq!(count_in_range(std::ptr::null_mut(), centre, 3.5), 0);
 }
+
+#[test]
+fn slot_children_take_the_pose_their_manager_load_leaves() {
+    use oh_world::native_objects::appearance::Appearance;
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let model = NativeSpatialComponents {
+        model: true,
+        physics_visible_for_los: Some(true),
+        query_visible: true,
+        ..Default::default()
+    };
+    let bare = NativeSpatialComponents::default();
+    let in_group = |mut object: NativeObjectState, group| {
+        object.group = group;
+        object.visual = object.spatial.model.then_some(Tgi {
+            type_id: oh_formats::types::VPXY,
+            group: 0,
+            instance: 0,
+        });
+        object
+    };
+    // Placements keep the manager load order: lot 99, lot 98, then the
+    // global group. The slot lifts its child by one metre.
+    let frame = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+    let mut world = NativeObjects::from_saved_with_slots(
+        [
+            in_group(placed(0x30, [710., 1., 710.], bare, None), LOTS[0]),
+            in_group(placed(0x32, [0., 0., -2.], model, Some(0x30)), LOTS[0]),
+            in_group(placed(0x41, [720., 1., 720.], model, Some(0x40)), LOTS[1]),
+            in_group(placed(0x31, [0., 0., 2.], model, Some(0x30)), GLOBAL),
+            in_group(placed(0x40, [10., 0., 10.], bare, None), GLOBAL),
+        ],
+        [((0x30, 1), frame), ((0x40, 1), frame)],
+    )
+    .unwrap();
+    for guid in [0x31, 0x32, 0x41] {
+        world.restore_appearance(guid, Appearance::from_catalog(true, true));
+    }
+    let reader = mount(world, HashMap::new());
+    crate::simulator_table::install(
+        SimulatorTables::after_pending_adds(reader.handle(), &[0x30, 0x31, 0x32, 0x40, 0x41])
+            .unwrap(),
+    );
+    let found = |centre: [f32; 3]| {
+        let (reference, _) = ranged(centre, 0.1);
+        assert!(reference.uncertain.is_empty(), "{centre:?}");
+        let collected = range_query_candidates(centre, 0.1, QueryKind::Collect).unwrap();
+        let counted = range_query_candidates(centre, 0.1, QueryKind::Count).unwrap();
+        assert_eq!(collected.confirmed, reference.confirmed, "{centre:?}");
+        assert_eq!(counted.confirmed, reference.confirmed, "{centre:?}");
+        assert!(collected.uncertain.is_empty() && counted.uncertain.is_empty());
+        reference.confirmed
+    };
+    // Same group: parent world, slot frame, then the local pose.
+    assert_eq!(found([710., 2.5, 708.]), [0x32]);
+    // The parent's lot loads before the global group, so the link holds.
+    assert_eq!(found([710., 2.5, 712.]), [0x31]);
+    // The parent loads with a later manager: the link is skipped and the
+    // box stands at the saved local pose.
+    assert_eq!(found([720., 1.5, 720.]), [0x41]);
+    assert!(found([730., 2.5, 730.]).is_empty());
+}
+
+#[test]
+fn a_runtime_link_across_groups_is_not_a_skipped_saved_link() {
+    use oh_world::native_objects::{appearance::Appearance, NativeParent, SlotAttachment};
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let model = NativeSpatialComponents {
+        model: true,
+        physics_visible_for_los: Some(true),
+        query_visible: true,
+        ..Default::default()
+    };
+    let holder = NativeSpatialComponents {
+        slots: true,
+        ..Default::default()
+    };
+    let mut child = placed(0x51, [740., 1., 740.], model, None);
+    child.group = LOTS[0];
+    child.visual = Some(Tgi {
+        type_id: oh_formats::types::VPXY,
+        group: 0,
+        instance: 0,
+    });
+    // The holder's global group loads after the child's lot.
+    let mut world =
+        NativeObjects::from_saved([child, placed(0x50, [760., 0., 760.], holder, None)]).unwrap();
+    world.restore_appearance(0x51, Appearance::from_catalog(true, true));
+    let parent = NativeParent {
+        guid: 0x50,
+        slot_hash: 1,
+        flags: [0, 0],
+    };
+    let local = NativeTransform {
+        position: [730., 1., 730.],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(parent),
+    };
+    let frame = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+    assert_eq!(
+        world.attach_with_offset(0x51, local, frame, false),
+        Some(SlotAttachment::Attached)
+    );
+    let _reader = mount(world, HashMap::new());
+    // No box at the slot-local pose: the load never skipped this link.
+    let (local_pose, _) = ranged([730., 1.5, 730.], 0.1);
+    assert!(local_pose.confirmed.is_empty() && local_pose.uncertain.is_empty());
+    // Near the attached pose the answer stays open.
+    let (attached, _) = ranged([1490., 2.5, 1490.], 0.1);
+    assert!(attached.confirmed.is_empty());
+    assert_eq!(attached.uncertain, [0x51]);
+}
