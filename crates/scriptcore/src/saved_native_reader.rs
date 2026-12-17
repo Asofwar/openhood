@@ -1936,6 +1936,19 @@ pub(super) fn static_slot_rig(guid: u64) -> Option<Tgi> {
     (rig.type_id == oh_formats::types::RIG).then_some(rig)
 }
 
+/// A standalone effect whose parent belongs to the loaded save.
+#[cfg(native_stubs)]
+pub(super) fn effect_on_saved_parent(child: u64, parent: u64) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    readers.active.as_ref().is_some_and(|reader| {
+        reader.world.effect(child).is_some()
+            && reader.world.handle_for_guid(parent).is_some()
+            && !reader.dynamic.contains_key(&parent)
+    })
+}
+
 #[cfg(native_stubs)]
 pub(super) fn attach_effect_to_slot(
     child: u64,

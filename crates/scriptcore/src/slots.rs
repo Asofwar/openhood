@@ -307,22 +307,34 @@ pub(super) unsafe fn attach_to_slot_with_offset(
     if child == 0 || parent == 0 || name == 0 || saved_native_reader::object_is_valid(child) == 0 {
         return 0;
     }
+    let link = NativeParent {
+        guid: parent,
+        slot_hash: name,
+        flags: [u8::from(occupy_slot != 0), 0],
+    };
+    // SAFETY: the caller supplied both by-reference vectors.
+    let local = match unsafe { read_offset([translation, axis], radians, link) } {
+        Ok(local) => local,
+        Err(error) => {
+            saved_native_reader::record_unimplemented(ENTRY);
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot read the offset of {child:016X} on {parent:016X}: {error:#}"
+            );
+            return 0;
+        }
+    };
+    // Only a standalone effect on a saved parent may keep a bone slot
+    // without a pose. Everything else is an ordinary slot attachment.
+    if occupy_slot != 0 || !saved_native_reader::effect_on_saved_parent(child, parent) {
+        let code =
+            saved_native_reader::slot_links::attach_with_offset(child, local, force_bind_pose != 0);
+        return i32::from(code == 0);
+    }
     let Some(key) = saved_native_reader::object_slot_resource(parent) else {
         return 0;
     };
     let attach = || -> Result<bool> {
-        // Standalone effects have no Animation component for forceBindPose to act on.
-        ensure!(
-            occupy_slot == 0 && force_bind_pose <= 1,
-            "unsupported attachment flags"
-        );
-        let link = NativeParent {
-            guid: parent,
-            slot_hash: name,
-            flags: [occupy_slot, 0],
-        };
-        // SAFETY: the caller supplied both by-reference vectors.
-        let local = unsafe { read_offset([translation, axis], radians, link) }?;
         let Some(mut slot) = read_slot_resource(key, |bytes| attachment_frame(bytes, name))? else {
             return Ok(false);
         };
@@ -604,6 +616,72 @@ mod tests {
         assert_eq!(can_attach(other, fx, 8, None), 5);
         assert_eq!(enable_slot(fx, 8, 0), 1);
         assert_eq!(attach_to_slot(other, fx, 8, 0, 0), 4);
+        assert!(reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn offset_attachment_accepts_created_parents_and_ordinary_children() -> Result<()> {
+        use crate::saved_native_reader::{
+            add_object_to_managers, parent_id, stage_object, swarm, SavedNativeReader, TEST_WORLD,
+        };
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Tgi {
+            type_id: lot::RSLT_TYPE,
+            group: 0,
+            instance: 12,
+        };
+        let mut writer = PackageWriter::new();
+        writer.add(key, &table(7, 0, [0, 1, 0]), false)?;
+        let package = Package::from_bytes(writer.finish()?)?;
+        let _save = save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let stage = |slots| -> Result<u64> {
+            let object = stage_object(
+                Tgi {
+                    type_id: oh_formats::types::OBJK,
+                    ..key
+                },
+                None,
+                slots,
+                None,
+                true,
+                Appearance::from_catalog(false, false),
+            )?;
+            assert_eq!(
+                add_object_to_managers(object.guid, 1, [4., 6., 2.], [0., 0., 1.]),
+                1
+            );
+            Ok(object.guid)
+        };
+        let pot = stage(Some(Some(key)))?;
+        let plate = stage(Some(Some(key)))?;
+        let steam = swarm::create(Some("openhoodSteam".into()));
+        let shift = [0.0f32, 0.5, 0.0];
+        let axis = [0.0f32; 3];
+        let offset = [shift.as_ptr().cast(), axis.as_ptr().cast()];
+        // SAFETY: both vectors outlive the calls.
+        let attach = |child, occupy| unsafe {
+            attach_to_slot_with_offset(child, pot, 7, [occupy, 0], offset, 0.)
+        };
+        assert_eq!(attach(steam, 0), 1);
+        assert_eq!(attach(steam, 0), 0);
+        assert_eq!(parent_id(steam), pot);
+        assert_eq!(attach(plate, 1), 1);
+        assert_eq!(parent_id(plate), pot);
+        assert_eq!(attach(plate, 1), 0);
         assert!(reader.unsupported_calls()?.is_empty());
         Ok(())
     }

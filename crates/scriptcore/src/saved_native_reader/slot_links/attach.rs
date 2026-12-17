@@ -310,6 +310,34 @@ pub(crate) fn attach_to_slot(
     }
 }
 
+/// `Slots_AttachToSlotWithOffsetImpl` for any child and parent: the
+/// ordinary slot attachment with the given local offset. Repeating the
+/// attachment replaces the offset. Returns the `AttachToSlotImpl` code.
+pub(crate) fn attach_with_offset(child: u64, local: NativeTransform, force_bind: bool) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return BAD_CHILD;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return BAD_CHILD;
+    };
+    let Some(link) = local.parent else {
+        return BAD_PARENT;
+    };
+    match attach(reader, child, link, force_bind, Some((local, true))) {
+        Ok(code) => code,
+        Err(error) => {
+            record_unimplemented_in(reader, "Slots_AttachToSlotWithOffsetImpl");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot attach {child:016X} to {:016X} at {:08X} with offset: {error:#}",
+                link.guid,
+                link.slot_hash
+            );
+            MISSING_SLOT
+        }
+    }
+}
+
 pub(in crate::saved_native_reader) fn restore_attachment(
     reader: &mut Reader,
     child: u64,
@@ -320,16 +348,18 @@ pub(in crate::saved_native_reader) fn restore_attachment(
         child,
         local.parent.context("imported slot has no parent")?,
         false,
-        Some(local),
+        Some((local, false)),
     )
 }
 
+/// `offset` carries the local transform and whether a repeated attachment
+/// to the same slot replaces it.
 fn attach(
     reader: &mut Reader,
     child: u64,
     link: NativeParent,
     force_bind: bool,
-    offset: Option<NativeTransform>,
+    offset: Option<(NativeTransform, bool)>,
 ) -> Result<i32> {
     let parent = link.guid;
     let name = link.slot_hash;
@@ -366,7 +396,8 @@ fn attach(
     let status = world
         .slot_attachment_status(child, link, containment)
         .context("unresolved attachment hierarchy")?;
-    if status != SlotAttachment::Attached {
+    let replace = offset.is_some_and(|(_, replace)| replace);
+    if status != SlotAttachment::Attached && !(replace && status == SlotAttachment::Unchanged) {
         return Ok(status_code(status));
     }
     let slot = table
@@ -387,7 +418,7 @@ fn attach(
         "invalid slot frame"
     );
     let status = match offset {
-        Some(local) => reader
+        Some((local, _)) => reader
             .world
             .attach_with_offset(child, local, frame, containment),
         None => reader.world.attach_to_slot(child, link, frame, containment),
