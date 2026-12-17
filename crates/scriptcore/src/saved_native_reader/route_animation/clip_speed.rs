@@ -53,13 +53,52 @@ fn data(clip: Tgi) -> Result<std::borrow::Cow<'static, [u8]>, Unsupported> {
         .ok_or(Unsupported)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CLIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Synthetic clips: every key moves the root straight ahead, 1 m over 0.5 s.
+#[cfg(test)]
+pub(super) fn use_test_clips(enabled: bool) {
+    TEST_CLIPS.with(|cell| cell.set(enabled));
+}
+
+#[cfg(test)]
+fn test_clip() -> Clip<'static> {
+    let keys = (0..5u16)
+        .map(|frame| Key {
+            frame,
+            flags: 0,
+            value: [0., 0., f32::from(frame) * 0.25],
+        })
+        .collect();
+    Clip {
+        name: "",
+        frame_count: 5,
+        seconds_per_frame: 0.125,
+        channels: vec![clip::Channel {
+            joint: 0x2af0_a8ae,
+            values: Values::Translation(keys),
+        }],
+    }
+}
+
 pub(super) fn root(key: Tgi) -> Result<Clip<'static>, Unsupported> {
+    #[cfg(test)]
+    if TEST_CLIPS.with(std::cell::Cell::get) {
+        return Ok(test_clip());
+    }
     let bytes = data(key)?;
     let clip = clip::parse_root_motion(&bytes).map_err(|_| Unsupported)?;
     Ok(Clip { name: "", ..clip })
 }
 
 pub(super) fn motion(clip: Tgi, mirror: bool) -> Result<Motion, Unsupported> {
+    #[cfg(test)]
+    if TEST_CLIPS.with(std::cell::Cell::get) {
+        return evaluate(&test_clip(), mirror);
+    }
     motion_from_bytes(&data(clip)?, mirror)
 }
 

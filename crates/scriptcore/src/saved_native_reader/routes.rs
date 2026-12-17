@@ -107,6 +107,8 @@ pub(super) struct State {
     events: events::Arguments,
     completed: u64,
     trace: Option<Trace>,
+    /// Engine fallbacks taken instead of stopping, by stage; reported without a trace.
+    fallbacks: RefCell<BTreeMap<&'static str, u64>>,
 }
 
 impl State {
@@ -126,7 +128,12 @@ impl State {
             events: events::Arguments::default(),
             completed: 0,
             trace: Trace::new(std::env::var("OPENHOOD_ROUTE_TRACE").as_deref().ok()),
+            fallbacks: RefCell::default(),
         }
+    }
+
+    pub(super) fn count_fallback(&self, stage: &'static str) {
+        *self.fallbacks.borrow_mut().entry(stage).or_default() += 1;
     }
 
     /// A destroyed object leaves no controller, portal traverse or clock behind.
@@ -427,7 +434,16 @@ impl Trace {
 
 /// Report before a blocked activation or, on a normal run, at reader release.
 /// Uncalled slots can be tested without touching the real route or RNG stream.
+/// Fallback counts are part of every run summary, traced or not.
+pub(super) fn report_fallbacks(reader: &Reader) {
+    let fallbacks = reader.routes.fallbacks.borrow();
+    if !fallbacks.is_empty() {
+        let _ = writeln!(std::io::stderr(), "ROUTE_FALLBACKS {:?}", *fallbacks);
+    }
+}
+
 pub(super) fn summarize(reader: &Reader) {
+    report_fallbacks(reader);
     let Some(trace) = &reader.routes.trace else {
         return;
     };

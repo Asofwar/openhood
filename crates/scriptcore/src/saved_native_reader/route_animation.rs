@@ -7,6 +7,8 @@ use oh_world::native_objects::vehicle::{RouteGroup, RouteMember};
 mod clip_speed;
 mod locomotion;
 pub(crate) use locomotion::estimated_travel_time;
+#[cfg(test)]
+pub(super) use locomotion::use_test_table;
 pub(super) use locomotion::{Request, StairMotion, Timeline};
 
 pub(super) fn angle([x, _, z]: [f32; 3], [dx, _, dz]: [f32; 3]) -> f32 {

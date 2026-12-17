@@ -238,6 +238,7 @@ fn start(
         return Ok(false);
     }
     let kind = object.spatial.steering_kind;
+    let mut fallback: Option<&'static str> = None;
     // Only Sim bodies switch with visibility. Vehicles do not depend on the camera.
     let animated = kind == 1
         && (reader
@@ -245,7 +246,8 @@ fn start(
             .get(&guid)
             .is_some_and(|c| c.forced_animation())
             || super::super::camera::steering_visible(reader, guid).unwrap_or_else(|_| {
-                advance::keep_body(reader, guid, "begin-camera", Body::Simple);
+                advance::fallback(reader, guid, "begin-camera", "fallback=Simple");
+                fallback = Some("begin-camera");
                 false
             }));
     let mut body = Body::select(kind, animated);
@@ -264,12 +266,20 @@ fn start(
     }
     let built = match build(reader, guid, spec, flags, body, options, &group) {
         Err(Unsupported) if body == Body::Animated => {
-            advance::keep_body(reader, guid, "begin-animated", Body::Simple);
+            advance::fallback(reader, guid, "begin-animated", "fallback=Simple");
+            fallback = Some("begin-animated");
             body = Body::Simple;
             build(reader, guid, spec, flags, body, options, &group)
         }
         built => built,
     };
+    if let Some(stage) = fallback.filter(|_| advance::fail_traced(reader)) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_FALLBACK follower={guid:016X} stage={stage} retry={}",
+            if built.is_ok() { "ok" } else { "failed" }
+        );
+    }
     let (animation, mut motion) = built?;
     let progress = plan.progress.get(index).copied().unwrap_or_default();
     motion.resume_at(progress.distance);

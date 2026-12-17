@@ -104,9 +104,15 @@ Steering копирует список и сохраняет его незави
 тело при старте или при появлении сима в кадре, используется простое тело
 или остаётся текущее. Это временная замена, а не поведение игры. При
 `OPENHOOD_ROUTE_TRACE` или `OPENHOOD_QUERY_TRACE` каждый такой случай
-выводит строку `ROUTE_FAIL follower=<GUID> stage=<этап> kept=<тело>`, где
-этап равен `visibility-camera`, `visibility-show`, `begin-camera` или
-`begin-animated`.
+выводит строку `ROUTE_FAIL follower=<GUID> stage=<этап> ...`. Для этапов
+`visibility-camera` и `visibility-show` в ней указано сохранённое тело
+(`kept=<тело>`). Для `begin-camera` и `begin-animated` указано
+`fallback=Simple`, а отдельная строка
+`ROUTE_FALLBACK follower=<GUID> stage=<этап> retry=ok|failed` сообщает,
+удалось ли собрать простое тело. Без трассировки каждый откат учитывается
+в счётчике по этапам. Непустой счётчик выводится строкой
+`ROUTE_FALLBACKS {...}` в итоге прогона: при остановке сохранённого мира
+и при закрытии мира.
 
 ## Скорость простого тела сима
 

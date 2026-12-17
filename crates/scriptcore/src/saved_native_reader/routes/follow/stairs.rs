@@ -171,6 +171,37 @@ fn start(
     Ok((0, lost))
 }
 
+/// Put `id` on a one-step stair under the synthetic locomotion table.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn test_traverse(reader: &mut Reader, id: u64) {
+    let from = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: None,
+    };
+    let to = NativeTransform {
+        position: [0., 1., 1.],
+        ..from
+    };
+    let motion = StairMotion::new([0, 32, 4096, 0x100], 1, 1, from, to).unwrap();
+    let portal = Portal {
+        owner: 0,
+        direction: 1,
+        slots: [0; 2],
+        poses: [from, to],
+    };
+    reader.routes.stairs.insert(
+        id,
+        Traverse {
+            run: 1,
+            portal,
+            motion,
+            from,
+            goal: None,
+        },
+    );
+}
+
 pub(crate) fn begin(id: u64, data: [u8; 80], anim: [u8; 16]) -> u32 {
     let Some(portal) = Portal::decode(data) else {
         return 0;

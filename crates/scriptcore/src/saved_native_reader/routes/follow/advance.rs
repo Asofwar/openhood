@@ -127,14 +127,15 @@ fn stage<T>(
     result
 }
 
-/// A Sim keeps its current body when the camera test or the new body fails.
-/// This is an engine fallback, not documented game behaviour; the trace line
-/// names the stage so the failure can still be found.
-pub(super) fn keep_body(reader: &Reader, guid: u64, name: &str, body: Body) {
+/// A Sim keeps or falls back to a body when the camera test or the new body
+/// fails. This is an engine fallback, not documented game behaviour: it is
+/// counted for the run summary and the trace line names the stage.
+pub(super) fn fallback(reader: &Reader, guid: u64, stage: &'static str, outcome: &str) {
+    reader.routes.count_fallback(stage);
     if fail_traced(reader) {
         let _ = writeln!(
             std::io::stderr(),
-            "ROUTE_FAIL follower={guid:016X} stage={name} kept={body:?}"
+            "ROUTE_FAIL follower={guid:016X} stage={stage} {outcome}"
         );
     }
 }
@@ -245,7 +246,8 @@ fn refresh_visibility(reader: &mut Reader, guid: u64) -> Result<(), Unsupported>
         trace_visibility(reader, guid, actor, visible);
     }
     let Ok(visible) = visible else {
-        keep_body(reader, guid, "visibility-camera", actor.body);
+        let kept = format!("kept={:?}", actor.body);
+        fallback(reader, guid, "visibility-camera", &kept);
         return Ok(());
     };
     let next = Body::select(1, visible);
@@ -267,7 +269,8 @@ fn refresh_visibility(reader: &mut Reader, guid: u64) -> Result<(), Unsupported>
             Ok::<_, Unsupported>(motion)
         })();
         let Ok(motion) = shown else {
-            keep_body(reader, guid, "visibility-show", actor.body);
+            let kept = format!("kept={:?}", actor.body);
+            fallback(reader, guid, "visibility-show", &kept);
             return Ok(());
         };
         (motion, animation)
@@ -561,8 +564,8 @@ impl Run {
 }
 
 fn runs() -> Result<Vec<Run>, Unsupported> {
-    let readers = READERS.lock().map_err(|_| Unsupported)?;
-    let Some(reader) = readers.active.as_ref() else {
+    let mut readers = READERS.lock().map_err(|_| Unsupported)?;
+    let Some(reader) = readers.active.as_mut() else {
         return Ok(Vec::new());
     };
     if reader.routes.trace.is_some() {
@@ -572,8 +575,24 @@ fn runs() -> Result<Vec<Run>, Unsupported> {
             reader.routes.followers.len()
         );
     }
-    // Destroying an object drops its follower; one without an object has
-    // nothing to move and is skipped.
+    // Destroying an object drops its follower; one left without an object
+    // has nothing to move and is removed.
+    let orphans: Vec<u64> = reader
+        .routes
+        .followers
+        .keys()
+        .copied()
+        .filter(|&guid| reader.world.handle_for_guid(guid).is_none())
+        .collect();
+    for guid in orphans {
+        if fail_traced(reader) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "ROUTE_FAIL follower={guid:016X} stage=orphan"
+            );
+        }
+        reader.routes.followers.remove(&guid);
+    }
     let mut runs = reader
         .routes
         .followers
