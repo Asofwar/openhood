@@ -233,7 +233,16 @@ mod tests {
 
     #[test]
     fn a_damaged_installed_world_is_skipped_without_hiding_the_others() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("oh-world-name-{}", std::process::id()));
+        /// Removes the directory even when the test returns early.
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup =
+            TempDir(std::env::temp_dir().join(format!("oh-world-name-{}", std::process::id())));
+        let dir = cleanup.0.clone();
         std::fs::create_dir_all(&dir)?;
         let damaged = dir.join("Damaged.world");
         std::fs::write(&damaged, b"not a package")?;
@@ -246,7 +255,6 @@ mod tests {
         let valid = dir.join("Aurora Skies.world");
         std::fs::write(&valid, writer.finish()?)?;
         let names = [installed_world_name(&damaged), installed_world_name(&valid)];
-        std::fs::remove_dir_all(&dir)?;
         assert_eq!(names, [None, Some(0x0de0_7c8b)]);
         Ok(())
     }
