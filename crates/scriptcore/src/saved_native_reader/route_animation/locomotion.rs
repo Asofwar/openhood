@@ -306,8 +306,28 @@ impl Table {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A synthetic table for reader tests on this thread.
+    static TEST_TABLE: std::cell::Cell<Option<&'static Arc<Table>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Use a synthetic locomotion table and clips on this thread, or restore the installed ones.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn use_test_table(xml: Option<&[u8]>) {
+    let table =
+        xml.map(|xml| &*Box::leak(Box::new(Arc::new(Table::read(xml, 1, |_| true).unwrap()))));
+    TEST_TABLE.with(|cell| cell.set(table));
+    clip_speed::use_test_clips(table.is_some());
+}
+
 /// The product mask and the player's VFS are fixed for a mounted process.
 fn table() -> Result<&'static Arc<Table>, Unsupported> {
+    #[cfg(test)]
+    if let Some(table) = TEST_TABLE.with(std::cell::Cell::get) {
+        return Ok(table);
+    }
     static TABLE: OnceLock<Result<Arc<Table>, Unsupported>> = OnceLock::new();
     let products = crate::resources::installed_product_flags();
     if products == 0 {

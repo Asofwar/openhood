@@ -6,13 +6,8 @@ use crate::saved_native_reader::{
 use oh_world::native_objects::{NativeLocation, NativeObjectState};
 use std::sync::Arc;
 
-#[test]
-fn the_camera_switches_bodies_without_restarting_a_live_clip() -> anyhow::Result<()> {
-    let _guard = TEST_WORLD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let guid = 213;
-    let origin = [1000., 0., 0.];
+/// A steering Sim standing at `origin` in the test group.
+fn walker(guid: u64, origin: [f32; 3]) -> NativeObjectState {
     let mut object = NativeObjectState {
         guid,
         group: 99,
@@ -42,6 +37,17 @@ fn the_camera_switches_bodies_without_restarting_a_live_clip() -> anyhow::Result
     };
     object.spatial.steering = true;
     object.spatial.steering_kind = 1;
+    object
+}
+
+#[test]
+fn the_camera_switches_bodies_without_restarting_a_live_clip() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guid = 213;
+    let origin = [1000., 0., 0.];
+    let object = walker(guid, origin);
     let world = NativeObjects::from_saved([object])?;
     let route = bicycle_route(guid);
     let SavedPayload::Route(payload) = &route else {
@@ -155,5 +161,402 @@ fn the_camera_switches_bodies_without_restarting_a_live_clip() -> anyhow::Result
         .animation_mut()
         .unwrap();
     assert!(!tracks.owns_route(run.id));
+    Ok(())
+}
+
+#[test]
+fn destroying_a_followed_script_route_detaches_its_follower() -> anyhow::Result<()> {
+    use crate::saved_native_reader::{release_object, routes::create::create};
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guid = 214;
+    let world = NativeObjects::from_saved([walker(guid, [1000., 0., 0.])])?;
+    let routing = crate::saved_world_routing::routing_fixture(7, false);
+    let _mount = SavedNativeReader::mount(
+        world,
+        [],
+        vec![],
+        99,
+        vec![],
+        Default::default(),
+        Some(routing),
+    )?;
+    let handle = create(guid, 0);
+    assert_ne!(handle, 0);
+    {
+        let mut readers = READERS.lock().unwrap();
+        let r = readers.active.as_mut().unwrap();
+        let slot = r.object_handles[&handle];
+        let route = bicycle_route(guid);
+        let SavedPayload::Route(payload) = &route else {
+            unreachable!()
+        };
+        let paths = {
+            let mut payload = payload.borrow_mut();
+            let (plan, _) = payload.prepare_start([0; 16]);
+            plan.active = true;
+            plan.following = Some(0);
+            Arc::clone(&plan.subpaths)
+        };
+        r.payloads[slot] = Some(route);
+        r.routes.followers.insert(
+            guid,
+            Follower {
+                slot,
+                run: 1,
+                motion: Motion::synthetic(3),
+                segments: Segments::new(false, None),
+                paths,
+                index: 0,
+                body: Body::Simple,
+                animation: Timeline::test_animation(3),
+                flags: 0,
+                options: 0,
+                stop: Default::default(),
+            },
+        );
+    }
+    // Managed Dispose can follow a queued stop before the next tick.
+    assert!(crate::saved_native_reader::stop_route(handle, 2));
+    release_object(handle, 0x25);
+    assert!(runs().unwrap().is_empty());
+    assert!(advance_routes(1, 1. / 30.));
+    let unimplemented = READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .unimplemented
+        .len();
+    assert_eq!(unimplemented, 0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_camera_test_keeps_the_current_body_and_the_tick() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guid = 215;
+    let origin = [1000., 0., 0.];
+    let world = NativeObjects::from_saved([walker(guid, origin)])?;
+    let route = bicycle_route(guid);
+    let SavedPayload::Route(payload) = &route else {
+        unreachable!()
+    };
+    let paths = {
+        let mut payload = payload.borrow_mut();
+        let (plan, _) = payload.prepare_start([0; 16]);
+        plan.active = true;
+        plan.following = Some(0);
+        Arc::clone(&plan.subpaths)
+    };
+    let routing = crate::saved_world_routing::routing_fixture(7, false);
+    let _mount = SavedNativeReader::mount(
+        world,
+        [],
+        vec![Some(route)],
+        99,
+        vec![],
+        Default::default(),
+        Some(routing),
+    )?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let r = readers.active.as_mut().unwrap();
+        // No projection: the script view cannot be built.
+        r.components.insert(
+            guid,
+            SavedComponents::created_sim(
+                oh_dbpf::Tgi {
+                    type_id: 0,
+                    group: 0,
+                    instance: 1,
+                },
+                true,
+            ),
+        );
+        r.routes.followers.insert(
+            guid,
+            Follower {
+                slot: 0,
+                run: 1,
+                motion: Motion::synthetic(3),
+                segments: Segments::new(false, None),
+                paths,
+                index: 0,
+                body: Body::Animated,
+                animation: Timeline::test_animation(3),
+                flags: 3,
+                options: 0,
+                stop: Default::default(),
+            },
+        );
+    }
+    camera::set_position_and_target([1000., 0., -10.], origin);
+    let advanced = runs().unwrap()[0].play(1, 0.125, &mut |_| Ok(())).is_ok();
+    let (unimplemented, body, position) = {
+        let readers = READERS.lock().unwrap();
+        let r = readers.active.as_ref().unwrap();
+        (
+            r.unimplemented.keys().copied().collect::<Vec<_>>(),
+            r.routes.followers.get(&guid).map(|f| f.body),
+            transform(r, guid).map(|t| t.position),
+        )
+    };
+    assert!(advanced);
+    assert_eq!(unimplemented, Vec::<&str>::new());
+    assert_eq!(body, Some(Body::Animated));
+    assert!(position.is_ok_and(|p| p[2] > 0.));
+    Ok(())
+}
+
+#[test]
+fn a_follower_without_an_object_does_not_stop_the_other_routes() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mount = SavedNativeReader::mount(
+        NativeObjects::from_saved([])?,
+        [],
+        vec![],
+        99,
+        vec![],
+        Default::default(),
+        None,
+    )?;
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .routes
+        .followers
+        .insert(
+            216,
+            Follower {
+                slot: 0,
+                run: 1,
+                motion: Motion::synthetic(3),
+                segments: Segments::new(false, None),
+                paths: Arc::from([]),
+                index: 0,
+                body: Body::Simple,
+                animation: Timeline::test_animation(3),
+                flags: 0,
+                options: 0,
+                stop: Default::default(),
+            },
+        );
+    assert!(runs().unwrap().is_empty());
+    assert!(advance_routes(1, 1. / 30.));
+    let left = READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .routes
+        .followers
+        .len();
+    assert_eq!(left, 0);
+    Ok(())
+}
+
+const LOCOMOTION: &[u8] = br#"<LocomotionConfig><Defaults><Variant start="x_start" cycle="x_cycle" stop="x_stop" turn="x_turn" step="x_step"/><Variant direction="up" oneStep="x_step"/></Defaults></LocomotionConfig>"#;
+
+/// Mount `guid` as a steering Sim with a saved 16 m route; returns its handle.
+fn mount_sim(guid: u64, visible: bool) -> anyhow::Result<(SavedNativeReader, u32)> {
+    let origin = [1000., 0., 0.];
+    let world = NativeObjects::from_saved([walker(guid, origin)])?;
+    let mount = SavedNativeReader::mount(
+        world,
+        [],
+        vec![Some(bicycle_route(guid))],
+        99,
+        vec![],
+        Default::default(),
+        Some(crate::saved_world_routing::routing_fixture(7, false)),
+    )?;
+    if visible {
+        let mut readers = READERS.lock().unwrap();
+        readers
+            .active
+            .as_mut()
+            .unwrap()
+            .camera_visibility
+            .test_view();
+    }
+    camera::set_position_and_target([1000., 0., -10.], origin);
+    let handle = crate::saved_native_reader::load_object(mount.handle(), 0);
+    Ok((mount, handle))
+}
+
+/// The started body, the stopping calls and the fallback counts.
+fn begin_outcome(guid: u64) -> (Option<Body>, usize, Vec<(&'static str, u64)>) {
+    let readers = READERS.lock().unwrap();
+    let r = readers.active.as_ref().unwrap();
+    let fallbacks = r
+        .routes
+        .fallbacks
+        .borrow()
+        .iter()
+        .map(|(&k, &v)| (k, v))
+        .collect();
+    (
+        r.routes.followers.get(&guid).map(|f| f.body),
+        r.unimplemented.len(),
+        fallbacks,
+    )
+}
+
+#[test]
+fn a_visible_sim_without_tracks_starts_with_the_simple_body() -> anyhow::Result<()> {
+    use crate::saved_native_reader::{route_animation::use_test_table, start_route};
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    use_test_table(Some(LOCOMOTION));
+    let guid = 217;
+    let (_mount, handle) = mount_sim(guid, true)?;
+    // No animation component: the animated body cannot be set up.
+    let started = start_route(handle, [0; 16], 0);
+    use_test_table(None);
+    assert!(started);
+    assert_eq!(
+        begin_outcome(guid),
+        (Some(Body::Simple), 0, vec![("begin-animated", 1)])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_camera_test_at_start_uses_the_simple_body() -> anyhow::Result<()> {
+    use crate::saved_native_reader::{route_animation::use_test_table, start_route};
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    use_test_table(Some(LOCOMOTION));
+    let guid = 218;
+    // No projection: the script view cannot be built.
+    let (_mount, handle) = mount_sim(guid, false)?;
+    let started = start_route(handle, [0; 16], 0);
+    use_test_table(None);
+    assert!(started);
+    assert_eq!(
+        begin_outcome(guid),
+        (Some(Body::Simple), 0, vec![("begin-camera", 1)])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_sim_entering_the_view_keeps_the_simple_body_when_tracks_are_missing() -> anyhow::Result<()> {
+    use crate::saved_native_reader::route_animation::use_test_table;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    use_test_table(Some(LOCOMOTION));
+    let guid = 219;
+    let (_mount, _) = mount_sim(guid, true)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let r = readers.active.as_mut().unwrap();
+        let paths = {
+            let Some(SavedPayload::Route(payload)) = &r.payloads[0] else {
+                unreachable!()
+            };
+            let mut payload = payload.borrow_mut();
+            let (plan, _) = payload.prepare_start([0; 16]);
+            plan.active = true;
+            plan.following = Some(0);
+            Arc::clone(&plan.subpaths)
+        };
+        let animation = Timeline::test_animation(0);
+        let mut motion = Motion::new(Body::Simple, &animation, 0).unwrap();
+        motion.setup(r, guid).unwrap();
+        r.routes.followers.insert(
+            guid,
+            Follower {
+                slot: 0,
+                run: 1,
+                motion,
+                segments: Segments::new(false, None),
+                paths,
+                index: 0,
+                body: Body::Simple,
+                animation,
+                flags: 0,
+                options: 0,
+                stop: Default::default(),
+            },
+        );
+    }
+    let played = runs().unwrap()[0].play(1, 0.125, &mut |_| Ok(())).is_ok();
+    use_test_table(None);
+    assert!(played);
+    assert_eq!(
+        begin_outcome(guid),
+        (Some(Body::Simple), 0, vec![("visibility-show", 1)])
+    );
+    Ok(())
+}
+
+#[test]
+fn destroying_an_object_forgets_its_follower_stairs_and_clock() -> anyhow::Result<()> {
+    use crate::saved_native_reader::{destroy_saved, route_animation::use_test_table};
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    use_test_table(Some(LOCOMOTION));
+    let guid = 220;
+    let _mount = SavedNativeReader::mount(
+        NativeObjects::from_saved([walker(guid, [1000., 0., 0.])])?,
+        [],
+        vec![],
+        99,
+        vec![],
+        Default::default(),
+        None,
+    )?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let r = readers.active.as_mut().unwrap();
+        r.pending_adds_started = true;
+        super::super::super::stairs::test_traverse(r, guid);
+        r.routes.followers.insert(
+            guid,
+            Follower {
+                slot: 0,
+                run: 2,
+                motion: Motion::synthetic(3),
+                segments: Segments::new(false, None),
+                paths: Arc::from([]),
+                index: 0,
+                body: Body::Simple,
+                animation: Timeline::test_animation(3),
+                flags: 0,
+                options: 0,
+                stop: Default::default(),
+            },
+        );
+    }
+    set_travel_interval(guid, 0.25);
+    use_test_table(None);
+    // Some(false): destroyed, with no managed proxy to remove.
+    assert_eq!(destroy_saved(guid)?, Some(false));
+    let left = {
+        let readers = READERS.lock().unwrap();
+        let routes = &readers.active.as_ref().unwrap().routes;
+        [
+            routes.followers.len(),
+            routes.stairs.len(),
+            routes.intervals.len(),
+        ]
+    };
+    assert_eq!(left, [0; 3]);
     Ok(())
 }

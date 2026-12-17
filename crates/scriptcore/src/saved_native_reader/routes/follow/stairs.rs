@@ -11,7 +11,7 @@ use crate::{
     saved_native_reader::{camera, manager_for_position, routes::obstruction::query_world},
 };
 use oh_world::native_objects::NativeTransform;
-use std::sync::OnceLock;
+use std::{io::Write, sync::OnceLock};
 
 type Completed = extern "system" fn(u64, u64, u8) -> i32;
 static COMPLETED: OnceLock<Completed> = OnceLock::new();
@@ -171,6 +171,37 @@ fn start(
     Ok((0, lost))
 }
 
+/// Put `id` on a one-step stair under the synthetic locomotion table.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn test_traverse(reader: &mut Reader, id: u64) {
+    let from = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: None,
+    };
+    let to = NativeTransform {
+        position: [0., 1., 1.],
+        ..from
+    };
+    let motion = StairMotion::new([0, 32, 4096, 0x100], 1, 1, from, to).unwrap();
+    let portal = Portal {
+        owner: 0,
+        direction: 1,
+        slots: [0; 2],
+        poses: [from, to],
+    };
+    reader.routes.stairs.insert(
+        id,
+        Traverse {
+            run: 1,
+            portal,
+            motion,
+            from,
+            goal: None,
+        },
+    );
+}
+
 pub(crate) fn begin(id: u64, data: [u8; 80], anim: [u8; 16]) -> u32 {
     let Some(portal) = Portal::decode(data) else {
         return 0;
@@ -249,7 +280,14 @@ pub(super) fn advance(seconds: f32) -> bool {
                 reader.routes.stairs.insert(id, actor);
                 continue;
             }
-            valid &= update.is_ok();
+            if update.is_err() {
+                valid = false;
+                fail(reader, id, "stairs-step");
+                crate::saved_native_reader::record_unimplemented_in(
+                    reader,
+                    "RouteManager_BeginPortalRouting",
+                );
+            }
             release(reader, id, actor.run);
             let success = update.is_ok()
                 && (!actor.motion.returning() || actor.portal.slots[0] == actor.portal.slots[1]);
@@ -260,11 +298,32 @@ pub(super) fn advance(seconds: f32) -> bool {
         camera::disable_object_follow();
     }
     for (stairs, actor, success) in finished {
-        valid &= COMPLETED
+        if !COMPLETED
             .get()
-            .is_some_and(|notify| notify(stairs, actor, u8::from(success)) == 1);
+            .is_some_and(|notify| notify(stairs, actor, u8::from(success)) == 1)
+        {
+            valid = false;
+            if let Ok(mut readers) = READERS.lock() {
+                if let Some(reader) = readers.active.as_mut() {
+                    fail(reader, actor, "stairs-completed");
+                    crate::saved_native_reader::record_unimplemented_in(
+                        reader,
+                        "RouteManager_BeginPortalRouting",
+                    );
+                }
+            }
+        }
     }
     valid
+}
+
+fn fail(reader: &Reader, id: u64, stage: &str) {
+    if super::advance::fail_traced(reader) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_FAIL follower={id:016X} stage={stage}"
+        );
+    }
 }
 
 #[cfg(test)]
