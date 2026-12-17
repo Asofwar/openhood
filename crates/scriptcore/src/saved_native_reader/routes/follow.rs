@@ -160,6 +160,44 @@ fn ground_height(reader: &Reader, [x, z]: [f32; 2]) -> Result<f32, Unsupported> 
     world.floor_height_at(x, z, 0, false)
 }
 
+/// Build the controller of a new run without touching the reader.
+fn build(
+    reader: &Reader,
+    guid: u64,
+    spec: [u8; 16],
+    flags: u32,
+    body: Body,
+    options: u64,
+    group: &RouteGroup,
+) -> Result<(route_animation::Animation, motion::Motion), Unsupported> {
+    let previous = reader.routes.followers.get(&guid);
+    let mut animation = previous.map(|f| f.animation.clone()).unwrap_or_default();
+    // Apply the argument once to the prior body, then to the new one with
+    // its own path options and start flags.
+    route_animation::apply(
+        reader,
+        guid,
+        &mut animation,
+        spec,
+        previous.map_or(0, |f| f.flags),
+        previous.map_or(true, |f| f.body == Body::Simple),
+        previous.map(|f| f.options),
+    )?;
+    route_animation::apply(
+        reader,
+        guid,
+        &mut animation,
+        spec,
+        flags,
+        body == Body::Simple,
+        Some(options),
+    )?;
+    animation.attach(reader, guid, group, options)?;
+    let mut motion = motion::Motion::new(body, &animation, options)?;
+    motion.setup(reader, guid)?;
+    Ok((animation, motion))
+}
+
 fn start(
     reader: &mut Reader,
     handle: u32,
@@ -206,8 +244,11 @@ fn start(
             .components
             .get(&guid)
             .is_some_and(|c| c.forced_animation())
-            || super::super::camera::steering_visible(reader, guid)?);
-    let body = Body::select(kind, animated);
+            || super::super::camera::steering_visible(reader, guid).unwrap_or_else(|_| {
+                advance::keep_body(reader, guid, "begin-camera", Body::Simple);
+                false
+            }));
+    let mut body = Body::select(kind, animated);
     if reader.routes.trace.is_some() {
         let [style, age, gender, species] = route_animation::decode_spec(spec);
         let path = &plan.subpaths[index];
@@ -221,31 +262,15 @@ fn start(
         // This controller follows a separate predicted trajectory.
         return Err(Unsupported);
     }
-    let previous = reader.routes.followers.get(&guid);
-    let mut animation = previous.map(|f| f.animation.clone()).unwrap_or_default();
-    // Apply the argument once to the prior body, then to the new one with
-    // its own path options and start flags.
-    route_animation::apply(
-        reader,
-        guid,
-        &mut animation,
-        spec,
-        previous.map_or(0, |f| f.flags),
-        previous.map_or(true, |f| f.body == Body::Simple),
-        previous.map(|f| f.options),
-    )?;
-    route_animation::apply(
-        reader,
-        guid,
-        &mut animation,
-        spec,
-        flags,
-        body == Body::Simple,
-        Some(options),
-    )?;
-    animation.attach(reader, guid, &group, options)?;
-    let mut motion = motion::Motion::new(body, &animation, options)?;
-    motion.setup(reader, guid)?;
+    let built = match build(reader, guid, spec, flags, body, options, &group) {
+        Err(Unsupported) if body == Body::Animated => {
+            advance::keep_body(reader, guid, "begin-animated", Body::Simple);
+            body = Body::Simple;
+            build(reader, guid, spec, flags, body, options, &group)
+        }
+        built => built,
+    };
+    let (animation, mut motion) = built?;
     let progress = plan.progress.get(index).copied().unwrap_or_default();
     motion.resume_at(progress.distance);
     motion.cursor = progress.cursor;
@@ -484,6 +509,21 @@ fn detach(reader: &mut Reader, guid: u64) {
         {
             tracks.release_route(previous.run);
         }
+    }
+}
+
+/// A destroyed script route stops driving its followers at once, without an
+/// event, because its slot may be reused by the next created route.
+pub(in crate::saved_native_reader) fn release_slot(reader: &mut Reader, slot: usize) {
+    let owners: Vec<u64> = reader
+        .routes
+        .followers
+        .iter()
+        .filter(|(_, actor)| actor.slot == slot)
+        .map(|(&guid, _)| guid)
+        .collect();
+    for guid in owners {
+        detach(reader, guid);
     }
 }
 

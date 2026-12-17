@@ -52,6 +52,8 @@ fn register(build: impl FnOnce(&Reader, usize) -> Option<Registration>) -> u32 {
         .checked_add(1)
         .filter(|id| *id <= READER_SLOT_MASK)
     else {
+        // Handle ids are never reused; a zero handle would silently disable routing.
+        super::super::record_unimplemented_in(reader, "Route_CreateRoute");
         return 0;
     };
     let slot = reader

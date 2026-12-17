@@ -129,6 +129,13 @@ impl State {
         }
     }
 
+    /// A destroyed object leaves no controller, portal traverse or clock behind.
+    pub(super) fn forget(&mut self, guid: u64) {
+        self.followers.remove(&guid);
+        self.stairs.remove(&guid);
+        self.intervals.remove(&guid);
+    }
+
     pub(super) fn invalidate_lot_layout(&mut self) {
         self.cache = SearchCache::default();
         self.layout_changed = true;

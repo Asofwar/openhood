@@ -384,3 +384,29 @@ fn inverse_rotation_keeps_the_last_bit_of_the_reciprocal_estimate() {
         _ => assert!((axis[2] - 19.948525).abs() < 0.00001),
     }
 }
+
+#[test]
+fn exhausted_handle_ids_are_reported_instead_of_returning_a_silent_zero() {
+    use super::super::super::READER_SLOT_MASK;
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _world = mount(vec![]);
+    let saved = std::mem::replace(
+        &mut READERS.lock().unwrap().last_object_slot,
+        READER_SLOT_MASK,
+    );
+    assert_eq!(create(5, 1), 0);
+    let reported = {
+        let mut readers = READERS.lock().unwrap();
+        readers.last_object_slot = saved;
+        readers
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .get("Route_CreateRoute")
+            .copied()
+    };
+    assert_eq!(reported, Some(1));
+}

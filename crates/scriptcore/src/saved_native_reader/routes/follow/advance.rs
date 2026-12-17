@@ -106,6 +106,11 @@ impl Segments {
     }
 }
 
+/// Failure lines are printed under either the route or the query trace.
+pub(in crate::saved_native_reader) fn fail_traced(reader: &Reader) -> bool {
+    reader.routes.trace.is_some() || std::env::var_os("OPENHOOD_QUERY_TRACE").is_some()
+}
+
 /// Name the step that stopped a follower, so a failed pass is never silent.
 fn stage<T>(
     reader: &Reader,
@@ -113,13 +118,25 @@ fn stage<T>(
     name: &str,
     result: Result<T, Unsupported>,
 ) -> Result<T, Unsupported> {
-    if result.is_err() && reader.routes.trace.is_some() {
+    if result.is_err() && fail_traced(reader) {
         let _ = writeln!(
             std::io::stderr(),
             "ROUTE_FAIL follower={guid:016X} stage={name}"
         );
     }
     result
+}
+
+/// A Sim keeps its current body when the camera test or the new body fails.
+/// This is an engine fallback, not documented game behaviour; the trace line
+/// names the stage so the failure can still be found.
+pub(super) fn keep_body(reader: &Reader, guid: u64, name: &str, body: Body) {
+    if fail_traced(reader) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_FAIL follower={guid:016X} stage={name} kept={body:?}"
+        );
+    }
 }
 
 pub(super) fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported> {
@@ -227,26 +244,40 @@ fn refresh_visibility(reader: &mut Reader, guid: u64) -> Result<(), Unsupported>
     if reader.routes.trace.is_some() {
         trace_visibility(reader, guid, actor, visible);
     }
-    let next = Body::select(1, visible?);
+    let Ok(visible) = visible else {
+        keep_body(reader, guid, "visibility-camera", actor.body);
+        return Ok(());
+    };
+    let next = Body::select(1, visible);
     if next == actor.body {
         return Ok(());
     }
     let mut animation = actor.animation.clone();
-    let mut motion = if next == Body::Animated {
-        animation.enable_animated(actor.flags)?;
-        let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
-        actor.motion.show(
-            &animation,
-            actor.options,
-            path,
-            transform(reader, guid)?.position,
-        )?
+    let (motion, animation) = if next == Body::Animated {
+        let shown = (|| {
+            animation.enable_animated(actor.flags)?;
+            let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
+            let mut motion = actor.motion.show(
+                &animation,
+                actor.options,
+                path,
+                transform(reader, guid)?.position,
+            )?;
+            motion.setup(reader, guid)?;
+            Ok::<_, Unsupported>(motion)
+        })();
+        let Ok(motion) = shown else {
+            keep_body(reader, guid, "visibility-show", actor.body);
+            return Ok(());
+        };
+        (motion, animation)
     } else {
-        actor
+        let mut motion = actor
             .motion
-            .hide(&animation, actor.options, actor.stop.mode.is_none())
+            .hide(&animation, actor.options, actor.stop.mode.is_none());
+        motion.setup(reader, guid)?;
+        (motion, animation)
     };
-    motion.setup(reader, guid)?;
     let actor = reader.routes.followers.get_mut(&guid).ok_or(Unsupported)?;
     actor.body = next;
     actor.motion = motion;
@@ -541,19 +572,21 @@ fn runs() -> Result<Vec<Run>, Unsupported> {
             reader.routes.followers.len()
         );
     }
+    // Destroying an object drops its follower; one without an object has
+    // nothing to move and is skipped.
     let mut runs = reader
         .routes
         .followers
         .iter()
-        .map(|(&guid, Follower { run, .. })| {
-            Ok(Run {
+        .filter_map(|(&guid, Follower { run, .. })| {
+            Some(Run {
                 mount: reader.handle,
                 guid,
                 id: *run,
-                handle: reader.world.handle_for_guid(guid).ok_or(Unsupported)?,
+                handle: reader.world.handle_for_guid(guid)?,
             })
         })
-        .collect::<Result<Vec<_>, Unsupported>>()?;
+        .collect::<Vec<_>>();
     // Steering adds components at the head. The world allocates handles in
     // creation order, including dynamic objects added after mounting the save.
     runs.sort_unstable_by_key(|a| std::cmp::Reverse(a.handle));

@@ -75,6 +75,8 @@ pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
             .configure_dynamic_sim(object.handle, components, sim.sacs),
         "cannot bind Sim components"
     );
+    // Steering reads the same CAS flags a saved Sim gets from its outfit.
+    super::set_sim_flags(guid, super::outfit_flags(&bytes));
     if sim.model {
         sim_models::add(
             reader.handle,
@@ -105,6 +107,7 @@ pub(super) fn remove(reader: &mut Reader, guid: u64) {
     reader.animation_rigs.remove(&guid);
     reader.spatial_shapes.remove(&guid);
     reader.reset_requests.remove(&guid);
+    super::set_sim_flags(guid, None);
     super::release_sacs_drivers(reader, guid);
     if components.is_sim() {
         sim_models::forget(guid);
@@ -204,7 +207,11 @@ mod tests {
         stage_sim(cancelled, request())?;
         assert_eq!(reader::static_slot_rig(cancelled.guid), Some(RIG));
         assert_eq!(guids(), [18, cancelled.guid]);
+        let staged = resources::with_outfit(OUTFIT, |bytes| Ok(reader::outfit_flags(bytes)))?;
+        assert!(staged.is_some_and(|flags| flags != 0));
+        assert_eq!(reader::steering_flags(cancelled.guid), Ok(staged.unwrap()));
         reader::rollback_object(cancelled);
+        assert_eq!(reader::steering_flags(cancelled.guid), Ok(0));
         assert_eq!(guids(), [18]);
         assert_eq!(reader::static_slot_rig(cancelled.guid), None);
 

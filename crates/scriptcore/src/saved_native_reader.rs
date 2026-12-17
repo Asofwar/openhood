@@ -1848,6 +1848,8 @@ pub(super) fn release_object(handle: u32, expected_tag: u32) {
             }
             if let Some(slot) = reader.object_handles.remove(&handle) {
                 if slot >= reader.saved_payload_count {
+                    #[cfg(native_stubs)]
+                    routes::follow::release_slot(reader, slot);
                     reader.payloads[slot] = None;
                     #[cfg(native_stubs)]
                     create_routes::recycle(reader, slot);
@@ -2595,8 +2597,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     reader.hand.forget(guid);
     world_weather::forget(reader, guid);
     queue_removal(reader, guid);
-    reader.routes.followers.remove(&guid);
-    reader.routes.intervals.remove(&guid);
+    reader.routes.forget(guid);
     #[cfg(native_stubs)]
     reader.sounds.remove_owner(guid);
     reader
@@ -2712,8 +2713,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     if sacs {
         release_sacs_drivers(reader, guid);
     }
-    reader.routes.followers.remove(&guid);
-    reader.routes.intervals.remove(&guid);
+    reader.routes.forget(guid);
     reader.sounds.remove_owner(guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.locations.remove(&guid);
@@ -5420,6 +5420,19 @@ static SAVED_SIM_FLAGS: Mutex<Option<HashMap<u64, Option<u32>>>> = Mutex::new(No
 pub(crate) fn set_saved_sim_flags(flags: HashMap<u64, Option<u32>>) {
     if let Ok(mut saved) = SAVED_SIM_FLAGS.lock() {
         *saved = Some(flags);
+    }
+}
+
+/// A Sim created during play reads its flags from the outfit it was built
+/// with, like a saved Sim; `None` forgets the Sim.
+#[cfg(native_stubs)]
+fn set_sim_flags(guid: u64, flags: Option<u32>) {
+    if let Ok(mut saved) = SAVED_SIM_FLAGS.lock() {
+        let all = saved.get_or_insert_with(HashMap::new);
+        match flags {
+            Some(flags) => all.insert(guid, Some(flags)),
+            None => all.remove(&guid),
+        };
     }
 }
 
