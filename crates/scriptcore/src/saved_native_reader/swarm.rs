@@ -242,17 +242,24 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
                 }
             }
             if let Err(error) = result {
+                let scene = &mut reader.particle_scene;
                 if matches!(command, EffectCommand::Start { .. }) {
-                    reader
-                        .particle_scene
-                        .failed_starts
-                        .insert(guid, format!("{error:#}"));
+                    scene.failed_starts.insert(guid, format!("{error:#}"));
                 }
-                if super::INITIALIZING_READER.load(std::sync::atomic::Ordering::Acquire)
-                    == reader.handle
+                // Managed code sees only the started bit, which the Effect
+                // component keeps. A finished callback, however, would never
+                // arrive, so a waiting task must stop the session.
+                let waits = matches!(command, EffectCommand::Start { notify: true, .. });
+                if waits
+                    && super::INITIALIZING_READER.load(std::sync::atomic::Ordering::Acquire)
+                        == reader.handle
                 {
                     eprintln!("{entry}({guid:#018X}, {name}): {error:#}");
                     *reader.unimplemented.entry(entry).or_default() += 1;
+                } else if scene.reported_failures.insert(name.to_ascii_lowercase()) {
+                    eprintln!(
+                        "SWARM_FAIL entry={entry} effect={guid:#018X} name={name}: {error:#}"
+                    );
                 }
             }
             1
@@ -316,6 +323,8 @@ pub(super) struct Scene {
     mosaics: BTreeSet<u64>,
     targets: BTreeMap<u64, target::Target>,
     failed_starts: HashMap<u64, String>,
+    /// Effect names whose scene failure was already reported.
+    reported_failures: HashSet<String>,
     sources: Sources,
     buildings: HashMap<u64, Option<Arc<surface::Building>>>,
     /// Names whose visual graphs were built once without error.
@@ -465,8 +474,9 @@ impl Scene {
                 self.failed_starts.remove(&guid);
             }
             EffectCommand::Stop { transition } => {
-                if let Some(error) = self.failed_starts.get(&guid) {
-                    bail!("scene could not start this effect: {error}");
+                // The scene never built this effect, so there is nothing to stop.
+                if self.failed_starts.remove(&guid).is_some() {
+                    return Ok(());
                 }
                 ensure!(
                     matches!(transition, 0 | 1),
@@ -988,6 +998,49 @@ mod tests {
         ];
         sprites.sort_by_key(|(layer, center, _)| draw_order(*layer, *center, [0.; 3]));
         assert_eq!(sprites.map(|s| s.2), [5, 7, 8, 6, 3, 4, 1, 2]);
+    }
+
+    #[test]
+    fn scene_build_failures_stay_diagnostics_and_the_natives_return_one() -> Result<()> {
+        let _fixture = super::super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reader = super::super::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            7,
+            vec![],
+            HashMap::new(),
+            None,
+        )?;
+        ensure!(super::super::begin_initialization(reader.handle()));
+        let guid = create(Some("openhoodNoSuchEffect".into()));
+        ensure!(guid != 0);
+        let start = EffectCommand::Start {
+            transition: 0,
+            notify: false,
+        };
+        let failed = || {
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .particle_scene
+                .failed_starts
+                .contains_key(&guid)
+        };
+        ensure!(transition(guid, start) == 1);
+        ensure!(failed());
+        // Stopping forgets the failed start, so later stops stay quiet.
+        ensure!(transition(guid, EffectCommand::Stop { transition: 0 }) == 1);
+        ensure!(!failed());
+        ensure!(transition(guid, start) == 1);
+        ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);
+        ensure!(reader.unsupported_calls()?.is_empty());
+        Ok(())
     }
 
     #[test]
