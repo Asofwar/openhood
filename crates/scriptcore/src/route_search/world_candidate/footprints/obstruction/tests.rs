@@ -319,3 +319,22 @@ fn idle_uses_the_current_room_before_the_shape_under_the_point() {
         assert_eq!(query(Some((0, 0))), Ok(16));
     });
 }
+
+#[cfg(native_stubs)]
+#[test]
+fn an_idle_agent_outside_the_world_does_not_fail_the_point_check() {
+    use crate::route_search::world::tests::object;
+    let objects = [(3, true), (5, false)].map(|(guid, placed)| {
+        let mut obj = object(guid, HERE, Some(0));
+        obj.spatial.steering = true;
+        obj.spatial.steering_kind = 1;
+        if !placed {
+            obj.transform = None;
+        }
+        obj
+    });
+    let objects = NativeObjects::from_saved(objects).unwrap();
+    let package = lot_package(0., [0, 0]);
+    let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
+    assert_eq!(world.idle_agent(HERE, &[], None, |_| false), Ok(3));
+}
