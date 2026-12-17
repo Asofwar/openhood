@@ -99,6 +99,8 @@ pub(crate) trait PortalStateWorld {
         room_to: u16,
         initially_locked: bool,
     ) -> Result<u32, Unsupported>;
+    /// Diagnostics: the portal ends locked for `cause` with path type `mask`.
+    fn trace_locked(&self, _portal: &PortalObject, _cause: &'static str, _mask: u64) {}
 }
 
 /// Path type families exempt from portal permission checks.
@@ -151,6 +153,7 @@ pub(crate) fn portal_state<W: PortalStateWorld>(
     } else {
         UNLOCKED
     };
+    let mut cause = "cost";
     let mask = path_type_mask(params.path_type);
     if !unrestricted_family(params.path_type & 0xCF00)
         && state != LOCKED
@@ -158,15 +161,23 @@ pub(crate) fn portal_state<W: PortalStateWorld>(
         && !portal.variants.iter().any(|v| v.mask & mask == mask)
     {
         state = LOCKED;
+        cause = "permissions";
     }
     if cache.forbidden.contains(&portal.owner) || world.portal_forbidden(&params, portal.owner) {
         state = LOCKED;
+        cause = "forbidden";
     }
+    let traced = |state, cause| {
+        if state == LOCKED {
+            world.trace_locked(portal, cause, mask);
+        }
+        state
+    };
     let Some(lot) = world.portal_lot(portal.owner) else {
-        return Ok(state);
+        return Ok(traced(state, cause));
     };
     let Some(ask) = world.lock_callbacks(lot) else {
-        return Ok(state);
+        return Ok(traced(state, cause));
     };
     if ask {
         let [first, other] = portal.sides.map(area_room);
@@ -178,6 +189,9 @@ pub(crate) fn portal_state<W: PortalStateWorld>(
         let answer =
             world.portal_locked(lot, params.router, portal.owner, from, to, state == LOCKED)?;
         if (LOCKED..=DISCOURAGED).contains(&answer) {
+            if answer == LOCKED && state != LOCKED {
+                cause = "callback";
+            }
             state = answer;
         } else {
             world.disable_lock_callbacks(lot);
@@ -185,7 +199,7 @@ pub(crate) fn portal_state<W: PortalStateWorld>(
     }
     // The entry may have been rehashed but not removed; look it up again.
     *cache.states.entry(key(portal)).or_insert(0) |= state << shift;
-    Ok(state)
+    Ok(traced(state, cause))
 }
 
 #[cfg(test)]
@@ -205,6 +219,7 @@ mod tests {
         answer: u32,
         missing: bool,
         calls: RefCell<Vec<Call>>,
+        locked: RefCell<Vec<&'static str>>,
     }
 
     impl PortalStateWorld for World {
@@ -238,6 +253,36 @@ mod tests {
                 Ok(self.answer)
             }
         }
+        fn trace_locked(&self, _: &PortalObject, cause: &'static str, _: u64) {
+            self.locked.borrow_mut().push(cause);
+        }
+    }
+
+    #[test]
+    fn diagnostics_name_the_last_reason_a_portal_ends_locked() {
+        let mut world = World {
+            lot: Some(5),
+            ask: Cell::new(Some(true)),
+            answer: LOCKED,
+            ..World::default()
+        };
+        let state = |world: &World, portal: &PortalObject| {
+            let mut cache = PortalCheckCache::new(params(0x4100));
+            portal_state(world, Some(&mut cache), portal, false)
+        };
+        assert_eq!(state(&world, &portal()), Ok(LOCKED));
+        world.answer = UNLOCKED;
+        assert_eq!(state(&world, &portal()), Ok(UNLOCKED));
+        world.forbidden.push(0x55);
+        world.ask.set(None);
+        assert_eq!(state(&world, &portal()), Ok(LOCKED));
+        let expensive = PortalObject {
+            cost: LOCKED_COST,
+            owner: 0x56,
+            ..portal()
+        };
+        assert_eq!(state(&world, &expensive), Ok(LOCKED));
+        assert_eq!(*world.locked.borrow(), ["callback", "forbidden", "cost"]);
     }
 
     fn portal() -> PortalObject {
