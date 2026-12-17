@@ -141,8 +141,18 @@ fn sub(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 /// `fistp` with truncation of an x87 value, as `u32`.
+///
+/// A value that does not fit the 64-bit store, including infinities and
+/// NaN, stores the integer indefinite `0x8000_0000_0000_0000`, whose low
+/// word is zero.
 fn truncate(value: f64) -> u32 {
-    value.trunc() as i64 as u32
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    let value = value.trunc();
+    if value.is_finite() && (-LIMIT..LIMIT).contains(&value) {
+        value as i64 as u32
+    } else {
+        0
+    }
 }
 
 /// `fild` of a 32-bit count with the unsigned correction.
@@ -599,6 +609,25 @@ mod tests {
         // round(2π · 2 / 0.75) = 17 points per ring.
         assert_eq!(out.accepted.len(), 34);
         assert_eq!(out.accepted[..17], out.accepted[17..]);
+    }
+
+    #[test]
+    fn zero_spacing_takes_the_integer_indefinite_counts() {
+        // Infinite quotients store 0x8000_0000_0000_0000: the minimum of two
+        // steps, then one point on each of the three rings.
+        let destination = circle(1.0, 3.0, 0.0);
+        let out = run(
+            &destination,
+            [0.0, 50.0, 0.0],
+            &Flat {
+                reject_beyond: None,
+            },
+        );
+        assert_eq!(out.accepted.len(), 3);
+        assert_eq!(truncate(f64::NAN), 0);
+        assert_eq!(truncate(-f64::INFINITY), 0);
+        assert_eq!(truncate(9.3e18), 0);
+        assert_eq!(truncate(4_294_967_297.7), 1);
     }
 
     #[test]
