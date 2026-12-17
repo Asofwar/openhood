@@ -143,6 +143,8 @@ pub(crate) struct Buildings {
     lots: HashMap<u64, Option<Building>>,
     modes: HashMap<Tgi, Option<u32>>,
     windows: HashMap<Tgi, bool>,
+    /// Unplaced objects already traced as unreadable.
+    unreadable: std::collections::HashSet<u64>,
 }
 
 impl Buildings {
@@ -719,6 +721,16 @@ impl RouteScene {
         Ok(window)
     }
 
+    /// Traces, once per object, an unplaced product whose catalog cannot be
+    /// read and which is therefore taken to be no window.
+    fn trace_unreadable(&self, guid: u64, error: &anyhow::Error) {
+        if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some()
+            && self.buildings.borrow_mut().unreadable.insert(guid)
+        {
+            eprintln!("SIGHT_UNPLACED_UNREADABLE guid={guid:016X} error={error:#}");
+        }
+    }
+
     /// Objects with a catalog key and their world positions, read once per
     /// scene.
     fn catalogued(&self, reader: &Reader) -> &[(u64, Option<Point>)] {
@@ -747,9 +759,14 @@ impl RouteScene {
         for &(guid, position) in self.catalogued(reader) {
             let Some(position) = position else {
                 // Only a readable window without a pose may stand here; an
-                // unreadable product anywhere else must not close every wall.
-                if matches!(self.window_product(reader, guid, catalog), Ok(true)) {
-                    unplaced.get_or_insert(guid);
+                // unreadable product anywhere else must not refuse every wall.
+                // Risk: if it is an unplaced window, the wall reads as closed.
+                match self.window_product(reader, guid, catalog) {
+                    Ok(true) => {
+                        unplaced.get_or_insert(guid);
+                    }
+                    Ok(false) => {}
+                    Err(error) => self.trace_unreadable(guid, &error),
                 }
                 continue;
             };
