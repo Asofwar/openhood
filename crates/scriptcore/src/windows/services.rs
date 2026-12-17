@@ -48,9 +48,20 @@ struct Pending {
     remove_startup: bool,
 }
 
+/// A mode change asked for by `UIManager_SetResolutionImpl`. The managed
+/// handler of a display change offers to roll it back to `from`.
+#[derive(Clone, Copy)]
+struct Request {
+    /// Width, height and fullscreen flag the window must reach.
+    target: [u32; 3],
+    /// The mode shown when the first change after the request was observed.
+    from: Option<[u32; 4]>,
+}
+
 #[derive(Default)]
 struct Services {
     control: UiControlV1,
+    request: Option<Request>,
     pending: Pending,
     report_shutdown: bool,
 }
@@ -140,20 +151,44 @@ pub(crate) fn set_resolution(width: u32, height: u32, refresh: u32, fullscreen: 
     if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
         return;
     }
-    let mut state = services();
-    state.control = UiControlV1 {
-        width,
-        height,
-        refresh,
-        fullscreen: u32::from(fullscreen),
-        ..state.control
-    };
+    services().request_resolution(width, height, refresh, fullscreen);
 }
 
 pub(crate) fn display_changed(old: [u32; 4], new: [u32; 4]) {
-    let mut state = services();
-    let first = state.pending.display.map_or(old, |(initial, _)| initial);
-    state.pending.display = (first != new).then_some((first, new));
+    services().display_changed(old, new);
+}
+
+impl Services {
+    fn request_resolution(&mut self, width: u32, height: u32, refresh: u32, fullscreen: bool) {
+        self.control = UiControlV1 {
+            width,
+            height,
+            refresh,
+            fullscreen: u32::from(fullscreen),
+            ..self.control
+        };
+        self.request = Some(Request {
+            target: [width, height, u32::from(fullscreen)],
+            from: None,
+        });
+    }
+
+    /// Only the mode a script requested reaches the scripts. Replacing the
+    /// offscreen frame by the live client and dragging the window border
+    /// resize the layout through `oh_resize_ui_v1` and keep their size.
+    /// Intermediate sizes on the way to the requested mode are not reported.
+    fn display_changed(&mut self, old: [u32; 4], new: [u32; 4]) {
+        let Some(request) = &mut self.request else {
+            return;
+        };
+        let from = *request.from.get_or_insert(old);
+        if [new[0], new[1], new[3]] != request.target {
+            return;
+        }
+        self.request = None;
+        let first = self.pending.display.map_or(from, |(initial, _)| initial);
+        self.pending.display = (first != new).then_some((first, new));
+    }
 }
 
 pub(crate) fn quit() {
@@ -194,6 +229,51 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<UiControlV1>(),
             5 * std::mem::size_of::<u32>()
+        );
+    }
+
+    #[test]
+    fn window_resizes_without_a_script_request_do_not_offer_a_rollback() {
+        let mut state = Services::default();
+        // The offscreen mode is replaced by the live client on its first frame.
+        state.display_changed([640, 360, 0, 0], [1280, 720, 60, 0]);
+        state.display_changed([1280, 720, 60, 0], [1600, 900, 60, 0]);
+        assert_eq!(state.pending.display, None);
+    }
+
+    #[test]
+    fn requested_mode_reports_the_mode_shown_before_the_request() {
+        let mut state = Services::default();
+        state.request_resolution(1920, 1080, 60, false);
+        assert_eq!([state.control.width, state.control.height], [1920, 1080]);
+        // An intermediate window size is not the requested mode.
+        state.display_changed([1280, 720, 60, 0], [1600, 900, 60, 0]);
+        assert_eq!(state.pending.display, None);
+        state.display_changed([1600, 900, 60, 0], [1920, 1080, 60, 0]);
+        assert_eq!(
+            state.pending.display,
+            Some(([1280, 720, 60, 0], [1920, 1080, 60, 0]))
+        );
+        // The request is answered: a later drag is not offered for rollback.
+        state.pending = Pending::default();
+        state.display_changed([1920, 1080, 60, 0], [1700, 1000, 60, 0]);
+        assert_eq!(state.pending.display, None);
+    }
+
+    #[test]
+    fn rollback_restores_the_live_client_mode_not_the_offscreen_frame() {
+        let mut state = Services::default();
+        state.display_changed([640, 360, 0, 0], [1280, 720, 60, 0]);
+        state.request_resolution(1920, 1080, 60, false);
+        state.display_changed([1280, 720, 60, 0], [1920, 1080, 60, 0]);
+        let (old, _) = state.pending.display.take().unwrap();
+        assert_eq!(old, [1280, 720, 60, 0]);
+        // The unconfirmed dialog asks for the old mode again.
+        state.request_resolution(old[0], old[1], old[2], old[3] != 0);
+        state.display_changed([1920, 1080, 60, 0], [1280, 720, 60, 0]);
+        assert_eq!(
+            state.pending.display,
+            Some(([1920, 1080, 60, 0], [1280, 720, 60, 0]))
         );
     }
 }
