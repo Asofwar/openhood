@@ -23,6 +23,8 @@ pub(crate) use gesture::{build, finish_area, roof_selection, Gesture};
 pub(crate) use history::terrain;
 pub(super) use history::History;
 pub(crate) use history::{change_history, flush, replace, report, submit_finish};
+#[cfg(test)]
+pub(super) use history::{restore_suspended, suspend};
 pub(crate) use parcel::parcel;
 pub(crate) use structure::submit_roof;
 

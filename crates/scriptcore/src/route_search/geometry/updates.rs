@@ -39,9 +39,7 @@ pub(crate) fn apply_updates(
     for (id, lot) in Arc::make_mut(portals) {
         if let Some(geometry) = &mut lot.geometry {
             let shapes = by_lot.remove(id).unwrap_or_default();
-            if geometry.update(removed, stale, &shapes).is_err() {
-                lot.geometry = None;
-            }
+            geometry.update(removed, stale, &shapes);
         }
     }
 }
@@ -60,23 +58,32 @@ impl LotGeometry {
         Ok(shape)
     }
 
+    /// Applies the changes to this lot's copy. A shape that cannot be
+    /// rebuilt only makes queries that reach its owner unsupported.
     pub(super) fn update(
         &mut self,
         removed: &HashSet<u64>,
         stale: &HashSet<u64>,
         outlines: &Outlines,
-    ) -> Result<(), Unsupported> {
+    ) {
         let mut changes = Updates::default();
         for (&index, contours) in outlines {
-            let mut shape = self.register.shape(index).ok_or(Unsupported)?.clone();
-            let group = shape
-                .groups
-                .first_mut()
-                .filter(|g| g.cached)
-                .ok_or(Unsupported)?;
-            *group = edit::group(contours.clone());
-            changes.replacements.insert(index, shape);
+            // Outline keys come from this lot's own register.
+            let Some(mut shape) = self.register.shape(index).cloned() else {
+                debug_assert!(false, "outline for unknown shape {index}");
+                continue;
+            };
+            match shape.groups.first_mut().filter(|g| g.cached) {
+                Some(group) => {
+                    *group = edit::group(contours.clone());
+                    changes.replacements.insert(index, shape);
+                }
+                None => {
+                    changes.stale.insert(shape.owner);
+                }
+            }
         }
+        let mut touched = !changes.stale.is_empty();
         let mut levels = self.levels.clone();
         let filter = PortalCheckCache::default();
         for floor in &mut levels {
@@ -94,11 +101,20 @@ impl LotGeometry {
                 {
                     continue;
                 }
-                let info = self.raw_info(entry, &filter)?;
+                let info = match self.raw_info(entry, &filter) {
+                    Ok(info) => info,
+                    Err(Unsupported) => {
+                        // A broken proxy chain only affects its own owner.
+                        changes.stale.insert(owner);
+                        touched = true;
+                        continue;
+                    }
+                };
                 if removed.contains(&info.shape.owner) {
                     deleted.push(index);
                 } else if stale.contains(&info.shape.owner) {
                     changes.stale.insert(info.shape.owner);
+                    touched = true;
                 } else if entry.metadata as u8 == 0 {
                     if let Some(shape) = changes.replacements.get(&info.shape.index) {
                         rebuild.push((index, &shape.groups[0], info.padding));
@@ -108,6 +124,7 @@ impl LotGeometry {
             if deleted.is_empty() && rebuild.is_empty() {
                 continue;
             }
+            touched = true;
             let level = Arc::make_mut(floor);
             let mut remove = vec![false; level.entries.len()];
             for &index in &deleted {
@@ -124,10 +141,13 @@ impl LotGeometry {
                 level.discard(&deleted);
             }
         }
+        if !touched && changes.replacements.is_empty() {
+            // Keep prepared tunnels of a lot the changes don't reach.
+            return;
+        }
         self.levels = levels;
         self.updates = Arc::new(changes);
         self.prepared = Arc::default();
-        Ok(())
     }
 }
 

@@ -127,7 +127,7 @@ namespace OpenHood.Compat
             catch (Exception error)
             {
                 Console.Error.WriteLine("Portal lock callback failed for " + owner + ": " + error);
-                return 0;
+                return 2;
             }
         }
 

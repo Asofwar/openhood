@@ -1,6 +1,9 @@
 //! Script object motion and the independent Location and Physics updates.
 
 #[cfg(native_stubs)]
+use oh_world::native_objects::NativeWorldPose;
+
+#[cfg(native_stubs)]
 use super::{
     manager_for_position, record_unimplemented_in, NativeLocation, Reader, SavedPlacedLocation,
     READERS,
@@ -40,12 +43,135 @@ pub(super) fn reindex(reader: &mut Reader, guid: u64) {
     }
 }
 
+/// The object moved from the world pose `before`. Its routing shapes
+/// follow it as the original registers its footprint again at the new pose.
 #[cfg(native_stubs)]
-fn pose_changed(reader: &mut Reader, guid: u64) {
+fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>) {
     reader.query_revision = reader.query_revision.wrapping_add(1);
-    if let Some(routing) = reader.routing.as_mut().filter(|r| r.has_owner(guid)) {
-        routing.mark_shapes_stale(guid);
+    if !reader
+        .routing
+        .as_ref()
+        .is_some_and(|r| r.has_owner(guid) || r.owner_removed(guid))
+    {
+        return;
     }
+    match before {
+        Some(before) => {
+            reader
+                .shape_poses
+                .entry(guid)
+                .or_insert(ShapePose::at(before));
+            carry_shapes(reader, guid);
+        }
+        None => {
+            if let Some(routing) = reader.routing.as_mut() {
+                routing.mark_shapes_stale(guid);
+            }
+        }
+    }
+}
+
+/// Where the saved shapes of a moved routing owner were built, and where
+/// its registered shapes currently stand.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ShapePose {
+    pub(super) saved: NativeWorldPose,
+    pub(super) registered: NativeWorldPose,
+}
+
+#[cfg(native_stubs)]
+impl ShapePose {
+    pub(super) fn at(pose: NativeWorldPose) -> Self {
+        Self {
+            saved: pose,
+            registered: pose,
+        }
+    }
+}
+
+/// Moves the owner's registered shapes to its current pose. A hidden
+/// footprint keeps its registered pose; showing it again carries the shapes
+/// once from there.
+#[cfg(native_stubs)]
+pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
+    let Some(routing) = reader.routing.as_mut().filter(|r| !r.owner_removed(guid)) else {
+        return;
+    };
+    let Some(poses) = reader.shape_poses.get_mut(&guid) else {
+        return;
+    };
+    let after = reader.world.world_pose(guid);
+    if after == Some(poses.registered) {
+        return;
+    }
+    let carried = if let Some(exterior) = routing.blockers.exterior_info(guid) {
+        let state = match reader.footprints.get(&guid) {
+            Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
+            _ => None,
+        };
+        let copies = reader
+            .components
+            .get(&guid)
+            .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
+            .unwrap_or_default();
+        match (state, after) {
+            (Some(state), Some(pose)) => super::footprints::register_moved_exterior(
+                routing, guid, exterior, state, pose, copies,
+            ),
+            _ => false,
+        }
+    } else {
+        let level = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle)?.location)
+            .map(|location| location.level);
+        let lot = reader.locations.get(&guid).map(|placed| placed.lot);
+        let before = poses.registered;
+        match (after, lot.zip(level)) {
+            (Some(after), Some(location)) if upright(&before) && upright(&after) => {
+                rigid_step(before, after)
+                    .is_some_and(|step| routing.move_owner_outline(guid, location, step))
+            }
+            _ => false,
+        }
+    };
+    match after {
+        Some(after) if carried => poses.registered = after,
+        _ => routing.mark_shapes_stale(guid),
+    }
+}
+
+/// The pose keeps its local Y axis vertical.
+#[cfg(native_stubs)]
+pub(super) fn upright(pose: &NativeWorldPose) -> bool {
+    let [x, y, z] = pose.up;
+    x.abs() < 1e-4 && (y - 1.0).abs() < 1e-4 && z.abs() < 1e-4
+}
+
+/// Maps a world XZ point attached to an upright object at `before` to the
+/// same object-local point at `after`.
+#[cfg(native_stubs)]
+fn rigid_step(
+    before: NativeWorldPose,
+    after: NativeWorldPose,
+) -> Option<impl Fn([f32; 2]) -> [f32; 2]> {
+    let [a, _, b] = before.x_axis();
+    let [c, _, d] = before.z_axis();
+    let determinant = a * d - b * c;
+    if determinant == 0. || !determinant.is_finite() {
+        return None;
+    }
+    let [ox, _, oz] = before.position;
+    Some(move |[x, z]: [f32; 2]| {
+        let [dx, dz] = [x - ox, z - oz];
+        // Solve dx = a*u + c*v, dz = b*u + d*v for the local (u, v).
+        let u = (d * dx - c * dz) / determinant;
+        let v = (a * dz - b * dx) / determinant;
+        let [x, _, z] = after.transform_point([u, 0., v]);
+        [x, z]
+    })
 }
 
 #[cfg(native_stubs)]
@@ -80,6 +206,7 @@ pub(super) fn set_position(
     let changed = current.position != requested;
     let dynamic = reader.dynamic.contains_key(&guid);
     let before = reader.world.spatial_transform(guid);
+    let pose = reader.world.world_pose(guid);
     let mut updates = Vec::new();
 
     // Resolve the destination and validate the entire attachment chain before
@@ -131,6 +258,7 @@ pub(super) fn set_position(
             updates.push(Placement {
                 guid,
                 handle,
+                pose,
                 location,
                 placed,
                 group: if held == manager {
@@ -161,7 +289,7 @@ pub(super) fn set_position(
         update.apply(reader);
     }
     if moved && !root_changed {
-        pose_changed(reader, guid);
+        pose_changed(reader, guid, pose);
     }
     if moved {
         reader
@@ -175,6 +303,8 @@ pub(super) fn set_position(
 struct Placement {
     guid: u64,
     handle: u32,
+    /// The world pose before the move.
+    pose: Option<NativeWorldPose>,
     group: u64,
     location: NativeLocation,
     placed: Option<SavedPlacedLocation>,
@@ -205,7 +335,7 @@ impl Placement {
             super::index_managed_body(reader, self.handle, guid);
             reindex(reader, guid);
         }
-        pose_changed(reader, guid);
+        pose_changed(reader, guid, self.pose);
     }
 }
 
@@ -254,6 +384,7 @@ fn collect_children(
         updates.push(Placement {
             guid,
             handle,
+            pose: reader.world.world_pose(guid),
             group: manager,
             location,
             placed,

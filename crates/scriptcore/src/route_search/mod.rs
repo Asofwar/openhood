@@ -309,9 +309,12 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
             raycast_offset: vertical_raycast_offset,
         };
         let world = self.world;
+        let check_failed = std::cell::Cell::new(false);
         let mut check = |reference: &RoutePoint, point: &RoutePoint| {
             world.stage("goal.candidate");
-            candidate::check(world, &candidate_context, reference, point, recorded)
+            let result = candidate::check(world, &candidate_context, reference, point, recorded);
+            check_failed.set(result.is_err());
+            result
         };
         radial::generate(
             &radial,
@@ -321,6 +324,12 @@ impl<W: SearchWorld> TsRouteSearch<'_, W> {
             self.random,
             &mut check,
         )
+        .inspect_err(|_| {
+            // Not a candidate failure: the OpenHood sample bound refused it.
+            if !check_failed.get() {
+                world.stage("goal.radial.limit");
+            }
+        })
     }
 }
 

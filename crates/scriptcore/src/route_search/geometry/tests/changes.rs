@@ -149,13 +149,11 @@ fn slot_checks_see_the_rebuilt_contour_through_both_the_shape_and_its_proxy() {
     let mut lot = Fixture::default().lot();
     let mut changed = object_lot();
     let square = vec![[1.0, 1.0], [1.5, 1.0], [1.5, 1.5], [1.0, 1.5]];
-    changed
-        .update(
-            &Default::default(),
-            &Default::default(),
-            &[(2, vec![square.clone()])].into(),
-        )
-        .unwrap();
+    changed.update(
+        &Default::default(),
+        &Default::default(),
+        &[(2, vec![square.clone()])].into(),
+    );
     lot.geometry = Some(changed);
     world.portals = vec![(0x77, lot)].into();
     for index in [2, 3] {
@@ -172,9 +170,7 @@ fn slot_checks_see_the_rebuilt_contour_through_both_the_shape_and_its_proxy() {
     );
 
     let mut stale = object_lot();
-    stale
-        .update(&Default::default(), &[102].into(), &Default::default())
-        .unwrap();
+    stale.update(&Default::default(), &[102].into(), &Default::default());
     let mut lot = Fixture::default().lot();
     lot.geometry = Some(stale);
     world.portals = vec![(0x77, lot)].into();
@@ -189,9 +185,7 @@ fn removing_an_owner_also_removes_proxies_without_changing_the_saved_tree() {
     let lot = object_lot();
     let mut changed = lot.clone();
     let cache = PortalCheckCache::default();
-    changed
-        .update(&[102].into(), &Default::default(), &Default::default())
-        .unwrap();
+    changed.update(&[102].into(), &Default::default(), &Default::default());
     let point = at(0.04, 0.04);
     assert_eq!(lot.cell(point, &cache).unwrap().unwrap().class, 8);
     assert_eq!(changed.cell(point, &cache).unwrap().unwrap().class, 0);
@@ -208,13 +202,11 @@ fn replaced_groups_rebuild_proxy_masks_and_keep_cloned_lots_independent() {
     let point = at(1.02, 1.02);
     assert_eq!(lot.cell(point, &cache).unwrap().unwrap().class, 8);
     let polygon = vec![[1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [1.0, 1.05]];
-    updated
-        .update(
-            &Default::default(),
-            &Default::default(),
-            &[(2, vec![polygon.clone()])].into(),
-        )
-        .unwrap();
+    updated.update(
+        &Default::default(),
+        &Default::default(),
+        &[(2, vec![polygon.clone()])].into(),
+    );
     let active = updated.cell(point, &cache).unwrap().unwrap();
     assert_eq!(active.class, 8);
     assert_eq!(
@@ -236,22 +228,18 @@ fn replaced_groups_rebuild_proxy_masks_and_keep_cloned_lots_independent() {
 fn unavailable_outline_and_empty_outline_have_different_meanings() {
     let lot = object_lot();
     let mut stale = lot.clone();
-    stale
-        .update(&Default::default(), &[102].into(), &Default::default())
-        .unwrap();
+    stale.update(&Default::default(), &[102].into(), &Default::default());
     assert_eq!(
         stale.cell(at(1.0, 1.0), &PortalCheckCache::default()),
         Err(Unsupported)
     );
     assert_eq!(stale.footprint(102, -1), Err(Unsupported));
     let mut empty = lot.clone();
-    empty
-        .update(
-            &Default::default(),
-            &Default::default(),
-            &[(2, vec![])].into(),
-        )
-        .unwrap();
+    empty.update(
+        &Default::default(),
+        &Default::default(),
+        &[(2, vec![])].into(),
+    );
     assert_eq!(
         empty
             .cell(at(1.0, 1.0), &PortalCheckCache::default())
@@ -260,4 +248,22 @@ fn unavailable_outline_and_empty_outline_have_different_meanings() {
             .class,
         0
     );
+}
+
+#[test]
+fn an_unbuildable_outline_only_invalidates_its_own_owner() {
+    let lot = object_lot();
+    let mut updated = lot.clone();
+    let polygon = vec![[1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [1.0, 1.05]];
+    // The ground shape has no cached group to replace.
+    updated.update(
+        &Default::default(),
+        &Default::default(),
+        &[(1, vec![polygon.clone()]), (2, vec![polygon.clone()])].into(),
+    );
+    assert_eq!(
+        updated.footprint(102, -1).unwrap().unwrap().groups[0].contours,
+        [polygon]
+    );
+    assert_eq!(updated.footprint(101, -1), Err(Unsupported));
 }

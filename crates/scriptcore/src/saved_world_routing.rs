@@ -207,6 +207,86 @@ impl SavedWorldRouting {
         true
     }
 
+    /// Carries the owner's only object shape with its object.
+    ///
+    /// The original registers the footprint again at the object's new pose.
+    /// For an upright move this equals moving the registered first-group
+    /// outline rigidly: `step` maps a world XZ point from the old pose to the
+    /// new one. The object's Location must stay on the shape's lot and
+    /// level. Owners whose shapes cannot be carried stay unusable, as after
+    /// an unresolved flag change.
+    pub(crate) fn move_owner_outline(
+        &mut self,
+        owner: u64,
+        (lot, level): (u64, i32),
+        step: impl Fn([f32; 2]) -> [f32; 2],
+    ) -> bool {
+        let moved = self.moved_outline(owner, (lot, level), step);
+        self.mark_shapes_stale(owner);
+        let Some((key, outline)) = moved else {
+            return false;
+        };
+        self.outlines.insert(key, outline);
+        if !self.refresh_world_owner(owner) {
+            return false;
+        }
+        self.stale_shapes.remove(&owner);
+        true
+    }
+
+    fn moved_outline(
+        &self,
+        owner: u64,
+        (location, level): (u64, i32),
+        step: impl Fn([f32; 2]) -> [f32; 2],
+    ) -> Option<((u64, u32), Outline)> {
+        let mut shapes = self.shape_spaces.iter().flat_map(|(&lot, spaces)| {
+            spaces
+                .geometry
+                .object_shapes()
+                .filter(move |shape| shape.owner == owner)
+                .map(move |shape| (lot, shape))
+        });
+        let (lot_id, shape) = shapes.next()?;
+        if shapes.next().is_some() {
+            return None;
+        }
+        if location != lot_id || self.contradicts_placement_level(lot_id, owner, level) {
+            return None;
+        }
+        let lot = self.lots.iter().find(|lot| lot.id() == lot_id)?;
+        // A stale owner may keep an outline whose world refresh failed; its
+        // pose is not the registered one.
+        if self.stale_shapes.contains(&owner) {
+            return None;
+        }
+        let key = (lot_id, shape.index);
+        let current = match self.outlines.get(&key) {
+            Some(outline) => outline,
+            None => &shape.groups.first().filter(|group| group.cached)?.contours,
+        };
+        let outline: Outline = current
+            .iter()
+            .map(|contour| {
+                contour
+                    .iter()
+                    .map(|&[x, z]| {
+                        let [x, _, z] = lot.local_to_world([x, 0.0, z]);
+                        let [x, z] = step([x, z]);
+                        let [x, _, z] = lot.world_to_local([x, 0.0, z]);
+                        [x, z]
+                    })
+                    .collect()
+            })
+            .collect();
+        outline
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|n| n.is_finite())
+            .then_some((key, outline))
+    }
+
     fn rebuilt_outline(
         &self,
         owner: u64,

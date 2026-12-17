@@ -262,6 +262,29 @@ impl PortalStateWorld for LotPortalWorld<'_> {
             .portal_locked(lot, router, owner, from, to, locked)
             .map_err(|err| self.world.fail(err))
     }
+
+    /// `OPENHOOD_ROUTE_TRACE` lists the first locked portals of a plan with
+    /// the reason, to tell forbidden lists, permissions and callbacks apart.
+    #[cfg(native_stubs)]
+    fn trace_locked(&self, portal: &PortalObject, cause: &'static str, mask: u64) {
+        use std::fmt::Write;
+        const LIMIT: usize = 4;
+        let Some(trace) = &self.world.plan_trace else {
+            return;
+        };
+        let mut trace = trace.borrow_mut();
+        let owner = format!("owner:{:016X},", portal.owner);
+        let listed = trace.matches(" portal_locked=").count();
+        if listed < LIMIT && !trace.contains(&owner) {
+            let _ = write!(
+                trace,
+                " portal_locked={owner}lot:{:016X},cause:{cause},mask:{mask:X},permissions:{:X},variants:{}",
+                self.lot.connectivity.lot_id,
+                portal.permissions,
+                portal.variants.len(),
+            );
+        }
+    }
 }
 
 impl ComponentWorld for LotPortalWorld<'_> {

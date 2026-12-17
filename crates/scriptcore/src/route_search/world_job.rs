@@ -127,6 +127,19 @@ impl JobWorld for SavedSearchWorld<'_> {
         });
         let answer = path::plan_path(self, call, start_index, goal_index, output)?;
         self.world_failure()?;
+        if let Some(trace) = &self.plan_trace {
+            // Failure statuses: 3 or 9+ report 2, 7 and 8 report 16.
+            use std::fmt::Write;
+            let mut trace = trace.borrow_mut();
+            let _ = write!(trace, " path_status={}", answer.status);
+            for obstacle in answer.obstacles.iter().flatten().take(3) {
+                let _ = write!(
+                    trace,
+                    " path_obstacle={:X},{:016X},{},{},{}",
+                    obstacle.kind, obstacle.object, obstacle.x, obstacle.z, obstacle.level
+                );
+            }
+        }
         Ok(answer)
     }
 

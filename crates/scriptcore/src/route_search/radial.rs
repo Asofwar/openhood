@@ -141,14 +141,29 @@ fn sub(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 /// `fistp` with truncation of an x87 value, as `u32`.
+///
+/// A value that does not fit the 64-bit store, including infinities and
+/// NaN, stores the integer indefinite `0x8000_0000_0000_0000`, whose low
+/// word is zero.
 fn truncate(value: f64) -> u32 {
-    value.trunc() as i64 as u32
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    let value = value.trunc();
+    if value.is_finite() && (-LIMIT..LIMIT).contains(&value) {
+        value as i64 as u32
+    } else {
+        0
+    }
 }
 
 /// `fild` of a 32-bit count with the unsigned correction.
 fn unsigned(value: u32) -> f64 {
     f64::from(value)
 }
+
+/// OpenHood bound on the ring points of one destination. The native count
+/// has no limit, but a tiny positive spacing would sample for hours; such a
+/// destination is refused instead.
+const MAX_SAMPLES: u32 = 1 << 22;
 
 struct Generator<'a, 'b, W: RadialWorld> {
     destination: &'a RadialDestination,
@@ -159,6 +174,8 @@ struct Generator<'a, 'b, W: RadialWorld> {
     score: RadialScore,
     positive_weights: u32,
     out: Candidates,
+    /// Ring points sampled so far, against [`MAX_SAMPLES`].
+    sampled: u32,
 }
 
 /// Generate radial candidates relative to `start`.
@@ -203,6 +220,7 @@ pub(crate) fn generate<W: RadialWorld>(
         score,
         positive_weights,
         out: Candidates::default(),
+        sampled: 0,
     };
     if (start.position[1] - center[1]).abs() < 1.0 {
         generator.degenerate(start, center, cone, level)?;
@@ -221,6 +239,9 @@ pub(crate) fn generate<W: RadialWorld>(
         let count = truncate(range / f64::from(destination.spacing) + 0.5);
         rings = if count > 2 { count } else { 2 };
         step = (range / unsigned(rings)) as f32;
+    }
+    if rings >= MAX_SAMPLES {
+        return Err(Unsupported);
     }
     let start_angle = (f64::from(cone[2]).atan2(f64::from(cone[0]))
         - f64::from(destination.cone_angle) * 0.5) as f32;
@@ -257,6 +278,10 @@ impl<W: RadialWorld> Generator<'_, '_, W> {
                 + 0.5,
         );
         let points = if count > 1 { count } else { 1 };
+        self.sampled = self.sampled.saturating_add(points);
+        if self.sampled > MAX_SAMPLES {
+            return Err(Unsupported);
+        }
         let step = if points > 1 {
             (arc / unsigned(points - 1)) as f32
         } else {
@@ -599,6 +624,47 @@ mod tests {
         // round(2π · 2 / 0.75) = 17 points per ring.
         assert_eq!(out.accepted.len(), 34);
         assert_eq!(out.accepted[..17], out.accepted[17..]);
+    }
+
+    #[test]
+    fn zero_spacing_takes_the_integer_indefinite_counts() {
+        // Infinite quotients store 0x8000_0000_0000_0000: the minimum of two
+        // steps, then one point on each of the three rings.
+        let destination = circle(1.0, 3.0, 0.0);
+        let out = run(
+            &destination,
+            [0.0, 50.0, 0.0],
+            &Flat {
+                reject_beyond: None,
+            },
+        );
+        assert_eq!(out.accepted.len(), 3);
+        assert_eq!(truncate(f64::NAN), 0);
+        assert_eq!(truncate(-f64::INFINITY), 0);
+        assert_eq!(truncate(9.3e18), 0);
+        assert_eq!(truncate(4_294_967_297.7), 1);
+    }
+
+    #[test]
+    fn a_tiny_spacing_is_refused_instead_of_sampling_millions_of_points() {
+        let destination = circle(1.0, 3.0, 1e-6);
+        let mut check = |_: &RoutePoint, _: &RoutePoint| {
+            Ok(CandidateCheck {
+                rejected: false,
+                score: 1.0,
+            })
+        };
+        let result = generate(
+            &destination,
+            RouteOptions::default(),
+            &RoutePoint::at([0.0, 50.0, 0.0], 0),
+            &Flat {
+                reject_beyond: None,
+            },
+            &mut NativeRandom::new(1),
+            &mut check,
+        );
+        assert_eq!(result.err(), Some(Unsupported));
     }
 
     #[test]

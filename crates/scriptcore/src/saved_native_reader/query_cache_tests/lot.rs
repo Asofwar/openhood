@@ -1,6 +1,7 @@
 //! Synthetic lot-manager snapshots exercise both lookup paths.
 
 use super::*;
+use anyhow::Context;
 
 fn member(guid: u64, parent: Option<u64>) -> NativeObjectState {
     let mut object = placed(guid, [0.5, 0.0, 0.5], Default::default(), parent);
@@ -140,6 +141,221 @@ fn destroying_an_owner_with_footprint_shapes_removes_them() -> anyhow::Result<()
         (routing.owner_removed(17), routing.has_owner(17))
     };
     assert_eq!(removed, (true, false));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Owner 17 of the shoreline fixture's single lot shape, standing at world
+/// (30, 0, 40.5) on lot 5. The saved shape covers lot X/Z 0.2..1.2 and
+/// 0.3..1.3; the lot origin is at world (30, 40) without rotation.
+fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
+    use crate::footprints::{FootprintState, SavedFootprint};
+    use oh_formats::footprint::{Area, Footprint};
+
+    let spatial = NativeSpatialComponents {
+        footprint: true,
+        ..Default::default()
+    };
+    let owner = placed(17, [30., 0., 40.5], spatial, None);
+    let world = NativeObjects::from_saved([owner])?;
+    let lot = 5;
+    let mounted = SavedNativeReader::mount(
+        world,
+        [],
+        Vec::new(),
+        GLOBAL,
+        vec![SavedLotBinding {
+            id: lot,
+            editable: 1,
+            reserved: 0,
+        }],
+        HashMap::from([(17, SavedPlacedLocation { lot, ..at(Some(0)) })]),
+        None,
+    )?;
+    let mut routing = crate::saved_world_routing::SavedWorldRouting::shoreline_fixture()?;
+    routing.restore_saved_shapes(17);
+    // One enabled routing area that reproduces the saved shape at the saved pose.
+    let area = Area {
+        name: 1,
+        priority: 0,
+        flags: 0x6,
+        points: vec![[0.2, -0.2], [1.2, -0.2], [1.2, 0.8], [0.2, 0.8]],
+        intersection: 0,
+        surface_type: 0,
+        extra_mask: None,
+        surface_attributes: 0,
+        level_offset: 0,
+        height: None,
+        bounds: [0.2, -0.2, 1.2, 0.8],
+    };
+    let resource = Footprint {
+        version: 6,
+        areas: vec![area],
+        slots: Vec::new(),
+    };
+    let saved = SavedFootprint {
+        registered: true,
+        angle: None,
+        resources: [None; 2],
+        states: [vec![0x6], Vec::new()],
+    };
+    let state = FootprintState::new(saved, [Some(&resource), None]).context("footprint state")?;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader.routing = Some(routing);
+    reader
+        .footprints
+        .insert(17, footprints::ObjectFootprint::Loaded(state));
+    Ok(mounted)
+}
+
+const SAVED_SHAPE: [[f32; 2]; 4] = [[0.2, 0.3], [1.2, 0.3], [1.2, 1.3], [0.2, 1.3]];
+
+/// The owner's usable outline, which must not be stale.
+fn shape_outline() -> Vec<Vec<[f32; 2]>> {
+    // Assert after releasing the lock, which a panic would poison.
+    let (stale, outline) = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        (
+            routing.stale_shapes().contains(&17),
+            routing.outlines().get(&(5, 1)).cloned(),
+        )
+    };
+    assert!(!stale);
+    outline.expect("rebuilt outline")
+}
+
+fn assert_outline(actual: &[Vec<[f32; 2]>], expected: &[[f32; 2]]) {
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0].len(), expected.len());
+    for (a, e) in actual[0].iter().zip(expected) {
+        assert!(
+            (a[0] - e[0]).abs() < 1e-4 && (a[1] - e[1]).abs() < 1e-4,
+            "{a:?} {e:?}"
+        );
+    }
+}
+
+fn shifted(dx: f32) -> [[f32; 2]; 4] {
+    SAVED_SHAPE.map(|[x, z]| [x + dx, z])
+}
+
+/// Objects_SetTransform to an unrotated pose at world X `x`.
+fn move_to(x: f32) {
+    let rows: [[f32; 4]; 4] = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [x, 0., 40.5, 1.],
+    ];
+    let mut bytes = [0; 64];
+    for (at, value) in rows.into_iter().flatten().enumerate() {
+        bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    motion::set_object_transform(17, bytes);
+}
+
+/// Pretends the owner's Location is on lot `lot`, where its shape cannot follow.
+fn set_location_lot(lot: u64) {
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader.locations.get_mut(&17).unwrap().lot = lot;
+}
+
+fn set_hidden(hidden: bool) {
+    let mut readers = READERS.lock().unwrap();
+    footprints::set_registered(readers.active.as_mut().unwrap(), 17, !hidden);
+}
+
+#[test]
+fn moving_an_owner_carries_its_cached_lot_shape() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
+
+    // A quarter turn about the object's position.
+    motion::set_object_rotation(17, std::f32::consts::FRAC_PI_2);
+    let pose = READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .world
+        .world_pose(17)
+        .context("rotated pose")?;
+    let turned = SAVED_SHAPE.map(|[x, z]| {
+        // Offsets from the object, which stands at lot (0.5, 0.5).
+        let [x, _, z] = pose.transform_point([x, 0., z - 0.5]);
+        [x - 30., z - 40.]
+    });
+    assert_outline(&shape_outline(), &turned);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_hidden_owner_returns_where_it_stands_after_leaving_its_lot() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    set_hidden(true);
+    set_location_lot(99);
+    move_to(35.);
+    set_location_lot(5);
+    move_to(31.);
+    set_hidden(false);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_undone_deletion_returns_the_shape_where_the_object_stands() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    // Without a loaded footprint the tool suspends the routing owner directly.
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .footprints
+        .remove(&17);
+    let suspended = tool_edit::suspend(17);
+    move_to(31.);
+    tool_edit::restore_suspended(suspended);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn restoring_saved_flags_puts_the_shape_back_at_the_saved_pose() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    move_to(30.5);
+    // Disabling the only area at the new pose leaves an empty outline.
+    footprints::enable(17, 1, false);
+    assert!(shape_outline().iter().all(Vec::is_empty));
+    // Returning to the saved pose from another lot cannot carry the outline.
+    set_location_lot(99);
+    move_to(30.);
+    set_location_lot(5);
+    // The saved flags restore the saved shape where it was built.
+    footprints::enable(17, 1, true);
+    move_to(31.);
+    assert_outline(&shape_outline(), &shifted(1.));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
