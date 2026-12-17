@@ -17,7 +17,9 @@ pub(super) fn apply(
     let mut reason = "pose";
     let global = reader.global_object_group;
     // A Sim or an active route follower reports the lot under it but keeps
-    // its object manager, together with the objects it carries.
+    // its object manager, together with the objects it carries. This is the
+    // `follows` rule of `motion::set_position` (`sim || steering && follower`):
+    // `set_route_pose` accepts only a Steering root, so it needs no test here.
     let follows = reader.routes.followers.contains_key(&guid)
         || reader
             .world
