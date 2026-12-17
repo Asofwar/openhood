@@ -12,6 +12,16 @@ if compgen -G "$dir/*.deb" >/dev/null && sudo dpkg -i "$dir"/*.deb; then
   exit 0
 fi
 
+# The cached packages no longer match the image (for example the image
+# ships an older libasound2t64 than the cached libasound2-data needs), and
+# a failed `dpkg -i` leaves half-installed packages behind. Repair that
+# state, drop the stale cache and download the packages again.
+if compgen -G "$dir/*.deb" >/dev/null; then
+  sudo dpkg --configure -a || true
+  sudo apt-get -f install -y || true
+  sudo rm -rf "$dir"
+fi
+
 sudo apt-get update
 mkdir -p "$dir/partial"
 sudo apt-get install -y --no-install-recommends \
