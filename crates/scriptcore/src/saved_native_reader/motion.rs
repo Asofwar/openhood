@@ -43,6 +43,43 @@ pub(super) fn reindex(reader: &mut Reader, guid: u64) {
     }
 }
 
+/// Body insertions of `guid` and its attached descendants, the object first
+/// and then each child before its own children, in slot order.
+#[cfg(native_stubs)]
+pub(super) fn subtree_insertions(
+    reader: &Reader,
+    guid: u64,
+) -> Vec<(u64, Option<oh_world::native_objects::NativeTransform>)> {
+    let world = &reader.world;
+    let mut pending = vec![guid];
+    let mut found = Vec::new();
+    while let Some(next) = pending.pop() {
+        if found.iter().any(|&(seen, _)| seen == next) {
+            continue;
+        }
+        found.push((next, world.body_insertion(next)));
+        let start = pending.len();
+        pending.extend(world.children(next).map(|child| child.guid));
+        pending[start..].reverse();
+    }
+    found
+}
+
+/// A Transform update re-inserts the body of the object and then of each
+/// attached descendant; every body that actually moved goes to the front
+/// of its node, in that order.
+#[cfg(native_stubs)]
+pub(super) fn reindex_moved(
+    reader: &mut Reader,
+    before: Vec<(u64, Option<oh_world::native_objects::NativeTransform>)>,
+) {
+    for (guid, insertion) in before {
+        if reader.world.body_insertion(guid) != insertion {
+            reindex(reader, guid);
+        }
+    }
+}
+
 /// The object moved from the world pose `before`. Its routing shapes
 /// follow it as the original registers its footprint again at the new pose.
 #[cfg(native_stubs)]
@@ -205,7 +242,7 @@ pub(super) fn set_position(
     let moved = current.position != position;
     let changed = current.position != requested;
     let dynamic = reader.dynamic.contains_key(&guid);
-    let before = reader.world.spatial_transform(guid);
+    let before = subtree_insertions(reader, guid);
     let pose = reader.world.world_pose(guid);
     let mut updates = Vec::new();
 
@@ -281,8 +318,8 @@ pub(super) fn set_position(
     } else {
         reader.world.set_saved_position(guid, requested)?;
     }
-    if moved && before != reader.world.spatial_transform(guid) {
-        reindex(reader, guid);
+    if moved {
+        reindex_moved(reader, before);
     }
     let root_changed = updates.first().is_some_and(|p| p.guid == guid);
     for update in updates {

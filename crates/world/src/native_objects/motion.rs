@@ -113,6 +113,13 @@ impl NativeObjects {
         self.world_poses.get(index)?.map(|pose| pose.indexed)
     }
 
+    /// The pose of the last body insertion of any object, attached or not.
+    /// `None` for an unknown object, one without a resolved pose, or an
+    /// effect bound to a slot frame.
+    pub fn body_insertion(&self, guid: u64) -> Option<NativeTransform> {
+        Some(self.pose_for_handle(self.handle_for_guid(guid)?)?.indexed)
+    }
+
     /// The stored physics placement of a saved object or a detached live root.
     pub fn spatial_transform(&self, guid: u64) -> Option<NativeTransform> {
         let handle = self.handle_for_guid(guid)?;

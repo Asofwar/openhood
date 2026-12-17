@@ -757,6 +757,12 @@ impl NativeObjects {
         Some(self.saved.get(self.saved_order(guid)?)?.group)
     }
 
+    /// The local transform a placement was saved with; `None` for an object
+    /// created at runtime or saved without a Transform.
+    pub fn saved_transform(&self, guid: u64) -> Option<NativeTransform> {
+        self.saved.get(self.saved_order(guid)?)?.transform
+    }
+
     /// The saved slot link of a placement while the object still holds it:
     /// the same parent, slot and local pose. A later change of group alone
     /// keeps the link. `None` for an object without a saved link, created at
