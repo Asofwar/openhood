@@ -137,6 +137,7 @@ pub(super) fn set_registered(reader: &mut super::Reader, guid: u64, enabled: boo
     // Carrying an object suppresses its routing outline independently of
     // the object's own registration bit.
     let mut owner = guid;
+    let mut active = enabled;
     while let Some(parent) = reader
         .world
         .handle_for_guid(owner)
@@ -144,12 +145,25 @@ pub(super) fn set_registered(reader: &mut super::Reader, guid: u64, enabled: boo
         .and_then(|p| reader.world.get(reader.world.handle_for_guid(p.guid)?))
     {
         if parent.spatial.sim {
-            routing.set_footprint_registration(guid, false);
-            return;
+            active = false;
+            break;
         }
         owner = parent.guid;
     }
-    routing.set_footprint_registration(guid, enabled);
+    let shaped = routing.has_owner(guid);
+    routing.set_footprint_registration(guid, active);
+    let enabled = active;
+    // A hidden footprint returns where its object stands now.
+    match reader.world.world_pose(guid) {
+        Some(pose) if !enabled && shaped => {
+            reader
+                .shape_poses
+                .entry(guid)
+                .or_insert(super::motion::ShapePose::at(pose));
+        }
+        _ if enabled => super::motion::carry_shapes(reader, guid),
+        _ => {}
+    }
 }
 
 /// The world-footprint overload also registers objects outside all lots.
@@ -221,6 +235,18 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
                 .then_some(())
         },
     );
+}
+
+/// Registers a moved exterior owner again at its new pose.
+pub(super) fn register_moved_exterior(
+    routing: &mut crate::saved_world_routing::SavedWorldRouting,
+    guid: u64,
+    (sim, selector): (bool, i8),
+    state: &FootprintState,
+    pose: NativeWorldPose,
+    copies: &[PlantFrame],
+) -> bool {
+    routing.register_exterior(guid, sim, selector, exterior_polygons(state, pose, copies))
 }
 
 fn exterior_polygons(
@@ -350,6 +376,7 @@ fn with_footprint<R>(
                     exterior,
                     routing: reader.routing.as_mut(),
                     pose: reader.world.world_pose(guid),
+                    shape_pose: reader.shape_poses.get_mut(&guid),
                     created: reader.dynamic.contains_key(&guid),
                 },
             )
@@ -444,6 +471,8 @@ fn with_component<R>(
 struct ShapeContext<'a> {
     routing: Option<&'a mut crate::saved_world_routing::SavedWorldRouting>,
     pose: Option<NativeWorldPose>,
+    /// Where its saved shapes were built and stand, when the owner has moved.
+    shape_pose: Option<&'a mut super::motion::ShapePose>,
     /// Created lot shapes still require the lot geometry builder.
     created: bool,
     exterior: Option<(bool, i8)>,
@@ -470,10 +499,7 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
         }
         return;
     }
-    let upright = |pose: &NativeWorldPose| {
-        let [x, y, z] = pose.up;
-        x.abs() < 1e-4 && (y - 1.0).abs() < 1e-4 && z.abs() < 1e-4
-    };
+    let upright = super::motion::upright;
     let world = |pose: &NativeWorldPose, saved: bool| -> Vec<Vec<[f32; 2]>> {
         state
             .routing_outlines(saved)
@@ -489,15 +515,23 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
             })
             .collect()
     };
-    if state.matches_saved() {
+    // The saved flags reproduce the cached group only at the saved pose.
+    let mut shape_pose = context.shape_pose;
+    let saved_pose = shape_pose.as_ref().map(|p| p.saved).or(context.pose);
+    if state.matches_saved() && saved_pose == context.pose {
         routing.restore_saved_shapes(guid);
         return;
     }
-    match context.pose.filter(upright) {
-        Some(pose) => {
-            routing.replace_owner_outline(guid, &world(&pose, true), &world(&pose, false));
+    match (saved_pose.filter(upright), context.pose.filter(upright)) {
+        (Some(saved), Some(pose)) => {
+            let current = world(&pose, false);
+            if routing.replace_owner_outline(guid, &world(&saved, true), &current) {
+                if let Some(shape_pose) = shape_pose.as_mut() {
+                    shape_pose.registered = pose;
+                }
+            }
         }
-        None => routing.mark_shapes_stale(guid),
+        _ => routing.mark_shapes_stale(guid),
     }
 }
 

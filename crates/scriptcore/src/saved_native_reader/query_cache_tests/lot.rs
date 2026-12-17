@@ -145,6 +145,96 @@ fn destroying_an_owner_with_footprint_shapes_removes_them() -> anyhow::Result<()
 }
 
 #[test]
+fn moving_an_owner_carries_its_cached_lot_shape() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let owner = placed(17, [30., 0., 40.5], Default::default(), None);
+    let world = NativeObjects::from_saved([owner])?;
+    let lot = 5;
+    let mounted = SavedNativeReader::mount(
+        world,
+        [],
+        Vec::new(),
+        GLOBAL,
+        vec![SavedLotBinding {
+            id: lot,
+            editable: 1,
+            reserved: 0,
+        }],
+        HashMap::from([(17, SavedPlacedLocation { lot, ..at(Some(0)) })]),
+        None,
+    )?;
+    let mut routing = crate::saved_world_routing::SavedWorldRouting::shoreline_fixture()?;
+    routing.restore_saved_shapes(17);
+    READERS.lock().unwrap().active.as_mut().unwrap().routing = Some(routing);
+    // The saved shape covers lot X/Z 0.2..1.2 and 0.3..1.3; the lot origin
+    // is at world (30, 40) without rotation.
+    let saved = [[0.2, 0.3], [1.2, 0.3], [1.2, 1.3], [0.2, 1.3]];
+    let outline = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        assert!(!routing.stale_shapes().contains(&17));
+        routing.outlines()[&(lot, 1)].clone()
+    };
+    let close = |actual: &[Vec<[f32; 2]>], expected: &[[f32; 2]]| {
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].len(), expected.len());
+        for (a, e) in actual[0].iter().zip(expected) {
+            assert!(
+                (a[0] - e[0]).abs() < 1e-4 && (a[1] - e[1]).abs() < 1e-4,
+                "{a:?} {e:?}"
+            );
+        }
+    };
+
+    // Objects_SetTransform rows: X axis, up, Z axis, position.
+    let rows: [[f32; 4]; 4] = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [30.5, 0., 40.5, 1.],
+    ];
+    let mut bytes = [0; 64];
+    for (at, value) in rows.into_iter().flatten().enumerate() {
+        bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    crate::saved_native_reader::motion::set_object_transform(17, bytes);
+    close(&outline(), &saved.map(|[x, z]| [x + 0.5, z]));
+
+    // A quarter turn about the object's position.
+    crate::saved_native_reader::motion::set_object_rotation(17, std::f32::consts::FRAC_PI_2);
+    let pose = READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .world
+        .world_pose(17);
+    let pose = pose.expect("rotated pose");
+    let turned = saved.map(|[x, z]| {
+        // Offsets from the object, which stands at lot (0.5, 0.5).
+        let [x, _, z] = pose.transform_point([x, 0., z - 0.5]);
+        [x - 30., z - 40.]
+    });
+    close(&outline(), &turned);
+
+    // A hidden footprint moves too and returns at its new place.
+    let routing = |show: bool| {
+        let mut readers = READERS.lock().unwrap();
+        let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+        routing.set_footprint_registration(17, show);
+    };
+    routing(false);
+    crate::saved_native_reader::motion::set_object_rotation(17, 0.);
+    routing(true);
+    close(&outline(), &saved.map(|[x, z]| [x + 0.5, z]));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn single_registration_only_appends_an_unmanaged_object_to_the_global_list() {
     let _fixture = TEST_WORLD
         .lock()

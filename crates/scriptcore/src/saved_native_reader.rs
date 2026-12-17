@@ -288,6 +288,9 @@ pub(crate) struct Reader {
     spatial_shapes: HashMap<u64, SavedSpatialShape>,
     #[cfg(native_stubs)]
     tree_bounds: HashMap<u64, plant_bounds::GroupBounds>,
+    /// Saved and registered shape poses of moved or hidden routing owners.
+    #[cfg(native_stubs)]
+    shape_poses: HashMap<u64, motion::ShapePose>,
     #[cfg(native_stubs)]
     spatial_guids: Vec<u64>,
     // Only the initial segment has native save ordinals. Later slots belong to scripts.
@@ -812,6 +815,8 @@ impl SavedNativeReader {
             spatial_shapes: HashMap::new(),
             #[cfg(native_stubs)]
             tree_bounds: HashMap::new(),
+            #[cfg(native_stubs)]
+            shape_poses: HashMap::new(),
             #[cfg(native_stubs)]
             spatial_guids,
             #[cfg(any(native_stubs, test))]

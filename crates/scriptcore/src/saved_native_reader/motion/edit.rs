@@ -119,6 +119,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         return None;
     }
     let before = world.spatial_transform(guid);
+    let pose = world.world_pose(guid);
     if changed {
         world.write_edit_pose(guid, local)?
     }
@@ -131,7 +132,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         if before != after {
             reindex(reader, guid)
         }
-        pose_changed(reader, guid);
+        pose_changed(reader, guid, pose);
         reader
             .sounds
             .place_owner(guid, crate::object_audio::audio_position(position));
