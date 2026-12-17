@@ -136,6 +136,16 @@ public static class UiEventBridgeTests
             finally { Marshal.Release(proxy); }
             if ((int)Invoke("Notify", 3, 42u, IntPtr.Zero, 0) != 1 || closed != 42)
                 throw new InvalidOperationException("Missing window close callback.");
+            proxy = Marshal.GetIUnknownForObject(new Action<uint>(value => { throw new NullReferenceException(); }));
+            try
+            {
+                Marshal.WriteIntPtr(table, 3 * IntPtr.Size, proxy);
+                if ((int)Invoke("InstallCallbacks", table) != 1)
+                    throw new InvalidOperationException("Failed to register a faulting UI callback.");
+            }
+            finally { Marshal.Release(proxy); }
+            if ((int)Invoke("Notify", 3, 43u, IntPtr.Zero, 0) != -2)
+                throw new InvalidOperationException("A script fault must be distinct from a failed delivery.");
             Marshal.WriteIntPtr(table, 3 * IntPtr.Size, IntPtr.Zero);
             if ((int)Invoke("InstallCallbacks", table) != 1
                 || (int)Invoke("Notify", 3, 73u, IntPtr.Zero, 0) != 0 || closed != 42)

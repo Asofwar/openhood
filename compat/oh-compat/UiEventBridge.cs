@@ -117,6 +117,9 @@ namespace OpenHood.Compat
             }
         }
 
+        // Notify result for a callback whose script threw, apart from a failed delivery.
+        private const int ScriptFault = -2;
+
         // Service notifications are dispatched on the simulator thread.
         // Remove one-shot delegates first: their handlers may enqueue more.
         private static int Notify(int kind, uint handle, IntPtr data, int count)
@@ -173,6 +176,12 @@ namespace OpenHood.Compat
                     return 0;
                 callback.DynamicInvoke(args);
                 return 1;
+            }
+            catch (TargetInvocationException error)
+            {
+                // The delegate ran and its script threw.
+                Report(unchecked((uint)kind), handle, error);
+                return ScriptFault;
             }
             catch (Exception error)
             {

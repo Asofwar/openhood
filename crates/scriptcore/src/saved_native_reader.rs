@@ -82,6 +82,8 @@ pub(super) fn register_proxy_lookup(callback: Option<ProxyLookup>) -> i32 {
     i32::from(callback.is_some_and(|callback| PROXY_LOOKUP.set(callback).is_ok()))
 }
 
+/// The reader whose world initialization began. It stays set until that
+/// reader is dropped, so it marks the whole live session, not only loading.
 static INITIALIZING_READER: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn begin_initialization(handle: u32) -> bool {
@@ -1604,6 +1606,9 @@ pub(crate) fn update_appearance(
     }
 }
 
+/// Count an unmodelled call once world initialization has begun. Despite the
+/// name this is a live stop for the rest of the session (see
+/// `INITIALIZING_READER`); only calls before initialization are ignored.
 #[cfg(any(native_stubs, test))]
 pub(crate) fn record_initialization_stub(entry_point: &'static str) {
     let handle = INITIALIZING_READER.load(Ordering::Acquire);

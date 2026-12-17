@@ -212,7 +212,8 @@ impl WindowRegistry {
     ) -> Option<()> {
         let binding = self.anchors.get(&handle)?.binding(simulation)?;
         let window = self.windows.get(&handle)?;
-        let area = window.actual?;
+        // A window that was never attached keeps its zero constructor area.
+        let area = window.physical_area()?;
         let screen = self.screen()?;
         if simulation {
             if let Some(parent) = window.parent {

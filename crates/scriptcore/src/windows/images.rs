@@ -567,11 +567,13 @@ pub(super) fn set_image_property_with(
 }
 
 pub(crate) fn image_property(handle: u32, property: u32, index: u32) -> Option<u32> {
-    image_property_with(&WINDOWS, &readable, handle, property, index)
+    let value = image_property_with(&WINDOWS, &readable, handle, property, index);
+    super::traced("UIManager_GetImagePropertyImpl", handle, property, value)
 }
 
 pub(crate) fn set_image_property(handle: u32, property: u32, index: u32, image: u32) -> bool {
-    set_image_property_with(&mut lock(&WINDOWS), handle, property, index, image).is_some()
+    let value = set_image_property_with(&mut lock(&WINDOWS), handle, property, index, image);
+    super::traced("UIManager_SetImagePropertyImpl", handle, property, value).is_some()
 }
 
 /// DestroyUIImage and DestroyUIHitMask release the reference acquired by the script.

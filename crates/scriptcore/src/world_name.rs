@@ -140,13 +140,29 @@ fn installed_names() -> Result<std::collections::BTreeSet<i32>> {
         if !world || !located {
             continue;
         }
-        let stem = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("");
-        names.insert(package_world_name(&Package::open(path)?, stem)?);
+        names.extend(installed_world_name(path));
     }
     Ok(names)
+}
+
+/// Read one installed `.world`. A package that cannot be opened or parsed
+/// is skipped with a warning, so one damaged file does not hide the others.
+#[cfg(any(native_stubs, test))]
+fn installed_world_name(path: &std::path::Path) -> Option<i32> {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let name = Package::open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|package| package_world_name(&package, stem));
+    match name {
+        Ok(name) => Some(name),
+        Err(error) => {
+            eprintln!("skipping installed world {}: {error:#}", path.display());
+            None
+        }
+    }
 }
 
 #[cfg(native_stubs)]
@@ -212,6 +228,34 @@ mod tests {
         assert_eq!(package_world_name(&unnamed, "My Town")?, 0);
         let empty = Package::from_bytes(PackageWriter::new().finish()?)?;
         assert_eq!(package_world_name(&empty, "Sunset Valley")?, 0x0859_db3c);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_installed_world_is_skipped_without_hiding_the_others() -> Result<()> {
+        /// Removes the directory even when the test returns early.
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup =
+            TempDir(std::env::temp_dir().join(format!("oh-world-name-{}", std::process::id())));
+        let dir = cleanup.0.clone();
+        std::fs::create_dir_all(&dir)?;
+        let damaged = dir.join("Damaged.world");
+        std::fs::write(&damaged, b"not a package")?;
+        let mut writer = PackageWriter::new();
+        writer.add(
+            WORLD_INFO,
+            &[1, 0, 0x8b, 0x7c, 0xe0, 0x0d, 0, 0, 0, 0],
+            true,
+        )?;
+        let valid = dir.join("Aurora Skies.world");
+        std::fs::write(&valid, writer.finish()?)?;
+        let names = [installed_world_name(&damaged), installed_world_name(&valid)];
+        assert_eq!(names, [None, Some(0x0de0_7c8b)]);
         Ok(())
     }
 

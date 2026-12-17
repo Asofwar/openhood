@@ -25,16 +25,20 @@ pub(super) fn controller_event(event: u32, value: u32) {
 }
 
 fn notify(event: u32, enabled: bool) {
-    if !MAP_EVENTS
+    let status = MAP_EVENTS
         .get()
-        .is_some_and(|sink| sink(event, u32::from(enabled)) == 1)
-    {
-        super::super::record_unimplemented(if event == MAP_VIEW_ENABLED {
-            "OnCameraMapViewEnabled"
-        } else {
-            "OnCameraAtMaxZoom"
-        });
-    }
+        .map_or(0, |sink| sink(event, u32::from(enabled)));
+    let map_view = event == MAP_VIEW_ENABLED;
+    // A script exception is reported by the bridge and stops under its own
+    // name, apart from a handler that could not be bound.
+    let stop = match (status, map_view) {
+        (1, _) => return,
+        (crate::windows::services::SCRIPT_FAULT, true) => "OnCameraMapViewEnabled:script_exception",
+        (crate::windows::services::SCRIPT_FAULT, false) => "OnCameraAtMaxZoom:script_exception",
+        (_, true) => "OnCameraMapViewEnabled",
+        (_, false) => "OnCameraAtMaxZoom",
+    };
+    super::super::record_unimplemented(stop);
 }
 
 pub(super) fn notify_mode(enabled: bool) {
