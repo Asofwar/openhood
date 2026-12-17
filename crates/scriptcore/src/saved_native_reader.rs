@@ -5698,6 +5698,12 @@ impl QueryCandidates {
             )
         });
         if status != 0 {
+            if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                eprintln!(
+                    "QUERY_FAIL entry={entry_point} status={status} confirmed={confirmed} uncertain={:016X?}",
+                    &self.confirmed[confirmed as usize..]
+                );
+            }
             record_unimplemented(entry_point);
         }
         (result, status)
@@ -6021,12 +6027,16 @@ pub(crate) fn query_in_range(
         return empty;
     }
     range_query_candidates(center, radius, QueryKind::Collect).map_or(empty, |candidates| {
-        candidates.result(
+        let (result, status) = candidates.result_with_status(
             type_token,
             "Query_GetObjectsInRange",
             QUERY_LOOKUP.get().copied(),
             empty,
-        )
+        );
+        if status != 0 && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+            eprintln!("QUERY_FAIL range center={center:?} radius={radius}");
+        }
+        result
     })
 }
 
@@ -6062,14 +6072,33 @@ fn range_query_candidates(
         });
         return None;
     }
-    QueryCandidates::from_roster(kind, |reader, candidates| match query_cache_mode() {
-        QueryCacheMode::Off => range_candidates_reference(reader, center, radius, candidates),
-        QueryCacheMode::On => range_candidates_cached(reader, center, radius, candidates),
-        QueryCacheMode::Check => {
-            let mut reference = candidates.clone();
-            range_candidates_reference(reader, center, radius, &mut reference);
-            range_candidates_cached(reader, center, radius, candidates);
-            check_cached("range query", candidates, reference);
+    QueryCandidates::from_roster(kind, |reader, candidates| {
+        match query_cache_mode() {
+            QueryCacheMode::Off => range_candidates_reference(reader, center, radius, candidates),
+            QueryCacheMode::On => range_candidates_cached(reader, center, radius, candidates),
+            QueryCacheMode::Check => {
+                let mut reference = candidates.clone();
+                range_candidates_reference(reader, center, radius, &mut reference);
+                range_candidates_cached(reader, center, radius, candidates);
+                check_cached("range query", candidates, reference);
+            }
+        }
+        if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+            for &guid in &candidates.uncertain {
+                let record = RangeRecord::new(reader, guid);
+                let object = reader
+                    .world
+                    .handle_for_guid(guid)
+                    .and_then(|handle| reader.world.get(handle));
+                eprintln!(
+                    "QUERY_UNCERTAIN guid={guid:016X} answer={:?} indexed={} dynamic={:?} transform={:?} spatial={:?} record={record:?}",
+                    record.answer(center, radius),
+                    reader.spatial_guids.contains(&guid),
+                    reader.dynamic.get(&guid).map(|d| d.manager),
+                    object.and_then(|o| o.world_transform()).map(|t| t.position),
+                    object.map(|o| (o.spatial.sim, o.spatial.model, o.spatial.effect, o.spatial.tree)),
+                );
+            }
         }
     })
 }
