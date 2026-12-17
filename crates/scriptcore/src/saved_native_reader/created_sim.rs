@@ -57,7 +57,10 @@ pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
             .get(&guid)
             .is_some_and(|dynamic| !dynamic.published)
             && reader.world.handle_for_guid(guid) == Some(object.handle)
-            && !reader.components.contains_key(&guid),
+            && reader
+                .components
+                .get(&guid)
+                .map_or(true, |c| *c == SavedComponents::default()),
         "the Sim is not a new reservation"
     );
     let components = NativeSpatialComponents {

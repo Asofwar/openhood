@@ -1536,11 +1536,7 @@ pub(crate) fn update_appearance(
         command.map_or(true, |c| {
             use oh_world::native_objects::appearance::Command;
             let material = match &c {
-                Command::Material {
-                    name,
-                    transition: true,
-                    ..
-                } => Some(*name),
+                Command::Material { name, .. } => Some(*name),
                 _ => None,
             };
             let geometry = match &c {
@@ -2430,6 +2426,10 @@ fn stage_identified_object(
         if let Some(Some(rig)) = animation.animation_rig {
             reader.animation_rigs.insert(guid, (rig, false));
         }
+    } else {
+        // The OBJK lists every component, so a missing Animation or SACS is
+        // known: component queries answer as for any object without them.
+        reader.components.entry(guid).or_default();
     }
     #[cfg(native_stubs)]
     if let Some(keys) = footprint {
@@ -2596,13 +2596,24 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     if !reader.dynamic.contains_key(&guid) {
         return None;
     }
-    let handle = reader.world.handle_for_guid(guid)?;
+    // A created object that cannot be torn down stays alive, but the
+    // failure must stop the session rather than leave a silent zombie.
+    let refuse = |reader: &mut Reader, error: &dyn std::fmt::Display| {
+        record_unimplemented_in(reader, "Simulator_DestroyObjectImpl");
+        eprintln!("Cannot destroy created object {guid:016X}: {error:#}");
+        Some(false)
+    };
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return refuse(reader, &"missing world handle");
+    };
     let remove_proxy = reader.world.effect(guid).is_none();
-    slot_links::release_children(reader, guid).ok()?;
+    if let Err(error) = slot_links::release_children(reader, guid) {
+        return refuse(reader, &error);
+    }
     reader.slot_joints.remove(&guid);
     let release_pose = reader.particle_scene.release_pose(&reader.world, guid);
     if !reader.world.remove_dynamic(handle) {
-        return None;
+        return refuse(reader, &"the world kept the object");
     }
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
@@ -2621,6 +2632,9 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     reader.look_bindings.get_mut().remove(&guid);
     reader.footprints.remove(&guid);
     reader.tree_bounds.remove(&guid);
+    reader.joined_managers.remove(&guid);
+    reader.visual_bindings.remove(&guid);
+    reader.cas_scene.remove(guid);
     created_sim::remove(reader, guid);
     reader.dynamic.remove(&guid);
     scene_entry::forget(reader, guid);
@@ -2703,13 +2717,14 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
         reader.pending_adds_started || INITIALIZING_READER.load(Ordering::Acquire) == reader.handle,
         "saved object destruction requires an initializing or published world"
     );
-    ensure!(
-        !reader
-            .routing
-            .as_ref()
-            .is_some_and(|routing| routing.has_owner(guid)),
-        "saved routing shapes need their native teardown"
-    );
+    // Destroying an owner that never left its manager tears its shapes
+    // down as footprint event 0x0A does. Portals and stairs stay refused.
+    if let Some(routing) = reader.routing.as_mut().filter(|r| r.has_owner(guid)) {
+        ensure!(
+            routing.remove_owner_shapes(guid),
+            "saved portal or stair owners need their native teardown"
+        );
+    }
     let remove_proxy = object.managed_record.is_some();
     let sacs = object.sacs;
     slot_links::release_children(reader, guid)?;

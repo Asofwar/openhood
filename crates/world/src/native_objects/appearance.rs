@@ -792,9 +792,9 @@ impl NativeObjects {
             .all(|v| v.textures.iter().all(|t| has_texture(t.texture)))
     }
 
+    /// A model without mesh groups keeps its original triangles for any name.
     pub fn can_bind_geometry(&self, owner: u64, name: u32) -> bool {
-        self.catalog_bindings(owner)
-            .is_some_and(|m| name != 0 && !m.base_geometry.is_empty())
+        name != 0 && self.catalog_bindings(owner).is_some()
     }
 
     pub fn catalog_bindings(&self, owner: u64) -> Option<&CatalogMaterials> {

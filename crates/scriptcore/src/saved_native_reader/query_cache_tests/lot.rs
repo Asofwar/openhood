@@ -117,6 +117,34 @@ fn removing_a_global_owner_releases_its_lot_shapes_before_destroy() -> anyhow::R
 }
 
 #[test]
+fn destroying_an_owner_with_footprint_shapes_removes_them() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let owner = placed(17, [30., 0., 40.5], Default::default(), None);
+    let world = NativeObjects::from_saved([owner])?;
+    let mounted =
+        SavedNativeReader::mount(world, [], Vec::new(), GLOBAL, vec![], HashMap::new(), None)?;
+    let handle = mounted.handle();
+    assert!(begin_initialization(handle));
+    assert!(begin_pending_adds(handle));
+    assert!(set_publication_order(handle, &[17]));
+    let mut routing = crate::saved_world_routing::SavedWorldRouting::shoreline_fixture()?;
+    routing.restore_saved_shapes(17);
+    READERS.lock().unwrap().active.as_mut().unwrap().routing = Some(routing);
+
+    assert_eq!(destroy_saved(17)?, Some(true));
+    let removed = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        (routing.owner_removed(17), routing.has_owner(17))
+    };
+    assert_eq!(removed, (true, false));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn single_registration_only_appends_an_unmanaged_object_to_the_global_list() {
     let _fixture = TEST_WORLD
         .lock()
