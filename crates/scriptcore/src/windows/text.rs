@@ -402,11 +402,9 @@ impl<'a> TextMetrics<'a> {
             let mut total = 0.;
             let mut previous: Option<(&Face, GlyphId)> = None;
             for ch in line.chars() {
-                let Some((index, glyph)) = pick_glyph(ch, primary, self.faces.len(), |face, ch| {
+                let (index, glyph) = pick_glyph(ch, primary, self.faces.len(), |face, ch| {
                     self.faces[face].font.charmap().map_unicode(ch)
-                }) else {
-                    continue;
-                };
+                });
                 if glyph == GlyphId::NOTDEF {
                     trace_missing_glyph(ch, self.family);
                 }
@@ -424,33 +422,20 @@ impl<'a> TextMetrics<'a> {
     }
 }
 
-/// Control characters and invisible format characters (soft hyphen, zero
-/// width spaces and joiners, word joiner, byte order mark) take no width.
-fn zero_width(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}'
-        )
-}
-
 /// Try the primary face, then every face in stylesheet order. A character
 /// that no face maps takes the primary face's missing glyph, index 0, which
-/// the OpenType `cmap` rules reserve for unmapped characters. A zero-width
-/// character has no glyph.
+/// the OpenType `cmap` rules reserve for unmapped characters, control
+/// characters included.
 fn pick_glyph(
     ch: char,
     primary: usize,
     faces: usize,
     map: impl Fn(usize, char) -> Option<GlyphId>,
-) -> Option<(usize, GlyphId)> {
-    if zero_width(ch) {
-        return None;
-    }
-    let found = std::iter::once(primary)
+) -> (usize, GlyphId) {
+    std::iter::once(primary)
         .chain(0..faces)
-        .find_map(|face| Some((face, map(face, ch)?)));
-    Some(found.unwrap_or((primary, GlyphId::NOTDEF)))
+        .find_map(|face| Some((face, map(face, ch)?)))
+        .unwrap_or((primary, GlyphId::NOTDEF))
 }
 
 /// Name each character measured with the missing glyph once under
@@ -682,19 +667,19 @@ mod tests {
         assert_eq!(
             ['a', 'b', '\u{1F600}'].map(|ch| pick_glyph(ch, 1, 2, map)),
             [
-                Some((0, GlyphId::new(3))),
-                Some((1, GlyphId::new(4))),
-                Some((1, GlyphId::NOTDEF))
+                (0, GlyphId::new(3)),
+                (1, GlyphId::new(4)),
+                (1, GlyphId::NOTDEF)
             ]
         );
     }
 
     #[test]
-    fn control_and_invisible_format_characters_take_no_glyph() {
-        let map = |_: usize, _: char| Some(GlyphId::new(5));
+    fn a_soft_hyphen_the_font_maps_is_measured_by_its_own_glyph() {
+        let map = |_: usize, ch: char| (ch == '\u{AD}').then_some(GlyphId::new(5));
         assert_eq!(
-            ['\t', '\u{AD}', '\u{200B}', '\u{FEFF}'].map(|ch| pick_glyph(ch, 0, 1, map)),
-            [None; 4]
+            ['\u{AD}', '\t'].map(|ch| pick_glyph(ch, 0, 1, map)),
+            [(0, GlyphId::new(5)), (0, GlyphId::NOTDEF)]
         );
     }
 
