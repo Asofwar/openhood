@@ -13,6 +13,9 @@ namespace OpenHood.Compat
         private static Action<bool> mapView;
         private static Action<bool> atMaxZoom;
 
+        // DeliverMap result for a handler whose script threw, apart from a failed binding.
+        private const int ScriptFault = -2;
+
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void FollowSink(ulong owner, uint enabled);
 
@@ -58,7 +61,8 @@ namespace OpenHood.Compat
                     if (!WorldEventBridge.Camera(kind, enabled))
                     {
                         var name = kind == 1 ? "OnCameraFlyThroughFinished" : "OnCameraControllerSwitch";
-                        ((Action<uint>)Bind(name, typeof(Action<uint>), typeof(uint)))(enabled);
+                        var callback = (Action<uint>)Bind(name, typeof(Action<uint>), typeof(uint));
+                        Run(() => callback(enabled));
                     }
                     return 1;
                 }
@@ -69,22 +73,42 @@ namespace OpenHood.Compat
                     case 3:
                         if (mapView == null)
                             mapView = (Action<bool>)Bind("OnCameraMapViewEnabled", typeof(Action<bool>), typeof(bool));
-                        mapView(enabled != 0);
+                        Run(() => mapView(enabled != 0));
                         break;
                     case 4:
                         if (atMaxZoom == null)
                             atMaxZoom = (Action<bool>)Bind("OnCameraAtMaxZoom", typeof(Action<bool>), typeof(bool));
-                        atMaxZoom(enabled != 0);
+                        Run(() => atMaxZoom(enabled != 0));
                         break;
                     default:
                         throw new ArgumentOutOfRangeException("kind");
                 }
                 return 1;
             }
+            catch (TargetInvocationException error)
+            {
+                // The script handler threw after a successful delivery.
+                Console.Error.WriteLine("Camera callback " + kind + " failed in script: "
+                    + (error.InnerException ?? error));
+                return ScriptFault;
+            }
             catch (Exception error)
             {
                 Console.Error.WriteLine("Camera callback " + kind + " failed: " + error);
                 return 0;
+            }
+        }
+
+        // Mark a fault raised by the script, as DynamicInvoke does for bound handlers.
+        private static void Run(Action call)
+        {
+            try
+            {
+                call();
+            }
+            catch (Exception error)
+            {
+                throw new TargetInvocationException(error);
             }
         }
 

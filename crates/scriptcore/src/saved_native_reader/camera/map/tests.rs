@@ -11,6 +11,7 @@ thread_local! {
     // Event id, payload and state visible to a listener re-entering the camera.
     static EVENTS: RefCell<Vec<(u32, u32, i8)>> = const { RefCell::new(Vec::new()) };
     static REENTER: Cell<Option<fn()>> = const { Cell::new(None) };
+    static RESULT: Cell<i32> = const { Cell::new(1) };
 }
 
 extern "system" fn listener(kind: u32, value: u32) -> i32 {
@@ -19,7 +20,7 @@ extern "system" fn listener(kind: u32, value: u32) -> i32 {
     if let Some(action) = REENTER.take() {
         action();
     }
-    1
+    RESULT.get()
 }
 
 fn events() -> Vec<(u32, u32, i8)> {
@@ -64,6 +65,31 @@ fn reader<T>(read: impl FnOnce(&mut Reader) -> T) -> T {
 fn tick() {
     reader(|r| r.scene_clock = Instant::now() - Duration::from_secs(2));
     process_sound_completions();
+}
+
+#[test]
+fn a_script_fault_in_a_map_handler_stops_under_its_own_name() {
+    mounted(|| {
+        RESULT.set(-2);
+        notify_mode(true);
+        RESULT.set(1);
+        assert_eq!(
+            reader(|r| r.unimplemented.keys().copied().collect::<Vec<_>>()),
+            ["OnCameraMapViewEnabled:script_exception"]
+        );
+    });
+}
+
+#[test]
+fn a_failed_map_handler_delivery_is_unsupported() {
+    mounted(|| {
+        RESULT.set(0);
+        notify_mode(true);
+        RESULT.set(1);
+        assert!(reader(|r| r
+            .unimplemented
+            .contains_key("OnCameraMapViewEnabled")));
+    });
 }
 
 #[test]
