@@ -3324,7 +3324,8 @@ fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
 /// borders belong to their respective class property tables.
 /// Returns false when the window, class or effect is not modelled.
 pub(crate) fn set_rect_float_property(handle: u32, property: u32, rect: [f32; 4]) -> bool {
-    set_rect_float_with(&WINDOWS, &send_to_script, handle, property, rect)
+    let ok = set_rect_float_with(&WINDOWS, &send_to_script, handle, property, rect);
+    traced_ok("UIManager_SetRectFloatPropertyImpl", handle, property, ok)
 }
 
 fn set_rect_float_with(
@@ -3491,7 +3492,8 @@ pub(crate) fn string_property(handle: u32, property: u32) -> *mut core::ffi::c_v
 /// generic setter and `Window` refresh. Unsupported windows, classes or
 /// properties return false.
 pub(crate) fn set_string_property(handle: u32, property: u32, text: String) -> bool {
-    set_string_with(&WINDOWS, &send_to_script, handle, property, text)
+    let ok = set_string_with(&WINDOWS, &send_to_script, handle, property, text);
+    traced_ok("UIManager_SetStringPropertyImpl", handle, property, ok)
 }
 
 fn set_string_with(
